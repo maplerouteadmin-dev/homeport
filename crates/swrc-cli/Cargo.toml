@@ -1,0 +1,26 @@
+[package]
+name = "swrc-cli"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Save pictures in Choose a save.
+png = "0.18"
+swrc-formats = { path = "../swrc-formats" }
+swrc-recomp = { path = "../swrc-recomp" }
+swrc-runtime = { path = "../swrc-runtime" }
+
+[dev-dependencies]
+sha2.workspace = true
+aes.workspace = true
+cipher.workspace = true
+xts-mode.workspace = true
+
+[[bin]]
+name = "swrc"
+path = "src/main.rs"

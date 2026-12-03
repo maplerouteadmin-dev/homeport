@@ -1,0 +1,4 @@
+# RomFS assets are embedded byte-for-byte; never convert line endings.
+tests/homebrew/*/romfs/** -text
+# Shell scripts run on Linux (Steam Deck) even when copied from Windows.
+*.sh text eol=lf

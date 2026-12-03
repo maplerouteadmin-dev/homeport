@@ -1,0 +1,628 @@
+//! `appletOE`: the application proxy libnx opens when running as an
+//! application. The applet is always in focus; the message queue delivers a
+//! single FocusStateChanged message, which is what libnx waits for at startup.
+
+use super::{Ctx, Reply, Service, System, unknown};
+use crate::ipc::Request;
+use crate::kernel::{Event, Object};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+const fn am_err(desc: u32) -> u32 {
+    128 | (desc << 9)
+}
+/// ReceiveMessage: the queue is empty.
+pub const NO_MESSAGE: u32 = am_err(3);
+
+const MSG_EXIT_REQUEST: u32 = 4;
+const MSG_FOCUS_STATE_CHANGED: u32 = 15;
+const MSG_OPERATION_MODE_CHANGED: u32 = 30;
+const MSG_PERFORMANCE_MODE_CHANGED: u32 = 31;
+const FOCUS_IN_FOCUS: u8 = 1;
+/// Applet resource user id handed to hid and other services.
+pub const ARUID: u64 = 0x51;
+
+/// State shared by the proxy's sub-interfaces.
+pub struct AppletState {
+    sys: Arc<System>,
+    messages: Mutex<VecDeque<u32>>,
+    exit_delivered: std::sync::atomic::AtomicBool,
+    /// The console mode changes the game has been told about.
+    modes_told: std::sync::atomic::AtomicU64,
+}
+
+impl AppletState {
+    fn new(sys: Arc<System>) -> Arc<Self> {
+        let s = AppletState {
+            sys,
+            messages: Mutex::new(VecDeque::from([MSG_FOCUS_STATE_CHANGED])),
+            exit_delivered: Default::default(),
+            modes_told: std::sync::atomic::AtomicU64::new(crate::graphics::mode_changes()),
+        };
+        s.sys.applet_event.signal();
+        Arc::new(s)
+    }
+}
+
+pub struct AppletOE {
+    sys: Arc<System>,
+}
+
+impl AppletOE {
+    pub fn new(sys: Arc<System>) -> Self {
+        AppletOE { sys }
+    }
+}
+
+impl Service for AppletOE {
+    fn name(&self) -> &str {
+        "appletOE"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // OpenApplicationProxy(reserved, pid, process handle)
+            0 => Reply::ok().move_service(Box::new(ApplicationProxy {
+                state: AppletState::new(self.sys.clone()),
+            })),
+            c => unknown(ctx, "appletOE", c),
+        }
+    }
+}
+
+struct ApplicationProxy {
+    state: Arc<AppletState>,
+}
+
+impl Service for ApplicationProxy {
+    fn name(&self) -> &str {
+        "IApplicationProxy"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        let s = self.state.clone();
+        let sub = |name: &'static str| Reply::ok().move_service(Box::new(Simple { name }));
+        match req.cmd {
+            0 => Reply::ok().move_service(Box::new(CommonStateGetter { state: s })),
+            1 => sub("ISelfController"),
+            2 => sub("IWindowController"),
+            3 => sub("IAudioController"),
+            4 => sub("IDisplayController"),
+            10 => sub("IProcessWindingController"),
+            11 => Reply::ok().move_service(Box::new(LibraryAppletCreator)),
+            20 => sub("IApplicationFunctions"),
+            1000 => sub("IDebugFunctions"),
+            c => unknown(ctx, "IApplicationProxy", c),
+        }
+    }
+}
+
+struct CommonStateGetter {
+    state: Arc<AppletState>,
+}
+
+impl Service for CommonStateGetter {
+    fn name(&self) -> &str {
+        "ICommonStateGetter"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // GetEventHandle
+            0 => {
+                let mut r = Reply::ok();
+                r.copy.push(Object::Event(self.state.sys.applet_event.clone()));
+                r
+            }
+            // ReceiveMessage
+            1 => {
+                use std::sync::atomic::Ordering::SeqCst;
+                let mut q = self.state.messages.lock().unwrap_or_else(|e| e.into_inner());
+                if self.state.sys.exit_requested.load(SeqCst) && !self.state.exit_delivered.swap(true, SeqCst) {
+                    q.push_back(MSG_EXIT_REQUEST);
+                }
+                // Docked or handheld changed (F1 > Graphics).
+                let modes = crate::graphics::mode_changes();
+                if self.state.modes_told.swap(modes, SeqCst) != modes {
+                    q.push_back(MSG_OPERATION_MODE_CHANGED);
+                    q.push_back(MSG_PERFORMANCE_MODE_CHANGED);
+                }
+                let msg = q.pop_front();
+                if q.is_empty() {
+                    self.state.sys.applet_event.clear();
+                }
+                match msg {
+                    Some(m) => Reply::ok().u32(m),
+                    None => Reply::err(NO_MESSAGE),
+                }
+            }
+            // GetOperationMode (0 handheld, 1 console) / GetPerformanceMode
+            // (0 normal, 1 boost)
+            5 | 6 => Reply::ok().u32(!crate::graphics::handheld() as u32),
+            // GetBootMode / GetCurrentFocusState
+            8 => Reply::ok().u32(0),
+            9 => Reply::ok().u32(FOCUS_IN_FOCUS as u32),
+            // GetDefaultDisplayResolution -> (w, h)
+            60 if crate::graphics::handheld() => Reply::ok().u32(1280).u32(720),
+            60 => Reply::ok().u32(1920).u32(1080),
+            // GetDefaultDisplayResolutionChangeEvent / GetAcquiredSleepLockEvent
+            61 | 13 => {
+                let mut r = Reply::ok();
+                r.copy.push(Object::Event(Arc::new(Event::default())));
+                r
+            }
+            // Requests and notifications that need no state.
+            10 | 11 | 12 | 20 | 31 | 50 | 51 | 52 | 53 | 54 | 55 | 66 | 67 | 68 => Reply::ok(),
+            c => unknown(ctx, "ICommonStateGetter", c),
+        }
+    }
+}
+
+/// An am IStorage (launch parameters, applet input and output).
+struct Storage {
+    data: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Storage {
+    fn new(data: Vec<u8>) -> Storage {
+        Storage {
+            data: Arc::new(Mutex::new(data)),
+        }
+    }
+}
+
+impl Service for Storage {
+    fn name(&self) -> &str {
+        "am IStorage"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // Open -> IStorageAccessor
+            0 => Reply::ok().move_service(Box::new(StorageAccessor { data: self.data.clone() })),
+            c => unknown(ctx, "am IStorage", c),
+        }
+    }
+}
+
+struct StorageAccessor {
+    data: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Service for StorageAccessor {
+    fn name(&self) -> &str {
+        "am IStorageAccessor"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // GetSize
+            0 => Reply::ok().u64(self.data.lock().unwrap_or_else(|e| e.into_inner()).len() as u64),
+            // Write(offset, buffer)
+            10 => {
+                let off = req.arg_u64(0) as usize;
+                let Some(b) = req.in_buffer(0) else {
+                    return Reply::err(crate::result::INVALID_POINTER);
+                };
+                let bytes = match ctx.mem.read_vec(b.addr, b.size as usize) {
+                    Ok(v) => v,
+                    Err(e) => return Reply::err(e),
+                };
+                let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+                if off + bytes.len() > d.len() {
+                    return Reply::err(am_err(503));
+                }
+                d[off..off + bytes.len()].copy_from_slice(&bytes);
+                Reply::ok()
+            }
+            // Read(offset) -> buffer
+            11 => {
+                let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+                let off = (req.arg_u64(0) as usize).min(d.len());
+                let data = d[off..].to_vec();
+                drop(d);
+                match super::write_out(ctx, req, 0, &data) {
+                    Ok(_) => Reply::ok(),
+                    Err(e) => Reply::err(e),
+                }
+            }
+            c => unknown(ctx, "am IStorageAccessor", c),
+        }
+    }
+}
+
+/// Sub-interfaces whose commands only toggle settings: setters succeed,
+/// the few getters libnx uses return fixed values.
+struct Simple {
+    name: &'static str,
+}
+
+impl Service for Simple {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match (self.name, req.cmd) {
+            // IWindowController::GetAppletResourceUserId
+            ("IWindowController", 1) => Reply::ok().u64(ARUID),
+            // IWindowController::AcquireForegroundRights / SetAppletWindowVisibility...
+            ("IWindowController", _) => Reply::ok(),
+            // ISelfController::GetLibraryAppletLaunchableEvent: always launchable.
+            ("ISelfController", 9) => {
+                let mut r = Reply::ok();
+                r.copy.push(Object::Event(Arc::new(Event::sticky())));
+                r
+            }
+            // ISelfController::GetAccumulatedSuspendedTickChangedEvent
+            ("ISelfController", 91) => {
+                let mut r = Reply::ok();
+                r.copy.push(Object::Event(Arc::new(Event::default())));
+                r
+            }
+            // ISelfController::CreateManagedDisplayLayer -> layer id
+            ("ISelfController", 40) => Reply::ok().u64(1),
+            // ISelfController::CreateManagedDisplaySeparableLayer -> (layer id,
+            // recording layer id): newer SDKs (Animal Crossing 3.0.x) make
+            // their layer this way, then open layer 1 with vi OpenLayer.
+            ("ISelfController", 44) => Reply::ok().u64(1).u64(2),
+            // ISelfController::GetAccumulatedSuspendedTickValue
+            ("ISelfController", 90) => Reply::ok().u64(0),
+            ("ISelfController", _) => Reply::ok(),
+            // IApplicationFunctions::GetDesiredLanguage -> LanguageCode
+            ("IApplicationFunctions", 21) => Reply::ok().u64(u64::from_le_bytes(*b"en-US\0\0\0")),
+            // IApplicationFunctions::NotifyRunning -> bool
+            ("IApplicationFunctions", 40) => Reply::ok().u32(0),
+            // IApplicationFunctions::GetPseudoDeviceId -> Uuid
+            ("IApplicationFunctions", 50) => Reply::ok().with_data(b"swrc-pseudo-id!!"),
+            // IApplicationFunctions::PopLaunchParameter(kind): kind 2 is the
+            // user picked at launch; nothing else is queued.
+            ("IApplicationFunctions", 1) if req.arg_u32(0) == 2 => {
+                let mut p = vec![0u8; 0x88];
+                p[..4].copy_from_slice(&0xC794_97CAu32.to_le_bytes());
+                p[4] = 1;
+                p[8..24].copy_from_slice(&super::sdk::USER_ID);
+                Reply::ok().move_service(Box::new(Storage::new(p)))
+            }
+            ("IApplicationFunctions", 1) => Reply::err(am_err(2)),
+            // IApplicationFunctions::EnsureSaveData(uid) -> required size (0: exists)
+            ("IApplicationFunctions", 20) => Reply::ok().u64(0),
+            // IApplicationFunctions::GetGpuErrorDetectedSystemEvent (130) and
+            // GetFriendInvitationStorageChannelEvent (140): events that never
+            // fire here. Animal Crossing waits on 130's at start; answering
+            // without a handle left it waiting on handle 0 (svcBreak).
+            ("IApplicationFunctions", 130 | 140) => {
+                let mut r = Reply::ok();
+                r.copy.push(Object::Event(Arc::new(Event::default())));
+                r
+            }
+            // IApplicationFunctions::GetHealthWarningDisappearedSystemEvent
+            // (210, newer SDKs): there is no health warning, so it has gone.
+            ("IApplicationFunctions", 210) => {
+                let mut r = Reply::ok();
+                r.copy.push(Object::Event(Arc::new(Event::sticky())));
+                r
+            }
+            ("IApplicationFunctions", 22 | 30 | 31 | 32 | 66 | 67 | 68 | 90 | 100 | 120 | 122) => Reply::ok(),
+            // IAudioController: volumes
+            ("IAudioController", 1 | 3) => Reply::ok().with_data(&1.0f32.to_le_bytes()),
+            ("IAudioController", _) => Reply::ok(),
+            ("IDisplayController" | "IDebugFunctions" | "IProcessWindingController", _) => Reply::ok(),
+            (name, c) => unknown(ctx, name, c),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- library applets
+
+/// Applet ids (AppletId).
+const APPLET_CONTROLLER: u32 = 0x0C;
+const APPLET_ERROR: u32 = 0x0E;
+const APPLET_PLAYER_SELECT: u32 = 0x10;
+const APPLET_SWKBD: u32 = 0x11;
+
+/// What the software keyboard answers by default: the name a title asks for.
+pub const DEFAULT_KEYBOARD_TEXT: &str = "Player";
+
+static KEYBOARD_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Sets what the software keyboard answers (the player's chosen name).
+pub fn set_keyboard_text(text: &str) {
+    *KEYBOARD_TEXT.lock().unwrap() = Some(text.to_string());
+}
+
+/// What the software keyboard answers.
+pub fn keyboard_text() -> String {
+    KEYBOARD_TEXT.lock().unwrap().clone().unwrap_or_else(|| DEFAULT_KEYBOARD_TEXT.to_string())
+}
+
+/// Storages the game created recently, so the keyboard can read its
+/// settings from the one the game pushes in (pushed objects aren't resolved
+/// here).
+static RECENT_STORAGES: Mutex<VecDeque<Arc<Mutex<Vec<u8>>>>> = Mutex::new(VecDeque::new());
+
+/// The newest transfer-memory storage's contents when created: the
+/// keyboard's work buffer, which holds the text to start from.
+static WORK_BUFFER: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// The text to start from: in the work buffer at the settings' offset,
+/// `length` UTF-16 units (or bytes, for UTF-8).
+fn initial_text(config: &[u8], work: &[u8]) -> String {
+    let u32_at = |o: usize| u32::from_le_bytes(config[o..o + 4].try_into().unwrap()) as usize;
+    let (off, len) = (u32_at(0x3C0), u32_at(0x3C4));
+    if len == 0 {
+        return String::new();
+    }
+    if config[0x3BD] != 0 {
+        let Some(b) = work.get(off..off + len) else { return String::new() };
+        return String::from_utf8_lossy(b).trim_end_matches('\0').to_string();
+    }
+    let Some(b) = work.get(off..off + 2 * len) else { return String::new() };
+    let units: Vec<u16> = b.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|u| *u != 0).collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// The newest storage that looks like keyboard settings (SwkbdConfig).
+fn keyboard_config() -> Option<Vec<u8>> {
+    let recent = RECENT_STORAGES.lock().unwrap_or_else(|e| e.into_inner());
+    recent.iter().rev().find_map(|d| {
+        let d = d.lock().unwrap_or_else(|e| e.into_inner());
+        ((0x3D4..=0x600).contains(&d.len()) && d.iter().any(|b| *b != 0)).then(|| d.clone())
+    })
+}
+
+/// Reads the keyboard settings (SwkbdConfigCommon) the game pushed in.
+fn keyboard_prompt(data: &[u8]) -> crate::swkbd::Prompt {
+    let u32_at = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
+    let utf16 = |o: usize, n: usize| {
+        let units: Vec<u16> = data[o..o + 2 * n]
+            .chunks(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|u| *u != 0)
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    let disabled = u32_at(0x1C);
+    let max = match u32_at(0x3AC) as usize {
+        0 => 500,
+        n => n.min(500),
+    };
+    crate::swkbd::Prompt {
+        header: utf16(0x24, 65),
+        sub: utf16(0xA6, 129),
+        guide: utf16(0x1A8, 257),
+        initial: initial_text(data, &WORK_BUFFER.lock().unwrap_or_else(|e| e.into_inner())),
+        min_len: (u32_at(0x3B0) as usize).min(max),
+        max_len: max,
+        password: u32_at(0x3B4) != 0,
+        numeric: u32_at(0) == 1,
+        no_space: disabled & 2 != 0,
+        no_digits: disabled & 0x40 != 0,
+    }
+}
+
+/// SwkbdResult: u32 result (0 = OK, 1 = cancelled), then the text (UTF-8
+/// if the settings ask for it, else UTF-16).
+fn keyboard_result(text: Option<&str>, utf8: bool) -> Vec<u8> {
+    let mut out = vec![0u8; 0x7D8];
+    match text {
+        None => out[0] = 1,
+        Some(t) if utf8 => {
+            let b = t.as_bytes();
+            let n = b.len().min(0x7D8 - 5);
+            out[4..4 + n].copy_from_slice(&b[..n]);
+        }
+        Some(t) => {
+            for (i, u) in t.encode_utf16().take((0x7D8 - 6) / 2).enumerate() {
+                out[4 + 2 * i..6 + 2 * i].copy_from_slice(&u.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// Creates library applets (keyboard, user selector, error viewer...). They
+/// are built in: the keyboard asks the player in the game window, the
+/// others finish as soon as they start, with a fixed answer.
+struct LibraryAppletCreator;
+
+impl Service for LibraryAppletCreator {
+    fn name(&self) -> &str {
+        "ILibraryAppletCreator"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // CreateLibraryApplet(applet id, mode)
+            0 => {
+                let id = req.arg_u32(0);
+                ctx.log.push(format!("[swrc] applet: library applet 0x{id:x} (built in)"));
+                Reply::ok().move_service(Box::new(LibraryApplet::new(id)))
+            }
+            // TerminateAllLibraryApplets / AreAnyLibraryAppletsLeft
+            1 => Reply::ok(),
+            2 => Reply::ok().u32(0),
+            // CreateStorage(size) / CreateTransferMemoryStorage / CreateHandleStorage
+            10..=12 => {
+                let size = if req.cmd == 10 { req.arg_u64(0) } else { req.arg_u64(8) };
+                // A transfer-memory storage starts with what the game wrote
+                // there (the keyboard's work buffer and its text).
+                let mut data = vec![0; size.min(64 << 20) as usize];
+                if req.cmd == 11
+                    && let Some(&(addr, tsize)) = ctx.transfer_memory.first()
+                {
+                    let n = data.len().min(tsize as usize);
+                    if let Ok(v) = ctx.mem.read_vec(addr, n) {
+                        data[..n].copy_from_slice(&v);
+                        ctx.log.push(format!("[swrc] applet: transfer-memory storage of 0x{n:x} bytes from 0x{addr:x}"));
+                        *WORK_BUFFER.lock().unwrap_or_else(|e| e.into_inner()) = v;
+                    }
+                }
+                let storage = Storage::new(data);
+                let mut recent = RECENT_STORAGES.lock().unwrap_or_else(|e| e.into_inner());
+                recent.push_back(storage.data.clone());
+                if recent.len() > 8 {
+                    recent.pop_front();
+                }
+                drop(recent);
+                Reply::ok().move_service(Box::new(storage))
+            }
+            c => unknown(ctx, "ILibraryAppletCreator", c),
+        }
+    }
+}
+
+struct LibraryApplet {
+    id: u32,
+    finished: Arc<Event>,
+    out: Arc<Event>,
+    /// Shared with the keyboard's answer, which comes from the window.
+    output: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    started: bool,
+}
+
+impl LibraryApplet {
+    fn new(id: u32) -> Self {
+        LibraryApplet {
+            id,
+            finished: Arc::new(Event::default()),
+            out: Arc::new(Event::default()),
+            output: Arc::new(Mutex::new(VecDeque::new())),
+            started: false,
+        }
+    }
+
+    /// The applet's answer.
+    fn answer(&self) -> Vec<u8> {
+        match self.id {
+            // SwkbdResult: u32 result (0 = OK) and the text in UTF-16.
+            APPLET_SWKBD => keyboard_result(Some(&keyboard_text()), keyboard_config().is_some_and(|c| c[0x3BD] != 0)),
+            // PlayerSelect: u64 result (0 = OK) and the chosen user.
+            APPLET_PLAYER_SELECT => {
+                let mut out = vec![0u8; 0x18];
+                out[8..24].copy_from_slice(&super::sdk::USER_ID);
+                out
+            }
+            APPLET_ERROR => Vec::new(),
+            // ControllerSupportResultInfo: player count (s8), 3 pad bytes,
+            // the chosen controller (npad id: No1) and the result (0 = OK).
+            // The controllers connected on the PC are the players (a game
+            // asking for two or more, as for party play, gets them).
+            APPLET_CONTROLLER => {
+                let n = crate::input::CONNECTED_PLAYERS.load(std::sync::atomic::Ordering::Relaxed).max(1);
+                let mut out = vec![0u8; 0x10];
+                out[0] = n.min(crate::input::MAX_PLAYERS) as u8;
+                out
+            }
+            _ => vec![0u8; 0x10],
+        }
+    }
+}
+
+impl Service for LibraryApplet {
+    fn name(&self) -> &str {
+        "ILibraryAppletAccessor"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        let event = |e: &Arc<Event>| {
+            let mut r = Reply::ok();
+            r.copy.push(Object::Event(e.clone()));
+            r
+        };
+        match req.cmd {
+            // GetAppletStateChangedEvent / IsCompleted
+            0 => event(&self.finished),
+            1 => Reply::ok().u32(self.started as u32),
+            // Start: the keyboard asks the player (the game waits on the
+            // state-changed event meanwhile); the others finish at once.
+            10 => {
+                self.started = true;
+                if self.id == APPLET_SWKBD
+                    && let Some(config) = keyboard_config()
+                {
+                    let prompt = keyboard_prompt(&config);
+                    let utf8 = config[0x3BD] != 0;
+                    let (output, out, finished) = (self.output.clone(), self.out.clone(), self.finished.clone());
+                    ctx.log.push(format!(
+                        "[swrc] applet: software keyboard asks \"{}\" (up to {} characters, starting with \"{}\")",
+                        prompt.header, prompt.max_len, prompt.initial
+                    ));
+                    let reply = Box::new(move |text: Option<String>| {
+                        match &text {
+                            Some(t) => eprintln!("[swrc] applet: software keyboard: the player entered \"{t}\""),
+                            None => eprintln!("[swrc] applet: software keyboard: the player cancelled"),
+                        }
+                        output
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_back(keyboard_result(text.as_deref(), utf8));
+                        out.signal();
+                        finished.signal();
+                    });
+                    if crate::swkbd::ask(prompt, reply).is_ok() {
+                        return Reply::ok();
+                    }
+                }
+                let a = self.answer();
+                if !a.is_empty() {
+                    self.output.lock().unwrap_or_else(|e| e.into_inner()).push_back(a);
+                }
+                if self.id == APPLET_SWKBD {
+                    ctx.log.push(format!("[swrc] applet: software keyboard answers \"{}\"", keyboard_text()));
+                }
+                self.out.signal();
+                self.finished.signal();
+                Reply::ok()
+            }
+            // RequestExit / Terminate / GetResult
+            20 | 25 | 30 => Reply::ok(),
+            // Settings and input the built-in applets do not need.
+            50 | 60 | 100 | 102 | 103 | 150 => Reply::ok(),
+            // PopOutData -> IStorage
+            101 => {
+                let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+                match output.pop_front() {
+                    Some(d) => {
+                        if output.is_empty() {
+                            self.out.clear();
+                        }
+                        Reply::ok().move_service(Box::new(Storage::new(d)))
+                    }
+                    None => Reply::err(am_err(2)),
+                }
+            }
+            // PopInteractiveOutData: nothing
+            104 => Reply::err(am_err(2)),
+            // GetPopOutDataEvent / GetPopInteractiveOutDataEvent
+            105 => event(&self.out),
+            106 => event(&Arc::new(Event::default())),
+            // NeedsToExitProcess
+            110 => Reply::ok().u32(0),
+            // GetLibraryAppletInfo -> (applet id, mode)
+            120 => Reply::ok().u32(self.id).u32(0),
+            c => unknown(ctx, "ILibraryAppletAccessor", c),
+        }
+    }
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+
+    #[test]
+    fn reads_keyboard_settings_and_answers() {
+        let mut c = vec![0u8; 0x3E0];
+        for (i, u) in "Nickname?".encode_utf16().enumerate() {
+            c[0x24 + 2 * i..0x26 + 2 * i].copy_from_slice(&u.to_le_bytes());
+        }
+        c[0x3AC] = 12;
+        c[0x3B0] = 1;
+        // Initial text "Eevee" at 0x10 in the work buffer.
+        c[0x3C0] = 0x10;
+        c[0x3C4] = 5;
+        let mut work = vec![0u8; 0x40];
+        for (i, u) in "Eevee".encode_utf16().enumerate() {
+            work[0x10 + 2 * i..0x12 + 2 * i].copy_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(initial_text(&c, &work), "Eevee");
+        let p = keyboard_prompt(&c);
+        assert_eq!((p.header.as_str(), p.max_len, p.min_len, p.numeric), ("Nickname?", 12, 1, false));
+        let r = keyboard_result(Some("Bé"), false);
+        assert_eq!(&r[..10], &[0, 0, 0, 0, b'B', 0, 0xE9, 0, 0, 0]);
+        assert_eq!(keyboard_result(None, false)[0], 1);
+        assert_eq!(&keyboard_result(Some("Bé"), true)[4..8], &[b'B', 0xC3, 0xA9, 0]);
+    }
+}

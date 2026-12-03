@@ -1,0 +1,1198 @@
+//! The audio renderer's voice engine: what `audren:u`'s RequestUpdate sends
+//! about each voice (state, format, rate, pitch, wave buffers) is kept here,
+//! and every audio frame (5 ms) each playing voice moves through its wave
+//! buffers as the console's renderer would, so the title sees samples played
+//! and buffers consumed. Sound itself is produced by `mix` (decoding and
+//! mixing into the host output) when an output is attached.
+//!
+//! Layouts follow Ryujinx's Audio.Renderer (MIT): VoiceInParameter (0x170),
+//! WaveBufferInternal (0x38), VoiceOutStatus (0x10).
+
+use crate::audio::AudioOut;
+use crate::memory::GuestMemory;
+use std::sync::{Arc, Mutex};
+
+pub const VOICE_IN: usize = 0x170;
+pub const VOICE_OUT: usize = 0x10;
+const WAVE_BUFFER: usize = 0x38;
+const WAVE_BUFFERS_AT: usize = 0x60;
+
+/// PlayState.
+const STARTED: u8 = 0;
+const STOPPED: u8 = 1;
+
+/// SampleFormat.
+pub const PCM16: u8 = 2;
+pub const ADPCM: u8 = 6;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WaveBuffer {
+    pub addr: u64,
+    pub size: u64,
+    pub start: u32,
+    pub end: u32,
+    pub looping: bool,
+    pub end_of_stream: bool,
+    pub loop_count: i32,
+    pub context: u64,
+    pub loop_first: u32,
+    pub loop_last: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Voice {
+    pub in_use: bool,
+    pub play_state: u8,
+    pub format: u8,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub pitch: f32,
+    pub volume: f32,
+    pub mix_id: u32,
+    pub splitter_id: u32,
+    /// The voice's per-channel resources (mix volumes), by id.
+    pub channel_resources: [u32; 6],
+    /// ADPCM coefficients etc. (DataSourceStateAddress / size).
+    pub data_source: (u64, u64),
+    pub buffers: [WaveBuffer; 4],
+    pub valid: [bool; 4],
+    /// Index of the buffer playing now.
+    pub current: usize,
+    /// Position in it, in samples from its start offset, as a fraction for
+    /// pitch/rate conversion.
+    pub offset: f64,
+    /// Loops done of the current buffer.
+    pub loops_done: i32,
+    pub played_samples: u64,
+    pub consumed: u32,
+    pub dropped: bool,
+    /// ADPCM decoder history (two previous samples) per voice.
+    pub history: [i16; 2],
+    /// The sequential decoder: the buffer and sample (from the buffer's
+    /// start) decoded next, and the last sample decoded.
+    pub dec: Option<(usize, u32)>,
+    pub last: f32,
+    /// The ADPCM coefficient table and the address it was read from.
+    pub coefs: (u64, [i16; 16]),
+}
+
+/// Nintendo DSP-ADPCM: 8-byte frames of a header (predictor << 4 | scale)
+/// and 14 4-bit samples.
+const ADPCM_FRAME_SAMPLES: u32 = 14;
+
+impl Voice {
+    /// Decodes up to sample `k` of buffer `i` (from the buffer's start, not
+    /// its start offset) and returns it, in [-1, 1].
+    fn sample(&mut self, mem: &GuestMemory, i: usize, k: u32, channel: usize) -> f32 {
+        let b = self.buffers[i];
+        match self.format {
+            PCM16 => {
+                let ch = self.channels.max(1) as u64;
+                let at = b.addr + (k as u64 * ch + channel as u64) * 2;
+                let mut v = [0u8; 2];
+                if mem.read(at, &mut v).is_err() {
+                    return 0.0;
+                }
+                i16::from_le_bytes(v) as f32 / 32768.0
+            }
+            ADPCM => {
+                // Sequential: restart at the buffer's start (with its context)
+                // when going backwards or to another buffer.
+                let (di, mut dk) = self.dec.unwrap_or((usize::MAX, 0));
+                // The sample decoded last, asked again (a voice slower than
+                // the output asks each sample more than once): no restart.
+                // Restarting decoded from the buffer's start every time,
+                // O(position) per output sample: deep into a long music
+                // buffer the audio clock held its lock for 100+ ms, and the
+                // game's update request (holding the kernel lock) waited.
+                if di == i && dk > 0 && k + 1 == dk {
+                    return self.last;
+                }
+                if di != i || k < dk {
+                    dk = 0;
+                    if b.context != 0 {
+                        let mut c = [0u8; 6];
+                        if mem.read(b.context, &mut c).is_ok() {
+                            self.history = [i16::from_le_bytes([c[2], c[3]]), i16::from_le_bytes([c[4], c[5]])];
+                        }
+                    }
+                }
+                // Coefficients: read once per voice (the data source's table).
+                if self.coefs.0 != self.data_source.0 {
+                    let mut raw = [0u8; 32];
+                    let mut c = [0i16; 16];
+                    if mem.read(self.data_source.0, &mut raw).is_ok() {
+                        for (j, x) in c.iter_mut().enumerate() {
+                            *x = i16::from_le_bytes([raw[2 * j], raw[2 * j + 1]]);
+                        }
+                    }
+                    self.coefs = (self.data_source.0, c);
+                }
+                let coefs = self.coefs.1;
+                let mut frame = [0u8; 8];
+                let mut frame_at = u32::MAX;
+                while dk <= k {
+                    let f = dk / ADPCM_FRAME_SAMPLES;
+                    if f != frame_at {
+                        if mem.read(b.addr + f as u64 * 8, &mut frame).is_err() {
+                            return 0.0;
+                        }
+                        frame_at = f;
+                    }
+                    let n = dk % ADPCM_FRAME_SAMPLES;
+                    let byte = frame[1 + (n / 2) as usize];
+                    let nib = if n.is_multiple_of(2) { byte >> 4 } else { byte & 0xF } as i32;
+                    let nib = if nib >= 8 { nib - 16 } else { nib };
+                    let (pred, scale) = ((frame[0] >> 4) as usize & 7, 1i32 << (frame[0] & 0xF));
+                    let (c1, c2) = (coefs[pred * 2] as i32, coefs[pred * 2 + 1] as i32);
+                    let s = ((nib * scale) << 11) + c1 * self.history[0] as i32 + c2 * self.history[1] as i32 + 1024;
+                    let s = (s >> 11).clamp(-32768, 32767) as i16;
+                    self.history = [s, self.history[0]];
+                    self.last = s as f32 / 32768.0;
+                    dk += 1;
+                }
+                self.dec = Some((i, dk));
+                self.last
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// As `advance`, also adding the voice's samples (each channel times its
+    /// gain, one per output sample, nearest source sample) into `out`
+    /// (interleaved L R).
+    /// Adds `samples` output samples to the mix buffers: `out` holds the
+    /// buffers one after another (`samples` each), and `taps[c]` lists the
+    /// (buffer, volume) pairs channel `c` goes to.
+    pub fn render(&mut self, mem: &GuestMemory, out: &mut [f32], samples: usize, out_rate: u32, taps: &[Vec<(usize, f32)>]) {
+        if !self.in_use || self.play_state != STARTED || self.sample_rate == 0 {
+            return;
+        }
+        let step = self.sample_rate as f64 * self.pitch.max(0.0) as f64 / out_rate as f64;
+        for i in 0..samples {
+            // Past the end of the current buffer: loop or move on.
+            let mut guard = 0;
+            while self.valid[self.current] && self.offset >= self.length(self.current) as f64 && guard < 8 {
+                guard += 1;
+                let b = self.buffers[self.current];
+                if b.looping && (b.loop_count < 0 || self.loops_done < b.loop_count) {
+                    self.loops_done += 1;
+                    self.offset = 0.0;
+                    self.dec = None;
+                } else {
+                    self.finish_current();
+                }
+            }
+            if !self.valid[self.current] {
+                break;
+            }
+            let b = self.buffers[self.current];
+            let k = b.start + self.offset as u32;
+            // ADPCM is one channel per voice; PCM16 interleaves them.
+            let channels = if self.format == PCM16 { taps.len() } else { 1 };
+            for (c, t) in taps.iter().enumerate().take(channels) {
+                if t.is_empty() {
+                    continue;
+                }
+                let s = self.sample(mem, self.current, k, c);
+                for &(b, g) in t {
+                    if let Some(o) = out.get_mut(b * samples + i) {
+                        *o += s * g;
+                    }
+                }
+            }
+            self.offset += step;
+            self.played_samples += 1;
+        }
+    }
+}
+
+impl Voice {
+    /// The sample count of buffer `i` (end - start).
+    fn length(&self, i: usize) -> u32 {
+        let b = &self.buffers[i];
+        b.end.saturating_sub(b.start)
+    }
+
+    /// Retires the current buffer and moves to the next (the ADPCM decoder
+    /// carries its history on into the next buffer).
+    fn finish_current(&mut self) {
+        if let Some((i, _)) = self.dec
+            && i == self.current
+        {
+            self.dec = Some((usize::MAX, 0));
+        }
+        self.valid[self.current] = false;
+        self.consumed = self.consumed.wrapping_add(1);
+        self.current = (self.current + 1) % 4;
+        self.offset = 0.0;
+        self.loops_done = 0;
+    }
+
+    /// Advances by `out_samples` output samples at `out_rate`; calls
+    /// `sample(voice, buffer, index)` for each source sample position used
+    /// (the mixer reads them). Returns false when nothing is queued.
+    pub fn advance(&mut self, out_samples: u32, out_rate: u32, mut on_buffer_start: impl FnMut(&mut Voice)) {
+        if !self.in_use || self.play_state != STARTED || self.sample_rate == 0 {
+            return;
+        }
+        let step = self.sample_rate as f64 * self.pitch.max(0.0) as f64 / out_rate as f64;
+        let mut left = out_samples as f64 * step;
+        // At most a few buffers per frame (a buffer of 0 samples finishes at once).
+        for _ in 0..16 {
+            if left <= 0.0 || !self.valid[self.current] {
+                break;
+            }
+            if self.offset == 0.0 && self.loops_done == 0 {
+                on_buffer_start(self);
+            }
+            let len = self.length(self.current) as f64;
+            let room = (len - self.offset).max(0.0);
+            if left < room {
+                self.offset += left;
+                self.played_samples += left as u64;
+                left = 0.0;
+            } else {
+                self.played_samples += room as u64;
+                left -= room;
+                let b = self.buffers[self.current];
+                if b.looping && (b.loop_count < 0 || self.loops_done < b.loop_count) {
+                    self.loops_done += 1;
+                    self.offset = 0.0;
+                } else {
+                    self.finish_current();
+                }
+            }
+        }
+    }
+
+    /// Stop: every queued buffer counts as consumed and playback restarts
+    /// from the first sample.
+    fn flush_all(&mut self) {
+        for i in 0..4 {
+            if self.valid[i] {
+                self.valid[i] = false;
+                self.consumed = self.consumed.wrapping_add(1);
+            }
+        }
+        self.offset = 0.0;
+        self.loops_done = 0;
+        self.played_samples = 0;
+    }
+}
+
+/// An Aux effect: each audio frame the renderer writes its input mix into a
+/// circular "send" buffer the title reads, and plays what the title wrote
+/// into a "return" buffer. FMOD (Animal Crossing) mixes the whole game this
+/// way, timed by the send buffer. The buffers start with a header the SDK
+/// keeps (nn::audio::ReadAuxBuffer / WriteAuxBuffer): the title's position
+/// at +0x00 (send: read) / +0x04 (return: write), the renderer's at +0x40
+/// (return: read) / +0x44 (send: write); samples are s32, one block of a
+/// frame's samples per channel.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Aux {
+    pub enabled: bool,
+    pub channels: u32,
+    /// The mix the effect is in (EffectInParameter +4), and the buffer of
+    /// that mix each return channel replaces (Output, parameter +0x18): the
+    /// returns go on to the final mix from there, like a voice's samples.
+    pub mix_id: u32,
+    pub input: [u8; 6],
+    pub output: [u8; 6],
+    pub send_info: u64,
+    pub send_storage: u64,
+    pub return_info: u64,
+    pub return_storage: u64,
+    /// Capacity of each buffer, in samples.
+    pub total: u32,
+    /// Samples per channel per audio frame.
+    pub frame: u32,
+}
+
+impl Aux {
+    /// From an Aux EffectInParameter (version 1; parameters from +0x20).
+    pub fn parse(e: &[u8]) -> Aux {
+        Aux {
+            enabled: r8(e, 0x02) != 0,
+            channels: r32(e, 0x50).min(6),
+            mix_id: r32(e, 0x04),
+            input: std::array::from_fn(|i| r8(e, 0x20 + i)),
+            output: std::array::from_fn(|i| r8(e, 0x38 + i)),
+            send_info: r64(e, 0x60),
+            send_storage: r64(e, 0x68),
+            return_info: r64(e, 0x70),
+            return_storage: r64(e, 0x78),
+            total: r32(e, 0x84),
+            frame: r32(e, 0x88),
+        }
+    }
+
+    /// One audio frame (Ryujinx's AuxiliaryBufferCommand): `send` (planar,
+    /// `channels` x `frame` samples) into the send buffer for the title, and
+    /// the title's return samples out if a whole frame is there (else None:
+    /// the outputs are silent this frame).
+    pub fn process(&self, mem: &mut GuestMemory, send: &[i32]) -> Option<Vec<i32>> {
+        if !self.enabled || self.channels == 0 || self.frame == 0 || self.total == 0 || self.send_info == 0 {
+            return None;
+        }
+        let n = self.frame * self.channels;
+        if n > self.total {
+            return None;
+        }
+        // Send: n samples at the renderer's write position.
+        let w = mem.read_u32(self.send_info + 0x44).ok()? % self.total;
+        let mut bytes = vec![0u8; (n as usize) * 4];
+        for (o, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(send) {
+            *o = v.to_le_bytes();
+        }
+        let first = (self.total - w).min(n);
+        mem.write(self.send_storage + w as u64 * 4, &bytes[..first as usize * 4]).ok()?;
+        if first < n {
+            mem.write(self.send_storage, &bytes[first as usize * 4..]).ok()?;
+        }
+        mem.write_u32(self.send_info + 0x44, (w + n) % self.total).ok()?;
+        // Return: a frame, if the title has written one.
+        if self.return_info == 0 || self.return_storage == 0 {
+            return None;
+        }
+        let r = mem.read_u32(self.return_info + 0x40).ok()? % self.total;
+        let cw = mem.read_u32(self.return_info + 0x04).ok()? % self.total;
+        let avail = if cw >= r { cw - r } else { cw + self.total - r };
+        if avail < n {
+            return None;
+        }
+        let first = (self.total - r).min(n);
+        mem.read(self.return_storage + r as u64 * 4, &mut bytes[..first as usize * 4]).ok()?;
+        if first < n {
+            mem.read(self.return_storage, &mut bytes[first as usize * 4..]).ok()?;
+        }
+        mem.write_u32(self.return_info + 0x40, (r + n) % self.total).ok()?;
+        Some(bytes.as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b)).collect())
+    }
+}
+
+/// A mix (MixInParameter, 0x930 bytes): its volume (+0), buffer count (+8),
+/// the volume from each of its buffers to each destination buffer (24x24
+/// floats at +0x24) and where it goes (mix +0x924, splitter +0x928).
+#[derive(Clone)]
+pub struct Mix {
+    pub volume: f32,
+    pub buffers: u32,
+    pub destination: u32,
+    pub destination_splitter: u32,
+    pub matrix: Box<[[f32; 24]; 24]>,
+}
+
+/// A splitter destination (0x70 bytes): a mix and volumes into its buffers.
+#[derive(Clone, Copy)]
+pub struct SplitterDestination {
+    pub mix: u32,
+    pub volumes: [f32; 24],
+}
+
+/// The final mix's id (MixId 0).
+const FINAL_MIX: u32 = 0;
+/// "No mix" / "no splitter": 0x7FFFFFFF in mixes (the final mix's
+/// destination), 0xFFFFFFFF in voices.
+fn unused(id: u32) -> bool {
+    id == 0x7FFF_FFFF || id == 0xFFFF_FFFF
+}
+
+/// Every voice of one renderer, its Aux effects, and where sound goes.
+#[derive(Default)]
+pub struct Engine {
+    pub voices: Vec<Voice>,
+    /// The device sink's final-mix buffer per output channel (empty: unknown).
+    pub sink_map: Vec<u8>,
+    /// Mixes by id.
+    pub mixes: std::collections::HashMap<u32, Mix>,
+    /// Splitters: id -> destination ids; destinations by id.
+    pub splitters: std::collections::HashMap<u32, Vec<u32>>,
+    pub destinations: std::collections::HashMap<u32, SplitterDestination>,
+    /// Voice channel resources: id -> volume into each of 24 mix buffers.
+    pub resources: std::collections::HashMap<u32, [f32; 24]>,
+    pub aux: Vec<Aux>,
+    /// The title's memory (refreshed with each update).
+    pub mem: Option<GuestMemory>,
+    /// The host output, once something is to be heard.
+    pub output: Option<Arc<AudioOut>>,
+    /// Opens the host output when first needed.
+    pub open_output: Option<Box<dyn Fn() -> Arc<AudioOut> + Send>>,
+}
+
+pub type Shared = Arc<Mutex<Engine>>;
+
+fn r8(b: &[u8], o: usize) -> u8 {
+    b.get(o).copied().unwrap_or(0)
+}
+fn r32(b: &[u8], o: usize) -> u32 {
+    b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap())).unwrap_or(0)
+}
+fn r64(b: &[u8], o: usize) -> u64 {
+    b.get(o..o + 8).map(|x| u64::from_le_bytes(x.try_into().unwrap())).unwrap_or(0)
+}
+fn f32_at(b: &[u8], o: usize) -> f32 {
+    f32::from_bits(r32(b, o))
+}
+
+impl Engine {
+    pub fn new(voices: usize) -> Engine {
+        Engine {
+            voices: vec![Voice::default(); voices],
+            ..Default::default()
+        }
+    }
+
+    /// Takes the voice channel resources section (0x70 bytes each: id,
+    /// 24 mix volumes, in use).
+    pub fn update_resources(&mut self, section: &[u8]) {
+        for r in section.as_chunks::<0x70>().0 {
+            if r8(r, 0x64) == 0 {
+                continue;
+            }
+            let mut v = [0f32; 24];
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = f32_at(r, 4 + 4 * i);
+            }
+            self.resources.insert(r32(r, 0), v);
+        }
+    }
+
+    /// Takes the sinks section: the device sink's channel map (final-mix
+    /// buffer per output channel).
+    pub fn update_sinks(&mut self, section: &[u8]) {
+        for sk in section.as_chunks::<0x140>().0 {
+            // Type 1: device sink; in use at +1.
+            if sk[0] != 1 || sk[1] == 0 {
+                continue;
+            }
+            let count = (r32(sk, 0x120) as usize).min(6);
+            let map: Vec<u8> = sk[0x124..0x124 + count].to_vec();
+            if map != self.sink_map {
+                eprintln!("[audren] device sink: {count} channels from final-mix buffers {map:?}, downmix {}", sk[0x12B]);
+                self.sink_map = map;
+            }
+        }
+    }
+
+    /// Takes the mixes section: every mix (MixInParameter, 0x930 bytes), or
+    /// a 0x20-byte header (count at +4) and the changed ones.
+    pub fn update_mixes(&mut self, section: &[u8], all: usize) {
+        const MIX: usize = 0x930;
+        let (list, n) = if section.len() == all * MIX {
+            (section, all)
+        } else if section.len() >= 0x20 && (section.len() - 0x20).is_multiple_of(MIX) {
+            (&section[0x20..], (r32(section, 4) as usize).min((section.len() - 0x20) / MIX))
+        } else {
+            return;
+        };
+        for m in list.as_chunks::<MIX>().0.iter().take(n) {
+            if r8(m, 0x0C) == 0 {
+                continue;
+            }
+            let mut matrix = Box::new([[0f32; 24]; 24]);
+            for (i, row) in matrix.iter_mut().enumerate() {
+                for (j, x) in row.iter_mut().enumerate() {
+                    *x = f32_at(m, 0x24 + 4 * (24 * i + j));
+                }
+            }
+            let id = r32(m, 0x10);
+            self.mixes.insert(
+                id,
+                Mix {
+                    volume: f32_at(m, 0x00),
+                    buffers: r32(m, 0x08).min(24),
+                    destination: r32(m, 0x924),
+                    destination_splitter: r32(m, 0x928),
+                    matrix,
+                },
+            );
+        }
+    }
+
+    /// Takes the splitter section: a header ("SNDH", info count, destination
+    /// count, 0x20 bytes), the infos ("SNDI", id, sample rate, destination
+    /// count, destination ids, 12 more bytes) and the destinations ("SNDD",
+    /// id, 24 volumes at +8, mix id at +0x68, in use; 0x70 bytes).
+    pub fn update_splitters(&mut self, section: &[u8]) {
+        if section.len() < 0x20 || &section[0..4] != b"SNDH" {
+            return;
+        }
+        let (infos, dests) = (r32(section, 4) as usize, r32(section, 8) as usize);
+        let mut at = 0x20;
+        for n in 0..infos {
+            if section.get(at..at + 4) != Some(b"SNDI") {
+                if crate::env_flag!("SWRC_VOICELOG") {
+                    let near: Vec<String> = section[at.saturating_sub(0x20)..(at + 0x30).min(section.len())]
+                        .chunks(4)
+                        .map(|w| format!("{:08x}", u32::from_le_bytes(w.try_into().unwrap_or([0; 4]))))
+                        .collect();
+                    eprintln!("[splitters] info {n}/{infos} at 0x{at:x} of 0x{:x} is no SNDI: {near:?}", section.len());
+                }
+                return;
+            }
+            let (id, count) = (r32(section, at + 4), r32(section, at + 0xC) as usize);
+            let ids: Vec<u32> = (0..count.min(256)).map(|i| r32(section, at + 0x10 + 4 * i)).collect();
+            self.splitters.insert(id, ids);
+            // The next entry: after the ids and 12 more bytes (Animal
+            // Crossing 1.0.0's renderer revision), or right after the ids, or
+            // at the next 16-byte boundary, whichever starts one.
+            let packed = at + 0x10 + 4 * count;
+            let next = |p: usize| matches!(section.get(p..p + 4), Some(b"SNDI") | Some(b"SNDD"));
+            at = [packed + 0xC, packed, packed.next_multiple_of(0x10)]
+                .into_iter()
+                .find(|p| next(*p))
+                .unwrap_or(packed + 0xC);
+        }
+        for _ in 0..dests {
+            if section.get(at..at + 4) != Some(b"SNDD") {
+                return;
+            }
+            let mut volumes = [0f32; 24];
+            for (i, x) in volumes.iter_mut().enumerate() {
+                *x = f32_at(section, at + 8 + 4 * i);
+            }
+            self.destinations.insert(
+                r32(section, at + 4),
+                SplitterDestination {
+                    mix: r32(section, at + 0x68),
+                    volumes,
+                },
+            );
+            at += 0x70;
+        }
+    }
+
+    /// Volumes into the final mix's buffers of `v` (volumes into mix `mix`'s
+    /// buffers), following sub-mixes to the final mix (at most 8 deep). A mix
+    /// goes on through its volume matrix to its destination mix, or through
+    /// its splitter: buffer c to destinations c, c + n, ... (n buffers), each
+    /// with its own volumes into its mix.
+    fn to_final(&self, mix: u32, v: &[f32; 24], depth: u32) -> [f32; 24] {
+        if mix == FINAL_MIX || depth > 8 {
+            return *v;
+        }
+        let Some(m) = self.mixes.get(&mix) else { return *v };
+        let n = (m.buffers as usize).clamp(1, 24);
+        if unused(m.destination) && !unused(m.destination_splitter) {
+            let mut out = [0f32; 24];
+            for (idx, d) in self.splitters.get(&m.destination_splitter).into_iter().flatten().enumerate() {
+                let (c, Some(dest)) = (idx % n, self.destinations.get(d)) else { continue };
+                if v[c] == 0.0 {
+                    continue;
+                }
+                let scaled: [f32; 24] = std::array::from_fn(|j| v[c] * m.volume * dest.volumes[j]);
+                for (o, p) in out.iter_mut().zip(self.to_final(dest.mix, &scaled, depth + 1)) {
+                    *o += p;
+                }
+            }
+            return out;
+        }
+        let mut out = [0f32; 24];
+        for (i, vi) in v.iter().enumerate().take(n) {
+            if *vi == 0.0 {
+                continue;
+            }
+            for (j, o) in out.iter_mut().enumerate() {
+                *o += vi * m.volume * m.matrix[i][j];
+            }
+        }
+        if !unused(m.destination) {
+            self.to_final(m.destination, &out, depth + 1)
+        } else {
+            out
+        }
+    }
+
+    /// Each channel's left and right gain: the voice's volume times that
+    /// channel's volumes (its channel resource, or its splitter destinations
+    /// c, c + n, ...), through mixes to the final mix, folded to stereo (5.1:
+    /// FL FR FC LFE RL RR).
+    /// Final-mix buffer volumes folded to stereo (5.1: FL FR FC LFE RL RR).
+    fn fold(&self, f: [f32; 24]) -> (f32, f32) {
+        let final_buffers = self.mixes.get(&FINAL_MIX).map_or(6, |m| m.buffers);
+        let k = std::f32::consts::FRAC_1_SQRT_2;
+        if final_buffers >= 6 {
+            (f[0] + k * f[2] + k * f[4], f[1] + k * f[2] + k * f[5])
+        } else if final_buffers == 1 {
+            (f[0], f[0])
+        } else {
+            (f[0], f[1])
+        }
+    }
+
+    fn gains(&self, v: &Voice) -> Vec<(f32, f32)> {
+        let vol = v.volume.clamp(0.0, 4.0);
+        let n = (v.channels as usize).clamp(1, 6);
+        let fold = |f: [f32; 24]| {
+            let (l, r) = self.fold(f);
+            (vol * l, vol * r)
+        };
+        (0..n)
+            .map(|c| {
+                if !unused(v.splitter_id) && v.mix_id != FINAL_MIX {
+                    let mut f = [0f32; 24];
+                    for (idx, d) in self.splitters.get(&v.splitter_id).into_iter().flatten().enumerate() {
+                        if idx % n == c
+                            && let Some(dest) = self.destinations.get(d)
+                        {
+                            for (o, p) in f.iter_mut().zip(self.to_final(dest.mix, &dest.volumes, 0)) {
+                                *o += p;
+                            }
+                        }
+                    }
+                    fold(f)
+                } else if let Some(m) = self.resources.get(&v.channel_resources[c]) {
+                    fold(self.to_final(v.mix_id, m, 0))
+                } else {
+                    (vol * 0.7, vol * 0.7)
+                }
+            })
+            .collect()
+    }
+
+    /// Takes the effects section (`each` bytes per effect): Aux effects
+    /// (type 2) are kept for the frame clock.
+    pub fn update_effects(&mut self, section: &[u8], each: usize) {
+        let aux: Vec<Aux> = section.chunks_exact(each).filter(|e| r8(e, 0) == 2).map(Aux::parse).collect();
+        if aux != self.aux {
+            for a in &aux {
+                eprintln!("[audren] aux effect: {a:x?}");
+            }
+            let types: Vec<u8> = section.chunks_exact(each).map(|e| r8(e, 0)).filter(|t| *t != 0).collect();
+            eprintln!("[audren] effect types in use: {types:?}");
+        }
+        self.aux = aux;
+    }
+
+    /// Takes the voices section of an update (`count` VoiceInParameters).
+    pub fn update_voices(&mut self, section: &[u8]) {
+        for (i, p) in section.as_chunks::<VOICE_IN>().0.iter().enumerate() {
+            let Some(v) = self.voices.get_mut(i) else { break };
+            let is_new = r8(p, 0x08) != 0;
+            let in_use = r8(p, 0x09) != 0;
+            if is_new {
+                *v = Voice::default();
+                v.current = r32(p, 0x40) as usize % 4;
+            }
+            v.in_use = in_use;
+            if !in_use {
+                continue;
+            }
+            let state = r8(p, 0x0A);
+            if state == STOPPED && v.play_state != STOPPED {
+                v.flush_all();
+            }
+            v.play_state = state;
+            v.format = r8(p, 0x0B);
+            v.sample_rate = r32(p, 0x0C);
+            v.channels = r32(p, 0x18).clamp(1, 6);
+            v.pitch = f32_at(p, 0x1C);
+            v.volume = f32_at(p, 0x20);
+            v.data_source = (r64(p, 0x48), r64(p, 0x50));
+            v.mix_id = r32(p, 0x58);
+            v.splitter_id = r32(p, 0x5C);
+            for (c, id) in v.channel_resources.iter_mut().enumerate() {
+                *id = r32(p, 0x140 + 4 * c);
+            }
+            // SWRC_VOICELOG: each distinct voice kind once (format, channels,
+            // mix, splitter, state).
+            if crate::env_flag!("SWRC_VOICELOG") {
+                type Kind = (u8, u32, u32, u32, u8);
+                static SEEN: std::sync::Mutex<Vec<Kind>> = std::sync::Mutex::new(Vec::new());
+                let k = (v.format, v.channels, v.mix_id, v.splitter_id, state);
+                let mut seen = SEEN.lock().unwrap();
+                if !seen.contains(&k) {
+                    seen.push(k);
+                    eprintln!(
+                        "[voicekind] #{i}: format {} x{} mix {} splitter {} state {state} rate {}",
+                        k.0, k.1, k.2 as i32, k.3 as i32, v.sample_rate
+                    );
+                }
+            }
+            // New wave buffers: the title clears "sent to server" on a slot it
+            // has just filled.
+            for s in 0..4 {
+                let w = &p[WAVE_BUFFERS_AT + s * WAVE_BUFFER..WAVE_BUFFERS_AT + (s + 1) * WAVE_BUFFER];
+                let sent = r8(w, 0x1A) != 0;
+                if !sent {
+                    v.buffers[s] = WaveBuffer {
+                        addr: r64(w, 0x00),
+                        size: r64(w, 0x08),
+                        start: r32(w, 0x10),
+                        end: r32(w, 0x14),
+                        looping: r8(w, 0x18) != 0,
+                        end_of_stream: r8(w, 0x19) != 0,
+                        loop_count: r32(w, 0x1C) as i32,
+                        context: r64(w, 0x20),
+                        loop_first: r32(w, 0x30),
+                        loop_last: r32(w, 0x34),
+                    };
+                    v.valid[s] = v.buffers[s].addr != 0 || v.buffers[s].end > v.buffers[s].start;
+                }
+            }
+            // FlushWaveBufferCount: drop that many queued buffers.
+            for _ in 0..r8(p, 0x159) {
+                if v.valid[v.current] {
+                    v.finish_current();
+                }
+            }
+            if r8(p, 0x158) != 0 {
+                v.dropped = false;
+            }
+        }
+    }
+
+    /// SWRC_VOICELOG: the voices in use, once a second (debugging).
+    pub fn log_voices(&self) {
+        let used: Vec<String> = self
+            .voices
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.in_use)
+            .map(|(i, v)| {
+                let g: Vec<String> = self.gains(v).iter().map(|(l, r)| format!("({l:.2}, {r:.2})")).collect();
+                let res: Vec<String> = v.channel_resources[..v.channels.clamp(1, 6) as usize]
+                    .iter()
+                    .map(|id| self.resources.get(id).map_or("-".into(), |m| format!("{:.2?}", &m[..6])))
+                    .collect();
+                format!(
+                    "#{i} state {} fmt {} {} Hz x{} pitch {:.2} vol {:.2} mix {} splitter {} gains {} res {:?} bufs {:?} played {} consumed {}",
+                    v.play_state,
+                    v.format,
+                    v.sample_rate,
+                    v.channels,
+                    v.pitch,
+                    v.volume,
+                    v.mix_id,
+                    v.splitter_id,
+                    g.join(" "),
+                    res,
+                    v.valid,
+                    v.played_samples,
+                    v.consumed
+                )
+            })
+            .collect();
+        eprintln!("[voices] {} in use: {}", used.len(), used.join("; "));
+        let mut sp: Vec<_> = self.splitters.iter().map(|(k, v)| format!("{k}:{v:?}")).collect();
+        sp.sort();
+        eprintln!("[splitters] {} infos {sp:?}, {} destinations", self.splitters.len(), self.destinations.len());
+        for (id, m) in &self.mixes {
+            let nz: Vec<String> = (0..24)
+                .flat_map(|i| (0..24).map(move |j| (i, j)))
+                .filter(|&(i, j)| m.matrix[i][j] != 0.0)
+                .map(|(i, j)| format!("{i}>{j} {:.2}", m.matrix[i][j]))
+                .collect();
+            let dests: Vec<String> = self
+                .splitters
+                .get(&m.destination_splitter)
+                .into_iter()
+                .flatten()
+                .map(|d| match self.destinations.get(d) {
+                    Some(x) => format!("{d}->mix {} {:.2?}", x.mix, &x.volumes[..6]),
+                    None => format!("{d}->?"),
+                })
+                .collect();
+            eprintln!(
+                "[mixes] {id}: vol {:.2} buffers {} dest {} splitter {} {dests:?} matrix {nz:?}",
+                m.volume, m.buffers, m.destination, m.destination_splitter
+            );
+        }
+    }
+
+    /// The VoiceOutStatus of every voice.
+    pub fn voice_status(&self, out: &mut [u8]) {
+        for (i, o) in out.as_chunks_mut::<VOICE_OUT>().0.iter_mut().enumerate() {
+            let Some(v) = self.voices.get(i) else { break };
+            o[0..8].copy_from_slice(&v.played_samples.to_le_bytes());
+            o[8..12].copy_from_slice(&v.consumed.to_le_bytes());
+            o[12] = v.dropped as u8;
+        }
+    }
+
+    /// Where each channel of `v` goes: (mix buffer, volume) pairs, given
+    /// each mix's first buffer in `offsets` (its channel resource's volumes
+    /// into its mix, or its splitter destinations c, c + n, ...).
+    fn taps(&self, v: &Voice, offsets: &std::collections::HashMap<u32, usize>) -> Vec<Vec<(usize, f32)>> {
+        let vol = v.volume.clamp(0.0, 4.0);
+        let n = (v.channels as usize).clamp(1, 6);
+        let into = |mix: u32, vols: &[f32; 24], out: &mut Vec<(usize, f32)>| {
+            let Some(&base) = offsets.get(&mix) else { return };
+            for (b, x) in vols.iter().enumerate().take(self.buffer_count(mix)) {
+                if *x != 0.0 {
+                    out.push((base + b, vol * x));
+                }
+            }
+        };
+        (0..n)
+            .map(|c| {
+                let mut t = Vec::new();
+                if !unused(v.splitter_id) && v.mix_id != FINAL_MIX {
+                    for (idx, d) in self.splitters.get(&v.splitter_id).into_iter().flatten().enumerate() {
+                        if idx % n == c
+                            && let Some(dest) = self.destinations.get(d)
+                        {
+                            into(dest.mix, &dest.volumes, &mut t);
+                        }
+                    }
+                } else if let Some(m) = self.resources.get(&v.channel_resources[c]) {
+                    into(v.mix_id, m, &mut t);
+                }
+                t
+            })
+            .collect()
+    }
+
+    fn buffer_count(&self, mix: u32) -> usize {
+        self.mixes
+            .get(&mix)
+            .map_or(if mix == FINAL_MIX { 6 } else { 0 }, |m| (m.buffers as usize).min(24))
+    }
+
+    /// How many mixes lie between `mix` and the final mix (sub-mixes run
+    /// farthest first, as on the console).
+    fn distance(&self, mix: u32, depth: u32) -> u32 {
+        if mix == FINAL_MIX || depth > 8 {
+            return 0;
+        }
+        let Some(m) = self.mixes.get(&mix) else { return 0 };
+        let next: Vec<u32> = if !unused(m.destination) {
+            vec![m.destination]
+        } else {
+            self.splitters
+                .get(&m.destination_splitter)
+                .into_iter()
+                .flatten()
+                .filter_map(|d| self.destinations.get(d).map(|x| x.mix))
+                .collect()
+        };
+        1 + next.iter().map(|&x| self.distance(x, depth + 1)).max().unwrap_or(0)
+    }
+
+    /// One audio frame of `samples` output samples at `rate`, as the
+    /// console's renderer runs it (Ryujinx's CommandGenerator): voices into
+    /// their mixes' buffers; each sub-mix, farthest from the final mix
+    /// first, runs its Aux effects (its buffers go to the title, which
+    /// returns them processed: FMOD pans and mixes this way) and then adds
+    /// its buffers into its destinations (volume matrix, or splitter:
+    /// destination d takes buffer d % n); the final mix runs its effects and
+    /// its volume, and the device sink's channels are folded to stereo.
+    pub fn tick(&mut self, samples: u32, rate: u32) {
+        let Some(mut mem) = self.mem.take() else {
+            for v in &mut self.voices {
+                v.advance(samples, rate, |_| {});
+            }
+            return;
+        };
+        let samples = samples as usize;
+        // Every mix's buffers, one after another (the final mix's first).
+        let mut ids: Vec<u32> = self.mixes.keys().copied().filter(|&m| m != FINAL_MIX).collect();
+        ids.sort_by_key(|&m| (std::cmp::Reverse(self.distance(m, 0)), m));
+        let mut offsets = std::collections::HashMap::new();
+        let mut total = 0;
+        for m in std::iter::once(FINAL_MIX).chain(ids.iter().copied()) {
+            offsets.insert(m, total);
+            total += self.buffer_count(m);
+        }
+        let mut buf = vec![0f32; total * samples];
+        let taps: Vec<Vec<Vec<(usize, f32)>>> = self.voices.iter().map(|v| self.taps(v, &offsets)).collect();
+        for (v, t) in self.voices.iter_mut().zip(taps) {
+            v.render(&mem, &mut buf, samples, rate, &t);
+        }
+        // SWRC_AUDIO_ONLY=voices: Aux effects pass their input through (the
+        // title's processing left out; debugging).
+        let bypass = crate::envs::var("SWRC_AUDIO_ONLY") == Some("voices");
+        for m in ids.iter().copied().chain(std::iter::once(FINAL_MIX)) {
+            let base = offsets[&m];
+            for a in self.aux.iter().filter(|a| a.mix_id == m) {
+                let c = a.channels as usize;
+                if !a.enabled || bypass {
+                    for k in 0..c {
+                        let (i, o) = (base + a.input[k] as usize, base + a.output[k] as usize);
+                        if i != o && i < total && o < total {
+                            buf.copy_within(i * samples..(i + 1) * samples, o * samples);
+                        }
+                    }
+                    continue;
+                }
+                let f = a.frame as usize;
+                let mut send = vec![0i32; c * f];
+                for k in 0..c {
+                    let i = base + a.input[k] as usize;
+                    for (s, x) in send[k * f..(k + 1) * f].iter_mut().zip(buf.get(i * samples..).unwrap_or(&[])) {
+                        *s = (x * 32767.0) as i32;
+                    }
+                }
+                let ret = a.process(&mut mem, &send);
+                for k in 0..c {
+                    let o = base + a.output[k] as usize;
+                    let Some(out) = buf.get_mut(o * samples..(o + 1) * samples) else { continue };
+                    match &ret {
+                        Some(r) => {
+                            for (x, y) in out.iter_mut().zip(&r[k * f..(k + 1) * f]) {
+                                *x = *y as f32 / 32767.0;
+                            }
+                        }
+                        None => out.fill(0.0),
+                    }
+                }
+            }
+            if m == FINAL_MIX {
+                break;
+            }
+            // On to the destinations.
+            let Some(mix) = self.mixes.get(&m) else { continue };
+            let n = self.buffer_count(m).max(1);
+            let mut add = |from: usize, to_mix: u32, to_buf: usize, vol: f32| {
+                let Some(&tb) = offsets.get(&to_mix) else { return };
+                let (src, dst) = (base + from, tb + to_buf);
+                if vol == 0.0 || src == dst || dst >= total || src >= total {
+                    return;
+                }
+                for k in 0..samples {
+                    buf[dst * samples + k] += buf[src * samples + k] * vol;
+                }
+            };
+            if !unused(mix.destination) {
+                for i in 0..n {
+                    for j in 0..self.buffer_count(mix.destination) {
+                        add(i, mix.destination, j, mix.volume * mix.matrix[i][j]);
+                    }
+                }
+            } else if !unused(mix.destination_splitter) {
+                for (idx, d) in self.splitters.get(&mix.destination_splitter).into_iter().flatten().enumerate() {
+                    let Some(dest) = self.destinations.get(d) else { continue };
+                    for j in 0..self.buffer_count(dest.mix) {
+                        add(idx % n, dest.mix, j, mix.volume * dest.volumes[j]);
+                    }
+                }
+            }
+        }
+        self.mem = Some(mem);
+        // The final mix's volume; the sink's channels folded to stereo
+        // (5.1: FL FR FC LFE RL RR).
+        let fvol = self.mixes.get(&FINAL_MIX).map_or(1.0, |m| m.volume);
+        let fin = self.buffer_count(FINAL_MIX);
+        let at = |c: usize, k: usize| -> f32 {
+            let b = self.sink_map.get(c).map_or(c, |&b| b as usize);
+            if b < fin { buf[b * samples + k] * fvol } else { 0.0 }
+        };
+        let six = self.sink_map.len().max(fin) >= 6;
+        let kq = std::f32::consts::FRAC_1_SQRT_2;
+        let mut frame = Vec::with_capacity(samples * 2);
+        for k in 0..samples {
+            let (l, r) = if six {
+                (at(0, k) + kq * at(2, k) + kq * at(4, k), at(1, k) + kq * at(2, k) + kq * at(5, k))
+            } else if fin == 1 {
+                (at(0, k), at(0, k))
+            } else {
+                (at(0, k), at(1, k))
+            };
+            frame.push((l * 32767.0).clamp(-32768.0, 32767.0) as i16);
+            frame.push((r * 32767.0).clamp(-32768.0, 32767.0) as i16);
+        }
+        if self.output.is_none() && frame.iter().all(|x| *x == 0) {
+            return;
+        }
+        if self.output.is_none()
+            && let Some(open) = &self.open_output
+        {
+            self.output = Some(open());
+        }
+        if let Some(out) = &self.output {
+            // Keep at most ~60 ms queued (the clock and the device drift).
+            let _ = out.take_released(usize::MAX);
+            if out.queued() < 12 {
+                out.append(0, frame);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn voice_in(is_new: bool, state: u8, rate: u32, buffers: &[(u32, bool)]) -> Vec<u8> {
+        let mut p = vec![0u8; VOICE_IN];
+        p[0x08] = is_new as u8;
+        p[0x09] = 1;
+        p[0x0A] = state;
+        p[0x0B] = PCM16;
+        p[0x0C..0x10].copy_from_slice(&rate.to_le_bytes());
+        p[0x18..0x1C].copy_from_slice(&2u32.to_le_bytes());
+        p[0x1C..0x20].copy_from_slice(&1.0f32.to_bits().to_le_bytes());
+        for (s, (len, sent)) in buffers.iter().enumerate() {
+            let w = WAVE_BUFFERS_AT + s * WAVE_BUFFER;
+            p[w..w + 8].copy_from_slice(&0x1000u64.to_le_bytes());
+            p[w + 0x14..w + 0x18].copy_from_slice(&len.to_le_bytes());
+            p[w + 0x1A] = *sent as u8;
+        }
+        p
+    }
+
+    #[test]
+    fn buffers_are_played_and_consumed() {
+        let mut e = Engine::new(1);
+        // Two buffers of 480 samples at 48 kHz: four 5 ms frames finish both.
+        e.update_voices(&voice_in(true, STARTED, 48000, &[(480, false), (480, false)]));
+        e.tick(240, 48000);
+        let mut out = vec![0u8; VOICE_OUT];
+        e.voice_status(&mut out);
+        assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 240);
+        assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 0);
+        // Sent now: the next update doesn't queue them again.
+        e.update_voices(&voice_in(false, STARTED, 48000, &[(480, true), (480, true)]));
+        for _ in 0..3 {
+            e.tick(240, 48000);
+        }
+        e.voice_status(&mut out);
+        assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 2);
+        assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 960);
+        // Nothing queued: no progress.
+        e.tick(240, 48000);
+        e.voice_status(&mut out);
+        assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 960);
+    }
+
+    #[test]
+    fn decodes_adpcm_and_carries_history() {
+        use crate::memory::{perm, state};
+        let mut m = GuestMemory::new().unwrap();
+        m.map(0x10_0000, 0x4000, state::HEAP, perm::RW).unwrap();
+        // Coefficients: predictor 1 is (2048, 0): s = nib * scale + hist1.
+        let mut coefs = [0u8; 32];
+        coefs[4..6].copy_from_slice(&2048i16.to_le_bytes());
+        m.write(0x10_0000, &coefs).unwrap();
+        // One frame: predictor 1, scale 2^0, samples +1, +1, -1, ...
+        let mut frame = [0u8; 8];
+        frame[0] = 0x10;
+        frame[1] = 0x11;
+        frame[2] = 0xF0;
+        m.write(0x10_1000, &frame).unwrap();
+        let mut v = Voice {
+            in_use: true,
+            format: ADPCM,
+            sample_rate: 48000,
+            channels: 1,
+            pitch: 1.0,
+            volume: 1.0,
+            data_source: (0x10_0000, 32),
+            ..Default::default()
+        };
+        v.buffers[0] = WaveBuffer {
+            addr: 0x10_1000,
+            size: 8,
+            end: 14,
+            ..Default::default()
+        };
+        v.valid[0] = true;
+        let got: Vec<i32> = (0..4).map(|k| (v.sample(&m, 0, k, 0) * 32768.0).round() as i32).collect();
+        // 1, 1+1, 2-1, 1+0: the history carries each sample into the next.
+        assert_eq!(got, [1, 2, 1, 1]);
+        // Going back restarts from the buffer's start.
+        assert_eq!((v.sample(&m, 0, 0, 0) * 32768.0).round() as i32, 2);
+    }
+
+    #[test]
+    fn aux_exchanges_a_frame() {
+        use crate::memory::{perm, state};
+        let mut m = GuestMemory::new().unwrap();
+        m.map(0x20_0000, 0x10000, state::HEAP, perm::RW).unwrap();
+        let a = Aux {
+            enabled: true,
+            channels: 2,
+            mix_id: 0,
+            input: [0, 1, 0, 0, 0, 0],
+            output: [0, 1, 0, 0, 0, 0],
+            send_info: 0x20_0000,
+            send_storage: 0x20_0080,
+            return_info: 0x20_8000,
+            return_storage: 0x20_8080,
+            total: 960,
+            frame: 240,
+        };
+        // Nothing returned yet: the samples are sent, the send position
+        // moves, no frame comes back.
+        let send: Vec<i32> = (0..480).collect();
+        assert!(a.process(&mut m, &send).is_none());
+        assert_eq!(m.read_u32(0x20_0044).unwrap(), 480);
+        assert_eq!(m.read_u32(0x20_0080 + 7 * 4).unwrap(), 7);
+        // The title writes one frame (planar): left all 100, right all -100.
+        for i in 0..480u64 {
+            let v: i32 = if i < 240 { 100 } else { -100 };
+            m.write(0x20_8080 + i * 4, &v.to_le_bytes()).unwrap();
+        }
+        m.write_u32(0x20_8004, 480).unwrap();
+        let planar = a.process(&mut m, &send).unwrap();
+        assert_eq!(m.read_u32(0x20_8040).unwrap(), 480);
+        assert_eq!((planar[0], planar[240]), (100, -100));
+    }
+
+    /// A mono mix whose Aux effect (the title's panner) returns the sound
+    /// on both channels of a stereo mix: what comes out follows the return,
+    /// not the left-only buffer the voice was mixed into.
+    #[test]
+    fn aux_returns_replace_their_mix_buffers() {
+        use crate::memory::{perm, state};
+        let mut m = GuestMemory::new().unwrap();
+        m.map(0x20_0000, 0x10000, state::HEAP, perm::RW).unwrap();
+        let mut e = Engine::new(0);
+        let mix = |buffers: u32, destination: u32, matrix: &[(usize, usize)]| {
+            let mut x = Box::new([[0f32; 24]; 24]);
+            for &(i, j) in matrix {
+                x[i][j] = 1.0;
+            }
+            Mix {
+                volume: 1.0,
+                buffers,
+                destination,
+                destination_splitter: 0xFFFF_FFFF,
+                matrix: x,
+            }
+        };
+        e.mixes.insert(FINAL_MIX, mix(2, 0x7FFF_FFFF, &[]));
+        e.mixes.insert(1, mix(2, FINAL_MIX, &[(0, 0), (1, 1)]));
+        e.aux.push(Aux {
+            enabled: true,
+            channels: 2,
+            mix_id: 1,
+            input: [0, 1, 0, 0, 0, 0],
+            output: [0, 1, 0, 0, 0, 0],
+            send_info: 0x20_0000,
+            send_storage: 0x20_0080,
+            return_info: 0x20_8000,
+            return_storage: 0x20_8080,
+            total: 960,
+            frame: 240,
+        });
+        // The title's return: 1000 on both channels.
+        for i in 0..480u64 {
+            m.write(0x20_8080 + i * 4, &1000i32.to_le_bytes()).unwrap();
+        }
+        m.write_u32(0x20_8004, 480).unwrap();
+        e.mem = Some(m);
+        let out = crate::audio::AudioOut::open(crate::audio::Sink::Capture);
+        out.started.store(true, std::sync::atomic::Ordering::Relaxed);
+        e.output = Some(out.clone());
+        e.tick(240, 48000);
+        let mut st = vec![0i16; 4];
+        out.render(&mut st);
+        assert_eq!((st[0], st[1]), (1000, 1000));
+    }
+
+    #[test]
+    fn half_rate_plays_half_as_fast_and_stop_flushes() {
+        let mut e = Engine::new(1);
+        e.update_voices(&voice_in(true, STARTED, 24000, &[(240, false), (240, false)]));
+        e.tick(240, 48000);
+        let mut out = vec![0u8; VOICE_OUT];
+        e.voice_status(&mut out);
+        assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 120);
+        e.update_voices(&voice_in(false, STOPPED, 24000, &[(240, true), (240, true)]));
+        e.voice_status(&mut out);
+        assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 2);
+        assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 0);
+    }
+}

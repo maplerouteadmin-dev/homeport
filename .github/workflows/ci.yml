@@ -1,0 +1,63 @@
+# Build, test and lint on Windows and Linux. The homebrew end-to-end tests
+# skip themselves when devkitPro isn't there; the shader translator (.NET)
+# isn't built here.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q build-essential clang pkg-config libudev-dev libasound2-dev
+
+      - name: Rust (rust-toolchain.toml)
+        run: rustup show
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --no-deps -- -D warnings
+
+      - name: Build
+        run: cargo build --workspace --release
+
+      - name: Test
+        run: cargo test --workspace --release
+
+      - name: Keep the release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: homeport-${{ runner.os }}
+          path: |
+            target/release/swrc
+            target/release/swrc.exe
+            target/release/swrc-gui
+            target/release/swrc-gui.exe
+          if-no-files-found: ignore

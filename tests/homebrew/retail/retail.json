@@ -1,0 +1,30 @@
+{
+	"name": "retail",
+	"program_id": "0x0100000000534c00",
+	"program_id_range_min": "0x0100000000534c00",
+	"program_id_range_max": "0x0100000000534c00",
+	"version": 0,
+	"system_resource_size": "0x0",
+	"signature_key_generation": 0,
+	"main_thread_stack_size": "0x00040000",
+	"main_thread_priority": 44,
+	"default_cpu_id": 0,
+	"process_category": 0,
+	"is_retail": true,
+	"pool_partition": 0,
+	"is_64_bit": true,
+	"address_space_type": 2,
+	"filesystem_access": {
+		"permissions": "0xffffffffffffffff"
+	},
+	"service_access": ["*"],
+	"kernel_capabilities": [{
+		"type": "kernel_flags",
+		"value": {
+			"highest_thread_priority": 59,
+			"lowest_thread_priority": 28,
+			"lowest_cpu_id": 0,
+			"highest_cpu_id": 2
+		}
+	}]
+}

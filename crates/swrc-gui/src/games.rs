@@ -1,0 +1,795 @@
+//! Converted games: what a prepared game folder holds, starting a game
+//! without a console window, the console fonts, and desktop shortcuts.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The games Homeport supports (title id, name): always in the list, grey
+/// until they're set up here.
+pub const SUPPORTED: &[(&str, &str)] = &[("01008db008c2c000", "Pokémon Shield"), ("01006f8002326000", "Animal Crossing: New Horizons")];
+
+/// What has been tested for a game beyond its base game: the update (its
+/// version number and the version players see) and DLC played with it.
+/// The base game on its own is always a tested setup; so is the update with
+/// every DLC listed here, together.
+pub struct Tested {
+    pub title_id: u64,
+    pub update: Option<(u32, &'static str)>,
+    pub dlc: &'static [(u64, &'static str)],
+}
+
+pub const TESTED: &[Tested] = &[
+    Tested {
+        title_id: 0x01008db008c2c000,
+        update: Some((458752, "1.3.2")),
+        dlc: &[(0x01008db008c2d001, "The Isle of Armor"), (0x01008db008c2d002, "The Crown Tundra")],
+    },
+    Tested {
+        title_id: 0x01006f8002326000,
+        update: None,
+        dlc: &[],
+    },
+];
+
+/// What Homeport says beside the Updates and DLC list for `game`: the
+/// tested setups, and what's missing from the chosen one. `update` is None
+/// with no update chosen, Some(version) with one (None when its version
+/// can't be read); `dlc` the chosen DLC's title IDs. The bool is whether the
+/// choice is a tested setup.
+pub fn tested_note(game: u64, update: Option<Option<u32>>, dlc: &[u64]) -> Option<(String, bool)> {
+    let t = TESTED.iter().find(|t| t.title_id == game)?;
+    let full = |t: &Tested| {
+        let mut parts: Vec<String> = t.update.iter().map(|(_, v)| format!("update {v}")).collect();
+        parts.extend(t.dlc.iter().map(|(_, n)| n.to_string()));
+        match parts.len() {
+            0 => String::new(),
+            1 => parts.remove(0),
+            n => format!("{} and {}", parts[..n - 1].join(", "), parts[n - 1]),
+        }
+    };
+    if update.is_none() && dlc.is_empty() {
+        return Some(if t.update.is_none() && t.dlc.is_empty() {
+            ("Tested: the base game on its own. Its updates and DLC haven't been tested yet.".into(), true)
+        } else {
+            (
+                format!(
+                    "Tested: the base game on its own, or with {}. To play with them, add those files with Add….",
+                    full(t)
+                ),
+                true,
+            )
+        });
+    }
+    if t.update.is_none() && t.dlc.is_empty() {
+        return Some(("Only the base game on its own has been tested; its updates and DLC may not work.".into(), false));
+    }
+    let mut missing = Vec::new();
+    let mut notes = Vec::new();
+    if let Some((want, shown)) = t.update {
+        match update {
+            None => missing.push(format!("update {shown}")),
+            Some(Some(v)) if v < want => missing.push(format!("update {shown} (yours is older)")),
+            Some(Some(v)) if v > want => notes.push(format!("Your update is newer than the tested {shown}.")),
+            _ => {}
+        }
+    }
+    missing.extend(t.dlc.iter().filter(|(id, _)| !dlc.contains(id)).map(|(_, n)| n.to_string()));
+    if missing.is_empty() {
+        let mut s = format!("Tested setup: {}.", full(t));
+        for n in notes {
+            s = format!("{s} {n}");
+        }
+        return Some((s, true));
+    }
+    Some((format!("Tested with {} together. Missing: {}.", full(t), missing.join(", ")), false))
+}
+
+/// Games that keep their save in device save data (one save for the
+/// console, not per user): Animal Crossing: New Horizons.
+pub const DEVICE_SAVE: &[&str] = &["01006f8002326000"];
+
+/// The folder (under `save/<title id>/`) a game's save lives in: `device`
+/// for device-save games, else the user's (`user_<id>`).
+pub fn save_kind(title_id: &str, user: &str) -> String {
+    if DEVICE_SAVE.contains(&title_id.to_ascii_lowercase().as_str()) {
+        "device".to_string()
+    } else {
+        format!("user_{user}")
+    }
+}
+
+/// Deletes a game's build (recomp/, the unpacked RomFS and ExeFS, the
+/// image): its saves, pictures, settings and caches stay. Says how much.
+pub fn delete_build(folder: &Path) -> Result<String, String> {
+    fn size(p: &Path) -> u64 {
+        std::fs::read_dir(p)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| {
+                if e.path().is_dir() {
+                    size(&e.path())
+                } else {
+                    e.metadata().map(|m| m.len()).unwrap_or(0)
+                }
+            })
+            .sum()
+    }
+    let mut freed = 0;
+    for part in ["recomp", "romfs", "exefs"] {
+        let p = folder.join(part);
+        if p.is_dir() {
+            freed += size(&p);
+            std::fs::remove_dir_all(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+    }
+    let image = folder.join("romfs.bin");
+    if image.is_file() {
+        freed += image.metadata().map(|m| m.len()).unwrap_or(0);
+        std::fs::remove_file(&image).map_err(|e| e.to_string())?;
+    }
+    Ok(format!("{:.1} GB freed", freed as f64 / 1e9))
+}
+
+/// homeport_game.json in a game's folder: which files it was made from.
+pub struct GameFile {
+    pub nsp: String,
+    pub update: String,
+}
+
+impl GameFile {
+    const NAME: &'static str = "homeport_game.json";
+
+    pub fn read(folder: &Path) -> Option<GameFile> {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(folder.join(Self::NAME)).ok()?).ok()?;
+        let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
+        Some(GameFile {
+            nsp: get("nsp"),
+            update: get("update"),
+        })
+    }
+}
+
+/// One save slot: its own copy of the game's save folder.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slot {
+    pub id: String,
+    pub name: String,
+    /// The save folder, relative to the game's folder ("save" for the
+    /// first one, so saves made before slots existed are kept).
+    pub dir: String,
+    pub created: u64,
+    pub last_played: u64,
+    pub play_secs: u64,
+    /// The same save on every machine (save sync), and where it was last
+    /// played.
+    pub uid: String,
+    pub device: String,
+    /// `last_played` when this save last matched the other computers' copy
+    /// (0: not known). Played here since and there too: both are kept.
+    pub synced: u64,
+    /// When the game last saved into it (recorded by the game window).
+    pub saved_at: u64,
+}
+
+/// A new save's shared id: 16 hex digits from the time, the process and
+/// a counter.
+pub fn new_uid() -> String {
+    use std::hash::{Hash, Hasher};
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+        .hash(&mut h);
+    std::process::id().hash(&mut h);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed).hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+/// The game's title id (from meta.json, written when it was prepared).
+pub fn title_id(folder: &Path) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(folder.join("meta.json")).ok()?).ok()?;
+    let tid = v.get("title_id")?.as_str()?.to_ascii_lowercase();
+    (tid.len() == 16 && tid.chars().all(|c| c.is_ascii_hexdigit())).then_some(tid)
+}
+
+/// A game's save slots (saves.json in its folder) and the one last used.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slots {
+    pub slots: Vec<Slot>,
+    pub current: String,
+    /// Shared ids of saves removed (here or on a linked computer): they're
+    /// removed everywhere and never brought back by sync.
+    pub removed: Vec<String>,
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl Slots {
+    const NAME: &'static str = "saves.json";
+
+    /// The slots of the game in `folder` (a "Main save" using save/ when
+    /// there are none yet).
+    pub fn load(folder: &Path) -> Slots {
+        let parsed = std::fs::read_to_string(folder.join(Self::NAME))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+        let mut slots = Vec::new();
+        let mut current = String::new();
+        let mut removed = Vec::new();
+        if let Some(v) = parsed {
+            current = v.get("current").and_then(|x| x.as_str()).unwrap_or_default().to_owned();
+            removed = v
+                .get("removed")
+                .and_then(|x| x.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|u| u.as_str().map(str::to_owned))
+                .collect();
+            for s in v.get("slots").and_then(|x| x.as_array()).into_iter().flatten() {
+                let text = |k: &str| s.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
+                let num = |k: &str| s.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+                let uid = Some(text("uid"))
+                    .filter(|u| !u.is_empty() && u.chars().all(|c| c.is_ascii_alphanumeric()))
+                    .unwrap_or_else(new_uid);
+                let slot = Slot {
+                    id: text("id"),
+                    name: text("name"),
+                    dir: text("dir"),
+                    created: num("created"),
+                    last_played: num("last_played"),
+                    play_secs: num("play_secs"),
+                    uid,
+                    device: text("device"),
+                    synced: num("synced"),
+                    saved_at: num("saved_at"),
+                };
+                // Only plain relative folders inside the game's folder.
+                if !slot.id.is_empty() && !slot.dir.is_empty() && !slot.dir.contains("..") && !Path::new(&slot.dir).is_absolute() {
+                    slots.push(slot);
+                }
+            }
+        }
+        if slots.is_empty() {
+            let when = std::fs::metadata(folder.join("save"))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            slots.push(Slot {
+                id: "1".into(),
+                name: "Main save".into(),
+                dir: "save".into(),
+                created: when,
+                last_played: when,
+                play_secs: 0,
+                uid: new_uid(),
+                device: String::new(),
+                synced: 0,
+                saved_at: 0,
+            });
+        }
+        if !slots.iter().any(|s| s.id == current) {
+            current = slots[0].id.clone();
+        }
+        let out = Slots { slots, current, removed };
+        // New ids (a first load, or records from before ids) are written
+        // now, so the same save keeps the same id everywhere.
+        let stored = std::fs::read_to_string(folder.join(Self::NAME)).ok();
+        if folder.is_dir() && stored.as_deref().is_none_or(|t| out.slots.iter().any(|s| !t.contains(&s.uid))) {
+            out.store(folder);
+        }
+        out
+    }
+
+    pub fn store(&self, folder: &Path) {
+        let list: Vec<serde_json::Value> = self
+            .slots
+            .iter()
+            .map(|s| serde_json::json!({ "id": s.id, "name": s.name, "dir": s.dir, "created": s.created, "last_played": s.last_played, "play_secs": s.play_secs, "uid": s.uid, "device": s.device, "synced": s.synced, "saved_at": s.saved_at }))
+            .collect();
+        let _ = std::fs::write(
+            folder.join(Self::NAME),
+            serde_json::json!({ "current": self.current, "slots": list, "removed": self.removed }).to_string(),
+        );
+    }
+
+    /// A name no other save here has: `base`, else "base (device)", else
+    /// "base (device) 2", ... (the save with shared id `uid` doesn't count).
+    pub fn unique_name(&self, base: &str, uid: &str, device: &str) -> String {
+        let taken = |n: &str| self.slots.iter().any(|s| s.uid != uid && s.name == n);
+        if !taken(base) {
+            return base.to_owned();
+        }
+        let tagged = if device.is_empty() {
+            format!("{base} (2)")
+        } else {
+            format!("{base} ({device})")
+        };
+        if !taken(&tagged) {
+            return tagged;
+        }
+        (2..).map(|n| format!("{tagged} {n}")).find(|n| !taken(n)).unwrap()
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Slot> {
+        self.slots.iter().find(|s| s.id == id)
+    }
+
+    fn next_id(&self) -> String {
+        (1..).map(|n: u32| n.to_string()).find(|id| !self.slots.iter().any(|s| s.id == *id)).unwrap()
+    }
+
+    /// A new, empty slot (the game starts from the beginning); its id.
+    pub fn add(&mut self, folder: &Path, name: &str) -> String {
+        let id = self.next_id();
+        let dir = format!("saves/{id}");
+        let _ = std::fs::create_dir_all(folder.join(&dir));
+        let now = now_secs();
+        self.slots.push(Slot {
+            id: id.clone(),
+            name: name.to_owned(),
+            dir,
+            created: now,
+            last_played: 0,
+            play_secs: 0,
+            uid: new_uid(),
+            device: String::new(),
+            synced: 0,
+            saved_at: 0,
+        });
+        id
+    }
+
+    /// A copy of slot `id` (its saves, thumbnail and play time); its id.
+    pub fn copy(&mut self, folder: &Path, id: &str) -> Result<String, String> {
+        let src = self.get(id).cloned().ok_or("no such save")?;
+        let new = self.next_id();
+        let dir = format!("saves/{new}");
+        copy_dir(&folder.join(&src.dir), &folder.join(&dir)).map_err(|e| format!("could not copy the save: {e}"))?;
+        let _ = std::fs::copy(thumb_path(folder, id), thumb_path(folder, &new));
+        self.slots.push(Slot {
+            id: new.clone(),
+            name: format!("{} (copy)", src.name),
+            dir,
+            created: now_secs(),
+            uid: new_uid(),
+            synced: 0,
+            ..src
+        });
+        Ok(new)
+    }
+
+    /// Removes slot `id`: its files move to save_backups/ (nothing is lost).
+    pub fn remove(&mut self, folder: &Path, id: &str) -> Result<(), String> {
+        if self.slots.len() <= 1 {
+            return Err("A game keeps at least one save.".into());
+        }
+        let slot = self.get(id).cloned().ok_or("no such save")?;
+        let src = folder.join(&slot.dir);
+        if src.exists() {
+            let safe: String = slot.name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+            let to = folder.join("save_backups").join(format!("removed_{safe}_{}", now_secs()));
+            std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
+            std::fs::rename(&src, &to).map_err(|e| format!("could not set the save aside: {e}"))?;
+        }
+        let _ = std::fs::remove_file(thumb_path(folder, id));
+        if !self.removed.contains(&slot.uid) {
+            self.removed.push(slot.uid.clone());
+        }
+        self.slots.retain(|s| s.id != id);
+        if self.current == id {
+            self.current = self.slots[0].id.clone();
+        }
+        Ok(())
+    }
+
+    /// Records a finished session: when, how long, and the last picture
+    /// (the exit screenshot, made small).
+    pub fn finish_session(folder: &Path, id: &str, secs: u64) {
+        let mut all = Slots::load(folder);
+        if let Some(s) = all.slots.iter_mut().find(|s| s.id == id) {
+            s.last_played = now_secs();
+            s.play_secs += secs;
+            s.device = crate::sync::device_name();
+        }
+        all.store(folder);
+        // The picture: where the game last saved this session, else where
+        // it was left.
+        let saved = folder.join("save_thumbs").join(format!("{id}_saved.bmp"));
+        let exit = shot_path(folder, id);
+        let source = if saved.is_file() { &saved } else { &exit };
+        if let Ok(img) = image::open(source) {
+            let small = img.resize(384, 216, image::imageops::FilterType::Triangle);
+            let _ = small.save(thumb_path(folder, id));
+        }
+        let _ = std::fs::remove_file(exit);
+    }
+}
+
+/// Where a slot's thumbnail is kept (outside the save folder the game sees).
+pub fn thumb_path(folder: &Path, id: &str) -> PathBuf {
+    folder.join("save_thumbs").join(format!("{id}.png"))
+}
+
+/// Where the game leaves its last picture when it exits (then made small).
+pub fn shot_path(folder: &Path, id: &str) -> PathBuf {
+    folder.join("save_thumbs").join(format!("{id}_exit.bmp"))
+}
+
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from).into_iter().flatten().flatten() {
+        let target = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_dir(&e.path(), &target)?;
+        } else {
+            std::fs::copy(e.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// "4 h 12 min", "35 min", "under a minute".
+pub fn play_time_text(secs: u64) -> String {
+    let (h, m) = (secs / 3600, secs % 3600 / 60);
+    match (h, m) {
+        (0, 0) => "under a minute".into(),
+        (0, m) => format!("{m} min"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// Whether `p` is a game dump Homeport takes: .nsp (account) or .xci (card).
+pub fn is_dump(p: &Path) -> bool {
+    p.extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|x| x.eq_ignore_ascii_case("nsp") || x.eq_ignore_ascii_case("xci"))
+}
+
+/// The game module in a working folder.
+pub fn module_path(folder: &Path) -> PathBuf {
+    folder.join("recomp").join(crate::module_file_name())
+}
+
+/// Whether the game in `folder` has been prepared (its module is built).
+pub fn is_prepared(folder: &Path) -> bool {
+    module_path(folder).is_file()
+}
+
+/// Whether `dir` holds the console's shared fonts (.bfttf files).
+pub fn has_fonts(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("bfttf")))
+}
+
+/// The game's icon as an .ico (control/icon.ico, made from its JPEG icon
+/// once): for the game window, the taskbar and shortcuts.
+pub fn game_ico(folder: &Path) -> Option<PathBuf> {
+    let ico = folder.join("control").join("icon.ico");
+    if ico.is_file() {
+        return Some(ico);
+    }
+    let jpeg = crate::steam::icon_jpeg(folder)?;
+    let img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).ok()?;
+    let mut png = Vec::new();
+    img.resize_exact(256, 256, image::imageops::FilterType::Lanczos3)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    // An ICO holding one 256x256 PNG (Windows Vista and later).
+    let mut b = vec![0u8, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 32, 0];
+    b.extend_from_slice(&(png.len() as u32).to_le_bytes());
+    b.extend_from_slice(&22u32.to_le_bytes());
+    b.extend_from_slice(&png);
+    std::fs::write(&ico, b).ok()?;
+    Some(ico)
+}
+
+/// The game's name: its own (control.nacp), else the folder's name.
+pub fn name(folder: &Path) -> String {
+    crate::steam::nacp_name(folder).unwrap_or_else(|| folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Game".into()))
+}
+
+/// The `swrc run` arguments for the game in `folder`, playing save slot
+/// `slot` (its folder as the save data; its picture taken at exit).
+pub fn play_args(folder: &Path, slot: &Slot) -> Result<Vec<OsString>, String> {
+    let module = module_path(folder);
+    if !module.is_file() {
+        return Err(format!("{} isn't prepared yet: press Prepare game first.", folder.display()));
+    }
+    let fonts = folder.join("fonts");
+    if !has_fonts(&fonts) {
+        return Err("The console's fonts are missing from this game's folder. Press Prepare game again: it extracts them from your console firmware.".into());
+    }
+    // Lenient: an NVN function not implemented yet logs and returns 0
+    // instead of stopping the game.
+    let mut c: Vec<OsString> = vec!["run".into(), "--lenient".into(), "--module".into(), module.into()];
+    let romfs = folder.join("romfs.bin");
+    if romfs.is_file() {
+        c.extend(["--romfs".into(), romfs.into()]);
+    }
+    let _ = std::fs::create_dir_all(folder.join("save_thumbs"));
+    // The window shows the game's name and icon.
+    c.extend(["--title".into(), name(folder).into(), "--choose-save".into()]);
+    if let Some(ico) = game_ico(folder) {
+        c.extend(["--icon".into(), ico.into()]);
+    }
+    c.extend([
+        "--saves".into(),
+        folder.join(&slot.dir).into(),
+        "--shared-fonts".into(),
+        fonts.into(),
+        "--screenshot".into(),
+        shot_path(folder, &slot.id).into(),
+    ]);
+    Ok(c)
+}
+
+/// `swrc-gui --launch FOLDER`: starts the game with no console window, its
+/// log in last_run.log, and waits for it (so Steam sees the game running).
+/// Returns the game's exit code.
+pub fn launch(folder: &Path) -> Result<i32, String> {
+    let folder = std::path::absolute(folder).map_err(|e| e.to_string())?;
+    // Saves played more recently on another machine come in first.
+    crate::net::sync_now();
+    let sync = crate::sync::folder();
+    if let Some(root) = &sync {
+        crate::sync::pull(&folder, root);
+    }
+    // The save last played (Homeport's Choose a save picks it).
+    let slots = Slots::load(&folder);
+    let slot = slots.get(&slots.current).cloned().ok_or("no save slot")?;
+    slots.store(&folder);
+    let mut args = play_args(&folder, &slot)?;
+    args.extend(["--log".into(), folder.join("last_run.log").into()]);
+    let started = std::time::Instant::now();
+    let mut cmd = Command::new(crate::cli_path()?);
+    cmd.args(args).current_dir(&folder);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    crate::net::set_playing(&folder, true);
+    // Answers the other computer while the game runs (its saves are left
+    // alone until it closes).
+    crate::net::serve();
+    let status = cmd.status();
+    crate::net::set_playing(&folder, false);
+    let status = status.map_err(|e| format!("Could not start the game: {e}"))?;
+    // The save chosen in the game window.
+    let played = Slots::load(&folder).current;
+    Slots::finish_session(&folder, &played, started.elapsed().as_secs());
+    crate::net::sync_now();
+    if let Some(root) = &sync {
+        let _ = crate::sync::push(&folder, root, &played);
+    }
+    Ok(status.code().unwrap_or(1))
+}
+
+/// Console firmware an emulator installed (for the fonts): Ryujinx's
+/// bis/system and yuzu-family nand/system "Contents/registered" folders.
+pub fn find_firmware() -> Option<PathBuf> {
+    let mut places = Vec::new();
+    for root in crate::emu_roots() {
+        places.push(root.join("Ryujinx").join("bis").join("system").join("Contents").join("registered"));
+        for emu in ["eden", "yuzu", "citron", "sudachi", "suyu", "fritchii"] {
+            places.push(root.join(emu).join("nand").join("system").join("Contents").join("registered"));
+        }
+    }
+    places
+        .into_iter()
+        .find(|p| std::fs::read_dir(p).map(|mut d| d.next().is_some()).unwrap_or(false))
+}
+
+/// A file name from a game's name: "Pokémon Shield" gives "Pokemon Shield".
+pub fn file_name_for(name: &str) -> String {
+    let folded: String = name
+        .chars()
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ä' | 'ã' | 'å' => 'a',
+            'À' | 'Á' | 'Â' | 'Ä' | 'Ã' | 'Å' => 'A',
+            'è' | 'é' | 'ê' | 'ë' => 'e',
+            'È' | 'É' | 'Ê' | 'Ë' => 'E',
+            'ì' | 'í' | 'î' | 'ï' => 'i',
+            'Ì' | 'Í' | 'Î' | 'Ï' => 'I',
+            'ò' | 'ó' | 'ô' | 'ö' | 'õ' => 'o',
+            'Ò' | 'Ó' | 'Ô' | 'Ö' | 'Õ' => 'O',
+            'ù' | 'ú' | 'û' | 'ü' => 'u',
+            'Ù' | 'Ú' | 'Û' | 'Ü' => 'U',
+            'ç' => 'c',
+            'ñ' => 'n',
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let s = folded.split_whitespace().collect::<Vec<_>>().join(" ");
+    let s = s.trim_end_matches('.').to_string();
+    if s.is_empty() { "Game".into() } else { s }
+}
+
+/// Puts a shortcut to the game on the desktop (Windows: "<name>.lnk" with
+/// Homeport's anchor icon; Linux: a .desktop launcher, also in the app
+/// menu). Returns where it went.
+pub fn desktop_shortcut(folder: &Path) -> Result<String, String> {
+    let folder = std::path::absolute(folder).map_err(|e| e.to_string())?;
+    if !is_prepared(&folder) {
+        return Err("Prepare the game first.".into());
+    }
+    let name = file_name_for(&name(&folder));
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    shortcut(&name, &exe, &folder)
+}
+
+/// Whether the game has a desktop shortcut (made by desktop_shortcut).
+pub fn has_desktop_shortcut(folder: &Path) -> bool {
+    let name = file_name_for(&name(folder));
+    #[cfg(windows)]
+    {
+        ["USERPROFILE", "OneDrive"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .any(|d| PathBuf::from(d).join("Desktop").join(format!("{name}.lnk")).is_file())
+    }
+    #[cfg(not(windows))]
+    {
+        let id: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+            .collect();
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .is_some_and(|h| h.join(".local/share/applications").join(format!("homeport-{id}.desktop")).is_file())
+    }
+}
+
+#[cfg(windows)]
+fn shortcut(name: &str, exe: &Path, folder: &Path) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    // Values go in through the environment, never into the script text.
+    let script = "$d = [Environment]::GetFolderPath('Desktop'); \
+                  $p = Join-Path $d ($env:HP_NAME + '.lnk'); \
+                  $s = (New-Object -ComObject WScript.Shell).CreateShortcut($p); \
+                  $s.TargetPath = $env:HP_EXE; $s.Arguments = $env:HP_ARGS; \
+                  $s.WorkingDirectory = $env:HP_DIR; $s.IconLocation = $env:HP_ICON; \
+                  $s.Description = 'Play with Homeport'; $s.Save(); Write-Output $p";
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("HP_NAME", name)
+        .env("HP_EXE", exe)
+        .env("HP_ARGS", format!("--launch \"{}\"", folder.display()))
+        .env("HP_DIR", folder)
+        // The game's own icon (Homeport's anchor when it has none).
+        .env(
+            "HP_ICON",
+            game_ico(folder)
+                .map(|i| i.display().to_string())
+                .unwrap_or_else(|| format!("{},0", exe.display())),
+        )
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("could not run PowerShell: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("could not make the shortcut: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(format!("Made a desktop shortcut: {}", String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+#[cfg(not(windows))]
+fn shortcut(name: &str, exe: &Path, folder: &Path) -> Result<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("no home folder")?;
+    // Homeport's anchor as the icon.
+    let icon = home.join(".local/share/icons/homeport.png");
+    std::fs::create_dir_all(icon.parent().unwrap()).map_err(|e| e.to_string())?;
+    let n = 256;
+    image::RgbaImage::from_raw(n as u32, n as u32, crate::icon::anchor_rgba(n))
+        .ok_or("icon")?
+        .save(&icon)
+        .map_err(|e| e.to_string())?;
+    let q = |p: &Path| format!("\"{}\"", p.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
+    let text = format!(
+        "[Desktop Entry]\nType=Application\nName={name}\nComment=Play with Homeport\nExec={} --launch {}\nPath={}\nIcon={}\nTerminal=false\nCategories=Game;\n",
+        q(exe),
+        q(folder),
+        folder.display(),
+        icon.display()
+    );
+    let id: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let mut written = Vec::new();
+    for dir in [home.join(".local/share/applications"), home.join("Desktop")] {
+        if std::fs::create_dir_all(&dir).is_err() {
+            continue;
+        }
+        let path = dir.join(format!("homeport-{id}.desktop"));
+        if std::fs::write(&path, &text).is_ok() {
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+            written.push(path.display().to_string());
+        }
+    }
+    if written.is_empty() {
+        return Err("could not write the launcher".into());
+    }
+    Ok(format!("Made a launcher: {}", written.join(", ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_slots() {
+        let dir = std::env::temp_dir().join(format!("hp_slots_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("save").join("x")).unwrap();
+        std::fs::write(dir.join("save").join("x").join("main"), b"progress").unwrap();
+        let mut s = Slots::load(&dir);
+        let fresh = s.add(&dir, "New game");
+        let copy = s.copy(&dir, "1").unwrap();
+        s.current = copy.clone();
+        s.store(&dir);
+        let s2 = Slots::load(&dir);
+        assert_eq!(s2, s);
+        assert_eq!(
+            std::fs::read(dir.join(&s2.get(&copy).unwrap().dir).join("x").join("main")).unwrap(),
+            b"progress"
+        );
+        assert!(dir.join(&s2.get(&fresh).unwrap().dir).is_dir());
+        // Removing sets the files aside and moves "current" on.
+        let mut s3 = s2.clone();
+        s3.remove(&dir, &copy).unwrap();
+        assert_eq!(s3.current, "1");
+        assert!(std::fs::read_dir(dir.join("save_backups")).unwrap().next().is_some());
+        Slots::finish_session(&dir, "1", 125);
+        assert_eq!(Slots::load(&dir).get("1").unwrap().play_secs, 125);
+        assert_eq!(play_time_text(125), "2 min");
+        assert_eq!(play_time_text(3 * 3600 + 60), "3 h 1 min");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_names() {
+        assert_eq!(file_name_for("Pokémon Shield"), "Pokemon Shield");
+        // Tested setups: the base game, or update 1.3.2 with both DLC.
+        let shield = 0x01008db008c2c000;
+        let (d1, d2) = (0x01008db008c2d001, 0x01008db008c2d002);
+        assert!(tested_note(shield, None, &[]).unwrap().1);
+        assert!(tested_note(shield, Some(Some(458752)), &[d1, d2]).unwrap().1);
+        let (text, ok) = tested_note(shield, Some(Some(458752)), &[d1]).unwrap();
+        assert!(!ok && text.ends_with("Missing: The Crown Tundra."));
+        let (text, ok) = tested_note(shield, None, &[d1, d2]).unwrap();
+        assert!(!ok && text.contains("Missing: update 1.3.2"));
+        assert!(tested_note(shield, Some(Some(65536)), &[d1, d2]).unwrap().0.contains("yours is older"));
+        assert!(!tested_note(0x01006f8002326000, Some(None), &[]).unwrap().1);
+        assert!(tested_note(0x0100000000010000, None, &[]).is_none());
+        assert_eq!(file_name_for("A: B/C?"), "A B C");
+        assert_eq!(file_name_for("  "), "Game");
+    }
+
+    #[test]
+    fn unprepared_folder_is_refused() {
+        let dir = std::env::temp_dir().join(format!("hp_games_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!is_prepared(&dir));
+        let slot = Slots::load(&dir).slots[0].clone();
+        assert_eq!((slot.name.as_str(), slot.dir.as_str()), ("Main save", "save"));
+        assert!(play_args(&dir, &slot).unwrap_err().contains("Prepare game"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

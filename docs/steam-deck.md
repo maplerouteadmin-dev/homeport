@@ -1,0 +1,72 @@
+# Homeport on Linux and the Steam Deck
+
+Homeport and the game it prepares run natively on Linux (x86-64, Vulkan).
+On a Steam Deck the game plays in Game Mode like any other Steam game.
+
+## What's different from Windows
+
+- Preparing a game compiles its converted code with a C compiler. SteamOS
+  has none, so prepare inside a **distrobox** container (built into
+  SteamOS 3.5 and later), or on another Linux PC and copy the working
+  folder over. Playing needs no compiler.
+- A game prepared on Windows (`game.dll`) can't run on Linux: prepare it
+  again on Linux (`game.so`). Saves, keys and the game dump carry over.
+
+## 1. Build Homeport (once per release)
+
+In Desktop Mode, open Konsole:
+
+```sh
+distrobox create --name homeport --image ubuntu:24.04
+distrobox enter homeport
+sudo apt update
+sudo apt install -y build-essential clang pkg-config libudev-dev libasound2-dev curl git
+curl --proto '=https' -sSf https://sh.rustup.rs | sh -s -- -y
+. ~/.cargo/env
+# .NET 10 SDK (for the shader translator), in a folder of its own:
+curl --proto '=https' -sSfL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0 --install-dir ~/.local/share/homeport-dotnet
+cd switch-recomp
+DOTNET=~/.local/share/homeport-dotnet/dotnet sh tools/build_linux.sh
+```
+
+This writes `dist/homeport-linux/` (`swrc-gui`, `swrc`, `swrc_xlate`).
+Preparing a game uses clang when it's installed (faster game code than
+gcc's in our tests on Windows); set `CC=gcc` to use gcc.
+Ubuntu 24.04 is older than SteamOS, so the programs also run outside the
+container.
+
+## 2. Prepare the game
+
+Still inside the container (it shares your home folder and screen):
+
+```sh
+./dist/homeport-linux/swrc-gui
+```
+
+Choose your keys and your game, then **Prepare game**. Find
+automatically also looks in `~/Emulation/roms/switch` (EmuDeck), on SD
+cards and drives (`/run/media`), and in the Linux and Flatpak folders of
+Ryujinx and the yuzu family (keys, game folders and saves).
+
+## 3. Add to Steam and play in Game Mode
+
+Press **Add to Steam** next to Play (or run `swrc-gui --add-to-steam`,
+which uses the settings Homeport saved). Homeport adds the game to your
+Steam library as a non-Steam game, under its own name, with library
+artwork made from its icon (it keeps a backup, `shortcuts.vdf.bak`). Then
+restart Steam (in Game Mode: Steam button > Power > Restart Steam). The game
+is under Non-Steam in your library.
+
+On a Deck the game starts in handheld mode (F1 > Graphics > Console
+mode), and Screen shape keeps the picture 16:9 on the Deck's 16:10 screen
+(or stretches it). Steam Input shows the Deck's
+controls to the game as an Xbox controller.
+
+## Troubleshooting
+
+- "no C compiler found": you're preparing outside the container.
+- The game isn't in the library: restart Steam. Steam reads its non-Steam
+  games only when it starts.
+- Played from Steam, the game's log is `last_run.log` in the working
+  folder (a crash adds `swrc: host crash in ...` with a guest backtrace).
+  Played from Homeport, a crash is also saved in `crash_reports/`.

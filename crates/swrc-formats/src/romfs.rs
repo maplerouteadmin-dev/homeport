@@ -1,0 +1,186 @@
+use crate::{Result, invalid};
+use std::{
+    collections::HashSet,
+    fs,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
+
+const NONE: u32 = 0xffff_ffff;
+#[derive(Clone, Debug)]
+struct Dir {
+    sibling: u32,
+    child_dir: u32,
+    child_file: u32,
+    name: String,
+}
+#[derive(Clone, Debug)]
+struct FileEntry {
+    sibling: u32,
+    offset: u64,
+    size: u64,
+    name: String,
+}
+#[derive(Clone, Debug)]
+pub struct RomFs {
+    dir_meta: u64,
+    dir_meta_size: u64,
+    file_meta: u64,
+    file_meta_size: u64,
+    file_data: u64,
+}
+
+fn u64at(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+impl RomFs {
+    pub fn parse<R: Read + Seek>(r: &mut R) -> Result<Self> {
+        r.seek(SeekFrom::Start(0))?;
+        let mut h = [0u8; 0x50];
+        r.read_exact(&mut h)?;
+        let hs = u64at(&h, 0);
+        if hs < 0x50 {
+            return Err(invalid("RomFS", "header is too small"));
+        }
+        Ok(Self {
+            dir_meta: u64at(&h, 0x18),
+            dir_meta_size: u64at(&h, 0x20),
+            file_meta: u64at(&h, 0x38),
+            file_meta_size: u64at(&h, 0x40),
+            file_data: u64at(&h, 0x48),
+        })
+    }
+    fn dir<R: Read + Seek>(&self, r: &mut R, off: u32) -> Result<Dir> {
+        let off = off as u64;
+        if off + 0x18 > self.dir_meta_size {
+            return Err(invalid("RomFS", "directory metadata offset out of bounds"));
+        }
+        r.seek(SeekFrom::Start(self.dir_meta + off))?;
+        let mut h = [0u8; 0x18];
+        r.read_exact(&mut h)?;
+        let n = u32::from_le_bytes(h[0x14..0x18].try_into().unwrap()) as usize;
+        if off + 0x18 + n as u64 > self.dir_meta_size {
+            return Err(invalid("RomFS", "directory name out of bounds"));
+        }
+        let mut name = vec![0; n];
+        r.read_exact(&mut name)?;
+        Ok(Dir {
+            sibling: u32::from_le_bytes(h[4..8].try_into().unwrap()),
+            child_dir: u32::from_le_bytes(h[8..12].try_into().unwrap()),
+            child_file: u32::from_le_bytes(h[12..16].try_into().unwrap()),
+            name: std::str::from_utf8(&name).map_err(|_| invalid("RomFS", "directory name is not UTF-8"))?.into(),
+        })
+    }
+    fn file<R: Read + Seek>(&self, r: &mut R, off: u32) -> Result<FileEntry> {
+        let off = off as u64;
+        if off + 0x20 > self.file_meta_size {
+            return Err(invalid("RomFS", "file metadata offset out of bounds"));
+        }
+        r.seek(SeekFrom::Start(self.file_meta + off))?;
+        let mut h = [0u8; 0x20];
+        r.read_exact(&mut h)?;
+        let n = u32::from_le_bytes(h[0x1c..0x20].try_into().unwrap()) as usize;
+        if off + 0x20 + n as u64 > self.file_meta_size {
+            return Err(invalid("RomFS", "file name out of bounds"));
+        }
+        let mut name = vec![0; n];
+        r.read_exact(&mut name)?;
+        Ok(FileEntry {
+            sibling: u32::from_le_bytes(h[4..8].try_into().unwrap()),
+            offset: u64at(&h, 8),
+            size: u64at(&h, 16),
+            name: std::str::from_utf8(&name).map_err(|_| invalid("RomFS", "file name is not UTF-8"))?.into(),
+        })
+    }
+    fn safe(parent: &Path, name: &str) -> Result<PathBuf> {
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+            return Err(invalid("RomFS", format!("unsafe path component `{name}`")));
+        }
+        Ok(parent.join(name))
+    }
+    fn walk<R: Read + Seek>(
+        &self,
+        r: &mut R,
+        dir_off: u32,
+        path: &Path,
+        seen: &mut HashSet<u32>,
+        files: &mut u64,
+        progress: &mut impl FnMut(u64, &Path),
+    ) -> Result<()> {
+        if !seen.insert(dir_off) {
+            return Err(invalid("RomFS", "directory cycle"));
+        }
+        let d = self.dir(r, dir_off)?;
+        let mut f = d.child_file;
+        let mut fseen = HashSet::new();
+        while f != NONE {
+            if !fseen.insert(f) {
+                return Err(invalid("RomFS", "file sibling cycle"));
+            }
+            let e = self.file(r, f)?;
+            let p = Self::safe(path, &e.name)?;
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out = fs::File::create(&p)?;
+            r.seek(SeekFrom::Start(
+                self.file_data.checked_add(e.offset).ok_or_else(|| invalid("RomFS", "file offset overflow"))?,
+            ))?;
+            std::io::copy(&mut r.take(e.size), &mut out)?;
+            *files += 1;
+            progress(*files, &p);
+            f = e.sibling;
+        }
+        let mut child = d.child_dir;
+        let mut dseen = HashSet::new();
+        while child != NONE {
+            if !dseen.insert(child) {
+                return Err(invalid("RomFS", "directory sibling cycle"));
+            }
+            let e = self.dir(r, child)?;
+            let p = Self::safe(path, &e.name)?;
+            fs::create_dir_all(&p)?;
+            self.walk(r, child, &p, seen, files, progress)?;
+            child = e.sibling;
+        }
+        Ok(())
+    }
+    pub fn extract<R: Read + Seek>(&self, r: &mut R, out: &Path, mut progress: impl FnMut(u64, &Path)) -> Result<u64> {
+        fs::create_dir_all(out)?;
+        let mut files = 0;
+        self.walk(r, 0, out, &mut HashSet::new(), &mut files, &mut progress)?;
+        Ok(files)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    #[test]
+    fn extracts_tiny_tree() {
+        let mut b = vec![0u8; 0x120];
+        b[0..8].copy_from_slice(&0x50u64.to_le_bytes());
+        b[0x18..0x20].copy_from_slice(&0x50u64.to_le_bytes());
+        b[0x20..0x28].copy_from_slice(&0x18u64.to_le_bytes());
+        b[0x38..0x40].copy_from_slice(&0x68u64.to_le_bytes());
+        b[0x40..0x48].copy_from_slice(&0x24u64.to_le_bytes());
+        b[0x48..0x50].copy_from_slice(&0x100u64.to_le_bytes());
+        b[0x54..0x58].copy_from_slice(&NONE.to_le_bytes());
+        b[0x58..0x5c].copy_from_slice(&NONE.to_le_bytes());
+        b[0x5c..0x60].copy_from_slice(&0u32.to_le_bytes());
+        b[0x6c..0x70].copy_from_slice(&NONE.to_le_bytes());
+        b[0x70..0x78].copy_from_slice(&0u64.to_le_bytes());
+        b[0x78..0x80].copy_from_slice(&3u64.to_le_bytes());
+        b[0x84..0x88].copy_from_slice(&1u32.to_le_bytes());
+        b[0x88] = b'a';
+        b[0x100..0x103].copy_from_slice(b"hey");
+        let mut c = Cursor::new(b);
+        let fs = RomFs::parse(&mut c).unwrap();
+        let d = std::env::temp_dir().join(format!("swrc-romfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(fs.extract(&mut c, &d, |_, _| {}).unwrap(), 1);
+        assert_eq!(std::fs::read(d.join("a")).unwrap(), b"hey");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+}

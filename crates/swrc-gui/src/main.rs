@@ -1,0 +1,3954 @@
+#![windows_subsystem = "windows"]
+
+use eframe::egui;
+use std::{
+    ffi::OsString,
+    io::Read,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// What a running job reports to the window.
+enum JobEvent {
+    /// Step `index` of `count` started (an `swrc` subcommand).
+    Step {
+        index: usize,
+        count: usize,
+        name: String,
+    },
+    Line(String),
+    Progress {
+        phase: String,
+        done: u64,
+        total: u64,
+    },
+    Finished {
+        success: bool,
+    },
+    Failed(String),
+}
+
+/// Progress of the current phase of the current step.
+struct PhaseState {
+    phase: String,
+    done: u64,
+    total: u64,
+    started: Instant,
+    /// Smoothed progress rate (units a second) and the estimate made at
+    /// the last report (when, seconds left): shown counting down between
+    /// reports instead of growing until the next chunk lands.
+    rate: f64,
+    eta: Option<(Instant, f64)>,
+}
+
+impl PhaseState {
+    fn new(phase: String, done: u64, total: u64) -> Self {
+        PhaseState {
+            phase,
+            done,
+            total,
+            started: Instant::now(),
+            rate: 0.0,
+            eta: None,
+        }
+    }
+
+    fn report(&mut self, done: u64, total: u64) {
+        let advanced = done > self.done;
+        self.done = done;
+        self.total = total;
+        let secs = self.started.elapsed().as_secs_f64();
+        if !advanced || done == 0 || secs < 2.0 || done >= total {
+            return;
+        }
+        let rate = done as f64 / secs;
+        self.rate = if self.rate > 0.0 { self.rate * 0.7 + rate * 0.3 } else { rate };
+        let left = (total - done) as f64 / self.rate;
+        // Keep it from bouncing back up by small amounts.
+        let left = match self.eta {
+            Some((at, old)) => {
+                let counted = (old - at.elapsed().as_secs_f64()).max(0.0);
+                if left > counted && left < counted * 1.15 { counted } else { left }
+            }
+            None => left,
+        };
+        self.eta = Some((Instant::now(), left));
+    }
+
+    /// Seconds left now (counting down since the last report).
+    fn left(&self) -> Option<f64> {
+        self.eta.map(|(at, left)| (left - at.elapsed().as_secs_f64()).max(0.0))
+    }
+}
+
+/// Friendly name and a few rotating remarks per phase reported by `swrc`.
+mod games;
+mod icon;
+mod library;
+mod net;
+mod report;
+mod steam;
+mod sync;
+mod updater;
+
+/// What the drive picker is choosing.
+#[derive(Clone, PartialEq)]
+enum PickFor {
+    /// Where new games go (first run, or Change…).
+    Library,
+    /// Where to move this game.
+    Move(PathBuf),
+}
+
+/// The drive picker, while it is open.
+struct LibraryPick {
+    purpose: PickFor,
+    drives: Vec<library::Drive>,
+    chosen: usize,
+}
+
+enum MoveMsg {
+    Progress(u64, u64),
+    Done(Result<PathBuf, String>),
+}
+
+/// A game being moved to another drive.
+struct Moving {
+    from: PathBuf,
+    rx: Receiver<MoveMsg>,
+    done: u64,
+    total: u64,
+}
+
+/// Where the self-update stands.
+enum UpdateState {
+    Off,
+    Checking,
+    UpToDate,
+    Available(updater::Release),
+    Installing(usize, usize),
+    Installed(String),
+    Failed(String),
+}
+
+enum UpdateMsg {
+    Checked(Result<Option<updater::Release>, String>),
+    Progress(usize, usize),
+    Installed(Result<String, String>),
+}
+
+fn phase_text(phase: &str) -> (&'static str, &'static [&'static str]) {
+    match phase {
+        "romfs-image" => (
+            "Copying the game's assets (RomFS image)",
+            &["Boxing up every texture, model and tune…", "Bytes are on the move. Lots of bytes."],
+        ),
+        "romfs-files" => (
+            "Unpacking asset files",
+            &["Unfolding the RomFS so you can browse it later…", "Filing everything into folders…"],
+        ),
+        "load" => ("Loading the game's modules", &["Lining up rtld, main and the SDK the way the Switch does…"]),
+        "analyze" => (
+            "Hunting for functions",
+            &[
+                "Following every call and branch through the code…",
+                "Mapping out the game's code, one function at a time…",
+            ],
+        ),
+        "emit" => (
+            "Translating ARM64 into C",
+            &["Teaching your PC to speak Switch…", "Rewriting each instruction as portable C…"],
+        ),
+        "write" => ("Writing the C files", &["Saving the translation to disk…"]),
+        "shaders" => (
+            "Preparing the game's shaders",
+            &["Translating graphics programs now, so they don't hitch the first time you see them…"],
+        ),
+        "compile" => (
+            "Compiling with the C compiler",
+            &[
+                "This is the slow part: a good time for a snack.",
+                "Every CPU core is turning C into native code (at low priority, so your PC stays usable).",
+                "Big games produce hundreds of MB of C. The compiler is chewing through it.",
+            ],
+        ),
+        "link" => (
+            "Linking everything into game.dll",
+            &[
+                "Stitching hundreds of object files into one module…",
+                "Nearly there. The linker takes a few minutes on big games.",
+            ],
+        ),
+        _ => ("Working", &["…"]),
+    }
+}
+
+/// "3m 05s", "42s".
+fn duration_text(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 60 { format!("{}m {:02}s", s / 60, s % 60) } else { format!("{s}s") }
+}
+
+/// Runs `swrc` with `args`, forwarding its output and progress lines.
+fn run_step(cli: &Path, args: &[OsString], play: bool, sender: &Sender<JobEvent>) -> Result<bool, String> {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    let mut command = Command::new(cli);
+    // The game runs in its own folder (the one holding recomp/).
+    if play
+        && let Some(module) = args.iter().position(|a| a == "--module").and_then(|i| args.get(i + 1))
+        && let Some(game) = Path::new(module).parent().and_then(Path::parent)
+    {
+        command.current_dir(game);
+    }
+    command.args(args).env("SWRC_PROGRESS", "1").stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // No console window; preparation runs below normal priority (the
+        // compiler inherits it) so the desktop and this window stay smooth.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        command.creation_flags(if play {
+            CREATE_NO_WINDOW
+        } else {
+            CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+        });
+    }
+    let _ = play;
+    let mut child = command.spawn().map_err(|e| format!("Could not start swrc: {e}"))?;
+    let forward = |stream: Box<dyn std::io::Read + Send>, sender: Sender<JobEvent>| {
+        thread::spawn(move || {
+            for line in std::io::BufReader::new(stream).lines().map_while(Result::ok) {
+                let event = match line.strip_prefix("@progress ") {
+                    Some(rest) => {
+                        let mut it = rest.split_whitespace();
+                        match (it.next(), it.next().and_then(|v| v.parse().ok()), it.next().and_then(|v| v.parse().ok())) {
+                            (Some(phase), Some(done), Some(total)) => JobEvent::Progress {
+                                phase: phase.to_string(),
+                                done,
+                                total,
+                            },
+                            _ => continue,
+                        }
+                    }
+                    None => JobEvent::Line(line),
+                };
+                if sender.send(event).is_err() {
+                    break;
+                }
+            }
+        })
+    };
+    let readers = [
+        child.stdout.take().map(|s| forward(Box::new(s), sender.clone())),
+        child.stderr.take().map(|s| forward(Box::new(s), sender.clone())),
+    ];
+    let status = child.wait().map_err(|e| format!("swrc did not finish: {e}"))?;
+    for r in readers.into_iter().flatten() {
+        let _ = r.join();
+    }
+    Ok(status.success())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Info,
+    Extract,
+    Recompile,
+    Build,
+    Play,
+    /// Extract, recompile and build in one go.
+    Prepare,
+}
+
+struct SwrcApp {
+    keys: String,
+    title_keys: String,
+    nsp: String,
+    /// The game's update and DLC NSPs (optional).
+    extras: Vec<String>,
+    output: String,
+    shared_fonts: String,
+    /// The release feed Homeport checks for its own updates.
+    update_feed: String,
+    update_state: UpdateState,
+    update_rx: Option<Receiver<UpdateMsg>>,
+    /// The game stopped with an error: what its log said last.
+    problem: Option<String>,
+    /// Settings as last saved, and when they were last compared.
+    saved: String,
+    saved_at: Instant,
+    log: String,
+    running: bool,
+    receiver: Option<Receiver<JobEvent>>,
+    job_started: Instant,
+    step: (usize, usize, String),
+    phase: Option<PhaseState>,
+    /// Files compiled and to compile, while compiling.
+    files: Option<(u64, u64)>,
+    /// What the last "Find automatically" said, per step (keys, game).
+    keys_note: String,
+    game_note: String,
+    /// Games, updates and DLC found by "Find automatically", to pick from.
+    found_games: Vec<PathBuf>,
+    found_updates: Vec<PathBuf>,
+    found_dlc: Vec<PathBuf>,
+    /// Save import: what was found (label, folder), the chosen folder, and
+    /// what the last search or import said.
+    found_saves: Vec<(String, PathBuf)>,
+    save_source: String,
+    save_note: String,
+    /// Steam is installed here (for "Add to Steam").
+    steam_found: bool,
+    /// Console firmware (for the fonts); empty: found automatically.
+    firmware: String,
+    /// Prepared games' working folders (the list on the left).
+    games: Vec<String>,
+    /// The game Play starts (the working folder, or one from the list).
+    play_target: PathBuf,
+    /// The action running now.
+    action: Option<Action>,
+    /// Game icons for the list, by folder: (bright, grey); None: no icon.
+    icons: std::collections::HashMap<PathBuf, Option<(egui::TextureHandle, egui::TextureHandle)>>,
+    /// Where each game gets its own folder.
+    games_root: String,
+    /// The game file and extras last seen, to notice a new choice.
+    seen_nsp: String,
+    seen_extras: Vec<String>,
+    /// Background reads of a chosen game's name and icon (folder when done).
+    control_tx: Sender<PathBuf>,
+    control_rx: Receiver<PathBuf>,
+    /// A plain-words note on what to do next (clicking a grey game).
+    guide: Option<String>,
+    /// Choose a save: the game it's open for, the save being played, a
+    /// rename in progress (slot, text), a removal awaiting yes.
+    picker: Option<PathBuf>,
+    play_slot: String,
+    renaming: Option<(String, String)>,
+    confirm_remove: Option<String>,
+    /// The folder saves sync through (Syncthing's, or a cloud drive's).
+    sync_folder: String,
+    /// The sync choices are showing in Choose a save; what linking said.
+    sync_open: bool,
+    sync_note: String,
+    /// Delete build is asking about this game; Properties shows this one.
+    confirm_delete: Option<PathBuf>,
+    properties: Option<PathBuf>,
+    /// Report a problem: the game it is about, what the player wrote,
+    /// whether the save goes in, and what building the report said.
+    reporting: Option<PathBuf>,
+    report_text: String,
+    report_save: bool,
+    report_done: Option<Result<PathBuf, String>>,
+    /// The games library was chosen (first run asks once, as Steam does).
+    library_chosen: bool,
+    library_pick: Option<LibraryPick>,
+    moving: Option<Moving>,
+    /// What the last move did.
+    move_note: String,
+    /// The Link another computer window is open.
+    link_open: bool,
+    /// Linking: the code shown here, the code typed in.
+    link_code: Option<String>,
+    link_input: String,
+    /// Network sync running in the background, its results, when it last
+    /// ran.
+    net_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    net_tx: Sender<net::Outcome>,
+    net_rx: Receiver<net::Outcome>,
+    net_last: Instant,
+    /// Save thumbnails by file (and its time, to notice a new one).
+    thumbs: std::collections::HashMap<PathBuf, (std::time::SystemTime, egui::TextureHandle)>,
+    /// Console firmware found for the fonts (checked every few seconds).
+    firmware_found: Option<PathBuf>,
+    firmware_checked: Instant,
+    anchor: Option<egui::TextureHandle>,
+}
+
+impl Default for SwrcApp {
+    fn default() -> Self {
+        let (control_tx, control_rx) = mpsc::channel();
+        let (net_tx, net_rx) = mpsc::channel();
+        Self {
+            // Nothing is looked up until the player asks (Find automatically).
+            keys: String::new(),
+            title_keys: String::new(),
+            nsp: String::new(),
+            extras: Vec::new(),
+            output: default_output().display().to_string(),
+            steam_found: !steam::account_dirs().is_empty(),
+            shared_fonts: String::new(),
+            update_feed: updater::built_in_feed().unwrap_or_default().to_owned(),
+            update_state: UpdateState::Off,
+            update_rx: None,
+            problem: None,
+            saved: String::new(),
+            saved_at: Instant::now(),
+            log: "Welcome to Homeport. Choose your keys and your game, then Prepare game and Play.\n\
+                  No key contents are shown or stored by this interface."
+                .to_owned(),
+            running: false,
+            receiver: None,
+            job_started: Instant::now(),
+            step: (0, 0, String::new()),
+            phase: None,
+            files: None,
+            keys_note: String::new(),
+            game_note: String::new(),
+            found_games: Vec::new(),
+            found_updates: Vec::new(),
+            found_dlc: Vec::new(),
+            found_saves: Vec::new(),
+            save_source: String::new(),
+            save_note: String::new(),
+            firmware: String::new(),
+            games: Vec::new(),
+            play_target: PathBuf::new(),
+            action: None,
+            icons: Default::default(),
+            anchor: None,
+            games_root: default_games_root().display().to_string(),
+            seen_nsp: String::new(),
+            seen_extras: Vec::new(),
+            control_tx,
+            control_rx,
+            guide: None,
+            picker: None,
+            play_slot: String::new(),
+            sync_folder: String::new(),
+            sync_open: false,
+            sync_note: String::new(),
+            link_open: false,
+            confirm_delete: None,
+            properties: None,
+            reporting: None,
+            report_text: String::new(),
+            report_save: false,
+            report_done: None,
+            library_chosen: false,
+            library_pick: None,
+            moving: None,
+            move_note: String::new(),
+            link_code: None,
+            link_input: String::new(),
+            net_busy: Default::default(),
+            net_tx,
+            net_rx,
+            net_last: Instant::now() - Duration::from_secs(3600),
+            renaming: None,
+            confirm_remove: None,
+            thumbs: Default::default(),
+            firmware_found: games::find_firmware(),
+            firmware_checked: Instant::now(),
+        }
+    }
+}
+
+impl SwrcApp {
+    fn browse_file(target: &mut String, label: &str, extensions: &[&str]) {
+        let mut dialog = rfd::FileDialog::new().set_title(label);
+        if !extensions.is_empty() {
+            dialog = dialog.add_filter(label, extensions);
+        }
+        if let Some(path) = dialog.pick_file() {
+            *target = path.display().to_string();
+        }
+    }
+
+    fn browse_folder(target: &mut String) {
+        if let Some(path) = rfd::FileDialog::new().set_title("Choose a folder").pick_folder() {
+            *target = path.display().to_string();
+        }
+    }
+
+    /// The `swrc` command lines an action runs, in order, or why it cannot run.
+    fn commands(&self, action: Action) -> Result<Vec<Vec<OsString>>, String> {
+        let output = PathBuf::from(self.output.trim());
+        if self.output.trim().is_empty() {
+            return Err("Choose a working folder.".to_owned());
+        }
+        let exefs = output.join("exefs");
+        let recomp = output.join("recomp");
+        let archive = |sub: &str| -> Result<Vec<OsString>, String> {
+            let keys = PathBuf::from(self.keys.trim());
+            let nsp = PathBuf::from(self.nsp.trim());
+            if !keys.is_file() {
+                return Err("Select a valid prod.keys file.".to_owned());
+            }
+            if !nsp.is_file() || !games::is_dump(&nsp) {
+                return Err("Select your own dumped game: an uncompressed .nsp or .xci file.".to_owned());
+            }
+            let mut c: Vec<OsString> = vec![sub.into(), "--keys".into(), keys.into()];
+            if !self.title_keys.trim().is_empty() {
+                let t = PathBuf::from(self.title_keys.trim());
+                if !t.is_file() {
+                    return Err("The optional title.keys path is not a file.".to_owned());
+                }
+                c.extend(["--title-keys".into(), t.into()]);
+            }
+            c.extend(["--nsp".into(), nsp.into()]);
+            self.append_extras(&mut c)?;
+            if sub == "extract" {
+                c.extend(["--out".into(), output.clone().into()]);
+            }
+            Ok(c)
+        };
+        let recompile: Vec<OsString> = vec!["recomp".into(), "--input".into(), exefs.clone().into(), "--out".into(), recomp.clone().into()];
+        let build: Vec<OsString> = vec!["build".into(), "--recomp".into(), recomp.clone().into()];
+        Ok(match action {
+            Action::Info => vec![archive("info")?],
+            Action::Extract => vec![archive("extract")?],
+            Action::Prepare => {
+                let blockers = self.prepare_blockers();
+                if !blockers.is_empty() {
+                    return Err(format!("Not ready to prepare yet:\n{}", blockers.join("\n")));
+                }
+                let mut c = vec![archive("extract")?];
+                c.extend(self.fonts_step(&output)?);
+                // The game's shaders, translated now rather than mid-game.
+                c.push(vec![
+                    "shaders".into(),
+                    "--romfs".into(),
+                    output.join("romfs").into(),
+                    "--out".into(),
+                    output.join("shader_cache").into(),
+                ]);
+                c.extend([recompile, build]);
+                c
+            }
+            Action::Recompile => {
+                if !exefs.is_dir() {
+                    return Err(format!("{} does not exist yet: extract the game first.", exefs.display()));
+                }
+                vec![recompile]
+            }
+            Action::Build => {
+                if !recomp.is_dir() {
+                    return Err(format!("{} does not exist yet: recompile first.", recomp.display()));
+                }
+                vec![build]
+            }
+            Action::Play => {
+                let slots = games::Slots::load(&self.play_target);
+                let slot = slots
+                    .get(&self.play_slot)
+                    .or_else(|| slots.get(&slots.current))
+                    .cloned()
+                    .ok_or("no save slot")?;
+                vec![games::play_args(&self.play_target, &slot)?]
+            }
+        })
+    }
+
+    /// The tested setups for the chosen game, and what the chosen updates
+    /// and DLC are missing (games::tested_note).
+    fn tested_note(&self) -> Option<(String, bool)> {
+        let game = peek_title_id(Path::new(self.nsp.trim()))?;
+        let mut update = None;
+        let mut dlc = Vec::new();
+        for e in &self.extras {
+            let p = Path::new(e.trim());
+            match dump_kind(p) {
+                DumpKind::Update => update = Some(peek_version(p).max(update.flatten())),
+                DumpKind::Dlc => dlc.extend(peek_title_id(p)),
+                DumpKind::Game => {}
+            }
+        }
+        games::tested_note(game, update, &dlc)
+    }
+
+    /// Adds every chosen update and DLC to an archive command.
+    fn append_extras(&self, command: &mut Vec<OsString>) -> Result<(), String> {
+        for extra in &self.extras {
+            let path = PathBuf::from(extra.trim());
+            if !path.is_file() {
+                return Err(format!("{} isn't there any more: remove it from the list.", path.display()));
+            }
+            let option = match dump_kind(&path) {
+                DumpKind::Update => "--update",
+                DumpKind::Dlc => "--dlc",
+                DumpKind::Game => return Err(format!("{} is a game, not an update or DLC.", path.display())),
+            };
+            command.extend([option.into(), path.into()]);
+        }
+        Ok(())
+    }
+
+    /// Makes sure the game's folder will have the console's fonts: copies
+    /// them from the chosen fonts folder now, or returns the `swrc fonts`
+    /// step that extracts them from the console firmware. They're required
+    /// (games read them at start).
+    fn fonts_step(&self, output: &Path) -> Result<Option<Vec<OsString>>, String> {
+        let dest = output.join("fonts");
+        // Fonts there, and the system data archives too (or no firmware to
+        // take them from): nothing to do.
+        if games::has_fonts(&dest) && (dest.join("sysdata").is_dir() || (self.firmware.trim().is_empty() && games::find_firmware().is_none())) {
+            return Ok(None);
+        }
+        let chosen = PathBuf::from(self.shared_fonts.trim());
+        if !self.shared_fonts.trim().is_empty() && games::has_fonts(&chosen) {
+            std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+            for e in std::fs::read_dir(&chosen).map_err(|e| e.to_string())?.flatten() {
+                if e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("bfttf")) {
+                    std::fs::copy(e.path(), dest.join(e.file_name())).map_err(|e| format!("copying the fonts: {e}"))?;
+                }
+            }
+            return Ok(None);
+        }
+        let firmware = if self.firmware.trim().is_empty() {
+            games::find_firmware()
+        } else {
+            Some(PathBuf::from(self.firmware.trim()))
+        };
+        let Some(firmware) = firmware.filter(|f| f.is_dir()) else {
+            return Err("Homeport needs your console's fonts, and couldn't find console firmware to take them from. \
+                        Install your console's firmware in Ryujinx or a yuzu-family emulator, or choose the firmware \
+                        folder (or a folder of .bfttf fonts) in Troubleshooting tools."
+                .to_owned());
+        };
+        Ok(Some(vec![
+            "fonts".into(),
+            "--keys".into(),
+            PathBuf::from(self.keys.trim()).into(),
+            "--firmware".into(),
+            firmware.into(),
+            "--out".into(),
+            dest.into(),
+        ]))
+    }
+
+    /// Notices a newly chosen game (or extras): gives the game its own
+    /// folder, puts it in the list (grey until prepared) and reads its name
+    /// and icon in the background.
+    fn notice_choice(&mut self) {
+        if self.nsp == self.seen_nsp && self.extras == self.seen_extras {
+            return;
+        }
+        let new_game = self.nsp != self.seen_nsp;
+        self.seen_nsp = self.nsp.clone();
+        self.seen_extras = self.extras.clone();
+        let nsp = PathBuf::from(self.nsp.trim());
+        if !nsp.is_file() || !games::is_dump(&nsp) {
+            return;
+        }
+        if new_game {
+            // The folder this game already has, else a new one by its name.
+            let known = self
+                .games
+                .iter()
+                .map(PathBuf::from)
+                .find(|g| games::GameFile::read(g).is_some_and(|f| Path::new(&f.nsp) == nsp));
+            let folder = known.unwrap_or_else(|| PathBuf::from(self.games_root.trim()).join(games::file_name_for(&steam::name_from_file(&nsp))));
+            self.output = folder.display().to_string();
+        }
+        let folder = PathBuf::from(self.output.trim());
+        if std::fs::create_dir_all(&folder).is_err() {
+            return;
+        }
+        self.write_game_file(&folder);
+        self.remember_game(folder.clone());
+        self.read_control(folder);
+    }
+
+    /// Reads the game's name and icon (`swrc control`, under a second)
+    /// unless the folder has them.
+    fn read_control(&self, folder: PathBuf) {
+        if folder.join("control").join("control.nacp").is_file() || !Path::new(self.keys.trim()).is_file() {
+            return;
+        }
+        let Ok(cli) = cli_path() else { return };
+        let mut args: Vec<OsString> = vec!["control".into(), "--keys".into(), self.keys.trim().into()];
+        if !self.title_keys.trim().is_empty() {
+            args.extend(["--title-keys".into(), self.title_keys.trim().into()]);
+        }
+        args.extend(["--nsp".into(), self.nsp.trim().into()]);
+        for extra in &self.extras {
+            let path = Path::new(extra.trim());
+            let option = match dump_kind(path) {
+                DumpKind::Update if path.is_file() => "--update",
+                DumpKind::Dlc if path.is_file() => "--dlc",
+                _ => continue,
+            };
+            args.extend([option.into(), path.into()]);
+        }
+        args.extend(["--out".into(), folder.clone().into()]);
+        let tx = self.control_tx.clone();
+        thread::spawn(move || {
+            let mut c = Command::new(cli);
+            c.args(args);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x0800_0000);
+            }
+            if c.output().is_ok_and(|o| o.status.success()) {
+                let _ = tx.send(folder);
+            }
+        });
+    }
+
+    /// Makes `folder` the game the steps are about (its files from its
+    /// homeport_game.json).
+    fn select_game(&mut self, folder: &Path) {
+        self.output = folder.display().to_string();
+        if let Some(f) = games::GameFile::read(folder) {
+            self.nsp = f.nsp;
+            self.extras = read_game_extras(folder);
+            if self.extras.is_empty() && !f.update.trim().is_empty() {
+                self.extras.push(f.update);
+            }
+        }
+        self.seen_nsp = self.nsp.clone();
+        self.seen_extras = self.extras.clone();
+    }
+
+    /// Records all source files while retaining the old update field for
+    /// Homeport versions which only understand one update.
+    fn write_game_file(&self, folder: &Path) {
+        let update = self
+            .extras
+            .iter()
+            .find(|p| dump_kind(Path::new(p.trim())) == DumpKind::Update)
+            .cloned()
+            .unwrap_or_default();
+        let _ = std::fs::write(
+            folder.join("homeport_game.json"),
+            serde_json::json!({ "nsp": self.nsp.trim(), "update": update, "extras": self.extras }).to_string(),
+        );
+    }
+
+    /// What to do to make the game in `folder` playable, in plain words.
+    fn what_to_do(&self, folder: &Path) -> String {
+        let name = games::name(folder);
+        let mut steps = Vec::new();
+        if !Path::new(self.keys.trim()).is_file() {
+            steps.push("Under \"1 Your keys\", click the green \"Find automatically\" button.".to_owned());
+        }
+        if !Path::new(self.nsp.trim()).is_file() {
+            steps.push("Under \"2 Your game\", click \"Find automatically\" and click your game.".to_owned());
+        }
+        steps.push("Scroll down and click the big \"Prepare game\" button. It takes 10 to 30 minutes. A bar shows how far along it is.".to_owned());
+        let list: Vec<String> = steps.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1)).collect();
+        format!(
+            "{name} isn't ready to play yet.\n\n{}\n\nWhen it's done, {name}'s picture on the left lights up. Click it to play.",
+            list.join("\n")
+        )
+    }
+
+    /// Before preparing a game again in a new folder: the shaders and
+    /// pipelines another folder of the same game built up (copied, so
+    /// play there starts warm).
+    fn carry_over_cache(&self, folder: &Path) {
+        let id_of = |f: &Path| {
+            game_title_id(&f.display().to_string()).or_else(|| {
+                games::GameFile::read(f)
+                    .and_then(|g| name_title_id(Path::new(&g.nsp)))
+                    .map(|id| format!("{id:016x}"))
+            })
+        };
+        let Some(mine) = id_of(folder) else { return };
+        let dest = folder.join("shader_cache");
+        for other in self.games.iter().map(PathBuf::from).filter(|g| g != folder) {
+            if id_of(&other).as_deref() != Some(mine.as_str()) {
+                continue;
+            }
+            let src = other.join("shader_cache");
+            let Ok(entries) = std::fs::read_dir(&src) else { continue };
+            let _ = std::fs::create_dir_all(&dest);
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let to = dest.join(&name);
+                if name == "pipelines.list" {
+                    // One pipeline a line: keep both lists' lines.
+                    let mut lines: Vec<String> = std::fs::read_to_string(&to).unwrap_or_default().lines().map(str::to_owned).collect();
+                    let have: std::collections::HashSet<String> = lines.iter().cloned().collect();
+                    for l in std::fs::read_to_string(e.path()).unwrap_or_default().lines() {
+                        if !l.is_empty() && !have.contains(l) {
+                            lines.push(l.to_owned());
+                        }
+                    }
+                    let _ = std::fs::write(&to, lines.join("\n") + "\n");
+                } else if !to.exists()
+                    || (name == "pipelines.vkcache" && e.metadata().map(|m| m.len()).unwrap_or(0) > to.metadata().map(|m| m.len()).unwrap_or(0))
+                {
+                    let _ = std::fs::copy(e.path(), &to);
+                }
+            }
+        }
+    }
+
+    /// Where the console fonts will come from, or why there are none.
+    fn fonts_status(&mut self) -> Result<String, String> {
+        if self.firmware_checked.elapsed() > Duration::from_secs(3) {
+            self.firmware_checked = Instant::now();
+            self.firmware_found = if self.firmware.trim().is_empty() {
+                games::find_firmware()
+            } else {
+                Some(PathBuf::from(self.firmware.trim())).filter(|p| p.is_dir())
+            };
+        }
+        let output = PathBuf::from(self.output.trim());
+        if games::has_fonts(&output.join("fonts")) {
+            return Ok("Console fonts: ready (in this game's folder)".to_owned());
+        }
+        if !self.shared_fonts.trim().is_empty() && games::has_fonts(Path::new(self.shared_fonts.trim())) {
+            return Ok("Console fonts: ready (from the fonts folder you chose)".to_owned());
+        }
+        match &self.firmware_found {
+            Some(f) => Ok(format!("Console fonts: found in your emulator's console firmware ({})", f.display())),
+            None => Err("Console fonts: not found. Games need your console's fonts. Install your console's firmware in Ryujinx or a yuzu-family emulator (Eden, Citron, …), or choose the firmware folder in Troubleshooting tools.".to_owned()),
+        }
+    }
+
+    /// Why Prepare game can't start yet (empty: it can), in plain words.
+    fn prepare_blockers(&self) -> Vec<String> {
+        let mut b = Vec::new();
+        if !Path::new(self.keys.trim()).is_file() {
+            b.push("• Step 1: your keys (click Find automatically).".to_owned());
+        }
+        let has_fonts = games::has_fonts(&PathBuf::from(self.output.trim()).join("fonts"))
+            || (!self.shared_fonts.trim().is_empty() && games::has_fonts(Path::new(self.shared_fonts.trim())))
+            || self.firmware_found.is_some();
+        if !has_fonts {
+            b.push("• Step 1: your console's fonts (install your console firmware in an emulator).".to_owned());
+        }
+        if !Path::new(self.nsp.trim()).is_file() {
+            b.push("• Step 2: your game (click Find automatically, then click your game).".to_owned());
+        }
+        b
+    }
+
+    /// Adds a game's folder to the list on the left.
+    fn remember_game(&mut self, folder: PathBuf) {
+        if folder.as_os_str().is_empty() {
+            return;
+        }
+        let folder = std::path::absolute(&folder).unwrap_or(folder).display().to_string();
+        if !self.games.iter().any(|g| Path::new(g) == Path::new(&folder)) {
+            self.games.push(folder);
+        }
+    }
+
+    /// Opens Choose a save for the game in `folder`.
+    fn play(&mut self, folder: PathBuf) {
+        // Saves played on another computer come in first; the game window
+        // then asks which save to play.
+        if let Some(root) = self.sync_root() {
+            let notes = sync::pull(&folder, &root);
+            self.sync_note = notes.join(" ");
+        }
+        let current = games::Slots::load(&folder).current;
+        self.play_slot(folder, current);
+    }
+
+    /// Opens the save manager (rename, copy, remove; sync).
+    fn manage_saves(&mut self, folder: PathBuf) {
+        self.renaming = None;
+        self.confirm_remove = None;
+        self.sync_open = false;
+        self.kick_sync();
+        if let Some(root) = self.sync_root() {
+            let notes = sync::pull(&folder, &root);
+            self.sync_note = notes.join(" ");
+        }
+        self.picker = Some(folder);
+    }
+
+    /// Syncs with linked computers in the background (Sync now, opening
+    /// Choose a save, after playing, and every two minutes).
+    fn kick_sync(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.net_last = Instant::now();
+        if net::peers().is_empty() || self.net_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (busy, tx) = (self.net_busy.clone(), self.net_tx.clone());
+        thread::spawn(move || {
+            let out = net::sync_now();
+            busy.store(false, Ordering::SeqCst);
+            let _ = tx.send(out);
+        });
+    }
+
+    /// Results of background syncs, and saves other computers sent here.
+    fn poll_sync(&mut self, ctx: &egui::Context) {
+        if self.net_last.elapsed() > Duration::from_secs(120) && !self.running {
+            self.kick_sync();
+        }
+        let mut notes: Vec<String> = std::mem::take(&mut *net::INCOMING.lock().unwrap());
+        for out in self.net_rx.try_iter().collect::<Vec<_>>() {
+            notes.extend(out.notes);
+            if !out.missed.is_empty() && out.reached.is_empty() {
+                self.sync_note = format!(
+                    "Couldn't reach {} just now. It syncs by itself when both are on the same Wi-Fi.",
+                    out.missed.join(", ")
+                );
+            }
+        }
+        if !notes.is_empty() {
+            self.sync_note = notes.join(" ");
+            ctx.request_repaint();
+        }
+        if self.net_busy.load(std::sync::atomic::Ordering::SeqCst) {
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
+        // The other computer typed this one's code.
+        if let Some(name) = net::LINKED.lock().unwrap().take() {
+            self.link_code = None;
+            self.link_open = false;
+            self.sync_note = match net::install_helper() {
+                Ok(()) => format!("Linked with {name}! Your saves now sync by themselves whenever both are on the same Wi-Fi."),
+                Err(e) => format!("Linked with {name}, but the background helper didn't start ({e}): saves sync while Homeport is open."),
+            };
+            self.kick_sync();
+        }
+    }
+
+    /// The sync folder, when sync is on and the folder is there.
+    fn sync_root(&self) -> Option<PathBuf> {
+        Some(PathBuf::from(self.sync_folder.trim())).filter(|p| !self.sync_folder.trim().is_empty() && p.is_dir())
+    }
+
+    /// Turns sync on with `root`: every game's saves go there now.
+    fn start_sync(&mut self, root: PathBuf) {
+        self.sync_folder = root.display().to_string();
+        for g in self.games.clone() {
+            let g = PathBuf::from(g);
+            sync::pull(&g, &root);
+            sync::push_all(&g, &root);
+        }
+    }
+
+    /// Plays save slot `id` of the game in `folder` (the log and crash card
+    /// work as usual).
+    fn play_slot(&mut self, folder: PathBuf, id: String) {
+        let mut slots = games::Slots::load(&folder);
+        slots.current = id.clone();
+        slots.store(&folder);
+        self.picker = None;
+        self.play_slot = id;
+        net::set_playing(&folder, true);
+        self.play_target = folder;
+        self.start(Action::Play);
+    }
+
+    /// A save's thumbnail, reloaded when the game leaves a new one.
+    fn thumb(&mut self, ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
+        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+        if let Some((t, tex)) = self.thumbs.get(path)
+            && *t == modified
+        {
+            return Some(tex.clone());
+        }
+        let img = image::open(path).ok()?.to_rgba8();
+        let (w, h) = img.dimensions();
+        let tex = ctx.load_texture(
+            format!("thumb {}", path.display()),
+            egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &img),
+            Default::default(),
+        );
+        self.thumbs.insert(path.to_path_buf(), (modified, tex.clone()));
+        Some(tex)
+    }
+
+    /// The Choose a save window: every save with its picture, when it was
+    /// last played and for how long; continue, start new, rename, copy,
+    /// remove.
+    fn save_picker(&mut self, ctx: &egui::Context) {
+        let Some(folder) = self.picker.clone() else { return };
+        let mut slots = games::Slots::load(&folder);
+        let name = games::name(&folder);
+        let mut open = true;
+        let mut action: Option<(&str, String)> = None;
+        let anchor = self.anchor_texture(ctx);
+        let mut thumbs = Vec::new();
+        for s in &slots.slots {
+            thumbs.push(self.thumb(ctx, &games::thumb_path(&folder, &s.id)));
+        }
+        let (renaming, confirm) = (self.renaming.clone(), self.confirm_remove.clone());
+        let (sync_on, sync_open, sync_note, has_syncthing) = (self.sync_root().is_some(), self.sync_open, self.sync_note.clone(), sync::has_syncthing());
+        let links = net::peers();
+        let syncing = self.net_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let link_code = self.link_code.clone();
+        let mut link_input = self.link_input.clone();
+        // The last time any linked computer synced (for "Synced" marks).
+        let synced_at = links.iter().map(|p| p.last_sync).max().unwrap_or(0);
+        let mut rename_text = renaming.as_ref().map(|r| r.1.clone()).unwrap_or_default();
+        egui::Window::new(egui::RichText::new(format!("Saves: {name}")).size(18.0).strong())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(16)))
+            .show(ctx, |ui| {
+                ui.set_width(640.0_f32.min(ctx.content_rect().width() - 80.0));
+                egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 220.0).show(ui, |ui| {
+                    // Most recently played first.
+                    let mut order: Vec<usize> = (0..slots.slots.len()).collect();
+                    order.sort_by_key(|&i| std::cmp::Reverse(slots.slots[i].last_played));
+                    for i in order {
+                        let s = slots.slots[i].clone();
+                        let last_used = s.id == slots.current;
+                        egui::Frame::new()
+                            .fill(brand::CARD)
+                            .stroke(if last_used {
+                                egui::Stroke::new(1.5_f32, brand::TEAL)
+                            } else {
+                                egui::Stroke::NONE
+                            })
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let size = egui::vec2(192.0, 108.0);
+                                    match &thumbs[i] {
+                                        Some(t) => {
+                                            ui.add(egui::Image::new(t).fit_to_exact_size(size).corner_radius(6));
+                                        }
+                                        None => {
+                                            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                                            ui.painter().rect_filled(rect, egui::CornerRadius::same(6), brand::NAVY);
+                                            ui.painter().image(
+                                                anchor.id(),
+                                                egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 10.0), egui::vec2(44.0, 44.0)),
+                                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                egui::Color32::from_gray(140),
+                                            );
+                                            ui.painter().text(
+                                                rect.center_bottom() - egui::vec2(0.0, 14.0),
+                                                egui::Align2::CENTER_CENTER,
+                                                "No picture yet",
+                                                egui::FontId::proportional(12.0),
+                                                brand::MUTED,
+                                            );
+                                        }
+                                    }
+                                    ui.add_space(8.0);
+                                    ui.vertical(|ui| {
+                                        if renaming.as_ref().is_some_and(|r| r.0 == s.id) {
+                                            ui.horizontal(|ui| {
+                                                let r = ui.add(egui::TextEdit::singleline(&mut rename_text).desired_width(200.0));
+                                                text_menu(&r, &mut rename_text);
+                                                if ui.button("Save name").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                                    action = Some(("renamed", s.id.clone()));
+                                                }
+                                            });
+                                        } else {
+                                            ui.label(egui::RichText::new(&s.name).size(18.0).strong().color(brand::TEXT));
+                                        }
+                                        let on = if s.device.is_empty() { String::new() } else { format!(" on {}", s.device) };
+                                        let when = if s.last_played == 0 {
+                                            "Not played yet".to_owned()
+                                        } else {
+                                            format!("Last played {}{on}", ago_text(s.last_played))
+                                        };
+                                        ui.label(egui::RichText::new(when).color(brand::MUTED));
+                                        ui.label(egui::RichText::new(format!("Play time: {}", games::play_time_text(s.play_secs))).color(brand::MUTED));
+                                        if last_used {
+                                            ui.label(egui::RichText::new("The save you played last").size(12.0).color(brand::TEAL));
+                                        }
+                                        if !links.is_empty() && s.last_played > 0 {
+                                            let names: Vec<&str> = links.iter().map(|p| p.name.as_str()).collect();
+                                            if synced_at >= s.last_played {
+                                                ui.label(
+                                                    egui::RichText::new(format!("✔ Synced with {} {}", names.join(", "), ago_text(synced_at)))
+                                                        .size(12.0)
+                                                        .color(brand::TEAL),
+                                                );
+                                            } else {
+                                                ui.label(
+                                                    egui::RichText::new(format!("Not synced with {} since you last played", names.join(", ")))
+                                                        .size(12.0)
+                                                        .color(brand::SAND),
+                                                );
+                                            }
+                                        }
+                                        ui.add_space(4.0);
+                                        if confirm.as_deref() == Some(s.id.as_str()) {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Remove \"{}\"? It goes to the save_backups folder, so it can be brought back.",
+                                                    s.name
+                                                ))
+                                                .color(brand::WARN),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                if ui.button("Yes, remove it").clicked() {
+                                                    action = Some(("remove", s.id.clone()));
+                                                }
+                                                if ui.button("Keep it").clicked() {
+                                                    action = Some(("keep", s.id.clone()));
+                                                }
+                                            });
+                                        } else {
+                                            ui.horizontal_wrapped(|ui| {
+                                                let label = if s.last_played == 0 { "▶  Start" } else { "▶  Continue" };
+                                                if ui.add(Self::big(label, brand::SAND).min_size(egui::vec2(150.0, 38.0))).clicked() {
+                                                    action = Some(("play", s.id.clone()));
+                                                }
+                                                if ui.button("Rename").clicked() {
+                                                    action = Some(("rename", s.id.clone()));
+                                                }
+                                                if ui
+                                                    .button("Make a copy")
+                                                    .on_hover_text("A copy to try something without risking this save")
+                                                    .clicked()
+                                                {
+                                                    action = Some(("copy", s.id.clone()));
+                                                }
+                                                if slots.slots.len() > 1 && ui.button("Remove").clicked() {
+                                                    action = Some(("ask_remove", s.id.clone()));
+                                                }
+                                            });
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(8.0);
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(Self::big("+  New save", brand::TEAL))
+                        .on_hover_text("Start the game from the beginning, keeping your other saves")
+                        .clicked()
+                    {
+                        action = Some(("new", String::new()));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(("cancel", String::new()));
+                    }
+                });
+                ui.add_space(8.0);
+                ui.separator();
+                if !links.is_empty() {
+                    // Linked: when it last synced, and Sync now.
+                    ui.horizontal_wrapped(|ui| {
+                        for p in &links {
+                            let when = if p.last_sync == 0 {
+                                "not synced yet".to_owned()
+                            } else {
+                                format!("last synced {}", ago_text(p.last_sync))
+                            };
+                            ui.label(egui::RichText::new(format!("🔄  Linked with {}: {when}", p.name)).color(brand::TEAL));
+                            if ui
+                                .small_button("Unlink")
+                                .on_hover_text("Stop syncing with this computer (your saves stay as they are)")
+                                .clicked()
+                            {
+                                action = Some(("unlink", p.id.clone()));
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if syncing {
+                            ui.spinner();
+                            ui.label("Syncing…");
+                        } else if ui.add(Self::big("Sync now", brand::TEAL).min_size(egui::vec2(130.0, 34.0))).clicked() {
+                            action = Some(("sync_now", String::new()));
+                        }
+                        ui.label(
+                            egui::RichText::new("It also syncs by itself whenever both are on the same Wi-Fi.")
+                                .size(12.0)
+                                .color(brand::MUTED),
+                        );
+                    });
+                } else if sync_on {
+                    ui.label(egui::RichText::new("🔄  Your saves sync through a shared folder.").color(brand::TEAL));
+                } else if !sync_open && ui.add(Self::big("🔄  Use your saves on another computer too", brand::TEAL)).clicked() {
+                    action = Some(("sync_open", String::new()));
+                }
+                if !sync_note.is_empty() {
+                    ui.label(egui::RichText::new(&sync_note).size(13.0).color(brand::SAND));
+                }
+                if sync_open && links.is_empty() && !sync_on {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("Link your two computers once (a PC and a Steam Deck, say). Both need Homeport, on the same Wi-Fi.")
+                            .color(brand::TEXT),
+                    );
+                    match &link_code {
+                        Some(code) => {
+                            ui.label(egui::RichText::new("On your other computer, open Choose a save, click \"Enter a code\" and type:").color(brand::MUTED));
+                            ui.label(
+                                egui::RichText::new(format!("{} {}", &code[..3], &code[3..]))
+                                    .size(44.0)
+                                    .strong()
+                                    .monospace()
+                                    .color(brand::SAND),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(egui::RichText::new("Waiting for your other computer… (the code works for 5 minutes)").color(brand::MUTED));
+                            });
+                            if cfg!(windows) {
+                                ui.label(
+                                    egui::RichText::new("If Windows asks whether Homeport may use the network, click Allow.")
+                                        .size(12.0)
+                                        .color(brand::MUTED),
+                                );
+                            }
+                            if ui.button("Cancel").clicked() {
+                                action = Some(("code_cancel", String::new()));
+                            }
+                        }
+                        None => {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add(Self::big("Show a code", brand::TEAL))
+                                    .on_hover_text("This computer shows 6 numbers; you type them on the other one")
+                                    .clicked()
+                                {
+                                    action = Some(("code_show", String::new()));
+                                }
+                                ui.label(egui::RichText::new("or").color(brand::MUTED));
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut link_input)
+                                        .hint_text("6 numbers")
+                                        .desired_width(110.0)
+                                        .font(egui::TextStyle::Heading),
+                                );
+                                text_menu(&r, &mut link_input);
+                                if ui.add(Self::big("Enter a code", brand::SAND).min_size(egui::vec2(140.0, 40.0))).clicked() {
+                                    action = Some(("code_enter", String::new()));
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.collapsing(
+                                egui::RichText::new("Other ways (Syncthing, OneDrive, Dropbox)").size(12.0).color(brand::MUTED),
+                                |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if has_syncthing && ui.button("Link with Syncthing").clicked() {
+                                            action = Some(("syncthing", String::new()));
+                                        }
+                                        if ui.button("Choose a shared folder").clicked() {
+                                            action = Some(("sync_folder", String::new()));
+                                        }
+                                    });
+                                },
+                            );
+                        }
+                    }
+                }
+            });
+        if let Some(r) = &mut self.renaming {
+            r.1 = rename_text.clone();
+        }
+        self.link_input = link_input;
+        let note = |e: String| e;
+        match action {
+            Some(("play", id)) => self.play_slot(folder, id),
+            Some(("new", _)) => {
+                let n = slots.slots.len() + 1;
+                let id = slots.add(&folder, &format!("Save {n}"));
+                slots.store(&folder);
+                self.renaming = Some((id.clone(), format!("Save {n}")));
+            }
+            Some(("rename", id)) => {
+                let current = slots.get(&id).map(|s| s.name.clone()).unwrap_or_default();
+                self.renaming = Some((id, current));
+            }
+            Some(("renamed", id)) => {
+                let text = rename_text.trim().to_owned();
+                if let Some(s) = slots.slots.iter_mut().find(|s| s.id == id)
+                    && !text.is_empty()
+                {
+                    s.name = text;
+                }
+                slots.store(&folder);
+                self.renaming = None;
+            }
+            Some(("copy", id)) => match slots.copy(&folder, &id) {
+                Ok(_) => slots.store(&folder),
+                Err(e) => self.log = note(e),
+            },
+            Some(("ask_remove", id)) => self.confirm_remove = Some(id),
+            Some(("keep", _)) => self.confirm_remove = None,
+            Some(("remove", id)) => {
+                match slots.remove(&folder, &id) {
+                    Ok(()) => slots.store(&folder),
+                    Err(e) => self.log = note(e),
+                }
+                self.confirm_remove = None;
+            }
+            Some(("cancel", _)) => self.picker = None,
+            Some(("sync_open", _)) => self.sync_open = true,
+            Some(("unlink", id)) => {
+                net::unlink(&id);
+                self.sync_note = "Unlinked. Your saves on this computer stay as they are.".to_owned();
+            }
+            Some(("sync_now", _)) => {
+                self.sync_note.clear();
+                self.kick_sync();
+            }
+            Some(("code_show", _)) => {
+                self.sync_note.clear();
+                self.link_code = Some(net::start_pairing());
+            }
+            Some(("code_cancel", _)) => {
+                net::stop_pairing();
+                self.link_code = None;
+            }
+            Some(("code_enter", _)) => {
+                self.sync_note = match net::pair_with_code(&self.link_input) {
+                    Ok(name) => {
+                        self.link_input.clear();
+                        let helper = net::install_helper()
+                            .err()
+                            .map(|e| format!(" (The background helper didn't start: {e}; saves sync while Homeport is open.)"))
+                            .unwrap_or_default();
+                        self.kick_sync();
+                        format!("Linked with {name}! Your saves now sync by themselves whenever both are on the same Wi-Fi.{helper}")
+                    }
+                    Err(e) => e,
+                };
+            }
+            Some(("syncthing", _)) => match sync::link_syncthing() {
+                Ok(root) => {
+                    self.start_sync(root);
+                    self.sync_note =
+                        "Linked. Do the same on your other computer (open Choose a save there and press Link with Syncthing); then your saves follow you."
+                            .to_owned();
+                }
+                Err(e) => self.sync_note = format!("Couldn't link with Syncthing: {e}"),
+            },
+            Some(("sync_folder", _)) => {
+                if let Some(root) = rfd::FileDialog::new().set_title("A folder your computers share").pick_folder() {
+                    self.start_sync(root);
+                    self.sync_note = "Sync is on. Choose the same shared folder on your other computer.".to_owned();
+                }
+            }
+            _ => {}
+        }
+        if !open {
+            self.picker = None;
+        }
+    }
+
+    /// The game in `folder` as a Steam shortcut. Windows: Homeport's
+    /// launcher (`swrc-gui --launch`, no console window); elsewhere `swrc`
+    /// itself with its log in a file.
+    fn steam_shortcut(&self, folder: &Path) -> Result<steam::Shortcut, String> {
+        let start_dir = std::path::absolute(folder).map_err(|e| e.to_string())?;
+        if !games::is_prepared(&start_dir) {
+            return Err("Prepare the game first.".into());
+        }
+        // Homeport's launcher: the last save played, no console window, the
+        // log in a file, play time and picture recorded.
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let args = vec!["--launch".to_owned(), start_dir.display().to_string()];
+        // The name: the game's own (control.nacp), else its file's.
+        let name = steam::nacp_name(&start_dir).unwrap_or_else(|| {
+            if Path::new(self.output.trim()) == folder && !self.nsp.trim().is_empty() {
+                steam::name_from_file(Path::new(self.nsp.trim()))
+            } else {
+                games::name(&start_dir)
+            }
+        });
+        // The icon Steam shows in lists (a PNG beside the game).
+        let icon = steam::icon_jpeg(&start_dir).and_then(|jpeg| {
+            let path = start_dir.join("control").join("icon.png");
+            image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).ok()?.save(&path).ok()?;
+            Some(path)
+        });
+        Ok(steam::Shortcut {
+            name,
+            exe,
+            start_dir,
+            args,
+            icon,
+        })
+    }
+
+    /// Adds the game to Steam (named `name`, when given); says what happened.
+    fn add_to_steam_text(&self, folder: &Path, name: Option<String>) -> Result<String, String> {
+        let mut sc = self.steam_shortcut(folder)?;
+        if let Some(n) = name.filter(|n| !n.trim().is_empty()) {
+            sc.name = n.trim().to_owned();
+        }
+        let icon = steam::icon_jpeg(&sc.start_dir);
+        steam::add(&sc, icon.as_deref())
+    }
+
+    fn add_to_steam(&mut self, folder: &Path) {
+        self.log = match self.add_to_steam_text(folder, None) {
+            Ok(message) => message,
+            Err(e) => format!("Could not add the game to Steam: {e}"),
+        };
+        self.problem = None;
+    }
+
+    fn desktop_shortcut(&mut self, folder: &Path) {
+        self.log = match games::desktop_shortcut(folder) {
+            Ok(m) => m,
+            Err(e) => format!("Could not make the shortcut: {e}"),
+        };
+    }
+
+    fn start(&mut self, action: Action) {
+        if self.running {
+            return;
+        }
+        let commands = match self.commands(action) {
+            Ok(c) => c,
+            Err(message) => {
+                self.log = message;
+                return;
+            }
+        };
+        let cli = match cli_path() {
+            Ok(path) => path,
+            Err(message) => {
+                self.log = message;
+                return;
+            }
+        };
+        let (sender, receiver) = mpsc::channel();
+        self.receiver = Some(receiver);
+        self.running = true;
+        self.log = match action {
+            Action::Info => "Inspecting archive…".to_owned(),
+            Action::Extract => "Extracting… Large archives can take a while.".to_owned(),
+            Action::Recompile => "Recompiling…".to_owned(),
+            Action::Build => "Building with the C compiler… This can take several minutes for a large game.".to_owned(),
+            Action::Prepare => "Extracting, recompiling and building… This can take a long time for a large game.".to_owned(),
+            Action::Play => "Running the game in its own window. Its log appears here when it exits.\n\
+                             Keyboard: arrows = D-pad, L/K/I/J = A/B/X/Y, Enter = +, WASD = left stick, F1 = controllers."
+                .to_owned(),
+        };
+
+        self.action = Some(action);
+        if action == Action::Prepare {
+            self.carry_over_cache(&PathBuf::from(self.output.trim()));
+        }
+        self.job_started = Instant::now();
+        self.step = (0, commands.len(), String::new());
+        self.phase = None;
+        let play = action == Action::Play;
+        thread::spawn(move || {
+            let count = commands.len();
+            for (index, args) in commands.iter().enumerate() {
+                let name = args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+                let _ = sender.send(JobEvent::Step { index, count, name });
+                match run_step(&cli, args, play, &sender) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = sender.send(JobEvent::Finished { success: false });
+                        return;
+                    }
+                    Err(message) => {
+                        let _ = sender.send(JobEvent::Failed(message));
+                        return;
+                    }
+                }
+            }
+            let _ = sender.send(JobEvent::Finished { success: true });
+        });
+    }
+
+    fn poll(&mut self, context: &egui::Context) {
+        if !self.running {
+            return;
+        }
+        context.request_repaint_after(Duration::from_millis(250));
+        let Some(receiver) = &self.receiver else {
+            return;
+        };
+        let events: Vec<JobEvent> = receiver.try_iter().collect();
+        for event in events {
+            match event {
+                JobEvent::Step { index, count, name } => {
+                    let title = match name.as_str() {
+                        "extract" => "Extract",
+                        "recomp" => "Recompile",
+                        "build" => "Build",
+                        "fonts" => "Console fonts",
+                        "shaders" => "Shaders",
+                        "run" => "Play",
+                        "info" => "Inspect",
+                        other => other,
+                    };
+                    self.step = (index, count, title.to_owned());
+                    self.phase = None;
+                    self.log.push_str(&format!("\n── {title} ──\n"));
+                }
+                JobEvent::Line(line) => {
+                    self.log.push_str(&line);
+                    self.log.push('\n');
+                }
+                JobEvent::Progress { phase, done, total } if phase == "compile.files" => self.files = Some((done, total)),
+                JobEvent::Progress { phase, done, total } => match &mut self.phase {
+                    Some(p) if p.phase == phase => p.report(done, total),
+                    _ => {
+                        self.files = None;
+                        self.phase = Some(PhaseState::new(phase, done, total))
+                    }
+                },
+                JobEvent::Finished { success } => {
+                    self.running = false;
+                    self.phase = None;
+                    if !success && self.step.2 == "Play" {
+                        self.problem = Some(self.crash_report());
+                    }
+                    if self.action == Some(Action::Play) {
+                        net::set_playing(&self.play_target, false);
+                        // The save chosen in the game window.
+                        self.play_slot = games::Slots::load(&self.play_target).current;
+                        games::Slots::finish_session(&self.play_target, &self.play_slot, self.job_started.elapsed().as_secs());
+                        self.kick_sync();
+                        if let Some(root) = self.sync_root()
+                            && let Err(e) = sync::push(&self.play_target, &root, &self.play_slot)
+                        {
+                            self.log.push_str(&format!("\nSave sync: {e}\n"));
+                        }
+                    }
+                    if success && self.action == Some(Action::Prepare) {
+                        self.remember_game(PathBuf::from(self.output.trim()));
+                        self.icons.remove(&PathBuf::from(self.output.trim()));
+                        self.guide = None;
+                        self.log.push_str("\nThe game is ready: click it in the list on the left, or press Play.\n");
+                    }
+                    let took = duration_text(self.job_started.elapsed());
+                    self.log.push_str(&if success {
+                        format!("\n✔ Done in {took}.\n")
+                    } else {
+                        format!("\n✘ Stopped after {took}: the step above failed (details just above).\n")
+                    });
+                }
+                JobEvent::Failed(message) => {
+                    self.running = false;
+                    self.phase = None;
+                    self.log.push_str(&format!("\n✘ {message}\n"));
+                }
+            }
+        }
+        // Keep the log from growing without bound on very chatty runs.
+        const MAX_LOG: usize = 400_000;
+        if self.log.len() > MAX_LOG {
+            let cut = self.log.len() - MAX_LOG;
+            let cut = (cut..self.log.len()).find(|i| self.log.is_char_boundary(*i)).unwrap_or(0);
+            self.log.drain(..cut);
+        }
+        if !self.running {
+            self.receiver = None;
+        }
+    }
+
+    /// What the game said before it stopped: the log's last lines, saved
+    /// as crash_reports/<time>.txt in the working folder.
+    fn crash_report(&self) -> String {
+        let tail: Vec<&str> = self.log.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect();
+        let important: Vec<&str> = tail
+            .iter()
+            .copied()
+            .filter(|l| {
+                let l = l.to_ascii_lowercase();
+                l.contains("crash") || l.contains("fatal") || l.contains("error") || l.contains("panicked") || l.contains("abort")
+            })
+            .collect();
+        let summary = if important.is_empty() {
+            tail[tail.len().saturating_sub(6)..].join("\n")
+        } else {
+            important[important.len().saturating_sub(6)..].join("\n")
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let dir = self.play_target.join("crash_reports");
+        let file = dir.join(format!("crash_{stamp}.txt"));
+        let saved = std::fs::create_dir_all(&dir)
+            .and_then(|_| {
+                std::fs::write(
+                    &file,
+                    format!(
+                        "Homeport {} ({}) on {} {}\n\n{}\n",
+                        updater::VERSION,
+                        updater::GIT,
+                        std::env::consts::OS,
+                        std::env::consts::ARCH,
+                        tail.join("\n")
+                    ),
+                )
+            })
+            .map(|_| format!("\n\nThe full report is in {}", file.display()))
+            .unwrap_or_default();
+        // Code the converter didn't find: the run recorded it, and
+        // preparing again adds it. Said in plain words first.
+        let hint = if self.log.contains("no recompiled function") {
+            "The game reached a piece of its code Homeport hadn't converted. Homeport has noted it: press Prepare again, and this spot will work the next time.\n\n"
+        } else {
+            ""
+        };
+        format!("{hint}{summary}{saved}")
+    }
+
+    /// The settings worth keeping between runs (paths only, never key
+    /// contents).
+    fn settings_json(&self) -> String {
+        serde_json::json!({
+            "keys": self.keys, "title_keys": self.title_keys, "nsp": self.nsp,
+            "extras": self.extras, "output": self.output,
+            "shared_fonts": self.shared_fonts, "update_feed": self.update_feed,
+            "firmware": self.firmware, "games": self.games, "games_root": self.games_root,
+            "sync_folder": self.sync_folder, "library_chosen": self.library_chosen,
+        })
+        .to_string()
+    }
+
+    fn load_settings(&mut self) {
+        let Some(path) = settings_path() else { return };
+        let Ok(text) = std::fs::read_to_string(path) else { return };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+        let get = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
+        for (k, field) in [
+            ("keys", &mut self.keys),
+            ("title_keys", &mut self.title_keys),
+            ("nsp", &mut self.nsp),
+            ("output", &mut self.output),
+            ("shared_fonts", &mut self.shared_fonts),
+            ("firmware", &mut self.firmware),
+            ("games_root", &mut self.games_root),
+            ("sync_folder", &mut self.sync_folder),
+        ] {
+            if let Some(x) = get(k) {
+                *field = x;
+            }
+        }
+        if let Some(f) = get("update_feed").filter(|f| !f.is_empty()) {
+            self.update_feed = f;
+        }
+        self.library_chosen = v.get("library_chosen").and_then(|x| x.as_bool()).unwrap_or(false);
+        if let Some(list) = v.get("games").and_then(|g| g.as_array()) {
+            self.games = list.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect();
+        }
+        if let Some(list) = v.get("extras").and_then(|x| x.as_array()) {
+            self.extras = list.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect();
+        } else {
+            self.extras.extend(get("update_nsp").filter(|x| !x.trim().is_empty()));
+            if let Some(list) = v.get("dlc").and_then(|x| x.as_array()) {
+                self.extras.extend(list.iter().filter_map(|x| x.as_str().map(str::to_owned)));
+            }
+        }
+        self.extras.dedup();
+        // A game prepared before the list existed.
+        let output = PathBuf::from(self.output.trim());
+        if games::is_prepared(&output) {
+            if games::GameFile::read(&output).is_none() && !self.nsp.trim().is_empty() {
+                self.write_game_file(&output);
+            }
+            self.remember_game(output);
+        }
+        self.seen_nsp = self.nsp.clone();
+        self.seen_extras = self.extras.clone();
+        // What's on disk: anything added while loading (a game found in the
+        // list) is written at the next save check.
+        self.saved = text;
+    }
+
+    /// Saves the settings when they changed (checked about once a second).
+    fn save_settings(&mut self) {
+        if self.saved_at.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.saved_at = Instant::now();
+        let now = self.settings_json();
+        if now != self.saved
+            && let Some(path) = settings_path()
+        {
+            let _ = std::fs::create_dir_all(path.parent().unwrap());
+            if std::fs::write(&path, &now).is_ok() {
+                self.saved = now;
+            }
+        }
+    }
+
+    /// Checks the release feed in the background.
+    fn check_for_updates(&mut self) {
+        let feed = self.update_feed.trim().to_owned();
+        if feed.is_empty() {
+            self.update_state = UpdateState::Off;
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        self.update_state = UpdateState::Checking;
+        thread::spawn(move || {
+            let _ = tx.send(UpdateMsg::Checked(updater::check(&feed)));
+        });
+    }
+
+    fn install_update(&mut self, release: updater::Release) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        self.update_state = UpdateState::Installing(0, release.files.len());
+        thread::spawn(move || {
+            let result = updater::install_dir().and_then(|dir| {
+                let progress = tx.clone();
+                updater::install(&release, &dir, move |i, n| {
+                    let _ = progress.send(UpdateMsg::Progress(i, n));
+                })
+                .map(|_| release.version.clone())
+            });
+            let _ = tx.send(UpdateMsg::Installed(result));
+        });
+    }
+
+    fn poll_updates(&mut self) {
+        let Some(rx) = &self.update_rx else { return };
+        for msg in rx.try_iter().collect::<Vec<_>>() {
+            self.update_state = match msg {
+                UpdateMsg::Checked(Ok(Some(r))) => UpdateState::Available(r),
+                UpdateMsg::Checked(Ok(None)) => UpdateState::UpToDate,
+                UpdateMsg::Checked(Err(e)) | UpdateMsg::Installed(Err(e)) => UpdateState::Failed(e),
+                UpdateMsg::Progress(i, n) => UpdateState::Installing(i, n),
+                UpdateMsg::Installed(Ok(v)) => UpdateState::Installed(v),
+            };
+        }
+    }
+
+    /// The update banner (only when there is something to say).
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let mut install = None;
+        let (text, color) = match &self.update_state {
+            UpdateState::Available(r) => {
+                install = Some(r.clone());
+                (
+                    format!(
+                        "Homeport {} is available (you have {}).{}",
+                        r.version,
+                        updater::VERSION,
+                        if r.notes.is_empty() { String::new() } else { format!("\n{}", r.notes) }
+                    ),
+                    brand::TEAL,
+                )
+            }
+            UpdateState::Installing(i, n) => (format!("Downloading the update: {i} of {n} files..."), brand::TEAL),
+            UpdateState::Installed(v) => (
+                format!("Homeport {v} is installed. Close Homeport and open it again to use it. If the notes say so, press Prepare game once more."),
+                brand::SAND,
+            ),
+            _ => return,
+        };
+        egui::Frame::new()
+            .fill(brand::CARD)
+            .stroke(egui::Stroke::new(1.5_f32, color))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new(text).color(brand::TEXT));
+                if let Some(r) = install {
+                    ui.horizontal(|ui| {
+                        if ui.button("Update now").clicked() {
+                            self.install_update(r);
+                        }
+                        if ui.button("Later").clicked() {
+                            self.update_state = UpdateState::UpToDate;
+                        }
+                    });
+                }
+            });
+        ui.add_space(8.0);
+    }
+
+    /// Picks every update and DLC found for the chosen game.
+    fn match_extras(&mut self) {
+        let game = Path::new(self.nsp.trim());
+        let mut candidates = self.found_updates.clone();
+        candidates.extend(self.found_dlc.clone());
+        if let Some(folder) = game.parent()
+            && let Ok(entries) = std::fs::read_dir(folder)
+        {
+            candidates.extend(
+                entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("nsp"))),
+            );
+        }
+        candidates.sort();
+        candidates.dedup();
+        self.extras = candidates
+            .into_iter()
+            .filter(|p| p != game && dump_kind(p) != DumpKind::Game && extra_matches_game(game, p))
+            .map(|p| p.display().to_string())
+            .collect();
+    }
+
+    /// The progress panel shown while a job runs.
+    fn progress_ui(&self, ui: &mut egui::Ui) {
+        let (index, count, title) = &self.step;
+        let elapsed = self.job_started.elapsed();
+        ui.horizontal(|ui| {
+            ui.spinner();
+            if *count > 1 {
+                ui.strong(format!("Step {} of {count}: {title}", index + 1));
+            } else {
+                ui.strong(title.as_str());
+            }
+            ui.label(format!("· {} elapsed", duration_text(elapsed)));
+        });
+        let Some(p) = &self.phase else { return };
+        let (name, remarks) = phase_text(&p.phase);
+        let in_phase = p.started.elapsed();
+        let fraction = if p.total > 0 { (p.done as f32 / p.total as f32).clamp(0.0, 1.0) } else { 0.0 };
+        let mut text = if p.total > 0 {
+            format!("{name}: {:.0}%", fraction * 100.0)
+        } else {
+            name.to_owned()
+        };
+        if p.phase == "analyze" {
+            text = format!("{name}: {} found so far", p.done);
+        }
+        // Compiling: in files, and honest about the slow tail (a few large
+        // files can take minutes each while the bar barely moves).
+        let tail = match self.files {
+            Some((done, total)) if p.phase == "compile" && total > 0 => {
+                text = format!("{name}: {done} of {total} files");
+                let left = total - done;
+                let cores = std::thread::available_parallelism().map_or(4, |n| n.get()) as u64;
+                (left > 0 && left <= cores).then_some(left)
+            }
+            _ => None,
+        };
+        if let Some(left) = tail {
+            let files = if left == 1 { "file is".to_string() } else { format!("{left} files are") };
+            text.push_str(&format!(" · the last {files} large and can take several minutes"));
+        } else if p.phase != "analyze" && p.done < p.total {
+            match p.left() {
+                Some(left) if left >= 5.0 => text.push_str(&format!(" · about {} left", duration_text(Duration::from_secs_f64(left)))),
+                Some(_) => text.push_str(" · almost done"),
+                None => {}
+            }
+        }
+        let bar = egui::ProgressBar::new(fraction).text(text);
+        ui.add(if p.total == 0 || p.phase == "analyze" { bar.animate(true) } else { bar });
+        let remark = remarks[(in_phase.as_secs() / 8) as usize % remarks.len()];
+        ui.weak(remark);
+    }
+
+    fn path_row(ui: &mut egui::Ui, label: &str, value: &mut String, browse: impl FnOnce(&mut String)) {
+        ui.label(label);
+        // Leave room for the Browse button beside the text box.
+        ui.horizontal(|ui| {
+            let button = 90.0;
+            let width = (ui.available_width() - button).max(120.0);
+            let resp = ui.add(egui::TextEdit::singleline(value).desired_width(width));
+            text_menu(&resp, value);
+            if ui.button("Browse…").clicked() {
+                browse(value);
+            }
+        });
+    }
+}
+
+/// Homeport's colours.
+mod brand {
+    use eframe::egui::Color32;
+    pub const NAVY: Color32 = Color32::from_rgb(0x0f, 0x1b, 0x2d);
+    pub const PANEL: Color32 = Color32::from_rgb(0x16, 0x25, 0x3b);
+    pub const CARD: Color32 = Color32::from_rgb(0x1c, 0x2e, 0x48);
+    pub const TEAL: Color32 = Color32::from_rgb(0x2e, 0xc4, 0xb6);
+    pub const SAND: Color32 = Color32::from_rgb(0xff, 0xd1, 0x66);
+    pub const TEXT: Color32 = Color32::from_rgb(0xe8, 0xee, 0xf6);
+    pub const MUTED: Color32 = Color32::from_rgb(0x9a, 0xab, 0xc4);
+    pub const STEAM: Color32 = Color32::from_rgb(0x8f, 0xb8, 0xe8);
+    pub const WARN: Color32 = Color32::from_rgb(0xF0, 0x9A, 0x8A);
+}
+
+impl SwrcApp {
+    /// A numbered step: a card with a title, a hint and its contents.
+    fn step_card(ui: &mut egui::Ui, number: u32, title: &str, hint: &str, contents: impl FnOnce(&mut egui::Ui)) {
+        egui::Frame::new()
+            .fill(brand::CARD)
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 13.0, brand::TEAL);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        number.to_string(),
+                        egui::FontId::proportional(15.0),
+                        brand::NAVY,
+                    );
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(title).size(17.0).strong().color(brand::TEXT));
+                });
+                ui.label(egui::RichText::new(hint).color(brand::MUTED));
+                ui.add_space(6.0);
+                contents(ui);
+            });
+        ui.add_space(10.0);
+    }
+
+    /// The "Find automatically" button of a step.
+    fn find_button(ui: &mut egui::Ui) -> bool {
+        let b = egui::Button::new(egui::RichText::new("🔍  Find automatically").color(brand::NAVY).strong())
+            .fill(brand::TEAL)
+            .corner_radius(egui::CornerRadius::same(6));
+        let r = ui.add(b);
+        ui.add_space(4.0);
+        r.clicked()
+    }
+
+    /// A step's result line (nothing when empty).
+    fn note(ui: &mut egui::Ui, text: &str) {
+        if !text.is_empty() {
+            ui.label(egui::RichText::new(text).color(brand::SAND));
+        }
+    }
+
+    /// A big filled button (add it with `ui.add_enabled` to grey it out).
+    fn big(text: &str, fill: egui::Color32) -> egui::Button<'static> {
+        egui::Button::new(egui::RichText::new(text.to_owned()).size(17.0).strong().color(brand::NAVY))
+            .fill(fill)
+            .corner_radius(egui::CornerRadius::same(8))
+            .min_size(egui::vec2(180.0, 44.0))
+    }
+
+    /// The anchor as a texture (games without an icon of their own).
+    fn anchor_texture(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
+        self.anchor
+            .get_or_insert_with(|| {
+                ctx.load_texture(
+                    "anchor",
+                    egui::ColorImage::from_rgba_unmultiplied([96, 96], &icon::anchor_rgba(96)),
+                    Default::default(),
+                )
+            })
+            .clone()
+    }
+
+    /// A game's icon (from its control data), loaded once; grey when the
+    /// game isn't ready yet.
+    fn icon_for(&mut self, ctx: &egui::Context, folder: &Path, ready: bool) -> egui::TextureHandle {
+        if !self.icons.contains_key(folder) {
+            let t = steam::icon_jpeg(folder)
+                .and_then(|j| image::load_from_memory_with_format(&j, image::ImageFormat::Jpeg).ok())
+                .map(|img| {
+                    let img = img.resize_exact(96, 96, image::imageops::FilterType::Triangle).to_rgba8();
+                    let mut grey = img.clone();
+                    for p in grey.pixels_mut() {
+                        let l = ((p[0] as u32 * 30 + p[1] as u32 * 59 + p[2] as u32 * 11) / 100 / 2 + 40) as u8;
+                        *p = image::Rgba([l, l, l, p[3]]);
+                    }
+                    let load =
+                        |name: String, i: &image::RgbaImage| ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied([96, 96], i), Default::default());
+                    (
+                        load(format!("icon {}", folder.display()), &img),
+                        load(format!("grey {}", folder.display()), &grey),
+                    )
+                });
+            self.icons.insert(folder.to_path_buf(), t);
+        }
+        match self.icons[folder].clone() {
+            Some((bright, grey)) => {
+                if ready {
+                    bright
+                } else {
+                    grey
+                }
+            }
+            None => self.anchor_texture(ctx),
+        }
+    }
+
+    /// The Save sync box under the game list: linked computers, when they
+    /// last synced, Sync now; or Link another computer.
+    fn sync_box(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("SAVE SYNC").size(13.0).strong().color(brand::MUTED));
+        ui.add_space(4.0);
+        let links = net::peers();
+        if links.is_empty() {
+            ui.label(
+                egui::RichText::new("Play on a Steam Deck or another PC too? Link it and your saves follow you.")
+                    .size(12.0)
+                    .color(brand::MUTED),
+            );
+            ui.add_space(4.0);
+            if ui
+                .add(Self::big("Link another computer", brand::TEAL).min_size(egui::vec2(ui.available_width(), 38.0)))
+                .clicked()
+            {
+                self.link_open = true;
+            }
+        } else {
+            for p in &links {
+                let when = if p.last_sync == 0 {
+                    "not synced yet".to_owned()
+                } else {
+                    format!("synced {}", ago_text(p.last_sync))
+                };
+                ui.label(egui::RichText::new(format!("🔄 {}", p.name)).strong().color(brand::TEAL));
+                ui.label(egui::RichText::new(when).size(12.0).color(brand::MUTED));
+            }
+            ui.add_space(4.0);
+            if self.net_busy.load(std::sync::atomic::Ordering::SeqCst) {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Syncing…");
+                });
+            } else if ui
+                .add(Self::big("Sync now", brand::TEAL).min_size(egui::vec2(ui.available_width(), 34.0)))
+                .clicked()
+            {
+                self.sync_note.clear();
+                self.kick_sync();
+            }
+            if ui.small_button("Link another computer").clicked() {
+                self.link_open = true;
+            }
+        }
+        if !self.sync_note.is_empty() && self.picker.is_none() {
+            ui.label(egui::RichText::new(&self.sync_note).size(12.0).color(brand::SAND));
+        }
+    }
+
+    /// Link another computer: show a code here, or type the other's code.
+    fn link_window(&mut self, ctx: &egui::Context) {
+        if !self.link_open {
+            return;
+        }
+        let mut open = true;
+        let mut action = None;
+        let code = self.link_code.clone();
+        let mut input = self.link_input.clone();
+        let note = self.sync_note.clone();
+        egui::Window::new(egui::RichText::new("Link another computer").size(18.0).strong())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(18)))
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Your saves will follow you between this computer and another one (a Steam Deck, say). Both need Homeport and the same Wi-Fi.",
+                    )
+                    .color(brand::TEXT),
+                );
+                ui.add_space(10.0);
+                match &code {
+                    Some(c) => {
+                        ui.label(egui::RichText::new("On the other computer, click \"Link another computer\", then type these numbers:").color(brand::MUTED));
+                        ui.label(
+                            egui::RichText::new(format!("{} {}", &c[..3], &c[3..]))
+                                .size(48.0)
+                                .strong()
+                                .monospace()
+                                .color(brand::SAND),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(egui::RichText::new("Waiting for the other computer… (5 minutes)").color(brand::MUTED));
+                        });
+                        if cfg!(windows) {
+                            ui.label(
+                                egui::RichText::new("If Windows asks whether Homeport may use the network, click Allow.")
+                                    .size(12.0)
+                                    .color(brand::MUTED),
+                            );
+                        }
+                        if ui.button("Cancel").clicked() {
+                            action = Some("cancel");
+                        }
+                    }
+                    None => {
+                        ui.label(egui::RichText::new("1. On ONE computer, click Show a code.").strong().color(brand::TEXT));
+                        if ui.add(Self::big("Show a code", brand::TEAL)).clicked() {
+                            action = Some("show");
+                        }
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new("2. On the OTHER computer, type that code here:")
+                                .strong()
+                                .color(brand::TEXT),
+                        );
+                        ui.horizontal(|ui| {
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut input)
+                                    .hint_text("6 numbers")
+                                    .desired_width(140.0)
+                                    .font(egui::TextStyle::Heading),
+                            );
+                            text_menu(&r, &mut input);
+                            if ui.add(Self::big("Link", brand::SAND).min_size(egui::vec2(110.0, 40.0))).clicked() {
+                                action = Some("enter");
+                            }
+                        });
+                    }
+                }
+                if !note.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(&note).color(brand::SAND));
+                }
+            });
+        self.link_input = input;
+        match action {
+            Some("show") => {
+                self.sync_note.clear();
+                self.link_code = Some(net::start_pairing());
+            }
+            Some("cancel") => {
+                net::stop_pairing();
+                self.link_code = None;
+            }
+            Some("enter") => {
+                self.sync_note = match net::pair_with_code(&self.link_input) {
+                    Ok(name) => {
+                        self.link_input.clear();
+                        self.link_open = false;
+                        let helper = net::install_helper()
+                            .err()
+                            .map(|e| format!(" (The background helper didn't start: {e}; saves sync while Homeport is open.)"))
+                            .unwrap_or_default();
+                        self.kick_sync();
+                        format!("Linked with {name}! Your saves now sync by themselves whenever both are on the same Wi-Fi.{helper}")
+                    }
+                    Err(e) => e,
+                };
+            }
+            _ => {}
+        }
+        // Linked from the other side: poll_sync takes it from here.
+        if self.link_code.is_some() && !net::peers().is_empty() && net::LINKED.lock().unwrap().is_some() {
+            self.link_open = false;
+        }
+        if !open {
+            net::stop_pairing();
+            self.link_code = None;
+            self.link_open = false;
+        }
+    }
+
+    /// The list on the left: every game Homeport supports (grey until it's
+    /// set up and prepared here); click a ready one to play it.
+    fn library(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("GAMES").size(13.0).strong().color(brand::MUTED));
+        ui.add_space(8.0);
+        // Supported games not set up here yet.
+        let have: Vec<String> = self
+            .games
+            .iter()
+            .filter_map(|g| {
+                let g = PathBuf::from(g);
+                games::title_id(&g).or_else(|| {
+                    games::GameFile::read(&g)
+                        .and_then(|f| name_title_id(Path::new(&f.nsp)))
+                        .map(|id| format!("{id:016x}"))
+                })
+            })
+            .collect();
+        for (tid, title) in games::SUPPORTED {
+            if have.iter().any(|h| h == tid) {
+                continue;
+            }
+            let tex = self.anchor_texture(ui.ctx());
+            let card = egui::Frame::new()
+                .fill(brand::CARD)
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Image::new(&tex)
+                                .fit_to_exact_size(egui::vec2(44.0, 44.0))
+                                .tint(egui::Color32::from_gray(120)),
+                        );
+                        ui.vertical(|ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(*title).strong().color(brand::MUTED)).truncate());
+                            ui.label(egui::RichText::new("Not set up yet").size(12.0).color(brand::MUTED));
+                        });
+                    });
+                })
+                .response
+                .interact(egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if card.clicked() {
+                self.guide = Some(format!(
+                    "To play {title}:\n\n1. Under \"1 Your keys\", click \"Find automatically\".\n2. Under \"2 Your game\", click \"Find automatically\" and click {title} (your own dump of it, an .nsp or .xci).\n3. Scroll down and click \"Prepare game\". It takes 10 to 30 minutes.\n\nThen its picture lights up here: click it to play."
+                ));
+            }
+            ui.add_space(6.0);
+        }
+        let mut play = None;
+        let mut delete = None;
+        let mut saves = None;
+        let mut properties = None;
+        let mut report = None;
+        let mut steam = None;
+        let mut shortcut = None;
+        let mut setup = None;
+        let mut explain = None;
+        for g in self.games.clone() {
+            let folder = PathBuf::from(&g);
+            let ready = games::is_prepared(&folder);
+            let tex = self.icon_for(ui.ctx(), &folder, ready);
+            let name = games::name(&folder);
+            let card = egui::Frame::new()
+                .fill(brand::CARD)
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let image = egui::Image::new(&tex).fit_to_exact_size(egui::vec2(44.0, 44.0)).corner_radius(6);
+                        ui.add(if ready { image } else { image.tint(egui::Color32::from_gray(170)) });
+                        ui.vertical(|ui| {
+                            let color = if ready { brand::TEXT } else { brand::MUTED };
+                            ui.add(egui::Label::new(egui::RichText::new(&name).strong().color(color)).truncate());
+                            let (text, color) = if ready {
+                                ("▶  Click to play", brand::TEAL)
+                            } else {
+                                ("Not ready yet", brand::MUTED)
+                            };
+                            ui.label(egui::RichText::new(text).size(12.0).color(color));
+                        });
+                    });
+                })
+                .response
+                .interact(egui::Sense::click());
+            let card = card.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if card.hovered() {
+                ui.painter().rect_stroke(
+                    card.rect,
+                    egui::CornerRadius::same(8),
+                    egui::Stroke::new(1.5_f32, brand::TEAL),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if card.clicked() && ready && !self.running {
+                play = Some(folder.clone());
+            } else if card.clicked() && !ready {
+                setup = Some(folder.clone());
+                explain = Some(folder.clone());
+            }
+            card.context_menu(|ui| {
+                if ui.add_enabled(ready, egui::Button::new("Play")).clicked() {
+                    play = Some(folder.clone());
+                    ui.close();
+                }
+                if ui.button("Saves…").clicked() {
+                    saves = Some(folder.clone());
+                    ui.close();
+                }
+                if self.steam_found && ui.add_enabled(ready, egui::Button::new("Add to Steam")).clicked() {
+                    steam = Some(folder.clone());
+                    ui.close();
+                }
+                if ui.add_enabled(ready, egui::Button::new("Desktop shortcut")).clicked() {
+                    shortcut = Some(folder.clone());
+                    ui.close();
+                }
+                if ui.button("Open its folder").clicked() {
+                    let _ = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(&folder).spawn();
+                    ui.close();
+                }
+                if ui.button("Properties").clicked() {
+                    properties = Some(folder.clone());
+                    ui.close();
+                }
+                if ui.button("Report a problem…").clicked() {
+                    report = Some(folder.clone());
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(ready, egui::Button::new("Delete build"))
+                    .on_hover_text("Frees the space the converted game takes; your saves stay")
+                    .clicked()
+                {
+                    delete = Some(folder.clone());
+                    ui.close();
+                }
+            });
+            ui.add_space(6.0);
+        }
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Right-click a game for more.").size(11.0).color(brand::MUTED));
+        if let Some(f) = play.filter(|_| !self.running) {
+            self.play(f);
+        }
+        if let Some(f) = steam {
+            self.add_to_steam(&f);
+        }
+        if let Some(f) = shortcut {
+            self.desktop_shortcut(&f);
+        }
+        if let Some(f) = setup {
+            self.select_game(&f);
+        }
+        if let Some(f) = saves {
+            self.manage_saves(f);
+        }
+        if let Some(f) = properties {
+            self.select_game(&f);
+            self.properties = Some(f);
+        }
+        if let Some(f) = report {
+            self.open_report(f);
+        }
+        if let Some(f) = delete {
+            self.confirm_delete = Some(f);
+        }
+        if let Some(f) = explain {
+            self.guide = Some(self.what_to_do(&f));
+        }
+    }
+
+    /// Delete build (asks first): the converted game goes (recomp/, the
+    /// unpacked files); the saves, pictures and settings stay, and Prepare
+    /// game makes it again.
+    fn delete_build_window(&mut self, ctx: &egui::Context) {
+        let Some(folder) = self.confirm_delete.clone() else { return };
+        let name = games::name(&folder);
+        let mut answer = None;
+        egui::Window::new(egui::RichText::new("Delete build").size(18.0).strong())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(18)))
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Delete the converted {name}? This frees its space. Your saves stay, and Prepare game makes it again (10 to 30 minutes)."
+                    ))
+                    .color(brand::TEXT),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(Self::big("Delete build", brand::WARN)).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Keep it").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        match answer {
+            Some(true) => {
+                self.log = match games::delete_build(&folder) {
+                    Ok(freed) => format!("Deleted the build of {name} ({freed}). Your saves are still there; Prepare game makes it again."),
+                    Err(e) => format!("Could not delete the build: {e}"),
+                };
+                self.icons.remove(&folder);
+                self.confirm_delete = None;
+            }
+            Some(false) => self.confirm_delete = None,
+            None => {}
+        }
+    }
+
+    fn open_report(&mut self, folder: PathBuf) {
+        self.reporting = Some(folder);
+        self.report_done = None;
+    }
+
+    /// Report a problem: what the player saw, and one zip with what is
+    /// needed to look into it (report.rs).
+    fn report_window(&mut self, ctx: &egui::Context) {
+        let Some(folder) = self.reporting.clone() else { return };
+        let mut open = true;
+        egui::Window::new(egui::RichText::new(format!("Report a problem: {}", games::name(&folder))).size(18.0).strong())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(18)))
+            .show(ctx, |ui| {
+                ui.set_width(560.0);
+                ui.label(egui::RichText::new("What happened, and what were you doing just before?").color(brand::TEXT));
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.report_text)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(5)
+                        .hint_text("For example: the screen went black when I walked into the museum, right after talking to Blathers."),
+                );
+                ui.add_space(6.0);
+                let marks = report::marked(&folder).len();
+                let tip = if marks == 0 {
+                    "Tip: when something looks wrong while you play, open the game's menu (F1, or − and + together on a controller) and choose Report a problem here. It keeps the picture and your save at that moment, which is what lets us see it ourselves."
+                } else {
+                    "The moments you marked in the game are included."
+                };
+                ui.label(egui::RichText::new(tip).color(brand::MUTED));
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut self.report_save,
+                    "Include a copy of my save (lets us load the same spot; it shows your character's and island's names, and an issue page is public)",
+                );
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("The report will hold:").color(brand::TEXT));
+                for line in report::contents(&folder, self.report_save) {
+                    ui.label(egui::RichText::new(format!("  •  {line}")).color(brand::MUTED));
+                }
+                ui.label(
+                    egui::RichText::new("Never your keys or the game's files. Your user name is taken out of file paths. Nothing is sent until you send the file yourself.")
+                        .color(brand::MUTED),
+                );
+                ui.add_space(8.0);
+                if ui.button(egui::RichText::new("Make the report").strong()).clicked() {
+                    self.report_done = Some(report::build(&folder, &self.report_text, &self.log, self.report_save));
+                }
+                match &self.report_done {
+                    Some(Ok(path)) => {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(format!("Made {}", path.display())).color(brand::TEAL));
+                        let how = match report::address() {
+                            Some(_) => "Open the report page and attach this file.",
+                            None => "Send this file to whoever you got Homeport from.",
+                        };
+                        ui.label(egui::RichText::new(how).color(brand::TEXT));
+                        ui.horizontal(|ui| {
+                            if ui.button("Show the file").clicked()
+                                && let Some(dir) = path.parent()
+                            {
+                                let _ = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(dir).spawn();
+                            }
+                            if let Some(url) = report::address()
+                                && ui.button("Open the report page").clicked()
+                            {
+                                ctx.open_url(egui::OpenUrl::new_tab(url));
+                            }
+                        });
+                    }
+                    Some(Err(e)) => {
+                        ui.label(egui::RichText::new(format!("Could not make the report: {e}")).color(brand::WARN));
+                    }
+                    None => {}
+                }
+            });
+        if !open {
+            self.reporting = None;
+        }
+    }
+
+    /// Properties: where the game is, what it's made from, how much space.
+    fn properties_window(&mut self, ctx: &egui::Context) {
+        let Some(folder) = self.properties.clone() else { return };
+        let mut open = true;
+        let file = games::GameFile::read(&folder);
+        egui::Window::new(egui::RichText::new(format!("Properties: {}", games::name(&folder))).size(18.0).strong())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(18)))
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+                let row = |ui: &mut egui::Ui, k: &str, v: String| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(format!("{k}:")).strong().color(brand::TEXT));
+                        ui.label(egui::RichText::new(v).color(brand::MUTED));
+                    });
+                };
+                row(ui, "Folder", folder.display().to_string());
+                row(ui, "Title ID", games::title_id(&folder).unwrap_or_else(|| "(not prepared yet)".into()));
+                if let Some(f) = &file {
+                    row(ui, "Game file", f.nsp.clone());
+                    if !f.update.is_empty() {
+                        row(ui, "Update", f.update.clone());
+                    }
+                }
+                row(ui, "Prepared", if games::is_prepared(&folder) { "yes".into() } else { "no".into() });
+                row(ui, "Saves", games::Slots::load(&folder).slots.len().to_string());
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Open its folder").clicked() {
+                        let _ = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(&folder).spawn();
+                    }
+                    let can = !self.running && self.moving.is_none();
+                    if ui
+                        .add_enabled(can, egui::Button::new("Move to another drive…"))
+                        .on_disabled_hover_text("Not while a game is running or being prepared.")
+                        .clicked()
+                    {
+                        self.move_note.clear();
+                        self.open_library_pick(PickFor::Move(folder.clone()));
+                    }
+                });
+                if let Some(m) = &self.moving
+                    && m.from == folder
+                {
+                    ui.add_space(6.0);
+                    let f = if m.total > 0 { m.done as f32 / m.total as f32 } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(f).text(format!("Moving: {} of {}", library::size_text(m.done), library::size_text(m.total))));
+                }
+                if !self.move_note.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(&self.move_note).color(brand::MUTED));
+                }
+            });
+        if !open {
+            self.properties = None;
+        }
+    }
+
+    fn open_library_pick(&mut self, purpose: PickFor) {
+        let mut drives = library::drives();
+        // Moving: not to the drive it's already on.
+        if let PickFor::Move(folder) = &purpose {
+            let here = std::path::absolute(folder).unwrap_or(folder.clone());
+            drives.retain(|d| !here.starts_with(&d.root));
+        }
+        // The current library's drive is selected once one was chosen; else
+        // the one with most room (first).
+        let current = Path::new(self.games_root.trim()).to_path_buf();
+        let chosen = match purpose {
+            PickFor::Library if self.library_chosen => drives.iter().position(|d| current.starts_with(&d.root)).unwrap_or(0),
+            _ => 0,
+        };
+        self.library_pick = Some(LibraryPick { purpose, drives, chosen });
+    }
+
+    /// The drive picker: where new games go, or where to move one.
+    fn library_pick_window(&mut self, ctx: &egui::Context) {
+        let Some(pick) = &mut self.library_pick else { return };
+        let mut open = true;
+        let mut choose: Option<PathBuf> = None;
+        let mut cancel = false;
+        let (title, hint) = match &pick.purpose {
+            PickFor::Library => (
+                "Where should Homeport keep your games?".to_owned(),
+                "Pick a drive for your games library. Each game takes 15 to 25 GB, so the one with the most room is a good choice. You can change this later, and move games between drives.".to_owned(),
+            ),
+            PickFor::Move(f) => (
+                format!("Move {} to another drive", games::name(f)),
+                format!(
+                    "The game needs {}. Its saves, pictures and settings move with it; Steam and desktop shortcuts are updated.",
+                    library::size_text(library::folder_size(f))
+                ),
+            ),
+        };
+        egui::Window::new(egui::RichText::new(title).size(18.0).strong())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(18)))
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+                ui.label(egui::RichText::new(&hint).color(brand::MUTED));
+                ui.add_space(10.0);
+                if pick.drives.is_empty() {
+                    ui.label("No other drive to use.");
+                }
+                for (i, d) in pick.drives.iter().enumerate() {
+                    let used = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
+                    if ui.radio(pick.chosen == i, egui::RichText::new(d.label()).size(15.0)).clicked() {
+                        pick.chosen = i;
+                    }
+                    ui.add(egui::ProgressBar::new(used).desired_height(6.0).desired_width(500.0));
+                    ui.add_space(6.0);
+                }
+                if let Some(d) = pick.drives.get(pick.chosen) {
+                    ui.label(
+                        egui::RichText::new(format!("Games will go in {}", d.library().display()))
+                            .size(12.0)
+                            .color(brand::MUTED),
+                    );
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let label = if matches!(pick.purpose, PickFor::Move(_)) {
+                        "Move here"
+                    } else {
+                        "Use this drive"
+                    };
+                    if ui.add_enabled(!pick.drives.is_empty(), Self::big(label, brand::TEAL)).clicked() {
+                        choose = pick.drives.get(pick.chosen).map(library::Drive::library);
+                    }
+                    if ui.button("Choose a folder…").clicked()
+                        && let Some(p) = rfd::FileDialog::new().set_title("Choose a folder for your games").pick_folder()
+                    {
+                        choose = Some(p);
+                    }
+                    if ui
+                        .button(if matches!(pick.purpose, PickFor::Library) {
+                            "Keep it as it is"
+                        } else {
+                            "Cancel"
+                        })
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+        let purpose = pick.purpose.clone();
+        if let Some(target) = choose {
+            self.library_pick = None;
+            match purpose {
+                PickFor::Library => {
+                    self.games_root = target.display().to_string();
+                    self.library_chosen = true;
+                    self.save_settings();
+                }
+                PickFor::Move(folder) => self.start_move(folder, target),
+            }
+        } else if cancel || !open {
+            self.library_pick = None;
+            if purpose == PickFor::Library {
+                // Asked once; Change… is there later.
+                self.library_chosen = true;
+                self.save_settings();
+            }
+        }
+    }
+
+    /// Moves the game in `folder` into the library `to` in the background.
+    fn start_move(&mut self, folder: PathBuf, to: PathBuf) {
+        let (tx, rx) = mpsc::channel();
+        let from = folder.clone();
+        let name = games::file_name_for(&games::name(&folder));
+        thread::spawn(move || {
+            let mut last = Instant::now();
+            let progress_tx = tx.clone();
+            let result = library::move_game(&from, &to, &name, &mut |done, total| {
+                if last.elapsed() > Duration::from_millis(200) {
+                    last = Instant::now();
+                    let _ = progress_tx.send(MoveMsg::Progress(done, total));
+                }
+            });
+            let _ = tx.send(MoveMsg::Done(result));
+        });
+        self.move_note = "Moving…".into();
+        self.moving = Some(Moving {
+            from: folder,
+            rx,
+            done: 0,
+            total: 0,
+        });
+    }
+
+    /// Progress of a move; when done, everything that pointed at the old
+    /// folder points at the new one.
+    fn poll_move(&mut self, ctx: &egui::Context) {
+        let Some(m) = &mut self.moving else { return };
+        let mut finished = None;
+        while let Ok(msg) = m.rx.try_recv() {
+            match msg {
+                MoveMsg::Progress(d, t) => (m.done, m.total) = (d, t),
+                MoveMsg::Done(r) => finished = Some(r),
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(200));
+        let Some(result) = finished else { return };
+        let from = m.from.clone();
+        self.moving = None;
+        match result {
+            Err(e) => self.move_note = e,
+            Ok(to) => {
+                self.moved(&from, &to);
+            }
+        }
+    }
+
+    /// After a game moved from `from` to `to`: Homeport's list, the current
+    /// game, Steam's shortcut and the desktop shortcut follow it.
+    fn moved(&mut self, from: &Path, to: &Path) {
+        let same = |g: &str| Path::new(g) == from || std::path::absolute(g).is_ok_and(|a| a == from);
+        for g in self.games.iter_mut().filter(|g| same(g)) {
+            *g = to.display().to_string();
+        }
+        if same(self.output.trim()) {
+            self.output = to.display().to_string();
+        }
+        if self.properties.as_deref() == Some(from) {
+            self.properties = Some(to.to_path_buf());
+        }
+        let mut note = format!("Moved to {}.", to.display());
+        if let Ok(n) = steam::retarget(from, to)
+            && n > 0
+        {
+            note.push_str(" Its Steam shortcut points there now (restart Steam to pick it up).");
+        }
+        if games::has_desktop_shortcut(to) && games::desktop_shortcut(to).is_ok() {
+            note.push_str(" Its desktop shortcut too.");
+        }
+        self.move_note = note;
+        self.save_settings();
+    }
+
+    fn header(ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("⚓").size(40.0).color(brand::TEAL));
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new("HOMEPORT").size(30.0).strong().color(brand::TEXT));
+                ui.label(egui::RichText::new("Bring your games home to PC.").size(15.0).color(brand::SAND));
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(
+                "Turns a game you dumped from your own Switch into a native PC program. Fill in the steps, press Prepare game once, then Play.",
+            )
+            .color(brand::MUTED),
+        );
+        ui.add_space(12.0);
+    }
+}
+
+impl eframe::App for SwrcApp {
+    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll(context);
+        self.poll_updates();
+        self.poll_sync(context);
+        self.notice_choice();
+        for folder in self.control_rx.try_iter().collect::<Vec<_>>() {
+            self.icons.remove(&folder);
+            context.request_repaint();
+        }
+        self.save_settings();
+        if matches!(self.update_state, UpdateState::Checking | UpdateState::Installing(..)) {
+            context.request_repaint_after(Duration::from_millis(250));
+        }
+        egui::TopBottomPanel::bottom("footer")
+            .frame(egui::Frame::new().fill(brand::NAVY).inner_margin(egui::Margin::symmetric(16, 8)))
+            .show(context, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Homeport uses only files from your own console. It contains no keys, firmware or game data, and never shows or stores your keys.",
+                    )
+                    .size(12.0)
+                    .color(brand::MUTED),
+                );
+            });
+        self.save_picker(context);
+        egui::SidePanel::left("games")
+            .resizable(true)
+            .default_width(220.0)
+            .width_range(170.0..=320.0)
+            .frame(egui::Frame::new().fill(brand::NAVY).inner_margin(egui::Margin::same(12)))
+            .show(context, |ui| {
+                // Save sync, always in view at the bottom of the list.
+                egui::TopBottomPanel::bottom("sync_box")
+                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 8)))
+                    .show_inside(ui, |ui| self.sync_box(ui));
+                egui::ScrollArea::vertical()
+                    .id_salt("library")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.library(ui));
+            });
+        self.link_window(context);
+        self.delete_build_window(context);
+        self.properties_window(context);
+        self.report_window(context);
+        self.poll_move(context);
+        self.library_pick_window(context);
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(brand::PANEL).inner_margin(egui::Margin::same(18))).show(context, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                // At most 880 points wide, centred: comfortable on big windows.
+                let avail = ui.available_width();
+                let width = avail.min(880.0);
+                ui.horizontal(|ui| {
+                ui.add_space(((avail - width) / 2.0).max(0.0));
+                ui.vertical(|ui| {
+                ui.set_width(width);
+                Self::header(ui);
+                self.update_banner(ui);
+                if let Some(text) = self.guide.clone() {
+                    egui::Frame::new().fill(brand::CARD).stroke(egui::Stroke::new(2.0_f32, brand::SAND)).corner_radius(egui::CornerRadius::same(10)).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(egui::RichText::new("What to do next").size(18.0).strong().color(brand::SAND));
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(text).size(15.0).color(brand::TEXT));
+                        ui.add_space(6.0);
+                        if ui.add(Self::big("Got it", brand::SAND)).clicked() {
+                            self.guide = None;
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
+                if let Some(problem) = self.problem.clone() {
+                    egui::Frame::new().fill(brand::CARD).stroke(egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(0xE0, 0x6C, 0x5B))).corner_radius(egui::CornerRadius::same(10)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(egui::RichText::new("The game stopped unexpectedly").strong().color(brand::TEXT));
+                        ui.label(egui::RichText::new(problem).monospace().size(11.0).color(brand::MUTED));
+                        ui.horizontal(|ui| {
+                            if ui.button("Report this problem…").clicked() {
+                                self.open_report(self.play_target.clone());
+                            }
+                            if ui.button("Dismiss").clicked() {
+                                self.problem = None;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+                ui.add_enabled_ui(!self.running, |ui| {
+                    Self::step_card(ui, 1, "Your keys", "prod.keys dumped from your console. Let Homeport look for it, or pick it yourself.", |ui| {
+                        if Self::find_button(ui) {
+                            match detect_keys() {
+                                Some(k) => {
+                                    self.keys_note = format!("Found prod.keys in {}", k.parent().map(|d| d.display().to_string()).unwrap_or_default());
+                                    self.keys = k.display().to_string();
+                                    if let Some(t) = detect_title_keys() {
+                                        self.title_keys = t.display().to_string();
+                                        self.keys_note.push_str(" (and title.keys beside it)");
+                                    }
+                                }
+                                None => self.keys_note = "No prod.keys in the usual places (emulator folders, ~/.switch). Use Browse to pick it.".to_owned(),
+                            }
+                        }
+                        Self::note(ui, &self.keys_note);
+                        Self::path_row(ui, "Console keys (prod.keys)", &mut self.keys, |value| {
+                            Self::browse_file(value, "prod.keys", &["keys"]);
+                        });
+                        ui.add_space(6.0);
+                        match self.fonts_status() {
+                            Ok(t) => ui.label(egui::RichText::new(format!("✔  {t}")).color(brand::TEAL)),
+                            Err(t) => ui.label(egui::RichText::new(format!("✘  {t}")).color(brand::WARN)),
+                        };
+                    });
+                    Self::step_card(ui, 2, "Your game", "The .xci you dumped from your own cartridge, or the .nsp from your account. Let Homeport look for it, or pick it yourself.", |ui| {
+                        if Self::find_button(ui) {
+                            let all = find_games();
+                            self.found_games = all.iter().filter(|p| dump_kind(p) == DumpKind::Game).cloned().collect();
+                            self.found_updates = all.iter().filter(|p| dump_kind(p) == DumpKind::Update).cloned().collect();
+                            self.found_dlc = all.iter().filter(|p| dump_kind(p) == DumpKind::Dlc).cloned().collect();
+                            let extras = match (self.found_updates.len(), self.found_dlc.len()) {
+                                (0, 0) => String::new(),
+                                (u, d) => format!(" (and {u} update{}, {d} DLC)", if u == 1 { "" } else { "s" }),
+                            };
+                            self.game_note = match self.found_games.len() {
+                                0 => "No .nsp or .xci files in your emulators' game folders, Downloads, Desktop, Documents or Games. Use Browse to pick it.".to_owned(),
+                                1 => format!("Found one game{extras}:"),
+                                n => format!("Found {n} games{extras}; click the one to use:"),
+                            };
+                            if self.found_games.len() == 1 {
+                                self.nsp = self.found_games[0].display().to_string();
+                            }
+                            self.match_extras();
+                        }
+                        Self::note(ui, &self.game_note);
+                        for g in self.found_games.clone() {
+                            let name = g.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            let chosen = self.nsp == g.display().to_string();
+                            if ui.selectable_label(chosen, format!("{name}   ({})", g.parent().map(|d| d.display().to_string()).unwrap_or_default())).clicked() {
+                                self.nsp = g.display().to_string();
+                                self.extras.clear();
+                                self.match_extras();
+                            }
+                        }
+                        Self::path_row(ui, "Game dump (.nsp or .xci)", &mut self.nsp, |value| {
+                            Self::browse_file(value, "Game dump", &["nsp", "xci"]);
+                        });
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Updates and DLC (optional)").color(brand::TEXT));
+                        let mut remove = None;
+                        for (i, extra) in self.extras.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let path = Path::new(extra);
+                                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| extra.clone());
+                                let kind = match dump_kind(path) {
+                                    DumpKind::Update => "Update",
+                                    DumpKind::Dlc => "DLC",
+                                    DumpKind::Game => "Game",
+                                };
+                                ui.label(egui::RichText::new(format!("{name}  —  {kind}")).color(brand::MUTED)).on_hover_text(extra);
+                                if ui.small_button("Remove").clicked() {
+                                    remove = Some(i);
+                                }
+                            });
+                        }
+                        if let Some(i) = remove {
+                            self.extras.remove(i);
+                        }
+                        if ui.button("Add…").clicked()
+                            && let Some(paths) = rfd::FileDialog::new().set_title("Updates and DLC").add_filter("NSP", &["nsp"]).pick_files()
+                        {
+                            for path in paths {
+                                let path = path.display().to_string();
+                                if !self.extras.contains(&path) {
+                                    self.extras.push(path);
+                                }
+                            }
+                        }
+                        if let Some((text, ok)) = self.tested_note() {
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new(text).color(if ok { brand::MUTED } else { brand::WARN }));
+                        }
+                    });
+                    Self::step_card(ui, 3, "Where to keep your games", "Your games library: each game gets a folder here, with its saves (15 to 25 GB a game). Change it any time; games already prepared can move from their Properties.", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let root = self.games_root.trim().to_owned();
+                            let free = library::free_at(Path::new(&root)).map(|f| format!("   {} free", library::size_text(f))).unwrap_or_default();
+                            ui.label(egui::RichText::new(&root).strong().color(brand::TEXT));
+                            ui.label(egui::RichText::new(free).color(brand::MUTED));
+                            if ui.button("Change…").clicked() {
+                                self.open_library_pick(PickFor::Library);
+                            }
+                        });
+                        if !self.output.trim().is_empty() {
+                            ui.label(egui::RichText::new(format!("This game's folder: {}", self.output.trim())).size(12.0).color(brand::MUTED));
+                        }
+                    });
+
+                    Self::step_card(ui, 4, "Your save (optional)", "Carry on from your Switch or an emulator. Your current Homeport save is backed up first.", |ui| {
+                        if Self::find_button(ui) {
+                            match game_title_id(&self.output) {
+                                None => {
+                                    self.found_saves.clear();
+                                    self.save_note = "Prepare the game first, so Homeport knows which game's save to look for.".to_owned();
+                                }
+                                Some(tid) => {
+                                    self.found_saves = find_saves(&tid);
+                                    self.save_note = match self.found_saves.len() {
+                                        0 => "No save for this game in Ryujinx or yuzu-family emulators. To use your Switch's save, export it with JKSV or Checkpoint and Browse to that folder.".to_owned(),
+                                        n => format!("Found {n}; click the one to import:"),
+                                    };
+                                    if let Some((_, f)) = self.found_saves.first() {
+                                        self.save_source = f.display().to_string();
+                                    }
+                                }
+                            }
+                        }
+                        Self::note(ui, &self.save_note);
+                        for (label, f) in self.found_saves.clone() {
+                            let chosen = self.save_source == f.display().to_string();
+                            if ui.selectable_label(chosen, label).clicked() {
+                                self.save_source = f.display().to_string();
+                            }
+                        }
+                        Self::path_row(ui, "Save folder (the game's save files, as JKSV or Checkpoint exports them)", &mut self.save_source, Self::browse_folder);
+                        ui.add_space(4.0);
+                        if ui.button("Import this save").clicked() {
+                            self.save_note = match import_save(&self.output, Path::new(self.save_source.trim())) {
+                                Ok(msg) => msg,
+                                Err(e) => e,
+                            };
+                        }
+                    });
+
+                    let output = PathBuf::from(self.output.trim());
+                    let prepared = games::is_prepared(&output);
+                    let hint = if prepared {
+                            "Ready to play. Prepare again after choosing a different game or changing updates or DLC."
+                    } else {
+                        "First press Prepare game: it converts the game for your PC (once; 10 to 30 minutes). Then Play."
+                    };
+                    let steam_found = self.steam_found;
+                    let blockers = self.prepare_blockers();
+                    let mut clicked = None;
+                    Self::step_card(ui, 5, "Prepare, then play", hint, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                            let prepare = if prepared { "Prepare again" } else { "Prepare game" };
+                            if ui
+                                .add_enabled(blockers.is_empty(), Self::big(prepare, brand::TEAL))
+                                .on_hover_text("Extract, convert and build (the first time takes a while)")
+                                .on_disabled_hover_text(blockers.join("\n"))
+                                .clicked()
+                            {
+                                clicked = Some(0);
+                            }
+                            if ui.add_enabled(prepared, Self::big("▶  Play", brand::SAND)).on_disabled_hover_text("Prepare the game first").clicked() {
+                                clicked = Some(1);
+                            }
+                            if steam_found
+                                && ui
+                                    .add_enabled(prepared, Self::big("Add to Steam", brand::STEAM))
+                                    .on_hover_text("Adds the game to your Steam library as a non-Steam game, to play from Big Picture or a Steam Deck's Game Mode")
+                                    .on_disabled_hover_text("Prepare the game first")
+                                    .clicked()
+                            {
+                                clicked = Some(2);
+                            }
+                            if ui
+                                .add_enabled(prepared, Self::big("Desktop shortcut", brand::MUTED))
+                                .on_hover_text("A shortcut on your desktop that starts the game")
+                                .on_disabled_hover_text("Prepare the game first")
+                                .clicked()
+                            {
+                                clicked = Some(3);
+                            }
+                        });
+                        if !blockers.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new(format!("Before you can prepare the game:\n{}", blockers.join("\n"))).color(brand::WARN));
+                        }
+                    });
+                    match clicked {
+                        Some(0) => self.start(Action::Prepare),
+                        Some(1) => self.play(output.clone()),
+                        Some(2) => self.add_to_steam(&output),
+                        Some(3) => self.desktop_shortcut(&output),
+                        _ => {}
+                    }
+
+                    egui::CollapsingHeader::new(egui::RichText::new("Troubleshooting tools").color(brand::MUTED)).show(ui, |ui| {
+                        Self::path_row(ui, "Optional title keys (title.keys)", &mut self.title_keys, |value| {
+                            Self::browse_file(value, "title.keys", &["keys"])
+                        });
+                        ui.add_space(6.0);
+                        Self::path_row(ui, "Console fonts folder (.bfttf files), if you have them already", &mut self.shared_fonts, Self::browse_folder);
+                        ui.add_space(6.0);
+                        Self::path_row(ui, "Console firmware folder, for the fonts (found by itself in Ryujinx and yuzu-family emulators)", &mut self.firmware, Self::browse_folder);
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Homeport {} ({})", updater::VERSION, updater::GIT));
+                            if ui.button("Check for updates").clicked() {
+                                self.check_for_updates();
+                            }
+                            let status = match &self.update_state {
+                                UpdateState::Off if self.update_feed.trim().is_empty() => "No update feed is set.".to_owned(),
+                                UpdateState::Off => String::new(),
+                                UpdateState::Checking => "Checking...".to_owned(),
+                                UpdateState::UpToDate => "Up to date.".to_owned(),
+                                UpdateState::Failed(e) => format!("Update check failed: {e}"),
+                                _ => String::new(),
+                            };
+                            ui.label(egui::RichText::new(status).color(brand::MUTED));
+                        });
+                        Self::path_row(ui, "Update feed (https address of Homeport's release feed)", &mut self.update_feed, |_| {});
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Single steps:");
+                            if ui.button("Inspect archive").clicked() {
+                                self.start(Action::Info);
+                            }
+                            if ui.button("Extract").clicked() {
+                                self.start(Action::Extract);
+                            }
+                            if ui.button("Convert").clicked() {
+                                self.start(Action::Recompile);
+                            }
+                            if ui.button("Build").clicked() {
+                                self.start(Action::Build);
+                            }
+                        });
+                    });
+                });
+
+                if self.running {
+                    ui.add_space(10.0);
+                    egui::Frame::new()
+                        .fill(brand::CARD)
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            self.progress_ui(ui);
+                        });
+                }
+
+                ui.add_space(10.0);
+                egui::CollapsingHeader::new(egui::RichText::new("Show log").color(brand::MUTED)).default_open(false).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("log").max_height(260.0).stick_to_bottom(true).show(ui, |ui| {
+                        // Read-only (selectable for copying), cheap to draw.
+                        let resp = ui.add(egui::TextEdit::multiline(&mut self.log.as_str()).code_editor().desired_width(f32::INFINITY).desired_rows(12));
+                        read_only_menu(&resp, &self.log);
+                    });
+                });
+                });
+                });
+            });
+        });
+    }
+}
+
+/// The selected characters (start, end) of a text box, if any are.
+fn selection(ctx: &egui::Context, id: egui::Id) -> Option<(usize, usize)> {
+    let r = egui::text_edit::TextEditState::load(ctx, id)?.cursor.char_range()?;
+    Some((r.primary.index.min(r.secondary.index), r.primary.index.max(r.secondary.index)))
+}
+
+fn select(ctx: &egui::Context, id: egui::Id, from: usize, to: usize) {
+    let mut s = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    s.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+        egui::text::CCursor::new(from),
+        egui::text::CCursor::new(to),
+    )));
+    s.store(ctx, id);
+}
+
+fn byte_at(text: &str, chars: usize) -> usize {
+    text.char_indices().nth(chars).map(|(b, _)| b).unwrap_or(text.len())
+}
+
+fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok()
+}
+
+/// Right-click menu for a text box: Cut, Copy, Paste, Select all.
+fn text_menu(resp: &egui::Response, value: &mut String) {
+    let (ctx, id) = (resp.ctx.clone(), resp.id);
+    resp.context_menu(|ui| {
+        let n = value.chars().count();
+        // No selection: the whole box (Copy), or replace it (Paste).
+        let (a, b) = selection(&ctx, id).filter(|(a, b)| a != b).unwrap_or((0, n));
+        let (ba, bb) = (byte_at(value, a), byte_at(value, b));
+        if ui.add_enabled(bb > ba, egui::Button::new("Cut")).clicked() {
+            ctx.copy_text(value[ba..bb].to_owned());
+            value.replace_range(ba..bb, "");
+            select(&ctx, id, a, a);
+            ui.close();
+        }
+        if ui.add_enabled(bb > ba, egui::Button::new("Copy")).clicked() {
+            ctx.copy_text(value[ba..bb].to_owned());
+            ui.close();
+        }
+        if ui.button("Paste").clicked() {
+            if let Some(t) = clipboard_text() {
+                // One line; Explorer's "Copy as path" adds quotes.
+                let t = t.lines().next().unwrap_or("").trim().trim_matches('"').to_owned();
+                value.replace_range(ba..bb, &t);
+                let end = a + t.chars().count();
+                select(&ctx, id, end, end);
+            }
+            ui.close();
+        }
+        if ui.button("Select all").clicked() {
+            select(&ctx, id, 0, n);
+            ui.close();
+        }
+    });
+}
+
+/// Right-click menu for read-only text (the log): Copy, Select all.
+fn read_only_menu(resp: &egui::Response, text: &str) {
+    let (ctx, id) = (resp.ctx.clone(), resp.id);
+    resp.context_menu(|ui| {
+        let n = text.chars().count();
+        let (a, b) = selection(&ctx, id).filter(|(a, b)| a != b).unwrap_or((0, n));
+        if ui.button(if (a, b) == (0, n) { "Copy all" } else { "Copy" }).clicked() {
+            ctx.copy_text(text[byte_at(text, a)..byte_at(text, b)].to_owned());
+            ui.close();
+        }
+        if ui.button("Select all").clicked() {
+            select(&ctx, id, 0, n);
+            ui.close();
+        }
+    });
+}
+
+/// Homeport's look on top of egui's dark theme.
+fn homeport_visuals() -> egui::Visuals {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = brand::PANEL;
+    v.window_fill = brand::PANEL;
+    v.extreme_bg_color = brand::NAVY;
+    v.selection.bg_fill = brand::TEAL.gamma_multiply(0.6);
+    v.hyperlink_color = brand::TEAL;
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, brand::TEAL);
+    v.widgets.active.bg_fill = brand::TEAL.gamma_multiply(0.7);
+    v
+}
+
+/// The window icon: Homeport's anchor (icon.rs; the .exe has it too).
+fn homeport_icon() -> egui::IconData {
+    let n = 64;
+    egui::IconData {
+        rgba: icon::anchor_rgba(n),
+        width: n as u32,
+        height: n as u32,
+    }
+}
+
+/// Tells the player something when there is no Homeport window (the
+/// launcher): a message box on Windows, stderr elsewhere.
+fn message_box(title: &str, text: &str) {
+    #[cfg(windows)]
+    {
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBoxW(hwnd: *mut std::ffi::c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
+        }
+        unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide(title).as_ptr(), 0x30) };
+    }
+    #[cfg(not(windows))]
+    eprintln!("{title}: {text}");
+}
+
+fn cli_path() -> Result<PathBuf, String> {
+    let current = std::env::current_exe().map_err(|error| format!("Could not locate this program: {error}"))?;
+    let directory = current.parent().ok_or_else(|| "Could not locate the application folder.".to_owned())?;
+    let windows = directory.join("swrc.exe");
+    if windows.is_file() {
+        return Ok(windows);
+    }
+    let portable = directory.join("swrc");
+    if portable.is_file() {
+        return Ok(portable);
+    }
+    Err(format!(
+        "swrc was not found beside Homeport. Expected: {}",
+        if cfg!(windows) { windows.display() } else { portable.display() }
+    ))
+}
+
+fn module_file_name() -> &'static str {
+    if cfg!(windows) {
+        "game.dll"
+    } else if cfg!(target_os = "macos") {
+        "game.dylib"
+    } else {
+        "game.so"
+    }
+}
+
+/// Finds a prod.keys in the usual places emulators and dumping tools keep it.
+fn detect_keys() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+    let mut places: Vec<PathBuf> = emu_roots()
+        .iter()
+        .flat_map(|root| {
+            [
+                "Ryujinx/system",
+                "yuzu/keys",
+                "fritchii/keys",
+                "eden/keys",
+                "suyu/keys",
+                "sudachi/keys",
+                "citron/keys",
+            ]
+            .map(|d| root.join(d))
+        })
+        .collect();
+    places.extend(home.map(|h| h.join(".switch")));
+    places.into_iter().map(|d| d.join("prod.keys")).find(|path| path.is_file())
+}
+
+/// .nsp files in the usual places (Downloads, Desktop, Documents, a Games
+/// folder), a few folders deep, newest first.
+fn find_games() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from) else {
+        return Vec::new();
+    };
+    // (folder, how deep): the game folders emulators were given first.
+    let mut roots: Vec<(PathBuf, u32)> = emulator_game_dirs().into_iter().map(|d| (d, 3)).collect();
+    roots.extend(["Downloads", "Desktop", "Documents", "Games", "Videos"].iter().map(|d| (home.join(d), 3)));
+    if cfg!(windows) {
+        roots.extend(["C:\\Games", "D:\\Games", "E:\\Games"].iter().map(|d| (PathBuf::from(d), 3)));
+        roots.extend(["D:\\", "E:\\"].iter().map(|d| (PathBuf::from(d), 1)));
+    } else {
+        // EmuDeck's ROM folder, and SD cards and drives (Steam Deck).
+        roots.push((home.join("Emulation/roms/switch"), 2));
+        roots.push((PathBuf::from("/run/media"), 4));
+    }
+    let mut found = Vec::new();
+    fn walk(dir: &Path, depth: u32, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if depth > 0 && !e.file_name().to_string_lossy().starts_with('.') {
+                    walk(&p, depth - 1, found);
+                }
+            } else if games::is_dump(&p) {
+                found.push(p);
+            }
+            if found.len() >= 50 {
+                return;
+            }
+        }
+    }
+    for (r, depth) in roots {
+        walk(&r, depth, &mut found);
+    }
+    found.sort();
+    found.dedup();
+    found.sort_by_key(|p| std::cmp::Reverse(std::fs::metadata(p).and_then(|m| m.modified()).ok()));
+    found
+}
+
+/// The game folders the player gave Ryujinx (Config.json "game_dirs") and
+/// yuzu-family emulators (qt-config.ini "Paths\gamedirs\N\path").
+fn emulator_game_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for roaming in emu_roots() {
+        emulator_game_dirs_in(&roaming, &mut dirs);
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+/// Where emulators keep their files: %APPDATA% on Windows; on Linux the XDG
+/// config and data folders (Ryujinx: ~/.config/Ryujinx; yuzu family:
+/// ~/.local/share/<name> and ~/.config/<name>), and the same inside
+/// Flatpak sandboxes (~/.var/app/<id>/config and data).
+fn emu_roots() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::env::var_os("APPDATA").map(PathBuf::from).into_iter().collect();
+    if !cfg!(windows) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        v.extend(
+            std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| home.as_ref().map(|h| h.join(".config"))),
+        );
+        v.extend(
+            std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .or_else(|| home.as_ref().map(|h| h.join(".local/share"))),
+        );
+        if let Some(h) = &home {
+            for e in std::fs::read_dir(h.join(".var/app")).into_iter().flatten().flatten() {
+                v.push(e.path().join("config"));
+                v.push(e.path().join("data"));
+            }
+        }
+    }
+    v
+}
+
+fn emulator_game_dirs_in(roaming: &Path, dirs: &mut Vec<PathBuf>) {
+    if let Ok(text) = std::fs::read_to_string(roaming.join("Ryujinx").join("Config.json"))
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        for key in ["game_dirs", "autoload_dirs"] {
+            for d in v.get(key).and_then(|x| x.as_array()).into_iter().flatten() {
+                if let Some(s) = d.as_str() {
+                    dirs.push(PathBuf::from(s));
+                }
+            }
+        }
+    }
+    for emu in ["yuzu", "eden", "suyu", "sudachi", "citron", "fritchii"] {
+        // Windows: <emu>\config\qt-config.ini; Linux: ~/.config/<emu>/qt-config.ini.
+        let text = [roaming.join(emu).join("config").join("qt-config.ini"), roaming.join(emu).join("qt-config.ini")]
+            .iter()
+            .find_map(|p| std::fs::read_to_string(p).ok());
+        let Some(text) = text else { continue };
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else { continue };
+            if key.starts_with("Paths\\gamedirs\\") && key.ends_with("\\path") && (value.contains('/') || value.contains('\\')) {
+                dirs.push(PathBuf::from(value));
+            }
+        }
+    }
+}
+
+/// Homeport's settings file (%APPDATA%\\swrc\\homeport.json, or
+/// ~/.config/swrc/homeport.json).
+fn settings_path() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("swrc").join("homeport.json"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DumpKind {
+    Game,
+    Update,
+    Dlc,
+}
+
+/// The title ID in a dump's file name ("Game [0100ABCD12345000][v0].nsp").
+fn name_title_id(p: &Path) -> Option<u64> {
+    let n = p.file_name()?.to_str()?.to_ascii_uppercase();
+    let w = n
+        .as_bytes()
+        .windows(16)
+        .find(|w| w.starts_with(b"01") && w.iter().all(|c| c.is_ascii_hexdigit()))?;
+    u64::from_str_radix(std::str::from_utf8(w).ok()?, 16).ok()
+}
+
+/// The title ID of an NSP: from its ticket, else its content list
+/// (`.cnmt.xml`, which cartridge dumps have), else its file name.
+fn peek_title_id(p: &Path) -> Option<u64> {
+    peek_nsp(p).0.or_else(|| name_title_id(p))
+}
+
+/// The version in an NSP's content list (`<Version>`), when it has one.
+fn peek_version(p: &Path) -> Option<u32> {
+    peek_nsp(p).1
+}
+
+/// An NSP's title ID and version, read once per file (the list is drawn
+/// every frame, and dumps may be on a network drive).
+fn peek_nsp(p: &Path) -> (Option<u64>, Option<u32>) {
+    type Seen = std::collections::HashMap<PathBuf, (Option<u64>, Option<u32>)>;
+    static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+    if let Some(v) = SEEN.lock().unwrap().get_or_insert_with(Default::default).get(p) {
+        return *v;
+    }
+    let v = read_nsp_ids(p).unwrap_or_default();
+    SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(p.to_path_buf(), v);
+    v
+}
+
+/// The title ID inside an NSP (no keys needed): a ticket's name, else the
+/// `<Id>` of its `.cnmt.xml`; and that file's `<Version>`.
+fn read_nsp_ids(p: &Path) -> Option<(Option<u64>, Option<u32>)> {
+    if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("nsp")) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(p).ok()?.take(64 * 1024).read_to_end(&mut bytes).ok()?;
+    if bytes.get(..4)? != b"PFS0" {
+        return None;
+    }
+    let u32_at = |at: usize| -> Option<u32> { Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?)) };
+    let count = u32_at(4)? as usize;
+    let strings_size = u32_at(8)? as usize;
+    let strings_at = 16usize.checked_add(count.checked_mul(24)?)?;
+    let strings_end = strings_at.checked_add(strings_size)?;
+    let strings = bytes.get(strings_at..strings_end)?;
+    let name_of = |i: usize| -> Option<&[u8]> {
+        let name = strings.get(u32_at(16 + i * 24 + 16)? as usize..)?;
+        Some(&name[..name.iter().position(|b| *b == 0)?])
+    };
+    let mut ticket = None;
+    let mut xml = None;
+    for i in 0..count {
+        let name = name_of(i)?;
+        if ticket.is_none() && name.len() == 36 && name[..32].iter().all(u8::is_ascii_hexdigit) && name[32..].eq_ignore_ascii_case(b".tik") {
+            ticket = u64::from_str_radix(std::str::from_utf8(&name[..16]).ok()?, 16).ok();
+        }
+        if xml.is_none() && name.to_ascii_lowercase().ends_with(b".cnmt.xml") {
+            let entry = 16 + i * 24;
+            let offset = u64::from_le_bytes(bytes.get(entry..entry + 8)?.try_into().ok()?);
+            let size = u64::from_le_bytes(bytes.get(entry + 8..entry + 16)?.try_into().ok()?).min(64 * 1024);
+            let mut f = std::fs::File::open(p).ok()?;
+            std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(strings_end as u64 + offset)).ok()?;
+            let mut text = String::new();
+            f.take(size).read_to_string(&mut text).ok()?;
+            xml = Some(text);
+        }
+    }
+    let tag = |t: &str| -> Option<String> {
+        let x = xml.as_deref()?;
+        Some(x.split(&format!("<{t}>")).nth(1)?.split('<').next()?.trim().to_owned())
+    };
+    let xml_id = tag("Id").and_then(|id| u64::from_str_radix(id.trim_start_matches("0x").trim_start_matches("0X"), 16).ok());
+    let version = tag("Version").and_then(|v| v.parse().ok());
+    Some((ticket.or(xml_id), version))
+}
+
+/// The game a DLC title ID belongs to.
+fn dlc_base(id: u64) -> u64 {
+    id.wrapping_sub(0x1000) & !0xFFF
+}
+
+/// Whether an update or DLC belongs with this game dump.
+fn extra_matches_game(game: &Path, extra: &Path) -> bool {
+    let kind = dump_kind(extra);
+    if kind == DumpKind::Game {
+        return false;
+    }
+    match peek_title_id(game) {
+        Some(game_id) => match (kind, peek_title_id(extra)) {
+            (DumpKind::Update, Some(id)) => id == (game_id | 0x800),
+            (DumpKind::Dlc, Some(id)) => dlc_base(id) == game_id,
+            _ => false,
+        },
+        None => game.parent() == extra.parent(),
+    }
+}
+
+/// A game, its update (title ID ending 800) or DLC (another nonzero ending),
+/// by ticket, then file name and finally a name hint.
+fn dump_kind(p: &Path) -> DumpKind {
+    let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_uppercase();
+    match peek_title_id(p) {
+        Some(id) if id & 0xFFF == 0x800 => DumpKind::Update,
+        Some(id) if id & 0xFFF != 0 => DumpKind::Dlc,
+        Some(_) => DumpKind::Game,
+        _ if n.contains("[UPD]") || n.contains("UPDATE") => DumpKind::Update,
+        _ if n.contains("[DLC]") => DumpKind::Dlc,
+        _ => DumpKind::Game,
+    }
+}
+
+/// Extras recorded beside a prepared game.
+fn read_game_extras(folder: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(folder.join("homeport_game.json")) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    value
+        .get("extras")
+        .and_then(|x| x.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The save account Homeport's games use (sdk.rs USER_ID).
+const SAVE_USER: &[u8; 16] = b"swrc-local-user1";
+
+/// The prepared game's title ID (meta.json in the working folder).
+fn game_title_id(output: &str) -> Option<String> {
+    let text = std::fs::read_to_string(Path::new(output.trim()).join("meta.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let tid = v.get("title_id")?.as_str()?.to_ascii_lowercase();
+    (tid.len() == 16).then_some(tid)
+}
+
+/// "today at 14:05", "yesterday", "3 days ago" for a Unix time.
+fn ago_text(secs: u64) -> String {
+    let ago = games::now_secs().saturating_sub(secs);
+    match ago {
+        0..60 => "just now".to_owned(),
+        60..120 => "a minute ago".to_owned(),
+        120..3600 => format!("{} minutes ago", ago / 60),
+        3600..7200 => "an hour ago".to_owned(),
+        7200..86_400 => format!("{} hours ago", ago / 3600),
+        86_400..172_800 => "yesterday".to_owned(),
+        _ => format!("{} days ago", ago / 86_400),
+    }
+}
+
+/// "today", "3 days ago".
+fn age_text(path: &Path) -> String {
+    let Ok(m) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+        return String::new();
+    };
+    let days = m.elapsed().map(|d| d.as_secs() / 86_400).unwrap_or(0);
+    match days {
+        0 => "changed today".to_owned(),
+        1 => "changed yesterday".to_owned(),
+        d => format!("changed {d} days ago"),
+    }
+}
+
+/// The newest file time in a folder (its save's age).
+fn newest_file(dir: &Path) -> PathBuf {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .unwrap_or_else(|| dir.to_path_buf())
+}
+
+/// Saves of game `tid` in Ryujinx (bis/user/save/*/0, named by ExtraData0:
+/// program ID, then the save type, 1 for a user save) and yuzu-family
+/// emulators (nand/user/save/0000000000000000/<user>/<TITLE ID>).
+fn find_saves(tid: &str) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    for roaming in emu_roots() {
+        find_saves_in(&roaming, tid, &mut found);
+    }
+    found
+}
+
+fn find_saves_in(roaming: &Path, tid: &str, found: &mut Vec<(String, PathBuf)>) {
+    let want = u64::from_str_radix(tid, 16).unwrap_or(0);
+    for entry in std::fs::read_dir(roaming.join("Ryujinx").join("bis").join("user").join("save"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Ok(extra) = std::fs::read(entry.path().join("ExtraData0")) else {
+            continue;
+        };
+        if extra.len() >= 33 && u64::from_le_bytes(extra[..8].try_into().unwrap()) == want && extra[32] == 1 {
+            let dir = entry.path().join("0");
+            if dir.is_dir() {
+                found.push((format!("Ryujinx save ({})", age_text(&newest_file(&dir))), dir));
+            }
+        }
+    }
+    for emu in ["yuzu", "eden", "suyu", "sudachi", "citron", "fritchii"] {
+        let users = roaming.join(emu).join("nand").join("user").join("save").join("0000000000000000");
+        for user in std::fs::read_dir(&users).into_iter().flatten().flatten() {
+            let dir = user.path().join(tid.to_ascii_uppercase());
+            if dir.is_dir() {
+                found.push((format!("{emu} save ({})", age_text(&newest_file(&dir))), dir));
+            }
+        }
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<u64> {
+    std::fs::create_dir_all(to)?;
+    let mut n = 0;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let target = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            n += copy_tree(&e.path(), &target)?;
+        } else {
+            std::fs::copy(e.path(), &target)?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Copies the save files in `source` into the working folder's save for
+/// the prepared game, moving the current save to save_backups/ first.
+fn import_save(output: &str, source: &Path) -> Result<String, String> {
+    let tid = game_title_id(output).ok_or("Prepare the game first, so Homeport knows which game the save is for.")?;
+    if !source.is_dir() {
+        return Err("Choose the folder that holds the save files.".to_owned());
+    }
+    let has_files = std::fs::read_dir(source)
+        .map_err(|e| format!("Could not read that folder: {e}"))?
+        .flatten()
+        .next()
+        .is_some();
+    if !has_files {
+        return Err("That folder is empty: choose the folder that holds the save files.".to_owned());
+    }
+    let user: String = SAVE_USER.iter().map(|b| format!("{b:02x}")).collect();
+    let out = Path::new(output.trim());
+    let slots = games::Slots::load(out);
+    let base = slots.get(&slots.current).map(|s| s.dir.clone()).unwrap_or_else(|| "save".into());
+    let target = out.join(base).join(&tid).join(games::save_kind(&tid, &user));
+    if target.is_dir() && std::fs::read_dir(&target).map(|mut d| d.next().is_some()).unwrap_or(false) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backup = out.join("save_backups").join(format!("{tid}_{stamp}"));
+        std::fs::create_dir_all(backup.parent().unwrap()).map_err(|e| format!("Could not back up the current save: {e}"))?;
+        copy_tree(&target, &backup).map_err(|e| format!("Could not back up the current save: {e}"))?;
+        std::fs::remove_dir_all(&target).map_err(|e| format!("Could not replace the current save: {e}"))?;
+    }
+    let n = copy_tree(source, &target).map_err(|e| format!("Could not copy the save: {e}"))?;
+    Ok(format!(
+        "Imported {n} save file(s). Your previous save (if any) is in save_backups. Press Play to continue from it."
+    ))
+}
+
+/// title.keys beside the detected prod.keys, if there is one.
+fn detect_title_keys() -> Option<PathBuf> {
+    detect_keys()?.parent().map(|d| d.join("title.keys")).filter(|p| p.is_file())
+}
+
+/// Whether this is a Steam Deck (LCD or OLED).
+fn steam_deck() -> bool {
+    let read = |f: &str| {
+        std::fs::read_to_string(format!("/sys/class/dmi/id/{f}"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+    cfg!(target_os = "linux") && read("board_vendor") == "Valve" && matches!(read("product_name").as_str(), "Jupiter" | "Galileo")
+}
+
+/// Where games get their folders by default: "games" beside Homeport.
+fn default_games_root() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("games")
+}
+
+fn default_output() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("out")
+}
+
+fn main() -> eframe::Result {
+    // `swrc-gui --add-to-steam [--name NAME]`: Add to Steam with the saved
+    // settings, no window (for scripts, or over SSH on a Steam Deck). NAME
+    // is for a game prepared without its name (no control data).
+    let args: Vec<String> = std::env::args().collect();
+    // `swrc-gui --launch FOLDER`: plays a prepared game with no window of
+    // Homeport's own (desktop shortcuts and Steam on Windows use this).
+    if args.get(1).map(String::as_str) == Some("--launch") {
+        let Some(folder) = args.get(2) else { std::process::exit(2) };
+        match games::launch(Path::new(folder)) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                message_box("Homeport", &e);
+                std::process::exit(1);
+            }
+        }
+    }
+    // `swrc-gui --sync-helper`: keeps saves in sync in the background.
+    if args.get(1).map(String::as_str) == Some("--sync-helper") {
+        net::helper();
+    }
+    // `swrc-gui --link CODE`: links with the computer showing CODE (for
+    // scripts, or over SSH on a Steam Deck); `--sync-now` syncs once.
+    if args.get(1).map(String::as_str) == Some("--link") {
+        match net::pair_with_code(args.get(2).map(String::as_str).unwrap_or("")) {
+            Ok(name) => {
+                println!("Linked with {name}.");
+                if let Err(e) = net::install_helper() {
+                    eprintln!("The background helper didn't start: {e}");
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    // `swrc-gui --show-code`: shows a code and waits (5 minutes) for the
+    // other computer to type it.
+    if args.get(1).map(String::as_str) == Some("--show-code") {
+        let code = net::start_pairing();
+        println!("Type this code on your other computer: {code}");
+        let until = Instant::now() + Duration::from_secs(300);
+        while Instant::now() < until {
+            if let Some(name) = net::LINKED.lock().unwrap().take() {
+                println!("Linked with {name}.");
+                if let Err(e) = net::install_helper() {
+                    eprintln!("The background helper didn't start: {e}");
+                }
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        eprintln!("Nobody typed the code in time.");
+        std::process::exit(1);
+    }
+    if args.get(1).map(String::as_str) == Some("--sync-now") {
+        let out = net::sync_now();
+        println!("reached: {:?}; missed: {:?}", out.reached, out.missed);
+        for n in out.notes {
+            println!("{n}");
+        }
+        return Ok(());
+    }
+    // `swrc-gui --move-game FOLDER LIBRARY`: moves a game as Properties >
+    // Move to another drive does (Homeport closed, so it can't save the
+    // old folder back).
+    if args.get(1).map(String::as_str) == Some("--move-game") {
+        let (Some(folder), Some(to)) = (args.get(2), args.get(3)) else {
+            eprintln!("usage: swrc-gui --move-game FOLDER LIBRARY");
+            std::process::exit(2);
+        };
+        let mut app = SwrcApp::default();
+        app.load_settings();
+        let from = std::path::absolute(folder).unwrap_or_else(|_| PathBuf::from(folder));
+        let name = games::file_name_for(&games::name(&from));
+        let mut shown = 0;
+        let result = library::move_game(&from, Path::new(to), &name, &mut |done, total| {
+            let pct = (done * 100).checked_div(total).unwrap_or(0);
+            if pct >= shown + 10 {
+                shown = pct;
+                println!("{pct}% ({} of {})", library::size_text(done), library::size_text(total));
+            }
+        });
+        match result {
+            Ok(new) => {
+                app.moved(&from, &new);
+                println!("{}", app.move_note);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    // `swrc-gui --report FOLDER [--text WORDS] [--no-save]`: makes the
+    // problem report for the game in FOLDER with no window (over SSH on a
+    // Steam Deck) and prints where the zip is.
+    if args.get(1).map(String::as_str) == Some("--report") {
+        let Some(folder) = args.get(2) else {
+            eprintln!("usage: swrc-gui --report FOLDER [--text WORDS] [--no-save]");
+            std::process::exit(2);
+        };
+        let text = args
+            .iter()
+            .position(|a| a == "--text")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+            .unwrap_or_default();
+        let save = !args.iter().any(|a| a == "--no-save");
+        let folder = std::path::absolute(folder).unwrap_or_else(|_| PathBuf::from(folder));
+        match report::build(&folder, &text, "", save) {
+            Ok(path) => println!("{}", path.display()),
+            Err(e) => {
+                eprintln!("Could not make the report: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--add-to-steam") {
+        let name = args.iter().position(|a| a == "--name").and_then(|i| args.get(i + 1)).cloned();
+        let mut app = SwrcApp::default();
+        app.load_settings();
+        let folder = PathBuf::from(app.output.trim());
+        match app.add_to_steam_text(&folder, name) {
+            Ok(m) => println!("{m}"),
+            Err(e) => {
+                eprintln!("Could not add the game to Steam: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Homeport")
+            .with_icon(std::sync::Arc::new(homeport_icon()))
+            .with_inner_size([1080.0, 880.0])
+            .with_min_inner_size([760.0, 560.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Homeport",
+        options,
+        Box::new(|context| {
+            context.egui_ctx.set_visuals(homeport_visuals());
+            let mut app = SwrcApp::default();
+            app.load_settings();
+            // First run: where games go, as Steam asks.
+            if !app.library_chosen {
+                app.open_library_pick(PickFor::Library);
+            }
+            // Files an earlier update set aside, and a look for a new one.
+            if let Ok(dir) = updater::install_dir() {
+                updater::clean_up(&dir);
+            }
+            app.check_for_updates();
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run by hand: what Find automatically sees on this machine.
+    #[test]
+    #[ignore]
+    fn find_automatically_here() {
+        println!("keys: {}", detect_keys().is_some());
+        println!("emulator game folders: {}", emulator_game_dirs().len());
+        println!("games: {}", find_games().len());
+    }
+
+    #[test]
+    fn importing_a_save_backs_up_the_current_one() {
+        let root = std::env::temp_dir().join(format!("homeport_save_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let out = root.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("meta.json"), r#"{"title_id": "01008DB008C2C000"}"#).unwrap();
+        let user: String = SAVE_USER.iter().map(|b| format!("{b:02x}")).collect();
+        let current = out.join("save").join("01008db008c2c000").join(format!("user_{user}"));
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("main"), b"old").unwrap();
+        let export = root.join("jksv");
+        std::fs::create_dir_all(&export).unwrap();
+        std::fs::write(export.join("main"), b"new").unwrap();
+        std::fs::write(export.join("backup"), b"new").unwrap();
+        let msg = import_save(out.to_str().unwrap(), &export).unwrap();
+        assert!(msg.starts_with("Imported 2"));
+        assert_eq!(std::fs::read(current.join("main")).unwrap(), b"new");
+        let backups: Vec<_> = std::fs::read_dir(out.join("save_backups")).unwrap().flatten().collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(backups[0].path().join("main")).unwrap(), b"old");
+        assert!(import_save(out.to_str().unwrap(), &root.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn device_save_games_import_into_device() {
+        let root = std::env::temp_dir().join(format!("homeport_devsave_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let out = root.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("meta.json"), r#"{"title_id": "01006F8002326000"}"#).unwrap();
+        let export = root.join("export");
+        std::fs::create_dir_all(export.join("villager0")).unwrap();
+        std::fs::write(export.join("main.dat"), b"island").unwrap();
+        std::fs::write(export.join("villager0").join("personal.dat"), b"me").unwrap();
+        import_save(out.to_str().unwrap(), &export).unwrap();
+        let device = out.join("save").join("01006f8002326000").join("device");
+        assert_eq!(std::fs::read(device.join("main.dat")).unwrap(), b"island");
+        assert_eq!(std::fs::read(device.join("villager0").join("personal.dat")).unwrap(), b"me");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sorts_dumps_by_name() {
+        let k = |n: &str| dump_kind(Path::new(n));
+        assert_eq!(k("Pokemon Shield [01008DB008C2C000][v0].nsp"), DumpKind::Game);
+        assert_eq!(k("Pokemon Shield [01008DB008C2C800][v1376256].nsp"), DumpKind::Update);
+        assert_eq!(k("Pokemon Shield Isle of Armor [01008DB008C2D001].nsp"), DumpKind::Dlc);
+        assert_eq!(k("shield.nsp"), DumpKind::Game);
+        assert_eq!(k("shield [UPD].nsp"), DumpKind::Update);
+        assert_eq!(dlc_base(0x01008DB008C2D001), 0x01008DB008C2C000);
+    }
+
+    #[test]
+    fn peeks_title_id_from_pfs0_ticket() {
+        let path = std::env::temp_dir().join(format!("homeport_ticket_test_{}.nsp", std::process::id()));
+        let name = b"01008db008c2c8000000000000000000.tik\0";
+        let mut pfs = Vec::new();
+        pfs.extend_from_slice(b"PFS0");
+        pfs.extend_from_slice(&1u32.to_le_bytes());
+        pfs.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        pfs.extend_from_slice(&0u32.to_le_bytes());
+        pfs.extend_from_slice(&0u64.to_le_bytes());
+        pfs.extend_from_slice(&0u64.to_le_bytes());
+        pfs.extend_from_slice(&0u32.to_le_bytes());
+        pfs.extend_from_slice(&0u32.to_le_bytes());
+        pfs.extend_from_slice(name);
+        std::fs::write(&path, pfs).unwrap();
+        assert_eq!(peek_title_id(&path), Some(0x01008db008c2c800));
+        assert_eq!(dump_kind(&path), DumpKind::Update);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn peeks_title_id_from_cnmt_xml() {
+        // A cartridge dump: no ticket, an NCA then the content list.
+        let path = std::env::temp_dir().join(format!("homeport_cnmt_test_{}.nsp", std::process::id()));
+        let names = b"a.nca\0b.cnmt.xml\0";
+        let xml = b"<ContentMeta><Type>Application</Type><Id>0x01008db008c2c000</Id></ContentMeta>";
+        let mut pfs = Vec::new();
+        pfs.extend_from_slice(b"PFS0");
+        pfs.extend_from_slice(&2u32.to_le_bytes());
+        pfs.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        pfs.extend_from_slice(&0u32.to_le_bytes());
+        for (off, size, name) in [(0u64, 4u64, 0u32), (4, xml.len() as u64, 6)] {
+            pfs.extend_from_slice(&off.to_le_bytes());
+            pfs.extend_from_slice(&size.to_le_bytes());
+            pfs.extend_from_slice(&name.to_le_bytes());
+            pfs.extend_from_slice(&0u32.to_le_bytes());
+        }
+        pfs.extend_from_slice(names);
+        pfs.extend_from_slice(b"NCA3");
+        pfs.extend_from_slice(xml);
+        std::fs::write(&path, pfs).unwrap();
+        assert_eq!(peek_title_id(&path), Some(0x01008db008c2c000));
+        assert_eq!(dump_kind(&path), DumpKind::Game);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn matches_updates_dlc_and_idless_neighbours() {
+        let game = Path::new("dumps/Pokemon Shield [01008DB008C2C000].nsp");
+        assert!(extra_matches_game(game, Path::new("elsewhere/update [01008DB008C2C800].nsp")));
+        assert!(extra_matches_game(game, Path::new("elsewhere/armor [01008DB008C2D001].nsp")));
+        assert!(!extra_matches_game(game, Path::new("elsewhere/wrong [0100000000000800].nsp")));
+        let cart = Path::new("dumps/Pokemon Shield.xci");
+        assert!(extra_matches_game(cart, Path::new("dumps/shield [UPD].nsp")));
+        assert!(!extra_matches_game(cart, Path::new("elsewhere/shield [UPD].nsp")));
+    }
+
+    #[test]
+    fn default_output_has_out_leaf() {
+        assert_eq!(default_output().file_name().and_then(|value| value.to_str()), Some("out"));
+    }
+}

@@ -1,0 +1,82 @@
+# Animal Crossing: New Horizons: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap); until it is, its settings
+# live where noted. Status as of 2 December 2026.
+
+title_id = "01006f8002326000"
+name = "Animal Crossing: New Horizons"
+# Versions on hand and the one these checkpoints are for. 3.0.x (SDK 20.5)
+# is a second bring-up: see docs/games/acnh.md.
+versions = ["1.0.0"]
+tested_version = "1.0.0"
+# Save kind: device save data (games.rs DEVICE_SAVE), save/<tid>/device.
+save = "device"
+
+# Checkpoints: the scenes the game must reach and pass, on Windows and on
+# the Steam Deck. status: pass / fail / open (not yet checked).
+[[checkpoint]]
+name = "Boot to the Nook Inc. desk"
+status = "pass"
+script = "A:900-6000/45;PLUS:1500-6000/180"
+
+[[checkpoint]]
+name = "Name, birthday, character creator, hemisphere, island map"
+status = "pass"
+script = "A:900-6100/45;PLUS:1500-6100/180"
+
+[[checkpoint]]
+name = "Opening movie, whole, with sound"
+status = "pass"
+# Presses must stop once the movie starts (A skips it); the scratch script
+# movie_live.sh steers this live: A/+ until '[movie] configure', then none.
+script = "A:0-100000/45;PLUS:20-100000/180 (stop at the movie)"
+
+[[checkpoint]]
+name = "Arrival, pier, walk on the island"
+status = "pass"
+script = "A:900-17400/45;PLUS:1500-15000/180;LEFT:17500-17525/1;UP:17525-17760/1;A:17800-21000/60;LEFT:18000-21000/300;RIGHT:18150-21000/300"
+
+[[checkpoint]]
+name = "Pockets open with item icons (ASTC)"
+status = "open"
+
+[[checkpoint]]
+name = "Day one ends: sleep in the tent, the game saves"
+status = "open"
+
+[[checkpoint]]
+name = "Relaunch continues the island (reload)"
+status = "open"
+
+[[checkpoint]]
+name = "Homeport: second save, import a console save, PC to Deck sync"
+status = "open"
+
+[[checkpoint]]
+name = "Local time: shop hours and the 5 AM day follow the host zone"
+status = "open"
+
+[[checkpoint]]
+name = "Two-hour soak on the island: memory flat, no crash"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck: 30 fps in 3D (handheld)"
+status = "fail"
+# ~11 fps in the 3D scenes (2 December): being profiled.
+
+[quirks]
+# crates/swrc-runtime/src/quirks.rs: the engine's memory budget table
+# (cSys +64 MiB from cOthers), as Project Dodo found.
+budget = true
+# crates/swrc-recomp/src/emit.rs SERIALIZED: nn::fontll / FSS_ run under
+# one host lock (the font engines are not thread safe; a crash after the
+# birthday, 2 runs in 6, before).
+serialized = ["_ZN2nn6fontll", "FSS_"]
+# The opening movie's decoder is taken over for VP8/VP9/Vorbis (hle_try,
+# built into the recompiler for every title using nn::movie).
+
+[prompts]
+# The title's button prompts are glyphs of the shared NintendoExt font,
+# not icon textures as in Shield: controller-style prompts would replace
+# those glyphs. Not done: Switch prompts only.
+icons = []

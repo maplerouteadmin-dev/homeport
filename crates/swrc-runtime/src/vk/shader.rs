@@ -1,0 +1,521 @@
+//! NVN programs to SPIR-V.
+//!
+//! An NVN shader stage is {code address, control section}. The 0x880-byte
+//! control section gives the code length (+0x704) and where the program's
+//! constants (bank c1) start in the code (+0x700); a fragment shader's
+//! early depth test flag is control byte +0x718 bit 0, a compute shader's
+//! workgroup size is at +0x748. Graphics code starts with a 0x30-byte header
+//! before the Maxwell program header (SPH); compute code has neither.
+//! (Layout as documented by totk-pc-recomp / MacNativeGames, MIT.)
+//!
+//! Translation runs in `swrc_xlate --serve` (Ryujinx's translator, see
+//! tools/xlate), one child process kept for the whole run. Results are kept
+//! in memory and on disk, keyed by a hash of everything that affects them.
+
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+
+pub const CONTROL_SIZE: usize = 0x880;
+const CODE_SKIP: usize = 0x30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Stage {
+    Vertex,
+    TessControl,
+    TessEval,
+    Geometry,
+    Fragment,
+    Compute,
+}
+
+impl Stage {
+    /// The stage of a translation key ("vs_...", "ps_..._v...").
+    pub fn from_key(key: &str) -> Option<Stage> {
+        Some(match key.split('_').next()? {
+            "vs" => Stage::Vertex,
+            "tcs" => Stage::TessControl,
+            "tes" => Stage::TessEval,
+            "gs" => Stage::Geometry,
+            "ps" => Stage::Fragment,
+            "cs" => Stage::Compute,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Stage::Vertex => "vs",
+            Stage::TessControl => "tcs",
+            Stage::TessEval => "tes",
+            Stage::Geometry => "gs",
+            Stage::Fragment => "ps",
+            Stage::Compute => "cs",
+        }
+    }
+}
+
+/// One stage of an NVN program, read from guest memory.
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub stage: Stage,
+    pub control: Vec<u8>,
+    /// The code the translator sees (graphics: from the SPH on).
+    pub code: Vec<u8>,
+    /// Shared: every draw binds the same bytes (uploaded once per slot).
+    pub c1: Arc<[u8]>,
+}
+
+impl Program {
+    /// Parses a stage from its control section and the code (from its start,
+    /// at least as long as the control section says).
+    pub fn parse(control: &[u8], code: &[u8]) -> Result<Program, String> {
+        Self::parse_as(control, code, None)
+    }
+
+    /// As `parse`, with the stage known when the title says it (a program
+    /// bound as compute alone is compute: its code starts with instructions,
+    /// whose word at 0x30 can look like a graphics header).
+    pub fn parse_as(control: &[u8], code: &[u8], known: Option<Stage>) -> Result<Program, String> {
+        if control.len() < CONTROL_SIZE {
+            return Err("short control section".into());
+        }
+        let rd = |o: usize| u32::from_le_bytes(control[o..o + 4].try_into().unwrap()) as usize;
+        let (c1_off, length) = (rd(0x700), rd(0x704));
+        if length > code.len() || c1_off > length {
+            return Err(format!("bad control section (code length 0x{length:x}, c1 at 0x{c1_off:x})"));
+        }
+        // A graphics program has a Maxwell header after its 0x30-byte prefix.
+        let sph = code.get(CODE_SKIP..CODE_SKIP + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        let stage = known.unwrap_or(match sph.map(|w| (w & 0x1F, (w >> 10) & 0xF)) {
+            Some((2, _)) => Stage::Fragment,
+            Some((1, 1 | 2)) => Stage::Vertex,
+            Some((1, 3)) => Stage::TessControl,
+            Some((1, 4)) => Stage::TessEval,
+            Some((1, 5)) => Stage::Geometry,
+            _ => Stage::Compute,
+        });
+        let start = if stage == Stage::Compute { 0 } else { CODE_SKIP };
+        if start >= length {
+            return Err("empty program".into());
+        }
+        Ok(Program {
+            stage,
+            control: control[..CONTROL_SIZE].to_vec(),
+            code: code[start..length].to_vec(),
+            c1: code[c1_off..length].into(),
+        })
+    }
+
+    pub fn early_fragment_tests(&self) -> bool {
+        self.stage == Stage::Fragment && self.control[0x718] & 1 != 0
+    }
+
+    pub fn local_size(&self) -> [u32; 3] {
+        std::array::from_fn(|i| u32::from_le_bytes(self.control[0x748 + 4 * i..0x74C + 4 * i].try_into().unwrap()))
+    }
+
+    /// Cache key: everything translation depends on.
+    pub fn key(&self) -> String {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.stage.hash(&mut h);
+        self.control.hash(&mut h);
+        self.code.hash(&mut h);
+        self.c1.hash(&mut h);
+        let a = h.finish();
+        self.code.len().hash(&mut h);
+        format!("{}_{a:016x}{:08x}", self.stage.name(), h.finish() as u32)
+    }
+}
+
+/// A resource the SPIR-V binds (from res.json).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Binding {
+    pub binding: u32,
+    /// Constant bank (cbufs) or storage slot, or texture handle (textures).
+    pub slot: i64,
+    pub kind: u32,
+    /// Array length (textures and images).
+    pub count: u32,
+    /// Storage buffers: byte offset of their {address, size} descriptor in
+    /// the driver constant bank (c0), or -1.
+    pub cb_offset: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Translated {
+    pub spirv: Vec<u32>,
+    pub cbufs: Vec<Binding>,
+    pub sbufs: Vec<Binding>,
+    pub textures: Vec<Binding>,
+    pub images: Vec<Binding>,
+    pub notes: Vec<String>,
+}
+
+fn parse_res(json: &[u8]) -> Result<Translated, String> {
+    let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| format!("res.json: {e}"))?;
+    let list = |name: &str, slot: &str| -> Vec<Binding> {
+        v[name]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|e| Binding {
+                        binding: e["binding"].as_u64().unwrap_or(0) as u32,
+                        slot: e[slot].as_i64().unwrap_or(-1),
+                        kind: e["type"].as_u64().unwrap_or(0) as u32,
+                        count: e["array"].as_u64().unwrap_or(1) as u32,
+                        // Ryujinx gives the offset in 32-bit words.
+                        cb_offset: e["cb_offset"]
+                            .as_i64()
+                            .filter(|_| e["cb_slot"].as_i64() == Some(0))
+                            .map(|w| w * 4)
+                            .unwrap_or(-1),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Ok(Translated {
+        spirv: Vec::new(),
+        cbufs: list("cbufs", "slot"),
+        sbufs: list("sbufs", "slot"),
+        textures: list("textures", "handle"),
+        images: list("images", "handle"),
+        notes: v["notes"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect())
+            .unwrap_or_default(),
+    })
+}
+
+struct Service {
+    _child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+/// Translates programs, with memory and disk caches.
+pub struct Translator {
+    tool: Option<PathBuf>,
+    service: Option<Service>,
+    dir: PathBuf,
+    cache: HashMap<String, Arc<Translated>>,
+    /// Shaders not translated yet go to background translators, and this
+    /// one answers PENDING meanwhile (false for those translators, and with
+    /// SWRC_SYNC_SHADERS=1).
+    background: bool,
+}
+
+/// The error while a shader is being translated in the background: the
+/// draws using it are skipped until it is ready (translating one took
+/// ~27 ms on the GPU thread, several at once when a battle or move effect
+/// first appears).
+pub const PENDING: &str = "shader translation pending";
+
+type Job = (String, Program, serde_json::Map<String, serde_json::Value>);
+
+/// Keys being translated in the background.
+static IN_FLIGHT: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+
+/// Queues a translation for the background translators (two, each with its
+/// own swrc_xlate service).
+fn translate_in_background(dir: &Path, job: Job) {
+    static TX: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
+    {
+        let mut f = IN_FLIGHT.lock().unwrap();
+        if !f.get_or_insert_with(Default::default).insert(job.0.clone()) {
+            return;
+        }
+    }
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        for i in 0..2 {
+            let rx = rx.clone();
+            let dir = dir.to_path_buf();
+            let _ = std::thread::Builder::new().name(format!("swrc-xlate-{i}")).spawn(move || {
+                let mut t = Translator {
+                    tool: find_tool(),
+                    service: None,
+                    dir,
+                    cache: HashMap::new(),
+                    background: false,
+                };
+                loop {
+                    let job = rx.lock().unwrap().recv();
+                    let Ok((key, p, extra)) = job else { return };
+                    let started = std::time::Instant::now();
+                    let r = t.translate_with(&p, &extra);
+                    if let Ok(tr) = &r {
+                        PRELOADED.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.clone(), tr.clone());
+                    }
+                    if crate::env_flag!("SWRC_SLOWFRAMES") {
+                        eprintln!(
+                            "[shaders] {key} translated in the background in {:.1} ms{}",
+                            started.elapsed().as_secs_f64() * 1000.0,
+                            if r.is_err() { " (failed)" } else { "" }
+                        );
+                    }
+                    // A failure is retried on its next use, synchronously
+                    // reported then by the main translator.
+                    if let Err(e) = r {
+                        FAILED.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.clone(), e);
+                    }
+                    IN_FLIGHT.lock().unwrap().get_or_insert_with(Default::default).remove(&key);
+                }
+            });
+        }
+        std::sync::Mutex::new(tx)
+    });
+    let _ = tx.lock().unwrap().send(job);
+}
+
+/// Background translations that failed, with their errors.
+static FAILED: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+/// Where swrc_xlate is: SWRC_XLATE, beside the executable, or target/xlate.
+pub fn find_tool() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("SWRC_XLATE") {
+        return Some(PathBuf::from(p));
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    // A self-contained build (`dotnet publish -r linux-x64 --self-contained`,
+    // what the Linux release ships: SteamOS has no .NET) is a plain
+    // executable; otherwise the framework-dependent dll, run with dotnet.
+    let names: &[&str] = if cfg!(windows) {
+        &["swrc_xlate.exe", "swrc_xlate.dll"]
+    } else {
+        &["swrc_xlate", "swrc_xlate.dll"]
+    };
+    ["", "xlate/", "../xlate/", "../../xlate/"]
+        .iter()
+        .flat_map(|sub| names.iter().map(move |n| dir.join(format!("{sub}{n}"))))
+        .find(|p| p.is_file())
+}
+
+impl Translator {
+    /// `dir` holds the disk cache (SPIR-V and resource maps).
+    pub fn new(dir: &Path) -> Translator {
+        preload(dir);
+        Translator {
+            tool: find_tool(),
+            service: None,
+            dir: dir.to_path_buf(),
+            cache: HashMap::new(),
+            background: !crate::env_flag!("SWRC_SYNC_SHADERS"),
+        }
+    }
+
+    fn service(&mut self) -> Result<&mut Service, String> {
+        if self.service.is_none() {
+            let tool = self.tool.clone().ok_or("swrc_xlate was not found (build tools/xlate, or set SWRC_XLATE)")?;
+            let mut cmd = if tool.extension().is_some_and(|e| e == "dll") {
+                let mut c = Command::new("dotnet");
+                c.arg(&tool);
+                c
+            } else {
+                Command::new(&tool)
+            };
+            cmd.arg("--serve").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let mut child = cmd.spawn().map_err(|e| format!("starting swrc_xlate: {e}"))?;
+            let stdin = child.stdin.take().ok_or("swrc_xlate stdin")?;
+            let stdout = BufReader::new(child.stdout.take().ok_or("swrc_xlate stdout")?);
+            self.service = Some(Service { _child: child, stdin, stdout });
+        }
+        Ok(self.service.as_mut().unwrap())
+    }
+
+    /// The SPIR-V and resource map of `p`.
+    pub fn translate(&mut self, p: &Program) -> Result<Arc<Translated>, String> {
+        self.translate_with(p, &serde_json::Map::new())
+    }
+
+    /// The cache key of `p` translated with `extra` job fields.
+    pub fn variant_key(p: &Program, extra: &serde_json::Map<String, serde_json::Value>) -> String {
+        if extra.is_empty() {
+            return p.key();
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        serde_json::Value::Object(extra.clone()).to_string().hash(&mut h);
+        format!("{}_v{:08x}", p.key(), h.finish() as u32)
+    }
+
+    /// Translates `p` with extra job fields (vertex attribute types "attr",
+    /// fragment output types "fout", texture types "tex"...).
+    pub fn translate_with(&mut self, p: &Program, extra: &serde_json::Map<String, serde_json::Value>) -> Result<Arc<Translated>, String> {
+        let key = Self::variant_key(p, extra);
+        if let Some(t) = self.cache.get(&key) {
+            return Ok(t.clone());
+        }
+        // Still translating in the background: answered before any file
+        // check (draws ask again every time).
+        if self.background && IN_FLIGHT.lock().unwrap().as_ref().is_some_and(|f| f.contains(&key)) {
+            return Err(PENDING.to_string());
+        }
+        crate::stats::span("shader load/translate", || self.translate_new(p, extra, key))
+    }
+
+    fn translate_new(&mut self, p: &Program, extra: &serde_json::Map<String, serde_json::Value>, key: String) -> Result<Arc<Translated>, String> {
+        if let Some(t) = PRELOADED.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()) {
+            self.cache.insert(key, t.clone());
+            return Ok(t);
+        }
+        let (spv, res) = (self.dir.join(format!("{key}.spv")), self.dir.join(format!("{key}.res.json")));
+        if !(spv.is_file() && res.is_file()) {
+            if let Some(e) = FAILED.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()) {
+                return Err(e);
+            }
+            if self.background && self.tool.is_some() {
+                translate_in_background(&self.dir, (key, p.clone(), extra.clone()));
+                return Err(PENDING.to_string());
+            }
+            std::fs::create_dir_all(&self.dir).map_err(|e| format!("shader cache: {e}"))?;
+            let code = self.dir.join(format!("{key}.bin"));
+            std::fs::write(&code, &p.code).map_err(|e| format!("shader cache: {e}"))?;
+            let mut job = serde_json::json!({
+                "key": key, "stage": p.stage.name(), "code": code.to_string_lossy(),
+                "c1": p.c1.iter().map(|b| format!("{b:02x}")).collect::<String>(), "debug": false,
+            });
+            if p.early_fragment_tests() {
+                job["early_fragment_tests"] = true.into();
+            }
+            if p.stage == Stage::Compute {
+                job["local"] = p.local_size().to_vec().into();
+            }
+            for (k, v) in extra {
+                job[k] = v.clone();
+            }
+            let req = serde_json::json!({ "job": job, "out": self.dir.to_string_lossy() });
+            let svc = self.service()?;
+            writeln!(svc.stdin, "{req}").map_err(|e| format!("swrc_xlate: {e}"))?;
+            svc.stdin.flush().map_err(|e| format!("swrc_xlate: {e}"))?;
+            let mut line = String::new();
+            svc.stdout.read_line(&mut line).map_err(|e| format!("swrc_xlate: {e}"))?;
+            // SWRC_KEEP_SHADER_CODE=1 keeps the Maxwell code beside the SPIR-V.
+            if !crate::env_flag!("SWRC_KEEP_SHADER_CODE") {
+                let _ = std::fs::remove_file(&code);
+            }
+            if !line.starts_with("ok ") {
+                return Err(format!("translating {key}: {}", line.trim()));
+            }
+        }
+        let t = Arc::new(load(&spv, &res)?);
+        self.cache.insert(key, t.clone());
+        Ok(t)
+    }
+}
+
+/// A cached translation from its files.
+fn load(spv: &Path, res: &Path) -> Result<Translated, String> {
+    let mut t = parse_res(&std::fs::read(res).map_err(|e| format!("{}: {e}", res.display()))?)?;
+    let bytes = std::fs::read(spv).map_err(|e| format!("{}: {e}", spv.display()))?;
+    t.spirv = bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+    Ok(t)
+}
+
+/// A cached translation by key (preloaded, or read from the cache
+/// directory), for pipeline warm-up off the GPU thread.
+pub fn cached(key: &str) -> Option<Arc<Translated>> {
+    if let Some(t) = PRELOADED.lock().unwrap().as_ref().and_then(|m| m.get(key).cloned()) {
+        return Some(t);
+    }
+    let dir = std::env::var_os("SWRC_SHADER_CACHE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("shader_cache"));
+    let t = Arc::new(load(&dir.join(format!("{key}.spv")), &dir.join(format!("{key}.res.json"))).ok()?);
+    PRELOADED.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.to_string(), t.clone());
+    Some(t)
+}
+
+/// Translations read from the cache directory ahead of use, by key.
+static PRELOADED: std::sync::Mutex<Option<HashMap<String, Arc<Translated>>>> = std::sync::Mutex::new(None);
+
+/// Reads every cached translation in `dir` on a background thread: loading
+/// them on first use (a fraction of a millisecond each, a hundred or more at
+/// an area change or battle start) was part of those hitches.
+fn preload(dir: &Path) {
+    let dir = dir.to_path_buf();
+    let _ = std::thread::Builder::new().name("swrc-shader-preload".into()).spawn(move || {
+        let Ok(entries) = std::fs::read_dir(&dir) else { return };
+        let mut n = 0;
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(key) = name.strip_suffix(".res.json") else { continue };
+            let spv = dir.join(format!("{key}.spv"));
+            if let Ok(t) = load(&spv, &e.path()) {
+                PRELOADED
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .entry(key.to_string())
+                    .or_insert_with(|| Arc::new(t));
+                n += 1;
+            }
+        }
+        if crate::env_flag!("SWRC_SLOWFRAMES") {
+            eprintln!("[shaders] {n} cached translations preloaded");
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn program(sph0: u32, length: u32, c1: u32) -> (Vec<u8>, Vec<u8>) {
+        let mut control = vec![0u8; CONTROL_SIZE];
+        control[0x700..0x704].copy_from_slice(&c1.to_le_bytes());
+        control[0x704..0x708].copy_from_slice(&length.to_le_bytes());
+        let mut code = vec![0u8; length as usize];
+        code[0x30..0x34].copy_from_slice(&sph0.to_le_bytes());
+        (control, code)
+    }
+
+    #[test]
+    fn reads_stage_code_and_constants() {
+        // SPH type 2 (pixel), version 3.
+        let (control, code) = program(2 | 3 << 5 | 5 << 10, 0x200, 0x180);
+        let p = Program::parse(&control, &code).unwrap();
+        assert_eq!(p.stage, Stage::Fragment);
+        assert_eq!(p.code.len(), 0x200 - 0x30);
+        assert_eq!(p.c1.len(), 0x80);
+        // SPH type 1, shader type 2 (vertex B).
+        let (control, code) = program(1 | 3 << 5 | 2 << 10, 0x100, 0x100);
+        assert_eq!(Program::parse(&control, &code).unwrap().stage, Stage::Vertex);
+        // Length past the code: rejected.
+        let (control, code) = program(1, 0x100, 0x100);
+        assert!(Program::parse(&control, &code[..0x80]).is_err());
+        // Animal Crossing's compute code has an instruction at 0x30 that reads
+        // as a vertex header: bound as compute, it is compute, from its start.
+        let (control, code) = program(0x03c7_0501, 0x100, 0x100);
+        assert_eq!(Program::parse(&control, &code).unwrap().stage, Stage::Vertex);
+        let p = Program::parse_as(&control, &code, Some(Stage::Compute)).unwrap();
+        assert_eq!((p.stage, p.code.len()), (Stage::Compute, 0x100));
+    }
+
+    #[test]
+    fn parses_resource_maps() {
+        let t = parse_res(br#"{"cbufs":[{"binding":1,"slot":3}],"textures":[{"binding":2,"handle":45,"type":2}],"notes":["x"]}"#).unwrap();
+        assert_eq!(
+            t.cbufs,
+            vec![Binding {
+                binding: 1,
+                slot: 3,
+                kind: 0,
+                count: 1,
+                cb_offset: -1
+            }]
+        );
+        assert_eq!(t.textures[0].slot, 45);
+        assert_eq!(t.notes, vec!["x".to_string()]);
+    }
+}

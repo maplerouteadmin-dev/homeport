@@ -1,0 +1,111 @@
+# Debugging switches
+
+`swrc run` (and some of `swrc build`/`recomp`) read `SWRC_*` environment
+variables. They are how every problem so far was found. Most take `1`;
+the ones with a value say so. Set them on the command line, e.g.
+`$env:SWRC_SLOWFRAMES = "1"` in PowerShell, or `SWRC_SLOWFRAMES=1 swrc run …`.
+
+Pair them with `--headless --mute --exit-after-frames N --log FILE` for
+repeatable runs, and `--saves <copy>` so a test never touches a real save.
+
+## Driving the game without a controller
+
+| Switch | What it does |
+|---|---|
+| `SWRC_PRESS="A:600-6000/90;PLUS:300-301/1"` | Presses buttons by presented frame: `BUTTON:from-to/period` (each press lasts a few frames; directions also push the left stick). Names: A, B, X, Y, L, R, ZL, ZR, PLUS, MINUS, UP, DOWN, LEFT, RIGHT, … |
+| `SWRC_PRESS_LIVE=<file>` | The same, from a file re-read whenever it changes (frames relative to the read), for steering a running game; keeps `live.bmp` and `live_frame.txt` current. Lines `TRACE`, `DIFF`, `CALLTRACE <frames> <file>` arm those tools; `DUMP` writes the next frame's textures and render targets to `targets/`; `DRAWLOG` logs the next frame's draws (as `SWRC_DRAWLOG`). |
+| `SWRC_PICK=<row>` | Choose a save picks row N by itself after two seconds (0 = the first card). |
+| `SWRC_EXIT_AFTER=N` | A clean exit after N presented frames (`--exit-after-frames` does the same). |
+| `SWRC_SETTINGS=<file>` | Use this `input.toml` instead of the player's (benchmarks with fixed graphics settings). |
+| `SWRC_SCALE=1.5`, `SWRC_HANDHELD=1`, `SWRC_PROMPTS=xbox` | Override the resolution scale, console mode and prompt style for the run. |
+| `SWRC_TIMEZONE=Asia/Tokyo` | The time zone games see instead of the host's (an IANA name, or a POSIX TZ string such as `EST5EDT,M3.2.0,M11.1.0`). Rules come from the firmware's time zone data (`swrc fonts`), else the host; the log's `time: time zone` line says which. |
+
+## Seeing what happened
+
+| Switch | What it does |
+|---|---|
+| `SWRC_SHOT_EVERY=N` (+ `SWRC_SHOT_FROM=M`, `SWRC_SHOT_MAX=K`) | Saves every Nth presented frame as `shots/frame_<n>.bmp` from frame M (at most K, default 400). The fastest way to see a headless run. |
+| `SWRC_FRAMETIMES=1` | Prints, every 300 frames, how evenly frames reached the screen (p5, median, p95, max) and the pacing figures. |
+| `SWRC_SLOWFRAMES=1` | Names the cause of every frame over 45 ms: what the runtime spent (draw recording, GPU waits, pipelines made, texture views…) versus the game's own work; `[spans]` totals per 120 frames. |
+| `SWRC_TITLE_STATS=1` | The performance figures in the window title (the same as F1 > Performance > Stats). |
+| `SWRC_SIZELOG=1` | Logs the window's size and the picture's whenever they change (full-screen problems). |
+| `SWRC_DRAWLOG=N` | Every draw of presented frame N+1: pipeline, shaders, render targets, textures. |
+| `SWRC_DRAWLOG_SPAN=K` | With `SWRC_DRAWLOG=N`: log K frames from N (a scene still loading at N has few draws). Each texture line gives its handle and sampler (min, mag, wrap s, wrap t, lod min, lod max, bias, compare bits); `[ubupdate]` lines are the uniform buffer updates between the draws. |
+| `SWRC_VIEWLOG=1` | Each distinct texture view registered in a texture pool (levels, layers, format, target against the texture's own) and every sampler registered, with the builder's words. |
+| `SWRC_DRAWLOG_SIZE=WxH` | The same for every draw into targets of that size, in any frame, with each fragment uniform buffer's first 0x400 bytes (finding a pass that runs once, such as a colour table built at a scene load). |
+| `SWRC_KEEP_SHADER_CODE=1`, `SWRC_XLATE_GLSL=1` | Keep each translated shader's Maxwell code, and write it as GLSL too (`<key>.glsl` in the shader cache): reading what a shader does. Translations only happen for shaders not in the cache: point `SWRC_SHADER_CACHE` at an empty folder. |
+| `SWRC_OPLOG=N` | Every executed NVN command from frame N on (big). `SWRC_OPPROF=1`: time per command kind. |
+| `SWRC_WRITESLOG=1` | With `SWRC_OPPROF`: which threads write guest memory through the kernel's API (count, bytes) per 120 frames. The `[perf] draw phases` line also counts guest-buffer copies reused and made. |
+| `SWRC_PROGLOG=1`, `SWRC_RTLOG=1`, `SWRC_POOLLOG=1`, `SWRC_IMPORTLOG=1`, `SWRC_COPYLOG=1`, `SWRC_SYNCLOG=1`, `SWRC_MEMLOG=1`, `SWRC_AUDIOLOG=1` | One-line logs of, respectively: shader programs bound, render targets made, memory pools, guest memory imports into Vulkan, texture copies, NVN sync objects, memory mappings, audio buffers. |
+| `SWRC_DUMP_TARGETS=N`, `SWRC_DUMP_TEXTURES=N` | Write frame N's render targets, or the textures sampled for frame N+1, to `targets/` as images. |
+| `--trace`, `--trace-svc`, `--trace-gpu` (flags, not variables) | Every IPC request, system call, or GPU command with its result. |
+| `SWRC_IPC_DUMP=<service>`, `SWRC_IPC_BT=<text>` | Hex-dump IPC messages of a service; print a guest backtrace at IPC traces containing the text. |
+| `SWRC_REPORT_AFTER=<seconds>` | Marks a problem by itself that long after the window opens, as Game > Report a problem here does (`problem_reports/<time>/`: picture, figures, a copy of the save). Needs a window (not `--headless`). |
+| `SWRC_NVNCALLS=1` | Every NVN call by name with its first four arguments (big): which call a title's start-up trips on. Pair with `SWRC_WATCH`/`SWRC_WATCH_AT` (needs `--trace`) to find which call wrote a guest address. |
+| `SWRC_MOVIE_TRACE=1` | Every call of nn::movie's decoder (ours), with its arguments, result and the caller's address. |
+| `SWRC_OBSERVE=name,...` | For functions recompiled as `hle_try` (config `hle_try = [...]`): each call's arguments and result, the original running (finding why a library gives up). |
+| `SWRC_AUDIOLOG=1` | audout commands, appended and released buffers, and the output threads' queues. |
+| `SWRC_WATCH_AT=<text>` + `SWRC_WATCH=<addr>` | Log a guest address's value at IPC traces containing the text. |
+| `SWRC_PROGRESS=1` | Machine-readable `@progress` lines (Homeport sets it). |
+
+## Where the time goes
+
+| Switch | What it does |
+|---|---|
+| `SWRC_PROFILE=1` | Samples the guest threads every few ms and writes which recompiled functions were running (`swrc_symbols.txt` beside the module names them). `SWRC_PROFILE_PHASE=k` also counts the samples during frames with n % 30 == k (periodic spikes). `SWRC_SAMPLE=<secs>` prints the samples live. |
+| `SWRC_GUEST_PROFILE=1` | The recompiled module counts calls per guest function and writes the profile at exit. |
+| `SWRC_HLECOUNT=1`, `SWRC_LOCKPROF=1` | Calls per host (HLE) function; time spent in each while the kernel lock is held. |
+| `SWRC_WAITLOG=1`, `SWRC_THREADLOG=1` | Per wait site: count and time blocked; how long started threads take. |
+| `SWRC_FNGAPS=1`, `SWRC_FPCR_LOG=1` | Largest gaps between recompiled functions (host code the profiler can't name); every distinct FPCR value threads run with. |
+| `SWRC_UNPACED=1` | Run as fast as possible (no 30 fps pacing): the headroom figure. |
+| `SWRC_FAST_UNTIL=<frame>` | Run unpaced until that frame, then at the game's pace: scripted runs through a long intro (Project Dodo's NX_FAST_UNTIL). Frame numbers in SWRC_PRESS stay the same. |
+| `SWRC_NODRAW=1`, `SWRC_NOTEXELS=1`, `SWRC_NOCOMPUTE=1`, `SWRC_NODEPTH=1`, `SWRC_NOCULL=1`, `SWRC_SKIP=key,key` | Leave out draws, texel uploads, compute, the depth test, culling, or the draws using these shader keys: bisecting a rendering problem or a cost. |
+| `SWRC_GPU=cpu` | The software rasteriser instead of Vulkan (homebrew tests). |
+
+## Finding things in the game's memory
+
+| Switch | What it does |
+|---|---|
+| `SWRC_PEEK=addr,addr` (+ `SWRC_PEEK_FRAME=N`) | Log the u64s at those guest addresses on frame N. |
+| `SWRC_POKE="addr=value,…"` (+ `SWRC_POKE_FROM=N`) | Write values into guest memory from frame N on (what-if tests: "is this the frame step?"). |
+| `SWRC_SCAN="what@frame"`, `SWRC_SCAN_KEEP` | Scan writable memory for a value at a frame; keep the candidates that hold it. |
+| `SWRC_DELTA_SCAN=N` (+ `SWRC_DELTA_MOVE=1`) | Snapshot at frame N, then list words that advance by a constant each frame: clocks (seconds) or, with DELTA_MOVE, positions moving at a steady speed. |
+| `SWRC_WATCH=addr[,len]` + `SWRC_WATCH_FRAME=N` (+ `SWRC_WATCH_READS=1`) | A data watchpoint from frame N: every writer (or reader) is logged with a guest backtrace (Windows). |
+| `SWRC_CALLTRACE=<spec>` | Trace calls between recompiled functions for some frames into a file (`tools/calltrace_diff.py` compares two). |
+| `SWRC_MATHTEST=<spec>` | Run a math self-test at start (FP conformance). |
+
+## Correctness checks
+
+| Switch | What it does |
+|---|---|
+| `SWRC_DIFF=<dir>` (+ `SWRC_DIFF_FRAMES`, `SWRC_DIFF_TIMES`, `SWRC_DIFF_LOG`) | Differential testing: run guest functions both natively and in the interpreter and compare (a recompiler bug shows as a mismatch; `tools/diff_exec.py`). |
+| `SWRC_SYNC_GPU=1`, `SWRC_SYNC_SHADERS=1`, `SWRC_SYNC_PIPELINES=1` | Do each submission, shader translation or pipeline build synchronously (removes races from a comparison; slower). |
+| `SWRC_NO_WARM=1`, `SWRC_NO_PIPELINE_CACHE=1` | Start with cold caches (first-run behaviour). |
+| `SWRC_FLIP_Y=1`, `SWRC_FLIPFRONT=1` | Flip the frame or the front-face winding (upside-down or inside-out rendering). |
+| `SWRC_SCALE_ALL=1` | Render every render target at the resolution scale, as before only screen-like ones were (simulation grids, shadow maps and blur pyramids stay at the game's size now). |
+| `SWRC_NO_INVARIANT=1` | Leave vertex shaders' Position output without the Invariant decoration (as before it was added: tells whether geometry missing from a depth-EQUAL colour pass is an invariance problem). |
+| `SWRC_DEPTH32=1` | Use 32-bit depth as AMD GPUs do (reproduce Steam Deck rendering on NVIDIA). |
+| `SWRC_NO_WRITE_WATCH=1`, `SWRC_NO_MIRROR=1`, `SWRC_WRITE_TRACKING=1`, `SWRC_FP_FULL=<bytes>` | Behave as Linux does (no page write tracking); read geometry in place; opt into Linux userfaultfd tracking; compare textures whole up to this size. |
+| `SWRC_LEGACY_HANDLES=1`, `SWRC_LEGACY_WAKE=1`, `SWRC_NO_FAST_HLE=1`, `SWRC_LOCKED_RECORDING=1`, `SWRC_NO_PUSH=1`, `SWRC_NO_IMAGE_HEAP=1`, `SWRC_NO_VSYNC=1`, `SWRC_ONE_CORE=1`, `SWRC_CORES=1` (`SWRC_NO_CORES=1`: off for a game that turns it on), `SWRC_YIELD_US=<us>`, `SWRC_HANDHELD_ONLY=1`, `SWRC_NO_PAD=1` | Switch an optimisation or a behaviour back to its earlier form, to tell whether it caused a regression. |
+
+## Tuning
+
+| Switch | What it does |
+|---|---|
+| `SWRC_CHUNK=N` | Submit every N draws (default 300; 0 off). |
+| `SWRC_FRAMES_AHEAD=N` | Frames the GPU may run ahead (default 2). |
+| `SWRC_IMPORT_CHUNK_MB=N`, `SWRC_PREIMPORT=1`, `SWRC_PREIMPORT_MS` | Size of guest-memory chunks imported into Vulkan; import in the background. |
+| `SWRC_PRESENT_INTERVAL=N`, `SWRC_FORCE_INTERVAL=N` | Present every N vblanks, or tell the game its interval is N (1 = the game runs at double speed: it steps per frame). |
+| `SWRC_SHADER_CACHE=<dir>`, `SWRC_XLATE=<path>` | Where shaders and pipelines are kept; where the shader translator is. |
+| `SWRC_KB_PREVIEW=<file>`, `SWRC_KB_FONTS=<dir>`, `SWRC_PROMPT_PREVIEW=<dir>` | Render the software keyboard or the button prompts to files (checking their look). |
+
+## Recompiling and building
+
+| Switch | What it does |
+|---|---|
+| `SWRC_CC=<compiler>`, `CC` | Which C compiler builds the module (clang-cl/clang preferred when found; `SWRC_CC=cl` for MSVC). |
+| `SWRC_CFLAGS="…"` | Extra compiler flags (part of the rebuild stamp). |
+| `SWRC_BUILD_JOBS=N` | Parallel compiles (default: all cores). |
+| `SWRC_COMPILE_SLOW_SECS=N` | A file still compiling after N seconds (default 300) is rebuilt with lighter optimisation. |
+| `SWRC_RECOMP_LOCALS=1` | Guest registers in C locals at recompile time (tried on Shield: no gain, 2.2x larger). |
+| `SWRC_FUZZ_MEM=1` | For `tools/fuzz_lift.py` / `liftfuzz`: include memory in fuzz comparisons. |

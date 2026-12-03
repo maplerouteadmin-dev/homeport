@@ -1,0 +1,268 @@
+//! NVN, the Switch's graphics API, implemented natively.
+//!
+//! Every retail title draws through NVN. A program gets NVN's functions from
+//! `nvnBootstrapLoader(name)` and `nvnDeviceGetProcAddress(device, name)`;
+//! here both hand out host functions (see `hle`), so the title's calls run
+//! native code instead of the NVN driver in its SDK, and no GPU driver or
+//! command stream is emulated underneath. One implementation serves every
+//! title.
+//!
+//! Objects keep their state inside the memory the title reserves for them
+//! (NVN's object sizes), so titles may copy them by value.
+//!
+//! Procs without an implementation yet stop the program with their name when
+//! first called, which lists exactly what a title needs. With `--lenient`
+//! they log their name once and return 0 instead (a survey of what a title
+//! calls).
+
+mod cmd;
+pub use cmd::after_unlock;
+mod draw;
+pub mod layout;
+pub mod objects;
+mod opkind;
+mod state;
+
+use crate::hle::{Call, Handler, Hle};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The device's window origin is upper left (NVN's default is lower left).
+pub static ORIGIN_UPPER_LEFT: AtomicBool = AtomicBool::new(false);
+/// Whether viewports and scissors are flipped vertically. They are not:
+/// with NVN's lower-left origin, clip-space bottom and window y = 0 land on
+/// memory row 0 (OpenGL's layout), which is Vulkan's native mapping; only the
+/// window texture is shown flipped (row 0 is the bottom of the screen).
+/// Flipping here made every full-screen pass sample its source upside down.
+/// SWRC_FLIP_Y=1 restores the flip (debugging).
+pub fn flip_y() -> bool {
+    static V: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::envs::var("SWRC_FLIP_Y").is_some_and(|v| v == "1"));
+    *V
+}
+
+/// The device's clip-space depth is [0, 1] (NVN's default is [-1, 1]).
+pub static DEPTH_ZERO_TO_ONE: AtomicBool = AtomicBool::new(false);
+
+/// Tegra X1 device properties (NVNdeviceInfo order), as NVN reports them.
+/// Index 0/1 are the API version the title checks against its headers.
+/// The NVN API version games are told (device info 0 and 1): each SDK's
+/// driver reports its own and some games refuse another major version
+/// (Animal Crossing 1.0.0, SDK 9.3.1, wants 53 and minor >= 312 and skips
+/// its graphics set-up otherwise; Wonder, SDK 16.2, wants 55 >= 15; Shield,
+/// SDK 7.3.2, doesn't check). Set at load from the game's SDK version
+/// (set_api_version_for_sdk); SWRC_NVN_VERSION=53.313 overrides it.
+static API_VERSION: std::sync::Mutex<(i32, i32)> = std::sync::Mutex::new((55, 15));
+
+/// Chooses the NVN API version for a game built with NintendoSDK `major.minor`.
+pub fn set_api_version_for_sdk(sdk: Option<(u32, u32)>) {
+    let forced = crate::envs::var("SWRC_NVN_VERSION").and_then(|v| {
+        let (a, b) = v.split_once('.')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    });
+    let (version, why) = match (forced, sdk) {
+        (Some(v), _) => (v, "SWRC_NVN_VERSION".to_string()),
+        (None, Some((m, n))) if m < 15 => ((53, 313), format!("NintendoSDK {m}.{n}")),
+        (None, Some((m, n))) => ((55, 15), format!("NintendoSDK {m}.{n}")),
+        (None, None) => ((55, 15), "SDK version not found".to_string()),
+    };
+    *API_VERSION.lock().unwrap() = version;
+    eprintln!("[nvn] API version {}.{} ({why})", version.0, version.1);
+}
+
+const DEVICE_INFO: [i32; 0x60] = [
+    55, 15, 14, 65536, 256, 8, 16, 4, 16, 32, 16, 4, 4, 4, 16, 32, // 0x00
+    32, 256, 256, 4, 8, 512, 256, 2, 256, 4096, 131072, 16, 1536, 1024, 64, 1536, // 0x10
+    65535, 65535, 65535, 8, 1048576, 4096, 16, 4096, 1, 1, 1, 262144, 15, 2048, 1, 1, // 0x20
+    14, 5, 1, 8, 8, 4, 32, 128, 32, 128, 65536, 1, 4, 16384, 134217728, 2048, // 0x30
+    16384, 16384, 1, 1, 1, 1, 5, 1, 1, 1, 1, 1, 1, 16, 1024, 32, // 0x40
+    4096, 65536, 65536, 256, 16384, 262144, 4096, 1, 4, 2, 0, 4096, 16384, 4096, 128, 4096, // 0x50
+];
+
+const DEVICE_MAGIC: u32 = u32::from_le_bytes(*b"NVdv");
+
+fn wr32(c: &mut Call, addr: u64, v: u32) {
+    let _ = c.k.mem.write(addr, &v.to_le_bytes());
+}
+fn rd32(c: &Call, addr: u64) -> u32 {
+    c.k.mem.read_u32(addr).unwrap_or(0)
+}
+fn zero(c: &mut Call, addr: u64, len: usize) {
+    let _ = c.k.mem.write(addr, &vec![0u8; len]);
+}
+
+/// The procs implemented so far.
+fn implemented(name: &str) -> Option<Handler> {
+    let h: Handler = match name {
+        "nvnBootstrapLoader" => Arc::new(bootstrap),
+        // nvnDeviceGetProcAddress(device, name)
+        "nvnDeviceGetProcAddress" => Arc::new(|c: &mut Call| {
+            let name = c.cstr(c.arg(1));
+            let addr = proc_address(&mut c.k.hle, &name);
+            c.ret(addr);
+        }),
+        // Device builder: { flags }
+        "nvnDeviceBuilderSetDefaults" => Arc::new(|c: &mut Call| zero(c, c.arg(0), 0x40)),
+        "nvnDeviceBuilderSetFlags" => Arc::new(|c: &mut Call| wr32(c, c.arg(0), c.arg(1) as u32)),
+        "nvnDeviceBuilderGetFlags" => Arc::new(|c: &mut Call| {
+            let v = rd32(c, c.arg(0));
+            c.ret(v as u64)
+        }),
+        // Device: { magic, flags }
+        "nvnDeviceInitialize" => Arc::new(|c: &mut Call| {
+            let (dev, builder) = (c.arg(0), c.arg(1));
+            let flags = rd32(c, builder);
+            zero(c, dev, 0x40);
+            wr32(c, dev, DEVICE_MAGIC);
+            wr32(c, dev + 4, flags);
+            c.ret(1);
+        }),
+        "nvnDeviceFinalize" => Arc::new(|c: &mut Call| wr32(c, c.arg(0), 0)),
+        // Window origin (+8: 0 lower left, the default, 1 upper left) and depth
+        // mode (+0xC: 0 near at -W, the default, 1 near at zero).
+        "nvnDeviceSetWindowOriginMode" => Arc::new(|c: &mut Call| {
+            let mode = c.arg(1) as u32;
+            wr32(c, c.arg(0) + 8, mode);
+            ORIGIN_UPPER_LEFT.store(mode == 1, Ordering::Relaxed);
+            if c.k.hle.first_report(&format!("origin:{mode}")) {
+                c.k.log_line(format!("[nvn] window origin: {}", if mode == 1 { "upper left" } else { "lower left" }));
+            }
+        }),
+        "nvnDeviceGetWindowOriginMode" => Arc::new(|c: &mut Call| {
+            let v = rd32(c, c.arg(0) + 8);
+            c.ret(v as u64)
+        }),
+        "nvnDeviceSetDepthMode" => Arc::new(|c: &mut Call| {
+            let mode = c.arg(1) as u32;
+            wr32(c, c.arg(0) + 0xC, mode);
+            DEPTH_ZERO_TO_ONE.store(mode == 1, Ordering::Relaxed);
+            if c.k.hle.first_report(&format!("depthmode:{mode}")) {
+                c.k.log_line(format!("[nvn] depth mode: {}", if mode == 1 { "near at 0" } else { "near at -w" }));
+            }
+        }),
+        "nvnDeviceGetDepthMode" => Arc::new(|c: &mut Call| {
+            let v = rd32(c, c.arg(0) + 0xC);
+            c.ret(v as u64)
+        }),
+        // nvnDeviceGetInteger(device, info, int *out)
+        "nvnDeviceGetInteger" => Arc::new(|c: &mut Call| {
+            let what = c.arg(1) as usize;
+            if what <= 1 {
+                let (major, minor) = *API_VERSION.lock().unwrap();
+                return wr32(c, c.arg(2), if what == 0 { major } else { minor } as u32);
+            }
+            // Three more properties follow the table in API 55 (values as
+            // Project Dodo read them from the SDK 16.2 driver).
+            let v = match what {
+                0x60 => Some(0xFFFF),
+                0x61 => Some(1),
+                0x62 => Some(0),
+                _ => DEVICE_INFO.get(what).copied(),
+            };
+            match v {
+                Some(v) => wr32(c, c.arg(2), v as u32),
+                None => c.fatal(format!("NVN device property 0x{what:x} is unknown")),
+            }
+        }),
+        // nvnDeviceGetTimestampInNanoseconds(device, const NVNcounterData*):
+        // our counter reports already hold nanoseconds ({value, timestamp}).
+        "nvnDeviceGetTimestampInNanoseconds" => Arc::new(|c: &mut Call| {
+            let p = c.arg(1);
+            let ns = if p == 0 { 0 } else { c.k.mem.read_u64(p + 8).unwrap_or(0) };
+            c.ret(ns)
+        }),
+        // Fast-clear registration is a hint: "not registered" keeps the normal clear.
+        "nvnDeviceRegisterFastClearColor" | "nvnDeviceRegisterFastClearColori" | "nvnDeviceRegisterFastClearColorui" | "nvnDeviceRegisterFastClearDepth" => {
+            Arc::new(|c: &mut Call| c.ret(0))
+        }
+        // Handles: a texture id (20 bits) with the sampler id above it.
+        "nvnDeviceGetTextureHandle" => Arc::new(|c: &mut Call| {
+            let (t, s) = (c.arg(1) & 0xF_FFFF, c.arg(2) & 0xFFF);
+            c.ret(t | s << 20)
+        }),
+        "nvnDeviceGetTexelFetchHandle" | "nvnDeviceGetImageHandle" | "nvnDeviceGetSeparateTextureHandle" => Arc::new(|c: &mut Call| c.ret(c.arg(1) & 0xF_FFFF)),
+        "nvnDeviceGetSeparateSamplerHandle" => Arc::new(|c: &mut Call| c.ret((c.arg(1) & 0xFFF) << 20)),
+        _ => return objects::handler(name).or_else(|| state::handler(name)).or_else(|| cmd::handler(name)),
+    };
+    Some(h)
+}
+
+/// Lock-free versions of the hottest trivial procs (see hle::FastFn); each
+/// matches its locked handler exactly.
+pub fn fast_handler(name: &str) -> Option<crate::hle::FastFn> {
+    use crate::hle::guest::{r32, r64, w32, w64};
+    use objects::buf;
+    let f: fn(&mut crate::cpu::Cpu, *mut u8) = match name {
+        "nvnBufferMap" | "nvnBufferGetAddress" => |c, m| c.x[0] = r64(m, c.x[0] + buf::ADDR),
+        "nvnBufferGetSize" => |c, m| c.x[0] = r64(m, c.x[0] + buf::SIZE),
+        "nvnBufferGetMemoryPool" => |c, m| c.x[0] = r64(m, c.x[0] + buf::POOL),
+        "nvnBufferGetMemoryOffset" => |c, m| c.x[0] = r64(m, c.x[0] + buf::OFF),
+        "nvnDeviceGetTextureHandle" => |c, _| c.x[0] = (c.x[1] & 0xF_FFFF) | (c.x[2] & 0xFFF) << 20,
+        "nvnDeviceGetTexelFetchHandle" | "nvnDeviceGetImageHandle" | "nvnDeviceGetSeparateTextureHandle" => |c, _| c.x[0] = c.x[1] & 0xF_FFFF,
+        "nvnDeviceGetSeparateSamplerHandle" => |c, _| c.x[0] = (c.x[1] & 0xFFF) << 20,
+        "nvnVertexStreamStateSetDefaults" => |c, m| w64(m, c.x[0], 0),
+        "nvnVertexStreamStateSetStride" => |c, m| w32(m, c.x[0], c.x[1] as u32),
+        "nvnVertexStreamStateGetStride" => |c, m| c.x[0] = r32(m, c.x[0]) as u64,
+        "nvnVertexStreamStateSetDivisor" => |c, m| w32(m, c.x[0] + 4, c.x[1] as u32),
+        "nvnVertexStreamStateGetDivisor" => |c, m| c.x[0] = r32(m, c.x[0] + 4) as u64,
+        "nvnVertexAttribStateSetDefaults" => |c, m| w32(m, c.x[0], 0),
+        _ => return cmd::fast_handler(name),
+    };
+    Some(Box::new(f))
+}
+
+/// The guest address of proc `name` (a host function).
+pub fn proc_address(hle: &mut Hle, name: &str) -> u64 {
+    if name.is_empty() {
+        return 0;
+    }
+    hle.host_fn(&format!("nvn:{name}"), || {
+        // SWRC_NVNCALLS=1: every NVN call with its first four arguments and
+        // the caller (finding which call a title's start-up trips on).
+        if crate::env_flag!("SWRC_NVNCALLS")
+            && let Some(inner) = implemented(name)
+        {
+            let name = name.to_string();
+            return Arc::new(move |c: &mut Call| {
+                eprintln!("[nvncall] {name}({:x}, {:x}, {:x}, {:x})", c.arg(0), c.arg(1), c.arg(2), c.arg(3));
+                inner(c)
+            });
+        }
+        implemented(name).unwrap_or_else(|| {
+            let name = name.to_string();
+            Arc::new(move |c: &mut Call| {
+                if c.k.lenient {
+                    if c.k.hle.first_report(&name) {
+                        c.k.log_line(format!("[nvn] {name} is not implemented (returning 0)"));
+                    }
+                    c.ret(0);
+                } else {
+                    c.fatal(format!("NVN {name} is not implemented yet"));
+                }
+            })
+        })
+    })
+}
+
+/// nvnBootstrapLoader(name): the entry point a title calls first.
+fn bootstrap(c: &mut Call) {
+    let name = c.cstr(c.arg(0));
+    if c.k.trace_ipc {
+        c.k.log_line(format!("[nvn] bootstrap {name}"));
+    }
+    let addr = proc_address(&mut c.k.hle, &name);
+    c.ret(addr);
+}
+
+pub fn install(hle: &mut Hle) {
+    hle.register("nvnBootstrapLoader", bootstrap);
+}
+
+/// The title renders with an upper-left window origin (else lower left).
+pub fn origin_upper_left() -> bool {
+    ORIGIN_UPPER_LEFT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Frames presented so far.
+pub fn presents() -> u64 {
+    cmd::PRESENTS.load(std::sync::atomic::Ordering::Relaxed)
+}

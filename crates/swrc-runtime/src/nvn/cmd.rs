@@ -1,0 +1,2223 @@
+//! NVN command buffers and queue execution.
+//!
+//! Recording keeps each command as an op (its arguments, plus a copy of
+//! anything it points to, since the title may reuse that memory before it
+//! submits). EndRecording turns the ops into a command handle; submitting
+//! handles to a queue runs their ops in order. Presenting a window texture
+//! decodes it and shows it.
+//!
+//! Execution runs on Vulkan (vk::backend) when there is a device: render
+//! targets, clears (scissored) and texture copies so far. Without one, colour
+//! clears run on the CPU. Other commands are recorded and reported once when
+//! they first reach execution.
+
+use super::objects::{tb, tex, win};
+use crate::hle::{Call, Handler};
+use crate::vk::backend::{Backend, Clear, Rect, Region};
+use crate::vk::target::Surface;
+use ash::vk as ashvk;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+pub use super::opkind::K;
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // float arguments are kept for the commands that take them
+pub struct Op {
+    pub name: Arc<str>,
+    /// The command, decoded once when its handler is made (executing
+    /// matched the name against every command's).
+    pub kind: K,
+    pub x: [u64; 8],
+    pub f: [f32; 8],
+    pub data: Vec<u8>,
+}
+
+#[cfg(test)]
+mod crop_tests {
+    #[test]
+    fn handheld_corner_is_shown() {
+        // A 6x4 frame, top row first, each pixel's red = its row.
+        let rgba: Vec<u8> = (0..4u8).flat_map(|y| (0..6).flat_map(move |_| [y, 0, 0, 255])).collect();
+        let f = crate::display::Frame { width: 6, height: 4, rgba };
+        // The bottom-left 4x2 (lower-left origin): rows 2 and 3.
+        let c = super::crop_frame(f, Some([0.0, 0.0, 4.0 / 6.0, 0.5]), true);
+        assert_eq!((c.width, c.height), (4, 2));
+        assert_eq!((c.rgba[0], c.rgba[4 * 4]), (2, 3));
+    }
+}
+
+/// A texture as captured at record time.
+#[derive(Clone, Copy, Debug, Default)]
+struct Target {
+    addr: u64,
+    width: u32,
+    height: u32,
+    format: u32,
+    tile_h: u32,
+    linear_stride: u32,
+    size: u64,
+    target: u32,
+    levels: u32,
+    depth: u32,
+}
+
+impl Target {
+    /// From a texture object's bytes (tb / tex offsets).
+    fn from_bytes(b: &[u8]) -> Option<Target> {
+        let u32_at = |o: u64| b.get(o as usize..o as usize + 4).map(|v| u32::from_le_bytes(v.try_into().unwrap()));
+        let u64_at = |o: u64| b.get(o as usize..o as usize + 8).map(|v| u64::from_le_bytes(v.try_into().unwrap()));
+        Some(Target {
+            addr: u64_at(tex::ADDR)?,
+            width: u32_at(tb::WIDTH)?,
+            height: u32_at(tb::HEIGHT)?,
+            format: u32_at(tb::FORMAT)?,
+            tile_h: u32_at(tex::TILE_H)?,
+            linear_stride: u32_at(tex::LINEAR_STRIDE)?,
+            size: u64_at(tex::LAYER_SIZE)?,
+            target: u32_at(tb::TARGET)?,
+            levels: u32_at(tb::LEVELS)?.max(1),
+            depth: u32_at(tb::DEPTH)?.max(u32_at(tex::LAYERS)?),
+        })
+    }
+
+    fn surface(&self) -> Surface {
+        // As the texture pool describes the same texture (objects::write_texture_desc).
+        Surface::texture(
+            self.addr,
+            self.width,
+            self.height,
+            self.format,
+            self.tile_h,
+            self.linear_stride,
+            self.target,
+            self.levels & 0xFF,
+            self.depth,
+            if self.linear_stride != 0 { 0 } else { self.size / 512 * 512 },
+        )
+    }
+}
+
+/// Bytes of a texture object worth capturing.
+const TEXTURE_CAPTURE: usize = 0x78;
+/// NVNtextureView: flags and levels, layers, format/target, swizzle.
+const VIEW_CAPTURE: usize = 16;
+
+/// (layer, level) a texture view selects (0, 0 when it sets neither).
+fn view_sub(v: &[u8]) -> (u32, u32) {
+    let w = u32::from_le_bytes(v.get(0..4).and_then(|b| b.try_into().ok()).unwrap_or([0; 4]));
+    let layers = u32::from_le_bytes(v.get(4..8).and_then(|b| b.try_into().ok()).unwrap_or([0; 4]));
+    let level = if w & 1 != 0 { (w >> 16) & 0xFF } else { 0 };
+    let layer = if w & 2 != 0 { layers & 0xFFFF } else { 0 };
+    (layer, level)
+}
+
+/// NVNcopyRegion: x, y, z, width, height, depth.
+const REGION: usize = 24;
+
+fn i32_at(b: &[u8], o: usize) -> i32 {
+    b.get(o..o + 4).map(|v| i32::from_le_bytes(v.try_into().unwrap())).unwrap_or(0)
+}
+
+fn region(b: &[u8]) -> Region {
+    Region {
+        x: i32_at(b, 0),
+        y: i32_at(b, 4),
+        z: i32_at(b, 8),
+        w: i32_at(b, 12),
+        h: i32_at(b, 16),
+        d: i32_at(b, 20),
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// Command buffer (guest address) -> ops being recorded.
+    recording: crate::fasthash::FastMap<u64, Vec<Op>>,
+    /// Command handle -> recorded ops, and the frame it was last recorded,
+    /// submitted or called in.
+    lists: crate::fasthash::FastMap<u64, (Arc<Vec<Op>>, u64)>,
+    /// Each command buffer's most recent handles (see `end_recording`).
+    recent: crate::fasthash::FastMap<u64, std::collections::VecDeque<u64>>,
+    /// Handles by the command memory (pool, offset) they were recorded into:
+    /// dropped when that memory is given to a command buffer again.
+    by_region: crate::fasthash::FastMap<(u64, u64), Vec<u64>>,
+    /// The frame lists were last swept in.
+    swept: u64,
+    /// Command and control memory each command buffer was given and "used".
+    memory: crate::fasthash::FastMap<u64, MemUse>,
+    /// The bound depth target during execution (guest address).
+    depth: Option<u64>,
+    /// Inside SetRenderEnableConditional .. SetRenderEnable.
+    conditional: bool,
+    /// Conditional clears applied: (target address, depth) -> frame.
+    cleared_in: crate::fasthash::FastMap<(u64, bool), u64>,
+    next_handle: u64,
+    /// The bound colour targets during execution.
+    colors: Vec<Option<Target>>,
+    /// Scissor 0 as the title gives it (origin per the device's mode).
+    scissor: Option<Rect>,
+    /// Buffer row and image strides of texture/buffer copies (0: packed).
+    copy_strides: (u64, u64),
+}
+
+/// What a command buffer reports about its command and control memory.
+/// Engines check the used amounts right after EndRecording and drop a list
+/// that used nothing (Animal Crossing recorded ~100 draws a frame and
+/// submitted none while we reported 0 used; Project Dodo found the same),
+/// and check the free amounts to add memory in time. So usage grows with the
+/// commands recorded, survives EndRecording and BeginRecording as real
+/// memory would, and is given back when memory is added; it never reaches
+/// the size.
+#[derive(Default, Clone, Copy)]
+struct MemUse {
+    /// The command memory last added: (pool, offset).
+    region: (u64, u64),
+    command_size: u64,
+    control_size: u64,
+    command_used: u64,
+    control_used: u64,
+}
+
+/// Bytes a recorded command "uses" of command and control memory.
+const COMMAND_BYTES: u64 = 16;
+const CONTROL_BYTES: u64 = 8;
+/// What a buffer reports before the title gives it memory.
+const DEFAULT_MEMORY: u64 = 0x10_0000;
+
+impl MemUse {
+    fn record(&mut self) {
+        let cap = |size: u64| if size == 0 { DEFAULT_MEMORY } else { size }.saturating_sub(0x100);
+        self.command_used = (self.command_used + COMMAND_BYTES).min(cap(self.command_size));
+        self.control_used = (self.control_used + CONTROL_BYTES).min(cap(self.control_size));
+    }
+    fn size(&self, control: bool) -> u64 {
+        let s = if control { self.control_size } else { self.command_size };
+        if s == 0 { DEFAULT_MEMORY } else { s }
+    }
+    fn used(&self, control: bool) -> u64 {
+        if control { self.control_used } else { self.command_used }
+    }
+}
+
+/// Records `op` into command buffer `cb`, counting its memory use.
+fn record_op(s: &mut State, cb: u64, op: Op) {
+    s.recording.entry(cb).or_default().push(op);
+    s.memory.entry(cb).or_default().record();
+}
+
+/// The memory queries: (size, used, free) of command (false) or control
+/// (true) memory.
+fn memory_query(cb: u64, control: bool) -> (u64, u64, u64) {
+    let s = state().lock().unwrap();
+    let m = s.memory.get(&cb).copied().unwrap_or_default();
+    let (size, used) = (m.size(control), m.used(control));
+    (size, used, size - used)
+}
+
+fn state() -> &'static Mutex<State> {
+    static S: OnceLock<Mutex<State>> = OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// The Vulkan back end, when there is a Vulkan device. SWRC_GPU=cpu turns it
+/// off; colour clears then run on the CPU and nothing else is drawn.
+/// Reports GPU completions as they happen (timeline semaphore), so waiters
+/// wake without the queue thread's help.
+fn start_completion_watcher(t: Arc<crate::vk::backend::Timeline>) {
+    std::thread::Builder::new()
+        .name("gpu completions".into())
+        .spawn(move || {
+            loop {
+                let next = {
+                    let mut p = t.pending.lock().unwrap();
+                    while p.is_empty() {
+                        p = t.cv.wait(p).unwrap();
+                    }
+                    p[0]
+                };
+                let sems = [t.semaphore];
+                let values = [next.0];
+                let info = ash::vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values);
+                if unsafe { t.device.wait_semaphores(&info, 100_000_000) }.is_err() {
+                    continue;
+                }
+                let done = unsafe { t.device.get_semaphore_counter_value(t.semaphore) }.unwrap_or(next.0);
+                let mut tag = 0;
+                {
+                    let mut p = t.pending.lock().unwrap();
+                    while p.front().is_some_and(|(v, _)| *v <= done) {
+                        tag = tag.max(p.pop_front().unwrap().1);
+                    }
+                }
+                if tag > 0 {
+                    let q = queue();
+                    let mut p = q.progress.lock().unwrap();
+                    if tag > p.1 {
+                        p.1 = tag;
+                        q.cv.notify_all();
+                    }
+                }
+            }
+        })
+        .expect("spawning the GPU completion thread");
+}
+
+fn gpu() -> Option<MutexGuard<'static, Backend>> {
+    static B: OnceLock<Option<Mutex<Backend>>> = OnceLock::new();
+    let mut report = None;
+    let b = B.get_or_init(|| {
+        if crate::envs::var("SWRC_GPU").is_some_and(|v| v == "cpu") {
+            report = Some("[nvn] rendering on the CPU (SWRC_GPU=cpu)".to_string());
+            return None;
+        }
+        match Backend::new() {
+            Ok(b) => {
+                report = Some(format!("[nvn] rendering with Vulkan on {}", b.dev.name));
+                if let Some(t) = b.timeline.clone() {
+                    start_completion_watcher(t);
+                }
+                let base = crate::memory::HOST_BASE.load(std::sync::atomic::Ordering::Relaxed);
+                if base != 0 {
+                    crate::vk::draw::start_importer(&b.dev, base as *mut u8);
+                }
+                if !crate::env_flag!("SWRC_NO_WARM") {
+                    let _ = std::thread::Builder::new().name("swrc-pipeline-warm".into()).spawn(warm_pipelines);
+                }
+                Some(Mutex::new(b))
+            }
+            Err(e) => {
+                report = Some(format!("[nvn] no Vulkan ({e}); rendering on the CPU"));
+                None
+            }
+        }
+    });
+    if let Some(r) = report {
+        eprintln!("{r}");
+    }
+    b.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// What GPU execution sees: a view of guest memory and the shared system
+/// state, not the kernel (submissions run on the GPU queue thread, outside
+/// the kernel lock, as a console GPU runs beside the CPU).
+pub struct Exec {
+    pub k: ExecK,
+}
+
+pub struct ExecK {
+    pub mem: crate::memory::GuestMemory,
+    pub hle: Reports,
+    pub system: Arc<crate::services::System>,
+}
+
+/// Once-only reports (by key) from GPU execution.
+pub struct Reports;
+
+impl Reports {
+    pub fn first_report(&mut self, key: &str) -> bool {
+        static SEEN: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+        SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(key.to_string())
+    }
+}
+
+impl ExecK {
+    pub fn log_line(&mut self, line: impl Into<String>) {
+        eprintln!("{}", line.into());
+    }
+}
+
+impl Exec {
+    pub fn from_call(c: &Call) -> Exec {
+        Exec {
+            k: ExecK {
+                mem: c.k.mem.view(),
+                hle: Reports,
+                system: c.k.registry.system.clone(),
+            },
+        }
+    }
+    pub fn r32(&self, addr: u64) -> u32 {
+        self.k.mem.read_u32(addr).unwrap_or(0)
+    }
+    pub fn r64(&self, addr: u64) -> u64 {
+        self.k.mem.read_u64(addr).unwrap_or(0)
+    }
+}
+
+/// Work for the GPU queue thread.
+enum Job {
+    Submit(Exec, Vec<Arc<Vec<Op>>>),
+    Present(Exec, u64, u32),
+}
+
+struct Queue {
+    tx: Mutex<std::sync::mpsc::Sender<Job>>,
+    /// (jobs sent, jobs whose GPU work has completed)
+    progress: Mutex<(u64, u64)>,
+    cv: std::sync::Condvar,
+    /// The job numbers of the newest presents (for backpressure).
+    presents: Mutex<std::collections::VecDeque<u64>>,
+}
+
+/// The GPU queue: one thread runs submissions and presents in order.
+fn queue() -> &'static Queue {
+    static Q: OnceLock<Queue> = OnceLock::new();
+    Q.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("gpu queue".into())
+            .spawn(move || {
+                crate::crash::profile_this_thread();
+                let mut executed = 0u64;
+                let completed = |n: u64| {
+                    let q = queue();
+                    let mut p = q.progress.lock().unwrap();
+                    if n > p.1 {
+                        p.1 = n;
+                        q.cv.notify_all();
+                    }
+                };
+                loop {
+                    let job = match rx.try_recv() {
+                        Ok(job) => job,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            // Idle: let the GPU finish, so waiters wake.
+                            if let Some(mut g) = gpu() {
+                                g.wait_idle();
+                                finish_presents(&mut g);
+                            }
+                            completed(executed);
+                            match rx.recv() {
+                                Ok(job) => job,
+                                Err(_) => break,
+                            }
+                        }
+                        Err(_) => break,
+                    };
+                    executed += 1;
+                    LAST_JOB.store(executed, std::sync::atomic::Ordering::Relaxed);
+                    match job {
+                        Job::Submit(mut x, lists) => {
+                            let _t = Timed(&SUBMIT_US, std::time::Instant::now());
+                            if let Some(mut g) = gpu() {
+                                // Submissions made partway through the job
+                                // only complete the jobs before it.
+                                g.tag = g.tag.max(executed - 1);
+                                g.poll_writes(&x.k.mem);
+                            }
+                            for ops in lists {
+                                execute(&mut x, &ops);
+                            }
+                            match gpu() {
+                                Some(mut g) => {
+                                    // Runs on the GPU while the next job records.
+                                    g.tag = executed;
+                                    g.submit();
+                                    completed(g.completed_tag);
+                                    finish_presents(&mut g);
+                                }
+                                None => completed(executed),
+                            }
+                        }
+                        Job::Present(mut x, window, index) => {
+                            present(&mut x, window, index);
+                            // A frame read back from the GPU is shown once
+                            // the copy completes; others are shown now.
+                            let shown = match gpu() {
+                                Some(mut g) => {
+                                    completed(g.completed_tag);
+                                    finish_presents(&mut g)
+                                }
+                                None => {
+                                    completed(executed);
+                                    false
+                                }
+                            };
+                            let _ = shown;
+                        }
+                    }
+                }
+            })
+            .expect("spawning the GPU queue thread");
+        Queue {
+            tx: Mutex::new(tx),
+            progress: Mutex::new((0, 0)),
+            cv: std::sync::Condvar::new(),
+            presents: Mutex::new(Default::default()),
+        }
+    })
+}
+
+/// Queues a job; returns its number.
+fn enqueue(job: Job) -> u64 {
+    let q = queue();
+    let mut p = q.progress.lock().unwrap();
+    p.0 += 1;
+    let n = p.0;
+    q.tx.lock().unwrap().send(job).expect("GPU queue thread");
+    n
+}
+
+/// Waits until job `n` (and every job before it) is done.
+pub fn wait_for_job(n: u64) {
+    let q = queue();
+    let mut p = q.progress.lock().unwrap();
+    while p.1 < n {
+        p = q.cv.wait(p).unwrap();
+    }
+}
+
+/// The number of the newest job queued so far.
+pub fn last_job() -> u64 {
+    queue().progress.lock().unwrap().0
+}
+
+/// The newest job whose GPU work completed.
+pub fn done_job() -> u64 {
+    queue().progress.lock().unwrap().1
+}
+
+/// Job `n` is done.
+pub fn job_done(n: u64) -> bool {
+    queue().progress.lock().unwrap().1 >= n
+}
+
+/// Waits for every queued job (CPU access to GPU results).
+pub fn drain() {
+    wait_for_job(last_job());
+}
+
+thread_local! {
+    /// A job this thread must wait for once it has released the kernel lock.
+    static WAIT_AFTER_UNLOCK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// When this thread's next frame is due (pacing), slept for unlocked.
+    static PACE_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    /// Or: the screen refresh this thread's next frame is due at (vsync).
+    static PACE_VBLANK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Paces the presenting title to the window's present interval (vertical
+/// blanks of 60 Hz per frame; Shield uses 2, 30 fps): its present returns
+/// once the frame is due. SWRC_UNPACED runs as fast as possible;
+/// SWRC_FAST_UNTIL=<frame> does until that frame (scripted runs through a
+/// long intro).
+fn pace(interval: u32) {
+    if crate::env_flag!("SWRC_UNPACED") {
+        return;
+    }
+    static FAST_UNTIL: OnceLock<u64> = OnceLock::new();
+    let until = *FAST_UNTIL.get_or_init(|| crate::envs::var("SWRC_FAST_UNTIL").and_then(|v| v.parse().ok()).unwrap_or(0));
+    if PRESENTS.load(std::sync::atomic::Ordering::Relaxed) < until {
+        return;
+    }
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    let now = std::time::Instant::now();
+    // SWRC_PRESENT_INTERVAL overrides the title's interval (1: 60 fps).
+    let interval = crate::envs::var("SWRC_PRESENT_INTERVAL").and_then(|v| v.parse().ok()).unwrap_or(interval);
+    let frame = std::time::Duration::from_nanos(16_666_667) * interval.clamp(1, 4);
+    // With a refresh clock and a whole number of refreshes per frame, frames
+    // are due on refreshes: each stays on screen equally long.
+    let per = crate::vsync::refreshes_per_frame(frame.as_secs_f64());
+    crate::vsync::FRAME_REFRESHES.store(per.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    if let Some(per) = per {
+        static LAST_VB: Mutex<Option<u64>> = Mutex::new(None);
+        let mut lv = LAST_VB.lock().unwrap();
+        let now_vb = crate::vsync::count();
+        let due = lv.map(|v| v + per).filter(|d| *d + 2 * per > now_vb).unwrap_or(now_vb + 1);
+        *lv = Some(due);
+        *last = Some(now);
+        PACE_VBLANK.with(|p| p.set(Some(due)));
+        return;
+    }
+    // Fast frames make up for slow ones (a frame may start late as long as
+    // the schedule is less than two frames behind).
+    let due = last.map(|t| t + frame).filter(|d| *d + frame * 2 > now).unwrap_or(now);
+    *last = Some(due);
+    PACE_UNTIL.with(|p| p.set(Some(due)));
+}
+
+/// SWRC_FRAMETIMES: a histogram of the time between presents as the title
+/// sees them (after pacing), printed every 300 frames.
+fn frame_time_histogram() {
+    if !crate::env_flag!("SWRC_FRAMETIMES") {
+        return;
+    }
+    static S: Mutex<Option<(std::time::Instant, Vec<u32>)>> = Mutex::new(None);
+    let mut g = S.lock().unwrap();
+    let now = std::time::Instant::now();
+    let (last, v) = g.get_or_insert_with(|| (now, Vec::new()));
+    let us = now.duration_since(*last).as_micros() as u32;
+    *last = now;
+    if us > 0 {
+        v.push(us);
+    }
+    if v.len() >= 300 {
+        v.sort_unstable();
+        let p = |q: f64| v[((v.len() - 1) as f64 * q) as usize] as f64 / 1000.0;
+        let over = v.iter().filter(|&&u| u > 34_500).count();
+        eprintln!(
+            "[frametimes] {} frames: median {:.2} ms, p95 {:.2}, p99 {:.2}, max {:.2}; {} over 34.5 ms",
+            v.len(),
+            p(0.5),
+            p(0.95),
+            p(0.99),
+            p(1.0),
+            over
+        );
+        v.clear();
+    }
+}
+
+/// Has the calling thread wait for job `n` after it releases the kernel
+/// lock (before it returns to guest code).
+pub fn wait_after_unlock(n: u64) {
+    WAIT_AFTER_UNLOCK.with(|w| w.set(w.get().max(n)));
+}
+
+/// As `wait_after_unlock`, naming why (SWRC_SLOWFRAMES times each reason).
+pub fn wait_after_unlock_for(n: u64, why: &'static str) {
+    WAIT_WHY.with(|w| w.set(why));
+    wait_after_unlock(n);
+}
+
+thread_local! {
+    static WAIT_WHY: std::cell::Cell<&'static str> = const { std::cell::Cell::new("other") };
+}
+
+/// Called by the host with the kernel lock released.
+pub fn after_unlock() {
+    let n = WAIT_AFTER_UNLOCK.with(|w| w.replace(0));
+    let pace = PACE_UNTIL.with(|p| p.take());
+    let pace_vb = PACE_VBLANK.with(|p| p.take());
+    if n == 0 && pace.is_none() && pace_vb.is_none() {
+        return;
+    }
+    crate::sched::blocking(|| {
+        if n != 0 {
+            let why = WAIT_WHY.with(|w| w.replace("other"));
+            crate::stats::span(why, || wait_for_job(n));
+        }
+        if let Some(t) = pace {
+            let now = std::time::Instant::now();
+            if t > now {
+                std::thread::sleep(t - now);
+            }
+            frame_time_histogram();
+        }
+        if let Some(v) = pace_vb {
+            crate::vsync::wait_until(v);
+            frame_time_histogram();
+        }
+    });
+}
+
+fn gpu_error(c: &mut Exec, what: &str, e: String) {
+    if c.k.hle.first_report(&format!("gpu-error:{what}")) {
+        c.k.log_line(format!("[nvn] {what}: {e}"));
+    }
+}
+
+fn h(f: impl Fn(&mut Call) + Send + Sync + 'static) -> Handler {
+    Arc::new(f)
+}
+
+/// Copies what a recorded command points to.
+fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Vec<u8> {
+    if let Some(d) = super::draw::capture(c, name) {
+        return d;
+    }
+    let read = |a: u64, n: usize| if a == 0 { vec![0u8; n] } else { c.read_vec(a, n) };
+    match name {
+        // SetRenderTargets(cmd, n, const NVNtexture *const *colors, views, depth, depth view):
+        // the colour textures, then the depth texture.
+        "nvnCommandBufferSetRenderTargets" => {
+            let n = (c.arg(1) as usize).min(8);
+            let (list, views) = (c.arg(2), c.arg(3));
+            let mut out = Vec::new();
+            for i in 0..n as u64 {
+                let t = if list == 0 { 0 } else { c.r64(list + 8 * i) };
+                let v = if views == 0 { 0 } else { c.r64(views + 8 * i) };
+                out.extend(read(t, TEXTURE_CAPTURE));
+                out.extend(read(v, VIEW_CAPTURE));
+            }
+            out.extend(read(c.arg(4), TEXTURE_CAPTURE));
+            out.extend(read(c.arg(5), VIEW_CAPTURE));
+            out
+        }
+        // ClearColor{,i,ui}(cmd, index, const T *rgba, mask)
+        "nvnCommandBufferClearColor" | "nvnCommandBufferClearColori" | "nvnCommandBufferClearColorui" => read(c.arg(2), 16),
+        // UpdateUniformBuffer(cmd, buffer, buffer size, offset, size, const void *data):
+        // the data as it was when recorded (at most 64 KiB, the NVN limit).
+        "nvnCommandBufferUpdateUniformBuffer" => read(c.arg(5), (c.arg(4) as usize).min(0x1_0000)),
+        // SetScissors / SetViewports(cmd, first, count, values)
+        "nvnCommandBufferSetScissors" | "nvnCommandBufferSetViewports" => read(c.arg(3), 16 * (c.arg(2) as usize).min(16)),
+        // CopyTextureToTexture(cmd, src, src view, src region, dst, dst view, dst region, flags)
+        "nvnCommandBufferCopyTextureToTexture" => {
+            let mut out = read(c.arg(1), TEXTURE_CAPTURE);
+            out.extend(read(c.arg(3), REGION));
+            out.extend(read(c.arg(4), TEXTURE_CAPTURE));
+            out.extend(read(c.arg(6), REGION));
+            out
+        }
+        // CopyTextureToBuffer(cmd, src, src view, src region, dst, flags)
+        "nvnCommandBufferCopyTextureToBuffer" => {
+            let mut out = read(c.arg(1), TEXTURE_CAPTURE);
+            out.extend(read(c.arg(3), REGION));
+            out
+        }
+        // CopyBufferToTexture(cmd, src, dst, dst view, dst region, flags)
+        "nvnCommandBufferCopyBufferToTexture" => {
+            let mut out = read(c.arg(2), TEXTURE_CAPTURE);
+            out.extend(read(c.arg(4), REGION));
+            out
+        }
+        // CallCommands / CopyCommands(cmd, count, const NVNcommandHandle *handles)
+        "nvnCommandBufferCallCommands" | "nvnCommandBufferCopyCommands" => read(c.arg(2), 8 * (c.arg(1) as usize).min(4096)),
+        // ClearTexture{,i,ui}(cmd, texture, view, region, const T *color, mask)
+        "nvnCommandBufferClearTexture" | "nvnCommandBufferClearTexturei" | "nvnCommandBufferClearTextureui" => {
+            let mut out = read(c.arg(1), TEXTURE_CAPTURE);
+            out.extend(read(c.arg(3), REGION));
+            out.extend(read(c.arg(4), 16));
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The command-buffer and queue procs.
+/// Lock-free versions of the command buffer procs (recording needs only the
+/// arguments, guest memory and the NVN state, which has its own lock).
+/// SWRC_LOCKED_RECORDING keeps them under the kernel lock (debugging).
+pub fn fast_handler(name: &str) -> Option<crate::hle::FastFn> {
+    use crate::hle::guest::{w64, write_zero};
+    use crate::hle::{Args, FastFn};
+    if crate::env_flag!("SWRC_LOCKED_RECORDING") || !name.starts_with("nvnCommandBuffer") {
+        return None;
+    }
+    let f: FastFn = match name {
+        "nvnCommandBufferInitialize" => Box::new(|c, m| {
+            let cb = c.x[0];
+            state().lock().unwrap().memory.remove(&cb);
+            write_zero(m, cb, 0xA0);
+            w64(m, cb + 0x20, u64::MAX);
+            w64(m, cb + 0x28, 0);
+            c.x[0] = 1;
+        }),
+        "nvnCommandBufferFinalize" => Box::new(|c, _| {
+            let mut s = state().lock().unwrap();
+            s.recording.remove(&c.x[0]);
+            s.memory.remove(&c.x[0]);
+        }),
+        "nvnCommandBufferSetMemoryCallback" | "nvnCommandBufferSetMemoryCallbackData" | "nvnCommandBufferSetDebugLabel" => Box::new(|_, _| {}),
+        // AddCommandMemory(cmd, pool, offset, size) / AddControlMemory(cmd, memory, size)
+        "nvnCommandBufferAddCommandMemory" => Box::new(|c, _| add_command_memory(c.x[0], (c.x[1], c.x[2]), c.x[3])),
+        "nvnCommandBufferAddControlMemory" => Box::new(|c, _| {
+            let mut s = state().lock().unwrap();
+            let e = s.memory.entry(c.x[0]).or_default();
+            e.control_size = c.x[2];
+            e.control_used = 0;
+        }),
+        "nvnCommandBufferGetCommandMemoryFree" => Box::new(|c, _| c.x[0] = memory_query(c.x[0], false).2),
+        "nvnCommandBufferGetControlMemoryFree" => Box::new(|c, _| c.x[0] = memory_query(c.x[0], true).2),
+        "nvnCommandBufferGetCommandMemorySize" => Box::new(|c, _| c.x[0] = memory_query(c.x[0], false).0),
+        "nvnCommandBufferGetControlMemorySize" => Box::new(|c, _| c.x[0] = memory_query(c.x[0], true).0),
+        "nvnCommandBufferGetCommandMemoryUsed" => Box::new(|c, _| c.x[0] = memory_query(c.x[0], false).1),
+        "nvnCommandBufferGetControlMemoryUsed" => Box::new(|c, _| c.x[0] = memory_query(c.x[0], true).1),
+        "nvnCommandBufferBeginRecording" => Box::new(|c, _| {
+            state().lock().unwrap().recording.insert(c.x[0], Vec::new());
+        }),
+        "nvnCommandBufferEndRecording" => Box::new(|c, _| {
+            let mut s = state().lock().unwrap();
+            c.x[0] = end_recording(&mut s, c.x[0]);
+        }),
+        n => {
+            let name: Arc<str> = Arc::from(n);
+            let kind = K::of(n);
+            Box::new(move |c, m| {
+                let a = Args { cpu: c, m };
+                let op = Op {
+                    name: name.clone(),
+                    kind,
+                    x: std::array::from_fn(|i| c.x[i]),
+                    f: std::array::from_fn(|i| crate::hle::CallArgs::farg(&a, i)),
+                    data: capture(&a, &name),
+                };
+                record_op(&mut state().lock().unwrap(), c.x[0], op);
+            })
+        }
+    };
+    Some(f)
+}
+
+pub fn handler(name: &str) -> Option<Handler> {
+    Some(match name {
+        // NVN's headers inline fast paths into titles that write GPU methods
+        // straight into command memory when the buffer's write pointer (+0x20)
+        // leaves room before its end (+0x28): ~0 and 0 never leave room, so
+        // every command comes through the API.
+        "nvnCommandBufferInitialize" => h(|c| {
+            let cb = c.arg(0);
+            state().lock().unwrap().memory.remove(&cb);
+            c.zero(cb, 0xA0);
+            c.w64(cb + 0x20, u64::MAX);
+            c.w64(cb + 0x28, 0);
+            c.ret(1)
+        }),
+        "nvnCommandBufferFinalize" => h(|c| {
+            let mut s = state().lock().unwrap();
+            s.recording.remove(&c.arg(0));
+            s.memory.remove(&c.arg(0));
+        }),
+        // Command memory is the title's; ours is unbounded. Its usage is
+        // reported as real memory would be (MemUse).
+        "nvnCommandBufferSetMemoryCallback" | "nvnCommandBufferSetMemoryCallbackData" | "nvnCommandBufferSetDebugLabel" => h(|_| {}),
+        // AddCommandMemory(cmd, pool, offset, size) / AddControlMemory(cmd, memory, size)
+        "nvnCommandBufferAddCommandMemory" => h(|c| add_command_memory(c.arg(0), (c.arg(1), c.arg(2)), c.arg(3))),
+        "nvnCommandBufferAddControlMemory" => h(|c| {
+            let m = &mut state().lock().unwrap().memory;
+            let e = m.entry(c.arg(0)).or_default();
+            e.control_size = c.arg(2);
+            e.control_used = 0;
+        }),
+        "nvnCommandBufferGetCommandMemoryFree" => h(|c| c.ret(memory_query(c.arg(0), false).2)),
+        "nvnCommandBufferGetControlMemoryFree" => h(|c| c.ret(memory_query(c.arg(0), true).2)),
+        "nvnCommandBufferGetCommandMemorySize" => h(|c| c.ret(memory_query(c.arg(0), false).0)),
+        "nvnCommandBufferGetControlMemorySize" => h(|c| c.ret(memory_query(c.arg(0), true).0)),
+        "nvnCommandBufferGetCommandMemoryUsed" => h(|c| c.ret(memory_query(c.arg(0), false).1)),
+        "nvnCommandBufferGetControlMemoryUsed" => h(|c| c.ret(memory_query(c.arg(0), true).1)),
+        "nvnCommandBufferBeginRecording" => h(|c| {
+            state().lock().unwrap().recording.insert(c.arg(0), Vec::new());
+        }),
+        "nvnCommandBufferEndRecording" => h(|c| {
+            let mut s = state().lock().unwrap();
+            let handle = end_recording(&mut s, c.arg(0));
+            c.ret(handle);
+        }),
+        n if n.starts_with("nvnCommandBuffer") => {
+            let name: Arc<str> = Arc::from(n);
+            let kind = K::of(n);
+            h(move |c| {
+                let op = Op {
+                    name: name.clone(),
+                    kind,
+                    x: std::array::from_fn(|i| c.arg(i)),
+                    f: std::array::from_fn(|i| c.farg(i)),
+                    data: capture(c, &name),
+                };
+                record_op(&mut state().lock().unwrap(), c.arg(0), op);
+            })
+        }
+        // SubmitCommands(queue, count, const NVNcommandHandle *handles)
+        // Queued for the GPU thread; the title waits through syncs.
+        "nvnQueueSubmitCommands" => h(|c| {
+            let (n, list) = (c.arg(1), c.arg(2));
+            if crate::env_flag!("SWRC_CMDSTATS") && PRESENTS.load(std::sync::atomic::Ordering::Relaxed) == 1500 {
+                let hs: Vec<String> = (0..n.min(16)).map(|i| format!("{}", c.r64(list + 8 * i))).collect();
+                eprintln!("[cmdlist] submit on queue {:x}: count {n:#x}, handles {hs:?}", c.arg(0));
+            }
+            let lists: Vec<Arc<Vec<Op>>> = {
+                let mut st = state().lock().unwrap();
+                let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+                (0..n)
+                    .filter_map(|i| {
+                        let h = c.r64(list + 8 * i);
+                        let Some(e) = st.lists.get_mut(&h) else {
+                            static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                            if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                                eprintln!("[nvn] submitted command handle 0x{h:x} is not one we recorded: skipped");
+                            }
+                            return None;
+                        };
+                        e.1 = now;
+                        if crate::env_flag!("SWRC_CMDSTATS") {
+                            use std::sync::atomic::Ordering::Relaxed;
+                            CMDSTATS[2].fetch_add(1, Relaxed);
+                            CMDSTATS[3].fetch_add(e.0.iter().filter(|o| is_draw(o.kind)).count() as u64, Relaxed);
+                        }
+                        Some(e.0.clone())
+                    })
+                    .collect()
+            };
+            let n = enqueue(Job::Submit(Exec::from_call(c), lists));
+            // SWRC_SYNC_GPU: the title waits for each submission (debugging).
+            if crate::env_flag!("SWRC_SYNC_GPU") {
+                wait_after_unlock(n);
+            }
+        }),
+        "nvnDeviceFinalizeCommandHandle" => h(|_| {}),
+        // PresentTexture(queue, window, index)
+        // Queued too; the title runs at most one frame ahead of the display.
+        "nvnQueuePresentTexture" => h(|c| {
+            pace(c.r32(c.arg(1) + win::INTERVAL));
+            let n = enqueue(Job::Present(Exec::from_call(c), c.arg(1), c.arg(2) as u32));
+            let mut p = queue().presents.lock().unwrap();
+            p.push_back(n);
+            let depth = crate::envs::var("SWRC_FRAMES_AHEAD").and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).max(1) + 1;
+            while p.len() > depth {
+                p.pop_front();
+            }
+            if p.len() == depth {
+                wait_after_unlock_for(p[0], "wait: frames ahead");
+            }
+        }),
+        // WriteTexels / ReadTexels(texture, view, const NVNcopyRegion *region, data)
+        "nvnTextureWriteTexels" => h(|c| texels(c, true)),
+        "nvnTextureReadTexels" => h(|c| texels(c, false)),
+        // CPU caches are coherent here.
+        "nvnTextureFlushTexels" | "nvnTextureInvalidateTexels" => h(|_| {}),
+        _ => return None,
+    })
+}
+
+fn execute(c: &mut Exec, ops: &[Op]) {
+    execute_at(c, ops, 0)
+}
+
+/// SWRC_OPPROF: time per op name, printed with the [perf] lines.
+/// Op name -> (nanoseconds, count).
+type OpTimes = HashMap<Arc<str>, (u64, u64)>;
+pub static OP_TIMES: Mutex<Option<OpTimes>> = Mutex::new(None);
+
+struct OpTimer(Arc<str>, std::time::Instant);
+
+impl Drop for OpTimer {
+    fn drop(&mut self) {
+        let us = self.1.elapsed().as_nanos() as u64;
+        let mut t = OP_TIMES.lock().unwrap();
+        let e = t.get_or_insert_with(HashMap::new).entry(self.0.clone()).or_default();
+        e.0 += us;
+        e.1 += 1;
+    }
+}
+
+/// The most expensive ops since the last call (SWRC_OPPROF).
+pub fn op_profile() -> Option<String> {
+    let mut t = OP_TIMES.lock().unwrap();
+    let m = t.take()?;
+    let mut v: Vec<_> = m.into_iter().collect();
+    v.sort_by_key(|(_, (ns, _))| std::cmp::Reverse(*ns));
+    Some(
+        v.iter()
+            .take(8)
+            .map(|(n, (ns, c))| format!("{} {:.1}ms/{}", n.trim_start_matches("nvnCommandBuffer"), *ns as f64 / 1e6, c))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+/// GPU time for counter reports: nanoseconds since the first report.
+fn report_clock() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}
+
+fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
+    // SWRC_OPLOG=N: log every executed op from presented frame N on.
+    static OPLOG: OnceLock<Option<u64>> = OnceLock::new();
+    let oplog = OPLOG.get_or_init(|| crate::envs::var("SWRC_OPLOG").and_then(|v| v.parse().ok()));
+    static OPPROF: OnceLock<bool> = OnceLock::new();
+    let prof = *OPPROF.get_or_init(|| crate::env_flag!("SWRC_OPPROF"));
+    for op in ops {
+        if oplog.is_some_and(|n| PRESENTS.load(std::sync::atomic::Ordering::Relaxed) >= n) {
+            eprintln!("[op] f{} {} {:x?}", PRESENTS.load(std::sync::atomic::Ordering::Relaxed), op.name, &op.x[1..6]);
+        }
+        let _prof = prof.then(|| OpTimer(op.name.clone(), std::time::Instant::now()));
+        match op.kind {
+            K::SetRenderTargets => {
+                let n = (op.x[1] as usize).min(8);
+                const ENTRY: usize = TEXTURE_CAPTURE + VIEW_CAPTURE;
+                // A view that sets a format (flag 4; format in the low 16 bits
+                // of +8) renders in
+                // that format: Animal Crossing draws into its RGBA8 window
+                // textures through an RGBA8_SRGB view, so writes are sRGB
+                // encoded (without it the whole picture lacked display gamma:
+                // dark and over-saturated, a sunset deep red).
+                let at = |i: usize| {
+                    let mut t = op
+                        .data
+                        .get(i * ENTRY..i * ENTRY + TEXTURE_CAPTURE)
+                        .and_then(Target::from_bytes)
+                        .filter(|t| t.addr != 0)?;
+                    let v = op.data.get(i * ENTRY + TEXTURE_CAPTURE..(i + 1) * ENTRY).unwrap_or(&[]);
+                    let word = |o: usize| u32::from_le_bytes(v.get(o..o + 4).and_then(|b| b.try_into().ok()).unwrap_or([0; 4]));
+                    // +8 holds the format (low 16 bits) and the target (high).
+                    if word(0) & 4 != 0 && word(8) & 0xFFFF != 0 {
+                        t.format = word(8) & 0xFFFF;
+                    }
+                    Some(t)
+                };
+                let sub = |i: usize| view_sub(op.data.get(i * ENTRY + TEXTURE_CAPTURE..(i + 1) * ENTRY).unwrap_or(&[]));
+                let colors: Vec<Option<Target>> = (0..n).map(at).collect();
+                let depth = at(n);
+                for (i, t) in colors.iter().enumerate() {
+                    if let Some(t) = t
+                        && (t.target == 2 || t.depth > 1)
+                        && c.k.hle.first_report(&format!("rt3d:{:x}:{}", t.addr, sub(i).0))
+                    {
+                        c.k.log_line(format!(
+                            "[nvn] render target {i}: 3D/layered texture 0x{:x} {}x{}x{} (target {}) at layer {} (frame {})",
+                            t.addr,
+                            t.width,
+                            t.height,
+                            t.depth,
+                            t.target,
+                            sub(i).0,
+                            PRESENTS.load(std::sync::atomic::Ordering::Relaxed)
+                        ));
+                    }
+                }
+                let subs: Vec<(u32, u32)> = (0..=n).map(sub).collect();
+                {
+                    let mut s = state().lock().unwrap();
+                    s.colors = colors.clone();
+                    s.depth = depth.map(|t| t.addr);
+                }
+                if let Some(mut g) = gpu() {
+                    let mut key = |t: Option<Target>, c: &mut Exec| {
+                        let t = t?;
+                        g.image(&c.k.mem, t.surface()).map_err(|e| gpu_error(c, "render target", e)).ok()
+                    };
+                    let keys: Vec<Option<u64>> = colors.iter().map(|t| key(*t, c)).collect();
+                    let dk = key(depth, c);
+                    g.set_targets_at(keys, dk, subs);
+                }
+            }
+            K::SetScissors => {
+                if op.x[1] == 0 && op.x[2] > 0 {
+                    let d = &op.data;
+                    let r = Rect {
+                        x: i32_at(d, 0),
+                        y: i32_at(d, 4),
+                        w: i32_at(d, 8).max(0) as u32,
+                        h: i32_at(d, 12).max(0) as u32,
+                    };
+                    state().lock().unwrap().scissor = Some(r);
+                }
+            }
+            // Conditional rendering. Engines clear a target each time a pass
+            // binds it, guarded by a condition the GPU keeps (a timestamp
+            // counter pair) so only the first clear of a frame happens
+            // (Animal Crossing's clear-on-bind; Project Dodo measured the
+            // same). Inside the condition, clears apply once per target per
+            // frame, the frame counted in replay order; draws are unaffected.
+            K::SetRenderEnableConditional => state().lock().unwrap().conditional = true,
+            // UpdateUniformBuffer: a write into the buffer in GPU order (a
+            // CPU write now would give every draw of the frame the last
+            // value: Animal Crossing updates its constants many times a frame).
+            K::UpdateUniformBuffer => {
+                let (buf, size, off) = (op.x[1], op.x[2], op.x[3]);
+                let n = (op.data.len() as u64).min(size.saturating_sub(off));
+                if buf != 0 && n > 0 {
+                    let data = &op.data[..n as usize];
+                    let on_gpu = gpu().is_some_and(|mut g| g.update_buffer(&c.k.mem, buf + off, data));
+                    if super::draw::drawlog_now() {
+                        let words: Vec<String> = data
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .take(16)
+                            .map(|w| format!("{:.4}", f32::from_le_bytes(*w)))
+                            .collect();
+                        eprintln!("[ubupdate] 0x{buf:x}+{off:x} of {size:x}: {} bytes, gpu {on_gpu}: {words:?}", data.len());
+                    }
+                    if c.k.hle.first_report(&format!("ubupdate:{on_gpu}")) {
+                        c.k.log_line(format!(
+                            "[nvn] uniform update at 0x{:x}+{:x} ({} bytes): {}",
+                            buf,
+                            off,
+                            data.len(),
+                            if on_gpu { "on the GPU" } else { "CPU write (not imported)" }
+                        ));
+                    }
+                    if !on_gpu {
+                        let _ = c.k.mem.write(buf + off, data);
+                    }
+                }
+            }
+            K::SetRenderEnable => state().lock().unwrap().conditional = false,
+            K::ClearColor | K::ClearColori | K::ClearColorui | K::ClearDepthStencil if conditional_repeat(op) => {}
+            K::ClearColor | K::ClearColori | K::ClearColorui => {
+                let index = op.x[1] as usize;
+                let bits: [u32; 4] = std::array::from_fn(|i| op.data.get(4 * i..4 * i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0));
+                let mask = op.x[3] as u32 & 0xF;
+                if let Some(mut g) = gpu() {
+                    let value = match op.kind {
+                        K::ClearColor => ashvk::ClearColorValue {
+                            float32: bits.map(f32::from_bits),
+                        },
+                        K::ClearColori => ashvk::ClearColorValue { int32: bits.map(|b| b as i32) },
+                        _ => ashvk::ClearColorValue { uint32: bits },
+                    };
+                    if mask != 0xF && mask != 0 && c.k.hle.first_report("clear-mask") {
+                        c.k.log_line(format!("[nvn] colour clear with channel mask 0x{mask:x} clears all channels"));
+                    }
+                    if mask != 0 {
+                        let rect = scissor_rect(g.guest_extent());
+                        g.clear(Clear::Color { index, value }, rect);
+                    }
+                } else if op.kind == K::ClearColor {
+                    let target = state().lock().unwrap().colors.get(index).copied().flatten();
+                    if let Some(t) = target {
+                        clear(c, &t, bits.map(f32::from_bits), mask);
+                    }
+                }
+            }
+            // ClearDepthStencil(cmd, float depth, bool depth mask, int stencil, int stencil mask)
+            K::ClearDepthStencil => {
+                if let Some(mut g) = gpu() {
+                    let depth = (op.x[1] & 0xFF != 0).then_some(op.f[0]);
+                    let stencil = (op.x[3] & 0xFF != 0).then_some(op.x[2] as u32 & 0xFF);
+                    let rect = scissor_rect(g.guest_extent());
+                    g.clear(Clear::DepthStencil { depth, stencil }, rect);
+                }
+            }
+            K::CopyTextureToTexture => {
+                let d = &op.data;
+                let part = |o: usize| d.get(o..).unwrap_or(&[]);
+                let (src, dst) = (Target::from_bytes(d), Target::from_bytes(part(TEXTURE_CAPTURE + REGION)));
+                let (sr, dr) = (region(part(TEXTURE_CAPTURE)), region(part(2 * TEXTURE_CAPTURE + REGION)));
+                let (Some(src), Some(dst)) = (src.filter(|t| t.addr != 0), dst.filter(|t| t.addr != 0)) else {
+                    continue;
+                };
+                if crate::env_flag!("SWRC_COPYLOG") && c.k.hle.first_report(&format!("t2t:{:x}:{:x}:{:x}", src.addr, dst.addr, op.x[7])) {
+                    c.k.log_line(format!(
+                        "[copy] tex->tex 0x{:x} {}x{} fmt 0x{:x} region {:?} -> 0x{:x} {}x{} fmt 0x{:x} region {:?} flags 0x{:x}",
+                        src.addr, src.width, src.height, src.format, sr, dst.addr, dst.width, dst.height, dst.format, dr, op.x[7]
+                    ));
+                }
+                if let Some(mut g) = gpu() {
+                    let keys = g.image(&c.k.mem, src.surface()).and_then(|s| Ok((s, g.image(&c.k.mem, dst.surface())?)));
+                    match keys {
+                        Ok((s, t)) => g.copy(s, sr, t, dr, op.x[7] as u32),
+                        Err(e) => gpu_error(c, "copy", e),
+                    }
+                }
+            }
+            K::CallCommands | K::CopyCommands => {
+                for h in op.data.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)) {
+                    let ops = state().lock().unwrap().lists.get_mut(&h).map(|e| {
+                        e.1 = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+                        e.0.clone()
+                    });
+                    match ops {
+                        Some(ops) if depth < 8 => execute_at(c, &ops, depth + 1),
+                        Some(_) => gpu_error(c, "command calls", "nested more than 8 deep".into()),
+                        None => {
+                            if crate::env_flag!("SWRC_CMDSTATS") {
+                                eprintln!("[cmdlist] f{} unknown handle 0x{h:x}", PRESENTS.load(std::sync::atomic::Ordering::Relaxed));
+                            }
+                            gpu_error(c, "command calls", format!("unknown command handle 0x{h:x}"))
+                        }
+                    }
+                }
+            }
+            // SetScissor(cmd, x, y, w, h)
+            K::SetScissor => {
+                let r = Rect {
+                    x: op.x[1] as i32,
+                    y: op.x[2] as i32,
+                    w: (op.x[3] as i32).max(0) as u32,
+                    h: (op.x[4] as i32).max(0) as u32,
+                };
+                state().lock().unwrap().scissor = Some(r);
+            }
+            K::ClearTexture | K::ClearTexturei | K::ClearTextureui => {
+                let d = &op.data;
+                let Some(t) = Target::from_bytes(d).filter(|t| t.addr != 0) else { continue };
+                let r = region(d.get(TEXTURE_CAPTURE..).unwrap_or(&[]));
+                let bits: [u32; 4] = std::array::from_fn(|i| {
+                    let o = TEXTURE_CAPTURE + REGION + 4 * i;
+                    d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0)
+                });
+                if let Some(mut g) = gpu() {
+                    let value = match op.kind {
+                        K::ClearTexture => ashvk::ClearColorValue {
+                            float32: bits.map(f32::from_bits),
+                        },
+                        K::ClearTexturei => ashvk::ClearColorValue { int32: bits.map(|b| b as i32) },
+                        _ => ashvk::ClearColorValue { uint32: bits },
+                    };
+                    match g.image(&c.k.mem, t.surface()) {
+                        Ok(k) => {
+                            let (colors, depth, subs) = g.bound();
+                            let sub = (r.z.max(0) as u32, 0);
+                            g.set_targets_at(vec![Some(k)], None, vec![sub, (0, 0)]);
+                            let rect = Rect {
+                                x: r.x,
+                                y: r.y,
+                                w: r.w.max(0) as u32,
+                                h: r.h.max(0) as u32,
+                            };
+                            g.clear(Clear::Color { index: 0, value }, rect);
+                            g.set_targets_at(colors, depth, subs);
+                        }
+                        Err(e) => gpu_error(c, "texture clear", e),
+                    }
+                }
+            }
+            K::SetCopyRowStride => state().lock().unwrap().copy_strides.0 = op.x[1],
+            K::SetCopyImageStride => state().lock().unwrap().copy_strides.1 = op.x[1],
+            K::CopyTextureToBuffer | K::CopyBufferToTexture => {
+                let to_buffer = op.name.ends_with("ToBuffer");
+                let Some(t) = Target::from_bytes(&op.data).filter(|t| t.addr != 0) else {
+                    continue;
+                };
+                let r = region(op.data.get(TEXTURE_CAPTURE..).unwrap_or(&[]));
+                let buffer = if to_buffer { op.x[4] } else { op.x[1] };
+                let row_stride = state().lock().unwrap().copy_strides.0;
+                if crate::env_flag!("SWRC_COPYLOG") && c.k.hle.first_report(&format!("copylog:{:x}:{:x}", t.addr, buffer)) {
+                    c.k.log_line(format!(
+                        "[copy] {} tex 0x{:x} fmt 0x{:x} {}x{} tgt {} region {:?} buffer 0x{buffer:x} row stride {row_stride}",
+                        op.name, t.addr, t.format, t.width, t.height, t.target, r
+                    ));
+                }
+                // On the GPU, straight between the image and guest memory.
+                if let Some(mut g) = gpu() {
+                    let done = g
+                        .image(&c.k.mem, t.surface())
+                        .and_then(|k| g.copy_guest(&c.k.mem, k, r, buffer, row_stride, !to_buffer));
+                    match done {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(e) => {
+                            gpu_error(c, "texture/buffer copy", e);
+                            continue;
+                        }
+                    }
+                }
+                if let Err(e) = copy_texels(c, t, r, buffer, !to_buffer, row_stride) {
+                    gpu_error(c, "texture/buffer copy", e);
+                }
+            }
+            // CopyBufferToBuffer(cmd, src, dst, size, flags)
+            K::CopyBufferToBuffer => {
+                // Written during execution: geometry there is read in place.
+                if let Some(mut g) = gpu() {
+                    g.gpu_writes(op.x[2], op.x[3]);
+                }
+                if let Err(e) = c.k.mem.copy(op.x[2], op.x[1], op.x[3]) {
+                    gpu_error(c, "buffer copy", format!("0x{e:x}"));
+                }
+            }
+            // ReportCounter(cmd, counter, address): {value, timestamp}. Work is
+            // done by the time it is reported, and counters other than the
+            // timestamps (0, and 16: TIMESTAMP_TOP, the top of the pipe) read 0
+            // (1 for samples passed: everything is visible). A top timestamp of
+            // 0 makes GPU time (bottom - top) look like the whole uptime.
+            K::ReportCounter => {
+                if c.k.hle.first_report(&format!("counter:{}", op.x[1])) {
+                    c.k.log_line(format!("[nvn] counter type {} reported", op.x[1]));
+                }
+                let ns = report_clock();
+                let value = match op.x[1] {
+                    0 | 16 => ns,
+                    1 => 1,
+                    _ => 0,
+                };
+                let mut b = value.to_le_bytes().to_vec();
+                b.extend(ns.to_le_bytes());
+                let _ = c.k.mem.write(op.x[2], &b);
+            }
+            // ReportValue(cmd, value, address)
+            K::ReportValue => {
+                let _ = c.k.mem.write(op.x[2], &(op.x[1] as u32).to_le_bytes());
+            }
+            // Synchronisation: every submission completes before the next.
+            K::Barrier => {}
+            _ if {
+                let mut g = gpu();
+                super::draw::execute(c, op, g.as_deref_mut())
+            } => {}
+            _ => {
+                let other = &*op.name;
+                if c.k.hle.first_report(&format!("exec:{other}")) {
+                    c.k.log_line(format!("[nvn] {other} is recorded but not executed yet"));
+                }
+            }
+        }
+    }
+}
+
+/// Whether a clear is a repeat of a conditional clear already applied to the
+/// same target this frame (and so skipped); records it otherwise.
+fn conditional_repeat(op: &Op) -> bool {
+    let mut s = state().lock().unwrap();
+    if !s.conditional {
+        return false;
+    }
+    let target = if op.kind == K::ClearDepthStencil {
+        s.depth.map(|a| (a, true))
+    } else {
+        s.colors.get(op.x[1] as usize).copied().flatten().map(|t| (t.addr, false))
+    };
+    let Some(key) = target else { return false };
+    let frame = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+    if s.cleared_in.get(&key) == Some(&frame) {
+        return true;
+    }
+    if s.cleared_in.len() > 4096 {
+        s.cleared_in.retain(|_, f| *f + 2 >= frame);
+    }
+    s.cleared_in.insert(key, frame);
+    false
+}
+
+/// Scissor 0 in upper-left pixels of the bound targets.
+pub(super) fn scissor_rect(extent: Option<ashvk::Extent2D>) -> Rect {
+    let Some(r) = state().lock().unwrap().scissor else { return Rect::full() };
+    if !super::flip_y() {
+        return r;
+    }
+    let h = extent.map(|e| e.height as i64).unwrap_or(0);
+    let y = (h - r.y as i64 - r.h as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    Rect { y, ..r }
+}
+
+/// WriteTexels / ReadTexels: copies between tightly packed rows and a
+/// texture's level 0 (views, other levels and compressed formats are not
+/// handled yet).
+fn texels(c: &mut Call, write: bool) {
+    if crate::env_flag!("SWRC_NOTEXELS") {
+        return;
+    }
+    let (texture, region_ptr, data) = (c.arg(0), c.arg(2), c.arg(3));
+    let Some(t) = c.k.mem.read_vec(texture, TEXTURE_CAPTURE).ok().as_deref().and_then(Target::from_bytes) else {
+        return;
+    };
+    let r = region(&c.k.mem.read_vec(region_ptr, REGION).unwrap_or_default());
+    // In order with the queued GPU work.
+    drain();
+    let mut x = Exec::from_call(c);
+    if let Err(e) = copy_texels_strided(&mut x, t, r, data, write, 0, 0)
+        && c.k.hle.first_report(&format!("texels:{e}"))
+    {
+        c.k.log_line(format!("[nvn] texel access: {e}"));
+    }
+}
+
+/// Copies a region of a texture to (write: from) linear memory at `data`,
+/// rows `row_stride` bytes apart (0: packed).
+fn copy_texels(c: &mut Exec, t: Target, r: Region, data: u64, write: bool, row_stride: u64) -> Result<(), String> {
+    let image_stride = state().lock().unwrap().copy_strides.1;
+    copy_texels_strided(c, t, r, data, write, row_stride, image_stride)
+}
+
+/// As `copy_texels`, for every layer of the region (layers `image_stride`
+/// bytes apart in linear memory; 0: packed).
+fn copy_texels_strided(c: &mut Exec, t: Target, r: Region, data: u64, write: bool, row_stride: u64, image_stride: u64) -> Result<(), String> {
+    let s = t.surface();
+    let (_, bpp) = crate::vk::target::vk_format(t.format).ok_or_else(|| format!("format 0x{:x} is not supported yet", t.format))?;
+    if !write && let Some(mut g) = gpu() {
+        let _ = g.download(&mut c.k.mem, t.addr);
+    }
+    // In blocks (texels for uncompressed formats).
+    let (bw, bh) = crate::vk::target::block_dims(t.format);
+    let (rw, rh) = ((r.w.max(0) as u32).div_ceil(bw), (r.h.max(0) as u32).div_ceil(bh));
+    let (rx, ry) = (r.x.max(0) as u32 / bw, r.y.max(0) as u32 / bh);
+    let row = if row_stride != 0 { row_stride as usize } else { (rw * bpp) as usize };
+    let span = row * rh.saturating_sub(1) as usize + (rw * bpp) as usize;
+    let layer_bytes = if image_stride != 0 { image_stride as usize } else { row * rh as usize };
+    // A layered texture: each layer of the region is its own 2D surface.
+    let layers = s.layer_count();
+    let (z0, nz) = (r.z.max(0) as u32, r.d.max(1) as u32);
+    for k in 0..nz {
+        let z = z0 + k;
+        if layers > 1 && z >= layers {
+            break;
+        }
+        let ls = if layers > 1 { s.level(z, 0) } else { s };
+        let (tw, th) = ls.blocks();
+        let at_data = data + k as u64 * layer_bytes as u64;
+        let mut guest =
+            c.k.mem
+                .read_vec(ls.addr, ls.guest_size(bpp) as usize)
+                .map_err(|e| format!("texture at 0x{:x}: 0x{e:x}", ls.addr))?;
+        let mut rows = ls.unpack(bpp, &guest);
+        let mut packed = c.k.mem.read_vec(at_data, span).map_err(|e| format!("buffer at 0x{at_data:x}: 0x{e:x}"))?;
+        for y in 0..rh {
+            let (gx, gy) = (rx, ry + y);
+            if gy >= th || gx >= tw {
+                continue;
+            }
+            let n = (rw.min(tw - gx) * bpp) as usize;
+            let at = ((gy * tw + gx) * bpp) as usize;
+            let p = y as usize * row;
+            if p + n > packed.len() {
+                break;
+            }
+            if write {
+                rows[at..at + n].copy_from_slice(&packed[p..p + n]);
+            } else {
+                packed[p..p + n].copy_from_slice(&rows[at..at + n]);
+            }
+        }
+        if write {
+            ls.pack(bpp, &rows, &mut guest);
+            let _ = c.k.mem.write(ls.addr, &guest);
+        } else {
+            c.k.mem.write(at_data, &packed).map_err(|e| format!("buffer at 0x{at_data:x}: 0x{e:x}"))?;
+        }
+    }
+    if write
+        && let Some(mut g) = gpu()
+        && g.get(t.addr).is_some()
+    {
+        g.upload(&c.k.mem, t.addr)?;
+    }
+    Ok(())
+}
+
+/// The render-target format (gpu::rt_format) of an NVN colour format.
+fn rt_format(f: u32) -> Option<u32> {
+    use crate::gpu::rt_format::*;
+    Some(match f {
+        0x25 | 0x6D => RGBA8_UNORM,
+        0x38 | 0x37 => RGBA8_SRGB,
+        0x9A | 0x99 => BGRA8_UNORM,
+        0x9C | 0x9B => BGRA8_SRGB,
+        0x29 => RGBA16F,
+        0x2E => RGBA32F,
+        0x3D => RGB10A2_UNORM,
+        0x3C => B5G6R5_UNORM,
+        _ => return None,
+    })
+}
+
+/// Fills a whole colour target (block linear or linear) with `rgba` (CPU path).
+fn clear(c: &mut Exec, t: &Target, rgba: [f32; 4], mask: u32) {
+    let Some(fmt) = rt_format(t.format) else {
+        if c.k.hle.first_report(&format!("clear-format:{:x}", t.format)) {
+            c.k.log_line(format!("[nvn] clear of format 0x{:x} is not supported yet", t.format));
+        }
+        return;
+    };
+    let Some((pixel, bpp)) = crate::gpu::pack_color(fmt, rgba) else { return };
+    let byte_mask = crate::gpu::channel_byte_mask(fmt, mask & 0xF, bpp);
+    let size = if t.linear_stride != 0 {
+        t.linear_stride as u64 * t.height as u64
+    } else {
+        t.size
+    };
+    let Ok(mut bytes) = c.k.mem.read_vec(t.addr, size as usize) else { return };
+    for px in bytes.chunks_exact_mut(bpp) {
+        for i in 0..bpp {
+            px[i] = (px[i] & !byte_mask[i]) | (pixel[i] & byte_mask[i]);
+        }
+    }
+    let _ = c.k.mem.write(t.addr, &bytes);
+}
+
+/// Shows window texture `index`.
+/// Host time spent presenting and executing submissions (microseconds).
+static PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SUBMIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Adds the time until it is dropped to a counter.
+struct Timed(&'static std::sync::atomic::AtomicU64, std::time::Instant);
+impl Drop for Timed {
+    fn drop(&mut self) {
+        self.0.fetch_add(self.1.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Builds the pipelines of earlier runs (the warm-up list) in the
+/// background, one per GPU lock, so area changes and battle starts find them
+/// ready instead of building dozens in one frame.
+fn warm_pipelines() {
+    use crate::vk::pipeline::StageInput;
+    use crate::vk::shader::Stage;
+    let keys = crate::vk::pipeline::warm_list();
+    let started = std::time::Instant::now();
+    let mut built = 0;
+    for key in &keys {
+        // The translations, read outside the lock.
+        let Some(ts) = key
+            .stages
+            .iter()
+            .map(|k| Some((Stage::from_key(k)?, k.as_str(), crate::vk::shader::cached(k)?)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let inputs: Vec<StageInput> = ts.iter().map(|(stage, k, t)| StageInput { stage: *stage, key: k, t }).collect();
+        let Some(mut g) = gpu() else { return };
+        let g = &mut *g;
+        if g.res.pipelines.warm(&g.dev, key, &inputs) {
+            built += 1;
+        }
+        drop(inputs);
+        // Let the GPU queue thread have the lock between pipelines.
+        std::thread::sleep(std::time::Duration::from_micros(300));
+    }
+    if crate::env_flag!("SWRC_SLOWFRAMES") {
+        eprintln!("[pipelines] {built} of {} warmed in {:.1} s", keys.len(), started.elapsed().as_secs_f64());
+    }
+}
+
+/// Debugging the title's state by its memory (finding its frame step):
+/// SWRC_SCAN=f32:VALUE@N or u32:VALUE@N lists the writable guest addresses
+/// holding VALUE at frame N (to scan_<N>.txt); SWRC_SCAN_KEEP=FILE@N keeps
+/// those of FILE that still hold it at frame N; SWRC_POKE=ADDR=f32:VALUE[,..]
+/// writes values at every frame from SWRC_POKE_FROM (default 1).
+fn memory_tools(c: &mut Exec, n: u64) {
+    let parse = |v: &str| -> Option<(bool, u32)> {
+        let (ty, val) = v.split_once(':')?;
+        match ty {
+            "f32" => Some((true, val.parse::<f32>().ok()?.to_bits())),
+            "u32" => Some((false, val.parse::<u32>().ok()?)),
+            _ => None,
+        }
+    };
+    // f32r:LO:HI matches floats in [LO, HI] (either sign with HI < 0 too).
+    let range = |what: &str| -> Option<(f32, f32)> {
+        let rest = what.strip_prefix("f32r:")?;
+        let (lo, hi) = rest.split_once(':')?;
+        Some((lo.parse().ok()?, hi.parse().ok()?))
+    };
+    if let Some(spec) = crate::envs::var("SWRC_SCAN")
+        && let Some((what, at)) = spec.rsplit_once('@')
+        && at.parse::<u64>().ok() == Some(n)
+        && let Some(matches) = parse(what)
+            .map(|(_, bits)| Box::new(move |w: u32| w == bits) as Box<dyn Fn(u32) -> bool>)
+            .or_else(|| range(what).map(|(lo, hi)| Box::new(move |w: u32| (lo..=hi).contains(&f32::from_bits(w).abs())) as Box<dyn Fn(u32) -> bool>))
+    {
+        let mut hits = Vec::new();
+        for (start, size) in c.k.mem.writable_regions() {
+            let Ok(bytes) = c.k.mem.read_vec(start, size as usize) else { continue };
+            for (i, w) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                if matches(u32::from_le_bytes(*w)) {
+                    hits.push(start + 4 * i as u64);
+                }
+            }
+        }
+        let text: String = hits.iter().map(|a| format!("{a:x}\n")).collect();
+        let _ = std::fs::write(format!("scan_{n}.txt"), text);
+        eprintln!("[scan] frame {n}: {} addresses hold {what} (scan_{n}.txt)", hits.len());
+    }
+    if let Some(spec) = crate::envs::var("SWRC_SCAN_KEEP")
+        && let Some((file, at)) = spec.rsplit_once('@')
+        && at.parse::<u64>().ok() == Some(n)
+        && let Some(what) = crate::envs::var("SWRC_SCAN").and_then(|s| s.rsplit_once('@').map(|x| x.0))
+        && let Some((_, bits)) = parse(what)
+    {
+        let kept: Vec<u64> = std::fs::read_to_string(file)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
+            .filter(|a| c.k.mem.read_u32(*a).ok() == Some(bits))
+            .collect();
+        let text: String = kept.iter().map(|a| format!("{a:x}\n")).collect();
+        let _ = std::fs::write(format!("scan_keep_{n}.txt"), text);
+        eprintln!("[scan] frame {n}: {} of {file} still hold {what} (scan_keep_{n}.txt)", kept.len());
+    }
+    // SWRC_WATCH_FRAME=N with SWRC_WATCH=ADDR[,LEN]: a data watchpoint from
+    // frame N (the writers are logged with guest backtraces).
+    if crate::envs::var("SWRC_WATCH_FRAME").and_then(|v| v.parse::<u64>().ok()) == Some(n)
+        && let Some(w) = crate::envs::var("SWRC_WATCH")
+    {
+        let mut it = w.split(',');
+        if let Some(a) = it.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
+            crate::crash::arm_watch(a, it.next().and_then(|l| l.parse().ok()).unwrap_or(4));
+        }
+    }
+    if let Some(spec) = crate::envs::var("SWRC_POKE")
+        && n >= crate::envs::var("SWRC_POKE_FROM").and_then(|v| v.parse().ok()).unwrap_or(1)
+    {
+        for item in spec.split(',') {
+            let Some((addr, what)) = item.split_once('=') else { continue };
+            let (Ok(addr), Some((_, bits))) = (u64::from_str_radix(addr.trim_start_matches("0x"), 16), parse(what)) else {
+                continue;
+            };
+            let _ = c.k.mem.write_u32(addr, bits);
+        }
+    }
+}
+
+/// SWRC_DELTA_SCAN=N: guest words that advance by a frame step. Writable
+/// memory is copied at frame N; at N+1 the 32-bit floats that grew by 1/30
+/// (a clock in seconds), the 64-bit floats that did, and the integers that
+/// grew by 1 or 2 (frame or vsync counters) are kept; at N+2 those that
+/// grew by the same again are written to delta_<kind>.txt.
+fn delta_scan(c: &mut Exec, n: u64) {
+    /// (frame taken, each range's start and bytes).
+    type Snapshot = (u64, Vec<(u64, Vec<u8>)>);
+    static SNAP: Mutex<Option<Snapshot>> = Mutex::new(None);
+    static CANDS: Mutex<Vec<(u64, u8, f64)>> = Mutex::new(Vec::new());
+    let Some(at) = crate::envs::var("SWRC_DELTA_SCAN").and_then(|v| v.parse::<u64>().ok()) else {
+        return;
+    };
+    if n == at {
+        let regions =
+            c.k.mem
+                .writable_regions()
+                .into_iter()
+                .filter_map(|(s, z)| c.k.mem.read_vec(s, z as usize).ok().map(|b| (s, b)))
+                .collect();
+        *SNAP.lock().unwrap() = Some((n, regions));
+    } else if n == at + 1 {
+        let Some((_, regions)) = SNAP.lock().unwrap().take() else { return };
+        let mut cands = Vec::new();
+        for (start, old) in &regions {
+            let Ok(new) = c.k.mem.read_vec(*start, old.len()) else { continue };
+            for (i, (o, w)) in old.as_chunks::<4>().0.iter().zip(new.as_chunks::<4>().0).enumerate() {
+                let a = start + 4 * i as u64;
+                let (fo, fw) = (f32::from_le_bytes(*o), f32::from_le_bytes(*w));
+                let d = fw as f64 - fo as f64;
+                // SWRC_DELTA_MOVE: any steady change of 0.001..50 (positions
+                // moving at a constant speed), else a clock in seconds.
+                let moving = crate::env_flag!("SWRC_DELTA_MOVE");
+                let wanted = if moving {
+                    (0.001..50.0).contains(&d.abs()) && fo.abs() < 1e6
+                } else {
+                    (d - 1.0 / 30.0).abs() < 2e-4 && fo.abs() < 1e5
+                };
+                if fo.is_finite() && fw.is_finite() && wanted {
+                    cands.push((a, 0, d));
+                }
+                let (uo, uw) = (u32::from_le_bytes(*o), u32::from_le_bytes(*w));
+                if uo > 16 && (uw.wrapping_sub(uo) == 1 || uw.wrapping_sub(uo) == 2) {
+                    cands.push((a, 1, uw.wrapping_sub(uo) as f64));
+                }
+            }
+            for (i, (o, w)) in old.as_chunks::<8>().0.iter().zip(new.as_chunks::<8>().0).enumerate() {
+                let (fo, fw) = (f64::from_le_bytes(*o), f64::from_le_bytes(*w));
+                if fo.is_finite() && fw.is_finite() && ((fw - fo) - 1.0 / 30.0).abs() < 1e-6 {
+                    cands.push((start + 8 * i as u64, 2, fw - fo));
+                }
+            }
+        }
+        eprintln!("[delta] frame {n}: {} candidates", cands.len());
+        *CANDS.lock().unwrap() = cands;
+        // Next frame's comparison needs this frame's values.
+        let mut snap = Vec::new();
+        for (a, k, _) in CANDS.lock().unwrap().iter() {
+            let v = if *k == 2 {
+                c.k.mem.read_u64(*a).unwrap_or(0)
+            } else {
+                c.k.mem.read_u32(*a).unwrap_or(0) as u64
+            };
+            snap.push((*a, v.to_le_bytes().to_vec()));
+        }
+        *SNAP.lock().unwrap() = Some((n, snap));
+    } else if n == at + 2 {
+        let Some((_, prev)) = SNAP.lock().unwrap().take() else { return };
+        let cands = std::mem::take(&mut *CANDS.lock().unwrap());
+        let mut out = [String::new(), String::new(), String::new()];
+        for ((a, k, d0), (_, p)) in cands.iter().zip(&prev) {
+            let p = u64::from_le_bytes(p[..8].try_into().unwrap());
+            let (ok, now) = match k {
+                0 => {
+                    let v = f32::from_bits(c.k.mem.read_u32(*a).unwrap_or(0));
+                    let d = v as f64 - f32::from_bits(p as u32) as f64;
+                    ((d - d0).abs() < 2e-4 + d0.abs() * 1e-3, format!("{v}"))
+                }
+                1 => {
+                    let v = c.k.mem.read_u32(*a).unwrap_or(0);
+                    (v.wrapping_sub(p as u32) as f64 == *d0, format!("{v}"))
+                }
+                _ => {
+                    let v = f64::from_bits(c.k.mem.read_u64(*a).unwrap_or(0));
+                    ((v - f64::from_bits(p) - d0).abs() < 1e-6, format!("{v}"))
+                }
+            };
+            if ok {
+                out[*k as usize] += &format!(
+                    "{a:x} step {d0} now {now}
+"
+                );
+            }
+        }
+        for (k, name) in ["f32", "int", "f64"].iter().enumerate() {
+            eprintln!("[delta] {name}: {} steady", out[k].lines().count());
+            let _ = std::fs::write(format!("delta_{name}.txt"), &out[k]);
+        }
+    }
+}
+
+/// Finishes recording into command buffer `cmdbuf`: its ops become a
+/// command handle. NVN has no call to free one: a handle is good until the
+/// command memory it was recorded into is used again, so a list is dropped
+/// when that memory (pool, offset) is added to a command buffer again
+/// (`add_command_memory`). Lists recorded once at load and called much later
+/// (Animal Crossing's, thousands of frames on) stay. A safety net bounds the
+/// count (MAX_LISTS): past it, lists not among their command buffer's last
+/// KEEP_RECENT recordings go, least recently used first.
+/// SWRC_CMDSTATS: command lists recorded and submitted (and their draws),
+/// printed every 300 frames: draws recorded but never submitted show here.
+pub(super) static CMDSTATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn is_draw(k: K) -> bool {
+    matches!(
+        k,
+        K::DrawArrays | K::DrawElements | K::DrawElementsBaseVertex | K::DrawArraysInstanced | K::DrawElementsInstanced
+    )
+}
+
+fn end_recording(s: &mut State, cmdbuf: u64) -> u64 {
+    const KEEP_RECENT: usize = 256;
+    const MAX_LISTS: usize = 60_000;
+    let ops = s.recording.remove(&cmdbuf).unwrap_or_default();
+    if crate::env_flag!("SWRC_CMDSTATS") {
+        use std::sync::atomic::Ordering::Relaxed;
+        // One frame in detail: every list recorded during frame 1500.
+        if PRESENTS.load(Relaxed) == 1500 {
+            let names: Vec<&str> = ops.iter().take(4).map(|o| o.name.trim_start_matches("nvnCommandBuffer")).collect();
+            let calls: Vec<String> = ops
+                .iter()
+                .filter(|o| matches!(o.kind, K::CallCommands | K::CopyCommands))
+                .map(|o| format!("{:x?}", o.data.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect::<Vec<_>>()))
+                .collect();
+            eprintln!(
+                "[cmdlist] buffer {cmdbuf:x} -> handle {}: {} ops, {} draws, starts {names:?}, calls {calls:?}",
+                s.next_handle + 1,
+                ops.len(),
+                ops.iter().filter(|o| is_draw(o.kind)).count()
+            );
+        }
+        CMDSTATS[0].fetch_add(1, Relaxed);
+        CMDSTATS[1].fetch_add(ops.iter().filter(|o| is_draw(o.kind)).count() as u64, Relaxed);
+    }
+    s.next_handle += 1;
+    let handle = s.next_handle;
+    let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+    s.lists.insert(handle, (Arc::new(ops), now));
+    let region = s.memory.get(&cmdbuf).map_or((0, 0), |m| m.region);
+    if region != (0, 0) {
+        s.by_region.entry(region).or_default().push(handle);
+    }
+    let recent = s.recent.entry(cmdbuf).or_default();
+    recent.push_back(handle);
+    if recent.len() > KEEP_RECENT {
+        recent.pop_front();
+    }
+    if now >= s.swept + 60 && s.lists.len() > MAX_LISTS {
+        s.swept = now;
+        let keep: std::collections::HashSet<u64> = s.recent.values().flatten().copied().collect();
+        let mut old: Vec<(u64, u64)> = s.lists.iter().filter(|(h, _)| !keep.contains(h)).map(|(h, (_, used))| (*used, *h)).collect();
+        old.sort_unstable();
+        let excess = s.lists.len() - MAX_LISTS * 3 / 4;
+        for (_, h) in old.into_iter().take(excess) {
+            s.lists.remove(&h);
+        }
+        let lists = &s.lists;
+        let mut by_region = std::mem::take(&mut s.by_region);
+        by_region.retain(|_, hs| {
+            hs.retain(|h| lists.contains_key(h));
+            !hs.is_empty()
+        });
+        s.by_region = by_region;
+    }
+    handle
+}
+
+/// AddCommandMemory(cmd, pool, offset, size): the lists recorded into that
+/// memory before are gone (it will be written over).
+fn add_command_memory(cb: u64, region: (u64, u64), size: u64) {
+    let mut s = state().lock().unwrap();
+    if let Some(old) = s.by_region.remove(&region) {
+        for h in old {
+            s.lists.remove(&h);
+        }
+    }
+    let e = s.memory.entry(cb).or_default();
+    e.region = region;
+    e.command_size = size;
+    e.command_used = 0;
+}
+
+/// Frames presented so far.
+pub(super) static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn present(c: &mut Exec, window: u64, index: u32) {
+    let n = PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_multiple_of(300) && crate::env_flag!("SWRC_CMDSTATS") {
+        use std::sync::atomic::Ordering::Relaxed;
+        let v: Vec<u64> = CMDSTATS.iter().map(|a| a.swap(0, Relaxed)).collect();
+        let (recording, kept) = {
+            let s = state().lock().unwrap();
+            (s.recording.len(), s.lists.len())
+        };
+        eprintln!(
+            "[cmdstats] frames to {n}: recorded {} lists ({} draws), submitted {} lists ({} draws); {} buffers recording now, {} lists kept",
+            v[0], v[1], v[2], v[3], recording, kept
+        );
+    }
+    memory_tools(c, n);
+    delta_scan(c, n);
+    if crate::env_flag!("SWRC_MEMLOG")
+        && n.is_multiple_of(300)
+        && let Some(g) = gpu()
+    {
+        eprintln!("[mem] frame {n}: guest mapped {} MB; {}", c.k.mem.mapped_bytes() >> 20, g.mem_report());
+    }
+    // SWRC_EXIT_AFTER=N: a clean exit after N frames (benchmarks, and
+    // instrumented modules, which write their profile at exit).
+    if crate::envs::var("SWRC_EXIT_AFTER")
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|max| n >= max)
+    {
+        eprintln!("[exit] {n} frames presented (SWRC_EXIT_AFTER)");
+        std::process::exit(0);
+    }
+    // SWRC_PEEK=addr,addr: log the u64s there on the first frame (debugging).
+    if n == crate::envs::var("SWRC_PEEK_FRAME").and_then(|v| v.parse().ok()).unwrap_or(1)
+        && let Ok(list) = std::env::var("SWRC_PEEK")
+    {
+        for a in list.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()) {
+            let v = c.r64(a);
+            c.k.log_line(format!("[peek] 0x{a:x} = 0x{v:x}"));
+        }
+    }
+    // SWRC_SLOWFRAMES: each present more than 45 ms after the last, with what
+    // the runtime spent in between (the rest is the title's own work).
+    if crate::env_flag!("SWRC_SLOWFRAMES") {
+        use std::sync::Mutex as M;
+        type Last = (std::time::Instant, u64, u64, u64, u64, u64, u64, u64);
+        static L: M<Option<Last>> = M::new(None);
+        let now = std::time::Instant::now();
+        let (wait, draw, poll, upload) = gpu()
+            .map(|g| (g.stats.wait_us, g.stats.draw_us, g.stats.poll_us, g.stats.upload_us))
+            .unwrap_or_default();
+        let sub = SUBMIT_US.load(std::sync::atomic::Ordering::Relaxed);
+        let pc = crate::vk::pipeline::CREATE_US.load(std::sync::atomic::Ordering::Relaxed);
+        let pn = crate::vk::pipeline::CREATED.load(std::sync::atomic::Ordering::Relaxed);
+        static SP: M<Vec<(&'static str, u64, u64)>> = M::new(Vec::new());
+        let spans = crate::stats::spans();
+        let span_text = {
+            let prev = SP.lock().unwrap();
+            spans
+                .iter()
+                .filter_map(|(n, us, c)| {
+                    let (pu, pc) = prev.iter().find(|(m, _, _)| m == n).map(|(_, u, c)| (*u, *c)).unwrap_or((0, 0));
+                    (us - pu >= 1000).then(|| format!("{n} {:.1} ms/{}", (us - pu) as f64 / 1000.0, c - pc))
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        *SP.lock().unwrap() = spans;
+        let waits = crate::threads::take_frame_waits();
+        let over = crate::threads::SLEEP_OVER.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let relock = crate::threads::SLEEP_RELOCK.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let locked = std::mem::take(&mut *crate::threads::LOCKED.lock().unwrap());
+        let mut l = L.lock().unwrap();
+        if let Some((t, w0, d0, p0, u0, s0, pc0, pn0)) = *l {
+            let ms = now.duration_since(t).as_secs_f64() * 1000.0;
+            if ms > 45.0 {
+                // The game's threads: blocked time this frame, longest first.
+                let blocked: Vec<String> = waits
+                    .iter()
+                    .take(5)
+                    .map(|(id, (tot, max, imm, at))| {
+                        let asked = if *imm == 0x0B {
+                            format!(", asked {:.1} ms", (at >> 40) as f64 / 1000.0)
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "t{id:x} {:.0} ms (longest {:.0} in svc 0x{imm:x} from {:x}{asked})",
+                            *tot as f64 / 1000.0,
+                            *max as f64 / 1000.0,
+                            at & 0xFF_FFFF_FFFF
+                        )
+                    })
+                    .collect();
+                c.k.log_line(format!(
+                    "[slowframe] frame {n}: worst sleep overshoot {:.1} ms, kernel relock {:.1} ms; kernel held {:.1} ms in all, longest {:.1} ms by {}; game threads blocked: {}",
+                    over as f64 / 1000.0,
+                    relock as f64 / 1000.0,
+                    locked.2 as f64 / 1000.0,
+                    locked.0 as f64 / 1000.0,
+                    locked.1,
+                    blocked.join(", ")
+                ));
+                c.k.log_line(format!(
+                    "[slowframe] frame {n}: {ms:.1} ms; runtime: submits {:.1} (GPU waits {:.1}, draw recording {:.1}, write polls {:.1}, texture loads {:.1}); {} pipelines created in {:.1} ms; {span_text}",
+                    (sub - s0) as f64 / 1000.0,
+                    (wait - w0) as f64 / 1000.0,
+                    (draw - d0) as f64 / 1000.0,
+                    (poll - p0) as f64 / 1000.0,
+                    (upload - u0) as f64 / 1000.0,
+                    pn - pn0,
+                    (pc - pc0) as f64 / 1000.0
+                ));
+            }
+        }
+        *l = Some((now, wait, draw, poll, upload, sub, pc, pn));
+    }
+    // SWRC_SLOWFRAMES: also the span totals per frame every 120 frames.
+    if crate::env_flag!("SWRC_SLOWFRAMES") && n.is_multiple_of(120) {
+        static PREV: std::sync::Mutex<Vec<(&'static str, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+        let now = crate::stats::spans();
+        let mut prev = PREV.lock().unwrap();
+        let text: Vec<String> = now
+            .iter()
+            .filter_map(|(name, us, cnt)| {
+                let (pu, pc) = prev.iter().find(|(m, _, _)| m == name).map(|(_, u, c)| (*u, *c)).unwrap_or((0, 0));
+                (us > &pu).then(|| format!("{name} {:.2} ms/frame ({} calls)", (us - pu) as f64 / 120_000.0, cnt - pc))
+            })
+            .collect();
+        c.k.log_line(format!("[spans] frames {}-{n}: {}", n.saturating_sub(119), text.join(", ")));
+        *prev = now;
+    }
+    // Frame timing: wall time and host time per 120 frames.
+    {
+        use std::sync::Mutex as M;
+        type Mark = (std::time::Instant, u64, u64, u64, u64);
+        static T: OnceLock<M<Mark>> = OnceLock::new();
+        let t = T.get_or_init(|| M::new((std::time::Instant::now(), 0, 0, 0, 0)));
+        let mut t = t.lock().unwrap();
+        if n.is_multiple_of(120) {
+            let secs = t.0.elapsed().as_secs_f64();
+            let (wait, draw, poll, upload) = gpu()
+                .map(|g| (g.stats.wait_us, g.stats.draw_us, g.stats.poll_us, g.stats.upload_us))
+                .unwrap_or_default();
+            static PU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let (p0, u0) = (
+                PU.swap(poll, std::sync::atomic::Ordering::Relaxed),
+                UP.swap(upload, std::sync::atomic::Ordering::Relaxed),
+            );
+            let (pres, sub) = (
+                PRESENT_US.load(std::sync::atomic::Ordering::Relaxed),
+                SUBMIT_US.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            let per = |a: u64, b: u64| a.saturating_sub(b) as f64 / 120_000.0;
+            c.k.log_line(format!(
+                "[perf] frames {}-{n}: {:.1} fps ({:.1} ms/frame): submits {:.1} ms (GPU waits {:.1}, draw recording {:.1}, write polls {:.1}, texture loads {:.1}), present {:.1} ms",
+                n - 119,
+                120.0 / secs,
+                secs * 1000.0 / 120.0,
+                per(sub, t.3),
+                per(wait, t.1),
+                per(draw, t.2),
+                per(poll, p0),
+                per(upload, u0),
+                per(pres, t.4)
+            ));
+            *t = (std::time::Instant::now(), wait, draw, sub, pres);
+            if let Some(g) = gpu() {
+                static LAST: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+                let mut l = LAST.lock().unwrap();
+                let (p, b, d) = (g.stats.passes, g.stats.barriers, g.res.draws);
+                c.k.log_line(format!(
+                    "[perf] per frame: {:.0} draws, {:.0} render passes, {:.0} barriers",
+                    (d - l.2) as f64 / 120.0,
+                    (p - l.0) as f64 / 120.0,
+                    (b - l.1) as f64 / 120.0
+                ));
+                *l = (p, b, d);
+            }
+            if let Some(p) = op_profile() {
+                c.k.log_line(format!("[perf] ops over 120 frames: {p}"));
+            }
+            if let Some(p) = super::draw::draw_phases() {
+                c.k.log_line(format!("[perf] {p}"));
+            }
+        }
+    }
+    if n == 1 || n.is_power_of_two() || n.is_multiple_of(600) {
+        let stats = gpu().map(|g| format!(", {} draws, {:?}", g.res.draws, g.stats)).unwrap_or_default();
+        c.k.log_line(format!("[nvn] presented {n} frames{stats}"));
+    }
+    let _t = Timed(&PRESENT_US, std::time::Instant::now());
+    // The window's present interval paces the display (2: 30 fps).
+    let interval = c.r32(window + win::INTERVAL);
+    c.k.system.display.interval.store(interval, std::sync::atomic::Ordering::Relaxed);
+    use crate::display::{PixelFormat, Surface};
+    let texture = c.r64(window + win::TEXTURES + 8 * index as u64);
+    let Some(t) = c.k.mem.read_vec(texture, TEXTURE_CAPTURE).ok().as_deref().and_then(Target::from_bytes) else {
+        return;
+    };
+    // The part of the texture the window shows (nvnWindowSetCrop): handheld,
+    // Shield draws 1280x720 into the corner of its 1920x1080 textures.
+    let crop = {
+        let r = |i: u64| c.r32(window + win::CROP + 4 * i);
+        let (x, y, w, h) = (r(0), r(1), r(2), r(3));
+        let whole = x == 0 && y == 0 && w == t.width && h == t.height;
+        (w > 0 && h > 0 && !whole && x + w <= t.width && y + h <= t.height && t.width > 0 && t.height > 0).then(|| {
+            let (tw, th) = (t.width as f32, t.height as f32);
+            [x as f32 / tw, y as f32 / th, w as f32 / tw, h as f32 / th]
+        })
+    };
+    if let Some(mut g) = gpu() {
+        // SWRC_DUMP_TEXTURES=N: textures sampled for frame N + 1 (armed
+        // from present N to present N + 1).
+        // The live script's DUMP line arms both for the next frame.
+        let live = crate::input::LIVE_DUMP.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(d) = crate::envs::var("SWRC_DUMP_TEXTURES")
+            .and_then(|v| v.parse::<u64>().ok())
+            .or((live != 0).then_some(live))
+        {
+            crate::vk::dump::DUMP_TEXTURES.store(n == d, std::sync::atomic::Ordering::Relaxed);
+        }
+        if crate::envs::var("SWRC_DUMP_TARGETS").and_then(|v| v.parse::<u64>().ok()) == Some(n) || (live != 0 && n == live + 1) {
+            let k = g.dump_targets(&mut c.k.mem, std::path::Path::new("targets"));
+            let k = k + g.dump_depth(std::path::Path::new("targets"));
+            c.k.log_line(format!("[nvn] frame {n}: wrote {k} render targets to targets/"));
+        }
+        // Rendered on the GPU: read its pixels back without waiting; the
+        // frame is shown once the copy completes (finish_presents).
+        if s_matches(&g, &t) {
+            // Shown bigger than rendered: FSR 1 upscales it on the GPU.
+            let rendered = g.get(t.addr).map(|i| i.dims(0)).unwrap_or((t.width, t.height));
+            let tag = LAST_JOB.load(std::sync::atomic::Ordering::Relaxed);
+            let fsr = match crate::graphics::shown_size() {
+                Some((w, h)) if crop.is_none() && crate::graphics::fsr() && w > rendered.0 && h > rendered.1 && w <= 7680 && h <= 4320 => {
+                    g.read_rows_fsr(t.addr, w, h, tag).unwrap_or(None)
+                }
+                _ => None,
+            };
+            if let Some(rb) = fsr {
+                // RGBA8 rows, whatever the window texture's format.
+                PENDING.lock().unwrap().push_back(PendingFrame {
+                    n,
+                    target: Target { format: 0x25, ..t },
+                    readback: rb,
+                    system: c.k.system.clone(),
+                    crop,
+                });
+                return;
+            }
+            match g.read_rows_async(t.addr, tag) {
+                Ok(Some(rb)) => {
+                    PENDING.lock().unwrap().push_back(PendingFrame {
+                        n,
+                        target: t,
+                        readback: rb,
+                        system: c.k.system.clone(),
+                        crop,
+                    });
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => gpu_error(c, "present", e),
+            }
+        }
+        if let Err(e) = g.download(&mut c.k.mem, t.addr) {
+            gpu_error(c, "present", e);
+        }
+    }
+    let format = match t.format {
+        0x25 | 0x38 | 0x6D | 0x37 => PixelFormat::Rgba8888,
+        0x99..=0x9C => PixelFormat::Bgra8888,
+        f => {
+            if c.k.hle.first_report(&format!("present-format:{f:x}")) {
+                c.k.log_line(format!("[nvn] presenting format 0x{f:x} is not supported yet"));
+            }
+            return;
+        }
+    };
+    let surface = Surface {
+        width: t.width,
+        height: t.height,
+        pitch: if t.linear_stride != 0 {
+            t.linear_stride
+        } else {
+            (t.width * 4).next_multiple_of(64)
+        },
+        format,
+        block_linear: t.linear_stride == 0,
+        block_height_log2: t.tile_h,
+    };
+    let Ok(bytes) = c.k.mem.read_vec(t.addr, surface.byte_size()) else { return };
+    let mut frame = crate::display::decode(&surface, &bytes);
+    // With NVN's default lower-left window origin, row 0 of the window
+    // texture is the bottom of the screen.
+    let lower_left = !super::ORIGIN_UPPER_LEFT.load(std::sync::atomic::Ordering::Relaxed);
+    if lower_left {
+        let row = frame.width as usize * 4;
+        let flipped: Vec<u8> = frame.rgba.chunks_exact(row).rev().flatten().copied().collect();
+        frame.rgba = flipped;
+    }
+    show(c, n, crop_frame(frame, crop, lower_left));
+}
+
+/// A frame whose pixels are being read back from the GPU.
+struct PendingFrame {
+    n: u64,
+    target: Target,
+    readback: crate::vk::backend::Readback,
+    system: Arc<crate::services::System>,
+    /// The part shown (x, y, w, h as fractions; NVN's window origin).
+    crop: Option<[f32; 4]>,
+}
+
+static PENDING: Mutex<std::collections::VecDeque<PendingFrame>> = Mutex::new(std::collections::VecDeque::new());
+
+/// The job the GPU queue thread is running.
+static LAST_JOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The window texture can be shown from a GPU readback (an RGBA8/BGRA8
+/// image the GPU rendered at the texture's size).
+fn s_matches(g: &Backend, t: &Target) -> bool {
+    g.get(t.addr)
+        .is_some_and(|i| i.rendered && !i.depth && i.surface.width == t.width && i.surface.height == t.height)
+        && matches!(t.format, 0x25 | 0x37 | 0x38 | 0x6D | 0x99..=0x9C)
+}
+
+/// Shows the presented frames whose readbacks have completed; true when it
+/// showed one.
+fn finish_presents(g: &mut Backend) -> bool {
+    let mut shown = false;
+    loop {
+        let f = {
+            let mut p = PENDING.lock().unwrap();
+            match p.front() {
+                Some(f) if f.readback.tag <= g.completed_tag => p.pop_front().unwrap(),
+                _ => break,
+            }
+        };
+        let (read, rows) = g.take_rows(f.readback);
+        // Flipping and converting the frame (8 MB at 1080p) happens on the
+        // present thread, off the GPU queue thread. Its size is the one it
+        // was rendered at (resolution scaling).
+        let flip = !super::ORIGIN_UPPER_LEFT.load(std::sync::atomic::Ordering::Relaxed);
+        let target = Target {
+            width: read.width,
+            height: read.height,
+            ..f.target
+        };
+        present_thread().send((f.n, target, f.system, rows, flip, f.crop)).ok();
+        shown = true;
+    }
+    shown
+}
+
+type Presented = (u64, Target, Arc<crate::services::System>, Vec<u8>, bool, Option<[f32; 4]>);
+
+/// The thread that turns read-back frames into display frames, in order.
+fn present_thread() -> &'static std::sync::mpsc::Sender<Presented> {
+    static TX: OnceLock<std::sync::mpsc::Sender<Presented>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Presented>();
+        std::thread::Builder::new()
+            .name("swrc-present".into())
+            .spawn(move || {
+                for (n, target, system, rows, flip, crop) in rx {
+                    let frame = crop_frame(frame_from_rows(&target, &rows, flip), crop, flip);
+                    crate::vk::backend::Backend::recycle_rows(rows);
+                    show_on(&system, n, frame);
+                }
+            })
+            .expect("present thread");
+        tx
+    })
+}
+
+/// The part of a frame (top row first) the window shows: `crop` is x, y,
+/// w, h as fractions of it, from its bottom-left when `lower_left`.
+fn crop_frame(frame: crate::display::Frame, crop: Option<[f32; 4]>, lower_left: bool) -> crate::display::Frame {
+    let Some([fx, fy, fw, fh]) = crop else { return frame };
+    let (w, h) = (frame.width as f32, frame.height as f32);
+    let cw = ((fw * w).round() as u32).clamp(1, frame.width);
+    let ch = ((fh * h).round() as u32).clamp(1, frame.height);
+    let cx = ((fx * w).round() as u32).min(frame.width - cw);
+    let cy = ((fy * h).round() as u32).min(frame.height - ch);
+    // Rows are top first: a bottom-left crop starts that far from the bottom.
+    let top = if lower_left { frame.height - cy - ch } else { cy };
+    let row = frame.width as usize * 4;
+    let mut rgba = Vec::with_capacity(cw as usize * ch as usize * 4);
+    for y in top..top + ch {
+        let start = y as usize * row + cx as usize * 4;
+        rgba.extend_from_slice(&frame.rgba[start..start + cw as usize * 4]);
+    }
+    crate::display::Frame { width: cw, height: ch, rgba }
+}
+
+/// A read-back window texture as an opaque RGBA frame, top row first.
+fn frame_from_rows(t: &Target, rows: &[u8], flip: bool) -> crate::display::Frame {
+    let bgra = (0x99..=0x9C).contains(&t.format);
+    let row = t.width as usize * 4;
+    let mut rgba = Vec::with_capacity(rows.len());
+    // Lower-left origin: row 0 is the bottom of the screen.
+    let lines: Box<dyn Iterator<Item = &[u8]>> = if flip {
+        Box::new(rows.chunks_exact(row).rev())
+    } else {
+        Box::new(rows.chunks_exact(row))
+    };
+    for line in lines {
+        rgba.extend_from_slice(line);
+    }
+    // Opaque, and in RGBA order (whole words at a time).
+    if bgra {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            *px = [px[2], px[1], px[0], 255];
+        }
+    } else {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+    crate::display::Frame {
+        width: t.width,
+        height: t.height,
+        rgba,
+    }
+}
+
+/// Hands a finished frame to the display (and the frame dumps).
+fn show(c: &mut Exec, n: u64, frame: crate::display::Frame) {
+    let system = c.k.system.clone();
+    show_on(&system, n, frame);
+}
+
+fn show_on(system: &crate::services::System, n: u64, frame: crate::display::Frame) {
+    crate::calltrace::frame(n);
+    crate::input::note_presented(n);
+    if let Some(buttons) = crate::input::scripted(n) {
+        // Directions also push the left stick (games move with the stick).
+        use crate::input::{STICK_MAX, button as b};
+        let x = if buttons & b::STICK_L_RIGHT != 0 {
+            STICK_MAX
+        } else if buttons & b::STICK_L_LEFT != 0 {
+            -STICK_MAX
+        } else {
+            0
+        };
+        let y = if buttons & b::STICK_L_UP != 0 {
+            STICK_MAX
+        } else if buttons & b::STICK_L_DOWN != 0 {
+            -STICK_MAX
+        } else {
+            0
+        };
+        system.input.set(buttons, (x, y), (0, 0));
+    }
+    // Live scripted runs keep the newest frame in live.bmp (every 15th).
+    if crate::env_flag!("SWRC_PRESS_LIVE") && n.is_multiple_of(15) {
+        let _ = frame.write_bmp(std::path::Path::new("live.tmp.bmp"));
+        let _ = std::fs::rename("live.tmp.bmp", "live.bmp");
+        let _ = std::fs::write("live_frame.txt", n.to_string());
+    }
+    // SWRC_SCALE_AT=frame:scale changes the resolution scale at that frame
+    // (testing the in-game menu's live change).
+    if let Some((at, s)) = crate::envs::var("SWRC_SCALE_AT").and_then(|v| {
+        let (a, b) = v.split_once(':')?;
+        Some((a.parse::<u64>().ok()?, b.parse::<f32>().ok()?))
+    }) && n == at
+    {
+        eprintln!("swrc: resolution scale {s} from frame {n}");
+        crate::graphics::set_resolution_scale(s);
+    }
+    // SWRC_SHOT_EVERY=N saves every Nth frame as shots/frame_<n>.bmp, at
+    // most SWRC_SHOT_MAX frames (default 400, about 3 GB at 1080p): a long
+    // live session once filled a disk with them.
+    if let Some(every) = crate::envs::var("SWRC_SHOT_EVERY").and_then(|v| v.parse::<u64>().ok())
+        && every > 0
+        && n.is_multiple_of(every)
+        && n >= crate::envs::var("SWRC_SHOT_FROM").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+    {
+        static SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let max = crate::envs::var("SWRC_SHOT_MAX").and_then(|v| v.parse::<u64>().ok()).unwrap_or(400);
+        let saved = SAVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if saved < max {
+            let _ = std::fs::create_dir_all("shots");
+            let _ = frame.write_bmp(std::path::Path::new(&format!("shots/frame_{n:05}.bmp")));
+        } else if saved == max {
+            eprintln!("swrc: {max} screenshots saved; no more (SWRC_SHOT_MAX)");
+        }
+    }
+    system.display.present(frame);
+}

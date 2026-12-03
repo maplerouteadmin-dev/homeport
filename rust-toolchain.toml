@@ -1,0 +1,4 @@
+# The same Rust everywhere (the PC, the Steam Deck container and CI).
+[toolchain]
+channel = "1.100"
+components = ["rustfmt", "clippy"]

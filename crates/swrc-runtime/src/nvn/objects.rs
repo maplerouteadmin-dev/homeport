@@ -1,0 +1,862 @@
+//! NVN objects: memory pools, buffers, samplers, texture and sampler pools,
+//! textures, texture views, syncs, queues and windows.
+//!
+//! Each object keeps its state as plain fields inside the memory the title
+//! reserves for it (offsets below). GPU addresses are guest addresses: a
+//! pool's GPU address is the address of its storage.
+
+use super::layout::{self, Desc};
+use crate::hle::{Call, Handler};
+use std::sync::Arc;
+
+fn h(f: impl Fn(&mut Call) + Send + Sync + 'static) -> Handler {
+    Arc::new(f)
+}
+
+pub const MAGIC_POOL: u32 = u32::from_le_bytes(*b"NVmp");
+pub const MAGIC_TEXTURE: u32 = u32::from_le_bytes(*b"NVtx");
+
+// Memory pool builder (0x40) and memory pool (0x100).
+mod mpb {
+    pub const MEM: u64 = 0x8;
+    pub const SIZE: u64 = 0x10;
+    pub const FLAGS: u64 = 0x18;
+}
+pub mod mp {
+    pub const MAGIC: u64 = 0x0;
+    pub const FLAGS: u64 = 0x4;
+    pub const MEM: u64 = 0x8;
+    pub const SIZE: u64 = 0x10;
+}
+// Buffer builder (0x40) and buffer (0x30).
+mod bb {
+    pub const POOL: u64 = 0x8;
+    pub const OFF: u64 = 0x10;
+    pub const SIZE: u64 = 0x18;
+}
+pub(crate) mod buf {
+    pub const POOL: u64 = 0x8;
+    pub const ADDR: u64 = 0x10;
+    pub const SIZE: u64 = 0x18;
+    pub const OFF: u64 = 0x20;
+}
+// Sampler builder / sampler (0x60). The 32 bytes from MIN are the sampler
+// descriptor written into sampler pools.
+mod smp {
+    pub const MIN: u64 = 0x8;
+    pub const MAG: u64 = 0xC;
+    pub const WRAP: u64 = 0x10; // s, t, r
+    pub const LOD_MIN: u64 = 0x1C;
+    pub const LOD_MAX: u64 = 0x20;
+    pub const LOD_BIAS: u64 = 0x24;
+    // One word of small values, a byte each: the compare mode and
+    // function, the reduction filter, and the LOD snap in 1/32 steps.
+    pub const MODES: u64 = 0x28;
+    pub const CMP_MODE: u32 = 0;
+    pub const CMP_FUNC: u32 = 1;
+    pub const REDUCTION: u32 = 2;
+    pub const LOD_SNAP: u32 = 3;
+    pub const ANISO: u64 = 0x2C;
+    pub const BORDER: u64 = 0x30; // 4 x 32 bits
+    // A builder is 0x40 bytes (SDK 20; Animal Crossing 3.0.x keeps one on
+    // the stack right under its saved frame pointer, which a border colour
+    // at 0x38..0x48 overwrote), and a sampler stays within 0x50: the same
+    // engine keeps its own counters straight after one.
+    pub const MAGIC: u64 = 0x40;
+    pub const DESC_LEN: usize = 32;
+}
+// Texture and sampler pools (0x20): the descriptor memory.
+pub mod dpool {
+    pub const POOL: u64 = 0x0;
+    pub const OFF: u64 = 0x8;
+    pub const COUNT: u64 = 0x10;
+    pub const DESC: u64 = 32;
+}
+/// Texture builder (0x80); a texture (0xC0) starts with the same fields.
+pub mod tb {
+    pub const FLAGS: u64 = 0x8;
+    pub const TARGET: u64 = 0xC;
+    pub const WIDTH: u64 = 0x10;
+    pub const HEIGHT: u64 = 0x14;
+    pub const DEPTH: u64 = 0x18;
+    pub const LEVELS: u64 = 0x1C;
+    pub const FORMAT: u64 = 0x20;
+    pub const SAMPLES: u64 = 0x24;
+    pub const SWIZZLE: u64 = 0x28;
+    pub const DS_MODE: u64 = 0x2C;
+    pub const POOL: u64 = 0x30;
+    pub const OFF: u64 = 0x38;
+    pub const STRIDE: u64 = 0x40;
+    pub const PKG_BLOCK: u64 = 0x44;
+    pub const PKG_DATA: u64 = 0x48;
+    pub const LEN: usize = 0x50;
+}
+/// Texture fields after the builder's.
+pub mod tex {
+    pub const MAGIC: u64 = 0x50;
+    pub const TILE_H: u64 = 0x54;
+    pub const ADDR: u64 = 0x58;
+    pub const SIZE: u64 = 0x60;
+    pub const LAYER_SIZE: u64 = 0x68;
+    pub const LINEAR_STRIDE: u64 = 0x70; // 0: block linear
+    pub const LAYERS: u64 = 0x74;
+}
+/// Texture view (16 bytes): which fields are set, then the fields.
+pub mod view {
+    pub const SET: u64 = 0x0; // u16: 1 levels, 2 layers, 4 format, 8 target, 16 swizzle, 32 ds mode
+    pub const BASE_LEVEL: u64 = 0x2; // u8
+    pub const LEVELS: u64 = 0x3; // u8
+    pub const MIN_LAYER: u64 = 0x4; // u16
+    pub const LAYERS: u64 = 0x6; // u16
+    pub const FORMAT: u64 = 0x8; // u16
+    pub const TARGET: u64 = 0xA; // u8
+    pub const DS_MODE: u64 = 0xB; // u8
+    pub const SWIZZLE: u64 = 0xC; // 4 x u8
+}
+/// Texture descriptor written into texture pools (32 bytes).
+pub mod tdesc {
+    pub const ADDR: u64 = 0x0;
+    pub const WIDTH: u64 = 0x8;
+    pub const HEIGHT: u64 = 0xC;
+    pub const DEPTH: u64 = 0x10;
+    pub const FORMAT: u64 = 0x14; // u16
+    pub const TARGET: u64 = 0x16; // u8
+    pub const TILE_H: u64 = 0x17; // u8
+    pub const LEVELS: u64 = 0x18; // u8
+    pub const BASE_LEVEL: u64 = 0x19; // u8
+    /// u16: bit 0 linear, bits 4-15 the component swizzle (3 bits per
+    /// component, NVN_TEXTURE_SWIZZLE values: 0 zero, 1 one, 2 R ... 5 A).
+    pub const LINEAR: u64 = 0x1A;
+    pub const STRIDE: u64 = 0x1C; // u32 (linear) or layer size / 512 (block linear)
+}
+/// Program (0xC0).
+pub mod prog {
+    pub const COUNT: u64 = 0x4;
+    pub const STAGES: u64 = 0x8; // 6 x {code address, control section}
+}
+// Window builder (0x40) and window (0x180).
+pub mod win {
+    pub const NATIVE: u64 = 0x8;
+    pub const COUNT: u64 = 0x10;
+    pub const INTERVAL: u64 = 0x14;
+    pub const TEXTURES: u64 = 0x18; // up to 5 texture pointers
+    pub const MAX_TEXTURES: u32 = 5;
+    pub const MAGIC: u64 = 0x40;
+    pub const NEXT: u64 = 0x44;
+    pub const CROP: u64 = 0x48; // x, y, w, h
+    pub const ACTIVE: u64 = 0x58;
+}
+
+/// The layout description of a texture or texture builder at `t`.
+pub fn desc_of(c: &Call, t: u64) -> Desc {
+    Desc {
+        target: c.r32(t + tb::TARGET),
+        format: c.r32(t + tb::FORMAT),
+        flags: c.r32(t + tb::FLAGS),
+        samples: c.r32(t + tb::SAMPLES),
+        width: c.r32(t + tb::WIDTH),
+        height: c.r32(t + tb::HEIGHT),
+        depth: c.r32(t + tb::DEPTH),
+        levels: c.r32(t + tb::LEVELS),
+        stride: c.r32(t + tb::STRIDE),
+        packaged_block: c.r32(t + tb::PKG_BLOCK),
+    }
+}
+
+/// Storage address of a texture builder's (pool, offset).
+fn storage_addr(c: &Call, b: u64) -> u64 {
+    let pool = c.r64(b + tb::POOL);
+    if pool == 0 {
+        0
+    } else {
+        c.r64(pool + mp::MEM).wrapping_add(c.r64(b + tb::OFF))
+    }
+}
+
+/// Address of descriptor `id` in a texture or sampler pool.
+fn descriptor(c: &Call, pool: u64, id: u64) -> u64 {
+    let mem = c.r64(c.r64(pool + dpool::POOL) + mp::MEM);
+    mem + c.r64(pool + dpool::OFF) + id * dpool::DESC
+}
+
+/// Writes the texture descriptor of `texture` (as seen through `view`, which may be 0).
+fn write_texture_desc(c: &mut Call, at: u64, texture: u64, view_ptr: u64) {
+    let mut d = [0u8; 32];
+    let put32 = |d: &mut [u8; 32], o: u64, v: u32| d[o as usize..o as usize + 4].copy_from_slice(&v.to_le_bytes());
+    let addr = c.r64(texture + tex::ADDR);
+    d[0..8].copy_from_slice(&addr.to_le_bytes());
+    put32(&mut d, tdesc::WIDTH, c.r32(texture + tb::WIDTH));
+    put32(&mut d, tdesc::HEIGHT, c.r32(texture + tb::HEIGHT));
+    put32(&mut d, tdesc::DEPTH, c.r32(texture + tb::DEPTH).max(c.r32(texture + tex::LAYERS)));
+    let mut format = c.r32(texture + tb::FORMAT);
+    let mut target = c.r32(texture + tb::TARGET);
+    let mut levels = c.r32(texture + tb::LEVELS).max(1);
+    let mut base = 0;
+    if view_ptr != 0 {
+        let set = c.r32(view_ptr + view::SET) & 0xFFFF;
+        let byte = |c: &Call, o: u64| c.r32(view_ptr + o) & 0xFF;
+        if set & 1 != 0 {
+            base = byte(c, view::BASE_LEVEL);
+            levels = byte(c, view::LEVELS).max(1);
+        }
+        if set & 4 != 0 {
+            format = c.r32(view_ptr + view::FORMAT) & 0xFFFF;
+        }
+        if set & 8 != 0 {
+            target = byte(c, view::TARGET);
+        }
+    }
+    if view_ptr != 0 && crate::env_flag!("SWRC_VIEWLOG") {
+        static SEEN: std::sync::Mutex<Option<std::collections::HashSet<[u32; 10]>>> = std::sync::Mutex::new(None);
+        let (w0, w1, w2) = (c.r32(view_ptr), c.r32(view_ptr + 4), c.r32(view_ptr + 8));
+        let key = [
+            w0,
+            w1,
+            w2,
+            c.r32(texture + tb::FORMAT),
+            c.r32(texture + tb::TARGET),
+            c.r32(texture + tb::LEVELS),
+            c.r32(texture + tb::WIDTH),
+            c.r32(texture + tb::HEIGHT),
+            c.r32(texture + tb::DEPTH),
+            c.r32(texture + tex::LAYERS),
+        ];
+        if w0 & 0xFFFF != 0 && SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(key) {
+            eprintln!(
+                "[view] set {:02x} base {} levels {} minlayer {} layers {} format {:x} target {} ds {} | texture fmt {:x} target {} levels {} {}x{} depth {} layers {} @{addr:x}",
+                w0 & 0xFFFF,
+                (w0 >> 16) & 0xFF,
+                w0 >> 24,
+                w1 & 0xFFFF,
+                w1 >> 16,
+                w2 & 0xFFFF,
+                (w2 >> 16) & 0xFF,
+                w2 >> 24,
+                key[3],
+                key[4],
+                key[5],
+                key[6],
+                key[7],
+                key[8],
+                key[9]
+            );
+        }
+    }
+    let swizzle_word = if view_ptr != 0 && c.r32(view_ptr + view::SET) & 16 != 0 {
+        c.r32(view_ptr + view::SWIZZLE)
+    } else {
+        c.r32(texture + tb::SWIZZLE)
+    };
+    let swizzle = (0..4).fold(0u16, |acc, i| acc | (((swizzle_word >> (8 * i)) as u16 & 7) << (3 * i)));
+    d[tdesc::FORMAT as usize..tdesc::FORMAT as usize + 2].copy_from_slice(&(format as u16).to_le_bytes());
+    d[tdesc::TARGET as usize] = target as u8;
+    d[tdesc::TILE_H as usize] = c.r32(texture + tex::TILE_H) as u8;
+    d[tdesc::LEVELS as usize] = levels as u8;
+    d[tdesc::BASE_LEVEL as usize] = base as u8;
+    let stride = c.r32(texture + tex::LINEAR_STRIDE);
+    let flags = (stride != 0) as u16 | swizzle << 4;
+    d[tdesc::LINEAR as usize..tdesc::LINEAR as usize + 2].copy_from_slice(&flags.to_le_bytes());
+    let s = if stride != 0 {
+        stride
+    } else {
+        (c.r64(texture + tex::LAYER_SIZE) / 512) as u32
+    };
+    put32(&mut d, tdesc::STRIDE, s);
+    let _ = c.k.mem.write(at, &d);
+}
+
+/// Returns the f32 field at `field` of the object in the first argument
+/// (in S0, as the ABI returns a float).
+/// A byte of a sampler's (or builder's) small-values word.
+fn sampler_mode(c: &Call, s: u64, byte: u32) -> u32 {
+    (c.r32(s + smp::MODES) >> (8 * byte)) & 0xFF
+}
+fn set_sampler_mode(c: &mut Call, s: u64, byte: u32, v: u32) {
+    let w = c.r32(s + smp::MODES) & !(0xFF << (8 * byte));
+    c.w32(s + smp::MODES, w | (v & 0xFF) << (8 * byte));
+}
+
+fn ret_f32_field(c: &mut Call, field: u64) {
+    let bits = c.r32(c.arg(0) + field);
+    c.cpu.q[0].d = [bits as u64, 0];
+}
+
+/// Handlers for the object procs.
+pub fn handler(name: &str) -> Option<Handler> {
+    Some(match name {
+        // ---- Memory pools
+        "nvnMemoryPoolBuilderSetDefaults" => h(|c| c.zero(c.arg(0), 0x40)),
+        "nvnMemoryPoolBuilderSetDevice" => h(|c| c.w64(c.arg(0), c.arg(1))),
+        "nvnMemoryPoolBuilderSetStorage" => h(|c| {
+            let b = c.arg(0);
+            c.w64(b + mpb::MEM, c.arg(1));
+            c.w64(b + mpb::SIZE, c.arg(2));
+        }),
+        "nvnMemoryPoolBuilderSetFlags" => h(|c| c.w32(c.arg(0) + mpb::FLAGS, c.arg(1) as u32)),
+        "nvnMemoryPoolBuilderGetDevice" => h(|c| c.ret(c.r64(c.arg(0)))),
+        "nvnMemoryPoolBuilderGetMemory" => h(|c| c.ret(c.r64(c.arg(0) + mpb::MEM))),
+        "nvnMemoryPoolBuilderGetSize" => h(|c| c.ret(c.r64(c.arg(0) + mpb::SIZE))),
+        "nvnMemoryPoolBuilderGetFlags" => h(|c| c.ret(c.r32(c.arg(0) + mpb::FLAGS) as u64)),
+        "nvnMemoryPoolInitialize" => h(|c| {
+            let (p, b) = (c.arg(0), c.arg(1));
+            let (mem, size, flags) = (c.r64(b + mpb::MEM), c.r64(b + mpb::SIZE), c.r32(b + mpb::FLAGS));
+            c.zero(p, 0x40);
+            c.w32(p + mp::MAGIC, MAGIC_POOL);
+            c.w32(p + mp::FLAGS, flags);
+            c.w64(p + mp::MEM, mem);
+            c.w64(p + mp::SIZE, size);
+            crate::vk::backend::register_pool(mem, size);
+            c.ret(1);
+        }),
+        "nvnMemoryPoolFinalize" => h(|c| {
+            crate::vk::backend::unregister_pool(c.r64(c.arg(0) + mp::MEM));
+            c.w32(c.arg(0) + mp::MAGIC, 0)
+        }),
+        // nvnMemoryPoolMapVirtual(virtual pool, count, NVNmappingRequest*):
+        // each request (physical pool, physical offset, virtual offset,
+        // size, storage class) maps part of a physical pool into the
+        // virtual one. GPU addresses are guest addresses here, so a mapping
+        // of the whole virtual pool from offset 0 makes it an alias of that
+        // memory (Animal Crossing maps one 76 MB pool this way). Partial
+        // mappings (sparse textures) aren't supported yet and are logged.
+        "nvnMemoryPoolMapVirtual" => h(|c| {
+            let (pool, n, reqs) = (c.arg(0), c.arg(1), c.arg(2));
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let vsize = c.r64(pool + mp::SIZE);
+            for i in 0..n.min(4096) {
+                let r = reqs + i * 0x20;
+                let (phys, poff, voff, size) = (c.r64(r), c.r64(r + 8), c.r64(r + 0x10), c.r64(r + 0x18) & 0xffff_ffff);
+                let whole = voff == 0 && size >= vsize && phys != 0;
+                if whole {
+                    let mem = c.r64(phys + mp::MEM) + poff;
+                    c.w64(pool + mp::MEM, mem);
+                }
+                if !whole && LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                    let line = format!(
+                        "[nvn] map virtual (partial, not supported): pool {pool:x} (flags {:x}, size {:x}) phys pool {:x} +{:x} -> +{:x} size {:x} class {:x}",
+                        c.r32(pool + mp::FLAGS),
+                        c.r64(pool + mp::SIZE),
+                        c.r64(r),
+                        c.r64(r + 8),
+                        c.r64(r + 0x10),
+                        c.r64(r + 0x18) & 0xffff_ffff,
+                        c.r64(r + 0x18) >> 32
+                    );
+                    c.k.log_line(line);
+                }
+            }
+            c.ret(1);
+        }),
+        "nvnMemoryPoolMap" | "nvnMemoryPoolGetBufferAddress" => h(|c| c.ret(c.r64(c.arg(0) + mp::MEM))),
+        "nvnMemoryPoolGetSize" => h(|c| c.ret(c.r64(c.arg(0) + mp::SIZE))),
+        "nvnMemoryPoolGetFlags" => h(|c| c.ret(c.r32(c.arg(0) + mp::FLAGS) as u64)),
+        // Memory is coherent here.
+        "nvnMemoryPoolFlushMappedRange" | "nvnMemoryPoolInvalidateMappedRange" | "nvnMemoryPoolSetDebugLabel" => h(|_| {}),
+        // ---- Buffers
+        "nvnBufferBuilderSetDefaults" => h(|c| c.zero(c.arg(0), 0x40)),
+        "nvnBufferBuilderSetDevice" => h(|c| c.w64(c.arg(0), c.arg(1))),
+        "nvnBufferBuilderSetStorage" => h(|c| {
+            let b = c.arg(0);
+            c.w64(b + bb::POOL, c.arg(1));
+            c.w64(b + bb::OFF, c.arg(2));
+            c.w64(b + bb::SIZE, c.arg(3));
+        }),
+        "nvnBufferBuilderGetMemoryPool" => h(|c| c.ret(c.r64(c.arg(0) + bb::POOL))),
+        "nvnBufferBuilderGetMemoryOffset" => h(|c| c.ret(c.r64(c.arg(0) + bb::OFF))),
+        "nvnBufferBuilderGetSize" => h(|c| c.ret(c.r64(c.arg(0) + bb::SIZE))),
+        "nvnBufferInitialize" => h(|c| {
+            let (o, b) = (c.arg(0), c.arg(1));
+            let (pool, off, size) = (c.r64(b + bb::POOL), c.r64(b + bb::OFF), c.r64(b + bb::SIZE));
+            let addr = c.r64(pool + mp::MEM).wrapping_add(off);
+            c.zero(o, 0x30);
+            c.w64(o + buf::POOL, pool);
+            c.w64(o + buf::ADDR, addr);
+            c.w64(o + buf::SIZE, size);
+            c.w64(o + buf::OFF, off);
+            c.ret(1);
+        }),
+        "nvnBufferFinalize" | "nvnBufferFlushMappedRange" | "nvnBufferInvalidateMappedRange" | "nvnBufferSetDebugLabel" => h(|_| {}),
+        "nvnBufferMap" | "nvnBufferGetAddress" => h(|c| c.ret(c.r64(c.arg(0) + buf::ADDR))),
+        "nvnBufferGetSize" => h(|c| c.ret(c.r64(c.arg(0) + buf::SIZE))),
+        "nvnBufferGetMemoryPool" => h(|c| c.ret(c.r64(c.arg(0) + buf::POOL))),
+        "nvnBufferGetMemoryOffset" => h(|c| c.ret(c.r64(c.arg(0) + buf::OFF))),
+        // ---- Samplers
+        "nvnSamplerBuilderSetDefaults" => h(|c| {
+            let b = c.arg(0);
+            c.zero(b, smp::MAGIC as usize);
+            c.w32(b + smp::LOD_MAX, 1000.0f32.to_bits());
+            c.w32(b + smp::ANISO, 1.0f32.to_bits());
+            // Wrap modes default to REPEAT.
+            for i in 0..3 {
+                c.w32(b + smp::WRAP + 4 * i, 1);
+            }
+        }),
+        "nvnSamplerBuilderSetDevice" => h(|c| c.w64(c.arg(0), c.arg(1))),
+        "nvnSamplerBuilderSetMinMagFilter" => h(|c| {
+            let b = c.arg(0);
+            c.w32(b + smp::MIN, c.arg(1) as u32);
+            c.w32(b + smp::MAG, c.arg(2) as u32);
+        }),
+        "nvnSamplerBuilderSetWrapMode" => h(|c| {
+            let b = c.arg(0);
+            for i in 0..3 {
+                c.w32(b + smp::WRAP + 4 * i, c.arg(1 + i as usize) as u32);
+            }
+        }),
+        "nvnSamplerBuilderSetLodClamp" => h(|c| {
+            let b = c.arg(0);
+            c.w32(b + smp::LOD_MIN, c.farg(0).to_bits());
+            c.w32(b + smp::LOD_MAX, c.farg(1).to_bits());
+        }),
+        "nvnSamplerBuilderSetLodBias" => h(|c| c.w32(c.arg(0) + smp::LOD_BIAS, c.farg(0).to_bits())),
+        "nvnSamplerBuilderSetLodSnap" => h(|c| {
+            let v = (c.farg(0).clamp(0.0, 7.9) * 32.0) as u32;
+            set_sampler_mode(c, c.arg(0), smp::LOD_SNAP, v)
+        }),
+        "nvnSamplerBuilderSetMaxAnisotropy" => h(|c| c.w32(c.arg(0) + smp::ANISO, c.farg(0).to_bits())),
+        "nvnSamplerBuilderSetCompare" => h(|c| {
+            let b = c.arg(0);
+            set_sampler_mode(c, b, smp::CMP_MODE, c.arg(1) as u32);
+            set_sampler_mode(c, b, smp::CMP_FUNC, c.arg(2) as u32);
+        }),
+        "nvnSamplerBuilderSetReductionFilter" => h(|c| set_sampler_mode(c, c.arg(0), smp::REDUCTION, c.arg(1) as u32)),
+        "nvnSamplerBuilderSetBorderColor" | "nvnSamplerBuilderSetBorderColori" | "nvnSamplerBuilderSetBorderColorui" => {
+            h(|c| c.copy(c.arg(0) + smp::BORDER, c.arg(1), 16))
+        }
+        "nvnSamplerInitialize" => h(|c| {
+            let (s, b) = (c.arg(0), c.arg(1));
+            c.copy(s, b, smp::MAGIC as usize);
+            c.w32(s + smp::MAGIC, 1);
+            c.ret(1);
+        }),
+        "nvnSamplerFinalize" | "nvnSamplerSetDebugLabel" => h(|_| {}),
+        // What a sampler (or builder: the same fields) was made with. Games
+        // read these to make a variant of a sampler: Animal Crossing builds
+        // its anisotropic samplers from the plain ones' filters and wrap
+        // modes, and without these read stack garbage (nearest
+        // magnification, no mipmaps, clamped: blocky ground and snow).
+        "nvnSamplerGetMinMagFilter" | "nvnSamplerBuilderGetMinMagFilter" => h(|c| {
+            let s = c.arg(0);
+            for (out, field) in [(c.arg(1), smp::MIN), (c.arg(2), smp::MAG)] {
+                if out != 0 {
+                    c.w32(out, c.r32(s + field));
+                }
+            }
+        }),
+        "nvnSamplerGetWrapMode" | "nvnSamplerBuilderGetWrapMode" => h(|c| {
+            let s = c.arg(0);
+            for i in 0..3u64 {
+                let out = c.arg(1 + i as usize);
+                if out != 0 {
+                    c.w32(out, c.r32(s + smp::WRAP + 4 * i));
+                }
+            }
+        }),
+        "nvnSamplerGetLodClamp" | "nvnSamplerBuilderGetLodClamp" => h(|c| {
+            let s = c.arg(0);
+            for (out, field) in [(c.arg(1), smp::LOD_MIN), (c.arg(2), smp::LOD_MAX)] {
+                if out != 0 {
+                    c.w32(out, c.r32(s + field));
+                }
+            }
+        }),
+        "nvnSamplerGetCompare" | "nvnSamplerBuilderGetCompare" => h(|c| {
+            let s = c.arg(0);
+            for (out, field) in [(c.arg(1), smp::CMP_MODE), (c.arg(2), smp::CMP_FUNC)] {
+                if out != 0 {
+                    c.w32(out, sampler_mode(c, s, field));
+                }
+            }
+        }),
+        "nvnSamplerGetBorderColor"
+        | "nvnSamplerGetBorderColori"
+        | "nvnSamplerGetBorderColorui"
+        | "nvnSamplerBuilderGetBorderColor"
+        | "nvnSamplerBuilderGetBorderColori"
+        | "nvnSamplerBuilderGetBorderColorui" => h(|c| {
+            if c.arg(1) != 0 {
+                c.copy(c.arg(1), c.arg(0) + smp::BORDER, 16)
+            }
+        }),
+        "nvnSamplerGetLodBias" | "nvnSamplerBuilderGetLodBias" => h(|c| ret_f32_field(c, smp::LOD_BIAS)),
+        "nvnSamplerGetLodSnap" | "nvnSamplerBuilderGetLodSnap" => h(|c| {
+            let v = sampler_mode(c, c.arg(0), smp::LOD_SNAP) as f32 / 32.0;
+            c.cpu.q[0].d = [v.to_bits() as u64, 0];
+        }),
+        "nvnSamplerGetMaxAnisotropy" | "nvnSamplerBuilderGetMaxAnisotropy" => h(|c| ret_f32_field(c, smp::ANISO)),
+        "nvnSamplerGetReductionFilter" | "nvnSamplerBuilderGetReductionFilter" => h(|c| c.ret(sampler_mode(c, c.arg(0), smp::REDUCTION) as u64)),
+        // ---- Texture and sampler pools
+        "nvnSamplerPoolInitialize" | "nvnTexturePoolInitialize" => h(|c| {
+            let p = c.arg(0);
+            c.w64(p + dpool::POOL, c.arg(1));
+            c.w64(p + dpool::OFF, c.arg(2));
+            c.w64(p + dpool::COUNT, c.arg(3));
+            c.ret(1);
+        }),
+        "nvnSamplerPoolFinalize" | "nvnTexturePoolFinalize" | "nvnSamplerPoolSetDebugLabel" | "nvnTexturePoolSetDebugLabel" => h(|_| {}),
+        "nvnSamplerPoolGetMemoryPool" | "nvnTexturePoolGetMemoryPool" => h(|c| c.ret(c.r64(c.arg(0) + dpool::POOL))),
+        "nvnSamplerPoolGetMemoryOffset" | "nvnTexturePoolGetMemoryOffset" => h(|c| c.ret(c.r64(c.arg(0) + dpool::OFF))),
+        "nvnSamplerPoolGetSize" | "nvnTexturePoolGetSize" => h(|c| c.ret(c.r64(c.arg(0) + dpool::COUNT))),
+        // RegisterSampler(pool, id, sampler) / RegisterSamplerBuilder(pool, id, builder)
+        "nvnSamplerPoolRegisterSampler" | "nvnSamplerPoolRegisterSamplerBuilder" => h(|c| {
+            let at = descriptor(c, c.arg(0), c.arg(1));
+            let src = c.arg(2);
+            c.copy(at, src + smp::MIN, smp::DESC_LEN);
+            // The depth compare mode and function ride in the spare high bits
+            // of the R wrap mode (the descriptor has no room of its own).
+            let (mode, func) = (sampler_mode(c, src, smp::CMP_MODE), sampler_mode(c, src, smp::CMP_FUNC));
+            let r = c.r32(at + 0x10) & 0xFFFF;
+            c.w32(at + 0x10, r | func << 16 | mode << 24);
+            // The maximum anisotropy (1 to 16) rides above the min filter.
+            let aniso = f32::from_bits(c.r32(src + smp::ANISO));
+            let aniso = if aniso.is_finite() { aniso.clamp(1.0, 16.0) as u32 } else { 1 };
+            // The border colour, as one of the three Vulkan has (bits 16-17:
+            // 0 transparent black, 1 opaque black, 2 opaque white). Shadow
+            // maps are sampled with a white border: lit outside the map.
+            let border: Vec<f32> = (0..4).map(|i| f32::from_bits(c.r32(src + smp::BORDER + 4 * i))).collect();
+            let border = match (border[0] + border[1] + border[2] >= 1.5, border[3] >= 0.5) {
+                (true, _) => 2,
+                (false, true) => 1,
+                (false, false) => 0,
+            };
+            let min = c.r32(at) & 0xFF;
+            c.w32(at, min | aniso << 8 | border << 16);
+            if crate::env_flag!("SWRC_VIEWLOG") {
+                let w: Vec<u32> = (0..24).map(|i| c.r32(src + 4 * i)).collect();
+                eprintln!("[sampler] pool {:x} id {} at {at:x} src {src:x}: {w:x?}", c.arg(0), c.arg(1));
+            }
+        }),
+        // RegisterTexture(pool, id, texture, view) / RegisterImage(...)
+        "nvnTexturePoolRegisterTexture" | "nvnTexturePoolRegisterImage" => h(|c| {
+            let at = descriptor(c, c.arg(0), c.arg(1));
+            write_texture_desc(c, at, c.arg(2), c.arg(3));
+        }),
+        // ---- Texture builders
+        "nvnTextureBuilderSetDefaults" => h(|c| {
+            let b = c.arg(0);
+            c.zero(b, tb::LEN);
+            c.w32(b + tb::TARGET, 1);
+            c.w32(b + tb::DEPTH, 1);
+            c.w32(b + tb::LEVELS, 1);
+            c.w32(b + tb::SWIZZLE, 0x0504_0302); // R, G, B, A selectors
+        }),
+        "nvnTextureBuilderSetDevice" => h(|c| c.w64(c.arg(0), c.arg(1))),
+        "nvnTextureBuilderSetFlags" => h(|c| c.w32(c.arg(0) + tb::FLAGS, c.arg(1) as u32)),
+        "nvnTextureBuilderSetTarget" => h(|c| c.w32(c.arg(0) + tb::TARGET, c.arg(1) as u32)),
+        "nvnTextureBuilderSetWidth" => h(|c| c.w32(c.arg(0) + tb::WIDTH, c.arg(1) as u32)),
+        "nvnTextureBuilderSetHeight" => h(|c| c.w32(c.arg(0) + tb::HEIGHT, c.arg(1) as u32)),
+        "nvnTextureBuilderSetDepth" => h(|c| c.w32(c.arg(0) + tb::DEPTH, c.arg(1) as u32)),
+        "nvnTextureBuilderSetSize1D" => h(|c| c.w32(c.arg(0) + tb::WIDTH, c.arg(1) as u32)),
+        "nvnTextureBuilderSetSize2D" => h(|c| {
+            let b = c.arg(0);
+            c.w32(b + tb::WIDTH, c.arg(1) as u32);
+            c.w32(b + tb::HEIGHT, c.arg(2) as u32);
+        }),
+        "nvnTextureBuilderSetSize3D" => h(|c| {
+            let b = c.arg(0);
+            c.w32(b + tb::WIDTH, c.arg(1) as u32);
+            c.w32(b + tb::HEIGHT, c.arg(2) as u32);
+            c.w32(b + tb::DEPTH, c.arg(3) as u32);
+        }),
+        "nvnTextureBuilderSetLevels" => h(|c| c.w32(c.arg(0) + tb::LEVELS, c.arg(1) as u32)),
+        "nvnTextureBuilderSetFormat" => h(|c| c.w32(c.arg(0) + tb::FORMAT, c.arg(1) as u32)),
+        "nvnTextureBuilderSetSamples" => h(|c| c.w32(c.arg(0) + tb::SAMPLES, c.arg(1) as u32)),
+        "nvnTextureBuilderSetSwizzle" => h(|c| {
+            let v = (0..4).fold(0u32, |acc, i| acc | ((c.arg(1 + i) as u32 & 0xFF) << (8 * i)));
+            c.w32(c.arg(0) + tb::SWIZZLE, v)
+        }),
+        "nvnTextureBuilderSetDepthStencilMode" => h(|c| c.w32(c.arg(0) + tb::DS_MODE, c.arg(1) as u32)),
+        "nvnTextureBuilderSetStride" => h(|c| c.w32(c.arg(0) + tb::STRIDE, c.arg(1) as u32)),
+        "nvnTextureBuilderSetStorage" => h(|c| {
+            let b = c.arg(0);
+            c.w64(b + tb::POOL, c.arg(1));
+            c.w64(b + tb::OFF, c.arg(2));
+        }),
+        "nvnTextureBuilderSetPackagedTextureData" => h(|c| c.w64(c.arg(0) + tb::PKG_DATA, c.arg(1))),
+        // SetPackagedTextureLayout(builder, const NVNpackagedTextureLayout *): byte 0 is log2 of the block height.
+        "nvnTextureBuilderSetPackagedTextureLayout" => h(|c| {
+            let v = if c.arg(1) == 0 { 0 } else { (c.r32(c.arg(1)) & 0xFF) + 1 };
+            c.w32(c.arg(0) + tb::PKG_BLOCK, v)
+        }),
+        "nvnTextureBuilderSetGLTextureName" => h(|_| {}),
+        "nvnTextureBuilderGetStorageSize" => h(|c| {
+            let d = desc_of(c, c.arg(0));
+            c.ret(layout::layout(&d).size)
+        }),
+        "nvnTextureBuilderGetStorageAlignment" => h(|c| {
+            let d = desc_of(c, c.arg(0));
+            c.ret(layout::layout(&d).align as u64)
+        }),
+        // NVNstorageClass: only matters for compressed and sparse storage.
+        "nvnTextureBuilderGetStorageClass" | "nvnTextureBuilderGetRawStorageClass" | "nvnTextureGetStorageClass" | "nvnTextureGetRawStorageClass" => {
+            h(|c| c.ret(0))
+        }
+        "nvnTextureBuilderGetDevice" => h(|c| c.ret(c.r64(c.arg(0)))),
+        "nvnTextureBuilderGetFlags" | "nvnTextureGetFlags" => h(|c| c.ret(c.r32(c.arg(0) + tb::FLAGS) as u64)),
+        "nvnTextureBuilderGetTarget" | "nvnTextureGetTarget" => h(|c| c.ret(c.r32(c.arg(0) + tb::TARGET) as u64)),
+        "nvnTextureBuilderGetWidth" | "nvnTextureGetWidth" => h(|c| c.ret(c.r32(c.arg(0) + tb::WIDTH) as u64)),
+        "nvnTextureBuilderGetHeight" | "nvnTextureGetHeight" => h(|c| c.ret(c.r32(c.arg(0) + tb::HEIGHT) as u64)),
+        "nvnTextureBuilderGetDepth" | "nvnTextureGetDepth" => h(|c| c.ret(c.r32(c.arg(0) + tb::DEPTH) as u64)),
+        "nvnTextureBuilderGetLevels" | "nvnTextureGetLevels" => h(|c| c.ret(c.r32(c.arg(0) + tb::LEVELS) as u64)),
+        "nvnTextureBuilderGetFormat" | "nvnTextureGetFormat" => h(|c| c.ret(c.r32(c.arg(0) + tb::FORMAT) as u64)),
+        "nvnTextureBuilderGetSamples" | "nvnTextureGetSamples" => h(|c| c.ret(c.r32(c.arg(0) + tb::SAMPLES) as u64)),
+        "nvnTextureBuilderGetStride" | "nvnTextureGetStride" => h(|c| c.ret(c.r32(c.arg(0) + tb::STRIDE) as u64)),
+        "nvnTextureBuilderGetMemoryPool" | "nvnTextureGetMemoryPool" => h(|c| c.ret(c.r64(c.arg(0) + tb::POOL))),
+        "nvnTextureBuilderGetMemoryOffset" | "nvnTextureGetMemoryOffset" => h(|c| c.ret(c.r64(c.arg(0) + tb::OFF))),
+        "nvnTextureBuilderGetDepthStencilMode" | "nvnTextureGetDepthStencilMode" => h(|c| c.ret(c.r32(c.arg(0) + tb::DS_MODE) as u64)),
+        // ---- Textures
+        "nvnTextureInitialize" => h(|c| {
+            let (t, b) = (c.arg(0), c.arg(1));
+            let d = desc_of(c, b);
+            let l = layout::layout(&d);
+            let addr = storage_addr(c, b);
+            let pkg = c.r64(b + tb::PKG_DATA);
+            c.copy(t, b, tb::LEN);
+            c.w32(t + tex::MAGIC, MAGIC_TEXTURE);
+            c.w32(t + tex::TILE_H, l.tile_h);
+            c.w64(t + tex::ADDR, addr);
+            c.w64(t + tex::SIZE, l.size);
+            c.w64(t + tex::LAYER_SIZE, l.layer_size);
+            c.w32(t + tex::LINEAR_STRIDE, if l.linear { l.stride } else { 0 });
+            c.w32(t + tex::LAYERS, l.layers);
+            // Packaged texture data is already in the hardware layout.
+            if pkg != 0 && addr != 0 && pkg != addr {
+                c.copy(addr, pkg, l.size as usize);
+            }
+            c.ret(1);
+        }),
+        "nvnTextureFinalize" | "nvnTextureSetDebugLabel" => h(|c| c.w32(c.arg(0) + tex::MAGIC, 0)),
+        "nvnTextureGetStorageSize" => h(|c| c.ret(c.r64(c.arg(0) + tex::SIZE))),
+        "nvnTextureGetTextureAddress" => h(|c| c.ret(c.r64(c.arg(0) + tex::ADDR))),
+        // ---- Texture views (16 bytes)
+        "nvnTextureViewSetDefaults" => h(|c| c.zero(c.arg(0), 16)),
+        "nvnTextureViewSetLevels" => h(|c| {
+            let v = c.arg(0);
+            let set = c.r32(v) & 0xFFFF | 1;
+            c.w32(v, set | ((c.arg(1) as u32 & 0xFF) << 16) | ((c.arg(2) as u32 & 0xFF) << 24));
+        }),
+        "nvnTextureViewSetLayers" => h(|c| {
+            let v = c.arg(0);
+            let set = c.r32(v) | 2;
+            c.w32(v, set);
+            c.w32(v + view::MIN_LAYER, (c.arg(1) as u32 & 0xFFFF) | ((c.arg(2) as u32 & 0xFFFF) << 16));
+        }),
+        "nvnTextureViewSetFormat" => h(|c| {
+            let v = c.arg(0);
+            let set = c.r32(v) | 4;
+            c.w32(v, set);
+            let rest = c.r32(v + view::FORMAT) & 0xFFFF_0000;
+            c.w32(v + view::FORMAT, rest | (c.arg(1) as u32 & 0xFFFF));
+        }),
+        "nvnTextureViewSetTarget" => h(|c| {
+            let v = c.arg(0);
+            let set = c.r32(v) | 8;
+            c.w32(v, set);
+            let rest = c.r32(v + view::FORMAT) & 0xFF00_FFFF;
+            c.w32(v + view::FORMAT, rest | ((c.arg(1) as u32 & 0xFF) << 16));
+        }),
+        "nvnTextureViewSetDepthStencilMode" => h(|c| {
+            let v = c.arg(0);
+            let set = c.r32(v) | 32;
+            c.w32(v, set);
+            let rest = c.r32(v + view::FORMAT) & 0x00FF_FFFF;
+            c.w32(v + view::FORMAT, rest | ((c.arg(1) as u32 & 0xFF) << 24));
+        }),
+        "nvnTextureViewSetSwizzle" => h(|c| {
+            let v = c.arg(0);
+            let set = c.r32(v) | 16;
+            c.w32(v, set);
+            let s = (0..4).fold(0u32, |acc, i| acc | ((c.arg(1 + i) as u32 & 0xFF) << (8 * i)));
+            c.w32(v + view::SWIZZLE, s);
+        }),
+        // Getters: write the field and return whether it was set.
+        "nvnTextureViewGetLevels" => h(|c| {
+            let w = c.r32(c.arg(0));
+            c.w32(c.arg(1), (w >> 16) & 0xFF);
+            c.w32(c.arg(2), w >> 24);
+            c.ret((w & 1 != 0) as u64)
+        }),
+        "nvnTextureViewGetLayers" => h(|c| {
+            let (w, l) = (c.r32(c.arg(0)), c.r32(c.arg(0) + view::MIN_LAYER));
+            c.w32(c.arg(1), l & 0xFFFF);
+            c.w32(c.arg(2), l >> 16);
+            c.ret((w & 2 != 0) as u64)
+        }),
+        "nvnTextureViewGetFormat" => h(|c| {
+            let (w, f) = (c.r32(c.arg(0)), c.r32(c.arg(0) + view::FORMAT));
+            c.w32(c.arg(1), f & 0xFFFF);
+            c.ret((w & 4 != 0) as u64)
+        }),
+        "nvnTextureViewGetTarget" => h(|c| {
+            let (w, f) = (c.r32(c.arg(0)), c.r32(c.arg(0) + view::FORMAT));
+            c.w32(c.arg(1), (f >> 16) & 0xFF);
+            c.ret((w & 8 != 0) as u64)
+        }),
+        "nvnTextureViewGetDepthStencilMode" => h(|c| {
+            let (w, f) = (c.r32(c.arg(0)), c.r32(c.arg(0) + view::FORMAT));
+            c.w32(c.arg(1), f >> 24);
+            c.ret((w & 32 != 0) as u64)
+        }),
+        "nvnTextureViewGetSwizzle" => h(|c| {
+            let (w, s) = (c.r32(c.arg(0)), c.r32(c.arg(0) + view::SWIZZLE));
+            for i in 0..4 {
+                c.w32(c.arg(1 + i), (s >> (8 * i)) & 0xFF);
+            }
+            c.ret((w & 16 != 0) as u64)
+        }),
+        "nvnTextureViewCompare" => h(|c| {
+            let (a, b) = (
+                c.k.mem.read_vec(c.arg(0), 16).unwrap_or_default(),
+                c.k.mem.read_vec(c.arg(1), 16).unwrap_or_default(),
+            );
+            c.ret((a == b) as u64)
+        }),
+        // ---- Programs (0xC0): stage count, then up to six {code address, control section}.
+        "nvnProgramInitialize" => h(|c| {
+            c.zero(c.arg(0), prog::STAGES as usize + 16 * 6);
+            c.w32(c.arg(0), 1);
+            c.ret(1)
+        }),
+        "nvnProgramFinalize" => h(|c| c.w32(c.arg(0), 0)),
+        "nvnProgramSetDebugLabel" => h(|_| {}),
+        // SetShaders(program, count, const NVNshaderData *) / SetShadersExt (entries of 0x18 bytes)
+        "nvnProgramSetShaders" | "nvnProgramSetShadersExt" => {
+            let stride = if name.ends_with("Ext") { 0x18 } else { 0x10 };
+            h(move |c| {
+                let (p, n, list) = (c.arg(0), c.arg(1).min(6), c.arg(2));
+                c.w32(p + prog::COUNT, n as u32);
+                for i in 0..n {
+                    let (data, control) = (c.r64(list + stride * i), c.r64(list + stride * i + 8));
+                    c.w64(p + prog::STAGES + 16 * i, data);
+                    c.w64(p + prog::STAGES + 16 * i + 8, control);
+                }
+                c.ret(1);
+            })
+        }
+        // ---- Syncs. Submissions run on the GPU queue thread; a fence is
+        // the number of the last job queued before it (sync + 8), signalled
+        // once the queue has done that job.
+        "nvnSyncInitialize" => h(|c| {
+            c.zero(c.arg(0), 16);
+            c.ret(1)
+        }),
+        "nvnSyncFinalize" | "nvnSyncSetDebugLabel" => h(|_| {}),
+        // Wait(sync, timeout ns) -> ALREADY_SIGNALED 0, CONDITION_SATISFIED 1,
+        // TIMEOUT_EXPIRED 2. A blocking wait happens once the kernel lock is
+        // released.
+        "nvnSyncWait" => h(|c| {
+            let job = c.r64(c.arg(0) + 8);
+            if super::cmd::job_done(job) {
+                c.ret(0);
+            } else if c.arg(1) == 0 {
+                c.ret(2);
+            } else {
+                if crate::env_flag!("SWRC_SYNCLOG") {
+                    eprintln!(
+                        "[sync] f{} wait job {job} (last queued {}, done {}) from {:x}",
+                        super::presents(),
+                        super::cmd::last_job(),
+                        super::cmd::done_job(),
+                        c.cpu.x[30]
+                    );
+                }
+                super::cmd::wait_after_unlock_for(job, "wait: nvnSyncWait");
+                c.ret(1);
+            }
+        }),
+        "nvnQueueFenceSync" => h(|c| {
+            c.w32(c.arg(1) + 4, 1);
+            c.w64(c.arg(1) + 8, super::cmd::last_job());
+        }),
+        "nvnQueueWaitSync" => h(|c| c.ret(1)),
+        // ---- Queues
+        "nvnQueueBuilderSetDefaults" => h(|c| c.zero(c.arg(0), 0x40)),
+        "nvnQueueBuilderGetQueueMemorySize" => h(|c| c.ret(0x1000)),
+        n if n.starts_with("nvnQueueBuilderSet") => h(|_| {}),
+        n if n.starts_with("nvnQueueBuilderGet") => h(|c| c.ret(0)),
+        "nvnQueueInitialize" => h(|c| c.ret(1)),
+        "nvnQueueFinish" => h(|_| super::cmd::wait_after_unlock_for(super::cmd::last_job(), "wait: nvnQueueFinish")),
+        "nvnQueueFinalize" | "nvnQueueFlush" | "nvnQueueSetDebugLabel" => h(|_| {}),
+        // GetError(queue, info) -> NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR
+        "nvnQueueGetError" => h(|c| c.ret(0)),
+        // ---- Windows
+        "nvnWindowBuilderSetDefaults" => h(|c| {
+            let b = c.arg(0);
+            c.zero(b, 0x40);
+            c.w32(b + win::INTERVAL, 1);
+        }),
+        "nvnWindowBuilderSetDevice" => h(|c| c.w64(c.arg(0), c.arg(1))),
+        "nvnWindowBuilderSetNativeWindow" => h(|c| c.w64(c.arg(0) + win::NATIVE, c.arg(1))),
+        // SWRC_FORCE_INTERVAL replaces the interval the title sets (it then
+        // reads it back too): an experiment for higher frame rates.
+        "nvnWindowBuilderSetPresentInterval" => h(|c| c.w32(c.arg(0) + win::INTERVAL, forced_interval(c.arg(1) as u32))),
+        // SetTextures(builder, count, NVNtexture *const *textures)
+        "nvnWindowBuilderSetTextures" => h(|c| {
+            let (b, n, list) = (c.arg(0), (c.arg(1) as u32).min(win::MAX_TEXTURES), c.arg(2));
+            let active = c.r32(b + win::COUNT) & 0xFFFF_0000;
+            c.w32(b + win::COUNT, n | active);
+            for i in 0..n as u64 {
+                let t = c.r64(list + 8 * i);
+                c.w64(b + win::TEXTURES + 8 * i, t);
+            }
+        }),
+        "nvnWindowBuilderGetNumTextures" => h(|c| c.ret((c.r32(c.arg(0) + win::COUNT) & 0xFFFF) as u64)),
+        // SetNumActiveTextures(builder, n) (newer SDKs): how many of the
+        // textures the window cycles through at first. Kept in the count's
+        // high half (the builder has no spare field); 0 means all.
+        "nvnWindowBuilderSetNumActiveTextures" => h(|c| {
+            let b = c.arg(0);
+            let count = c.r32(b + win::COUNT) & 0xFFFF;
+            c.w32(b + win::COUNT, count | (c.arg(1) as u32 & 0xFFFF) << 16);
+        }),
+        "nvnWindowBuilderGetNumActiveTextures" => h(|c| {
+            let v = c.r32(c.arg(0) + win::COUNT);
+            c.ret(if v >> 16 != 0 { v >> 16 } else { v & 0xFFFF } as u64)
+        }),
+        "nvnWindowInitialize" => h(|c| {
+            let (w, b) = (c.arg(0), c.arg(1));
+            c.copy(w, b, 0x40);
+            c.w32(w + win::MAGIC, 1);
+            c.w32(w + win::NEXT, 0);
+            let v = c.r32(b + win::COUNT);
+            let n = v & 0xFFFF;
+            c.w32(w + win::COUNT, n);
+            c.w32(w + win::ACTIVE, if v >> 16 != 0 { (v >> 16).min(n.max(1)) } else { n });
+            c.ret(1);
+        }),
+        "nvnWindowFinalize" | "nvnWindowSetDebugLabel" => h(|c| c.w32(c.arg(0) + win::MAGIC, 0)),
+        // AcquireTexture(window, sync, int *index) -> NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS
+        "nvnWindowAcquireTexture" => h(|c| {
+            let (w, sync, out) = (c.arg(0), c.arg(1), c.arg(2));
+            let n = c.r32(w + win::ACTIVE).max(1);
+            let i = c.r32(w + win::NEXT) % n;
+            c.w32(w + win::NEXT, (i + 1) % n);
+            c.w32(out, i);
+            if sync != 0 {
+                c.w32(sync + 4, 1);
+            }
+            c.ret(0);
+        }),
+        "nvnWindowSetPresentInterval" => h(|c| c.w32(c.arg(0) + win::INTERVAL, forced_interval(c.arg(1) as u32))),
+        "nvnWindowGetPresentInterval" => h(|c| c.ret(c.r32(c.arg(0) + win::INTERVAL) as u64)),
+        "nvnWindowSetCrop" => h(|c| {
+            let w = c.arg(0);
+            for i in 0..4 {
+                c.w32(w + win::CROP + 4 * i, c.arg(1 + i as usize) as u32);
+            }
+        }),
+        "nvnWindowGetCrop" => h(|c| {
+            let (w, out) = (c.arg(0), c.arg(1));
+            c.copy(out, w + win::CROP, 16);
+        }),
+        "nvnWindowSetNumActiveTextures" => h(|c| c.w32(c.arg(0) + win::ACTIVE, c.arg(1) as u32)),
+        "nvnWindowGetNumActiveTextures" => h(|c| c.ret(c.r32(c.arg(0) + win::ACTIVE) as u64)),
+        "nvnWindowGetNumTextures" => h(|c| c.ret(c.r32(c.arg(0) + win::COUNT) as u64)),
+        _ => return None,
+    })
+}
+
+/// The present interval to use instead of the title's (SWRC_FORCE_INTERVAL).
+fn forced_interval(asked: u32) -> u32 {
+    crate::envs::var("SWRC_FORCE_INTERVAL").and_then(|v| v.parse().ok()).unwrap_or(asked)
+}

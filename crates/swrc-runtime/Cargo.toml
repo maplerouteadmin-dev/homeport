@@ -1,0 +1,40 @@
+[package]
+name = "swrc-runtime"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Pure-Rust Opus decoder (hwopus).
+opus1 = "0.3"
+# nn::movie: VP8/VP9 (vendored libvpx) and Vorbis (pure Rust).
+swrc-vpx = { path = "../swrc-vpx" }
+lewton = "0.10"
+libloading = "0.8"
+minifb = "0.28"
+parking_lot = "0.12"
+gilrs = "0.11"
+font8x8 = "0.3"
+# Text for the software keyboard (already used by the Homeport app).
+ab_glyph = "0.2"
+cpal = "0.16"
+serde.workspace = true
+serde_json.workspace = true
+toml = "0.9"
+thiserror.workspace = true
+ash = "0.38"
+# FSR 1's shaders, WGSL to SPIR-V (already built for the Homeport app).
+naga = { version = "27", features = ["wgsl-in", "spv-out"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Memory", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_ProcessStatus", "Win32_System_Performance", "Win32_Graphics_Dwm", "Win32_System_Console", "Win32_System_Time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Mouse look: keeps the pointer centred (X11, loaded at run time like minifb).
+x11-dl = "2"
+
+[dev-dependencies]
+swrc-recomp = { path = "../swrc-recomp" }
+swrc-formats = { path = "../swrc-formats" }

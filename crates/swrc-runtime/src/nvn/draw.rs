@@ -1,0 +1,1542 @@
+//! NVN draw state and draws on Vulkan.
+//!
+//! The ops recorded by `cmd` that feed draws (programs, buffers, textures,
+//! state objects, dynamic state) update the draw state here when they
+//! execute; a draw turns that state into a Vulkan pipeline, descriptors and
+//! dynamic state (vk::draw).
+//!
+//! Coordinates: NVN's default window origin is lower left (y up) with
+//! [-1, 1] clip-space depth. The viewport is flipped (negative height) and
+//! scissors mirrored so rendering lands in memory exactly as on the console;
+//! VK_EXT_depth_clip_control keeps NVN's depth range.
+
+use super::cmd::Exec;
+use super::cmd::{K, Op};
+use super::objects::{mp, prog, tdesc};
+use crate::vk::backend::Backend;
+use crate::vk::draw::{Draw, Dynamic, Index, Res};
+use crate::vk::pipeline::{self, Attrib, Blend, Key, Kind, StageInput};
+use crate::vk::shader::{self, Program, Stage as ShaderStage, Translated, Translator};
+use crate::vk::target::Surface;
+use ash::vk;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Bytes of a program object worth capturing (count + six stages).
+pub const PROGRAM_CAPTURE: usize = prog::STAGES as usize + 16 * 6;
+
+/// A translated program stage.
+#[derive(Clone)]
+pub struct Stage {
+    pub program: Arc<Program>,
+    pub spirv: Arc<Translated>,
+    /// Shared: stages are cloned on every program bind.
+    pub key: Arc<str>,
+}
+
+/// NVNshaderStage order: vertex, fragment, geometry, tess control, tess eval, compute.
+const NVN_STAGES: usize = 6;
+
+fn nvn_stage(s: ShaderStage) -> usize {
+    match s {
+        ShaderStage::Vertex => 0,
+        ShaderStage::Fragment => 1,
+        ShaderStage::Geometry => 2,
+        ShaderStage::TessControl => 3,
+        ShaderStage::TessEval => 4,
+        ShaderStage::Compute => 5,
+    }
+}
+
+#[derive(Clone)]
+pub struct DrawState {
+    /// Graphics stages.
+    pub stages: Vec<Stage>,
+    /// The bound compute program.
+    pub compute: Option<Stage>,
+    /// Per NVN stage: uniform buffers (address, size) and storage buffers.
+    pub ubos: [[(u64, u64); 16]; NVN_STAGES],
+    pub ssbos: [[(u64, u64); 16]; NVN_STAGES],
+    /// Per NVN stage: texture handles by slot.
+    pub textures: [[u64; 32]; NVN_STAGES],
+    pub texture_pool: (u64, u64),
+    pub sampler_pool: (u64, u64),
+    pub attribs: Vec<u32>,
+    /// (stride, divisor)
+    pub streams: Vec<(u32, u32)>,
+    pub vertex_buffers: [(u64, u64); 16],
+    pub blend: [u64; 8],
+    pub color: u32,
+    pub channel_mask: u32,
+    pub depth_stencil: u64,
+    pub polygon: u32,
+    pub blend_color: [f32; 4],
+    /// x, y, w, h as the title gives them.
+    pub viewport: Option<[f32; 4]>,
+    pub depth_range: (f32, f32),
+    pub polygon_offset: (f32, f32, f32),
+    pub depth_bounds: Option<(f32, f32)>,
+    /// reference, value (compare) mask, write mask: front, back.
+    pub stencil: [(u32, u32, u32); 2],
+    pub primitive_restart: bool,
+    pub rasterizer_discard: bool,
+    pub depth_clamp: bool,
+    pub patch_size: u32,
+}
+
+impl Default for DrawState {
+    fn default() -> Self {
+        DrawState {
+            stages: Vec::new(),
+            compute: None,
+            ubos: [[(0, 0); 16]; NVN_STAGES],
+            ssbos: [[(0, 0); 16]; NVN_STAGES],
+            textures: [[0; 32]; NVN_STAGES],
+            texture_pool: (0, 0),
+            sampler_pool: (0, 0),
+            attribs: Vec::new(),
+            streams: Vec::new(),
+            vertex_buffers: [(0, 0); 16],
+            // The state objects' defaults.
+            blend: [2 << 3 | 1 << 10 | 2 << 17 | 1 << 24 | 1 << 31 | 1 << 34; 8],
+            color: 3 << 8 | 8 << 12,
+            channel_mask: 0xFFFF_FFFF,
+            depth_stencil: 0,
+            polygon: 1 << 2 | 2 << 3,
+            blend_color: [0.0; 4],
+            viewport: None,
+            depth_range: (0.0, 1.0),
+            polygon_offset: (0.0, 0.0, 0.0),
+            depth_bounds: None,
+            stencil: [(0, 0xFF, 0xFF); 2],
+            primitive_restart: false,
+            rasterizer_discard: false,
+            depth_clamp: false,
+            patch_size: 3,
+        }
+    }
+}
+
+struct Shaders {
+    translator: Translator,
+    /// (code address, control address) -> translated stage.
+    stages: crate::fasthash::FastMap<(u64, u64), Option<Stage>>,
+    /// Variants translated for the bound state (integer attributes or outputs).
+    variants: HashMap<String, Option<Stage>>,
+    /// (stage key, extra fields as JSON) -> variant: found without hashing
+    /// the program again (variant_key reads all of its code).
+    by_stage: HashMap<(Arc<str>, String), Option<Stage>>,
+}
+
+/// A cheap key for job fields of the form {"attr"|"fout": {location: type}}.
+fn extra_key(extra: &serde_json::Map<String, serde_json::Value>) -> String {
+    let mut k = String::new();
+    for (name, v) in extra {
+        k.push_str(name);
+        if let Some(m) = v.as_object() {
+            for (loc, t) in m {
+                k.push_str(loc);
+                k.push(t.as_str().and_then(|t| t.chars().next()).unwrap_or('?'));
+            }
+        }
+        k.push(';');
+    }
+    k
+}
+
+thread_local! {
+    /// The last `variant` was None because it is still being translated.
+    static VARIANT_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `s` translated with `extra` job fields (cached).
+fn variant(c: &mut Exec, s: &Stage, extra: serde_json::Map<String, serde_json::Value>) -> Option<Stage> {
+    let fast = (s.key.clone(), extra_key(&extra));
+    if let Some(v) = shaders().lock().unwrap().by_stage.get(&fast) {
+        return v.clone();
+    }
+    let (v, pending) = variant_slow(c, s, extra);
+    VARIANT_PENDING.with(|p| p.set(pending));
+    if !pending {
+        shaders().lock().unwrap().by_stage.insert(fast, v.clone());
+    }
+    v
+}
+
+/// The variant, and whether it is still being translated (not cached then).
+fn variant_slow(c: &mut Exec, s: &Stage, extra: serde_json::Map<String, serde_json::Value>) -> (Option<Stage>, bool) {
+    let key = Translator::variant_key(&s.program, &extra);
+    if let Some(v) = shaders().lock().unwrap().variants.get(&key) {
+        return (v.clone(), false);
+    }
+    let r = shaders().lock().unwrap().translator.translate_with(&s.program, &extra);
+    let v = match r {
+        Err(e) if e == crate::vk::shader::PENDING => return (None, true),
+        Ok(t) => Some(Stage {
+            program: s.program.clone(),
+            spirv: t,
+            key: key.as_str().into(),
+        }),
+        Err(e) => {
+            c.k.log_line(format!("[nvn] shader variant {key}: {e}"));
+            None
+        }
+    };
+    shaders().lock().unwrap().variants.insert(key, v.clone());
+    (v, false)
+}
+
+fn shaders() -> &'static Mutex<Shaders> {
+    static S: OnceLock<Mutex<Shaders>> = OnceLock::new();
+    S.get_or_init(|| {
+        let dir = std::env::var_os("SWRC_SHADER_CACHE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("shader_cache"));
+        Mutex::new(Shaders {
+            translator: Translator::new(&dir),
+            stages: Default::default(),
+            variants: HashMap::new(),
+            by_stage: HashMap::new(),
+        })
+    })
+}
+
+pub fn state() -> &'static Mutex<DrawState> {
+    static S: OnceLock<Mutex<DrawState>> = OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+fn report(c: &mut Exec, key: &str, msg: impl FnOnce() -> String) {
+    if c.k.hle.first_report(key) {
+        let m = msg();
+        c.k.log_line(m);
+    }
+}
+
+/// Reads and translates the stage at (code, control).
+fn stage(c: &mut Exec, code: u64, control: u64, compute: bool) -> Option<Stage> {
+    if let Some(s) = shaders().lock().unwrap().stages.get(&(code, control)) {
+        return s.clone();
+    }
+    let result = (|| {
+        let ctl =
+            c.k.mem
+                .read_vec(control, shader::CONTROL_SIZE)
+                .map_err(|e| format!("control section at 0x{control:x}: 0x{e:x}"))?;
+        let len = u32::from_le_bytes(ctl[0x704..0x708].try_into().unwrap()) as usize;
+        let bytes = c.k.mem.read_vec(code, len).map_err(|e| format!("code at 0x{code:x}: 0x{e:x}"))?;
+        let p = Program::parse_as(&ctl, &bytes, compute.then_some(ShaderStage::Compute))?;
+        let t = shaders().lock().unwrap().translator.translate(&p)?;
+        let key: Arc<str> = p.key().into();
+        Ok::<_, String>(Stage {
+            program: Arc::new(p),
+            spirv: t,
+            key,
+        })
+    })();
+    let s = match result {
+        // Translating in the background: asked again on the next bind.
+        Err(e) if e == crate::vk::shader::PENDING => return None,
+        Ok(s) => {
+            for n in &s.spirv.notes {
+                let n = n.clone();
+                let k = s.key.clone();
+                report(c, &format!("shader-note:{n}"), || format!("[nvn] shader {k}: {n}"));
+            }
+            Some(s)
+        }
+        Err(e) => {
+            c.k.log_line(format!("[nvn] shader at 0x{code:x}: {e}"));
+            None
+        }
+    };
+    shaders().lock().unwrap().stages.insert((code, control), s.clone());
+    s
+}
+
+fn u32_at(d: &[u8], o: usize) -> u32 {
+    d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0)
+}
+fn u64_at(d: &[u8], o: usize) -> u64 {
+    d.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(0)
+}
+fn f32_at(d: &[u8], o: usize) -> f32 {
+    f32::from_bits(u32_at(d, o))
+}
+
+/// What to copy when a draw-state command is recorded (None: not one).
+pub fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Option<Vec<u8>> {
+    let read = |a: u64, n: usize| if a == 0 { vec![0u8; n] } else { c.read_vec(a, n) };
+    let n = |i: usize| (c.arg(i) as usize).min(64);
+    Some(match name {
+        "nvnCommandBufferBindProgram" => read(c.arg(1), PROGRAM_CAPTURE),
+        "nvnCommandBufferBindVertexAttribState" => read(c.arg(2), 4 * n(1)),
+        "nvnCommandBufferBindVertexStreamState" => read(c.arg(2), 8 * n(1)),
+        "nvnCommandBufferBindVertexBuffers" => read(c.arg(3), 16 * n(2)),
+        "nvnCommandBufferBindUniformBuffers" | "nvnCommandBufferBindStorageBuffers" => read(c.arg(4), 16 * n(3)),
+        "nvnCommandBufferBindTextures" | "nvnCommandBufferBindImages" => read(c.arg(4), 8 * n(3)),
+        "nvnCommandBufferBindBlendState" | "nvnCommandBufferBindDepthStencilState" => read(c.arg(1), 8),
+        "nvnCommandBufferBindChannelMaskState" | "nvnCommandBufferBindColorState" | "nvnCommandBufferBindPolygonState" => read(c.arg(1), 4),
+        "nvnCommandBufferSetBlendColor" => read(c.arg(1), 16),
+        "nvnCommandBufferSetDepthRanges" => read(c.arg(3), 8 * n(2)),
+        // Set{Texture,Sampler}Pool(cmd, pool): {memory pool, offset, count} -> {base, count}
+        "nvnCommandBufferSetTexturePool" | "nvnCommandBufferSetSamplerPool" => {
+            let p = c.arg(1);
+            if p == 0 {
+                vec![0; 16]
+            } else {
+                let base = c.r64(c.r64(p) + mp::MEM) + c.r64(p + 8);
+                [base.to_le_bytes(), c.r64(p + 0x10).to_le_bytes()].concat()
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// Executes a draw-state op or a draw; false when `op` is not one.
+pub fn execute(c: &mut Exec, op: &Op, g: Option<&mut Backend>) -> bool {
+    if crate::env_flag!("SWRC_NODRAW") {
+        return false;
+    }
+    let d = &op.data;
+    let x = op.x;
+    let mut s = state().lock().unwrap();
+    match op.kind {
+        // BindProgram(cmd, program, stage bits)
+        K::BindProgram => {
+            let n = u32_at(d, 4).min(6) as usize;
+            drop(s);
+            if crate::env_flag!("SWRC_PROGLOG") {
+                let entries: Vec<(u64, u64)> = (0..6)
+                    .map(|i| (u64_at(d, prog::STAGES as usize + 16 * i), u64_at(d, prog::STAGES as usize + 16 * i + 8)))
+                    .collect();
+                eprintln!("[program] count {n} stage bits {:x} entries {entries:x?}", x[2]);
+            }
+            let mut stages = Vec::new();
+            for i in 0..n {
+                let o = prog::STAGES as usize + 16 * i;
+                let (code, control) = (u64_at(d, o), u64_at(d, o + 8));
+                if code != 0
+                    && control != 0
+                    && let Some(st) = stage(c, code, control, x[2] as u32 == 1 << nvn_stage(ShaderStage::Compute))
+                {
+                    stages.push(st);
+                }
+            }
+            // Only the stages in the stage bits change (NVN_SHADER_STAGE_*_BIT:
+            // vertex 1, fragment 2, geometry 4, tess control 8, tess eval 16,
+            // compute 32): titles bind vertex and fragment programs separately.
+            let bits = x[2] as u32;
+            let bit = |s: ShaderStage| 1u32 << nvn_stage(s);
+            // A compute-only bind that gave no compute stage (once per program).
+            if bits == bit(ShaderStage::Compute) && !stages.iter().any(|s| s.program.stage == ShaderStage::Compute) {
+                let got: Vec<String> = stages.iter().map(|s| format!("{:?} {}", s.program.stage, s.key)).collect();
+                let entry = u64_at(d, prog::STAGES as usize);
+                report(c, &format!("compute-bind:{entry:x}"), || {
+                    format!("[nvn] compute program at 0x{entry:x} gave no compute stage: {got:?}")
+                });
+            }
+            let mut st = state().lock().unwrap();
+            if bits & bit(ShaderStage::Compute) != 0 {
+                st.compute = stages.iter().find(|s| s.program.stage == ShaderStage::Compute).cloned();
+            }
+            st.stages.retain(|s| bits & bit(s.program.stage) == 0);
+            st.stages.extend(
+                stages
+                    .into_iter()
+                    .filter(|s| s.program.stage != ShaderStage::Compute && bits & bit(s.program.stage) != 0),
+            );
+        }
+        K::BindVertexAttribState => s.attribs = d.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect(),
+        K::BindVertexStreamState => s.streams = d.as_chunks::<8>().0.iter().map(|b| (u32_at(b, 0), u32_at(b, 4))).collect(),
+        // BindVertexBuffer(cmd, index, address, size)
+        K::BindVertexBuffer => {
+            if let Some(v) = s.vertex_buffers.get_mut(x[1] as usize) {
+                *v = (x[2], x[3]);
+            }
+        }
+        K::BindVertexBuffers => {
+            for (i, r) in d.as_chunks::<16>().0.iter().enumerate() {
+                if let Some(v) = s.vertex_buffers.get_mut(x[1] as usize + i) {
+                    *v = (u64_at(r, 0), u64_at(r, 8));
+                }
+            }
+        }
+        // Bind{Uniform,Storage}Buffer(cmd, stage, index, address, size)
+        K::BindUniformBuffer | K::BindStorageBuffer => {
+            let list = if op.kind == K::BindUniformBuffer { &mut s.ubos } else { &mut s.ssbos };
+            if let Some(b) = list.get_mut(x[1] as usize).and_then(|l| l.get_mut(x[2] as usize)) {
+                *b = (x[3], x[4]);
+            }
+        }
+        K::BindUniformBuffers | K::BindStorageBuffers => {
+            let list = if op.kind == K::BindUniformBuffers { &mut s.ubos } else { &mut s.ssbos };
+            for (i, r) in d.as_chunks::<16>().0.iter().enumerate() {
+                if let Some(b) = list.get_mut(x[1] as usize).and_then(|l| l.get_mut(x[2] as usize + i)) {
+                    *b = (u64_at(r, 0), u64_at(r, 8));
+                }
+            }
+        }
+        // BindTexture(cmd, stage, index, handle)
+        K::BindTexture => {
+            if let Some(t) = s.textures.get_mut(x[1] as usize).and_then(|l| l.get_mut(x[2] as usize)) {
+                *t = x[3];
+            }
+        }
+        K::BindTextures => {
+            for (i, h) in d.as_chunks::<8>().0.iter().enumerate() {
+                if let Some(t) = s.textures.get_mut(x[1] as usize).and_then(|l| l.get_mut(x[2] as usize + i)) {
+                    *t = u64::from_le_bytes(*h);
+                }
+            }
+        }
+        K::SetTexturePool => s.texture_pool = (u64_at(d, 0), u64_at(d, 8)),
+        K::SetSamplerPool => s.sampler_pool = (u64_at(d, 0), u64_at(d, 8)),
+        K::BindBlendState => {
+            let v = u64_at(d, 0);
+            s.blend[(v & 7) as usize] = v;
+        }
+        K::BindColorState => s.color = u32_at(d, 0),
+        K::BindChannelMaskState => s.channel_mask = u32_at(d, 0),
+        K::BindDepthStencilState => s.depth_stencil = u64_at(d, 0),
+        K::BindPolygonState => s.polygon = u32_at(d, 0),
+        K::SetBlendColor => s.blend_color = std::array::from_fn(|i| f32_at(d, 4 * i)),
+        // SetViewport(cmd, x, y, w, h) / SetViewports(cmd, first, count, values)
+        // SetViewport(cmd, int x, int y, int w, int h): integers (Animal
+        // Crossing's call sites; reading the float registers gave every draw
+        // a 0x0 viewport). The float registers only if the integers are all 0.
+        K::SetViewport => {
+            let ints = [x[1] as i32, x[2] as i32, x[3] as i32, x[4] as i32];
+            s.viewport = Some(if ints[2] > 0 && ints[3] > 0 || op.f[2] <= 0.0 {
+                ints.map(|v| v as f32)
+            } else {
+                [op.f[0], op.f[1], op.f[2], op.f[3]]
+            });
+        }
+        K::SetViewports => {
+            if x[1] == 0 && x[2] > 0 {
+                s.viewport = Some(std::array::from_fn(|i| f32_at(d, 4 * i)));
+            }
+        }
+        K::SetDepthRange => s.depth_range = (op.f[0], op.f[1]),
+        K::SetDepthRanges => {
+            if x[1] == 0 && x[2] > 0 {
+                s.depth_range = (f32_at(d, 0), f32_at(d, 4));
+            }
+        }
+        // SetPolygonOffsetClamp(cmd, factor, units, clamp)
+        K::SetPolygonOffsetClamp => s.polygon_offset = (op.f[0], op.f[1], op.f[2]),
+        // SetDepthBounds(cmd, enable, min, max)
+        K::SetDepthBounds => s.depth_bounds = (x[1] & 0xFF != 0).then_some((op.f[0], op.f[1])),
+        // SetStencil{Ref,ValueMask,Mask}(cmd, faces, value)
+        K::SetStencilRef | K::SetStencilValueMask | K::SetStencilMask => {
+            for (f, e) in s.stencil.iter_mut().enumerate() {
+                if x[1] & (1 << f) != 0 {
+                    let v = x[2] as u32 & 0xFF;
+                    match op.kind {
+                        K::SetStencilRef => e.0 = v,
+                        K::SetStencilValueMask => e.1 = v,
+                        _ => e.2 = v,
+                    }
+                }
+            }
+        }
+        K::SetPrimitiveRestart => s.primitive_restart = x[1] & 0xFF != 0,
+        K::SetRasterizerDiscard => s.rasterizer_discard = x[1] & 0xFF != 0,
+        K::SetDepthClamp => s.depth_clamp = x[1] & 0xFF != 0,
+        K::SetPatchSize => s.patch_size = x[1] as u32,
+        // Accepted, not modelled yet.
+        K::BindMultisampleState
+        | K::SetLineWidth
+        | K::SetPointSize
+        | K::SetSampleMask
+        | K::SetConservativeRasterEnable
+        | K::SetShaderScratchMemory
+        | K::SetAlphaRef => {}
+        // DispatchCompute(cmd, groups x, y, z)
+        K::DispatchCompute => {
+            // GPU execution runs on one thread: the state is borrowed, not copied.
+            let st = &*s;
+            let groups = [x[1] as u32, x[2] as u32, x[3] as u32];
+            if let Some(g) = g
+                && groups.iter().all(|n| *n > 0)
+                && !crate::env_flag!("SWRC_NOCOMPUTE")
+                && let Err(e) = dispatch(c, g, st, groups)
+            {
+                report(c, &format!("dispatch:{e}"), || format!("[nvn] compute dispatch skipped: {e}"));
+            }
+        }
+        // DrawArrays(cmd, mode, first, count)
+        K::DrawArrays => {
+            // GPU execution runs on one thread: the state is borrowed, not copied.
+            let st = &*s;
+            draw(c, g, st, x[1] as u32, None, x[3] as u32, x[2] as u32, 0, 1, 0);
+        }
+        // DrawArraysInstanced(cmd, mode, first, count, base instance, instances)
+        K::DrawArraysInstanced => {
+            // GPU execution runs on one thread: the state is borrowed, not copied.
+            let st = &*s;
+            draw(c, g, st, x[1] as u32, None, x[3] as u32, x[2] as u32, 0, x[5] as u32, x[4] as u32);
+        }
+        // DrawElements(cmd, mode, type, count, address) / ...BaseVertex(..., base vertex)
+        K::DrawElements | K::DrawElementsBaseVertex => {
+            let base = if op.name.ends_with("BaseVertex") { x[5] as i32 } else { 0 };
+            // GPU execution runs on one thread: the state is borrowed, not copied.
+            let st = &*s;
+            draw(c, g, st, x[1] as u32, Some((x[4], x[2] as u32)), x[3] as u32, 0, base, 1, 0);
+        }
+        // DrawElementsInstanced(cmd, mode, type, count, address, base vertex, base instance, instances)
+        K::DrawElementsInstanced => {
+            // GPU execution runs on one thread: the state is borrowed, not copied.
+            let st = &*s;
+            draw(
+                c,
+                g,
+                st,
+                x[1] as u32,
+                Some((x[4], x[2] as u32)),
+                x[3] as u32,
+                0,
+                x[5] as i32,
+                x[7] as u32,
+                x[6] as u32,
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The Vulkan vertex format of an NVN vertex format, and whether the
+/// shader sees it as an integer.
+fn vertex_format(f: u32) -> Option<(vk::Format, bool)> {
+    use vk::Format as F;
+    let scaled = match f {
+        0x51 => F::R8_USCALED,
+        0x52 => F::R8_SSCALED,
+        0x53 => F::R16_USCALED,
+        0x54 => F::R16_SSCALED,
+        0x55 => F::R32_UINT,
+        0x56 => F::R32_SINT,
+        0x57 => F::R8G8_USCALED,
+        0x58 => F::R8G8_SSCALED,
+        0x59 => F::R16G16_USCALED,
+        0x5A => F::R16G16_SSCALED,
+        0x5B => F::R32G32_UINT,
+        0x5C => F::R32G32_SINT,
+        0x5D => F::R8G8B8_USCALED,
+        0x5E => F::R8G8B8_SSCALED,
+        0x5F => F::R16G16B16_USCALED,
+        0x60 => F::R16G16B16_SSCALED,
+        0x61 => F::R32G32B32_UINT,
+        0x62 => F::R32G32B32_SINT,
+        0x63 => F::R8G8B8A8_USCALED,
+        0x64 => F::R8G8B8A8_SSCALED,
+        0x65 => F::R16G16B16A16_USCALED,
+        0x66 => F::R16G16B16A16_SSCALED,
+        0x67 => F::R32G32B32A32_UINT,
+        0x68 => F::R32G32B32A32_SINT,
+        0x69 => F::A2B10G10R10_SNORM_PACK32,
+        0x6A => F::A2B10G10R10_SINT_PACK32,
+        0x6B => F::A2B10G10R10_USCALED_PACK32,
+        0x6C => F::A2B10G10R10_SSCALED_PACK32,
+        0x19 => F::R8G8B8_UNORM,
+        0x1A => F::R8G8B8_SNORM,
+        0x1B => F::R8G8B8_UINT,
+        0x1C => F::R8G8B8_SINT,
+        0x1D => F::R16G16B16_SFLOAT,
+        0x1E => F::R16G16B16_UNORM,
+        0x1F => F::R16G16B16_SNORM,
+        0x20 => F::R16G16B16_UINT,
+        0x21 => F::R16G16B16_SINT,
+        0x22 => F::R32G32B32_SFLOAT,
+        0x23 => F::R32G32B32_UINT,
+        0x24 => F::R32G32B32_SINT,
+        _ => {
+            let (vf, _) = crate::vk::target::vk_format(f)?;
+            let int = matches!(
+                f,
+                0x03 | 0x04 | 0x08 | 0x09 | 0x0B | 0x0C | 0x0F | 0x10 | 0x14 | 0x15 | 0x17 | 0x18 | 0x27 | 0x28 | 0x2C | 0x2D | 0x2F | 0x30 | 0x3E
+            );
+            return Some((vf, int));
+        }
+    };
+    let int = matches!(f, 0x1B | 0x1C | 0x20 | 0x21 | 0x23 | 0x24 | 0x6A);
+    Some((scaled, int))
+}
+
+fn topology(mode: u32) -> Option<(vk::PrimitiveTopology, u32)> {
+    use vk::PrimitiveTopology as T;
+    Some(match mode {
+        0 => (T::POINT_LIST, 0),
+        1 => (T::LINE_LIST, 1),
+        2 | 3 => (T::LINE_STRIP, 1),
+        4 | 7 => (T::TRIANGLE_LIST, 2),
+        5 | 8 => (T::TRIANGLE_STRIP, 2),
+        6 | 9 => (T::TRIANGLE_FAN, 2),
+        10 => (T::LINE_LIST_WITH_ADJACENCY, 1),
+        11 => (T::LINE_STRIP_WITH_ADJACENCY, 1),
+        12 => (T::TRIANGLE_LIST_WITH_ADJACENCY, 2),
+        13 => (T::TRIANGLE_STRIP_WITH_ADJACENCY, 2),
+        14 => (T::PATCH_LIST, 3),
+        _ => return None,
+    })
+}
+
+fn bits(v: u64, lo: u32, w: u32) -> u32 {
+    ((v >> lo) & ((1 << w) - 1)) as u32
+}
+
+fn compare(f: u32) -> vk::CompareOp {
+    vk::CompareOp::from_raw(f.clamp(1, 8) as i32 - 1)
+}
+
+fn stencil_op(o: u32) -> vk::StencilOp {
+    vk::StencilOp::from_raw(o.clamp(1, 8) as i32 - 1)
+}
+
+/// The surface and sampler a texture handle selects.
+fn texture(c: &Exec, st: &DrawState, handle: u64) -> Option<(Surface, [u8; 32], u32, u16)> {
+    let (tex, smp) = (handle & 0xF_FFFF, (handle >> 20) & 0xFFF);
+    let (tpool, tcount) = st.texture_pool;
+    let (spool, _) = st.sampler_pool;
+    if tpool == 0 || (tcount != 0 && tex >= tcount) {
+        return None;
+    }
+    let mut d = [0u8; 32];
+    c.k.mem.read(tpool + tex * 32, &mut d).ok()?;
+    let addr = u64_at(&d, tdesc::ADDR as usize);
+    if addr == 0 {
+        return None;
+    }
+    let format = u32::from(u16::from_le_bytes([d[tdesc::FORMAT as usize], d[tdesc::FORMAT as usize + 1]]));
+    let flags = u16::from_le_bytes([d[tdesc::LINEAR as usize], d[tdesc::LINEAR as usize + 1]]);
+    let linear = flags & 1 != 0;
+    let swizzle = flags >> 4;
+    // STRIDE: the linear pitch, or the layer size / 512 (block linear).
+    let stride_field = u32_at(&d, tdesc::STRIDE as usize);
+    let surface = Surface::texture(
+        addr,
+        u32_at(&d, tdesc::WIDTH as usize),
+        u32_at(&d, tdesc::HEIGHT as usize),
+        format,
+        d[tdesc::TILE_H as usize] as u32,
+        if linear { stride_field } else { 0 },
+        d[tdesc::TARGET as usize] as u32,
+        d[tdesc::LEVELS as usize] as u32,
+        u32_at(&d, tdesc::DEPTH as usize),
+        if linear { 0 } else { stride_field as u64 * 512 },
+    );
+    let mut sampler = [0u8; 32];
+    if spool != 0 && c.k.mem.read(spool + smp * 32, &mut sampler).is_err() {
+        sampler = [0u8; 32];
+    }
+    Some((surface, sampler, d[tdesc::TARGET as usize] as u32, swizzle))
+}
+
+/// Ryujinx's support buffer: render scales of 1 and the viewport size.
+/// Ryujinx's support buffer: the viewport (in guest pixels) and the
+/// render scales: `scales[0]` the bound targets' (fragment coordinates are
+/// divided by it), then one per texture of the stage, in the order of its
+/// texture bindings (texel fetches are multiplied by them; negative in
+/// fragment shaders for a texture at the targets' scale).
+fn support_buffer(w: f32, h: f32, scales: &[f32]) -> Vec<u8> {
+    let mut b = vec![0u8; 0x570];
+    let put = |b: &mut [u8], o: usize, v: f32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    put(&mut b, 0x90, 2.0 / w.max(1.0));
+    put(&mut b, 0x94, 2.0 / h.max(1.0));
+    put(&mut b, 0xA0, w);
+    put(&mut b, 0xA4, h);
+    put(&mut b, 0xA8, 1.0);
+    for i in 0..73 {
+        put(&mut b, 0xC0 + 16 * i, scales.get(i).copied().unwrap_or(1.0));
+    }
+    b
+}
+
+/// The render scales of a stage's support buffer (see `support_buffer`).
+fn stage_scales(g: &Backend, p: &crate::vk::pipeline::Pipeline, stage: ShaderStage, resources: &[Vec<Res>], target: f32) -> Vec<f32> {
+    let mut out = vec![target];
+    for (b, r) in p.bindings.iter().zip(resources) {
+        if b.stage != stage || !matches!(b.kind, Kind::Texture { .. }) {
+            continue;
+        }
+        let scale = match r.first() {
+            Some(Res::Texture { surface, .. }) if b.count == 1 => g
+                .get(surface.addr)
+                .filter(|i| i.surface == *surface || i.surface.same_texels(surface))
+                .map_or(1.0, |i| i.scale),
+            _ => 1.0,
+        };
+        out.push(if scale != 1.0 && stage == ShaderStage::Fragment && (scale - target).abs() < 1e-3 {
+            -scale
+        } else {
+            scale
+        });
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw(
+    c: &mut Exec,
+    g: Option<&mut Backend>,
+    st: &DrawState,
+    mode: u32,
+    index: Option<(u64, u32)>,
+    count: u32,
+    first: u32,
+    base_vertex: i32,
+    instances: u32,
+    base_instance: u32,
+) {
+    // SWRC_DRAWLOG_SIZE=WxH: every draw into targets of that size, any frame.
+    let by_size = drawlog_size().is_some_and(|v| {
+        g.as_ref()
+            .and_then(|g| g.target_extent())
+            .is_some_and(|e| v == format!("{}x{}", e.width, e.height))
+    });
+    if by_size || drawlog_now() {
+        eprintln!(
+            "[drawcall] frame {} mode {mode} count {count} first {first} inst {instances} idx {index:?} gpu {} extent {:?} stages {:?}",
+            super::cmd::PRESENTS.load(Ordering::Relaxed),
+            g.is_some(),
+            g.as_ref().and_then(|g| g.target_extent()),
+            st.stages.iter().map(|s| (s.program.stage, s.key.clone())).collect::<Vec<_>>()
+        );
+    }
+    let Some(g) = g else { return };
+    if count == 0 || instances == 0 {
+        return;
+    }
+    if let Err(e) = draw_on(c, g, st, mode, index, count, first, base_vertex, instances, base_instance)
+        && e != crate::vk::shader::PENDING
+        && e != crate::vk::pipeline::PENDING
+    {
+        report(c, &format!("draw:{e}"), || format!("[nvn] draw skipped: {e}"));
+    }
+}
+
+type C2Cache = Vec<(Vec<u64>, Arc<[u8]>)>;
+type SupportCache = Vec<(u32, u32, Vec<u32>, Arc<[u8]>)>;
+
+/// The frame SWRC_DRAWLOG (or the live script's DRAWLOG line) logs.
+fn drawlog_frame() -> Option<u64> {
+    let live = crate::input::LIVE_DRAWLOG.load(Ordering::Relaxed);
+    if live != 0 {
+        return Some(live);
+    }
+    static AT: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| crate::envs::var("SWRC_DRAWLOG").and_then(|v| v.parse::<u64>().ok()));
+    *AT
+}
+
+/// Whether draws are being logged now: the SWRC_DRAWLOG frame, or the
+/// SWRC_DRAWLOG_SPAN frames from it (the frame counter is the guest's, and
+/// a frame's scene may be replayed under a neighbouring count).
+pub(super) fn drawlog_now() -> bool {
+    static SPAN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let span = *SPAN.get_or_init(|| crate::envs::var("SWRC_DRAWLOG_SPAN").and_then(|v| v.parse().ok()).unwrap_or(1));
+    let now = super::cmd::PRESENTS.load(Ordering::Relaxed) + 1;
+    drawlog_frame().is_some_and(|f| now >= f && now < f + span.max(1))
+}
+
+thread_local! {
+    /// Recent c2 blocks (texture handles) and support buffers: a draw with the
+    /// same textures or the same target binds the same allocation, which the
+    /// backend uploads once per slot (vk::draw::Resources::shared_upload).
+    static C2: std::cell::RefCell<C2Cache> = const { std::cell::RefCell::new(Vec::new()) };
+    static SUPPORT: std::cell::RefCell<SupportCache> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn cached_c2(textures: &[u64]) -> Arc<[u8]> {
+    C2.with_borrow_mut(|cache| {
+        if let Some((_, b)) = cache.iter().find(|(t, _)| t.as_slice() == textures) {
+            return b.clone();
+        }
+        let mut c2 = vec![0u8; 0x800];
+        for (i, t) in textures.iter().enumerate() {
+            c2[0x20 + 8 * i..0x28 + 8 * i].copy_from_slice(&t.to_le_bytes());
+        }
+        let b: Arc<[u8]> = c2.into();
+        if cache.len() >= 16 {
+            cache.remove(0);
+        }
+        cache.push((textures.to_vec(), b.clone()));
+        b
+    })
+}
+
+fn cached_support(w: f32, h: f32, scales: &[f32]) -> Arc<[u8]> {
+    let key: Vec<u32> = scales.iter().map(|s| s.to_bits()).collect();
+    SUPPORT.with_borrow_mut(|cache| {
+        if let Some((.., b)) = cache.iter().find(|(cw, ch, k, _)| *cw == w.to_bits() && *ch == h.to_bits() && *k == key) {
+            return b.clone();
+        }
+        let b: Arc<[u8]> = support_buffer(w, h, scales).into();
+        if cache.len() >= 16 {
+            cache.remove(0);
+        }
+        cache.push((w.to_bits(), h.to_bits(), key, b.clone()));
+        b
+    })
+}
+
+/// What a draw's bound state resolves to: the pipeline, the stages (with
+/// variants for integer inputs/outputs) and the vertex streams in use.
+pub struct Prepared {
+    /// None when skipped.
+    pipeline: Option<Arc<pipeline::Pipeline>>,
+    order: Vec<Stage>,
+    streams: Vec<(u32, bool)>,
+    key: Key,
+    /// SWRC_SKIP matched.
+    skip: bool,
+}
+
+/// FNV-1a over u64 words: the state signatures are short and hashed per draw.
+#[derive(Default)]
+struct WordHasher(u64);
+impl std::hash::Hasher for WordHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ *b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0 ^ v).wrapping_mul(0x100_0000_01b3).rotate_left(29);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+}
+type WordMap<V> = HashMap<Vec<u64>, V, std::hash::BuildHasherDefault<WordHasher>>;
+
+/// Everything `prepare` reads, as numbers: stage identities (their cached
+/// translations never move), vertex layout, target formats, blend state.
+fn signature(st: &DrawState, class: u32, colors: &[vk::Format], depth: vk::Format, stencil: vk::Format) -> Vec<u64> {
+    let mut v = Vec::with_capacity(48);
+    v.push(class as u64);
+    v.push(super::DEPTH_ZERO_TO_ONE.load(Ordering::Relaxed) as u64);
+    for s in &st.stages {
+        v.push(Arc::as_ptr(&s.program) as usize as u64);
+        v.push(Arc::as_ptr(&s.spirv) as usize as u64);
+    }
+    v.push(u64::MAX);
+    v.extend(st.attribs.iter().map(|a| *a as u64));
+    v.push(u64::MAX);
+    v.push(
+        st.streams
+            .iter()
+            .enumerate()
+            .fold(0u64, |m, (i, (_, div))| m | (((*div > 0) as u64) << (i & 63))),
+    );
+    v.extend(colors.iter().map(|f| f.as_raw() as u64));
+    v.push(depth.as_raw() as u64);
+    v.push(stencil.as_raw() as u64);
+    v.extend(st.blend.iter().copied());
+    v.push(st.color as u64 | (st.channel_mask as u64) << 32);
+    v.push(st.polygon as u64 | (st.patch_size as u64) << 32 | (st.depth_clamp as u64) << 63);
+    v
+}
+
+/// The pipeline and stages for the bound state, memoized by signature
+/// (building the key, variant lookups and the pipeline lookup by strings
+/// took a third of the GPU thread's time).
+#[allow(clippy::too_many_arguments)]
+fn prepared(
+    c: &mut Exec,
+    g: &mut Backend,
+    st: &DrawState,
+    class: u32,
+    colors: &[Option<u64>],
+    color_formats: Vec<vk::Format>,
+    depth_format: vk::Format,
+    stencil_format: vk::Format,
+) -> Result<Arc<Prepared>, String> {
+    static CACHE: OnceLock<Mutex<WordMap<Arc<Prepared>>>> = OnceLock::new();
+    thread_local! {
+        /// The last signature and its result: runs of draws share one.
+        static LAST: std::cell::RefCell<(Vec<u64>, Option<Arc<Prepared>>)> = const { std::cell::RefCell::new((Vec::new(), None)) };
+    }
+    let cache = CACHE.get_or_init(|| Mutex::new(WordMap::default()));
+    let sig = signature(st, class, &color_formats, depth_format, stencil_format);
+    if let Some(p) = LAST.with_borrow(|(s, p)| if *s == sig { p.clone() } else { None }) {
+        return Ok(p);
+    }
+    let hit = cache.lock().unwrap().get(&sig).cloned();
+    let p = match hit {
+        Some(p) => p,
+        None => {
+            let p = prepare(c, g, st, class, colors, color_formats, depth_format, stencil_format)?;
+            cache.lock().unwrap().insert(sig.clone(), p.clone());
+            p
+        }
+    };
+    LAST.with_borrow_mut(|l| *l = (sig, Some(p.clone())));
+    Ok(p)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare(
+    c: &mut Exec,
+    g: &mut Backend,
+    st: &DrawState,
+    class: u32,
+    colors: &[Option<u64>],
+    color_formats: Vec<vk::Format>,
+    depth_format: vk::Format,
+    stencil_format: vk::Format,
+) -> Result<Arc<Prepared>, String> {
+    let mut attribs = Vec::new();
+    let mut attr_types = serde_json::Map::new();
+    let mut used_streams: Vec<u32> = Vec::new();
+    for (loc, a) in st.attribs.iter().enumerate() {
+        let (f, offset, stream) = (bits(*a as u64, 0, 8), bits(*a as u64, 8, 19), bits(*a as u64, 27, 5));
+        if f == 0 {
+            continue;
+        }
+        let (format, int) = vertex_format(f).ok_or_else(|| format!("vertex format 0x{f:x} is unknown"))?;
+        if int {
+            let signed = matches!(
+                format,
+                vk::Format::R8_SINT
+                    | vk::Format::R8G8_SINT
+                    | vk::Format::R8G8B8_SINT
+                    | vk::Format::R8G8B8A8_SINT
+                    | vk::Format::R16_SINT
+                    | vk::Format::R16G16_SINT
+                    | vk::Format::R16G16B16_SINT
+                    | vk::Format::R16G16B16A16_SINT
+                    | vk::Format::R32_SINT
+                    | vk::Format::R32G32_SINT
+                    | vk::Format::R32G32B32_SINT
+                    | vk::Format::R32G32B32A32_SINT
+                    | vk::Format::A2B10G10R10_SINT_PACK32
+            );
+            attr_types.insert(loc.to_string(), serde_json::Value::from(if signed { "sint" } else { "uint" }));
+        }
+        attribs.push(Attrib {
+            location: loc as u32,
+            stream,
+            format,
+            offset,
+        });
+        if !used_streams.contains(&stream) {
+            used_streams.push(stream);
+        }
+    }
+    used_streams.sort();
+    let streams: Vec<(u32, bool)> = used_streams
+        .iter()
+        .map(|s| (*s, st.streams.get(*s as usize).is_some_and(|(_, div)| *div > 0)))
+        .collect();
+    let cmask = st.channel_mask;
+    let blends: Vec<Blend> = (0..colors.len())
+        .map(|i| {
+            let b = st.blend[i.min(7)];
+            Blend {
+                enable: st.color >> i & 1 != 0,
+                src_rgb: bits(b, 3, 7),
+                dst_rgb: bits(b, 10, 7),
+                src_a: bits(b, 17, 7),
+                dst_a: bits(b, 24, 7),
+                op_rgb: bits(b, 31, 3),
+                op_a: bits(b, 34, 3),
+                mask: (cmask >> (4 * i)) & 0xF,
+            }
+        })
+        .collect();
+    let logic = bits(st.color as u64, 8, 4);
+    let poly = st.polygon as u64;
+    let polygon_mode = match bits(poly, 3, 2) {
+        0 => vk::PolygonMode::POINT,
+        1 => vk::PolygonMode::LINE,
+        _ => vk::PolygonMode::FILL,
+    };
+    let depth_minus_one = !super::DEPTH_ZERO_TO_ONE.load(Ordering::Relaxed);
+    let mut order = st.stages.clone();
+    order.sort_by_key(|s| pipeline::stage_index(s.program.stage));
+    // Integer vertex inputs and integer colour targets change the shaders.
+    let fout: serde_json::Map<String, serde_json::Value> = key_colors_int(&color_formats);
+    for s in order.iter_mut() {
+        let extra = match s.program.stage {
+            ShaderStage::Vertex if !attr_types.is_empty() => serde_json::Map::from_iter([("attr".to_string(), serde_json::Value::Object(attr_types.clone()))]),
+            ShaderStage::Fragment if !fout.is_empty() => serde_json::Map::from_iter([("fout".to_string(), serde_json::Value::Object(fout.clone()))]),
+            _ => continue,
+        };
+        match variant(c, s, extra) {
+            Some(v) => *s = v,
+            None if VARIANT_PENDING.with(|p| p.replace(false)) => return Err(crate::vk::shader::PENDING.into()),
+            None => return Err(format!("{} could not be translated for its bound state", s.key)),
+        }
+    }
+    let key = Key {
+        stages: order.iter().map(|s| s.key.to_string()).collect(),
+        attribs,
+        streams: streams.clone(),
+        colors: color_formats,
+        depth: depth_format,
+        stencil: stencil_format,
+        blends,
+        logic_op: (logic != 3).then_some(logic),
+        polygon_mode: polygon_mode.as_raw(),
+        topology_class: class,
+        depth_clamp: st.depth_clamp,
+        depth_minus_one,
+        patch_points: st.patch_size,
+    };
+    // SWRC_SKIP=key,key: skip draws whose shaders match (debugging).
+    static SKIP: std::sync::LazyLock<Option<&'static str>> = std::sync::LazyLock::new(|| crate::envs::var("SWRC_SKIP"));
+    if let Some(list) = *SKIP
+        && list.split(',').any(|k| !k.is_empty() && key.stages.iter().any(|s| s.contains(k)))
+    {
+        return Ok(Arc::new(Prepared {
+            pipeline: None,
+            order: Vec::new(),
+            streams: Vec::new(),
+            key,
+            skip: true,
+        }));
+    }
+    let inputs: Vec<StageInput> = order
+        .iter()
+        .map(|s| StageInput {
+            stage: s.program.stage,
+            key: &s.key,
+            t: &s.spirv,
+        })
+        .collect();
+    let pipeline = {
+        let dev = &g.dev;
+        let cache = &mut g.res.pipelines;
+        cache.get(dev, &key, &inputs)?
+    };
+    Ok(Arc::new(Prepared {
+        pipeline: Some(pipeline),
+        order,
+        streams,
+        key,
+        skip: false,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_on(
+    c: &mut Exec,
+    g: &mut Backend,
+    st: &DrawState,
+    mode: u32,
+    index: Option<(u64, u32)>,
+    count: u32,
+    first: u32,
+    base_vertex: i32,
+    instances: u32,
+    base_instance: u32,
+) -> Result<(), String> {
+    if st.stages.is_empty() || !st.stages.iter().any(|s| s.program.stage == ShaderStage::Vertex) {
+        static SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SKIPS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            let bound: Vec<String> = st.stages.iter().map(|s| format!("{:?} {}", s.program.stage, s.key)).collect();
+            c.k.log_line(format!(
+                "[nvn] draw with no vertex program ({n} so far, frame {}): bound {bound:?}",
+                super::cmd::PRESENTS.load(Ordering::Relaxed)
+            ));
+        }
+        return Err("no vertex program bound".into());
+    }
+    let (topo, class) = topology(mode).ok_or_else(|| format!("draw mode {mode} is unknown"))?;
+    let Some(extent) = g.target_extent() else { return Ok(()) };
+    // The targets' size in guest pixels (they may be rendered larger).
+    let scale = g.target_scale();
+    let extent_px = extent;
+    let extent = if scale == 1.0 {
+        extent
+    } else {
+        vk::Extent2D {
+            width: ((extent.width as f32 / scale).round() as u32).max(1),
+            height: ((extent.height as f32 / scale).round() as u32).max(1),
+        }
+    };
+    // Pipeline key.
+    let (colors, depth) = {
+        let (cs, d) = g.targets();
+        (cs.to_vec(), d)
+    };
+    let color_formats: Vec<vk::Format> = colors
+        .iter()
+        .map(|k| k.and_then(|k| g.get(k)).map(|i| i.format).unwrap_or(vk::Format::UNDEFINED))
+        .collect();
+    let (depth_format, stencil_format) = match depth.and_then(|k| g.get(k)) {
+        Some(i) => {
+            let a = i.aspect();
+            (
+                if a.contains(vk::ImageAspectFlags::DEPTH) {
+                    i.format
+                } else {
+                    vk::Format::UNDEFINED
+                },
+                if a.contains(vk::ImageAspectFlags::STENCIL) {
+                    i.format
+                } else {
+                    vk::Format::UNDEFINED
+                },
+            )
+        }
+        None => (vk::Format::UNDEFINED, vk::Format::UNDEFINED),
+    };
+    let poly = st.polygon as u64;
+    let polygon_mode = match bits(poly, 3, 2) {
+        0 => vk::PolygonMode::POINT,
+        1 => vk::PolygonMode::LINE,
+        _ => vk::PolygonMode::FILL,
+    };
+    let t0 = (*PHASES_ON).then(std::time::Instant::now);
+    let prep = prepared(c, g, st, class, &colors, color_formats, depth_format, stencil_format)?;
+    let t1 = (*PHASES_ON).then(std::time::Instant::now);
+    if prep.skip {
+        return Ok(());
+    }
+    let (Some(p), order, streams, key) = (&prep.pipeline, &prep.order, &prep.streams, &prep.key) else {
+        return Ok(());
+    };
+    // Resources, per binding.
+    let (w, h) = (extent.width as f32, extent.height as f32);
+    let mut resources = Vec::new();
+    let mut texlog: Vec<String> = Vec::new();
+    // The per-texture log lines are only built for SWRC_DRAWLOG frames.
+    let logging = drawlog_now();
+    for b in &p.bindings {
+        let stage = order.iter().find(|s| s.program.stage == b.stage).unwrap();
+        let ns = nvn_stage(b.stage);
+        let r: Vec<Res> = match b.kind {
+            // Filled in below, once the textures are known.
+            Kind::Support => vec![Res::Null],
+            Kind::Uniform(1) => vec![Res::Bytes(stage.program.c1.clone())],
+            Kind::Uniform(2) => vec![Res::Bytes(cached_c2(&st.textures[ns]))],
+            Kind::Uniform(bank) if bank >= 3 => {
+                let (addr, size) = st.ubos[ns].get(bank as usize - 3).copied().unwrap_or((0, 0));
+                vec![if addr != 0 { Res::Guest { addr, size } } else { Res::Null }]
+            }
+            Kind::Uniform(_) => vec![Res::Null],
+            Kind::Storage { slot, .. } => {
+                let (addr, size) = st.ssbos[ns].get(slot as usize).copied().unwrap_or((0, 0));
+                vec![if addr != 0 { Res::Guest { addr, size } } else { Res::Null }]
+            }
+            Kind::Texture { slot, .. } => (0..b.count)
+                .map(|j| {
+                    let handle = st.textures[ns].get((slot + j) as usize).copied().unwrap_or(0);
+                    match texture(c, st, handle) {
+                        Some((surface, sampler, target, swizzle)) if !logging => {
+                            let _ = target;
+                            Res::Texture { surface, sampler, swizzle }
+                        }
+                        Some((surface, sampler, target, swizzle)) => {
+                            let tex = handle & 0xF_FFFF;
+                            let raw = c.k.mem.read_vec(st.texture_pool.0 + tex * 32, 32).unwrap_or_default();
+                            texlog.push(format!(
+                                "slot{} h{handle:x} sp{:x} smp{:?} swz{swizzle:03x} ty{:x} tgt{target} fmt{:x} {}x{} depth{} levels{} base{} tile{} stride{} @{:x}",
+                                slot + j,
+                                st.sampler_pool.0,
+                                (
+                                    sampler[0],
+                                    sampler[4],
+                                    sampler[8],
+                                    sampler[12],
+                                    f32::from_le_bytes(sampler[20..24].try_into().unwrap()),
+                                    f32::from_le_bytes(sampler[24..28].try_into().unwrap()),
+                                    f32::from_le_bytes(sampler[28..32].try_into().unwrap()),
+                                    u32::from_le_bytes(sampler[16..20].try_into().unwrap()) >> 16,
+                                ),
+                                match b.kind {
+                                    Kind::Texture { ty, .. } => ty,
+                                    _ => 0,
+                                },
+                                surface.format,
+                                surface.width,
+                                surface.height,
+                                u32_at(&raw, tdesc::DEPTH as usize),
+                                raw.get(tdesc::LEVELS as usize).copied().unwrap_or(0),
+                                raw.get(tdesc::BASE_LEVEL as usize).copied().unwrap_or(0),
+                                surface.tile_h,
+                                surface.stride,
+                                surface.addr
+                            ));
+                            Res::Texture { surface, sampler, swizzle }
+                        }
+                        None => Res::Null,
+                    }
+                })
+                .collect(),
+            Kind::Image { .. } => vec![Res::Null],
+        };
+        resources.push(r);
+    }
+    for (i, b) in p.bindings.iter().enumerate() {
+        if matches!(b.kind, Kind::Support) {
+            let scales = stage_scales(g, p, b.stage, &resources, scale);
+            resources[i] = vec![Res::Bytes(cached_support(w, h, &scales))];
+        }
+    }
+    let t2 = (*PHASES_ON).then(std::time::Instant::now);
+    // Vertex buffers.
+    let vertex: Vec<(u32, u64, u64, u32)> = streams
+        .iter()
+        .map(|(s, _)| {
+            let (addr, size) = st.vertex_buffers.get(*s as usize).copied().unwrap_or((0, 0));
+            let stride = st.streams.get(*s as usize).map(|v| v.0).unwrap_or(0);
+            (*s, addr, size, stride)
+        })
+        .collect();
+    // Indices (quads become triangle lists; a line loop draws as a strip).
+    let index_type = |t: u32| match t {
+        0 => vk::IndexType::UINT8_EXT,
+        1 => vk::IndexType::UINT16,
+        _ => vk::IndexType::UINT32,
+    };
+    let (index, count) = if mode == 7 {
+        let src: Vec<u32> = match index {
+            Some((addr, t)) => {
+                let size = match t {
+                    0 => 1,
+                    1 => 2,
+                    _ => 4,
+                };
+                let raw = c.k.mem.read_vec(addr, count as usize * size).map_err(|e| format!("indices: 0x{e:x}"))?;
+                raw.chunks_exact(size).map(|b| b.iter().rev().fold(0u32, |a, x| a << 8 | *x as u32)).collect()
+            }
+            None => (first..first + count).collect(),
+        };
+        let mut out = Vec::with_capacity(src.len() / 4 * 6);
+        for q in src.as_chunks::<4>().0 {
+            out.extend_from_slice(&[q[0], q[1], q[2], q[0], q[2], q[3]]);
+        }
+        let n = out.len() as u32;
+        (Some(Index::Generated(out)), n)
+    } else {
+        (index.map(|(a, t)| Index::Guest(a, index_type(t))), count)
+    };
+    let ds = st.depth_stencil;
+    let upper_left = !super::flip_y();
+    let [vx, vy, vw, vh] = st.viewport.unwrap_or([0.0, 0.0, w, h]);
+    // NVN's upper-left window origin (Animal Crossing) puts clip y = +1 in
+    // memory row 0; Vulkan puts clip y = -1 there. The viewport is flipped so
+    // images keep NVN's layout: otherwise every rendered image came out
+    // upside down, which a final full-screen copy hid but render-to-texture
+    // chains of odd length (a name tag) and face culling did not. The
+    // default lower-left origin already matches unflipped Vulkan.
+    let origin_upper_left = super::ORIGIN_UPPER_LEFT.load(Ordering::Relaxed);
+    let viewport = if upper_left && origin_upper_left {
+        vk::Viewport {
+            x: vx,
+            y: vy + vh,
+            width: vw,
+            height: -vh,
+            min_depth: st.depth_range.0,
+            max_depth: st.depth_range.1,
+        }
+    } else if upper_left {
+        vk::Viewport {
+            x: vx,
+            y: vy,
+            width: vw,
+            height: vh,
+            min_depth: st.depth_range.0,
+            max_depth: st.depth_range.1,
+        }
+    } else {
+        vk::Viewport {
+            x: vx,
+            y: h - vy,
+            width: vw,
+            height: -vh,
+            min_depth: st.depth_range.0,
+            max_depth: st.depth_range.1,
+        }
+    };
+    // In the targets' pixels.
+    let viewport = vk::Viewport {
+        x: viewport.x * scale,
+        y: viewport.y * scale,
+        width: viewport.width * scale,
+        height: viewport.height * scale,
+        ..viewport
+    };
+    let sc = super::cmd::scissor_rect(Some(extent)).scaled(scale);
+    let scissor = sc.clip(extent_px.width, extent_px.height).unwrap_or_default();
+    let cull = vk::CullModeFlags::from_raw(bits(poly, 0, 2));
+    // NVN: front face 0 = clockwise, 1 = counter-clockwise.
+    // NVN's front face is in window coordinates with y up (lower-left
+    // origin); Vulkan's framebuffer y points down over the same memory rows,
+    // so the winding reads mirrored unless the viewport is flipped.
+    let ccw = bits(poly, 2, 1) == 1;
+    let mirrored = !super::flip_y() && !super::ORIGIN_UPPER_LEFT.load(Ordering::Relaxed);
+    let ccw = if mirrored ^ crate::env_flag!("SWRC_FLIPFRONT") { !ccw } else { ccw };
+    let front = if ccw { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE };
+    let fill_offset = match polygon_mode {
+        vk::PolygonMode::POINT => bits(poly, 5, 1),
+        vk::PolygonMode::LINE => bits(poly, 6, 1),
+        _ => bits(poly, 7, 1),
+    } != 0;
+    let ops = |lo: u32| (stencil_op(bits(ds, lo, 4)), stencil_op(bits(ds, lo + 8, 4)), stencil_op(bits(ds, lo + 4, 4)));
+    let (f, b) = (ops(15), ops(27));
+    let dynamic = Dynamic {
+        viewport,
+        scissor,
+        cull: if crate::env_flag!("SWRC_NOCULL") { vk::CullModeFlags::NONE } else { cull },
+        front,
+        topology: topo,
+        depth_test: bits(ds, 0, 1) != 0 && !crate::env_flag!("SWRC_NODEPTH"),
+        depth_write: bits(ds, 1, 1) != 0,
+        depth_op: compare(bits(ds, 2, 4)),
+        depth_bounds: st.depth_bounds,
+        stencil_test: bits(ds, 6, 1) != 0,
+        stencil_ops: [(f.0, f.1, f.2, compare(bits(ds, 7, 4))), (b.0, b.1, b.2, compare(bits(ds, 11, 4)))],
+        stencil_values: st.stencil,
+        depth_bias: fill_offset.then_some(st.polygon_offset).map(|(factor, units, clamp)| (units, factor, clamp)),
+        blend_constants: st.blend_color,
+        primitive_restart: st.primitive_restart,
+        rasterizer_discard: st.rasterizer_discard,
+    };
+    let by_size = drawlog_size().is_some_and(|v| v == format!("{}x{}", extent.width, extent.height));
+    if by_size {
+        // Each fragment uniform buffer's first 0x400 bytes, as words.
+        let ns = nvn_stage(ShaderStage::Fragment);
+        for (i, (addr, size)) in st.ubos[ns].iter().enumerate().filter(|(_, u)| u.0 != 0) {
+            let bytes = c.k.mem.read_vec(*addr, (*size).min(0x400) as usize).unwrap_or_default();
+            let words: Vec<String> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| {
+                    let v = u32::from_le_bytes(*w);
+                    let f = f32::from_bits(v);
+                    if v < 0x1000 { format!("{v}") } else { format!("{f:.4}") }
+                })
+                .collect();
+            eprintln!("[drawubo] fragment c{} @{addr:x}+{size:x}: {}", i + 3, words.join(" "));
+        }
+    }
+    if by_size || drawlog_now() {
+        let ubo: Vec<String> = st
+            .ubos
+            .iter()
+            .enumerate()
+            .flat_map(|(s, l)| {
+                l.iter()
+                    .enumerate()
+                    .filter(|(_, u)| u.0 != 0)
+                    .map(move |(i, u)| format!("s{s}c{}:{:x}+{:x}", i + 3, u.0, u.1))
+            })
+            .collect();
+        let first_floats = st.ubos[0][0];
+        let fl: Vec<String> = if first_floats.0 != 0 {
+            c.k.mem
+                .read_vec(first_floats.0, 64)
+                .unwrap_or_default()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| format!("{:.3}", f32::from_le_bytes(*b)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let vb0 = vertex.first().map(|v| {
+            c.k.mem
+                .read_vec(v.1, 12)
+                .unwrap_or_default()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| format!("{:.3}", f32::from_le_bytes(*b)))
+                .collect::<Vec<_>>()
+        });
+        eprintln!(
+            "[draw] poly {:x} tex {texlog:?} {} mode {mode} n {count} inst {instances} idx {:?} vp {:?} sc {:?} colors {:?} depth {:?} attribs {:?} vb {:?} vb0 {:?} ubos {:?} c3[0..16] {:?} ds 0x{:x}",
+            st.polygon,
+            key.stages.join("+"),
+            index.as_ref().map(|i| matches!(i, Index::Generated(_))),
+            viewport,
+            scissor,
+            key.colors,
+            key.depth,
+            key.attribs
+                .iter()
+                .map(|a| (a.location, a.stream, a.format.as_raw(), a.offset))
+                .collect::<Vec<_>>(),
+            vertex,
+            vb0,
+            ubo,
+            fl,
+            ds
+        );
+    }
+    let d = Draw {
+        pipeline: p.clone(),
+        resources,
+        vertex,
+        index,
+        count,
+        first,
+        base_vertex,
+        instances,
+        base_instance,
+        dynamic,
+    };
+    let mem = &c.k.mem;
+    let t3 = (*PHASES_ON).then(std::time::Instant::now);
+    let r = g.draw(mem, &d);
+    if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3) {
+        let ns = |a: std::time::Instant, b: std::time::Instant| (b - a).as_nanos() as u64;
+        for (slot, v) in DRAW_PHASES
+            .iter()
+            .zip([ns(t0, t1), ns(t1, t2), ns(t2, t3), ns(t3, std::time::Instant::now()), 1])
+        {
+            slot.fetch_add(v, Ordering::Relaxed);
+        }
+    }
+    r
+}
+
+/// SWRC_DRAWLOG_SIZE (looked up once: draws check it).
+fn drawlog_size() -> Option<&'static str> {
+    static V: std::sync::LazyLock<Option<&'static str>> = std::sync::LazyLock::new(|| crate::envs::var("SWRC_DRAWLOG_SIZE"));
+    *V
+}
+
+/// SWRC_OPPROF: time in each part of a draw (prepare, resources, the rest of
+/// the set-up, recording), and the draw count.
+static DRAW_PHASES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static PHASES_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::env_flag!("SWRC_OPPROF"));
+
+/// The draw phases since the last call (SWRC_OPPROF).
+pub fn draw_phases() -> Option<String> {
+    let v: Vec<u64> = DRAW_PHASES.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+    (v[4] > 0).then(|| {
+        let per = |x: u64| x as f64 / v[4] as f64 / 1000.0;
+        format!(
+            "draw phases (us per draw over {}): prepare {:.2}, resources {:.2}, set-up {:.2}, record {:.2}",
+            v[4],
+            per(v[0]),
+            per(v[1]),
+            per(v[2]),
+            per(v[3])
+        ) + &{
+            let c: Vec<u64> = crate::vk::draw::COPY_STATS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+            format!("; copies reused {}, made {} ({} KB), made again after writes {}", c[0], c[1], c[3] >> 10, c[2])
+                + &crate::memory::WRITERS
+                    .lock()
+                    .take()
+                    .map(|w| format!("; guest writes by thread {w:?}"))
+                    .unwrap_or_default()
+        }
+    })
+}
+
+/// NVN's driver constants (c0) for compute: {address, size} descriptors of
+/// the uniform buffers at 0x210 + 16 * index and of the storage buffers at
+/// 0x310 + 16 * index (compute reaches buffers through these).
+const COMPUTE_UBO_DESCS: usize = 0x210;
+const COMPUTE_SSBO_DESCS: usize = 0x310;
+
+fn compute_c0(st: &DrawState) -> Vec<u8> {
+    let mut c0 = vec![0u8; 0x800];
+    let ns = nvn_stage(ShaderStage::Compute);
+    for (base, list) in [(COMPUTE_UBO_DESCS, &st.ubos[ns]), (COMPUTE_SSBO_DESCS, &st.ssbos[ns])] {
+        for (i, (addr, size)) in list.iter().enumerate() {
+            let o = base + 16 * i;
+            c0[o..o + 8].copy_from_slice(&addr.to_le_bytes());
+            c0[o + 8..o + 12].copy_from_slice(&(*size as u32).to_le_bytes());
+        }
+    }
+    c0
+}
+
+/// The buffer a compute shader reaches through the c0 descriptor at `cb`.
+fn compute_buffer(st: &DrawState, cb: i32, slot: u32) -> (u64, u64) {
+    let ns = nvn_stage(ShaderStage::Compute);
+    let cb = cb as i64;
+    let at = |base: usize, list: &[(u64, u64); 16]| {
+        let i = (cb - base as i64) / 16;
+        (cb >= base as i64 && (cb - base as i64) % 16 == 0 && i < 16).then(|| list[i as usize])
+    };
+    at(COMPUTE_SSBO_DESCS, &st.ssbos[ns])
+        .or_else(|| at(COMPUTE_UBO_DESCS, &st.ubos[ns]))
+        .unwrap_or_else(|| st.ssbos[ns].get(slot as usize).copied().unwrap_or((0, 0)))
+}
+
+fn dispatch(c: &mut Exec, g: &mut Backend, st: &DrawState, groups: [u32; 3]) -> Result<(), String> {
+    let s = st.compute.as_ref().ok_or("no compute program bound")?;
+    let input = StageInput {
+        stage: ShaderStage::Compute,
+        key: &s.key,
+        t: &s.spirv,
+    };
+    let p = {
+        let dev = &g.dev;
+        g.res.pipelines.get_compute(dev, &input)?
+    };
+    let ns = nvn_stage(ShaderStage::Compute);
+    let mut resources = Vec::new();
+    for b in &p.bindings {
+        let r: Vec<Res> = match b.kind {
+            Kind::Support => vec![Res::Null],
+            Kind::Uniform(0) => vec![Res::Bytes(compute_c0(st).into())],
+            Kind::Uniform(1) => vec![Res::Bytes(s.program.c1.clone())],
+            Kind::Uniform(2) => {
+                let mut c2 = vec![0u8; 0x800];
+                for (i, t) in st.textures[ns].iter().enumerate() {
+                    c2[0x20 + 8 * i..0x28 + 8 * i].copy_from_slice(&t.to_le_bytes());
+                }
+                vec![Res::Bytes(c2.into())]
+            }
+            Kind::Uniform(bank) => {
+                let (addr, size) = st.ubos[ns].get(bank as usize - 3).copied().unwrap_or((0, 0));
+                vec![if addr != 0 { Res::Guest { addr, size } } else { Res::Null }]
+            }
+            Kind::Storage { slot, cb } => {
+                let (addr, size) = compute_buffer(st, cb, slot);
+                vec![if addr != 0 { Res::Guest { addr, size } } else { Res::Null }]
+            }
+            Kind::Texture { slot, .. } => (0..b.count)
+                .map(|j| {
+                    let handle = st.textures[ns].get((slot + j) as usize).copied().unwrap_or(0);
+                    match texture(c, st, handle) {
+                        Some((surface, sampler, _, swizzle)) => Res::Texture { surface, sampler, swizzle },
+                        None => Res::Null,
+                    }
+                })
+                .collect(),
+            Kind::Image { .. } => vec![Res::Null],
+        };
+        resources.push(r);
+    }
+    for (i, b) in p.bindings.iter().enumerate() {
+        if matches!(b.kind, Kind::Support) {
+            let scales = stage_scales(g, &p, ShaderStage::Compute, &resources, 1.0);
+            resources[i] = vec![Res::Bytes(support_buffer(1.0, 1.0, &scales).into())];
+        }
+    }
+    let mem = &c.k.mem;
+    g.dispatch(mem, &p, &resources, groups)
+}
+
+/// Fragment output types for integer colour targets ({index: "uint"|"sint"}).
+fn key_colors_int(colors: &[vk::Format]) -> serde_json::Map<String, serde_json::Value> {
+    let mut m = serde_json::Map::new();
+    for (i, f) in colors.iter().enumerate() {
+        let name = format!("{f:?}");
+        if name.ends_with("_UINT") || name.ends_with("UINT_PACK32") {
+            m.insert(i.to_string(), "uint".into());
+        } else if name.ends_with("_SINT") || name.ends_with("SINT_PACK32") {
+            m.insert(i.to_string(), "sint".into());
+        }
+    }
+    m
+}

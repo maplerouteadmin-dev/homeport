@@ -1,0 +1,32 @@
+/target
+/out
+*.keys
+*.nsp
+*.nsz
+*.xci
+*.nca
+*.tik
+*.nso
+*.nro
+*.elf
+!tests/fixtures/**/*.rs
+
+
+# Homebrew test programs: build outputs
+/tests/homebrew/*/build/
+/tests/homebrew/*/recomp/
+*.nacp
+/tests/homebrew/dekotri/romfs/
+/tests/homebrew/*/exefs/
+/tests/homebrew/*/*.romfs
+/tools/xlate/bin/
+/tools/xlate/obj/
+/tools/vendor/ryujinx/src/*/bin/
+/tools/vendor/ryujinx/src/*/obj/
+shader_cache/
+
+# Screenshots stay out of the repository (29 MB of history was enough).
+/screenshots/
+
+# Local screenshots and captures (game imagery is never committed)
+/screenshots/

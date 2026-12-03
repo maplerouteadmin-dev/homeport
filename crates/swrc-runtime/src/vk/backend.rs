@@ -1,0 +1,2167 @@
+//! Executes rendering on the Vulkan device.
+//!
+//! One command buffer records a queue submission; `submit` runs it and waits
+//! (correctness first: the title's next commands see finished results).
+//! Every image stays in the GENERAL layout and operations are separated by
+//! full memory barriers, so no per-use layout or hazard tracking is needed.
+//!
+//! Images are GPU-resident: an image created for a guest surface is loaded
+//! from guest memory once, and written back to guest memory only when
+//! something on the CPU side needs it (presenting a window texture, reading
+//! texels).
+
+use super::Device;
+use super::target::{Image, Kind, Surface};
+use crate::memory::GuestMemory;
+use ash::vk;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::{Mutex, OnceLock};
+
+/// Guest memory pools the GPU may read (base -> size), registered by NVN.
+pub fn pools() -> &'static Mutex<BTreeMap<u64, u64>> {
+    static P: OnceLock<Mutex<BTreeMap<u64, u64>>> = OnceLock::new();
+    P.get_or_init(Default::default)
+}
+
+pub fn register_pool(base: u64, size: u64) {
+    if crate::env_flag!("SWRC_POOLLOG") {
+        eprintln!("[vk] pool 0x{base:x} + 0x{size:x}");
+    }
+    pools().lock().unwrap().insert(base, size);
+    super::draw::pre_import(base, size);
+}
+
+pub fn unregister_pool(base: u64) {
+    pools().lock().unwrap().remove(&base);
+    super::draw::forget_import(base);
+}
+
+/// Submissions signal a timeline semaphore; a watcher learns of each
+/// completion as it happens (the submitting thread may be busy recording).
+pub struct Timeline {
+    pub device: ash::Device,
+    pub semaphore: vk::Semaphore,
+    /// (semaphore value, tag) of submissions not yet seen complete.
+    pub pending: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>>,
+    pub cv: std::sync::Condvar,
+}
+
+/// A memory pool's geometry kept in GPU memory: vertex and index data are
+/// read from here instead of across the bus from guest memory. Pages are
+/// copied in when first used and again after the CPU writes them; pages the
+/// CPU keeps rewriting, or the GPU writes, are read from guest memory.
+struct Mirror {
+    base: u64,
+    size: u64,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    /// Per page: copied and unchanged since.
+    valid: Vec<bool>,
+    /// Per page: times the CPU changed it after it was copied.
+    changes: Vec<u8>,
+    /// Per page: read from guest memory instead (changes often, or the GPU
+    /// writes it).
+    direct: Vec<bool>,
+    /// Bumped whenever a page stops being valid or becomes direct.
+    version: u64,
+}
+
+const MIRROR_CHANGES: u8 = 4;
+
+/// Bound render targets: colours, depth, and each one's (layer, level).
+pub type Bound = (Vec<Option<u64>>, Option<u64>, Vec<(u32, u32)>);
+
+/// A host-visible buffer.
+struct Staging {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    ptr: *mut u8,
+    /// Upload buffers: the power-of-two size they were made at, to be
+    /// reused (0: freed after use).
+    class: u64,
+}
+
+/// Upload staging kept for reuse, at most this many bytes.
+const STAGING_POOL_MAX: u64 = 256 << 20;
+
+/// An image readback in flight (read_rows_async).
+pub struct Readback {
+    surface: Surface,
+    size: u64,
+    staging: Staging,
+    /// Done once the backend's completed_tag reaches this.
+    pub tag: u64,
+}
+
+// The buffer is only touched by the backend's owner.
+unsafe impl Send for Readback {}
+
+/// A colour or depth-stencil clear value.
+#[derive(Clone, Copy)]
+pub enum Clear {
+    Color { index: usize, value: vk::ClearColorValue },
+    DepthStencil { depth: Option<f32>, stencil: Option<u32> },
+}
+
+/// A rectangle in pixels (upper-left origin).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Rect {
+    /// In pixels of an image at `scale`.
+    pub fn scaled(self, scale: f32) -> Rect {
+        if scale == 1.0 || self.w == u32::MAX {
+            return self;
+        }
+        let f = |v: i32| (v as f32 * scale).round() as i32;
+        let x1 = f(self.x.saturating_add(self.w.min(i32::MAX as u32) as i32));
+        let y1 = f(self.y.saturating_add(self.h.min(i32::MAX as u32) as i32));
+        let (x, y) = (f(self.x), f(self.y));
+        Rect {
+            x,
+            y,
+            w: (x1 - x).max(0) as u32,
+            h: (y1 - y).max(0) as u32,
+        }
+    }
+
+    pub fn full() -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            w: i32::MAX as u32,
+            h: i32::MAX as u32,
+        }
+    }
+    /// Clipped to [0, w) x [0, h).
+    pub fn clip(&self, w: u32, h: u32) -> Option<vk::Rect2D> {
+        let (x0, y0) = (self.x.max(0) as i64, self.y.max(0) as i64);
+        let x1 = (self.x as i64 + self.w as i64).min(w as i64);
+        let y1 = (self.y as i64 + self.h as i64).min(h as i64);
+        (x1 > x0 && y1 > y0).then(|| vk::Rect2D {
+            offset: vk::Offset2D { x: x0 as i32, y: y0 as i32 },
+            extent: vk::Extent2D {
+                width: (x1 - x0) as u32,
+                height: (y1 - y0) as u32,
+            },
+        })
+    }
+}
+
+/// A copy region (NVNcopyRegion: x, y, z, width, height, depth).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Region {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    /// First layer (or 3D slice) and how many.
+    pub z: i32,
+    pub d: i32,
+}
+
+impl Region {
+    /// In pixels of an image at `scale` (layers unchanged).
+    pub fn scaled(self, scale: f32) -> Region {
+        if scale == 1.0 {
+            return self;
+        }
+        let f = |v: i32| (v as f32 * scale).round() as i32;
+        let (x, y) = (f(self.x), f(self.y));
+        Region {
+            x,
+            y,
+            w: f(self.x + self.w) - x,
+            h: f(self.y + self.h) - y,
+            ..self
+        }
+    }
+}
+
+/// Submission slots: one records while the others' submissions run on the
+/// GPU. The game submits ~1.7 times a frame; with two slots each submission
+/// waited for the previous one to finish (9 ms a frame outdoors).
+pub const SLOTS: usize = 16;
+
+pub struct Backend {
+    pub dev: Device,
+    pool: vk::CommandPool,
+    cbs: [vk::CommandBuffer; SLOTS],
+    fences: [vk::Fence; SLOTS],
+    in_flight: [bool; SLOTS],
+    slot: usize,
+    recording: bool,
+    /// Caller's tag for the next submission; the newest tag whose submission
+    /// has completed.
+    pub tag: u64,
+    tags: [u64; SLOTS],
+    pub completed_tag: u64,
+    pub timeline: Option<Arc<Timeline>>,
+    timeline_value: u64,
+    /// Guest address -> image.
+    images: crate::fasthash::FastMap<u64, Image>,
+    /// FSR 1 for showing frames larger than rendered (made on first use;
+    /// Err: not available on this GPU).
+    fsr: Option<Result<super::fsr::Fsr, String>>,
+    /// Dynamic state already set in the recording command buffer.
+    pub dyn_cache: super::draw::DynCache,
+    /// Lists `descriptors` fills on every draw, kept to skip allocating.
+    pub(crate) descriptor_scratch: super::draw::DescriptorScratch,
+    /// Draws recorded since the last submission (see draw()).
+    pub chunk_draws: u32,
+    /// SWRC_GPUPROF: GPU time per render pass, and the draw count when the
+    /// current pass began.
+    gpuprof: Option<super::gpuprof::GpuProf>,
+    pass_draws: u32,
+    /// Readback buffers for reuse, by size.
+    readbacks: Vec<(u64, Staging)>,
+    /// Pool base -> its GPU copy (None: could not be made).
+    mirrors: crate::fasthash::FastMap<u64, Option<Mirror>>,
+    /// Pool pages written by the GPU before the pool was mirrored.
+    gpu_written: Vec<(u64, u64)>,
+    /// (address, size) -> mirror version when the range was last all valid.
+    ranges: crate::fasthash::FastMap<(u64, u64), u64>,
+    /// (pool base, first page, page count) copies waiting for a pass break.
+    pending: Vec<(u64, usize, usize)>,
+    /// Guest memory as of the last poll (for copies at pass breaks).
+    mem_view: Option<GuestMemory>,
+    /// Freed once the slot's submission completes.
+    transient: [Vec<Staging>; SLOTS],
+    /// Finished upload staging buffers by size class (allocating one per
+    /// upload was a good part of area-load hitches).
+    staging_pool: crate::fasthash::FastMap<u64, Vec<Staging>>,
+    staging_pooled: u64,
+    /// The title's button-prompt icons uploaded so far, and the prompt
+    /// generation they were drawn for (crate::prompts).
+    prompt_icons: Vec<u64>,
+    prompt_gen: u64,
+    retired: [Vec<Image>; SLOTS],
+    /// Images set aside when their memory was redefined as another texture:
+    /// the game reuses memory for different temporary targets within a frame
+    /// (Animal Crossing: ~20 a frame); one shape coming back takes its image
+    /// again instead of a new image and an upload. Oldest first, bounded.
+    parked: Vec<Image>,
+    /// Bound render targets.
+    colors: Vec<Option<u64>>,
+    depth: Option<u64>,
+    /// (layer, level) rendered for each colour target, then depth.
+    subs: Vec<(u32, u32)>,
+    /// Inside vkCmdBeginRendering for the bound targets.
+    rendering: bool,
+    /// Images render passes wrote since the last barrier: a later pass that
+    /// renders to or samples one needs a barrier first (others do not).
+    unsynced: std::collections::HashSet<u64>,
+    pub stats: Stats,
+    /// Draw resources (pipelines, samplers, transient memory...).
+    pub res: super::draw::Resources,
+    /// Guest page writes are tracked (MEM_WRITE_WATCH).
+    write_tracking: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub submits: u64,
+    pub uploads: u64,
+    pub downloads: u64,
+    pub clears: u64,
+    pub copies: u64,
+    /// Textures reloaded because the CPU changed them.
+    pub reloads: u64,
+    /// Render targets taken back from the parked set (memory reused for
+    /// another texture and back).
+    pub unparked: u64,
+    /// Microseconds spent waiting for the GPU at submissions.
+    pub wait_us: u64,
+    /// Microseconds spent recording draws (host side).
+    pub draw_us: u64,
+    /// Microseconds polling guest page writes, and loading textures.
+    pub poll_us: u64,
+    pub upload_us: u64,
+    /// Render passes begun and full barriers recorded.
+    pub passes: u64,
+    pub barriers: u64,
+}
+
+// The handles are plain values; all use happens under the owner's lock.
+unsafe impl Send for Backend {}
+
+impl Backend {
+    pub fn new() -> Result<Backend, String> {
+        let dev = Device::new()?;
+        let d = &dev.device;
+        let pool = unsafe {
+            d.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(dev.queue_family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+        }
+        .map_err(|e| format!("vkCreateCommandPool: {e}"))?;
+        let cbs = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(SLOTS as u32)) }
+            .map_err(|e| format!("vkAllocateCommandBuffers: {e}"))?;
+        let fence = || unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| format!("vkCreateFence: {e}"));
+        let mut fences = [vk::Fence::null(); SLOTS];
+        for f in &mut fences {
+            *f = fence()?;
+        }
+        let mut ty = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let timeline = unsafe { d.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }
+            .ok()
+            .map(|semaphore| {
+                Arc::new(Timeline {
+                    device: d.clone(),
+                    semaphore,
+                    pending: Default::default(),
+                    cv: Default::default(),
+                })
+            });
+        let res = super::draw::Resources::new(&dev)?;
+        let gpuprof = super::gpuprof::GpuProf::new(d, SLOTS, dev.limits.timestamp_period);
+        Ok(Backend {
+            gpuprof,
+            pass_draws: 0,
+            write_tracking: false,
+            res,
+            dev,
+            pool,
+            cbs: std::array::from_fn(|i| cbs[i]),
+            fences,
+            in_flight: [false; SLOTS],
+            slot: 0,
+            recording: false,
+            tag: 0,
+            tags: [0; SLOTS],
+            completed_tag: 0,
+            timeline,
+            timeline_value: 0,
+            images: Default::default(),
+            fsr: None,
+            readbacks: Vec::new(),
+            dyn_cache: Default::default(),
+            descriptor_scratch: Default::default(),
+            chunk_draws: 0,
+            mirrors: Default::default(),
+            gpu_written: Vec::new(),
+            ranges: Default::default(),
+            pending: Vec::new(),
+            mem_view: None,
+            transient: std::array::from_fn(|_| Vec::new()),
+            staging_pool: Default::default(),
+            staging_pooled: 0,
+            prompt_icons: Vec::new(),
+            prompt_gen: crate::prompts::generation(),
+            retired: std::array::from_fn(|_| Vec::new()),
+            parked: Vec::new(),
+            colors: Vec::new(),
+            depth: None,
+            subs: Vec::new(),
+            unsynced: Default::default(),
+            rendering: false,
+            stats: Stats::default(),
+        })
+    }
+
+    fn d(&self) -> &ash::Device {
+        &self.dev.device
+    }
+
+    /// The command buffer, recording.
+    pub fn cmd(&mut self) -> vk::CommandBuffer {
+        let cb = self.cbs[self.slot];
+        if !self.recording {
+            unsafe {
+                self.d()
+                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
+                    .expect("vkResetCommandBuffer");
+                self.d()
+                    .begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                    .expect("vkBeginCommandBuffer");
+            }
+            self.recording = true;
+            self.dyn_cache = Default::default();
+            if let Some(p) = self.gpuprof.as_mut() {
+                p.begin(&self.dev.device, cb, self.slot);
+            }
+        }
+        cb
+    }
+
+    /// A full memory barrier.
+    pub fn barrier(&mut self) {
+        self.unsynced.clear();
+        self.stats.barriers += 1;
+        let cb = self.cmd();
+        let b = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+        unsafe { self.d().cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
+    }
+
+    /// Sends what was recorded to the GPU without waiting for it: recording
+    /// continues in the other slot, once that slot's previous submission has
+    /// completed.
+    pub fn submit(&mut self) {
+        self.end_rendering();
+        if !self.recording {
+            return;
+        }
+        // Texture data the workers are still unpacking for this submission.
+        crate::stats::span("submit: unpack wait", unpack_pool::wait);
+        self.recording = false;
+        self.chunk_draws = 0;
+        let s = self.slot;
+        if let Some(p) = self.gpuprof.as_mut() {
+            p.mark(&self.dev.device, self.cbs[s], s, "end".into());
+        }
+        let d = &self.dev.device;
+        let t_submit = crate::env_flag!("SWRC_SLOWFRAMES").then(std::time::Instant::now);
+        unsafe {
+            d.end_command_buffer(self.cbs[s]).expect("vkEndCommandBuffer");
+            if let Some(t) = t_submit {
+                crate::stats::span_add("submit: vkEndCommandBuffer", t.elapsed().as_nanos() as u64);
+            }
+            let cbs = [self.cbs[s]];
+            match &self.timeline {
+                Some(t) => {
+                    self.timeline_value += 1;
+                    let values = [self.timeline_value];
+                    let sems = [t.semaphore];
+                    let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+                    let info = vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&sems).push_next(&mut ts);
+                    d.queue_submit(self.dev.queue, &[info], self.fences[s]).expect("vkQueueSubmit");
+                    t.pending.lock().unwrap().push_back((self.timeline_value, self.tag));
+                    t.cv.notify_all();
+                }
+                None => d
+                    .queue_submit(self.dev.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], self.fences[s])
+                    .expect("vkQueueSubmit"),
+            }
+        }
+        if let Some(t) = t_submit {
+            crate::stats::span_add("submit: end + vkQueueSubmit (total)", t.elapsed().as_nanos() as u64);
+        }
+        self.in_flight[s] = true;
+        self.tags[s] = self.tag;
+        self.stats.submits += 1;
+        // The next slot: wait for its (oldest) submission, then record there.
+        let next = (s + 1) % SLOTS;
+        crate::stats::span("submit: select slot", || self.res.select_slot(s, next));
+        self.slot = next;
+        crate::stats::span("submit: finish slot", || self.finish(self.slot));
+    }
+
+    /// Waits for slot `s`'s submission and frees what it used.
+    fn finish(&mut self, s: usize) {
+        if !self.in_flight[s] {
+            return;
+        }
+        let d = &self.dev.device;
+        unsafe {
+            let t = std::time::Instant::now();
+            d.wait_for_fences(&[self.fences[s]], true, u64::MAX).expect("vkWaitForFences");
+            self.stats.wait_us += t.elapsed().as_micros() as u64;
+            d.reset_fences(&[self.fences[s]]).expect("vkResetFences");
+        }
+        if let Some(p) = self.gpuprof.as_mut() {
+            p.collect(d, s);
+        }
+        self.in_flight[s] = false;
+        self.completed_tag = self.completed_tag.max(self.tags[s]);
+        for st in std::mem::take(&mut self.transient[s]) {
+            if st.class != 0 && self.staging_pooled + st.class <= STAGING_POOL_MAX {
+                self.staging_pooled += st.class;
+                self.staging_pool.entry(st.class).or_default().push(st);
+                continue;
+            }
+            unsafe {
+                d.destroy_buffer(st.buffer, None);
+                d.free_memory(st.memory, None);
+            }
+        }
+        for img in self.retired[s].drain(..) {
+            img.destroy(d);
+        }
+        self.res.reset_slot(d, s, self.slot);
+    }
+
+    /// Submits what was recorded and waits until the GPU is idle (results
+    /// read back by the CPU).
+    pub fn wait_idle(&mut self) {
+        self.submit();
+        for s in 0..SLOTS {
+            self.finish(s);
+        }
+    }
+
+    /// An upload staging buffer of at least `size` bytes, reused when one
+    /// of its size class is free.
+    fn upload_staging(&mut self, size: u64) -> Result<Staging, String> {
+        let class = size.next_power_of_two().max(64 << 10);
+        if let Some(st) = self.staging_pool.get_mut(&class).and_then(Vec::pop) {
+            self.staging_pooled -= class;
+            return Ok(st);
+        }
+        let mut st = self.staging(class, false)?;
+        st.class = class;
+        Ok(st)
+    }
+
+    fn staging(&self, size: u64, read_back: bool) -> Result<Staging, String> {
+        let d = self.d();
+        let buffer = unsafe {
+            d.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size.max(4))
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST),
+                None,
+            )
+        }
+        .map_err(|e| format!("vkCreateBuffer: {e}"))?;
+        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        let visible = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let mt = read_back
+            .then(|| self.dev.memory_type(req.memory_type_bits, visible | vk::MemoryPropertyFlags::HOST_CACHED))
+            .flatten()
+            .or_else(|| self.dev.memory_type(req.memory_type_bits, visible))
+            .ok_or("no host-visible memory")?;
+        let memory = unsafe { d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) }
+            .map_err(|e| format!("vkAllocateMemory: {e}"))?;
+        unsafe { d.bind_buffer_memory(buffer, memory, 0) }.map_err(|e| format!("vkBindBufferMemory: {e}"))?;
+        let ptr = unsafe { d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }.map_err(|e| format!("vkMapMemory: {e}"))? as *mut u8;
+        Ok(Staging { buffer, memory, ptr, class: 0 })
+    }
+
+    /// The image for `s`, created (and loaded from guest memory) on first use.
+    /// A surface at the same address with another shape replaces the old one.
+    pub fn image(&mut self, mem: &GuestMemory, s: Surface) -> Result<u64, String> {
+        if self.images.get(&s.addr).is_some_and(|i| i.surface == s) {
+            return self.image_inner(mem, s);
+        }
+        crate::stats::span("image create/reload", || self.image_inner(mem, s))
+    }
+
+    fn image_inner(&mut self, mem: &GuestMemory, s: Surface) -> Result<u64, String> {
+        let submit = self.stats.submits;
+        let tracked = self.write_tracking;
+        if let Some(img) = self.images.get_mut(&s.addr) {
+            if img.surface == s || (img.cube_compatible && img.surface.same_texels(&s)) {
+                // A texture the CPU writes (not the GPU): reload it when its
+                // memory changed. With page write tracking that is known
+                // exactly (poll_writes); otherwise contents are compared once
+                // per submission.
+                let mut changed = false;
+                if tracked {
+                    changed = img.stale && !img.rendered && !img.depth;
+                    img.stale = false;
+                }
+                // Unchanged for long: checked less and less often (each
+                // check reads the whole texture; a Steam Deck spent a fifth of
+                // its GPU worker on them). A texture ever seen changing is
+                // checked every submission.
+                let interval = match img.stable {
+                    _ if img.dynamic => 1,
+                    0..8 => 1,
+                    8..64 => 16,
+                    _ => 64,
+                };
+                if !tracked && !img.rendered && !img.depth && img.checked != submit && submit.wrapping_sub(img.checked) >= interval {
+                    img.checked = submit;
+                    let size = s.total_size(img.bpp) as usize;
+                    if mem.is_mapped(s.addr, size as u64) {
+                        // Mapped guest memory, read in place.
+                        let bytes = unsafe { std::slice::from_raw_parts(mem.host_base().add(s.addr as usize), size) };
+                        if img.chunk_fps.is_empty() {
+                            let fp = super::target::fingerprint(bytes);
+                            changed = fp != img.fingerprint;
+                        } else {
+                            // Large: one slice per check, in turn.
+                            let i = img.chunk_next % img.chunk_fps.len();
+                            img.chunk_next = i + 1;
+                            changed = super::target::chunk_fingerprint(bytes, i) != img.chunk_fps[i];
+                        }
+                        img.stable = if changed { 0 } else { img.stable.saturating_add(1) };
+                        img.dynamic |= changed;
+                    }
+                }
+                if changed {
+                    self.upload(mem, s.addr)?;
+                    self.stats.reloads += 1;
+                }
+                return Ok(s.addr);
+            }
+            if crate::env_flag!("SWRC_SAMPLE") {
+                eprintln!("[vk] surface 0x{:x} redefined (dirty {}): {:?} -> {:?}", s.addr, img.dirty, img.surface, s);
+            }
+            let old = self.images.remove(&s.addr).unwrap();
+            self.end_rendering();
+            // Rendered targets are parked (their contents were the GPU's
+            // anyway); CPU-written textures are retired as before.
+            if (old.rendered || old.depth) && !crate::env_flag!("SWRC_NO_PARK") {
+                self.parked.push(old);
+                const MAX_PARKED: usize = 64;
+                if self.parked.len() > MAX_PARKED {
+                    let gone = self.parked.remove(0);
+                    self.retired[self.slot].push(gone);
+                }
+            } else {
+                self.retired[self.slot].push(old);
+            }
+            if let Some(i) = self.parked.iter().position(|p| p.surface == s) {
+                let img = self.parked.remove(i);
+                self.images.insert(s.addr, img);
+                self.stats.unparked += 1;
+                return Ok(s.addr);
+            }
+        }
+        let mut img = Image::new(&self.dev, s)?;
+        let cb = self.cmd();
+        img.transition(&self.dev.device, cb, vk::ImageLayout::GENERAL);
+        self.images.insert(s.addr, img);
+        if !self.images[&s.addr].depth {
+            self.upload(mem, s.addr)?;
+        }
+        Ok(s.addr)
+    }
+
+    /// A view of image `key` as `want` (the shader's sampler type) with the
+    /// NVN component swizzle `swizzle` (3 bits per component), if possible.
+    pub fn sample_view(&mut self, key: u64, want: vk::ImageViewType, swizzle: u16) -> Option<vk::ImageView> {
+        let dev = &self.dev.device;
+        let img = self.images.get_mut(&key)?;
+        img.view_as(dev, want, swizzle)
+    }
+
+    /// Marks the CPU-written images whose guest pages were written since the
+    /// last poll (the memory pools the GPU reads are watched). Call before
+    /// executing each queue submission.
+    pub fn poll_writes(&mut self, mem: &GuestMemory) {
+        let t = std::time::Instant::now();
+        self.poll_writes_inner(mem);
+        self.stats.poll_us += t.elapsed().as_micros() as u64;
+    }
+
+    fn poll_writes_inner(&mut self, mem: &GuestMemory) {
+        self.mem_view = Some(mem.view());
+        // Prompt style or button mapping changed: redraw the icons.
+        let generation = crate::prompts::generation();
+        if generation != self.prompt_gen {
+            self.prompt_gen = generation;
+            for addr in self.prompt_icons.clone() {
+                if self.images.contains_key(&addr) {
+                    let _ = self.upload(mem, addr);
+                }
+            }
+        }
+        // Only the memory of CPU-written textures and of mirrored geometry is
+        // polled (whole pools can be hundreds of megabytes): their page
+        // spans, merged when close.
+        let page = crate::memory::PAGE;
+        let mut spans: Vec<(u64, u64)> = self
+            .images
+            .values()
+            .filter(|i| !i.rendered && !i.depth)
+            .map(|i| {
+                (
+                    i.surface.addr & !(page - 1),
+                    (i.surface.addr + i.surface.total_size(i.bpp)).next_multiple_of(page),
+                )
+            })
+            .collect();
+        for m in self.mirrors.values().flatten() {
+            let mut p = 0;
+            while p < m.valid.len() {
+                if !m.valid[p] {
+                    p += 1;
+                    continue;
+                }
+                let s = p;
+                while p < m.valid.len() && m.valid[p] {
+                    p += 1;
+                }
+                spans.push((m.base + s as u64 * page, m.base + p as u64 * page));
+            }
+        }
+        spans.sort();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        // Close spans are polled together (each poll is a system call). On
+        // Linux only touching ones: memory between textures is protected
+        // too while polled, and the game's writes there cost a fault each.
+        let gap = if cfg!(windows) { 0x10_0000 } else { 0 };
+        for (s, e) in spans {
+            match merged.last_mut() {
+                Some((_, end)) if s <= *end + gap => *end = (*end).max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for (base, end) in merged {
+            let size = end - base;
+            let Some(pages) = mem.written_pages(base, size) else {
+                self.write_tracking = false;
+                return;
+            };
+            for p in pages {
+                match ranges.last_mut() {
+                    Some((_, end)) if *end == p => *end = p + crate::memory::PAGE,
+                    _ => ranges.push((p, p + crate::memory::PAGE)),
+                }
+            }
+        }
+        self.write_tracking = true;
+        if ranges.is_empty() {
+            return;
+        }
+        ranges.sort();
+        // Mirrored geometry the CPU changed is copied again (or, when it
+        // keeps changing, read from guest memory).
+        for m in self.mirrors.values_mut().flatten() {
+            let (mb, me) = (m.base, m.base + m.size);
+            let i = ranges.partition_point(|(_, e)| *e <= mb);
+            let mut changed = false;
+            for (s, e) in ranges[i..].iter().take_while(|(s, _)| *s < me) {
+                let (ps, pe) = (((*s).max(mb) - mb) / page, (((*e).min(me)) - mb).div_ceil(page));
+                if pe as usize > m.valid.len() {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        eprintln!(
+                            "[vk] mirror 0x{mb:x}+{:x}: pages {} but range to page {pe} (write 0x{s:x}..0x{e:x})",
+                            m.size,
+                            m.valid.len()
+                        )
+                    });
+                }
+                for p in ps as usize..(pe as usize).min(m.valid.len()) {
+                    if m.valid[p] {
+                        m.valid[p] = false;
+                        m.changes[p] = m.changes[p].saturating_add(1);
+                        if m.changes[p] >= MIRROR_CHANGES {
+                            m.direct[p] = true;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                m.version += 1;
+            }
+        }
+        for img in self.images.values_mut() {
+            if img.rendered || img.depth {
+                continue;
+            }
+            let (start, end) = (img.surface.addr, img.surface.addr + img.surface.total_size(img.bpp));
+            let i = ranges.partition_point(|(_, e)| *e <= start);
+            if ranges.get(i).is_some_and(|(s, _)| *s < end) {
+                img.stale = true;
+            }
+        }
+    }
+
+    /// Images that have been rendered or copied to.
+    pub fn rendered(&self) -> Vec<u64> {
+        self.images.iter().filter(|(_, i)| i.rendered && !i.depth).map(|(k, _)| *k).collect()
+    }
+
+    /// Debugging: writes every rendered depth image (each layer of level 0,
+    /// up to 8) to `dir` as greyscale, stretched between its min and max.
+    pub fn dump_depth(&mut self, dir: &std::path::Path) -> usize {
+        let keys: Vec<u64> = self.images.iter().filter(|(_, i)| i.rendered && i.depth).map(|(k, _)| *k).collect();
+        let mut n = 0;
+        for k in keys {
+            let (s, format, image) = {
+                let i = &self.images[&k];
+                (i.surface, i.format, i.image)
+            };
+            let bpp: u64 = if format == vk::Format::D16_UNORM { 2 } else { 4 };
+            for layer in 0..s.layer_count().min(8) {
+                let size = s.width as u64 * s.height as u64 * bpp;
+                let Ok(st) = self.staging(size, true) else { continue };
+                self.end_rendering();
+                self.barrier();
+                let cb = self.cmd();
+                let (base, z) = self.images.get(&k).map(|i| i.slice(layer)).unwrap_or((layer, 0));
+                let region = [vk::BufferImageCopy::default()
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                            .base_array_layer(base)
+                            .layer_count(1),
+                    )
+                    .image_offset(vk::Offset3D { x: 0, y: 0, z })
+                    .image_extent(vk::Extent3D {
+                        width: s.width,
+                        height: s.height,
+                        depth: 1,
+                    })];
+                unsafe { self.d().cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::GENERAL, st.buffer, &region) };
+                self.wait_idle();
+                let raw = unsafe { std::slice::from_raw_parts(st.ptr, size as usize) };
+                let vals: Vec<f32> = raw
+                    .chunks_exact(bpp as usize)
+                    .map(|b| match format {
+                        vk::Format::D16_UNORM => u16::from_le_bytes([b[0], b[1]]) as f32 / 65535.0,
+                        vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                        _ => (u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 0xFF_FFFF) as f32 / 16777215.0,
+                    })
+                    .collect();
+                unsafe {
+                    self.d().destroy_buffer(st.buffer, None);
+                    self.d().free_memory(st.memory, None);
+                }
+                let (lo, hi) = vals.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+                let span = (hi - lo).max(1e-9);
+                let rgba: Vec<u8> = vals
+                    .iter()
+                    .flat_map(|&v| {
+                        let g = ((v - lo) / span * 255.0) as u8;
+                        [g, g, g, 255]
+                    })
+                    .collect();
+                let rgba = if crate::nvn::origin_upper_left() {
+                    rgba
+                } else {
+                    rgba.chunks_exact(s.width as usize * 4).rev().flatten().copied().collect()
+                };
+                let f = crate::display::Frame {
+                    width: s.width,
+                    height: s.height,
+                    rgba,
+                };
+                let name = format!("depth_{:x}_{}x{}_f{:x}_l{layer}_{lo:.4}-{hi:.4}.bmp", s.addr, s.width, s.height, s.format);
+                if f.write_bmp(&dir.join(name)).is_ok() {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    pub fn get(&self, addr: u64) -> Option<&Image> {
+        self.images.get(&addr)
+    }
+
+    /// Reloads an image from guest memory.
+    pub fn upload(&mut self, mem: &GuestMemory, addr: u64) -> Result<(), String> {
+        let t = std::time::Instant::now();
+        let r = self.upload_inner(mem, addr);
+        self.stats.upload_us += t.elapsed().as_micros() as u64;
+        r
+    }
+
+    /// For a title prompt icon (crate::prompts): its replacement, laid out
+    /// as the title stores it. None for any other texture, or when the
+    /// title's own icon stays.
+    fn prompt_icon(&mut self, addr: u64, s: &super::target::Surface, bpp: u32, guest: &[u8]) -> Option<Vec<u8>> {
+        let img = self.images.get(&addr)?;
+        if img.format != vk::Format::BC5_UNORM_BLOCK || s.width != s.height || !matches!(s.width, 42 | 60) || img.levels != 1 {
+            return None;
+        }
+        let l0 = s.level(0, 0);
+        let size = l0.guest_size(bpp) as usize;
+        let icon = crate::prompts::icon_of(guest.get(..size)?)?;
+        if !self.prompt_icons.contains(&addr) {
+            self.prompt_icons.push(addr);
+        }
+        let glyph = crate::prompts::glyph_for(icon)?;
+        let (red, green) = crate::prompts::draw(glyph, s.width as usize);
+        let packed = crate::prompts::bc5(&red, &green, s.width as usize);
+        let mut out = guest.to_vec();
+        l0.pack(bpp, &packed, &mut out);
+        Some(out)
+    }
+
+    fn upload_inner(&mut self, mem: &GuestMemory, addr: u64) -> Result<(), String> {
+        self.end_rendering();
+        let (s, bpp) = {
+            let img = self.images.get(&addr).ok_or("no such image")?;
+            (img.surface, img.bpp)
+        };
+        let total = s.total_size(bpp) as usize;
+        // Mapped guest memory is read in place (no copy of the texture).
+        let copied;
+        let guest: &[u8] = if mem.is_mapped(s.addr, total as u64) {
+            unsafe { std::slice::from_raw_parts(mem.host_base().add(s.addr as usize), total) }
+        } else {
+            copied = mem.read_vec(s.addr, total).map_err(|e| format!("reading texture at 0x{:x}: 0x{e:x}", s.addr))?;
+            &copied
+        };
+        // The fingerprint finds CPU changes when pages are not write-tracked.
+        let fp = if self.write_tracking { 0 } else { super::target::fingerprint(guest) };
+        let chunks = if !self.write_tracking && guest.len() > super::target::full_compare_bytes() {
+            super::target::chunk_fingerprints(guest)
+        } else {
+            Vec::new()
+        };
+        let submit = self.stats.submits;
+        if let Some(img) = self.images.get_mut(&addr) {
+            img.fingerprint = fp;
+            img.chunk_fps = chunks;
+            img.checked = submit;
+        }
+        // A button-prompt icon: drawn for the player's controller instead.
+        let swapped;
+        let mut guest_owned: Option<()> = None;
+        let guest: &[u8] = match self.prompt_icon(addr, &s, bpp, guest) {
+            Some(bytes) => {
+                swapped = bytes;
+                guest_owned = Some(());
+                &swapped
+            }
+            None => guest,
+        };
+        // Every level of every layer, unpacked straight into one staging
+        // buffer: (level surface, offset, rows) first, then the bytes.
+        let levels = self.images[&addr].levels;
+        let aspect = self.images[&addr].aspect();
+        // ASTC the GPU lacks: unpacked blocks are decoded to RGBA8.
+        let astc = self.images[&addr].astc;
+        let mut jobs = Vec::new();
+        let mut regions = Vec::new();
+        let mut size = 0usize;
+        for layer in 0..s.layer_count() {
+            for level in 0..levels {
+                let ls = s.level(layer, level);
+                let start = (ls.addr - s.addr) as usize;
+                if start >= guest.len() {
+                    continue;
+                }
+                let (bw, bh) = ls.blocks();
+                let bytes = if astc {
+                    ls.width as usize * ls.height as usize * 4
+                } else {
+                    bw as usize * bh as usize * bpp as usize
+                };
+                jobs.push((ls, start, size, bh));
+                let (base, z) = self.images[&addr].slice(layer);
+                regions.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(size as u64)
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(aspect)
+                                .mip_level(level)
+                                .base_array_layer(base)
+                                .layer_count(1),
+                        )
+                        .image_offset(vk::Offset3D { x: 0, y: 0, z })
+                        .image_extent(vk::Extent3D {
+                            width: ls.width,
+                            height: ls.height,
+                            depth: 1,
+                        }),
+                );
+                size += bytes;
+            }
+        }
+        let st = self.upload_staging(size as u64)?;
+        let staging = unsafe { std::slice::from_raw_parts_mut(st.ptr, size) };
+        // Bands of rows across threads for big textures (level loads were
+        // a hundred milliseconds when an area streamed in).
+        let mut bands: Vec<(super::target::Surface, usize, u32, u32, &mut [u8])> = Vec::new();
+        let mut decodes: Vec<(super::target::Surface, usize, &mut [u8])> = Vec::new();
+        let mut rest = staging;
+        let mut done = 0usize;
+        for (ls, start, offset, bh) in jobs {
+            if astc {
+                let n = ls.width as usize * ls.height as usize * 4;
+                let (_, tail) = std::mem::take(&mut rest).split_at_mut(offset - done);
+                let (part, tail) = tail.split_at_mut(n);
+                rest = tail;
+                done = offset + n;
+                decodes.push((ls, start, part));
+                continue;
+            }
+            let row = ls.blocks().0 as usize * bpp as usize;
+            let (_, tail) = std::mem::take(&mut rest).split_at_mut(offset - done);
+            rest = tail;
+            done = offset;
+            let band_rows = ((256 * 1024) / row.max(1)).max(1) as u32;
+            let mut y = 0;
+            while y < bh {
+                let y1 = (y + band_rows).min(bh);
+                let n = (y1 - y) as usize * row;
+                let (part, tail) = std::mem::take(&mut rest).split_at_mut(n);
+                rest = tail;
+                done += n;
+                bands.push((ls, start, y, y1, part));
+                y = y1;
+            }
+        }
+        // Unpacked by the worker pool while recording goes on; `submit`
+        // waits for them (an area load uploads hundreds of textures in one
+        // frame, ~70 ms unpacked here one after another). The guest bytes
+        // stay valid (mapped guest memory, or a copy shared with the jobs)
+        // and so does the staging buffer (freed after the submission).
+        let source = if guest_owned.is_some() || !mem.is_mapped(s.addr, total as u64) {
+            UnpackSource::Owned(std::sync::Arc::new(guest.to_vec()))
+        } else {
+            UnpackSource::Mapped(guest.as_ptr() as usize, guest.len())
+        };
+        for (ls, start, y0, y1, out) in bands {
+            let src = source.clone();
+            let out = (out.as_mut_ptr() as usize, out.len());
+            unpack_pool::spawn(Box::new(move || {
+                let guest = src.bytes();
+                let out = unsafe { std::slice::from_raw_parts_mut(out.0 as *mut u8, out.1) };
+                ls.unpack_rows(bpp, &guest[start..], y0, y1, out);
+            }));
+        }
+        let (bw, bh) = super::target::block_dims(s.format);
+        let srgb = s.format >= 0x79 + 14;
+        for (ls, start, out) in decodes {
+            let src = source.clone();
+            let out = (out.as_mut_ptr() as usize, out.len());
+            unpack_pool::spawn(Box::new(move || {
+                let guest = src.bytes();
+                let out = unsafe { std::slice::from_raw_parts_mut(out.0 as *mut u8, out.1) };
+                let (cols, rows) = ls.blocks();
+                let mut blocks = vec![0u8; cols as usize * rows as usize * bpp as usize];
+                ls.unpack_rows(bpp, &guest[start..], 0, rows, &mut blocks);
+                super::astc::decode_image(&blocks, ls.width, ls.height, bw, bh, srgb, out);
+            }));
+        }
+        // A scaled image is loaded at the guest size and blitted up.
+        let target = self.guest_sized(addr, false)?;
+        let cb = self.cmd();
+        unsafe { self.d().cmd_copy_buffer_to_image(cb, st.buffer, target, vk::ImageLayout::GENERAL, &regions) };
+        self.transient[self.slot].push(st);
+        self.barrier();
+        self.from_guest_sized(addr);
+        self.stats.uploads += 1;
+        Ok(())
+    }
+
+    /// Copies a region of image `key` (or, `to_image`, into it) from/to
+    /// guest memory at `addr` on the GPU, rows `row_stride` bytes apart (0:
+    /// packed). False when that memory is not imported (copy on the CPU).
+    pub fn copy_guest(&mut self, mem: &GuestMemory, key: u64, r: Region, addr: u64, row_stride: u64, to_image: bool) -> Result<bool, String> {
+        let Some(img) = self.images.get(&key) else { return Ok(false) };
+        // A decoded ASTC image no longer has the guest's block layout.
+        if img.astc {
+            return Ok(false);
+        }
+        let (bw, bh) = super::target::block_dims(img.surface.format);
+        let bpp = img.bpp as u64;
+        let (w, h) = (r.w.max(0) as u32, r.h.max(0) as u32);
+        let row_blocks = if row_stride != 0 { row_stride / bpp } else { w.div_ceil(bw) as u64 };
+        let size = row_blocks * bpp * (h.div_ceil(bh).max(1) as u64 - 1) + w.div_ceil(bw) as u64 * bpp;
+        if w == 0 || h == 0 {
+            return Ok(true);
+        }
+        let Some((buf, off)) = self.res.guest_in_place(&self.dev, mem, addr, size) else {
+            return Ok(false);
+        };
+        let copy = vk::BufferImageCopy::default()
+            .buffer_offset(off)
+            .buffer_row_length(if row_stride != 0 { (row_blocks * bw as u64) as u32 } else { 0 })
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(img.aspect())
+                    .base_array_layer(if img.kind == Kind::Tex3D { 0 } else { r.z.max(0) as u32 })
+                    .layer_count(if img.kind == Kind::Tex3D { 1 } else { r.d.max(1) as u32 }),
+            )
+            .image_offset(vk::Offset3D {
+                x: r.x,
+                y: r.y,
+                z: if img.kind == Kind::Tex3D { r.z.max(0) } else { 0 },
+            })
+            .image_extent(vk::Extent3D {
+                width: w,
+                height: h,
+                depth: if img.kind == Kind::Tex3D { r.d.max(1) as u32 } else { 1 },
+            });
+        if !to_image {
+            self.gpu_writes(addr, size);
+        }
+        self.end_rendering();
+        self.barrier();
+        let image = self.guest_sized(key, !to_image)?;
+        let cb = self.cmd();
+        unsafe {
+            if to_image {
+                self.d().cmd_copy_buffer_to_image(cb, buf, image, vk::ImageLayout::GENERAL, &[copy]);
+            } else {
+                self.d().cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::GENERAL, buf, &[copy]);
+            }
+        }
+        self.barrier();
+        if to_image {
+            self.from_guest_sized(key);
+        }
+        if to_image && let Some(i) = self.images.get_mut(&key) {
+            i.dirty = true;
+            i.rendered = true;
+        }
+        Ok(true)
+    }
+
+    /// Writes a rendered image back to guest memory (when it changed).
+    pub fn download(&mut self, mem: &mut GuestMemory, addr: u64) -> Result<(), String> {
+        let Some(img) = self.images.get(&addr) else { return Ok(()) };
+        if !img.dirty || img.depth || img.astc {
+            return Ok(());
+        }
+        let (s, bpp) = (img.surface, img.bpp);
+        let guest = self.read_back(mem, addr)?.ok_or("no image")?;
+        mem.write(s.addr, &guest).map_err(|e| format!("writing texture at 0x{:x}: 0x{e:x}", s.addr))?;
+        let _ = bpp;
+        self.images.get_mut(&addr).unwrap().dirty = false;
+        self.stats.downloads += 1;
+        Ok(())
+    }
+
+    /// The image at `addr` as its bytes would be in guest memory (its
+    /// layout), read from the GPU into host memory: guest memory is not
+    /// touched (dumps; the memory may hold other data by now).
+    pub fn read_back(&mut self, mem: &GuestMemory, addr: u64) -> Result<Option<Vec<u8>>, String> {
+        let Some(img) = self.images.get(&addr) else { return Ok(None) };
+        if img.depth || img.astc {
+            return Ok(None);
+        }
+        let (s, bpp) = (img.surface, img.bpp);
+        let size = s.packed_size(bpp);
+        let st = self.staging(size, true)?;
+        self.end_rendering();
+        self.barrier();
+        let source = self.guest_sized(addr, true)?;
+        let cb = self.cmd();
+        let img = &self.images[&addr];
+        let region = [buffer_image_copy(img, s.width, s.height)];
+        unsafe { self.d().cmd_copy_image_to_buffer(cb, source, vk::ImageLayout::GENERAL, st.buffer, &region) };
+        self.wait_idle();
+        let rows = unsafe { std::slice::from_raw_parts(st.ptr, size as usize) };
+        let mut guest = mem.read_vec(s.addr, s.guest_size(bpp) as usize).map_err(|e| format!("0x{e:x}"))?;
+        s.pack(bpp, rows, &mut guest);
+        unsafe {
+            self.d().destroy_buffer(st.buffer, None);
+            self.d().free_memory(st.memory, None);
+        }
+        Ok(Some(guest))
+    }
+
+    /// The buffer and offset to read vertex or index data at guest range
+    /// [addr, addr + size) from: the pool's GPU copy when it is current,
+    /// otherwise guest memory (and the copy is brought up to date before
+    /// the next render pass).
+    pub fn geometry(&mut self, mem: &GuestMemory, addr: u64, size: u64) -> Result<(vk::Buffer, u64), String> {
+        // Copies of geometry are only safe when the game's writes to it are
+        // seen (page write tracking): without it (Linux) they went stale and
+        // a Steam Deck drew streaks instead of 3D; it's read in place.
+        // Copied (no import): a copy made earlier in this slot is reused, as
+        // for uniforms (a mesh drawn in several passes was copied each time).
+        if size == 0 || crate::env_flag!("SWRC_NO_MIRROR") || !crate::memory::tracks_writes() {
+            return self.res.guest_uniform(&self.dev, mem, addr, size);
+        }
+        let Some((base, psize)) = pools().lock().unwrap().range(..=addr).next_back().map(|(b, s)| (*b, *s)) else {
+            return self.res.guest(&self.dev, mem, addr, size);
+        };
+        if addr + size > base + psize {
+            return self.res.guest(&self.dev, mem, addr, size);
+        }
+        // A pool freed and made again at the same address with another size
+        // (a scene load): its old mirror is the wrong size (Animal Crossing
+        // indexed past it on the island). Made again, once the GPU is done
+        // with the old one.
+        if let Some(Some(old)) = self.mirrors.get(&base)
+            && old.size != psize
+        {
+            self.wait_idle();
+            if let Some(Some(old)) = self.mirrors.remove(&base) {
+                unsafe {
+                    self.d().destroy_buffer(old.buffer, None);
+                    self.d().free_memory(old.memory, None);
+                }
+            }
+            self.ranges.retain(|(a, _), _| *a < base || *a >= base + psize);
+        }
+        if !self.mirrors.contains_key(&base) {
+            let m = crate::stats::span("mirror create", || self.make_mirror(mem, base, psize));
+            self.mirrors.insert(base, m);
+        }
+        let Some(Some(m)) = self.mirrors.get(&base) else {
+            return self.res.guest(&self.dev, mem, addr, size);
+        };
+        if self.ranges.get(&(addr, size)) == Some(&m.version) {
+            return Ok((m.buffer, addr - base));
+        }
+        let page = crate::memory::PAGE;
+        let (p0, p1) = (((addr - base) / page) as usize, ((addr + size - base).div_ceil(page)) as usize);
+        if m.direct[p0..p1].iter().any(|d| *d) {
+            return self.res.guest(&self.dev, mem, addr, size);
+        }
+        let invalid: Vec<usize> = (p0..p1).filter(|p| !m.valid[*p]).collect();
+        if invalid.is_empty() {
+            let (buffer, version) = (m.buffer, m.version);
+            self.ranges.insert((addr, size), version);
+            return Ok((buffer, addr - base));
+        }
+        // Runs of pages to copy.
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for p in invalid {
+            match runs.last_mut() {
+                Some((s, n)) if *s + *n == p => *n += 1,
+                _ => runs.push((p, 1)),
+            }
+        }
+        for (s, n) in runs {
+            self.pending.push((base, s, n));
+        }
+        if self.rendering {
+            return self.res.guest(&self.dev, mem, addr, size);
+        }
+        crate::stats::span("mirror copy", || self.copy_pending(mem))?;
+        let m = self.mirrors[&base].as_ref().unwrap();
+        Ok((m.buffer, addr - base))
+    }
+
+    fn make_mirror(&mut self, mem: &GuestMemory, base: u64, size: u64) -> Option<Mirror> {
+        // Only pools the GPU can read in place (imported) are mirrored.
+        let (src, _) = self.res.guest(&self.dev, mem, base, size).ok()?;
+        self.res.guest_in_place(&self.dev, mem, base, size).filter(|(b, _)| *b == src)?;
+        let d = &self.dev.device;
+        let usage = vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        let buffer = unsafe { d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None) }.ok()?;
+        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        let Some(mt) = self.dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
+            unsafe { d.destroy_buffer(buffer, None) };
+            return None;
+        };
+        let memory = match unsafe { d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) } {
+            Ok(m) => m,
+            Err(_) => {
+                unsafe { d.destroy_buffer(buffer, None) };
+                return None;
+            }
+        };
+        if unsafe { d.bind_buffer_memory(buffer, memory, 0) }.is_err() {
+            unsafe {
+                d.destroy_buffer(buffer, None);
+                d.free_memory(memory, None);
+            }
+            return None;
+        }
+        let pages = size.div_ceil(crate::memory::PAGE) as usize;
+        let mut m = Mirror {
+            base,
+            size,
+            buffer,
+            memory,
+            valid: vec![false; pages],
+            changes: vec![0; pages],
+            direct: vec![false; pages],
+            version: 1,
+        };
+        // Pages the GPU wrote before.
+        for (a, n) in std::mem::take(&mut self.gpu_written) {
+            if !Self::mark_direct(&mut m, a, n) {
+                self.gpu_written.push((a, n));
+            }
+        }
+        Some(m)
+    }
+
+    /// Marks the pages of [addr, addr + size) in `m` as read from guest
+    /// memory; false when the range is not in `m`.
+    fn mark_direct(m: &mut Mirror, addr: u64, size: u64) -> bool {
+        if addr >= m.base + m.size || addr + size <= m.base {
+            return false;
+        }
+        let page = crate::memory::PAGE;
+        let s = (addr.max(m.base) - m.base) / page;
+        let e = ((addr + size).min(m.base + m.size) - m.base).div_ceil(page);
+        m.direct[s as usize..e as usize].fill(true);
+        m.version += 1;
+        true
+    }
+
+    /// nvnCommandBufferUpdateUniformBuffer: `data` written at guest `addr`
+    /// in GPU order (draws before it read the old contents, draws after the
+    /// new), as vkCmdUpdateBuffer into the imported guest memory. Returns
+    /// false when the range isn't imported (the caller writes it itself).
+    pub fn update_buffer(&mut self, mem: &GuestMemory, addr: u64, data: &[u8]) -> bool {
+        let n = data.len() & !3;
+        if n == 0 || n > 0x1_0000 || !addr.is_multiple_of(4) {
+            return false;
+        }
+        let Some((buf, off)) = self.res.guest_in_place(&self.dev, mem, addr, n as u64) else {
+            return false;
+        };
+        self.end_rendering();
+        self.barrier();
+        let cb = self.cmd();
+        unsafe { self.d().cmd_update_buffer(cb, buf, off, &data[..n]) };
+        self.barrier();
+        true
+    }
+
+    /// The GPU writes guest range [addr, addr + size) (storage buffers,
+    /// copies): geometry there is read from guest memory from now on.
+    pub fn gpu_writes(&mut self, addr: u64, size: u64) {
+        let mut found = false;
+        for m in self.mirrors.values_mut().flatten() {
+            found |= Self::mark_direct(m, addr, size);
+        }
+        if !found && self.gpu_written.len() < 4096 {
+            self.gpu_written.push((addr, size));
+        }
+    }
+
+    /// Records the pending page copies into the pools' GPU copies (outside
+    /// a render pass).
+    fn copy_pending(&mut self, mem: &GuestMemory) -> Result<(), String> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.sort();
+        pending.dedup();
+        let page = crate::memory::PAGE;
+        let cb = self.cmd();
+        for (base, s, n) in pending {
+            let Some(Some(m)) = self.mirrors.get(&base) else { continue };
+            let (dst, size) = (m.buffer, m.size);
+            let Ok((src, off)) = self.res.guest(&self.dev, mem, base, size) else {
+                continue;
+            };
+            let start = s as u64 * page;
+            let len = (n as u64 * page).min(size - start);
+            unsafe {
+                self.dev.device.cmd_copy_buffer(
+                    cb,
+                    src,
+                    dst,
+                    &[vk::BufferCopy {
+                        src_offset: off + start,
+                        dst_offset: start,
+                        size: len,
+                    }],
+                )
+            };
+            let m = self.mirrors.get_mut(&base).unwrap().as_mut().unwrap();
+            m.valid[s..s + n].fill(true);
+        }
+        self.barrier();
+        Ok(())
+    }
+
+    /// Starts reading an image's pixels back (as `read_rows`) without
+    /// waiting: the copy goes with the next submission (tagged at least
+    /// `tag`); the rows can be taken
+    /// with `take_rows` once `completed_tag` reaches it.
+    pub fn read_rows_async(&mut self, addr: u64, tag: u64) -> Result<Option<Readback>, String> {
+        let Some(img) = self.images.get(&addr) else { return Ok(None) };
+        if img.depth || !img.rendered {
+            return Ok(None);
+        }
+        // At the size it is rendered at (a scaled frame is shown sharper).
+        let (w, h) = img.dims(0);
+        let s = Surface {
+            width: w,
+            height: h,
+            ..img.surface
+        };
+        let bpp = img.bpp;
+        let size = s.packed_size(bpp);
+        let st = match self.readbacks.iter().position(|(n, _)| *n == size) {
+            Some(i) => self.readbacks.swap_remove(i).1,
+            None => self.staging(size, true)?,
+        };
+        self.end_rendering();
+        self.barrier();
+        let cb = self.cmd();
+        let img = &self.images[&addr];
+        let region = [buffer_image_copy(img, w, h)];
+        unsafe { self.d().cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, st.buffer, &region) };
+        // Goes to the GPU with the next submission (no wait here).
+        self.tag = self.tag.max(tag);
+        self.stats.downloads += 1;
+        Ok(Some(Readback {
+            surface: s,
+            size,
+            staging: st,
+            tag: self.tag,
+        }))
+    }
+
+    /// Reads image `addr` back upscaled to `w` x `h` with FSR 1 (RGBA8
+    /// rows); None when it can't (not rendered, or no FSR on this GPU).
+    pub fn read_rows_fsr(&mut self, addr: u64, w: u32, h: u32, tag: u64) -> Result<Option<Readback>, String> {
+        let Some(img) = self.images.get(&addr) else { return Ok(None) };
+        if img.depth || !img.rendered {
+            return Ok(None);
+        }
+        let (src, surface) = (img.view, img.surface);
+        let srgb = format!("{:?}", img.format).contains("SRGB");
+        if self.fsr.is_none() {
+            let f = super::fsr::Fsr::new(&self.dev);
+            if let Err(e) = &f {
+                eprintln!("swrc: FSR 1 is not available: {e}");
+            }
+            self.fsr = Some(f);
+        }
+        if !matches!(self.fsr, Some(Ok(_))) {
+            return Ok(None);
+        }
+        let size = w as u64 * h as u64 * 4;
+        let st = match self.readbacks.iter().position(|(n, _)| *n == size) {
+            Some(i) => self.readbacks.swap_remove(i).1,
+            None => self.staging(size, true)?,
+        };
+        self.end_rendering();
+        self.barrier();
+        let cb = self.cmd();
+        let Some(Ok(fsr)) = self.fsr.as_mut() else { unreachable!() };
+        let out = fsr.run(&self.dev, cb, src, srgb, w, h)?;
+        let region = [vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })];
+        unsafe { self.d().cmd_copy_image_to_buffer(cb, out, vk::ImageLayout::GENERAL, st.buffer, &region) };
+        self.tag = self.tag.max(tag);
+        self.stats.downloads += 1;
+        Ok(Some(Readback {
+            surface: Surface {
+                width: w,
+                height: h,
+                ..surface
+            },
+            size,
+            staging: st,
+            tag: self.tag,
+        }))
+    }
+
+    /// The rows of a finished readback (its buffer is kept for reuse).
+    /// Hands a buffer from `take_rows` back for reuse.
+    pub fn recycle_rows(rows: Vec<u8>) {
+        let mut pool = ROW_BUFFERS.lock().unwrap();
+        if pool.len() < 3 {
+            pool.push(rows);
+        }
+    }
+
+    pub fn take_rows(&mut self, r: Readback) -> (Surface, Vec<u8>) {
+        // Into a recycled buffer: a fresh 8 MB a frame page-faulted on write.
+        let mut rows = ROW_BUFFERS.lock().unwrap().pop().unwrap_or_default();
+        rows.clear();
+        rows.extend_from_slice(unsafe { std::slice::from_raw_parts(r.staging.ptr, r.size as usize) });
+        if self.readbacks.len() < 4 {
+            self.readbacks.push((r.size, r.staging));
+        } else {
+            unsafe {
+                self.d().destroy_buffer(r.staging.buffer, None);
+                self.d().free_memory(r.staging.memory, None);
+            }
+        }
+        (r.surface, rows)
+    }
+
+    /// The pixels of an image as tightly packed rows (blocks), read straight
+    /// from the GPU without touching guest memory (for presenting).
+    pub fn read_rows(&mut self, addr: u64) -> Result<Option<(Surface, Vec<u8>)>, String> {
+        let Some(img) = self.images.get(&addr) else { return Ok(None) };
+        if img.depth || !img.rendered {
+            return Ok(None);
+        }
+        let (w, h) = img.dims(0);
+        let s = Surface {
+            width: w,
+            height: h,
+            ..img.surface
+        };
+        let bpp = img.bpp;
+        let size = s.packed_size(bpp);
+        let st = self.staging(size, true)?;
+        self.end_rendering();
+        self.barrier();
+        let cb = self.cmd();
+        let img = &self.images[&addr];
+        let region = [buffer_image_copy(img, w, h)];
+        unsafe { self.d().cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, st.buffer, &region) };
+        self.wait_idle();
+        let rows = unsafe { std::slice::from_raw_parts(st.ptr, size as usize) }.to_vec();
+        unsafe {
+            self.d().destroy_buffer(st.buffer, None);
+            self.d().free_memory(st.memory, None);
+        }
+        self.stats.downloads += 1;
+        Ok(Some((s, rows)))
+    }
+
+    /// Binds render targets (image keys from `image`).
+    pub fn set_targets(&mut self, colors: Vec<Option<u64>>, depth: Option<u64>) {
+        let subs = vec![(0, 0); colors.len() + 1];
+        self.set_targets_at(colors, depth, subs);
+    }
+
+    /// Binds render targets, each at a (layer, level): `subs` has one per
+    /// colour target, then the depth target's.
+    pub fn set_targets_at(&mut self, colors: Vec<Option<u64>>, depth: Option<u64>, subs: Vec<(u32, u32)>) {
+        if colors != self.colors || depth != self.depth || subs != self.subs {
+            if crate::env_flag!("SWRC_RTLOG") {
+                let desc = |k: &Option<u64>| {
+                    k.and_then(|k| {
+                        self.images.get(&k).map(|i| {
+                            format!(
+                                "{k:x}:{}x{}x{}:f{:x}",
+                                i.surface.width,
+                                i.surface.height,
+                                i.surface.layer_count(),
+                                i.surface.format
+                            )
+                        })
+                    })
+                };
+                eprintln!(
+                    "[rt] f{} colors {:?} depth {:?} subs {:?}",
+                    crate::nvn::presents(),
+                    colors.iter().map(desc).collect::<Vec<_>>(),
+                    desc(&depth),
+                    subs
+                );
+            }
+            self.end_pass();
+            self.colors = colors;
+            self.depth = depth;
+            self.subs = subs;
+            // One scale for the whole pass: the resolution scale when every
+            // target may be scaled, else 1 (attachments of different sizes
+            // would render into a corner of the larger).
+            let bound: Vec<u64> = self.colors.iter().flatten().copied().chain(self.depth).collect();
+            let all = bound.iter().all(|k| self.images.get(k).is_none_or(|i| i.scalable()));
+            let want = if all { crate::graphics::resolution_scale() } else { 1.0 };
+            for k in bound {
+                self.promote_to(k, want);
+            }
+        }
+    }
+
+    /// Remakes image `key` at `want` (1 when it may not be scaled).
+    fn promote_to(&mut self, key: u64, want: f32) {
+        let Some(img) = self.images.get(&key) else { return };
+        let want = if img.scalable() { want } else { 1.0 };
+        if (img.scale - want).abs() < 1e-3 {
+            return;
+        }
+        let Ok(mut new) = Image::new_scaled(&self.dev, img.surface, want) else {
+            return;
+        };
+        if crate::env_flag!("SWRC_RTLOG") {
+            eprintln!("[rt] {key:x} {}x{} remade at {want}", img.surface.width, img.surface.height);
+        }
+        let d = self.dev.device.clone();
+        self.barrier();
+        let cb = self.cmd();
+        new.transition(&d, cb, vk::ImageLayout::GENERAL);
+        let old = self.images.remove(&key).unwrap();
+        super::target::blit_all(&d, cb, &old, &new);
+        (new.dirty, new.rendered, new.fingerprint, new.checked, new.stable, new.stale) =
+            (old.dirty, old.rendered, old.fingerprint, old.checked, old.stable, old.stale);
+        (new.chunk_fps, new.chunk_next, new.dynamic) = (old.chunk_fps.clone(), old.chunk_next, old.dynamic);
+        self.images.insert(key, new);
+        self.retired[self.slot].push(old);
+        self.barrier();
+    }
+
+    /// The image to transfer guest-sized data with for `key`: itself, or
+    /// for a scaled image its guest-sized shadow (brought up to date first
+    /// when `read`).
+    fn guest_sized(&mut self, key: u64, read: bool) -> Result<vk::Image, String> {
+        let d = self.dev.device.clone();
+        let img = self.images.get(&key).ok_or("no such image")?;
+        if img.scale == 1.0 {
+            return Ok(img.image);
+        }
+        if img.shadow.is_none() {
+            let mut sh = Image::new(&self.dev, img.surface)?;
+            let cb = self.cmd();
+            sh.transition(&d, cb, vk::ImageLayout::GENERAL);
+            self.images.get_mut(&key).unwrap().shadow = Some(Box::new(sh));
+        }
+        if read {
+            self.barrier();
+            let cb = self.cmd();
+            let img = &self.images[&key];
+            super::target::blit_all(&d, cb, img, img.shadow.as_ref().unwrap());
+            self.barrier();
+        }
+        Ok(self.images[&key].shadow.as_ref().unwrap().image)
+    }
+
+    /// After writing a scaled image's shadow: blits it up into the image.
+    #[allow(clippy::wrong_self_convention)]
+    fn from_guest_sized(&mut self, key: u64) {
+        if !self.images.get(&key).is_some_and(|i| i.scale != 1.0 && i.shadow.is_some()) {
+            return;
+        }
+        let d = self.dev.device.clone();
+        let cb = self.cmd();
+        let img = &self.images[&key];
+        super::target::blit_all(&d, cb, img.shadow.as_ref().unwrap(), img);
+        self.barrier();
+    }
+
+    /// `target_extent` in guest pixels (the targets may be rendered larger).
+    pub fn guest_extent(&self) -> Option<vk::Extent2D> {
+        let e = self.target_extent()?;
+        let s = self.target_scale();
+        Some(if s == 1.0 {
+            e
+        } else {
+            vk::Extent2D {
+                width: ((e.width as f32 / s).round() as u32).max(1),
+                height: ((e.height as f32 / s).round() as u32).max(1),
+            }
+        })
+    }
+
+    /// What the renderer holds, for SWRC_MEMLOG.
+    pub fn mem_report(&self) -> String {
+        let retired: usize = self.retired.iter().map(|r| r.len()).sum();
+        let transient: usize = self.transient.iter().map(|t| t.len()).sum();
+        format!(
+            "images {} (shadows {}), retired {retired}, staging in flight {transient}, pooled {} MB, readbacks {}, mirrors {}, {}; {}",
+            self.images.len(),
+            self.images.values().filter(|i| i.shadow.is_some()).count(),
+            self.staging_pooled >> 20,
+            self.readbacks.len(),
+            self.mirrors.len(),
+            self.res.report(),
+            super::target::heap_report()
+        )
+    }
+
+    /// The resolution scale of the bound targets (1 with none).
+    pub fn target_scale(&self) -> f32 {
+        self.colors
+            .iter()
+            .flatten()
+            .copied()
+            .chain(self.depth)
+            .find_map(|k| self.images.get(&k))
+            .map_or(1.0, |i| i.scale)
+    }
+
+    /// The (layer, level) bound for colour target `i` (or depth: `i` past the colours).
+    fn sub(&self, i: usize) -> (u32, u32) {
+        self.subs.get(i).copied().unwrap_or((0, 0))
+    }
+
+    /// The bound targets with their layers and levels (to restore later).
+    pub fn bound(&self) -> Bound {
+        (self.colors.clone(), self.depth, self.subs.clone())
+    }
+
+    pub fn targets(&self) -> (&[Option<u64>], Option<u64>) {
+        (&self.colors, self.depth)
+    }
+
+    /// The size of the bound targets (the smallest of them).
+    pub fn target_extent(&self) -> Option<vk::Extent2D> {
+        let mut e: Option<vk::Extent2D> = None;
+        let n = self.colors.len();
+        let bound = self
+            .colors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.map(|c| (c, i)))
+            .chain(self.depth.map(|d| (d, n)));
+        for (a, i) in bound {
+            if let Some(img) = self.images.get(&a) {
+                let level = self.sub(i).1;
+                let (w, h) = img.dims(level);
+                e = Some(match e {
+                    None => vk::Extent2D { width: w, height: h },
+                    Some(e) => vk::Extent2D {
+                        width: e.width.min(w),
+                        height: e.height.min(h),
+                    },
+                });
+            }
+        }
+        e
+    }
+
+    /// Starts rendering to the bound targets (if not already).
+    pub fn begin_rendering(&mut self) -> Option<vk::Extent2D> {
+        let extent = self.target_extent()?;
+        if self.rendering {
+            return Some(extent);
+        }
+        let targets: Vec<u64> = self.colors.iter().flatten().copied().chain(self.depth).collect();
+        self.sync_images(&targets);
+        if !self.pending.is_empty()
+            && let Some(mem) = self.mem_view.take()
+        {
+            let _ = self.copy_pending(&mem);
+            self.mem_view = Some(mem);
+        }
+        let attachment = |view: vk::ImageView| {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::GENERAL)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+        };
+        // Views of the bound layer and level of each target.
+        let n = self.colors.len();
+        let mut views: Vec<Option<vk::ImageView>> = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            let key = if i < n { self.colors[i] } else { self.depth };
+            let (layer, level) = self.sub(i);
+            let d = self.dev.device.clone();
+            views.push(key.and_then(|k| self.images.get_mut(&k)).map(|img| img.attachment_view(&d, layer, level)));
+        }
+        let colors: Vec<vk::RenderingAttachmentInfo> = views[..n]
+            .iter()
+            .map(|v| match v {
+                Some(v) => attachment(*v),
+                None => vk::RenderingAttachmentInfo::default().image_view(vk::ImageView::null()),
+            })
+            .collect();
+        let depth_img = self.depth.and_then(|a| self.images.get(&a));
+        let depth = views[n].map(attachment);
+        let stencil = depth_img
+            .filter(|img| img.aspect().contains(vk::ImageAspectFlags::STENCIL))
+            .and(views[n])
+            .map(attachment);
+        let mut info = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D::default(),
+                extent,
+            })
+            .layer_count(1)
+            .color_attachments(&colors);
+        if let Some(d) = depth.as_ref() {
+            info = info.depth_attachment(d);
+        }
+        if let Some(s) = stencil.as_ref() {
+            info = info.stencil_attachment(s);
+        }
+        let cb = self.cmd();
+        if self.gpuprof.is_some() {
+            let label = self.pass_label(extent);
+            self.pass_draws = self.chunk_draws;
+            if let Some(p) = self.gpuprof.as_mut() {
+                p.mark(&self.dev.device, cb, self.slot, label);
+            }
+        }
+        unsafe { self.d().cmd_begin_rendering(cb, &info) };
+        self.stats.passes += 1;
+        self.rendering = true;
+        for a in self.colors.clone().into_iter().flatten().chain(self.depth) {
+            if let Some(img) = self.images.get_mut(&a) {
+                img.dirty = true;
+                img.rendered = true;
+            }
+        }
+        Some(extent)
+    }
+
+    /// SWRC_GPUPROF: a pass's label, by its size and attachment formats.
+    fn pass_label(&self, extent: vk::Extent2D) -> String {
+        let fmt = |k: Option<u64>| k.and_then(|k| self.images.get(&k)).map(|i| format!("{:?}", i.format).to_lowercase());
+        let colors: Vec<String> = self.colors.iter().filter_map(|c| fmt(*c)).collect();
+        let depth = fmt(self.depth).map(|d| format!(" +{d}")).unwrap_or_default();
+        format!("pass {}x{} [{}]{depth}", extent.width, extent.height, colors.join(","))
+    }
+
+    /// Draw counts in buckets, so passes of one kind share a label.
+    fn draw_bucket(draws: u32) -> &'static str {
+        match draws {
+            0 => "(clear only)",
+            1..=3 => "(1-3 draws)",
+            4..=50 => "(4-50 draws)",
+            51..=500 => "(51-500 draws)",
+            _ => "(500+ draws)",
+        }
+    }
+
+    /// Ends the render pass and makes everything rendered visible (for
+    /// copies, readbacks and other transfers).
+    pub fn end_rendering(&mut self) {
+        self.end_pass();
+        if !self.unsynced.is_empty() {
+            self.barrier();
+        }
+    }
+
+    /// Ends the render pass without a barrier: its targets wait for one
+    /// until something uses them (`sync_images`).
+    fn end_pass(&mut self) {
+        if self.rendering {
+            unsafe { self.dev.device.cmd_end_rendering(self.cbs[self.slot]) };
+            self.rendering = false;
+            if self.gpuprof.is_some() {
+                let draws = self.chunk_draws.saturating_sub(self.pass_draws);
+                let cb = self.cbs[self.slot];
+                let slot = self.slot;
+                let extent = self.target_extent().unwrap_or_default();
+                let label = format!("{} {}", self.pass_label(extent), Self::draw_bucket(draws));
+                if let Some(p) = self.gpuprof.as_mut() {
+                    p.relabel_last_pass(slot, label);
+                    p.mark(&self.dev.device, cb, slot, "between passes".into());
+                }
+            }
+            let written: Vec<u64> = self.colors.iter().flatten().copied().chain(self.depth).collect();
+            self.unsynced.extend(written);
+        }
+    }
+
+    /// A barrier if any of `keys` was rendered since the last one (ending
+    /// the current pass first when it must).
+    pub fn sync_images(&mut self, keys: &[u64]) {
+        if keys.iter().any(|k| self.unsynced.contains(k)) {
+            self.end_pass();
+            self.barrier();
+        }
+    }
+
+    /// Clears within `rect` (the scissor) of the bound targets.
+    pub fn clear(&mut self, clear: Clear, rect: Rect) {
+        let target = match clear {
+            Clear::Color { index, .. } => self.colors.get(index).copied().flatten(),
+            Clear::DepthStencil { .. } => self.depth,
+        };
+        let Some(target) = target else { return };
+        let Some(extent) = self.begin_rendering() else { return };
+        let rect = rect.scaled(self.target_scale());
+        let Some(r) = rect.clip(extent.width, extent.height) else { return };
+        let aspect = self.images[&target].aspect();
+        let att = match clear {
+            Clear::Color { index, value } => vk::ClearAttachment::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .color_attachment(index as u32)
+                .clear_value(vk::ClearValue { color: value }),
+            Clear::DepthStencil { depth, stencil } => {
+                let mut mask = vk::ImageAspectFlags::empty();
+                if depth.is_some() {
+                    mask |= vk::ImageAspectFlags::DEPTH;
+                }
+                if stencil.is_some() && aspect.contains(vk::ImageAspectFlags::STENCIL) {
+                    mask |= vk::ImageAspectFlags::STENCIL;
+                }
+                if mask.is_empty() {
+                    return;
+                }
+                vk::ClearAttachment::default().aspect_mask(mask).clear_value(vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: depth.unwrap_or(1.0),
+                        stencil: stencil.unwrap_or(0),
+                    },
+                })
+            }
+        };
+        let rects = [vk::ClearRect {
+            rect: r,
+            base_array_layer: 0,
+            layer_count: 1,
+        }];
+        unsafe { self.d().cmd_clear_attachments(self.cbs[self.slot], &[att], &rects) };
+        self.stats.clears += 1;
+    }
+
+    /// Copies (or, for different sizes, formats or a mirror flag, blits) a
+    /// region of one image into another. `flags` are NVN copy flags.
+    pub fn copy(&mut self, src: u64, sr: Region, dst: u64, dr: Region, flags: u32) {
+        let linear = flags & copy_flags::LINEAR_FILTER != 0;
+        let (mirror_x, mirror_y) = (flags & copy_flags::MIRROR_X != 0, flags & copy_flags::MIRROR_Y != 0);
+        self.end_rendering();
+        if !(self.images.contains_key(&src) && self.images.contains_key(&dst)) {
+            return;
+        }
+        // A copy of a scaled image is scaled too (depth copied for later
+        // sampling, scene copies for effects): otherwise it keeps a quarter.
+        let (ss, ds) = (self.images[&src].scale, self.images[&dst].scale);
+        if ss != ds && ss != 1.0 {
+            self.promote_to(dst, ss);
+        }
+        let cb = self.cmd();
+        let (s, d) = (&self.images[&src], &self.images[&dst]);
+        // Regions in guest pixels, on images at their scales.
+        let (sr, dr) = (sr.scaled(s.scale), dr.scaled(d.scale));
+        // The regions' layers (both copy the same number).
+        let n = sr.d.max(1).min(dr.d.max(1)) as u32;
+        let layers = |img: &Image, z: i32| (z.max(0) as u32).min(img.surface.layer_count().saturating_sub(1));
+        let (sz, dz) = (layers(s, sr.z), layers(d, dr.z));
+        let n = n.min(s.surface.layer_count() - sz).min(d.surface.layer_count() - dz).max(1);
+        // A 3D image's slices are depth: copies take them one at a time.
+        let three_d = s.kind == Kind::Tex3D || d.kind == Kind::Tex3D;
+        let n = if three_d { 1 } else { n };
+        let sub = |img: &Image, z: u32| {
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(img.aspect())
+                .base_array_layer(img.slice(z).0)
+                .layer_count(n)
+        };
+        let zo = |img: &Image, z: u32| img.slice(z).1;
+        let s_area = (sr.w.max(0) as u32, sr.h.max(0) as u32);
+        let d_area = (dr.w.max(0) as u32, dr.h.max(0) as u32);
+        let mirrored = (mirror_x || mirror_y) && !s.depth;
+        if (s_area == d_area && s.format == d.format || (s.depth && s_area == d_area)) && !mirrored {
+            let w = s_area.0.min(d_area.0);
+            let h = s_area.1.min(d_area.1);
+            let region = [vk::ImageCopy::default()
+                .src_subresource(sub(s, sz))
+                .src_offset(vk::Offset3D {
+                    x: sr.x,
+                    y: sr.y,
+                    z: zo(s, sz),
+                })
+                .dst_subresource(sub(d, dz))
+                .dst_offset(vk::Offset3D {
+                    x: dr.x,
+                    y: dr.y,
+                    z: zo(d, dz),
+                })
+                .extent(vk::Extent3D { width: w, height: h, depth: 1 })];
+            unsafe {
+                self.d()
+                    .cmd_copy_image(cb, s.image, vk::ImageLayout::GENERAL, d.image, vk::ImageLayout::GENERAL, &region)
+            };
+        } else {
+            let region = [vk::ImageBlit::default()
+                .src_subresource(sub(s, sz))
+                .src_offsets([
+                    vk::Offset3D {
+                        x: sr.x,
+                        y: sr.y,
+                        z: zo(s, sz),
+                    },
+                    vk::Offset3D {
+                        x: sr.x + sr.w,
+                        y: sr.y + sr.h,
+                        z: zo(s, sz) + 1,
+                    },
+                ])
+                .dst_subresource(sub(d, dz))
+                // A mirror swaps the destination's edges on that axis.
+                .dst_offsets({
+                    let (x0, x1) = if mirror_x { (dr.x + dr.w, dr.x) } else { (dr.x, dr.x + dr.w) };
+                    let (y0, y1) = if mirror_y { (dr.y + dr.h, dr.y) } else { (dr.y, dr.y + dr.h) };
+                    [
+                        vk::Offset3D { x: x0, y: y0, z: zo(d, dz) },
+                        vk::Offset3D {
+                            x: x1,
+                            y: y1,
+                            z: zo(d, dz) + 1,
+                        },
+                    ]
+                })];
+            let filter = if linear && !s.depth { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+            unsafe {
+                self.d()
+                    .cmd_blit_image(cb, s.image, vk::ImageLayout::GENERAL, d.image, vk::ImageLayout::GENERAL, &region, filter)
+            };
+        }
+        let d = self.images.get_mut(&dst).unwrap();
+        d.dirty = true;
+        d.rendered = true;
+        self.barrier();
+        self.stats.copies += 1;
+    }
+}
+
+/// NVN copy flags (NVNcopyFlags).
+pub mod copy_flags {
+    pub const LINEAR_FILTER: u32 = 1 << 0;
+    pub const MIRROR_X: u32 = 1 << 2;
+    pub const MIRROR_Y: u32 = 1 << 3;
+}
+
+fn buffer_image_copy(img: &Image, w: u32, h: u32) -> vk::BufferImageCopy {
+    vk::BufferImageCopy::default()
+        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(img.aspect()).layer_count(1))
+        .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        self.wait_idle();
+        if let Some(mut p) = self.gpuprof.take() {
+            p.destroy(&self.dev.device);
+        }
+        if let Some(Ok(f)) = self.fsr.take() {
+            f.destroy(&self.dev.device);
+        }
+        let d = &self.dev.device;
+        unsafe {
+            let _ = d.device_wait_idle();
+            for img in self.images.values().chain(self.parked.iter()) {
+                img.destroy(d);
+            }
+            self.res.destroy(d);
+            for f in self.fences {
+                d.destroy_fence(f, None);
+            }
+            for m in self.mirrors.values().flatten() {
+                d.destroy_buffer(m.buffer, None);
+                d.free_memory(m.memory, None);
+            }
+            for st in self.staging_pool.values().flatten().chain(self.transient.iter().flatten()) {
+                d.destroy_buffer(st.buffer, None);
+                d.free_memory(st.memory, None);
+            }
+            d.destroy_command_pool(self.pool, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{perm, state};
+
+    #[test]
+    fn clears_and_copies_on_the_gpu() {
+        let mut b = match Backend::new() {
+            Ok(b) => b,
+            Err(e) => return eprintln!("SKIPPED: {e}"),
+        };
+        let mut mem = GuestMemory::new().unwrap();
+        mem.map(0x1000_0000, 0x10_0000, state::HEAP, perm::RW).unwrap();
+        let a = Surface {
+            addr: 0x1000_0000,
+            width: 64,
+            height: 32,
+            format: 0x25,
+            tile_h: 1,
+            stride: 0,
+            ..Default::default()
+        };
+        let c = Surface {
+            addr: 0x1008_0000,
+            width: 32,
+            height: 16,
+            format: 0x25,
+            tile_h: 0,
+            stride: 128,
+            ..Default::default()
+        };
+        let ka = b.image(&mem, a).unwrap();
+        let kc = b.image(&mem, c).unwrap();
+        b.set_targets(vec![Some(ka)], None);
+        let red = vk::ClearColorValue { float32: [1.0, 0.0, 0.0, 1.0] };
+        let blue = vk::ClearColorValue { float32: [0.0, 0.0, 1.0, 1.0] };
+        b.clear(Clear::Color { index: 0, value: red }, Rect::full());
+        b.clear(Clear::Color { index: 0, value: blue }, Rect { x: 8, y: 4, w: 8, h: 4 });
+        // Scaled copy of the 64x32 target into the 32x16 linear one.
+        b.copy(
+            ka,
+            Region {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 32,
+                ..Default::default()
+            },
+            kc,
+            Region {
+                x: 0,
+                y: 0,
+                w: 32,
+                h: 16,
+                ..Default::default()
+            },
+            0,
+        );
+        b.download(&mut mem, ka).unwrap();
+        b.download(&mut mem, kc).unwrap();
+        let px = |s: &Surface, x: u32, y: u32| {
+            let o = if s.stride != 0 {
+                (y * s.stride + x * 4) as u64
+            } else {
+                crate::nvn::layout::block_linear_offset(x, y, s.width, 4, s.tile_h)
+            };
+            mem.read_vec(s.addr + o, 4).unwrap()
+        };
+        assert_eq!(px(&a, 0, 0), [255, 0, 0, 255]);
+        assert_eq!(px(&a, 9, 5), [0, 0, 255, 255]);
+        assert_eq!(px(&a, 16, 8), [255, 0, 0, 255]);
+        assert_eq!(px(&c, 5, 3), [0, 0, 255, 255]);
+        assert_eq!(px(&c, 20, 10), [255, 0, 0, 255]);
+        eprintln!("{:?}", b.stats);
+    }
+}
+
+/// Frame read-back buffers, reused (see `Backend::take_rows`).
+static ROW_BUFFERS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
+/// Where an upload's guest bytes are: mapped guest memory (address, length)
+/// or a copy.
+#[derive(Clone)]
+enum UnpackSource {
+    Mapped(usize, usize),
+    Owned(std::sync::Arc<Vec<u8>>),
+}
+
+impl UnpackSource {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            UnpackSource::Mapped(p, n) => unsafe { std::slice::from_raw_parts(*p as *const u8, *n) },
+            UnpackSource::Owned(v) => v,
+        }
+    }
+}
+
+/// Threads that unpack texture uploads (block-linear to rows) off the GPU
+/// queue thread.
+mod unpack_pool {
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    type Job = Box<dyn FnOnce() + Send>;
+
+    static OUTSTANDING: Mutex<usize> = Mutex::new(0);
+    static DONE: Condvar = Condvar::new();
+
+    fn sender() -> &'static Mutex<std::sync::mpsc::Sender<Job>> {
+        static TX: OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
+        TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Job>();
+            let rx = std::sync::Arc::new(Mutex::new(rx));
+            // Leave cores for the title's threads and the GPU queue thread.
+            let n = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(4).clamp(2, 8);
+            for i in 0..n {
+                let rx = rx.clone();
+                let _ = std::thread::Builder::new().name(format!("swrc-unpack-{i}")).spawn(move || {
+                    loop {
+                        let job = rx.lock().unwrap().recv();
+                        let Ok(job) = job else { return };
+                        job();
+                        let mut o = OUTSTANDING.lock().unwrap();
+                        *o -= 1;
+                        if *o == 0 {
+                            DONE.notify_all();
+                        }
+                    }
+                });
+            }
+            Mutex::new(tx)
+        })
+    }
+
+    pub fn spawn(job: Job) {
+        *OUTSTANDING.lock().unwrap() += 1;
+        if sender().lock().unwrap().send(job).is_err() {
+            *OUTSTANDING.lock().unwrap() -= 1;
+        }
+    }
+
+    /// Waits until every unpack job has finished.
+    pub fn wait() {
+        let mut o = OUTSTANDING.lock().unwrap();
+        while *o > 0 {
+            o = DONE.wait(o).unwrap();
+        }
+    }
+}

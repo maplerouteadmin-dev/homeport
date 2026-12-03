@@ -1,0 +1,45 @@
+//! Sends everything the program prints to a file: for launches with no
+//! console to read (from Steam, Big Picture or a Steam Deck's Game Mode).
+//! On Windows the console window Steam would open is closed too.
+
+use std::path::Path;
+
+/// Points stdout and stderr at `path` (created or truncated).
+pub fn log_to_file(path: &Path) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::File::create(path)?;
+    redirect(file)
+}
+
+#[cfg(unix)]
+fn redirect(file: std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    for target in [1, 2] {
+        if unsafe { libc::dup2(file.as_raw_fd(), target) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn redirect(file: std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::System::Console::{FreeConsole, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+    // Rust looks the handles up on every write, so both now go to the file.
+    let h = file.into_raw_handle();
+    unsafe {
+        SetStdHandle(STD_OUTPUT_HANDLE, h as _);
+        SetStdHandle(STD_ERROR_HANDLE, h as _);
+        // The console Windows made for this launch is not needed.
+        FreeConsole();
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn redirect(_file: std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}

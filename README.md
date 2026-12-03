@@ -1,0 +1,150 @@
+# ⚓ Homeport
+
+**Bring your games home to PC.**
+
+Homeport turns a game you dumped from your own Nintendo Switch into a native
+PC program. It isn't an emulator: the game's code is translated once into
+real PC code. It then runs like any other PC game, with higher resolutions,
+your own controller and settings, and steady frame pacing, on Windows and
+on a Steam Deck.
+
+> Homeport contains no keys, firmware or game data, and it never downloads
+> any. Use only files dumped from your own console and your own cartridges
+> or account.
+
+---
+
+## What you need
+
+| | |
+|---|---|
+| **Your keys** | `prod.keys`, dumped from your own console (Lockpick_RCM). `title.keys` too, if your game came from the eShop. |
+| **Your game** | Your own dump of it: an `.xci` from your cartridge, or an `.nsp` from your account (nxdumptool). Add any updates and DLC you want, each dumped as its own `.nsp` from your console; a cartridge dump that carries its update is used as is. |
+| **Console firmware** | For the console's fonts. If you have ever installed firmware in Ryujinx or a yuzu-family emulator, Homeport finds it there. |
+| **A PC** | Windows 10 or 11, a Vulkan GPU (any GeForce/Radeon from the last ~8 years), 16 GB RAM, about 20 GB of free disk. Or Linux, including a Steam Deck: see [docs/steam-deck.md](docs/steam-deck.md). |
+| **Build tools** | Visual Studio Build Tools (C++), and for faster results LLVM (clang). The first conversion compiles the game. |
+
+## Getting started
+
+Open **Homeport** (`swrc-gui.exe`). The games Homeport supports are listed
+on the left, grey until you set them up. Fill in the steps on the right:
+
+1. **Your keys.** Click **Find automatically**. Homeport checks the folders
+   emulators and dumping tools use and says where it found them (and the
+   console fonts). Or **Browse…** to your `prod.keys`.
+2. **Your game.** Click **Find automatically**. Homeport searches your
+   emulators' game folders, Downloads, Desktop, Documents and Games, and
+   lists every `.nsp` and `.xci` it finds. Click yours, or **Browse…**. It
+   recognises matching updates and DLC from the contents of their `.nsp`
+   files and adds them below the game; use **Add…** for any others. The game
+   appears in the list on the left with its own picture.
+3. **Where to keep your games.** One folder; each game gets its own inside.
+4. **Your save (optional).** Carry on from your Switch or an emulator:
+   **Find automatically** looks in Ryujinx and yuzu-family emulators; for
+   your Switch's save, export it with JKSV or Checkpoint and **Browse…** to
+   that folder. Your current save is backed up first.
+
+Click **Prepare game**. Homeport extracts the game, takes the console
+fonts, prepares the game's shaders, translates its code and builds it. The
+first time takes 10 to 30 minutes; the progress bar says what it's doing.
+When it's done, the game lights up on the left: click it to play, or press
+**▶ Play**.
+
+## Playing
+
+- **Choose a save.** Every start shows your saves: a picture of where you
+  were, when the game last saved, when and where it was last played, play
+  time. Continue one, or start a **New save**. (Rename, copy or remove
+  saves: right-click the game > **Saves…**.) Continuing a save goes
+  straight into it after the title.
+- **The menu.** Press **F1**, or **− and +** together on a controller. The
+  D-pad or stick moves, A chooses, B goes back, LB/RB change page:
+  - **Game**: resume, or quit the game.
+  - **Controllers**: which controller is which player, layout and
+    remapping; the game's button prompts match your pad. Keyboard keys can
+    be rebound (WASD moves, L/K/I/J are A/B/X/Y, Enter is +; click the
+    game to use the mouse as the camera stick, Esc lets go).
+  - **Graphics**: resolution (shown as the real picture size), anisotropic
+    filtering, screen shape (bars or stretch on ultrawide and 16:10),
+    FSR 1 upscaling, full screen (F11 too).
+  - **Performance**: frame-time graph and figures; **Stats** puts them in
+    the title bar or on screen.
+  - **Debug**: a screenshot, or a diagnostics report for a bug report.
+- **Typing.** When the game asks for text, the console's keyboard opens at
+  the bottom of the screen; type on your keyboard or pick keys with the
+  controller.
+- **Steam and the desktop.** **Add to Steam** puts the game in your Steam
+  library (Big Picture, or a Steam Deck's Game Mode) with its own name and
+  artwork; **Desktop shortcut** makes a shortcut with the game's icon.
+  Both start the game the same way as Homeport.
+
+## Your saves on two computers
+
+Play on a PC and a Steam Deck? Link them once: **Link another computer**
+under the game list, **Show a code** on one, type it on the other. From
+then on, whenever both are on the same Wi-Fi, saves sync by themselves
+(before and after play, and every two minutes in the background). Nothing
+is ever overwritten or deleted: a newer copy replaces an older one after
+backing it up, a save played on both since they last matched is kept as
+two, removing a save only removes it on that computer, and the picker
+says when each save last synced. Without linking, saves can also go
+through any shared folder (Syncthing, OneDrive, Dropbox).
+
+## Compatible games
+
+Homeport converts each game's own code, so every game needs testing. This
+list is kept up to date as games are tried.
+
+| Game | Title ID | Version | Status | Notes |
+|---|---|---|---|---|
+| Pokémon Shield | `01008DB008C2C000` | 1.0.0 (base) | ✅ Playable | Steady 30 fps on Windows and a Steam Deck; tested through Postwick, the Slumbering Weald, wild and trainer battles, menus, saving; a two-hour soak test passes. Resolution up to 6K. |
+| Animal Crossing: New Horizons | `01006F8002326000` | 1.0.0 (base) | ✅ Playable | Steady 30 fps on Windows and a Steam Deck (handheld, 1x resolution); tested from the opening and the character creator through the first day on the island: the tent, Resident Services, the phone, the campfire, saving. |
+| Pokémon Sword | `0100ABF008968000` | 1.0.0 (base) | ❔ Untested | The same engine and code as Shield, so expected to behave the same. |
+
+✅ Playable: through what was tested without crashes or blocking glitches.
+🟡 In progress: starts and runs, with known problems. ❌ Not working.
+❔ Untested. Tried a game? Add a row with what you tested, what went wrong,
+and the Homeport version.
+
+## Good to know
+
+- **Where things are.** Each game has its own folder under the games
+  folder: the converted game, `save/` and `saves/` (your saves),
+  `save_backups/` (every copy Homeport replaced), `shader_cache/`,
+  `crash_reports/`, `last_run.log` (when started from Steam or a shortcut).
+- **What Homeport changes on your PC.** Only when you ask: Add to Steam
+  edits Steam's non-Steam game list (backed up first); Desktop shortcut
+  writes one shortcut; linking computers starts a small sync helper with
+  Windows (Startup folder) or with your Deck (a user service). Nothing else.
+- **30 fps.** Games run at the speed they were made for; higher frame rates
+  need game-specific work.
+- **First-time stutters** fade: shaders are prepared when the game is, and
+  pipelines are kept from one run to the next.
+- **Updates and DLC** can be added below the game. Changing either list means
+  preparing the game again. **Homeport updates itself** when a new version is
+  out (a banner; **Update now**).
+- **If the game stops with an error**, Homeport shows the last log lines and
+  saves a report in `crash_reports/`; the first line says which build.
+- Save sync between computers is checked for tampering but not encrypted:
+  it's for your home network.
+
+## Troubleshooting
+
+| Problem | What to do |
+|---|---|
+| "No prod.keys in the usual places" | Browse to your `prod.keys`. It must come from your console. |
+| "Console fonts: not found" | Install your console's firmware in Ryujinx or a yuzu-family emulator, or choose its folder in Troubleshooting tools. |
+| Prepare game stops at "Compiling" | Install Visual Studio Build Tools with "Desktop development with C++". |
+| The game window is black or closes | Homeport shows the last log lines (**Show log** has everything); update your GPU driver. |
+| "is an update, not the base game" | Choose the base game as the game, and add the update to the Updates and DLC list. |
+| Buttons feel swapped | Menu → Controllers → your pad → Layout. |
+| It's not smooth | Menu → Performance shows where time goes; lower Resolution if the GPU is busy (0.67x on a Steam Deck in busy areas). |
+| The game keeps running after I closed it | It shouldn't any more; if it does, the log in `crash_reports/` helps. |
+
+## For developers
+
+See [docs/developers.md](docs/developers.md) (architecture and the `swrc`
+pipeline), [docs/process.md](docs/process.md) (bringing up a new game),
+[docs/debugging.md](docs/debugging.md) (every diagnostic switch),
+[docs/worklog.md](docs/worklog.md) and [docs/roadmap.md](docs/roadmap.md).
+Homeport is MIT licensed ([LICENSE](LICENSE)).

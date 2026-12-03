@@ -1,0 +1,1453 @@
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+use swrc_formats::{
+    elf,
+    keys::KeySet,
+    nca::{ContentType, Nca, SubReader},
+    nso,
+    pfs0::{Entry, Pfs0},
+    romfs::RomFs,
+    ticket,
+};
+
+#[derive(Parser)]
+#[command(name = "swrc", version, about = "Inspect, extract and recompile user-supplied Nintendo Switch software")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum Command {
+    Info(Common),
+    Extract(Extract),
+    /// Recompile an NRO, NSO or extracted ELF to C source
+    Recomp(Recomp),
+    /// Compile `recomp` output into a module that `run` can load
+    Build(Build),
+    /// Run a built module on the Horizon runtime
+    Run(Run),
+    /// Extract the system shared fonts (.bfttf) from your console's firmware
+    Fonts(Fonts),
+    /// Extract only the game's name and icons (control data) into OUT/control
+    Control(Extract),
+    /// Translate the shaders found in the game's files ahead of play (into
+    /// the game's shader cache), so they don't hitch the first time
+    Shaders(Shaders),
+}
+#[derive(Args)]
+struct Shaders {
+    /// The game's unpacked RomFS folder (romfs/ from `extract`)
+    #[arg(long)]
+    romfs: PathBuf,
+    /// The shader cache to fill (the game folder's shader_cache)
+    #[arg(long)]
+    out: PathBuf,
+    /// Only count how many are found and already cached
+    #[arg(long)]
+    check: bool,
+}
+#[derive(Args)]
+struct Fonts {
+    #[arg(long, value_name = "PROD.KEYS")]
+    keys: PathBuf,
+    /// Folder of firmware content (.nca files, or folders named *.nca holding
+    /// a file "00", as emulators store installed firmware)
+    #[arg(long)]
+    firmware: PathBuf,
+    /// Output folder for the .bfttf files (pass it to `swrc run --shared-fonts`)
+    #[arg(long)]
+    out: PathBuf,
+}
+#[derive(Args)]
+struct Build {
+    /// Directory written by `swrc recomp`
+    #[arg(long)]
+    recomp: PathBuf,
+    /// Output module (default: <recomp>/game.dll, .so or .dylib)
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// C optimisation level (0-2)
+    #[arg(long, default_value_t = 2)]
+    opt: u32,
+}
+#[derive(Args)]
+struct Run {
+    /// Module built by `swrc build`
+    #[arg(long)]
+    module: PathBuf,
+    /// Relocated image (default: swrc_image.bin beside the module)
+    #[arg(long)]
+    image: Option<PathBuf>,
+    /// Heap size in MiB
+    #[arg(long, default_value_t = 128)]
+    heap_mb: u64,
+    /// Host folder used as the SD card (default: `sdmc` beside the module)
+    #[arg(long)]
+    sdmc: Option<PathBuf>,
+    /// The program's RomFS image (`romfs.bin` from `swrc extract`; default:
+    /// romfs.bin beside the module, if present)
+    #[arg(long, value_name = "ROMFS.BIN")]
+    romfs: Option<PathBuf>,
+    /// Folder for save data (default: `save` beside the module)
+    #[arg(long)]
+    saves: Option<PathBuf>,
+    /// Folder with the system shared fonts (.bfttf) dumped from your console
+    #[arg(long)]
+    shared_fonts: Option<PathBuf>,
+    /// Let unknown services and commands succeed with empty replies
+    #[arg(long)]
+    lenient: bool,
+    /// What the software keyboard answers (for example your trainer name)
+    #[arg(long, value_name = "TEXT")]
+    keyboard_text: Option<String>,
+    /// Do not open a window (frames are still decoded; see --screenshot)
+    #[arg(long)]
+    headless: bool,
+    /// Ask the program to exit after this many frames have been displayed
+    #[arg(long, value_name = "N")]
+    exit_after_frames: Option<u64>,
+    /// Do not play audio (it is still consumed in real time)
+    #[arg(long)]
+    mute: bool,
+    /// Save the last displayed frame as a .bmp when the program exits
+    #[arg(long, value_name = "FILE.bmp")]
+    screenshot: Option<PathBuf>,
+    /// Ask which save to play, in the game window, before the game starts
+    /// (the saves in saves.json in the game's folder, beside recomp/)
+    #[arg(long)]
+    choose_save: bool,
+    /// The window's title (the game's name)
+    #[arg(long, value_name = "TEXT")]
+    title: Option<String>,
+    /// The window's icon (an .ico file; Windows)
+    #[arg(long, value_name = "FILE.ico")]
+    icon: Option<PathBuf>,
+    /// Write everything the game logs to FILE instead of the console (for
+    /// launches from Steam; on Windows no console window is shown)
+    #[arg(long, value_name = "FILE")]
+    log: Option<PathBuf>,
+    /// Record the audio the program plays to a .wav (it is not played)
+    #[arg(long, value_name = "FILE.wav")]
+    capture_audio: Option<PathBuf>,
+    /// Start without the applet framework (libnx AppletType None; no hid)
+    #[arg(long)]
+    no_applet: bool,
+    /// Log every IPC request with its result
+    #[arg(long)]
+    trace: bool,
+    /// Log every system call
+    #[arg(long)]
+    trace_svc: bool,
+    /// Log GPU draws and dump shader programs
+    #[arg(long)]
+    trace_gpu: bool,
+    /// Do not echo guest debug output and runtime diagnostics
+    #[arg(long)]
+    quiet: bool,
+    /// Arguments passed to the program (after `--`)
+    #[arg(last = true)]
+    args: Vec<String>,
+}
+#[derive(Args)]
+struct Recomp {
+    /// Executable to recompile (.nro, .nso, or .elf from `extract`), or an
+    /// ExeFS folder from `extract` (rtld, main, subsdk*, sdk as one program)
+    #[arg(long)]
+    input: PathBuf,
+    /// Output directory for generated C sources
+    #[arg(long)]
+    out: PathBuf,
+    /// Optional TOML config (load base, extra functions, jump tables)
+    #[arg(long)]
+    config: Option<PathBuf>,
+}
+#[derive(Args)]
+struct Common {
+    #[arg(long, value_name = "PROD.KEYS")]
+    keys: PathBuf,
+    #[arg(long, value_name = "TITLE.KEYS")]
+    title_keys: Option<PathBuf>,
+    /// The game, dumped from your own cartridge (.xci) or account (.nsp)
+    #[arg(long, value_name = "GAME.NSP|XCI")]
+    nsp: PathBuf,
+    /// The game's update, dumped from your own console as its own NSP: its
+    /// code replaces the base game's, and its RomFS patches the base one.
+    /// Repeatable: updates include the ones before them, so the newest is
+    /// applied and the others are skipped.
+    #[arg(long, value_name = "UPDATE.NSP")]
+    update: Vec<PathBuf>,
+    /// DLC (add-on content) NSPs dumped from your own console (repeatable;
+    /// one file may hold several)
+    #[arg(long, value_name = "DLC.NSP")]
+    dlc: Vec<PathBuf>,
+}
+#[derive(Args)]
+struct Extract {
+    #[command(flatten)]
+    common: Common,
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Clone, Serialize)]
+struct ContentInfo {
+    file: String,
+    size: u64,
+    content_type: ContentType,
+    program_id: String,
+    key_generation: u8,
+    rights_id: String,
+}
+#[derive(Serialize)]
+struct Metadata {
+    title_id: String,
+    version: u32,
+    key_generation: u8,
+    contents: Vec<ContentInfo>,
+    nsos: Vec<String>,
+}
+struct Loaded {
+    file: File,
+    ncas: Vec<(Entry, Nca)>,
+    meta: Metadata,
+    /// The update's file and NCAs, when one was given.
+    update: Option<(File, Vec<(Entry, Nca)>)>,
+    /// DLC: the file each came from, and its add-on content NCAs.
+    dlc: Vec<(PathBuf, File, NcaList)>,
+}
+
+/// An NSP's NCAs (with the keys of its tickets).
+/// An opened dump: its file, its NCAs (with their container entries) and
+/// what they are.
+type NcaList = Vec<(Entry, Nca)>;
+type OpenedArchive = (File, NcaList, Vec<ContentInfo>);
+
+/// Opens a game dump: an .nsp (a PFS0 with NCAs and maybe tickets) or an
+/// .xci (a game card image; its secure partition's NCAs).
+fn open_archive(path: &Path, keys: &KeySet) -> Result<OpenedArchive> {
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let len = file.metadata()?.len();
+    let mut tickets = HashMap::new();
+    let entries = if swrc_formats::xci::is_xci(&mut file) {
+        swrc_formats::xci::game_entries(&mut file, len).with_context(|| format!("reading {} (game card image)", path.display()))?
+    } else {
+        let nsp = Pfs0::parse(&mut file, 0, len).with_context(|| format!("reading {}: not an .nsp or .xci dump", path.display()))?;
+        for e in nsp.entries.iter().filter(|e| e.name.to_ascii_lowercase().ends_with(".tik")) {
+            if e.size > 1024 * 1024 {
+                bail!("ticket `{}` is unreasonably large", e.name);
+            }
+            file.seek(SeekFrom::Start(e.offset))?;
+            let mut b = vec![0; e.size as usize];
+            file.read_exact(&mut b)?;
+            let t = ticket::parse(&b).with_context(|| format!("parsing ticket `{}`", e.name))?;
+            tickets.insert(t.rights_id, t.encrypted_title_key);
+        }
+        nsp.entries
+    };
+    let mut ncas = Vec::new();
+    let mut contents = Vec::new();
+    for e in entries.iter().filter(|e| e.name.to_ascii_lowercase().ends_with(".nca")) {
+        let n = Nca::parse(&mut file, e.offset, e.size, keys, Some(&tickets)).with_context(|| format!("parsing NCA `{}`", e.name))?;
+        contents.push(ContentInfo {
+            file: e.name.clone(),
+            size: e.size,
+            content_type: n.content_type,
+            program_id: format!("{:016x}", n.program_id),
+            key_generation: n.key_generation,
+            rights_id: hex::encode(n.rights_id),
+        });
+        ncas.push((e.clone(), n));
+    }
+    Ok((file, ncas, contents))
+}
+
+/// An update's NCA: the patch title id (ending 800), or patched sections.
+fn is_update_nca(n: &Nca) -> bool {
+    n.program_id & 0xFFF == 0x800 || n.sections.iter().any(|s| matches!(s.encryption_type, 4 | 6))
+}
+
+fn load(common: &Common) -> Result<Loaded> {
+    let mut keys = KeySet::from_prod_file(&common.keys).with_context(|| format!("reading {}", common.keys.display()))?;
+    if let Some(p) = &common.title_keys {
+        keys.add_title_keys_file(p).with_context(|| format!("reading {}", p.display()))?;
+    }
+    let mut loaded = load_base(common, &keys)?;
+    let base_id = loaded.meta.title_id.clone();
+    let same_game = |id: u64| format!("{:016x}", id & !0xFFF) == base_id;
+    // Updates: the newest (by its CNMT version) wins, including one on the
+    // game card itself.
+    for up in &common.update {
+        let (mut file, ncas, contents) = open_archive(up, &keys)?;
+        let ncas: Vec<(Entry, Nca)> = ncas.into_iter().filter(|(_, n)| is_update_nca(n)).collect();
+        let program = ncas
+            .iter()
+            .find(|(_, n)| n.content_type == ContentType::Program)
+            .ok_or_else(|| anyhow::anyhow!("{} has no update program: is it the game's update?", up.display()))?;
+        if !same_game(program.1.program_id) {
+            bail!(
+                "{} is an update for {:016x}, not this game ({base_id})",
+                up.display(),
+                program.1.program_id & !0xFFF
+            );
+        }
+        let version = read_version(&mut file, &ncas).unwrap_or(0);
+        if loaded.update.is_some() && version <= loaded.meta.version {
+            println!(
+                "Skipping update v{} ({}): v{} is newer.",
+                version >> 16,
+                up.display(),
+                loaded.meta.version >> 16
+            );
+            continue;
+        }
+        loaded.meta.nsos = list_nsos(&mut file, &program.1).context("reading the update's ExeFS")?;
+        loaded.meta.version = version;
+        loaded.meta.contents.extend(contents);
+        println!("Update v{} found ({}).", version >> 16, up.display());
+        loaded.update = Some((file, ncas));
+    }
+    // DLC: every add-on content NCA in each file (a file may hold several).
+    let mut seen = std::collections::HashSet::new();
+    for d in &common.dlc {
+        let (file, ncas, contents) = open_archive(d, &keys)?;
+        let data: Vec<(Entry, Nca)> = ncas
+            .into_iter()
+            .filter(|(_, n)| matches!(n.content_type, ContentType::Data | ContentType::PublicData))
+            .collect();
+        if data.is_empty() {
+            bail!("{} has no add-on content: is it DLC?", d.display());
+        }
+        let mut mine = Vec::new();
+        for (e, n) in data {
+            if !same_game(dlc_base(n.program_id)) || n.program_id & 0xFFF == 0 {
+                bail!("{} is DLC for another game ({:016x})", d.display(), dlc_base(n.program_id));
+            }
+            if seen.insert(n.program_id) {
+                println!("DLC {:016x} found ({}).", n.program_id, d.display());
+                mine.push((e, n));
+            } else {
+                println!("Skipping DLC {:016x} in {}: it was given twice.", n.program_id, d.display());
+            }
+        }
+        loaded.meta.contents.extend(contents);
+        if !mine.is_empty() {
+            loaded.dlc.push((d.clone(), file, mine));
+        }
+    }
+    Ok(loaded)
+}
+
+/// The game a DLC title ID belongs to (DLC IDs are the game's + 0x1000 + n).
+fn dlc_base(id: u64) -> u64 {
+    id.wrapping_sub(0x1000) & !0xFFF
+}
+
+fn load_base(common: &Common, keys: &KeySet) -> Result<Loaded> {
+    let (mut file, ncas, contents) = open_archive(&common.nsp, keys)?;
+    // A game card image may carry the game's update beside the base game.
+    let (update_ncas, ncas): (NcaList, NcaList) = ncas.into_iter().partition(|(_, n)| is_update_nca(n));
+    let Some(program) = ncas.iter().find(|(_, n)| n.content_type == ContentType::Program) else {
+        if update_ncas.iter().any(|(_, n)| n.content_type == ContentType::Program) {
+            bail!(
+                "{} is an update, not the base game: choose the base game, and this as its update",
+                common.nsp.display()
+            );
+        }
+        bail!("{} contains no program", common.nsp.display());
+    };
+    let nsos = list_nsos(&mut file, &program.1).context("reading Program ExeFS")?;
+    let meta = Metadata {
+        title_id: format!("{:016x}", program.1.program_id),
+        version: read_version(&mut file, &ncas).unwrap_or(0),
+        key_generation: program.1.key_generation,
+        contents,
+        nsos,
+    };
+    let mut loaded = Loaded {
+        file,
+        ncas,
+        meta,
+        update: None,
+        dlc: Vec::new(),
+    };
+    if let Some((_, up)) = update_ncas.iter().find(|(_, n)| n.content_type == ContentType::Program) {
+        // The update in the same file, read through a handle of its own.
+        let mut ufile = File::open(&common.nsp)?;
+        loaded.meta.nsos = list_nsos(&mut ufile, up).context("reading the card's update ExeFS")?;
+        loaded.meta.version = read_version(&mut ufile, &update_ncas).unwrap_or(0);
+        println!("Update v{} found in {}.", loaded.meta.version >> 16, common.nsp.display());
+        loaded.update = Some((ufile, update_ncas));
+    }
+    Ok(loaded)
+}
+
+fn pfs0_for_section<'a>(file: &'a mut File, nca: &Nca, index: usize) -> Result<(SubReader<swrc_formats::nca::CtrReader<'a, File>>, Pfs0)> {
+    let (off, size) = nca.pfs0_region(index)?;
+    let sr = nca.section_reader(file, index)?;
+    let mut sub = SubReader::new(sr, off, size)?;
+    let p = Pfs0::parse(&mut sub, 0, size)?;
+    Ok((sub, p))
+}
+fn exefs_index(n: &Nca) -> Result<usize> {
+    n.sections
+        .iter()
+        .position(|s| s.fs_type == 1 && s.hash_type == 2)
+        .ok_or_else(|| anyhow::anyhow!("Program NCA has no ExeFS PFS0 section"))
+}
+fn list_nsos(file: &mut File, nca: &Nca) -> Result<Vec<String>> {
+    let idx = exefs_index(nca)?;
+    let (mut r, p) = pfs0_for_section(file, nca, idx)?;
+    let mut out = Vec::new();
+    for e in &p.entries {
+        r.seek(SeekFrom::Start(e.offset))?;
+        let mut m = [0u8; 4];
+        if e.size >= 4 && r.read_exact(&mut m).is_ok() && &m == b"NSO0" {
+            out.push(e.name.clone());
+        }
+    }
+    Ok(out)
+}
+fn read_version(file: &mut File, ncas: &[(Entry, Nca)]) -> Result<u32> {
+    for (_, n) in ncas.iter().filter(|(_, n)| n.content_type == ContentType::Meta) {
+        for i in 0..n.sections.len() {
+            if n.sections[i].fs_type != 1 || n.sections[i].hash_type != 2 {
+                continue;
+            }
+            let (mut r, p) = pfs0_for_section(file, n, i)?;
+            if let Some(e) = p.entries.iter().find(|e| e.name.ends_with(".cnmt")) {
+                r.seek(SeekFrom::Start(e.offset + 8))?;
+                let mut b = [0; 4];
+                r.read_exact(&mut b)?;
+                return Ok(u32::from_le_bytes(b));
+            }
+        }
+    }
+    bail!("no CNMT version found")
+}
+
+/// Fails when a copied RomFS did not match its dump's hash tree.
+fn hashes_match(check: swrc_formats::nca::BlockCheck, what: &str) -> Result<()> {
+    match check.finish() {
+        None => {
+            println!("Checked {what}: every block matches the dump's own hashes.");
+            Ok(())
+        }
+        Some(at) => {
+            bail!("{what} do not match the dump's hashes (first difference at 0x{at:x}): the dump is damaged, or the update is for another version of the game")
+        }
+    }
+}
+
+fn safe_name(name: &str) -> Result<&str> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        bail!("unsafe ExeFS name `{name}`");
+    }
+    Ok(name)
+}
+fn extract(mut loaded: Loaded, out: &Path) -> Result<Metadata> {
+    fs::create_dir_all(out)?;
+    let program = loaded.ncas.iter().find(|(_, n)| n.content_type == ContentType::Program).unwrap().clone();
+    let exedir = out.join("exefs");
+    // A new conversion replaces the old code (an update's may differ).
+    let _ = fs::remove_dir_all(&exedir);
+    fs::create_dir_all(&exedir)?;
+    // The code: the update's, which is complete, or the base game's.
+    let update_program = loaded
+        .update
+        .as_ref()
+        .and_then(|(_, ncas)| ncas.iter().find(|(_, n)| n.content_type == ContentType::Program).cloned());
+    let code = update_program.clone().unwrap_or_else(|| program.clone());
+    let code_file = match loaded.update.as_mut() {
+        Some((f, _)) if update_program.is_some() => f,
+        _ => &mut loaded.file,
+    };
+    let idx = exefs_index(&code.1)?;
+    let (mut r, p) = pfs0_for_section(code_file, &code.1, idx)?;
+    println!("Unpacking the game's code (ExeFS: {} files)...", p.entries.len());
+    for e in &p.entries {
+        let name = safe_name(&e.name)?;
+        println!("  {name} ({})", megabytes(e.size));
+        r.seek(SeekFrom::Start(e.offset))?;
+        let mut magic = [0; 4];
+        let is_nso = e.size >= 4 && r.read_exact(&mut magic).is_ok() && &magic == b"NSO0";
+        r.seek(SeekFrom::Start(e.offset))?;
+        let path = exedir.join(if is_nso { format!("{name}.nso") } else { name.to_owned() });
+        let mut dst = File::create(&path)?;
+        std::io::copy(&mut (&mut r).take(e.size), &mut dst)?;
+        dst.flush()?;
+        drop(dst);
+        let mut src = File::open(&path)?;
+        if is_nso {
+            let mut bytes = Vec::with_capacity(e.size.try_into().unwrap_or(0));
+            src.read_to_end(&mut bytes)?;
+            let parsed = nso::parse(&bytes).with_context(|| format!("parsing NSO `{name}`"))?;
+            fs::write(exedir.join(format!("{name}.elf")), elf::from_nso(&parsed))?;
+        }
+    }
+    // An update's RomFS patches the base game's.
+    let patch = update_program.as_ref().and_then(|u| {
+        u.1.sections
+            .iter()
+            .position(|s| s.fs_type == 0 && s.hash_type == 3 && matches!(s.encryption_type, 4 | 6))
+            .map(|i| (u.clone(), i))
+    });
+    if let (Some((u, ui)), Some(bi)) = (patch, program.1.sections.iter().position(|s| s.fs_type == 0 && s.hash_type == 3)) {
+        let (off, size) = u.1.romfs_region(ui)?;
+        let base = program.1.section_reader(&mut loaded.file, bi)?;
+        let update_file = &mut loaded.update.as_mut().unwrap().0;
+        let mut bktr = u.1.bktr(ui, base, update_file).context("reading the update's RomFS tables")?;
+        // Every block is checked against the update's own hashes as it is
+        // written: a wrong patch can't pass as the game's files.
+        let mut check = u.1.ivfc(ui)?.checker(&mut bktr).context("checking the updated RomFS's hashes")?;
+        let mut sub = SubReader::new(bktr, off, size)?;
+        println!("Applying the update to the RomFS, all of the game's assets ({})...", megabytes(size));
+        let mut dst = File::create(out.join("romfs.bin"))?;
+        let mut report = reporter();
+        let mut buf = vec![0u8; 8 << 20];
+        let mut done = 0u64;
+        loop {
+            let n = sub.read(&mut buf).context("reading the updated RomFS")?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n]).context("writing romfs.bin")?;
+            check.update(&buf[..n]);
+            done += n as u64;
+            report("romfs-image", done, size);
+        }
+        if done != size {
+            bail!(
+                "the updated RomFS ended early ({} of {}): is the update for this version of the game?",
+                megabytes(done),
+                megabytes(size)
+            );
+        }
+        dst.flush()?;
+        drop(dst);
+        hashes_match(check, "the updated game's files")?;
+        let mut img = File::open(out.join("romfs.bin"))?;
+        let rom = RomFs::parse(&mut img).context("the updated RomFS")?;
+        println!("Unpacking RomFS files into romfs\\ so you can browse them...");
+        let _ = fs::remove_dir_all(out.join("romfs"));
+        let mut report = reporter();
+        let mut done = 0u64;
+        let files = rom.extract(&mut img, &out.join("romfs"), |_, path| {
+            done += fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            report("romfs-files", done, size);
+        })?;
+        println!("Unpacked {} RomFS files.", thousands(files));
+    } else if let Some(ri) = program.1.sections.iter().position(|s| s.fs_type == 0 && s.hash_type == 3) {
+        let (off, size) = program.1.romfs_region(ri)?;
+        // The image itself, which `swrc run --romfs` serves to the program.
+        {
+            let mut sr = program.1.section_reader(&mut loaded.file, ri)?;
+            let mut check = program.1.ivfc(ri)?.checker(&mut sr).context("checking the RomFS's hashes")?;
+            let mut sub = SubReader::new(sr, off, size)?;
+            let mut dst = File::create(out.join("romfs.bin"))?;
+            println!("Copying the RomFS image, all of the game's assets ({})...", megabytes(size));
+            let mut report = reporter();
+            let mut buf = vec![0u8; 8 << 20];
+            let mut done = 0u64;
+            loop {
+                let n = sub.read(&mut buf).context("reading the RomFS")?;
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&buf[..n]).context("writing romfs.bin")?;
+                check.update(&buf[..n]);
+                done += n as u64;
+                report("romfs-image", done, size);
+            }
+            dst.flush()?;
+            hashes_match(check, "the game's files")?;
+        }
+        let sr = program.1.section_reader(&mut loaded.file, ri)?;
+        let mut sub = SubReader::new(sr, off, size)?;
+        let rom = RomFs::parse(&mut sub)?;
+        println!("Unpacking RomFS files into romfs\\ so you can browse them...");
+        let mut report = reporter();
+        let mut done = 0u64;
+        let files = rom.extract(&mut sub, &out.join("romfs"), |_, path| {
+            done += fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            report("romfs-files", done, size);
+        })?;
+        println!("Unpacked {} RomFS files.", thousands(files));
+    }
+    // The game's name and icon (control.nacp, icon_<language>.dat), for
+    // Homeport's Add to Steam. The update's are newer when there is one.
+    let control = loaded
+        .update
+        .as_mut()
+        .and_then(|(f, n)| n.iter().any(|(_, n)| n.content_type == ContentType::Control).then_some((f, n)))
+        .map(|(f, n)| (f, &*n))
+        .unwrap_or((&mut loaded.file, &loaded.ncas));
+    if let Some((_, n)) = control.1.iter().find(|(_, n)| n.content_type == ContentType::Control)
+        && let Err(e) = extract_control(control.0, n, &out.join("control"))
+    {
+        println!("Note: the game's name and icon could not be read ({e:#}).");
+    }
+    // DLC: each one's RomFS as dlc/<content id>.bin (served by fsp-srv).
+    let dlc_dir = out.join("dlc");
+    let _ = fs::remove_dir_all(&dlc_dir);
+    for (path, file, ncas) in loaded.dlc.iter_mut() {
+        for (_, n) in ncas.iter() {
+            fs::create_dir_all(&dlc_dir)?;
+            let dst = dlc_dir.join(format!("{:016x}.bin", n.program_id));
+            let Some(ri) = n.sections.iter().position(|s| s.fs_type == 0 && s.hash_type == 3) else {
+                println!("Note: DLC {:016x} has no RomFS; it is owned but has no data.", n.program_id);
+                File::create(&dst)?;
+                continue;
+            };
+            let (off, size) = n.romfs_region(ri)?;
+            println!("Copying DLC {:016x} ({}) from {}...", n.program_id, megabytes(size), path.display());
+            let mut sr = n.section_reader(file, ri)?;
+            let mut check = n.ivfc(ri)?.checker(&mut sr).context("checking the DLC's hashes")?;
+            let mut sub = SubReader::new(sr, off, size)?;
+            let mut out = File::create(&dst)?;
+            let mut buf = vec![0u8; 8 << 20];
+            loop {
+                let got = sub.read(&mut buf).context("reading DLC")?;
+                if got == 0 {
+                    break;
+                }
+                out.write_all(&buf[..got]).context("copying DLC")?;
+                check.update(&buf[..got]);
+            }
+            hashes_match(check, &format!("DLC {:016x}", n.program_id))?;
+        }
+    }
+    let json = serde_json::to_vec_pretty(&loaded.meta)?;
+    fs::write(out.join("meta.json"), json)?;
+    Ok(loaded.meta)
+}
+
+/// The NVN programs in a BNSH shader file: each record holds the control
+/// section's offset, the code's offset and the code size (then a 4-byte
+/// value), all from the file's start.
+fn bnsh_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
+    use swrc_runtime::vk::shader::{CONTROL_SIZE, Program};
+    let u64at = |o: usize| b.get(o..o + 8).map(|x| u64::from_le_bytes(x.try_into().unwrap()) as usize);
+    let u32at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for p in (0..b.len().saturating_sub(24)).step_by(8) {
+        let (Some(ctl), Some(code), Some(size)) = (u64at(p), u64at(p + 8), u32at(p + 16)) else {
+            continue;
+        };
+        if ctl == 0 || code == 0 || size < 0x40 || ctl + CONTROL_SIZE > b.len() || code + size > b.len() || code % 0x10 != 0 {
+            continue;
+        }
+        // The control section names the same code length.
+        if u32at(ctl + 0x704) != Some(size) || !seen.insert((ctl, code)) {
+            continue;
+        }
+        if let Ok(prog) = Program::parse(&b[ctl..ctl + CONTROL_SIZE], &b[code..code + size]) {
+            out.push(prog);
+        }
+    }
+    out
+}
+
+/// `swrc shaders`: every program in the RomFS's .bnsh* files, translated
+/// into the shader cache (skipping those already there).
+fn shaders(s: &Shaders) -> Result<()> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x.to_string_lossy().to_ascii_lowercase().starts_with("bnsh")) {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(&s.romfs, &mut files);
+    let mut programs = Vec::new();
+    let mut keys = std::collections::HashSet::new();
+    for f in &files {
+        for p in bnsh_programs(&fs::read(f)?) {
+            if keys.insert(p.key()) {
+                programs.push(p);
+            }
+        }
+    }
+    let cached = |k: &str| s.out.join(format!("{k}.spv")).is_file();
+    let have = programs.iter().filter(|p| cached(&p.key())).count();
+    println!("{} shader files, {} programs, {have} already in the cache", files.len(), programs.len());
+    if s.check {
+        return Ok(());
+    }
+    // Translate here, one at a time, into the cache the game reads.
+    unsafe { std::env::set_var("SWRC_SYNC_SHADERS", "1") };
+    fs::create_dir_all(&s.out)?;
+    let mut t = swrc_runtime::vk::shader::Translator::new(&s.out);
+    let todo: Vec<_> = programs.iter().filter(|p| !cached(&p.key())).collect();
+    let mut report = reporter();
+    let (mut ok, mut failed) = (0, 0);
+    for (i, p) in todo.iter().enumerate() {
+        report("shaders", i as u64, todo.len() as u64);
+        match t.translate(p) {
+            Ok(_) => ok += 1,
+            Err(_) => failed += 1,
+        }
+    }
+    report("shaders", todo.len() as u64, todo.len() as u64);
+    println!("Prepared {ok} shaders ahead of play ({failed} could not be translated; the game translates those when it needs them).");
+    Ok(())
+}
+
+/// The control NCA's RomFS (control.nacp and the icons) into `dir`.
+fn extract_control(file: &mut File, n: &Nca, dir: &Path) -> Result<u64> {
+    let ri = n.sections.iter().position(|s| s.fs_type == 0 && s.hash_type == 3).context("no RomFS section")?;
+    let (off, size) = n.romfs_region(ri)?;
+    let sr = n.section_reader(file, ri)?;
+    let mut sub = SubReader::new(sr, off, size)?;
+    let rom = RomFs::parse(&mut sub)?;
+    let _ = fs::remove_dir_all(dir);
+    Ok(rom.extract(&mut sub, dir, |_, _| {})?)
+}
+
+fn run() -> Result<()> {
+    match Cli::parse().command {
+        Command::Info(c) => {
+            let loaded = load(&c)?;
+            println!("{}", serde_json::to_string_pretty(&loaded.meta)?);
+        }
+        Command::Extract(e) => {
+            let loaded = load(&e.common)?;
+            let meta = extract(loaded, &e.out)?;
+            println!("extracted title {} to {}", meta.title_id, e.out.display());
+        }
+        Command::Control(e) => {
+            let mut loaded = load(&e.common)?;
+            let n = loaded
+                .update
+                .as_ref()
+                .and_then(|(_, n)| n.iter().find(|(_, n)| n.content_type == ContentType::Control).map(|(_, n)| n.clone()));
+            let (file, nca) = match n {
+                Some(n) => (&mut loaded.update.as_mut().unwrap().0, n),
+                None => {
+                    let n = loaded
+                        .ncas
+                        .iter()
+                        .find(|(_, n)| n.content_type == ContentType::Control)
+                        .map(|(_, n)| n.clone())
+                        .context("the game has no control data")?;
+                    (&mut loaded.file, n)
+                }
+            };
+            let files = extract_control(file, &nca, &e.out.join("control"))?;
+            println!("extracted {files} control files to {}", e.out.join("control").display());
+        }
+        Command::Recomp(r) => recomp(&r)?,
+        Command::Build(b) => build(&b)?,
+        Command::Run(r) => std::process::exit(run_module(&r)?),
+        Command::Fonts(f) => fonts(&f)?,
+        Command::Shaders(s) => shaders(&s)?,
+    }
+    Ok(())
+}
+
+/// Automatic save copies kept per save folder (`backup_save`).
+const AUTO_BACKUPS: usize = 5;
+
+/// Copies save folder `root` (if it holds anything) to
+/// `backups/auto_<folder>_<unix time>`, keeping the newest AUTO_BACKUPS.
+fn backup_save(root: &Path, backups: &Path) {
+    fn copy(from: &Path, to: &Path) -> std::io::Result<u64> {
+        let mut n = 0;
+        fs::create_dir_all(to)?;
+        for e in fs::read_dir(from)? {
+            let e = e?;
+            let p = e.path();
+            if e.file_type()?.is_dir() {
+                n += copy(&p, &to.join(e.file_name()))?;
+            } else {
+                fs::copy(&p, to.join(e.file_name()))?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+    fn has_files(p: &Path) -> bool {
+        fs::read_dir(p)
+            .map(|d| d.flatten().any(|e| e.path().is_file() || has_files(&e.path())))
+            .unwrap_or(false)
+    }
+    if !has_files(root) {
+        return;
+    }
+    let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "save".into());
+    let prefix = format!("auto_{name}_");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let to = backups.join(format!("{prefix}{stamp}"));
+    match copy(root, &to) {
+        Ok(n) => eprintln!("swrc: save backed up ({n} files) to {}", to.display()),
+        Err(e) => {
+            eprintln!("swrc: could not back up the save to {}: {e}", to.display());
+            return;
+        }
+    }
+    let mut autos: Vec<_> = fs::read_dir(backups)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| e.path())
+        .collect();
+    autos.sort();
+    while autos.len() > AUTO_BACKUPS {
+        let old = autos.remove(0);
+        let _ = fs::remove_dir_all(&old);
+    }
+}
+
+/// Writes what was played (--capture-audio) as 48 kHz stereo WAVs: the
+/// output that played the most at `path`, any others beside it (`.2.wav`, ...).
+fn write_capture(system: &swrc_runtime::services::System, path: &Path) {
+    for (i, samples) in system.captured_outputs().iter().enumerate() {
+        let p = if i == 0 {
+            path.to_path_buf()
+        } else {
+            path.with_extension(format!("{}.wav", i + 1))
+        };
+        write_wav(samples, &p);
+    }
+}
+
+fn write_wav(samples: &[i16], path: &Path) {
+    let mut wav = Vec::with_capacity(44 + samples.len() * 2);
+    let data = (samples.len() * 2) as u32;
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    // PCM, stereo, 48 kHz, 16-bit.
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    for v in [1u16, 2] {
+        wav.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [48000u32, 48000 * 4] {
+        wav.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [4u16, 16] {
+        wav.extend_from_slice(&v.to_le_bytes());
+    }
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data.to_le_bytes());
+    for v in samples {
+        wav.extend_from_slice(&v.to_le_bytes());
+    }
+    match std::fs::write(path, wav) {
+        Ok(()) => eprintln!("swrc: wrote {} audio samples to {}", samples.len(), path.display()),
+        Err(e) => eprintln!("swrc: could not write {}: {e}", path.display()),
+    }
+}
+
+/// Machine-readable progress for the GUI (`SWRC_PROGRESS=1`): lines of
+/// `@progress <phase> <done> <total>` on stderr, at most a few per second
+/// per phase (always when a phase completes).
+fn reporter() -> impl FnMut(&str, u64, u64) {
+    let enabled = std::env::var_os("SWRC_PROGRESS").is_some();
+    let mut last: HashMap<String, std::time::Instant> = HashMap::new();
+    move |phase: &str, done: u64, total: u64| {
+        if !enabled {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let due = last.get(phase).is_none_or(|t| now.duration_since(*t).as_millis() >= 250);
+        if due || done == total {
+            last.insert(phase.to_string(), now);
+            eprintln!("@progress {phase} {done} {total}");
+        }
+    }
+}
+
+fn megabytes(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.0} MB", b as f64 / (1u64 << 20) as f64),
+        b => format!("{} KB", b.div_ceil(1024)),
+    }
+}
+
+/// 9302801 -> "9,302,801".
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// System data archives holding the shared fonts (program IDs 0x810-0x814).
+const FONT_ARCHIVES: std::ops::RangeInclusive<u64> = 0x0100_0000_0000_0810..=0x0100_0000_0000_0814;
+
+/// System data archives games open by data ID (OpenDataStorageByDataId),
+/// kept as RomFS images in `<fonts>/sysdata/<id>.romfs`: the bad-word lists
+/// (NgWord, NgWord2: Animal Crossing 1.0.0 opens NgWord2 at start) and the
+/// time zone database.
+const SYSTEM_DATA: [u64; 3] = [0x0100_0000_0000_0806, 0x0100_0000_0000_080E, 0x0100_0000_0000_0823];
+
+/// Copies the .bfttf files out of the firmware's font archives, and the
+/// system data archives in SYSTEM_DATA.
+fn fonts(f: &Fonts) -> Result<()> {
+    let keys = KeySet::from_prod_file(&f.keys).with_context(|| format!("reading {}", f.keys.display()))?;
+    fs::create_dir_all(&f.out)?;
+    let mut found = Vec::new();
+    for e in fs::read_dir(&f.firmware).with_context(|| format!("reading {}", f.firmware.display()))? {
+        let path = e?.path();
+        if !path.to_string_lossy().to_ascii_lowercase().ends_with(".nca") {
+            continue;
+        }
+        // Emulators keep each NCA as a folder "<id>.nca" containing "00".
+        let file_path = if path.is_dir() { path.join("00") } else { path.clone() };
+        let Ok(mut file) = File::open(&file_path) else { continue };
+        let len = file.metadata()?.len();
+        let Ok(nca) = Nca::parse(&mut file, 0, len, &keys, None) else { continue };
+        let wanted = SYSTEM_DATA.contains(&nca.program_id);
+        if !FONT_ARCHIVES.contains(&nca.program_id) && !wanted {
+            continue;
+        }
+        let Some(ri) = nca.sections.iter().position(|s| s.fs_type == 0 && s.hash_type == 3) else {
+            continue;
+        };
+        if wanted {
+            let (off, size) = nca.romfs_region(ri)?;
+            let sr = nca.section_reader(&mut file, ri)?;
+            let mut sub = SubReader::new(sr, off, size)?;
+            let dir = f.out.join("sysdata");
+            fs::create_dir_all(&dir)?;
+            let out = dir.join(format!("{:016x}.romfs", nca.program_id));
+            std::io::copy(&mut sub, &mut File::create(&out)?)?;
+            println!("System data {:016x} -> {}", nca.program_id, out.display());
+            continue;
+        }
+        let (off, size) = nca.romfs_region(ri)?;
+        let sr = nca.section_reader(&mut file, ri)?;
+        let mut sub = SubReader::new(sr, off, size)?;
+        let rom = RomFs::parse(&mut sub)?;
+        let tmp = f.out.join(format!(".archive-{:016x}", nca.program_id));
+        rom.extract(&mut sub, &tmp, |_, _| {})?;
+        for entry in fs::read_dir(&tmp)? {
+            let p = entry?.path();
+            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("bfttf")) {
+                let name = p.file_name().unwrap().to_owned();
+                fs::copy(&p, f.out.join(&name))?;
+                found.push(name.to_string_lossy().into_owned());
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+    if found.is_empty() {
+        bail!(
+            "no font archives found in {} (is it a firmware folder, and are these the matching keys?)",
+            f.firmware.display()
+        );
+    }
+    found.sort();
+    println!("Extracted {} shared fonts to {}:", found.len(), f.out.display());
+    for name in &found {
+        println!("  {name}");
+    }
+    Ok(())
+}
+
+fn build(b: &Build) -> Result<()> {
+    use swrc_recomp::compile;
+    let out = b.out.clone().unwrap_or_else(|| b.recomp.join(compile::module_file_name("game")));
+    let sources = compile::module_sources(&b.recomp)?;
+    let bytes: u64 = sources.iter().filter_map(|s| fs::metadata(b.recomp.join(s)).ok()).map(|m| m.len()).sum();
+    println!(
+        "Compiling {} C files ({}) with the host C compiler, all CPU cores at once...",
+        thousands(sources.len() as u64),
+        megabytes(bytes)
+    );
+    let started = std::time::Instant::now();
+    let mut report = reporter();
+    compile::build_with(&b.recomp, &sources, &out, compile::Kind::SharedLibrary, b.opt, &mut report)?;
+    let size = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    println!("Built {} ({}) in {:.0}s.", out.display(), megabytes(size), started.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Choose a save, in the game window: the game folder's saves.json (as
+/// Homeport writes it) with each save's picture. Records the choice (and a
+/// new save) there; returns the save folder and where the exit picture goes.
+fn choose_save(game: &Path, title: &str) -> Result<(PathBuf, PathBuf)> {
+    let path = game.join("saves.json");
+    let mut v: serde_json::Value = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| {
+        serde_json::json!({ "current": "1", "slots": [{ "id": "1", "name": "Main save", "dir": "save", "created": 0, "last_played": 0, "play_secs": 0, "uid": "", "device": "" }] })
+    });
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let text = |s: &serde_json::Value, k: &str| s.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
+    let num = |s: &serde_json::Value, k: &str| s.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    let current = text(&v, "current");
+    let slots: Vec<serde_json::Value> = v.get("slots").and_then(|s| s.as_array()).cloned().unwrap_or_default();
+    let mut cards = Vec::new();
+    let mut order: Vec<&serde_json::Value> = slots.iter().collect();
+    order.sort_by_key(|s| std::cmp::Reverse(num(s, "last_played")));
+    for s in order {
+        let id = text(s, "id");
+        let played = num(s, "last_played");
+        let saved = num(s, "saved_at");
+        let mut lines = Vec::new();
+        if saved > 0 {
+            lines.push(format!("Saved in game: {}", swrc_runtime::saveinfo::date_text(saved)));
+        }
+        if played == 0 {
+            lines.push("Not played yet".to_owned());
+        } else {
+            let on = text(s, "device");
+            let when = swrc_runtime::saveinfo::date_text(played);
+            lines.push(if on.is_empty() {
+                format!("Last played: {when}")
+            } else {
+                format!("Last played: {when}, on {on}")
+            });
+            let secs = num(s, "play_secs");
+            if secs >= 60 {
+                lines.push(format!("Play time: {} h {} min", secs / 3600, secs % 3600 / 60));
+            }
+        }
+        // Its picture: where the game last saved, else where it was left.
+        let thumbs = game.join("save_thumbs");
+        let thumb = read_bmp_rgb(&thumbs.join(format!("{id}_saved.bmp"))).or_else(|| read_png_rgb(&thumbs.join(format!("{id}.png"))));
+        cards.push(swrc_runtime::savepicker::Card {
+            id: id.clone(),
+            name: text(s, "name"),
+            lines,
+            thumb,
+            last: id == current,
+        });
+    }
+    let chosen = match swrc_runtime::savepicker::ask(title, cards) {
+        swrc_runtime::savepicker::Choice::Save(id) => id,
+        swrc_runtime::savepicker::Choice::New => {
+            let id = (1..)
+                .map(|n: u32| n.to_string())
+                .find(|id| !slots.iter().any(|s| text(s, "id") == *id))
+                .unwrap();
+            let uid: String = {
+                use std::hash::{BuildHasher, Hasher};
+                let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+                h.write_u64(now);
+                format!("{:016x}", h.finish())
+            };
+            let n = slots.len() + 1;
+            let dir = format!("saves/{id}");
+            fs::create_dir_all(game.join(&dir))?;
+            let mut all = slots.clone();
+            all.push(serde_json::json!({ "id": id, "name": format!("Save {n}"), "dir": dir, "created": now, "last_played": 0, "play_secs": 0, "uid": uid, "device": "" }));
+            v["slots"] = all.into();
+            id
+        }
+    };
+    v["current"] = chosen.clone().into();
+    fs::write(&path, v.to_string())?;
+    // In-game saves are recorded on this save (time and picture).
+    swrc_runtime::saveinfo::set_slot(path.clone(), chosen.clone(), game.join("save_thumbs"));
+    // A save with progress: on past the opening to it (A at the title), in
+    // the games whose opening that is measured for.
+    let progress = |s: &serde_json::Value| num(s, "last_played") > 0 || num(s, "saved_at") > 0;
+    let title = fs::read_to_string(game.join("meta.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|m| m.get("title_id").and_then(|t| t.as_str()).and_then(|t| u64::from_str_radix(t, 16).ok()))
+        .unwrap_or(0);
+    if swrc_runtime::quirks::auto_continue(title)
+        && v.get("slots")
+            .and_then(|s| s.as_array())
+            .is_some_and(|all| all.iter().any(|s| text(s, "id") == chosen && progress(s)))
+    {
+        swrc_runtime::input::arm_auto_continue();
+    }
+    let all: Vec<serde_json::Value> = v.get("slots").and_then(|s| s.as_array()).cloned().unwrap_or_default();
+    let dir = all
+        .iter()
+        .find(|s| text(s, "id") == chosen)
+        .map(|s| text(s, "dir"))
+        .filter(|d| !d.is_empty() && !d.contains(".."))
+        .unwrap_or_else(|| "save".into());
+    let _ = fs::create_dir_all(game.join("save_thumbs"));
+    Ok((game.join(dir), game.join("save_thumbs").join(format!("{chosen}_exit.bmp"))))
+}
+
+/// A picture the runtime saved (32-bit BMP, top row first) as (width,
+/// height, 0RGB pixels), made small.
+fn read_bmp_rgb(path: &Path) -> Option<(usize, usize, Vec<u32>)> {
+    let b = fs::read(path).ok()?;
+    if b.len() < 54 || &b[..2] != b"BM" || u16::from_le_bytes([b[28], b[29]]) != 32 {
+        return None;
+    }
+    let w = i32::from_le_bytes(b[18..22].try_into().ok()?).unsigned_abs() as usize;
+    let h = i32::from_le_bytes(b[22..26].try_into().ok()?).unsigned_abs() as usize;
+    let off = u32::from_le_bytes(b[10..14].try_into().ok()?) as usize;
+    if w == 0 || h == 0 || b.len() < off + w * h * 4 {
+        return None;
+    }
+    // Every 4th pixel each way is plenty for a card.
+    let (sw, sh) = (w.div_ceil(4), h.div_ceil(4));
+    let mut px = Vec::with_capacity(sw * sh);
+    for y in (0..h).step_by(4) {
+        for x in (0..w).step_by(4) {
+            let i = off + (y * w + x) * 4;
+            px.push((b[i + 2] as u32) << 16 | (b[i + 1] as u32) << 8 | b[i] as u32);
+        }
+    }
+    Some((sw, sh, px))
+}
+
+/// A PNG as (width, height, 0RGB pixels).
+fn read_png_rgb(path: &Path) -> Option<(usize, usize, Vec<u32>)> {
+    let decoder = png::Decoder::new(std::io::BufReader::new(File::open(path).ok()?));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let (w, h) = (info.width as usize, info.height as usize);
+    let channels = match info.color_type {
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        _ => return None,
+    };
+    if info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    let px = buf[..w * h * channels]
+        .chunks_exact(channels)
+        .map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32)
+        .collect();
+    Some((w, h, px))
+}
+
+/// "swrc 0.1.0 (a6e0bbf) on windows x86_64": the build, for logs and reports.
+pub fn build_id() -> String {
+    format!(
+        "swrc {} ({}) on {} {}",
+        env!("CARGO_PKG_VERSION"),
+        env!("SWRC_GIT"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+}
+
+fn run_module(r: &Run) -> Result<i32> {
+    if let Some(log) = &r.log {
+        swrc_runtime::logfile::log_to_file(log).with_context(|| format!("opening the log file {}", log.display()))?;
+    }
+    eprintln!("{}", build_id());
+    // Shaders and pipelines are kept in the game's folder (the one holding
+    // recomp/), not wherever the game was started from, so every way of
+    // starting it (Homeport, a shortcut, Steam) shares one warm cache.
+    if std::env::var_os("SWRC_SHADER_CACHE").is_none() {
+        let module = std::path::absolute(&r.module).unwrap_or_else(|_| r.module.clone());
+        let dir = module.parent().unwrap_or(Path::new("."));
+        let game = if dir.file_name().is_some_and(|n| n == "recomp") {
+            dir.parent().unwrap_or(dir)
+        } else {
+            dir
+        };
+        // Set before any thread starts.
+        unsafe { std::env::set_var("SWRC_SHADER_CACHE", game.join("shader_cache")) };
+    }
+    let image = r
+        .image
+        .clone()
+        .unwrap_or_else(|| r.module.parent().unwrap_or(Path::new(".")).join("swrc_image.bin"));
+    let name = r.module.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "app".into());
+    let rt = swrc_runtime::Runtime::load(&r.module, &image)?;
+    let system = rt.kernel().registry.system.clone();
+    // The window opens first when a save is to be chosen in it.
+    // The window for a System (the current one: setting up replaces it).
+    let open_window = |system: &std::sync::Arc<swrc_runtime::services::System>| {
+        eprintln!("{}", swrc_runtime::input::KEYBOARD_HELP);
+        if let Some(icon) = &r.icon {
+            swrc_runtime::display::set_icon(std::path::absolute(icon).unwrap_or_else(|_| icon.clone()));
+        }
+        swrc_runtime::display::Window::open(system.clone(), &r.title.clone().unwrap_or_else(|| format!("swrc - {name}")))
+    };
+    let mut early_window = None;
+    let mut save_root = r.saves.clone();
+    let mut screenshot = r.screenshot.clone();
+    if r.choose_save && !r.headless {
+        early_window = Some(open_window(&system));
+        let game = std::path::absolute(&r.module)?
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .context("the game's folder")?;
+        let (root, shot) = choose_save(&game, r.title.as_deref().unwrap_or("Game"))?;
+        save_root = Some(root);
+        screenshot = Some(shot);
+    }
+    // A copy of the save before play: a crash while the game writes it (it
+    // commits over live files) cannot cost the island or the journey.
+    if !r.headless {
+        let root = save_root.clone().unwrap_or_else(|| r.module.parent().unwrap_or(Path::new(".")).join("save"));
+        if let Some(game) = std::path::absolute(&r.module).ok().as_deref().and_then(Path::parent).and_then(Path::parent) {
+            backup_save(&root, &game.join("save_backups"));
+        }
+    }
+    {
+        let mut k = rt.kernel();
+        k.echo = !r.quiet;
+        k.lenient = r.lenient;
+        if let Some(t) = r.keyboard_text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            swrc_runtime::services::applet::set_keyboard_text(t);
+        }
+        k.trace_ipc = r.trace;
+        k.trace_svc = r.trace_svc;
+        k.trace_gpu = r.trace_gpu;
+        let dir = r.module.parent().unwrap_or(Path::new("."));
+        let sdmc_root = r.sdmc.clone().unwrap_or_else(|| dir.join("sdmc"));
+        // The program's own NRO, at its argv[0] path, for its embedded RomFS.
+        let program = dir.join("program.nro");
+        let sd_overlays = if program.is_file() {
+            vec![(format!("/switch/{name}.nro"), program)]
+        } else {
+            Vec::new()
+        };
+        let romfs = r.romfs.clone().or_else(|| Some(dir.join("romfs.bin")).filter(|p| p.is_file()));
+        k.configure(&swrc_runtime::HostConfig {
+            sdmc_root,
+            sd_overlays,
+            save_root: save_root.clone().unwrap_or_else(|| dir.join("save")),
+            romfs,
+            shared_fonts: r.shared_fonts.clone(),
+        });
+    }
+    // Setting up replaced the System: everything uses the new one.
+    let system = rt.kernel().registry.system.clone();
+    if let Some(w) = &early_window {
+        w.rebind(system.clone());
+    }
+    if let Some(shot) = &screenshot {
+        swrc_runtime::display::set_exit_shot(shot.clone());
+    }
+    let mut args = vec![format!("sdmc:/switch/{name}.nro")];
+    args.extend(r.args.iter().cloned());
+    let opts = swrc_runtime::LaunchOptions {
+        args,
+        heap_size: r.heap_mb.max(2).next_multiple_of(2) * 0x10_0000,
+        applet_type: if r.no_applet {
+            swrc_runtime::loader::APPLET_TYPE_NONE
+        } else {
+            swrc_runtime::loader::APPLET_TYPE_APPLICATION
+        },
+    };
+    if r.capture_audio.is_some() {
+        system.set_audio_sink(swrc_runtime::audio::Sink::Capture);
+    } else if r.mute {
+        system.set_audio_sink(swrc_runtime::audio::Sink::Null);
+    }
+    let window = if r.headless {
+        None
+    } else {
+        Some(early_window.take().unwrap_or_else(|| open_window(&system)))
+    };
+    if let Some(n) = r.exit_after_frames {
+        let sys = system.clone();
+        let capture = r.capture_audio.clone();
+        std::thread::spawn(move || {
+            while sys.display.frames.load(std::sync::atomic::Ordering::Relaxed) < n {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            sys.request_exit();
+            // Games that ignore the exit request (Animal Crossing) stop 5 s
+            // later, as closing the window does; the capture is kept.
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            eprintln!("swrc: {n} frames: the game did not exit when asked; stopping it");
+            if let Some(path) = &capture {
+                write_capture(&sys, path);
+            }
+            std::process::exit(0);
+        });
+    }
+    let out = rt.run(&opts);
+    if let Some(w) = window {
+        w.close();
+    }
+    let out = out?;
+    let frames = system.display.frames.load(std::sync::atomic::Ordering::Relaxed);
+    if frames > 0 {
+        eprintln!("swrc: {frames} frames displayed");
+    }
+    let gpu = system.nv.lock().unwrap_or_else(|e| e.into_inner()).gpu.stats.clone();
+    if gpu.submissions > 0 {
+        let classes: Vec<String> = gpu.methods_by_class.iter().map(|(c, n)| format!("0x{c:04X}: {n}")).collect();
+        eprintln!(
+            "swrc: GPU: {} submissions, {} command words, {} methods ({}); {} macro calls, {} clears, {} draws ({} triangles, {} pixels, software), {} semaphores, {} uploads, {} copies",
+            gpu.submissions,
+            gpu.command_words,
+            gpu.methods,
+            classes.join(", "),
+            gpu.macro_calls,
+            gpu.clears,
+            gpu.draws,
+            gpu.triangles,
+            gpu.pixels,
+            gpu.semaphores,
+            gpu.uploads,
+            gpu.copies
+        );
+    }
+    if let Some(path) = &r.capture_audio {
+        write_capture(&system, path);
+    }
+    if let Some(path) = &screenshot {
+        match system.display.last_frame() {
+            Some(f) => {
+                f.write_bmp(path).with_context(|| format!("writing {}", path.display()))?;
+                eprintln!("swrc: saved the last frame to {}", path.display());
+            }
+            None => eprintln!("swrc: no frame was displayed, so no screenshot was saved"),
+        }
+    }
+    if let Some(f) = &out.fatal {
+        eprintln!("swrc: program stopped: {f}");
+        return Ok(101);
+    }
+    let code = out.exit_code.unwrap_or(0);
+    eprintln!("swrc: program exited with code {code}");
+    Ok(code as i32)
+}
+
+fn recomp(r: &Recomp) -> Result<()> {
+    let cfg = match &r.config {
+        Some(p) => {
+            let text = fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            swrc_recomp::Config::parse(&text).with_context(|| format!("parsing {}", p.display()))?
+        }
+        None => swrc_recomp::Config::default(),
+    };
+    // Addresses the game jumped to with no function there (recorded by the
+    // runtime in an earlier run): function entries from now on.
+    let mut cfg = cfg;
+    if let Ok(text) = fs::read_to_string(r.out.join("learned_functions.txt")) {
+        let learned: Vec<u64> = text
+            .lines()
+            .filter_map(|l| u64::from_str_radix(l.trim().trim_start_matches("0x"), 16).ok())
+            .collect();
+        if !learned.is_empty() {
+            println!("Adding {} function entries learned from earlier runs.", learned.len());
+            cfg.functions.extend(learned);
+        }
+    }
+    let inputs = if r.input.is_dir() {
+        swrc_recomp::read_exefs(&r.input).with_context(|| format!("reading {}", r.input.display()))?
+    } else {
+        vec![(
+            "main".to_string(),
+            fs::read(&r.input).with_context(|| format!("reading {}", r.input.display()))?,
+        )]
+    };
+    let refs: Vec<(String, &[u8])> = inputs.iter().map(|(n, b)| (n.clone(), b.as_slice())).collect();
+    let names: Vec<&str> = inputs.iter().map(|(n, _)| n.as_str()).collect();
+    let code: u64 = inputs.iter().map(|(_, b)| b.len() as u64).sum();
+    println!("Recompiling {} ({} of compressed code)...", names.join(", "), megabytes(code));
+    let started = std::time::Instant::now();
+    let mut report = reporter();
+    let out = swrc_recomp::recompile_set_with(&refs, &cfg, &mut report).with_context(|| format!("recompiling {}", r.input.display()))?;
+    println!(
+        "Found {} functions and translated {} ARM64 instructions to C in {:.0}s.",
+        thousands(out.report.functions as u64),
+        thousands(out.report.instructions as u64),
+        started.elapsed().as_secs_f64()
+    );
+    let c_files = out.files.iter().filter(|f| f.path.ends_with(".c")).count();
+    let c_bytes: u64 = out.files.iter().filter(|f| f.path.ends_with(".c")).map(|f| f.contents.len() as u64).sum();
+    println!("Writing {} C files ({})...", thousands(c_files as u64), megabytes(c_bytes));
+    swrc_recomp::write_output_with(&out, &r.out, &mut report)?;
+    // The process description (main thread stack and priority, title ID).
+    let npdm = r.input.join("main.npdm");
+    if r.input.is_dir() && npdm.is_file() {
+        fs::copy(&npdm, r.out.join("main.npdm")).context("copying main.npdm")?;
+    }
+    let rep = &out.report;
+    if rep.modules.len() > 1 {
+        let names: Vec<&str> = rep.modules.iter().map(|m| m.name.as_str()).collect();
+        println!("modules: {}", names.join(", "));
+    }
+    println!(
+        "recompiled {} functions, {} instructions ({}% supported) to {}",
+        rep.functions,
+        rep.instructions,
+        rep.supported_percent,
+        r.out.display()
+    );
+    for (class, n) in &rep.unimplemented_by_class {
+        println!("  unimplemented {class}: {n}");
+    }
+    if !rep.unresolved_indirect_jumps.is_empty() {
+        println!(
+            "  {} indirect jumps have no jump table (see recomp_report.json)",
+            rep.unresolved_indirect_jumps.len()
+        );
+    }
+    if !rep.suspect_jump_tables.is_empty() {
+        println!(
+            "  {} of them look like switches the analysis missed (suspect_jump_tables in recomp_report.json): the game stops if it takes one",
+            rep.suspect_jump_tables.len()
+        );
+    }
+    if !rep.imports.is_empty() {
+        println!("  {} imported symbols need another module", rep.imports.len());
+    }
+    Ok(())
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_backups_copy_skip_empty_and_keep_five() {
+        let dir = std::env::temp_dir().join(format!("swrc_backup_test_{}", std::process::id()));
+        let (save, backups) = (dir.join("save"), dir.join("save_backups"));
+        let _ = fs::remove_dir_all(&dir);
+        // Nothing saved yet: no copy.
+        fs::create_dir_all(save.join("01006f8002326000").join("device")).unwrap();
+        backup_save(&save, &backups);
+        assert!(!backups.exists());
+        fs::write(save.join("01006f8002326000").join("device").join("main.dat"), b"island").unwrap();
+        // Copies under distinct times; the oldest go past five.
+        for t in 0..7u64 {
+            fs::create_dir_all(&backups).unwrap();
+            fs::create_dir_all(backups.join(format!("auto_save_{}", 1_000_000_000 + t))).unwrap();
+        }
+        backup_save(&save, &backups);
+        let mut autos: Vec<String> = fs::read_dir(&backups)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        autos.sort();
+        assert_eq!(autos.len(), AUTO_BACKUPS);
+        let newest = backups.join(autos.last().unwrap());
+        assert_eq!(fs::read(newest.join("01006f8002326000").join("device").join("main.dat")).unwrap(), b"island");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

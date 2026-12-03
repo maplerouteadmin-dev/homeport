@@ -1,0 +1,999 @@
+//! Services the Nintendo SDK opens while a retail title starts, and that
+//! homebrew rarely touches: logging (`lm`), fatal errors (`fatal:u`), the
+//! system shared fonts (`pl:u`), user accounts (`acc:u0`/`acc:u1`), network
+//! state (`nifm:u`, always offline), parental controls (`pctl*`), play
+//! reports (`prepo:*`), add-on content (`aoc:u`), friends (`friend:*`),
+//! battery state (`psm`), error reports (`erpt:c`) and random numbers
+//! (`csrng`), plus the offline network stack: local wireless (`ldn:u`),
+//! sockets (`bsd:*`) and TLS (`ssl`).
+//!
+//! Behaviour is that of a console with one local user, no network, no
+//! parental restrictions and no add-on content.
+
+use super::{Ctx, Reply, Service, unknown, write_out};
+use crate::ipc::Request;
+use crate::kernel::{Event, Object, SharedMemory};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn event() -> Object {
+    Object::Event(Arc::new(Event::default()))
+}
+
+/// A reply with eight zero bytes of output: callers that read a bool, count
+/// or ID from a command these services merely acknowledge get zero.
+fn ok_zero() -> Reply {
+    Reply::ok().u64(0)
+}
+
+/// A service whose commands all succeed with zero output (play reports,
+/// friends, error reports...). `events` lists commands that return an event.
+pub struct Acknowledge {
+    pub name: &'static str,
+    pub events: &'static [u32],
+}
+
+impl Service for Acknowledge {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn call(&mut self, _ctx: &mut Ctx, req: &Request) -> Reply {
+        let mut r = ok_zero();
+        if self.events.contains(&req.cmd) {
+            r.copy.push(event());
+        }
+        r
+    }
+}
+
+/// Formats a result code as the console shows it (2XXX-YYYY).
+pub fn error_code(result: u32) -> String {
+    format!("2{:03}-{:04}", result & 0x1FF, (result >> 9) & 0x1FFF)
+}
+
+// ---------------------------------------------------------------- lm
+
+pub struct Lm;
+
+impl Service for Lm {
+    fn name(&self) -> &str {
+        "lm"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // OpenLogger(pid) -> ILogger
+            0 => Reply::ok().move_service(Box::new(Logger)),
+            c => unknown(ctx, "lm", c),
+        }
+    }
+}
+
+struct Logger;
+
+impl Service for Logger {
+    fn name(&self) -> &str {
+        "lm ILogger"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // Log(packet)
+            0 => {
+                if let Some(b) = req.in_buffer(0)
+                    && let Ok(bytes) = ctx.mem.read_vec(b.addr, b.size as usize)
+                    && let Some(text) = log_packet_text(&bytes)
+                {
+                    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                        ctx.log.push(format!("[lm] {line}"));
+                    }
+                }
+                Reply::ok()
+            }
+            // SetDestination
+            1 => Reply::ok(),
+            c => unknown(ctx, "lm ILogger", c),
+        }
+    }
+}
+
+/// Extracts the text of an `nn::diag` log packet: a 0x18-byte header (with
+/// the payload size at 0x14), then chunks of (key, ULEB128 length, data);
+/// key 2 is the message text.
+pub fn log_packet_text(b: &[u8]) -> Option<String> {
+    let size = u32::from_le_bytes(b.get(0x14..0x18)?.try_into().ok()?) as usize;
+    let payload = b.get(0x18..(0x18 + size).min(b.len()))?;
+    let mut p = 0;
+    let mut text = String::new();
+    while p < payload.len() {
+        let key = payload[p];
+        p += 1;
+        let mut len = 0usize;
+        let mut shift = 0;
+        loop {
+            let byte = *payload.get(p)?;
+            p += 1;
+            len |= ((byte & 0x7F) as usize) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 || shift > 28 {
+                break;
+            }
+        }
+        let data = payload.get(p..p + len)?;
+        p += len;
+        if key == 2 {
+            text.push_str(&String::from_utf8_lossy(data));
+        }
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+// ---------------------------------------------------------------- fatal:u
+
+pub struct Fatal;
+
+impl Service for Fatal {
+    fn name(&self) -> &str {
+        "fatal:u"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // ThrowFatal / ThrowFatalWithPolicy / ThrowFatalWithCpuContext(result, ...)
+            0..=2 => {
+                let result = req.arg_u32(0);
+                ctx.fatal = Some(format!("the program reported fatal error {} (0x{result:x})", error_code(result)));
+                Reply::ok()
+            }
+            c => unknown(ctx, "fatal:u", c),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- pl:u
+
+/// Shared font files, in font-type order, as dumped from a console's system
+/// font archives (`nn::pl` font types 0-5).
+pub const SHARED_FONTS: [&str; 6] = [
+    "nintendo_udsg-r_std_003.bfttf",
+    "nintendo_udsg-r_org_zh-cn_003.bfttf",
+    "nintendo_udsg-r_ext_zh-cn_003.bfttf",
+    "nintendo_udjxh-db_zh-tw_003.bfttf",
+    "nintendo_udsg-r_ko_003.bfttf",
+    "nintendo_ext_003.bfttf",
+];
+pub const SHARED_FONT_MEMORY_SIZE: u64 = 0x110_0000;
+
+/// The shared font memory: the fonts back to back, each an 8-byte BFTTF
+/// header followed by the font decrypted to plain TrueType, as the console
+/// loads them (titles and homebrew hand that data to their font engines).
+/// A BFTTF's words are XORed with a key; the first header word is
+/// BFTTF_MAGIC ^ key.
+pub struct SharedFonts {
+    pub memory: Vec<u8>,
+    /// (offset of the font data, size) per font type; size 0 when missing.
+    pub regions: [(u32, u32); 6],
+}
+
+impl SharedFonts {
+    /// Loads the fonts present in `dir`; missing files leave empty fonts.
+    pub fn load(dir: Option<&std::path::Path>) -> SharedFonts {
+        let mut memory = Vec::new();
+        let mut regions = [(0, 0); 6];
+        for (i, name) in SHARED_FONTS.iter().enumerate() {
+            let Some(bytes) = dir.and_then(|d| std::fs::read(d.join(name)).ok()) else {
+                continue;
+            };
+            if bytes.len() < 8 || memory.len() + bytes.len() > SHARED_FONT_MEMORY_SIZE as usize {
+                continue;
+            }
+            regions[i] = ((memory.len() + 8) as u32, (bytes.len() - 8) as u32);
+            memory.extend_from_slice(&decrypt_bfttf(&bytes));
+        }
+        SharedFonts { memory, regions }
+    }
+    pub fn any(&self) -> bool {
+        self.regions.iter().any(|r| r.1 > 0)
+    }
+}
+
+/// Decrypted first header word of every BFTTF.
+pub const BFTTF_MAGIC: u32 = 0x1802_9A7F;
+
+/// Decrypts a BFTTF's data words in place, keeping its 8-byte header.
+pub fn decrypt_bfttf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    let Some(h) = bytes.get(..4) else { return out };
+    let key = u32::from_le_bytes(h.try_into().unwrap()) ^ BFTTF_MAGIC;
+    for w in out[8..].as_chunks_mut::<4>().0 {
+        *w = (u32::from_le_bytes(*w) ^ key).to_le_bytes();
+    }
+    out
+}
+
+pub struct Pl {
+    pub fonts: Arc<SharedFonts>,
+}
+
+impl Service for Pl {
+    fn name(&self) -> &str {
+        "pl:u"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        let ty = (req.arg_u32(0) as usize).min(5);
+        match req.cmd {
+            // RequestLoad(type)
+            0 => Reply::ok(),
+            // GetLoadState(type) -> 1 (loaded)
+            1 => Reply::ok().u32(1),
+            // GetSize(type) / GetSharedMemoryAddressOffset(type)
+            2 => Reply::ok().u32(self.fonts.regions[ty].1),
+            3 => Reply::ok().u32(self.fonts.regions[ty].0),
+            // GetSharedMemoryNativeHandle
+            4 => {
+                if !self.fonts.any() {
+                    ctx.log
+                        .push("[swrc] pl:u: no shared fonts (dump the .bfttf files from your console and pass --shared-fonts)".into());
+                }
+                let mut r = Reply::ok();
+                r.copy.push(SharedMemory::object(SHARED_FONT_MEMORY_SIZE, self.fonts.memory.clone()));
+                r
+            }
+            // GetSharedFontInOrderOfPriority(language) -> (loaded, count); types, offsets, sizes
+            5 => {
+                let words = |f: &dyn Fn(usize) -> u32| -> Vec<u8> { (0..6).flat_map(|i| f(i).to_le_bytes()).collect() };
+                let _ = write_out(ctx, req, 0, &words(&|i| i as u32));
+                let _ = write_out(ctx, req, 1, &words(&|i| self.fonts.regions[i].0));
+                let _ = write_out(ctx, req, 2, &words(&|i| self.fonts.regions[i].1));
+                Reply::ok().u32(1).u32(6)
+            }
+            c => unknown(ctx, "pl:u", c),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- acc
+
+/// The one local user.
+pub const USER_ID: [u8; 16] = *b"swrc-local-user1";
+pub const USER_NAME: &str = "Player";
+
+fn profile_base() -> Vec<u8> {
+    let mut b = vec![0u8; 0x38];
+    b[..16].copy_from_slice(&USER_ID);
+    b[0x18..0x18 + USER_NAME.len()].copy_from_slice(USER_NAME.as_bytes());
+    b
+}
+
+pub struct Acc {
+    pub name: &'static str,
+}
+
+impl Service for Acc {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        let is_user = req.args.get(..16) == Some(&USER_ID[..]);
+        match req.cmd {
+            // GetUserCount
+            0 => Reply::ok().u32(1),
+            // GetUserExistence(uid)
+            1 => Reply::ok().u32(is_user as u32),
+            // ListAllUsers / ListOpenUsers / ListOpenContextStoredUsers / ListQualifiedUsers
+            2 | 3 | 131 | 141 => {
+                let mut list = vec![0u8; 16 * 8];
+                list[..16].copy_from_slice(&USER_ID);
+                let _ = write_out(ctx, req, 0, &list);
+                Reply::ok()
+            }
+            // GetLastOpenedUser / TrySelectUserWithoutInteraction
+            4 | 51 => Reply::ok().with_data(&USER_ID),
+            // GetProfile(uid) -> IProfile
+            5 => Reply::ok().move_service(Box::new(Profile)),
+            // IsUserRegistrationRequestPermitted / IsUserAccountSwitchLocked
+            50 | 150 => Reply::ok().u32(0),
+            // InitializeApplicationInfoV0 / InitializeApplicationInfo / ...Restricted
+            100 | 140 | 160 => Reply::ok(),
+            // GetBaasAccountManagerForApplication(uid)
+            101 => Reply::ok().move_service(Box::new(Acknowledge {
+                name: "acc IManagerForApplication",
+                events: &[],
+            })),
+            // StoreSaveDataThumbnail / ClearSaveDataThumbnail
+            110 | 111 => Reply::ok(),
+            c => unknown(ctx, self.name, c),
+        }
+    }
+}
+
+struct Profile;
+
+/// The user's profile picture: an original plain avatar (assets/profile.jpg).
+const PROFILE_IMAGE: &[u8] = include_bytes!("../../assets/profile.jpg");
+
+impl Service for Profile {
+    fn name(&self) -> &str {
+        "acc IProfile"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // Get -> ProfileBase, and UserData into the buffer
+            0 => {
+                let _ = write_out(ctx, req, 0, &[0u8; 0x80]);
+                Reply::ok().with_data(&profile_base())
+            }
+            // GetBase -> ProfileBase
+            1 => Reply::ok().with_data(&profile_base()),
+            // GetImageSize / LoadImage (into the out buffer): every console
+            // user has a 256x256 JPEG; games decode it (Animal Crossing's
+            // libjpeg gave up on an empty one and longjmp'd out).
+            10 => Reply::ok().u32(PROFILE_IMAGE.len() as u32),
+            11 => {
+                let n = write_out(ctx, req, 0, PROFILE_IMAGE).unwrap_or(0);
+                Reply::ok().u32(n as u32)
+            }
+            c => unknown(ctx, "acc IProfile", c),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- nifm
+
+/// 2110-1100, "request failed, network not available" (module 110 is nifm):
+/// what a console with no usable network answers.
+pub const NOT_CONNECTED: u32 = 110 | (1100 << 9);
+
+pub struct Nifm;
+
+impl Service for Nifm {
+    fn name(&self) -> &str {
+        "nifm:u"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // CreateGeneralServiceOld / CreateGeneralService(pid)
+            4 | 5 => Reply::ok().move_service(Box::new(NifmGeneral)),
+            c => unknown(ctx, "nifm:u", c),
+        }
+    }
+}
+
+struct NifmGeneral;
+
+impl Service for NifmGeneral {
+    fn name(&self) -> &str {
+        "nifm IGeneralService"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // GetClientId
+            1 => {
+                let _ = write_out(ctx, req, 0, &1u32.to_le_bytes());
+                Reply::ok()
+            }
+            // CreateRequest(requirement preset) -> IRequest
+            4 => Reply::ok().move_service(Box::new(NifmRequest::default())),
+            // GetCurrentNetworkProfile / GetCurrentIpAddress / GetCurrentIpConfigInfo / GetInternetConnectionStatus
+            5 | 12 | 15 | 18 => Reply::err(NOT_CONNECTED),
+            // IsWirelessCommunicationEnabled / IsEthernetCommunicationEnabled / IsAnyInternetRequestAccepted / IsAnyForegroundRequestAccepted
+            20..=23 => Reply::ok().u32(0),
+            c if ctx.lenient => unknown(ctx, "nifm IGeneralService", c),
+            _ => ok_zero(),
+        }
+    }
+}
+
+/// A network request on a console with no usable network: it is never
+/// accepted. Submitting it completes at once (the state-change events fire)
+/// with state Free and the result "network not available", which is how
+/// `nn::nifm::SubmitNetworkRequestAndWait` callers learn they are offline.
+#[derive(Default)]
+struct NifmRequest {
+    events: [Arc<Event>; 2],
+}
+
+impl Service for NifmRequest {
+    fn name(&self) -> &str {
+        "nifm IRequest"
+    }
+    fn call(&mut self, _ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // GetRequestState -> Free (not accepted)
+            0 => Reply::ok().u32(1),
+            // GetResult
+            1 => Reply::err(NOT_CONNECTED),
+            // GetSystemEventReadableHandles -> two events
+            2 => {
+                let mut r = Reply::ok();
+                for e in &self.events {
+                    r.copy.push(Object::Event(e.clone()));
+                }
+                r
+            }
+            // Submit: rejected straight away.
+            4 => {
+                for e in &self.events {
+                    e.signal();
+                }
+                Reply::ok()
+            }
+            // Cancel and the requirement setters.
+            _ => Reply::ok(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- pctl
+
+pub struct Pctl {
+    pub name: &'static str,
+}
+
+impl Service for Pctl {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // CreateService(pid) / CreateServiceWithoutInitialize(pid)
+            0 | 1 => Reply::ok().move_service(Box::new(ParentalControl)),
+            c => unknown(ctx, self.name, c),
+        }
+    }
+}
+
+struct ParentalControl;
+
+impl Service for ParentalControl {
+    fn name(&self) -> &str {
+        "pctl IParentalControlService"
+    }
+    fn call(&mut self, _ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // IsStereoVisionPermitted
+            1065 => Reply::ok().u32(1),
+            // GetPinCodeChangedEvent / GetUnlinkedEvent / GetSynchronizationEvent...
+            1432 | 1456 | 1473 => {
+                let mut r = ok_zero();
+                r.copy.push(event());
+                r
+            }
+            // Everything is permitted: checks and confirmations succeed and
+            // queries (IsRestrictionEnabled, GetSafetyLevel...) read 0.
+            _ => ok_zero(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- aoc:u
+
+/// Add-on content: the DLC found beside the game (services::dlc_files).
+pub struct Aoc {
+    pub ids: Arc<Vec<u64>>,
+}
+
+impl Aoc {
+    /// The game's DLC indices (content ID - base ID).
+    fn indices(&self, program_id: u64) -> Vec<u32> {
+        let base = program_id.wrapping_add(0x1000);
+        self.ids
+            .iter()
+            .filter(|id| **id > base && **id - base < 0x1000)
+            .map(|id| (id - base) as u32)
+            .collect()
+    }
+}
+
+impl Service for Aoc {
+    fn name(&self) -> &str {
+        "aoc:u"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // CountAddOnContent(ByApplicationId)
+            0 | 2 => Reply::ok().u32(self.indices(ctx.program_id).len() as u32),
+            // ListAddOnContent(ByApplicationId)(offset, count) -> u32 indices
+            1 | 3 => {
+                let all = self.indices(ctx.program_id);
+                let (offset, count) = (req.arg_u32(0) as usize, req.arg_u32(4) as usize);
+                let list: Vec<u32> = all.into_iter().skip(offset).take(count).collect();
+                if let Some(b) = req.out_buffer(0) {
+                    let bytes: Vec<u8> = list.iter().take(b.size as usize / 4).flat_map(|i| i.to_le_bytes()).collect();
+                    if let Err(e) = ctx.mem.write(b.addr, &bytes) {
+                        return Reply::err(e);
+                    }
+                }
+                Reply::ok().u32(list.len() as u32)
+            }
+            // GetAddOnContentBaseId(ByApplicationId)
+            4 | 5 => Reply::ok().u64(ctx.program_id.wrapping_add(0x1000)),
+            // PrepareAddOnContent(ByApplicationId)
+            6 | 7 => Reply::ok(),
+            // NotifyMountAddOnContent / NotifyUnmountAddOnContent /
+            // CheckAddOnContentMountStatus (newer SDKs): nothing to track.
+            11 | 12 | 50 => Reply::ok(),
+            // GetAddOnContentListChangedEvent(WithProcessId)
+            8 | 10 => {
+                let mut r = Reply::ok();
+                r.copy.push(event());
+                r
+            }
+            // CreateEcPurchasedEventManager / CreatePermanentEcPurchasedEventManager
+            100 | 101 => Reply::ok().move_service(Box::new(Acknowledge {
+                name: "aoc IPurchaseEventManager",
+                events: &[2],
+            })),
+            c => unknown(ctx, "aoc:u", c),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- friend
+
+pub struct Friend {
+    pub name: &'static str,
+}
+
+impl Service for Friend {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // CreateFriendService
+            0 => Reply::ok().move_service(Box::new(Acknowledge {
+                name: "friend IFriendService",
+                events: &[0],
+            })),
+            // CreateNotificationService(uid)
+            1 => Reply::ok().move_service(Box::new(Acknowledge {
+                name: "friend INotificationService",
+                events: &[0],
+            })),
+            // CreateDaemonSuspendSessionService
+            2 => Reply::ok().move_service(Box::new(Acknowledge {
+                name: "friend IDaemonSuspendSessionService",
+                events: &[],
+            })),
+            c => unknown(ctx, self.name, c),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- psm
+
+pub struct Psm;
+
+impl Service for Psm {
+    fn name(&self) -> &str {
+        "psm"
+    }
+    fn call(&mut self, _ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // GetBatteryChargePercentage -> 100
+            0 => Reply::ok().u32(100),
+            // GetChargerType -> 1 (charger connected)
+            1 => Reply::ok().u32(1),
+            // OpenSession -> IPsmSession (BindStateChangeEvent = 0)
+            7 => Reply::ok().move_service(Box::new(Acknowledge {
+                name: "psm IPsmSession",
+                events: &[0],
+            })),
+            _ => ok_zero(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- csrng
+
+pub struct Csrng;
+
+impl Service for Csrng {
+    fn name(&self) -> &str {
+        "csrng"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // GenerateRandomBytes -> buffer
+            0 => {
+                let Some(b) = req.out_buffer(0) else {
+                    return Reply::err(crate::result::INVALID_POINTER);
+                };
+                let bytes = random_bytes(b.size as usize);
+                let _ = write_out(ctx, req, 0, &bytes);
+                Reply::ok()
+            }
+            c => unknown(ctx, "csrng", c),
+        }
+    }
+}
+
+/// Bytes from the host's hashed randomness (std's per-process random keys).
+fn random_bytes(n: usize) -> Vec<u8> {
+    use std::hash::{BuildHasher, Hasher};
+    // SWRC_SEED: a fixed stream (xorshift64*), continued across calls.
+    if let Some(seed) = crate::envs::var("SWRC_SEED").and_then(|v| v.parse::<u64>().ok()) {
+        static STATE: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+        let mut st = STATE.lock().unwrap();
+        if *st == 0 {
+            *st = seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1;
+        }
+        let mut out = Vec::with_capacity(n + 8);
+        while out.len() < n {
+            let mut x = *st;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            *st = x;
+            out.extend_from_slice(&x.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes());
+        }
+        out.truncate(n);
+        return out;
+    }
+    let state = std::collections::hash_map::RandomState::new();
+    let mut out = Vec::with_capacity(n + 8);
+    let mut i = 0u64;
+    while out.len() < n {
+        let mut h = state.build_hasher();
+        h.write_u64(i);
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
+        out.extend_from_slice(&h.finish().to_le_bytes());
+        i += 1;
+    }
+    out.truncate(n);
+    out
+}
+
+/// mm:u: clock requests for the multimedia engines (the movie decoder asks
+/// for the video decoder's clock). Requests are granted: Initialize gives
+/// an id, SetAndWait succeeds, Get reports the rate last set.
+#[derive(Default)]
+struct Mm {
+    rate: u32,
+}
+
+impl Service for Mm {
+    fn name(&self) -> &str {
+        "mm:u"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // InitializeOld, FinalizeOld, Finalize
+            0 | 1 | 5 => Reply::ok(),
+            // SetAndWaitOld(module, rate, ...) / SetAndWait(id, rate, ...)
+            2 | 6 => {
+                self.rate = req.arg_u32(4);
+                Reply::ok()
+            }
+            // GetOld / Get -> rate
+            3 | 7 => Reply::ok().u32(self.rate),
+            // Initialize -> request id
+            4 => Reply::ok().u32(1),
+            c => unknown(ctx, "mm:u", c),
+        }
+    }
+}
+
+/// bcat:u (content Nintendo delivers to the console: events, seasonal
+/// items): an empty delivery store, as on a console that never connected.
+/// The services open; there are no delivered directories, and opening a file
+/// or directory reports NotFound (BCAT module 122, as Ryujinx answers).
+struct Bcat {
+    name: &'static str,
+}
+
+const BCAT_NOT_FOUND: u32 = 122 | (1 << 9);
+
+impl Service for Bcat {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match (self.name, req.cmd) {
+            // CreateBcatService(pid) -> IBcatService
+            ("bcat:u", 0) => Reply::ok().move_service(Box::new(Bcat { name: "IBcatService" })),
+            // CreateDeliveryCacheStorageService(pid) / ...WithApplicationId
+            ("bcat:u", 1 | 2) => Reply::ok().move_service(Box::new(Bcat {
+                name: "IDeliveryCacheStorageService",
+            })),
+            // CreateFileService / CreateDirectoryService
+            ("IDeliveryCacheStorageService", 0) => Reply::ok().move_service(Box::new(Bcat {
+                name: "IDeliveryCacheFileService",
+            })),
+            ("IDeliveryCacheStorageService", 1) => Reply::ok().move_service(Box::new(Bcat {
+                name: "IDeliveryCacheDirectoryService",
+            })),
+            // EnumerateDeliveryCacheDirectory -> count (none)
+            ("IDeliveryCacheStorageService", 10) => Reply::ok().u32(0),
+            // Open(name): nothing was delivered
+            ("IDeliveryCacheFileService" | "IDeliveryCacheDirectoryService", 0) => Reply::err(BCAT_NOT_FOUND),
+            // Read / GetSize / GetDigest, Read / GetCount: never opened
+            ("IDeliveryCacheFileService", 1..=3) => Reply::err(BCAT_NOT_FOUND),
+            ("IDeliveryCacheDirectoryService", 1) => Reply::err(BCAT_NOT_FOUND),
+            ("IDeliveryCacheDirectoryService", 2) => Reply::ok().u32(0),
+            // IBcatService: sync requests and the like are accepted (no network).
+            ("IBcatService", _) => Reply::ok(),
+            (n, c) => unknown(ctx, n, c),
+        }
+    }
+}
+
+/// Registers every service in this module.
+pub fn register(r: &mut super::Registry, shared_fonts: Option<PathBuf>, dlc: Vec<(u64, PathBuf)>) {
+    r.register("lm", || Box::new(Lm));
+    r.register("fatal:u", || Box::new(Fatal));
+    let fonts = Arc::new(SharedFonts::load(shared_fonts.as_deref()));
+    // The software keyboard draws with the console's standard font.
+    let (off, size) = fonts.regions[0];
+    if size > 0 {
+        crate::swkbd::set_font(fonts.memory[off as usize..(off + size) as usize].to_vec());
+    }
+    r.register("pl:u", move || Box::new(Pl { fonts: fonts.clone() }));
+    for name in ["acc:u0", "acc:u1"] {
+        r.register(name, move || Box::new(Acc { name }));
+    }
+    r.register("nifm:u", || Box::new(Nifm));
+    for name in ["pctl", "pctl:a", "pctl:s", "pctl:r"] {
+        r.register(name, move || Box::new(Pctl { name }));
+    }
+    for name in ["prepo:u", "prepo:a", "prepo:a2", "prepo:s"] {
+        r.register(name, move || Box::new(Acknowledge { name, events: &[] }));
+    }
+    let ids = Arc::new(dlc.iter().map(|(id, _)| *id).collect::<Vec<u64>>());
+    r.register("aoc:u", move || Box::new(Aoc { ids: ids.clone() }));
+    for name in ["friend:u", "friend:a"] {
+        r.register(name, move || Box::new(Friend { name }));
+    }
+    r.register("psm", || Box::new(Psm));
+    r.register("mm:u", || Box::new(Mm::default()));
+    r.register("bcat:u", || Box::new(Bcat { name: "bcat:u" }));
+    r.register("erpt:c", || Box::new(Acknowledge { name: "erpt:c", events: &[] }));
+    r.register("csrng", || Box::new(Csrng));
+    r.register("ldn:u", || Box::new(Ldn));
+    for name in ["nfp:user", "nfc:user"] {
+        r.register(name, move || Box::new(NfpUser { name }));
+    }
+    r.register("ssl", || Box::new(Ssl));
+    for name in ["bsd:u", "bsd:s"] {
+        r.register(name, move || Box::new(Bsd { name }));
+    }
+}
+
+// ---------------------------------------------------------------- nfp:user
+
+/// amiibo (`nfp:user`) and NFC (`nfc:user`) as on a console with no NFC
+/// reader: the interface is created and initialized, lists no devices, and
+/// its events never fire. Animal Crossing creates it at start and read
+/// through a null interface when the stub returned none.
+struct NfpUser {
+    name: &'static str,
+}
+
+impl Service for NfpUser {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn call(&mut self, _ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // CreateUserInterface -> IUser
+            0 => Reply::ok().move_service(Box::new(NfpIUser {
+                name: if self.name == "nfp:user" { "nfp IUser" } else { "nfc IUser" },
+                state: 0,
+            })),
+            _ => Reply::ok(),
+        }
+    }
+}
+
+struct NfpIUser {
+    name: &'static str,
+    /// 0: not initialized, 1: initialized.
+    state: u32,
+}
+
+impl Service for NfpIUser {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        let event = || {
+            let mut r = Reply::ok();
+            r.copy.push(Object::Event(Arc::new(Event::default())));
+            r
+        };
+        match req.cmd {
+            // Initialize / Finalize
+            0 => {
+                self.state = 1;
+                Reply::ok()
+            }
+            1 => {
+                self.state = 0;
+                Reply::ok()
+            }
+            // ListDevices -> count: none.
+            2 => {
+                let _ = write_out(ctx, req, 0, &[]);
+                Reply::ok().u32(0)
+            }
+            // AttachActivateEvent / AttachDeactivateEvent / AttachAvailabilityChangeEvent
+            17 | 18 | 23 => event(),
+            // GetState
+            19 => Reply::ok().u32(self.state),
+            // Anything about a device: there is none (2115-0064, "device not found").
+            _ => Reply::err(115 | (64 << 9)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- ldn:u
+
+/// Local wireless play (`ldn:u`), as on a console with it unavailable: the
+/// service exists, its state is "none" and initializing it fails, which
+/// titles take as local play being off.
+///
+/// Pokémon Sword/Shield's Y-Comm polls this about every two seconds: it
+/// brings up sockets and ssl, tries `InitializeWithVersion`, tears both down
+/// on failure and starts over. It does not consult nifm and reacts the same
+/// way to every failure code (22, 23, 32, 96, 97, 113 were tried), so the
+/// poll is the title's own behaviour with local wireless off. Letting the
+/// initialization succeed instead runs Pia's session code into guest code
+/// that is not recompiled yet.
+pub struct Ldn;
+
+/// ResultDeviceDisabled (module 203).
+const LDN_DEVICE_DISABLED: u32 = 203 | (22 << 9);
+
+impl Service for Ldn {
+    fn name(&self) -> &str {
+        "ldn:u"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // CreateUserLocalCommunicationService
+            0 => Reply::ok().move_service(Box::new(LdnUser {
+                event: Arc::new(Event::default()),
+            })),
+            c => unknown(ctx, "ldn:u", c),
+        }
+    }
+}
+
+struct LdnUser {
+    event: Arc<Event>,
+}
+
+impl Service for LdnUser {
+    fn name(&self) -> &str {
+        "IUserLocalCommunicationService"
+    }
+    fn call(&mut self, _ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // GetState -> None
+            0 => Reply::ok().u32(0),
+            // AttachStateChangeEvent
+            100 => {
+                let mut r = Reply::ok();
+                r.copy.push(Object::Event(self.event.clone()));
+                r
+            }
+            // CloseAccessPoint / DestroyNetwork / CloseStation / Disconnect / Finalize
+            201 | 204 | 301 | 304 | 401 => Reply::ok(),
+            // Initialize / InitializeWithVersion and everything that needs it.
+            _ => Reply::err(LDN_DEVICE_DISABLED),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- bsd:u
+
+/// BSD sockets (`bsd:u` / `bsd:s`) on a console with no network: the client
+/// registers, and every socket call fails with ENETDOWN (as nifm reports
+/// offline, titles only touch sockets at startup).
+pub struct Bsd {
+    name: &'static str,
+}
+
+/// errno ENETDOWN.
+const ENETDOWN: u32 = 50;
+
+impl Service for Bsd {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn call(&mut self, _ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // RegisterClient(config, pid, transfer memory size; transfer memory) -> u64
+            0 => Reply::ok().u64(0),
+            // StartMonitoring(pid)
+            1 => Reply::ok(),
+            // Socket and the rest: (ret = -1, errno)
+            _ => Reply::ok().u32(u32::MAX).u32(ENETDOWN),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- ssl
+
+/// TLS (`ssl`, ISslService) on a console with no network. The setup calls
+/// `nn::ssl::Initialize` makes succeed; creating a context (the first step
+/// of any connection) fails, so callers give up on TLS.
+pub struct Ssl;
+
+/// ResultNoConnection (module 123 is ssl).
+pub const SSL_NO_CONNECTION: u32 = 123 | (208 << 9);
+
+impl Service for Ssl {
+    fn name(&self) -> &str {
+        "ssl"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // CreateContext(SslVersion, pid) -> ISslContext
+            0 => Reply::err(SSL_NO_CONNECTION),
+            // GetContextCount
+            1 => Reply::ok().u32(0),
+            // GetCertificates / GetCertificateBufSize: no certificate store
+            2 | 3 => Reply::err(SSL_NO_CONNECTION),
+            // SetInterfaceVersion(u32) / SetDebugOption / ClearTls12FallbackFlag
+            5 | 7 | 9 => Reply::ok(),
+            // FlushSessionCache -> number of entries flushed
+            6 => Reply::ok().u32(0),
+            c => unknown(ctx, "ssl", c),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_log_packets() {
+        let mut p = vec![0u8; 0x18];
+        let mut payload = vec![2u8, 5];
+        payload.extend_from_slice(b"hello");
+        payload.extend_from_slice(&[3, 4, 42, 0, 0, 0]); // line number chunk
+        p[0x14..0x18].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        p.extend_from_slice(&payload);
+        assert_eq!(log_packet_text(&p).as_deref(), Some("hello"));
+        assert_eq!(log_packet_text(&[0u8; 0x18]), None);
+    }
+
+    #[test]
+    fn formats_error_codes() {
+        assert_eq!(error_code(0xA2 | (5 << 9)), "2162-0005");
+        assert_eq!(error_code(NOT_CONNECTED), "2110-1100");
+        assert_eq!(error_code(SSL_NO_CONNECTION), "2123-0208");
+    }
+
+    #[test]
+    fn lays_out_shared_fonts() {
+        let dir = std::env::temp_dir().join(format!("swrc-fonts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = 0x0618_6249u32;
+        let encrypt = |plain: &[u8]| -> Vec<u8> {
+            let mut b = (BFTTF_MAGIC ^ key).to_le_bytes().to_vec();
+            b.extend(((plain.len() as u32).swap_bytes() ^ key).to_le_bytes());
+            for w in plain.chunks(4) {
+                b.extend((u32::from_le_bytes(w.try_into().unwrap()) ^ key).to_le_bytes());
+            }
+            b
+        };
+        std::fs::write(dir.join(SHARED_FONTS[0]), encrypt(&[0, 1, 0, 0, 9, 9, 9, 9, 7, 7, 7, 7, 5, 5, 5, 5])).unwrap();
+        std::fs::write(dir.join(SHARED_FONTS[5]), encrypt(b"SWRCFONT")).unwrap();
+        let f = SharedFonts::load(Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(f.regions[0], (8, 16));
+        assert_eq!(f.regions[1], (0, 0));
+        assert_eq!(f.regions[5], (24 + 8, 8));
+        assert_eq!(f.memory.len(), 40);
+        // Decrypted: plain TrueType (00 01 00 00) and the plain test text.
+        assert_eq!(&f.memory[8..12], &[0, 1, 0, 0]);
+        assert_eq!(&f.memory[32..40], b"SWRCFONT");
+        assert!(!SharedFonts::load(None).any());
+    }
+}

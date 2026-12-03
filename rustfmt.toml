@@ -1,0 +1,2 @@
+# The code was written at this width; CI checks `cargo fmt --check`.
+max_width = 160

@@ -1,0 +1,349 @@
+//! C source generation.
+
+use crate::analyze::{Function, Program};
+use crate::image::Image;
+use crate::lift::Flow;
+use std::fmt::Write as _;
+
+pub const RUNTIME_H: &str = include_str!("runtime/swrc_runtime.h");
+pub const GLUE_C: &str = include_str!("runtime/swrc_glue.c");
+
+pub fn fn_name(addr: u64) -> String {
+    format!("swrc_f_{addr:x}")
+}
+
+/// A generated file: relative path and contents.
+pub struct OutFile {
+    pub path: String,
+    pub contents: Vec<u8>,
+}
+
+fn call(prog: &Program, t: u64) -> String {
+    if prog.functions.contains_key(&t) {
+        format!("{}(c, m);", fn_name(t))
+    } else {
+        format!("swrc_icall(c, m, 0x{t:x}ull);")
+    }
+}
+
+/// Spill / reload markers placed in a function body, replaced by
+/// `register_locals` (or dropped when guest registers stay in the struct).
+const SPILL: &str = "/*@S*/";
+const RELOAD: &str = "/*@R*/";
+
+/// Helpers that read or write the general registers through `c`: the
+/// registers are written back before them, and reloaded after those that
+/// may change them (system calls, breakpoint hooks).
+fn sync_markers(code: &str) -> (bool, bool) {
+    let full = ["swrc_svc(", "swrc_brk(", "swrc_unimpl(", "swrc_stub(", "swrc_missing_function("];
+    let spill_only = ["swrc_mrs(", "swrc_msr("];
+    if full.iter().any(|k| code.contains(k)) {
+        (true, true)
+    } else {
+        (spill_only.iter().any(|k| code.contains(k)), false)
+    }
+}
+
+/// Guest registers in C locals: MSVC must otherwise assume every guest
+/// store (a byte pointer) may change `c->x[]` and reload it, so each
+/// instruction went through memory. The locals are written back to `c` at
+/// calls, returns and register-reading helpers, and reloaded after calls.
+/// Opt-in (SWRC_RECOMP_LOCALS=1 at recompile time): on Shield it made the
+/// module 2.2x larger and was no faster, as most functions are call-dense.
+fn register_locals(body: &str) -> (String, String) {
+    let mut used = [false; 32];
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    let pat = b"c->x[";
+    let mut out = String::with_capacity(body.len());
+    let mut last = 0;
+    while let Some(off) = body[i..].find("c->x[") {
+        let at = i + off;
+        let num_start = at + pat.len();
+        let mut j = num_start;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > num_start && j < bytes.len() && bytes[j] == b']' {
+            let n: usize = body[num_start..j].parse().unwrap_or(99);
+            if n < 32 {
+                used[n] = true;
+                out.push_str(&body[last..at]);
+                out.push_str(&format!("gx{n}"));
+                last = j + 1;
+                i = j + 1;
+                continue;
+            }
+        }
+        i = num_start;
+    }
+    out.push_str(&body[last..]);
+    let regs: Vec<usize> = (0..32).filter(|n| used[*n]).collect();
+    let mut decl = String::new();
+    let mut spill = String::from("{");
+    let mut reload = String::from("{");
+    for n in &regs {
+        let _ = write!(decl, " uint64_t gx{n} = c->x[{n}];");
+        let _ = write!(spill, " c->x[{n}] = gx{n};");
+        let _ = write!(reload, " gx{n} = c->x[{n}];");
+    }
+    spill.push_str(" }");
+    reload.push_str(" }");
+    let out = if regs.is_empty() {
+        out.replace(SPILL, "").replace(RELOAD, "")
+    } else {
+        out.replace(SPILL, &spill).replace(RELOAD, &reload)
+    };
+    (if regs.is_empty() { String::new() } else { format!("   {decl}\n") }, out)
+}
+
+/// What follows a call returning to `ret`: an unwind stops there, and in a
+/// function that called setjmp, an unwind to one of its setjmp return
+/// addresses (a longjmp from deeper down another call) resumes there.
+fn after_call(f: &Function, ret: u64) -> String {
+    if f.resume.is_empty() {
+        return format!("SWRC_AFTER_CALL(0x{ret:x}ull);");
+    }
+    let mut s = format!("if (c->unwind) {{ if (c->unwind == 0x{ret:x}ull) c->unwind = 0; else switch (c->unwind) {{");
+    for r in &f.resume {
+        let _ = write!(s, " case 0x{r:x}ull: c->unwind = 0; goto L_{r:x};");
+    }
+    s.push_str(" default: return; } }");
+    s
+}
+
+/// Libraries whose functions one thread at a time may run (by symbol
+/// prefix): the SDK's font engine (nn::fontll over iType's FSS_*) keeps
+/// shared state with no lock of its own. On the console the threads using it
+/// share a core and never run it at once; on PC two did (Animal Crossing
+/// crashed reading a font another thread had just reset).
+const SERIALIZED: &[&str] = &["_ZN2nn6fontll", "FSS_"];
+
+fn serialized(f: &Function) -> bool {
+    f.name.as_deref().is_some_and(|n| SERIALIZED.iter().any(|p| n.starts_with(p)))
+}
+
+fn emit_function(out: &mut String, prog: &Program, f: &Function) {
+    if let Some(n) = &f.name {
+        let _ = writeln!(out, "/* {} */", n.replace("*/", "* /"));
+    }
+    // Serialized: the function runs under one recursive host lock (taken and
+    // released around the body, which keeps its own returns and unwinds).
+    if serialized(f) && !f.skipped {
+        let name = fn_name(f.start);
+        let _ = writeln!(out, "static void {name}_body(SwrcCpu *c, uint8_t *m);");
+        let _ = writeln!(
+            out,
+            "void {name}(SwrcCpu *c, uint8_t *m) {{ swrc_serial_enter(); {name}_body(c, m); swrc_serial_leave(); }}"
+        );
+        let _ = writeln!(out, "static void {name}_body(SwrcCpu *c, uint8_t *m) {{");
+    } else {
+        let _ = writeln!(out, "void {}(SwrcCpu *c, uint8_t *m) {{", fn_name(f.start));
+    }
+    // Return address on entry: a `ret` to anywhere else continues there.
+    out.push_str("    const uint64_t ra = c->x[30]; (void)ra;\n");
+    // Call tracing (SWRC_CALLTRACE): reports the entry when enabled.
+    let _ = writeln!(out, "    SWRC_TRACE(0x{:x}ull);", f.start);
+    if f.hle_try && !f.skipped {
+        let _ = writeln!(out, "    if (swrc_hle_try(c, m, 0x{:x}ull)) return;", f.start);
+    }
+    if f.skipped {
+        let _ = writeln!(out, "    swrc_stub(c, m, 0x{:x}ull);\n}}\n", f.start);
+        return;
+    }
+    let mut body = String::new();
+    for (&a, l) in &f.insns {
+        if f.labels.contains(&a) {
+            let _ = writeln!(body, "L_{a:x}:;");
+        }
+        let (pre, post) = sync_markers(&l.code);
+        let mut s = String::new();
+        if pre {
+            s.push_str(SPILL);
+        }
+        s.push_str(&l.code);
+        if post {
+            s.push_str(RELOAD);
+        }
+        let local = |t: u64| f.labels.contains(&t) && f.insns.contains_key(&t);
+        let falls = match &l.flow {
+            Flow::Next => true,
+            Flow::Branch(t) => {
+                if local(*t) {
+                    let _ = write!(s, " goto L_{t:x};");
+                } else {
+                    let _ = write!(s, " {SPILL}{} SWRC_RETURN();", call(prog, *t));
+                }
+                false
+            }
+            Flow::CondBranch { cond, target } => {
+                if local(*target) {
+                    let _ = write!(s, " if ({cond}) goto L_{target:x};");
+                } else {
+                    let _ = write!(s, " if ({cond}) {{ {SPILL}{} SWRC_RETURN(); }}", call(prog, *target));
+                }
+                true
+            }
+            Flow::Call(t) => {
+                let _ = write!(s, " c->x[30] = 0x{:x}ull; {SPILL}{}{RELOAD} {}", a + 4, call(prog, *t), after_call(f, a + 4));
+                true
+            }
+            Flow::IndirectCall(e) => {
+                let _ = write!(
+                    s,
+                    " {{ uint64_t t = {e}; c->x[30] = 0x{:x}ull; {SPILL}swrc_icall(c, m, t);{RELOAD} }} {}",
+                    a + 4,
+                    after_call(f, a + 4)
+                );
+                true
+            }
+            Flow::IndirectJump(e) => {
+                if let Some(ts) = f.jump_tables.get(&a) {
+                    let _ = write!(s, " {{ uint64_t t = {e}; switch (t) {{");
+                    let mut seen = std::collections::BTreeSet::new();
+                    for t in ts {
+                        if seen.insert(*t) {
+                            let _ = write!(s, " case 0x{t:x}ull: goto L_{t:x};");
+                        }
+                    }
+                    let _ = write!(s, " default: {SPILL}swrc_ijump(c, m, t, 0x{a:x}ull, 0x{:x}ull); SWRC_RETURN(); }} }}", f.start);
+                } else {
+                    let _ = write!(
+                        s,
+                        " {{ uint64_t t = {e}; {SPILL}swrc_ijump(c, m, t, 0x{a:x}ull, 0x{:x}ull); SWRC_RETURN(); }}",
+                        f.start
+                    );
+                }
+                false
+            }
+            Flow::Return => {
+                let _ = write!(s, " {SPILL}SWRC_RETURN();");
+                false
+            }
+            Flow::Stop => {
+                let _ = write!(s, " {SPILL}return;");
+                false
+            }
+        };
+        let _ = writeln!(body, "    /* {a:x}: {:08x} */ {}", l.word, s.trim_start());
+        if falls && !f.insns.contains_key(&(a + 4)) {
+            let _ = writeln!(body, "    {SPILL}swrc_unimpl(c, 0x{:x}ull, 0); return;", a + 4);
+        }
+    }
+    if std::env::var_os("SWRC_RECOMP_LOCALS").is_some() {
+        let (decl, body) = register_locals(&body);
+        out.push_str(&decl);
+        out.push_str(&body);
+    } else {
+        out.push_str(&body.replace(SPILL, "").replace(RELOAD, ""));
+    }
+    out.push_str("}\n\n");
+}
+
+pub fn generate(prog: &Program, img: &Image, insn_budget: usize) -> Vec<OutFile> {
+    generate_with(prog, img, insn_budget, &mut |_, _, _| {})
+}
+
+/// [`generate`] reporting functions translated.
+pub fn generate_with(prog: &Program, img: &Image, insn_budget: usize, progress: crate::Progress) -> Vec<OutFile> {
+    let total = prog.functions.len() as u64;
+    let mut files = Vec::new();
+    let mut h = String::from("/* Generated by swrc-recomp. Do not edit. */\n#ifndef SWRC_FUNCS_H\n#define SWRC_FUNCS_H\n#include \"swrc_runtime.h\"\n\n");
+    let _ = writeln!(h, "#define SWRC_IMAGE_BASE 0x{:x}ull", img.base);
+    let _ = writeln!(h, "#define SWRC_IMAGE_SIZE 0x{:x}ull", img.mem.len());
+    let _ = writeln!(h, "#define SWRC_ENTRY 0x{:x}ull\n", img.entry);
+    for f in prog.functions.values() {
+        let _ = writeln!(h, "void {}(SwrcCpu *c, uint8_t *m);", fn_name(f.start));
+    }
+    h.push_str("\n#endif\n");
+    files.push(OutFile {
+        path: "swrc_funcs.h".into(),
+        contents: h.into_bytes(),
+    });
+
+    let header = "/* Generated by swrc-recomp. Do not edit. */\n#include \"swrc_funcs.h\"\n\n";
+    // Each function goes in the file of the code granule it starts in, so a
+    // change to one function only changes that file (incremental builds).
+    // Granules are sized from the instruction budget (4 bytes each).
+    let granule = ((insn_budget.max(256) as u64) * 4).next_power_of_two();
+    let mut cur = String::from(header);
+    let mut key: Option<u64> = None;
+    for (n, f) in prog.functions.values().enumerate() {
+        if n.is_multiple_of(2000) {
+            progress("emit", n as u64, total);
+        }
+        let k = f.start.wrapping_sub(img.base) / granule;
+        if let Some(prev) = key
+            && prev != k
+        {
+            files.push(OutFile {
+                path: format!("swrc_funcs_{prev}.c"),
+                contents: std::mem::replace(&mut cur, header.to_string()).into_bytes(),
+            });
+        }
+        key = Some(k);
+        emit_function(&mut cur, prog, f);
+    }
+    files.push(OutFile {
+        path: format!("swrc_funcs_{}.c", key.unwrap_or(0)),
+        contents: cur.into_bytes(),
+    });
+
+    progress("emit", total, total);
+    let mut t = String::from(header);
+    t.push_str("const SwrcFnEntry swrc_functions[] = {\n");
+    for a in prog.functions.keys() {
+        let _ = writeln!(t, "    {{0x{a:x}ull, {}}},", fn_name(*a));
+    }
+    let _ = writeln!(t, "}};\nconst size_t swrc_function_count = {};\n", prog.functions.len());
+    t.push_str(
+        r#"/* Indirect calls (virtual calls: very many per frame) look their target
+ * up through a cache in front of the binary search. An entry is one 64-bit
+ * word, (addr >> 2) << 32 | (index + 1), so threads may race on it: a torn
+ * pair cannot happen, and a lost update only costs another search. */
+#define SWRC_ICACHE_BITS 16
+static volatile uint64_t swrc_icache[1u << SWRC_ICACHE_BITS];
+
+SwrcFn swrc_lookup(uint64_t addr) {
+    uint64_t k = addr >> 2;
+    size_t h = (size_t)((k * 0x9E3779B97F4A7C15ull) >> (64 - SWRC_ICACHE_BITS));
+    uint64_t e = swrc_icache[h];
+    if ((e >> 32) == k && (e & 0xffffffffu)) return swrc_functions[(e & 0xffffffffu) - 1].fn;
+    size_t lo = 0, hi = swrc_function_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (swrc_functions[mid].addr < addr) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < swrc_function_count && swrc_functions[lo].addr == addr) {
+        if (k >> 32 == 0 && (addr & 3) == 0) swrc_icache[h] = (k << 32) | (uint64_t)(lo + 1);
+        return swrc_functions[lo].fn;
+    }
+    return 0;
+}
+
+void swrc_icall(SwrcCpu *c, uint8_t *m, uint64_t addr) {
+    SwrcFn fn = swrc_lookup(addr);
+    if (fn) fn(c, m);
+    else swrc_missing_function(c, m, addr);
+}
+"#,
+    );
+    files.push(OutFile {
+        path: "swrc_table.c".into(),
+        contents: t.into_bytes(),
+    });
+    files.push(OutFile {
+        path: "swrc_runtime.h".into(),
+        contents: RUNTIME_H.as_bytes().to_vec(),
+    });
+    files.push(OutFile {
+        path: "swrc_glue.c".into(),
+        contents: GLUE_C.as_bytes().to_vec(),
+    });
+    files.push(OutFile {
+        path: "swrc_image.bin".into(),
+        contents: img.raw.clone(),
+    });
+    files
+}

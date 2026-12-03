@@ -1,0 +1,601 @@
+//! Threads and blocking synchronisation SVCs. Each blocking call waits on the
+//! kernel condition variable, which releases the kernel lock while it sleeps.
+
+use crate::cpu::{Cpu, halt};
+use crate::kernel::{GuestThread, Kernel, Object, Waiter, WakeFlag};
+use crate::result;
+use crate::svc::MAIN_THREAD_ID;
+use parking_lot::{Condvar, MutexGuard};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+/// Mutex tag bit meaning "other threads are waiting" (libnx / Horizon).
+pub const HAS_WAITERS: u32 = 0x4000_0000;
+const SLICE: Duration = Duration::from_millis(10);
+
+pub type Guard<'a> = MutexGuard<'a, Kernel>;
+
+pub fn current_id(cpu: &Cpu) -> u64 {
+    cpu.user as usize as u64
+}
+
+enum Wake {
+    Ready,
+    TimedOut,
+    Exiting,
+}
+
+/// Blocks until `ready` holds, the deadline passes, or the process exits.
+/// Re-checks at least every 10 ms, so state changed outside the kernel lock
+/// (events signalled by the host) is noticed.
+/// SWRC_LEGACY_WAKE: every blocked thread waits on one condition variable
+/// that every wake-up notifies (the behaviour before targeted wake-ups).
+pub static LEGACY_CV: Condvar = Condvar::new();
+
+fn block(g: &mut Guard, cv: &Condvar, deadline: Option<Instant>, mut ready: impl FnMut(&mut Kernel) -> bool) -> Wake {
+    let cv = if crate::env_flag!("SWRC_LEGACY_WAKE") { &LEGACY_CV } else { cv };
+    loop {
+        if ready(g) {
+            return Wake::Ready;
+        }
+        if g.exiting {
+            return Wake::Exiting;
+        }
+        let slice = match deadline {
+            Some(d) => {
+                let now = Instant::now();
+                if now >= d {
+                    return Wake::TimedOut;
+                }
+                (d - now).min(SLICE)
+            }
+            None => SLICE,
+        };
+        // Blocking: the emulated core goes to another thread meanwhile.
+        crate::sched::release();
+        cv.wait_for(g, slice);
+        MutexGuard::unlocked(g, || crate::sched::acquire(false));
+    }
+}
+
+fn deadline(timeout_ns: i64) -> Option<Instant> {
+    (timeout_ns >= 0).then(|| Instant::now() + Duration::from_nanos(timeout_ns as u64))
+}
+
+fn stop(cpu: &mut Cpu) {
+    cpu.halt = if current_id(cpu) == MAIN_THREAD_ID {
+        halt::EXIT_PROCESS
+    } else {
+        halt::EXIT_THREAD
+    };
+}
+
+/// SWRC_WAITLOG: time each thread spends in blocking SVCs, by the guest
+/// call site (a few frames up the frame-pointer chain, past the SDK's
+/// wrappers), printed every 300 frames.
+fn wait_log(g: &Guard, cpu: &Cpu, imm: u32, us: u64) {
+    use std::collections::HashMap;
+    /// Per wait site (caller, imm, callers above): (count, total microseconds).
+    type Sites = HashMap<(u64, u32, [u64; 4]), (u64, u64)>;
+    static LOG: std::sync::Mutex<Option<(u64, Sites)>> = std::sync::Mutex::new(None);
+    let mut site = [cpu.x[30], 0, 0, 0];
+    let mut fp = cpu.x[29];
+    for s in site.iter_mut().skip(1) {
+        if fp == 0 {
+            break;
+        }
+        *s = g.mem.read_u64(fp + 8).unwrap_or(0);
+        fp = g.mem.read_u64(fp).unwrap_or(0);
+    }
+    let frame = crate::nvn::presents();
+    let mut l = LOG.lock().unwrap();
+    let (start, map) = l.get_or_insert_with(|| (frame, HashMap::new()));
+    let e = map.entry((current_id(cpu), imm, site)).or_default();
+    e.0 += 1;
+    e.1 += us;
+    if frame >= *start + 300 {
+        let frames = (frame - *start).max(1) as f64;
+        let mut v: Vec<_> = map.iter().collect();
+        v.sort_by_key(|(_, (_, t))| std::cmp::Reverse(*t));
+        eprintln!("[waits] frames {}-{}:", *start, frame);
+        for ((t, imm, site), (n, total)) in v.iter().take(14) {
+            eprintln!(
+                "  thread {t:x} svc 0x{imm:x}: {:.2} ms/frame in {:.1} waits/frame, from {:x} < {:x} < {:x} < {:x}",
+                *total as f64 / 1000.0 / frames,
+                *n as f64 / frames,
+                site[0],
+                site[1],
+                site[2],
+                site[3]
+            );
+        }
+        *start = frame;
+        map.clear();
+    }
+}
+
+/// SWRC_SLOWFRAMES: blocked time this frame per guest thread: (total us,
+/// longest wait us, its svc, its caller). Taken and cleared each frame.
+type FrameWaits = std::collections::HashMap<u64, (u64, u64, u32, u64)>;
+static FRAME_WAITS: std::sync::Mutex<Option<FrameWaits>> = std::sync::Mutex::new(None);
+
+/// The worst sleep overshoot and kernel-lock reacquire this frame (us).
+pub static SLEEP_OVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SLEEP_RELOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The longest call holding the kernel lock this frame: (us, what), and the
+/// total held by IPC and host functions.
+pub static LOCKED: std::sync::Mutex<(u64, String, u64)> = std::sync::Mutex::new((0, String::new(), 0));
+
+pub fn note_locked(us: u64, what: String) {
+    let mut l = LOCKED.lock().unwrap();
+    l.2 += us;
+    if us > l.0 {
+        (l.0, l.1) = (us, what);
+    }
+}
+
+/// This frame's blocked time per thread, longest first (and clears it).
+pub fn take_frame_waits() -> Vec<(u64, (u64, u64, u32, u64))> {
+    let m = FRAME_WAITS.lock().unwrap().take().unwrap_or_default();
+    let mut v: Vec<_> = m.into_iter().collect();
+    v.sort_by_key(|(_, (t, ..))| std::cmp::Reverse(*t));
+    v
+}
+
+/// Handles the thread and synchronisation SVCs; returns false for others.
+pub fn dispatch(g: &mut Guard, cv: &Condvar, cpu: &mut Cpu, imm: u32) -> bool {
+    if matches!(imm, 0x0B | 0x18 | 0x1A | 0x1C | 0x34) && crate::env_flag!("SWRC_SLOWFRAMES") {
+        // For a sleep, the caller field carries the requested time (us) in
+        // its top bits: (requested us << 40) | caller.
+        let asked = if imm == 0x0B { (cpu.x[0] / 1000).min(0xFF_FFFF) } else { 0 };
+        let (t, caller, id) = (Instant::now(), cpu.x[30] | (asked << 40), current_id(cpu));
+        let r = dispatch_inner(g, cv, cpu, imm);
+        let us = t.elapsed().as_micros() as u64;
+        let mut m = FRAME_WAITS.lock().unwrap();
+        let e = m.get_or_insert_with(Default::default).entry(id).or_default();
+        e.0 += us;
+        if us > e.1 {
+            (e.1, e.2, e.3) = (us, imm, caller);
+        }
+        return r;
+    }
+    if matches!(imm, 0x0B | 0x18 | 0x1A | 0x1C | 0x34) && crate::env_flag!("SWRC_WAITLOG") {
+        let t = Instant::now();
+        let r = dispatch_inner(g, cv, cpu, imm);
+        wait_log(g, cpu, imm, t.elapsed().as_micros() as u64);
+        return r;
+    }
+    dispatch_inner(g, cv, cpu, imm)
+}
+
+fn dispatch_inner(g: &mut Guard, cv: &Condvar, cpu: &mut Cpu, imm: u32) -> bool {
+    let x = cpu.x;
+    let me = current_id(cpu);
+    match imm {
+        // CreateThread(_, entry, arg, stack_top, priority, core) -> handle
+        0x08 => {
+            let r = g.alloc_tls().map(|tls| {
+                let id = g.new_thread_id();
+                let core = if (x[5] as i32) < 0 { 0 } else { x[5] as i32 };
+                if crate::env_flag!("SWRC_THREADLOG") {
+                    eprintln!(
+                        "[swrc] thread {id:x}: entry 0x{:x} priority {} ideal core {} (by thread {me:x})",
+                        x[1], x[4], x[5] as i32
+                    );
+                }
+                let t = Arc::new(GuestThread::new(id, x[1], x[2], x[3], tls, x[4] as u32, core));
+                g.threads.insert(id, t.clone());
+                g.add_handle(Object::Thread(t)) as u64
+            });
+            set(cpu, r);
+        }
+        // StartThread(handle)
+        0x09 => {
+            let r = match (g.thread_by_handle(x[0] as u32, me), g.spawner.clone()) {
+                (Some(t), Some(spawn)) if !t.started.swap(true, Ordering::SeqCst) => {
+                    spawn(t);
+                    0
+                }
+                (Some(_), Some(_)) => result::INVALID_STATE,
+                (None, _) => result::INVALID_HANDLE,
+                (_, None) => result::OUT_OF_RESOURCE,
+            };
+            cpu.x[0] = r as u64;
+        }
+        // SleepThread(ns): 0/-1/-2 yield.
+        0x0B => {
+            let ns = x[0] as i64;
+            let t_all = Instant::now();
+            let mut slept = Duration::ZERO;
+            MutexGuard::unlocked(g, || {
+                crate::sched::release();
+                if ns > 0 {
+                    let t = Instant::now();
+                    std::thread::sleep(Duration::from_nanos(ns as u64));
+                    slept = t.elapsed();
+                } else if let Some(us) = crate::envs::var("SWRC_YIELD_US").and_then(|v| v.parse::<u64>().ok()) {
+                    // Experiment: a yield gives other threads real time.
+                    std::thread::sleep(Duration::from_micros(us))
+                } else if !crate::sched::enabled() {
+                    std::thread::yield_now()
+                }
+                // A yield goes behind the other threads of its priority.
+                crate::sched::acquire(ns <= 0);
+            });
+            // SWRC_SLOWFRAMES: the worst oversleep (host sleep past the asked
+            // time) and the worst wait to take the kernel lock back.
+            if ns > 0 && crate::env_flag!("SWRC_SLOWFRAMES") {
+                let over = slept.as_micros() as u64 - (ns as u64 / 1000).min(slept.as_micros() as u64);
+                let relock = (t_all.elapsed() - slept).as_micros() as u64;
+                SLEEP_OVER.fetch_max(over, Ordering::Relaxed);
+                SLEEP_RELOCK.fetch_max(relock, Ordering::Relaxed);
+            }
+        }
+        // GetThreadPriority(_, handle)
+        0x0C => {
+            let r = g.thread_by_handle(x[1] as u32, me).map(|t| t.priority.load(Ordering::Relaxed) as u64);
+            set(cpu, r.ok_or(result::INVALID_HANDLE));
+        }
+        // SetThreadPriority(handle, priority)
+        0x0D => {
+            cpu.x[0] = match g.thread_by_handle(x[0] as u32, me) {
+                Some(t) => {
+                    t.priority.store(x[1] as u32, Ordering::Relaxed);
+                    0
+                }
+                None => result::INVALID_HANDLE as u64,
+            };
+        }
+        // GetThreadCoreMask(_, _, handle) -> (core, mask)
+        0x0E => match g.thread_by_handle(x[2] as u32, me) {
+            Some(t) => {
+                cpu.x[0] = 0;
+                let core = t.core.load(Ordering::Relaxed);
+                cpu.x[1] = core as u64;
+                cpu.x[2] = 1 << core;
+            }
+            None => cpu.x[0] = result::INVALID_HANDLE as u64,
+        },
+        // GetCurrentProcessorNumber
+        0x10 => cpu.x[0] = g.threads.get(&me).map(|t| t.core.load(Ordering::Relaxed) as u64).unwrap_or(0),
+        0x18 => wait_synchronization(g, cv, cpu),
+        // CancelSynchronization(thread handle)
+        0x19 => {
+            cpu.x[0] = match g.thread_by_handle(x[0] as u32, me) {
+                Some(t) => {
+                    t.cancel.store(true, Ordering::SeqCst);
+                    cv.notify_all();
+                    0
+                }
+                None => result::INVALID_HANDLE as u64,
+            };
+        }
+        0x1A => arbitrate_lock(g, cpu, x[0] as u32, x[1], x[2] as u32),
+        0x1B => cpu.x[0] = unlock(g, x[0]).err().unwrap_or(0) as u64,
+        0x1C => wait_process_wide_key(g, cpu, x[0], x[1], x[2] as u32, x[3] as i64),
+        // SignalProcessWideKey(key, count)
+        0x1D => {
+            let count = x[1] as i32;
+            if let Some(q) = g.cv_waiters.get_mut(&x[0]) {
+                let n = if count < 0 { q.len() } else { (count as usize).min(q.len()) };
+                for w in q.drain(..n) {
+                    w.woken.wake();
+                }
+                if q.is_empty() {
+                    g.cv_waiters.remove(&x[0]);
+                    let _ = g.mem.store_u32(x[0], 0);
+                }
+            }
+            cpu.x[0] = 0;
+        }
+        // WaitForAddress(addr, type, value, timeout)
+        0x34 => wait_for_address(g, cpu, x[0], x[1] as u32, x[2] as u32, x[3] as i64),
+        // SignalToAddress(addr, type, value, count)
+        0x35 => {
+            let r = signal_to_address(g, x[0], x[1] as u32, x[2] as u32, x[3] as i32);
+            cpu.x[0] = r.err().unwrap_or(0) as u64;
+        }
+        // GetThreadId(_, handle)
+        0x25 => {
+            let r = g.thread_by_handle(x[1] as u32, me).map(|t| t.id);
+            set(cpu, r.ok_or(result::INVALID_HANDLE));
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn set(cpu: &mut Cpu, r: result::KResult<u64>) {
+    match r {
+        Ok(v) => {
+            cpu.x[0] = 0;
+            cpu.x[1] = v;
+        }
+        Err(e) => cpu.x[0] = e as u64,
+    }
+}
+
+fn wait_synchronization(g: &mut Guard, cv: &Condvar, cpu: &mut Cpu) {
+    let (ptr, count, timeout) = (cpu.x[1], cpu.x[2] as u32 as usize, cpu.x[3] as i64);
+    if count > 0x40 {
+        cpu.x[0] = result::OUT_OF_RANGE as u64;
+        return;
+    }
+    let me = current_id(cpu);
+    enum Waitable {
+        Event(Arc<crate::kernel::Event>),
+        Thread(Arc<GuestThread>),
+        Never,
+    }
+    let mut objs = Vec::with_capacity(count);
+    for i in 0..count {
+        let h = match g.mem.read_u32(ptr + 4 * i as u64) {
+            Ok(h) => h,
+            Err(e) => {
+                cpu.x[0] = e as u64;
+                return;
+            }
+        };
+        let w = match g.get(h) {
+            Some(Object::Event(e)) => Waitable::Event(e.clone()),
+            Some(Object::Thread(t)) => Waitable::Thread(t.clone()),
+            Some(o) => {
+                let kind = o.kind();
+                if g.trace_svc || std::env::var_os("SWRC_SAMPLE").is_some() {
+                    g.log_line(format!("[svc] wait on {kind} handle 0x{h:x}: never signalled here"));
+                }
+                Waitable::Never
+            }
+            None => match g.thread_by_handle(h, me) {
+                Some(t) => Waitable::Thread(t),
+                None => {
+                    let (live, next, free) = g.handle_stats();
+                    eprintln!(
+                        "[svc] t{me:x} waits on unknown handle 0x{h:x} (closed recently: {}; {live} live, next slot {next}, {free} free)",
+                        g.recently_closed(h)
+                    );
+                    cpu.x[0] = result::INVALID_HANDLE as u64;
+                    return;
+                }
+            },
+        };
+        objs.push(w);
+    }
+    if g.trace_svc {
+        let hs: Vec<String> = (0..count).map(|i| format!("{:x}", g.mem.read_u32(ptr + 4 * i as u64).unwrap_or(0))).collect();
+        g.log_line(format!("[svc] t{me:x} waits on handles [{}]", hs.join(", ")));
+    }
+    let me_thread = g.threads.get(&me).cloned();
+    let mut index = None;
+    let mut cancelled = false;
+    // The kernel's order (KSynchronizationObject::Wait): a signalled object
+    // first, then a zero timeout, then a pending CancelSynchronization. A
+    // poll (timeout 0) leaves the cancel for the next real wait: taking it
+    // there lost the wakeup that nn::os::MultiWait relies on when an event
+    // is signalled while it is about to wait (Animal Crossing's movie
+    // player stalled; found by Project Dodo).
+    let wake = block(g, cv, deadline(timeout), |_| {
+        index = objs.iter().position(|o| match o {
+            Waitable::Event(e) => e.is_signaled(),
+            Waitable::Thread(t) => t.exited.load(Ordering::SeqCst),
+            Waitable::Never => false,
+        });
+        if index.is_some() {
+            return true;
+        }
+        if timeout == 0 {
+            return false;
+        }
+        if me_thread.as_ref().is_some_and(|t| t.cancel.swap(false, Ordering::SeqCst)) {
+            cancelled = true;
+            return true;
+        }
+        false
+    });
+    match wake {
+        Wake::Ready if cancelled => cpu.x[0] = result::CANCELLED as u64,
+        Wake::Ready => {
+            cpu.x[0] = 0;
+            cpu.x[1] = index.unwrap_or(0) as u64;
+        }
+        Wake::TimedOut => cpu.x[0] = result::TIMED_OUT as u64,
+        Wake::Exiting => stop(cpu),
+    }
+}
+
+/// ArbitrateUnlock: hands the mutex to the first waiter, or releases it.
+fn unlock(g: &mut Guard, addr: u64) -> result::KResult<()> {
+    let next = g.mutex_waiters.get_mut(&addr).and_then(|q| q.pop_front());
+    match next {
+        Some(w) => {
+            let more = g.mutex_waiters.get(&addr).is_some_and(|q| !q.is_empty());
+            if !more {
+                g.mutex_waiters.remove(&addr);
+            }
+            g.mem.store_u32(addr, w.tag | if more { HAS_WAITERS } else { 0 })?;
+            w.woken.wake();
+        }
+        None => g.mem.store_u32(addr, 0)?,
+    }
+    Ok(())
+}
+
+/// Queues the caller on `addr` and blocks until `unlock` hands it the mutex.
+fn wait_for_ownership(g: &mut Guard, cpu: &mut Cpu, addr: u64, tag: u32) -> bool {
+    let woken = Arc::new(WakeFlag::default());
+    g.mutex_waiters.entry(addr).or_default().push_back(Waiter { tag, woken: woken.clone() });
+    match block(g, &woken.cv, None, |_| woken.is_set()) {
+        Wake::Ready => true,
+        _ => {
+            stop(cpu);
+            false
+        }
+    }
+}
+
+/// ArbitrateLock(owner, addr, tag): wait for `owner` to hand over the mutex.
+fn arbitrate_lock(g: &mut Guard, cpu: &mut Cpu, owner: u32, addr: u64, tag: u32) {
+    match g.mem.load_u32(addr) {
+        Ok(v) if v == (owner | HAS_WAITERS) => {
+            if wait_for_ownership(g, cpu, addr, tag) {
+                cpu.x[0] = 0;
+            }
+        }
+        // The mutex changed hands already: the caller retries.
+        Ok(_) => cpu.x[0] = 0,
+        Err(e) => cpu.x[0] = e as u64,
+    }
+}
+
+/// WaitProcessWideKeyAtomic(mutex, key, tag, timeout): release the mutex,
+/// wait on the condition variable, then re-acquire the mutex.
+/// svcWaitForAddress. Types: 0 wait if *addr < value; 1 the same, also
+/// decrementing *addr; 2 wait if *addr == value.
+fn wait_for_address(g: &mut Guard, cpu: &mut Cpu, addr: u64, ty: u32, value: u32, timeout: i64) {
+    let cur = match g.mem.load_u32(addr) {
+        Ok(v) => v as i32,
+        Err(e) => {
+            cpu.x[0] = e as u64;
+            return;
+        }
+    };
+    let wait = match ty {
+        0 => cur < value as i32,
+        1 => {
+            let wait = cur < value as i32;
+            if wait {
+                let _ = g.mem.store_u32(addr, (cur - 1) as u32);
+            }
+            wait
+        }
+        2 => cur == value as i32,
+        _ => {
+            cpu.x[0] = result::INVALID_ENUM_VALUE as u64;
+            return;
+        }
+    };
+    if !wait {
+        cpu.x[0] = result::INVALID_STATE as u64;
+        return;
+    }
+    if timeout == 0 {
+        cpu.x[0] = result::TIMED_OUT as u64;
+        return;
+    }
+    let woken = Arc::new(WakeFlag::default());
+    g.arb_waiters.entry(addr).or_default().push_back(Waiter { tag: 0, woken: woken.clone() });
+    let rc = match block(g, &woken.cv, deadline(timeout), |_| woken.is_set()) {
+        Wake::Ready => 0,
+        Wake::TimedOut => {
+            if let Some(q) = g.arb_waiters.get_mut(&addr) {
+                q.retain(|w| !Arc::ptr_eq(&w.woken, &woken));
+                if q.is_empty() {
+                    g.arb_waiters.remove(&addr);
+                }
+            }
+            result::TIMED_OUT
+        }
+        Wake::Exiting => {
+            stop(cpu);
+            return;
+        }
+    };
+    cpu.x[0] = rc as u64;
+}
+
+/// svcSignalToAddress. Types: 0 signal; 1 signal if *addr == value, after
+/// incrementing it; 2 signal if *addr == value, after adjusting it by the
+/// number of waiters (as Horizon does for its light semaphores). Wakes
+/// `count` waiters (all when count <= 0).
+fn signal_to_address(g: &mut Guard, addr: u64, ty: u32, value: u32, count: i32) -> result::KResult<()> {
+    let waiting = g.arb_waiters.get(&addr).map_or(0, |q| q.len()) as i32;
+    match ty {
+        0 => {}
+        1 | 2 => {
+            let cur = g.mem.load_u32(addr)?;
+            if cur != value {
+                return Err(result::INVALID_STATE);
+            }
+            let v = value as i32;
+            // As mesosphere's KAddressArbiter: with waiters, the value drops by
+            // one unless more than `count` would remain queued after the first.
+            let new = if ty == 1 || waiting == 0 {
+                v.wrapping_add(1)
+            } else if count <= 0 || waiting - 1 < count {
+                v.wrapping_sub(1)
+            } else {
+                v
+            };
+            if g.mem.cas_u32(addr, value, new as u32)? != value {
+                return Err(result::INVALID_STATE);
+            }
+        }
+        _ => return Err(result::INVALID_ENUM_VALUE),
+    }
+    if let Some(q) = g.arb_waiters.get_mut(&addr) {
+        let n = if count <= 0 { q.len() } else { (count as usize).min(q.len()) };
+        for w in q.drain(..n) {
+            w.woken.wake();
+        }
+        if q.is_empty() {
+            g.arb_waiters.remove(&addr);
+        }
+    }
+    Ok(())
+}
+
+fn wait_process_wide_key(g: &mut Guard, cpu: &mut Cpu, mutex: u64, key: u64, tag: u32, timeout: i64) {
+    if let Err(e) = unlock(g, mutex) {
+        cpu.x[0] = e as u64;
+        return;
+    }
+    let woken = Arc::new(WakeFlag::default());
+    g.cv_waiters.entry(key).or_default().push_back(Waiter { tag, woken: woken.clone() });
+    let _ = g.mem.store_u32(key, 1);
+    let rc = match block(g, &woken.cv, deadline(timeout), |_| woken.is_set()) {
+        Wake::Ready => 0,
+        Wake::TimedOut => {
+            if let Some(q) = g.cv_waiters.get_mut(&key) {
+                q.retain(|w| !Arc::ptr_eq(&w.woken, &woken));
+                if q.is_empty() {
+                    g.cv_waiters.remove(&key);
+                    let _ = g.mem.store_u32(key, 0);
+                }
+            }
+            // As on Horizon, a timed-out wait does not re-acquire the mutex:
+            // the caller locks it itself (nn::os and libnx both do).
+            cpu.x[0] = result::TIMED_OUT as u64;
+            return;
+        }
+        Wake::Exiting => {
+            stop(cpu);
+            return;
+        }
+    };
+    // Re-acquire the mutex.
+    loop {
+        let cur = match g.mem.load_u32(mutex) {
+            Ok(v) => v,
+            Err(e) => {
+                cpu.x[0] = e as u64;
+                return;
+            }
+        };
+        if cur == 0 {
+            if g.mem.cas_u32(mutex, 0, tag) == Ok(0) {
+                break;
+            }
+            continue;
+        }
+        if cur & HAS_WAITERS == 0 && g.mem.cas_u32(mutex, cur, cur | HAS_WAITERS) != Ok(cur) {
+            continue;
+        }
+        if !wait_for_ownership(g, cpu, mutex, tag) {
+            return;
+        }
+        break;
+    }
+    cpu.x[0] = rc as u64;
+}

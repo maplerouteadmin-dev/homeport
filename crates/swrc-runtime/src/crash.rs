@@ -1,0 +1,752 @@
+//! Diagnostics for host crashes inside recompiled code (Windows; on Linux
+//! a signal handler reports the fault and guest backtrace, see `linux`).
+//!
+//! A bad guest pointer or an unhandled corner of the recompiled code can
+//! fault on the host. A vectored exception handler reports the fault in
+//! guest terms before the process dies: which recompiled function was running
+//! (through the linker map `swrc build` writes beside the module, so the
+//! guest address of that function) and which address was touched (as a guest
+//! address when it is inside guest memory).
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+struct Info {
+    module_base: usize,
+    mem_base: usize,
+    map: PathBuf,
+}
+
+static INFO: OnceLock<Info> = OnceLock::new();
+
+/// The module's recompiled functions: (host code address, guest address),
+/// sorted by host address (from swrc_module_functions), for the profiler.
+pub static GUEST_FNS: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
+
+/// The guest function whose recompiled code holds host address `pc`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn guest_fn_at(pc: u64) -> Option<u64> {
+    let fns = GUEST_FNS.get()?;
+    let (lo, hi) = (fns.first()?.0, fns.last()?.0);
+    // Past the last function: at most 1 MB (its body, then the glue).
+    if pc < lo || pc > hi + (1 << 20) {
+        return None;
+    }
+    let i = fns.partition_point(|(h, _)| *h <= pc);
+    (i > 0).then(|| fns[i - 1].1)
+}
+
+thread_local! {
+    /// The guest CPU state this host thread is running, for backtraces.
+    static CURRENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Guest threads for the sampler: (OS thread handle, CPU state).
+#[cfg_attr(not(windows), allow(dead_code))]
+static THREADS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds the calling host thread (no guest CPU) to the profiled threads.
+pub fn profile_this_thread() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME};
+        let h = unsafe { OpenThread(THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME, 0, GetCurrentThreadId()) };
+        if !h.is_null() {
+            THREADS.lock().unwrap_or_else(|e| e.into_inner()).push((h as usize, 0));
+        }
+    }
+}
+
+/// Records the CPU state the calling thread is about to run guest code on.
+pub fn enter(cpu: *const crate::cpu::Cpu) {
+    CURRENT.with(|c| c.set(cpu as usize));
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME};
+        let h = unsafe { OpenThread(THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME, 0, GetCurrentThreadId()) };
+        if !h.is_null() {
+            THREADS.lock().unwrap_or_else(|e| e.into_inner()).push((h as usize, cpu as usize));
+        }
+    }
+}
+
+/// Host profiler (SWRC_PROFILE=1): every millisecond, unwinds each guest
+/// thread's host stack and counts the executable's return addresses, self
+/// (leaf) and inclusive; writes profile_host.txt (rva, self, inclusive) every
+/// few seconds for tools/symbolize.py.
+pub fn start_profiler() {
+    #[cfg(windows)]
+    std::thread::spawn(|| {
+        use std::collections::HashMap;
+        use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
+        let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as u64;
+        // SizeOfImage from the PE header (PE32+ optional header + 56).
+        let image_size = unsafe {
+            let pe = exe + *((exe + 0x3C) as *const u32) as u64;
+            *((pe + 24 + 56) as *const u32) as u64
+        };
+        // (thread, rva) -> (self, inclusive); samples per thread.
+        let mut counts: HashMap<(usize, u64), (u64, u64)> = HashMap::new();
+        // The same for guest functions (recompiled code in the module).
+        let mut game: HashMap<(usize, u64), (u64, u64)> = HashMap::new();
+        // SWRC_PROFILE_PHASE=k: also counts, separately, the samples taken
+        // while frames n with n % 30 == k are being made (periodic spikes).
+        let phase: Option<u64> = crate::envs::var("SWRC_PROFILE_PHASE").and_then(|v| v.parse().ok());
+        let mut game_phase: HashMap<(usize, u64), (u64, u64)> = HashMap::new();
+        let mut phase_samples: HashMap<usize, u64> = HashMap::new();
+        let mut samples: HashMap<usize, u64> = HashMap::new();
+        let mut last = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let threads = THREADS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for (t, (h, _)) in threads.into_iter().enumerate() {
+                let h = h as windows_sys::Win32::Foundation::HANDLE;
+                #[repr(align(16))]
+                struct Aligned(CONTEXT);
+                let mut ctx: Aligned = unsafe { std::mem::zeroed() };
+                ctx.0.ContextFlags = 0x0010_000B; // CONTEXT_FULL (AMD64)
+                if unsafe { SuspendThread(h) } == u32::MAX {
+                    continue;
+                }
+                let ok = unsafe { GetThreadContext(h, &mut ctx.0) } != 0;
+                // No allocation while the thread is suspended (it may hold the heap lock).
+                let mut buf = [0u64; 24];
+                let mut n = 0;
+                if ok {
+                    while n < buf.len() {
+                        let pc = ctx.0.Rip;
+                        if pc == 0 {
+                            break;
+                        }
+                        buf[n] = pc;
+                        n += 1;
+                        let mut base = 0u64;
+                        let f = unsafe { RtlLookupFunctionEntry(pc, &mut base, std::ptr::null_mut()) };
+                        if f.is_null() {
+                            break;
+                        }
+                        let mut data = std::ptr::null_mut();
+                        let mut frame = 0u64;
+                        unsafe { RtlVirtualUnwind(0, base, pc, f, &mut ctx.0, &mut data, &mut frame, std::ptr::null_mut()) };
+                    }
+                }
+                unsafe { ResumeThread(h) };
+                let frames = &buf[..n];
+                let guest: Vec<u64> = frames.iter().filter_map(|pc| guest_fn_at(*pc)).collect();
+                // With SWRC_PROFILE_PHASE: per frame phase (n % 30), keyed
+                // as thread * 32 + phase.
+                let bucket = (crate::nvn::presents() % 30) as usize;
+                if phase.is_some() {
+                    *phase_samples.entry(t * 32 + bucket).or_default() += 1;
+                }
+                if let Some(first) = frames.first().and_then(|pc| guest_fn_at(*pc)) {
+                    game.entry((t, first)).or_default().0 += 1;
+                }
+                let mut g = guest.clone();
+                g.sort();
+                g.dedup();
+                for a in g {
+                    game.entry((t, a)).or_default().1 += 1;
+                    if phase.is_some() {
+                        game_phase.entry((t * 32 + bucket, a)).or_default().1 += 1;
+                    }
+                }
+                let rvas: Vec<u64> = frames.iter().filter_map(|pc| pc.checked_sub(exe).filter(|r| *r < image_size)).collect();
+                if rvas.is_empty() {
+                    continue;
+                }
+                *samples.entry(t).or_default() += 1;
+                if frames[0].checked_sub(exe).is_some_and(|r| r < image_size) {
+                    counts.entry((t, rvas[0])).or_default().0 += 1;
+                }
+                let mut seen = rvas.clone();
+                seen.sort();
+                seen.dedup();
+                for r in seen {
+                    counts.entry((t, r)).or_default().1 += 1;
+                }
+            }
+            if last.elapsed().as_secs() >= 5 {
+                last = std::time::Instant::now();
+                let mut v: Vec<_> = counts.iter().collect();
+                v.sort_by_key(|(_, (_, inc))| std::cmp::Reverse(*inc));
+                let mut out = String::new();
+                for (t, n) in &samples {
+                    out += &format!(
+                        "thread {t} {n}
+"
+                    );
+                }
+                for ((t, rva), (s, i)) in v.iter().take(20000) {
+                    out += &format!(
+                        "{t} {rva:x} {s} {i}
+"
+                    );
+                }
+                let _ = std::fs::write("profile_host.txt", out);
+                let mut v: Vec<_> = game.iter().collect();
+                v.sort_by_key(|(_, (_, inc))| std::cmp::Reverse(*inc));
+                let mut out = String::new();
+                for (t, n) in &samples {
+                    out += &format!("thread {t} {n}\n");
+                }
+                for ((t, a), (s, i)) in v.iter().take(40000) {
+                    out += &format!("{t} {a:x} {s} {i}\n");
+                }
+                let _ = std::fs::write("profile_game.txt", out);
+                if phase.is_some() {
+                    let mut v: Vec<_> = game_phase.iter().collect();
+                    v.sort_by_key(|(_, (_, inc))| std::cmp::Reverse(*inc));
+                    let mut out = String::new();
+                    for (t, n) in &phase_samples {
+                        out += &format!(
+                            "thread {t} {n}
+"
+                        );
+                    }
+                    for ((t, a), (s, i)) in v.iter().take(40000) {
+                        out += &format!(
+                            "{t} {a:x} {s} {i}
+"
+                        );
+                    }
+                    let _ = std::fs::write("profile_game_phase.txt", out);
+                }
+            }
+        }
+    });
+}
+
+/// Guest call-stack profiler (SWRC_GUEST_PROFILE=1): every millisecond,
+/// walks each guest thread's frame-pointer chain and counts the guest
+/// return addresses seen, per window of 30 presented frames, writing
+/// profile_guest.txt ("window thread address count") every few seconds.
+/// Shows which game code runs when (debugging).
+pub fn start_guest_profiler() {
+    #[cfg(windows)]
+    std::thread::spawn(|| {
+        use std::collections::HashMap;
+        use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
+        let mut counts: HashMap<(u64, usize, u64), u32> = HashMap::new();
+        let mut last = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let Some(info) = INFO.get() else { continue };
+            let window = crate::nvn::presents() / 30;
+            let threads = THREADS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for (t, (h, cpu)) in threads.into_iter().enumerate() {
+                if cpu == 0 {
+                    continue;
+                }
+                let h = h as windows_sys::Win32::Foundation::HANDLE;
+                let mut ret = [0u64; 12];
+                if unsafe { SuspendThread(h) } == u32::MAX {
+                    continue;
+                }
+                // Copied while suspended, without allocating.
+                let cpu = cpu as *const crate::cpu::Cpu;
+                let (mut fp, lr) = unsafe { ((*cpu).x[29], (*cpu).x[30]) };
+                ret[0] = lr;
+                let mut n = 1;
+                while n < ret.len() && fp != 0 && fp < (1 << 39) && fp % 8 == 0 {
+                    let at = info.mem_base + fp as usize;
+                    // ReadProcessMemory fails (rather than faulting) on unmapped pages.
+                    let mut pair = [0u64; 2];
+                    let mut got = 0usize;
+                    let ok = unsafe {
+                        windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+                            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                            at as *const _,
+                            pair.as_mut_ptr() as *mut _,
+                            16,
+                            &mut got,
+                        )
+                    };
+                    if ok == 0 || got != 16 {
+                        break;
+                    }
+                    let (next, r) = (pair[0], pair[1]);
+                    ret[n] = r;
+                    n += 1;
+                    if next <= fp {
+                        break;
+                    }
+                    fp = next;
+                }
+                unsafe { ResumeThread(h) };
+                let mut seen: Vec<u64> = ret[..n].iter().copied().filter(|a| (0x800_0000..0x1000_0000).contains(a)).collect();
+                seen.sort();
+                seen.dedup();
+                for a in seen {
+                    *counts.entry((window, t, a)).or_default() += 1;
+                }
+            }
+            if last.elapsed().as_secs() >= 3 {
+                last = std::time::Instant::now();
+                let mut out = String::new();
+                for ((w, t, a), c) in &counts {
+                    out += &format!("{w} {t} {a:x} {c}\n");
+                }
+                let _ = std::fs::write("profile_guest.txt", out);
+            }
+        }
+    });
+}
+
+/// Every `secs` seconds, prints where each guest thread is: the recompiled
+/// function it is in and its guest return addresses (SWRC_SAMPLE=secs).
+pub fn start_sampler(secs: u64) {
+    #[cfg(windows)]
+    std::thread::spawn(move || {
+        use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
+        use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(secs.max(1)));
+            let Some(info) = INFO.get() else { continue };
+            let threads = THREADS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for (h, cpu) in threads {
+                if cpu == 0 {
+                    continue;
+                }
+                let h = h as windows_sys::Win32::Foundation::HANDLE;
+                #[repr(align(16))]
+                struct Aligned(CONTEXT);
+                let mut ctx: Aligned = unsafe { std::mem::zeroed() };
+                ctx.0.ContextFlags = 0x0010_0001; // CONTEXT_CONTROL (AMD64)
+                if unsafe { SuspendThread(h) } == u32::MAX {
+                    continue;
+                }
+                let ok = unsafe { GetThreadContext(h, &mut ctx.0) } != 0;
+                let cpu = cpu as *const crate::cpu::Cpu;
+                let id = unsafe { (*cpu).user as usize };
+                let trace = backtrace_of(cpu, info.mem_base);
+                unsafe { ResumeThread(h) };
+                if !ok {
+                    continue;
+                }
+                let rip = ctx.0.Rip as usize;
+                let at = match rip.checked_sub(info.module_base).filter(|r| *r < 0x4000_0000) {
+                    Some(rva) => function_at(&info.map, rva as u64).unwrap_or_else(|| format!("game module +0x{rva:x}")),
+                    None => format!("host code 0x{rip:x}"),
+                };
+                let t: Vec<String> = trace.iter().map(|a| format!("0x{a:x}{}", symbol(&info.map, *a))).collect();
+                eprintln!("swrc: sample: thread {id:x} in {at}; guest {}", t.join(" <- "));
+            }
+        }
+    });
+    #[cfg(not(windows))]
+    let _ = secs;
+}
+
+/// " (name+off)" for a guest address, from swrc_symbols.txt beside the module.
+fn symbol(map: &Path, addr: u64) -> String {
+    static SYMS: OnceLock<Vec<(u64, String)>> = OnceLock::new();
+    let syms = SYMS.get_or_init(|| {
+        let text = std::fs::read_to_string(map.with_file_name("swrc_symbols.txt")).unwrap_or_default();
+        text.lines()
+            .filter_map(|l| l.split_once(' ').and_then(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, n.to_string()))))
+            .collect()
+    });
+    let i = syms.partition_point(|(a, _)| *a <= addr);
+    match i.checked_sub(1).map(|i| &syms[i]) {
+        Some((a, n)) if addr - a < 0x10000 => format!(" ({n}+0x{:x})", addr - a),
+        _ => String::new(),
+    }
+}
+
+/// Data watchpoint: (guest address, length), armed by `arm_watch`.
+#[cfg_attr(not(windows), allow(dead_code))]
+static WATCH: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
+#[cfg_attr(not(windows), allow(dead_code))]
+static WATCH_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+thread_local! {
+    /// This thread stepped over a watched write and must re-protect.
+    static REARM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(windows)]
+fn protect_watch(info: &Info, on: bool) {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let Some((addr, _)) = *WATCH.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return;
+    };
+    let page = (info.mem_base + addr as usize) & !0xFFF;
+    let mut old = 0;
+    let guard = if std::env::var_os("SWRC_WATCH_READS").is_some() {
+        PAGE_NOACCESS
+    } else {
+        PAGE_READONLY
+    };
+    unsafe { VirtualProtect(page as _, 0x1000, if on { guard } else { PAGE_READWRITE }, &mut old) };
+}
+
+/// Starts logging writes to [addr, addr + len) (guest addresses; debugging,
+/// SWRC_WATCH=addr[,len]). Writes elsewhere on the page are let through.
+pub fn arm_watch(addr: u64, len: u64) {
+    #[cfg(windows)]
+    {
+        let Some(info) = INFO.get() else { return };
+        *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some((addr, len.max(1)));
+        protect_watch(info, true);
+        eprintln!("swrc: watching writes to 0x{addr:x}..0x{:x}", addr + len.max(1));
+    }
+    #[cfg(not(windows))]
+    let _ = (addr, len);
+}
+
+#[cfg(windows)]
+unsafe fn watch_exception(ep: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS, info: &Info) -> Option<bool> {
+    let (rec, ctx) = unsafe { (&*(*ep).ExceptionRecord, &mut *(*ep).ContextRecord) };
+    let code = rec.ExceptionCode as u32;
+    let watch = (*WATCH.lock().unwrap_or_else(|e| e.into_inner()))?;
+    if code == 0x8000_0004 {
+        // Single step after a watched write: protect again.
+        if REARM.with(|r| r.replace(false)) {
+            protect_watch(info, true);
+            ctx.EFlags &= !0x100;
+            return Some(true);
+        }
+        return None;
+    }
+    let reads = std::env::var_os("SWRC_WATCH_READS").is_some();
+    if code != 0xC000_0005 || (rec.ExceptionInformation[0] != 1 && !reads) {
+        return None;
+    }
+    let kind = if rec.ExceptionInformation[0] == 1 { "write to" } else { "read of" };
+    let host = rec.ExceptionInformation[1];
+    let page = (info.mem_base + watch.0 as usize) & !0xFFF;
+    if host & !0xFFF != page {
+        return None;
+    }
+    let guest = (host - info.mem_base) as u64;
+    if guest + 16 > watch.0 && guest < watch.0 + watch.1 && WATCH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+        let rip = ctx.Rip as usize;
+        let at = match rip.checked_sub(info.module_base).filter(|r| *r < 0x4000_0000) {
+            Some(rva) => function_at(&info.map, rva as u64).unwrap_or_default(),
+            None => format!("host code 0x{rip:x}"),
+        };
+        let exact = guest_fn_at(rip as u64).map(|g| format!(" [guest function 0x{g:x}]")).unwrap_or_default();
+        eprintln!("swrc: watch: {kind} 0x{guest:x} in {at}{exact}; guest {}", backtrace_text());
+    }
+    protect_watch(info, false);
+    REARM.with(|r| r.set(true));
+    ctx.EFlags |= 0x100;
+    Some(true)
+}
+
+/// The current thread's guest stack pointer (debugging).
+pub fn current_sp() -> Option<u64> {
+    let cpu = CURRENT.with(|c| c.get()) as *const crate::cpu::Cpu;
+    (!cpu.is_null()).then(|| unsafe { (*cpu).x[31] })
+}
+
+/// The current thread's guest return addresses, as text (with symbols).
+pub fn backtrace_text() -> String {
+    let Some(info) = INFO.get() else { return String::new() };
+    guest_backtrace(info.mem_base)
+        .iter()
+        .map(|a| format!("0x{a:x}{}", symbol(&info.map, *a)))
+        .collect::<Vec<_>>()
+        .join(" <- ")
+}
+
+/// Return addresses from the guest frame-pointer chain of the current
+/// thread, reading guest memory directly (stack addresses only).
+fn guest_backtrace(mem_base: usize) -> Vec<u64> {
+    backtrace_of(CURRENT.with(|c| c.get()) as *const crate::cpu::Cpu, mem_base)
+}
+
+fn backtrace_of(cpu: *const crate::cpu::Cpu, mem_base: usize) -> Vec<u64> {
+    if cpu.is_null() {
+        return Vec::new();
+    }
+    let (mut fp, lr) = unsafe { ((*cpu).x[29], (*cpu).x[30]) };
+    let mut out = vec![lr];
+    let stack = crate::kernel::layout::STACK_BASE..crate::kernel::layout::STACK_BASE + crate::kernel::layout::STACK_SIZE;
+    for _ in 0..24 {
+        if !stack.contains(&fp) || !fp.is_multiple_of(8) {
+            break;
+        }
+        let read = |a: u64| unsafe { std::ptr::read_unaligned((mem_base + a as usize) as *const u64) };
+        let (next, ret) = (read(fp), read(fp + 8));
+        if ret == 0 {
+            break;
+        }
+        out.push(ret);
+        if next <= fp {
+            break;
+        }
+        fp = next;
+    }
+    out
+}
+
+/// Installs the handler once. `symbol` is any address inside the module.
+/// The game module's folder (where `learned_functions.txt` is kept).
+static MODULE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Records a guest address the game jumped to that has no recompiled
+/// function, beside the module: the next recompile of this folder makes it
+/// a function entry (swrc recomp reads `learned_functions.txt`).
+pub fn learn_function(addr: u64) {
+    let Some(dir) = MODULE_DIR.get() else { return };
+    let path = dir.join("learned_functions.txt");
+    let line = format!("0x{addr:x}");
+    let known = std::fs::read_to_string(&path).unwrap_or_default();
+    if known.lines().any(|l| l.trim() == line) {
+        return;
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+pub fn install(module: &Path, symbol: *const std::ffi::c_void, mem_base: usize) {
+    if let Some(dir) = module.parent() {
+        let _ = MODULE_DIR.set(dir.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
+        };
+        let mut h = std::ptr::null_mut();
+        let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        if unsafe { GetModuleHandleExW(flags, symbol as *const u16, &mut h) } == 0 {
+            return;
+        }
+        let info = Info {
+            module_base: h as usize,
+            mem_base,
+            map: module.with_extension("map"),
+        };
+        if INFO.set(info).is_ok() {
+            unsafe { AddVectoredExceptionHandler(1, Some(handler)) };
+        }
+    }
+    #[cfg(target_os = "linux")]
+    linux::install(module, symbol, mem_base);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (module, symbol, mem_base);
+    }
+}
+
+/// Linux: SIGSEGV/SIGILL/SIGFPE/SIGBUS report the fault in guest terms
+/// (the recompiled function by its exported name, the guest address
+/// touched, the guest backtrace), then the default action ends the process.
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{INFO, Info, guest_backtrace};
+    use std::path::Path;
+
+    pub fn install(module: &Path, symbol: *const std::ffi::c_void, mem_base: usize) {
+        let mut dl: libc::Dl_info = unsafe { std::mem::zeroed() };
+        if unsafe { libc::dladdr(symbol, &mut dl) } == 0 {
+            return;
+        }
+        let info = Info {
+            module_base: dl.dli_fbase as usize,
+            mem_base,
+            map: module.with_extension("map"),
+        };
+        if INFO.set(info).is_err() {
+            return;
+        }
+        for sig in [libc::SIGSEGV, libc::SIGILL, libc::SIGFPE, libc::SIGBUS] {
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = handler as *const () as usize;
+                sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+                libc::sigemptyset(&mut sa.sa_mask);
+                libc::sigaction(sig, &sa, std::ptr::null_mut());
+            }
+        }
+    }
+
+    fn name_of(addr: usize) -> Option<(String, usize)> {
+        let mut dl: libc::Dl_info = unsafe { std::mem::zeroed() };
+        if unsafe { libc::dladdr(addr as *const _, &mut dl) } == 0 || dl.dli_sname.is_null() {
+            return None;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(dl.dli_sname) }.to_string_lossy().into_owned();
+        Some((name, addr - dl.dli_saddr as usize))
+    }
+
+    extern "C" fn handler(sig: libc::c_int, si: *mut libc::siginfo_t, uc: *mut libc::c_void) {
+        // The process is ending: the report is worth the allocation.
+        if let Some(info) = INFO.get() {
+            #[cfg(target_arch = "x86_64")]
+            let rip = unsafe { (*(uc as *const libc::ucontext_t)).uc_mcontext.gregs[libc::REG_RIP as usize] as usize };
+            #[cfg(not(target_arch = "x86_64"))]
+            let rip = {
+                let _ = uc;
+                0usize
+            };
+            let addr = unsafe { (*si).si_addr() } as usize;
+            let what = match sig {
+                libc::SIGSEGV | libc::SIGBUS => {
+                    let guest = addr
+                        .checked_sub(info.mem_base)
+                        .filter(|g| *g < 1 << 40)
+                        .map(|g| format!(" (guest 0x{g:x})"))
+                        .unwrap_or_default();
+                    format!("access violation at 0x{addr:x}{guest}")
+                }
+                libc::SIGILL => "illegal instruction".to_string(),
+                _ => "integer division fault".to_string(),
+            };
+            let place = match rip.checked_sub(info.module_base).filter(|r| *r < 0x4000_0000) {
+                Some(rva) => match name_of(rip) {
+                    Some((n, off)) => format!("recompiled code, in {n}+0x{off:x}"),
+                    None => format!("recompiled code, game module +0x{rva:x}"),
+                },
+                None => match name_of(rip) {
+                    Some((n, off)) => format!("host code, {n}+0x{off:x}"),
+                    None => format!("host code 0x{rip:x}"),
+                },
+            };
+            eprintln!("swrc: host crash in {place}: {what}");
+            let trace: Vec<String> = guest_backtrace(info.mem_base).iter().map(|a| format!("0x{a:x}")).collect();
+            if !trace.is_empty() {
+                eprintln!("swrc: guest backtrace: {}", trace.join(" <- "));
+            }
+        }
+        // Back to the default action: returning re-runs the fault and ends
+        // the process as it would have without this handler.
+        unsafe { libc::signal(sig, libc::SIG_DFL) };
+    }
+}
+
+/// The recompiled function containing module offset `rva`, from the map:
+/// lines "0001:00001234  swrc_f_8001234  0000000180002234 f  swrc_funcs_0.obj".
+#[cfg_attr(not(windows), allow(dead_code))]
+fn function_at(map: &Path, rva: u64) -> Option<String> {
+    let text = std::fs::read_to_string(map).ok()?;
+    let mut preferred = 0x1_8000_0000u64;
+    let mut best: Option<(u64, String)> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Preferred load address is ") {
+            preferred = u64::from_str_radix(rest.trim(), 16).unwrap_or(preferred);
+            continue;
+        }
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 3 || !f[0].contains(':') || f[2].len() != 16 {
+            continue;
+        }
+        let Ok(addr) = u64::from_str_radix(f[2], 16) else { continue };
+        let Some(r) = addr.checked_sub(preferred) else { continue };
+        if r <= rva && best.as_ref().is_none_or(|(b, _)| r > *b) {
+            best = Some((r, f[1].to_string()));
+        }
+    }
+    best.map(|(r, name)| {
+        let guest = name.strip_prefix("swrc_f_").map(|h| format!(" = guest function 0x{h}")).unwrap_or_default();
+        format!("{name}+0x{:x}{guest}", rva - r)
+    })
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn handler(ep: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    const CONTINUE_SEARCH: i32 = 0;
+    const CONTINUE_EXECUTION: i32 = -1;
+    let Some(info) = INFO.get() else { return CONTINUE_SEARCH };
+    let code = unsafe { (*(*ep).ExceptionRecord).ExceptionCode as u32 };
+    // Data watchpoint (SWRC_WATCH): log writes to the watched bytes.
+    if let Some(r) = unsafe { watch_exception(ep, info) } {
+        return if r { CONTINUE_EXECUTION } else { CONTINUE_SEARCH };
+    }
+    let (rec, ctx) = unsafe { (&*(*ep).ExceptionRecord, &*(*ep).ContextRecord) };
+    // Access violation, illegal instruction, integer divide by zero / overflow.
+    if !matches!(code, 0xC000_0005 | 0xC000_001D | 0xC000_0094 | 0xC000_0095) {
+        return CONTINUE_SEARCH;
+    }
+    let rip = ctx.Rip as usize;
+    let Some(rva) = rip.checked_sub(info.module_base).filter(|r| *r < 0x4000_0000) else {
+        // Host code (the runtime, a driver): name the module and offset. This
+        // is a first-chance exception, so it may still be handled; reported
+        // a few times only.
+        static HOST_REPORTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if code == 0xC000_0005 && HOST_REPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            use windows_sys::Win32::System::LibraryLoader::{
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
+            };
+            let mut module = std::ptr::null_mut();
+            let mut name = [0u16; 260];
+            let ok = unsafe {
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    rip as *const u16,
+                    &mut module,
+                )
+            };
+            let n = if ok != 0 {
+                (unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), 260) }) as usize
+            } else {
+                0
+            };
+            let file = String::from_utf16_lossy(&name[..n]);
+            let file = file.rsplit('\\').next().unwrap_or("?").to_string();
+            let addr = rec.ExceptionInformation[1];
+            let rw = if rec.ExceptionInformation[0] == 1 { "writing" } else { "reading" };
+            eprintln!(
+                "swrc: access violation {rw} 0x{addr:x} in host code {file}+0x{:x} (first chance)",
+                rip - module as usize
+            );
+            let trace: Vec<String> = guest_backtrace(info.mem_base).iter().map(|a| format!("0x{a:x}")).collect();
+            if !trace.is_empty() {
+                eprintln!("swrc: guest backtrace: {}", trace.join(" <- "));
+            }
+        }
+        return CONTINUE_SEARCH;
+    };
+    let what = match code {
+        0xC000_0005 => {
+            let addr = rec.ExceptionInformation[1];
+            let rw = if rec.ExceptionInformation[0] == 1 { "writing" } else { "reading" };
+            let guest = addr
+                .checked_sub(info.mem_base)
+                .filter(|g| *g < 1 << 40)
+                .map(|g| format!(" (guest 0x{g:x})"))
+                .unwrap_or_default();
+            format!("access violation {rw} 0x{addr:x}{guest}")
+        }
+        0xC000_001D => "illegal instruction".to_string(),
+        _ => "integer division fault".to_string(),
+    };
+    let func = function_at(&info.map, rva as u64).unwrap_or_else(|| format!("game module +0x{rva:x}"));
+    let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+    eprintln!("swrc: host crash in recompiled code: {what}, in {func}, on thread {thread}");
+    crate::calltrace::flush("host crash");
+    let trace: Vec<String> = guest_backtrace(info.mem_base).iter().map(|a| format!("0x{a:x}")).collect();
+    if !trace.is_empty() {
+        eprintln!("swrc: guest backtrace: {}", trace.join(" <- "));
+    }
+    CONTINUE_SEARCH
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_function_in_a_linker_map() {
+        let dir = std::env::temp_dir().join(format!("swrc-map-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = dir.join("game.map");
+        std::fs::write(
+            &map,
+            " Preferred load address is 0000000180000000\n\n  Address         Publics by Value              Rva+Base               Lib:Object\n\n \
+             0001:00000000       swrc_f_8000000             0000000180001000 f   swrc_funcs_0.obj\n \
+             0001:00000100       swrc_f_8000040             0000000180001100 f   swrc_funcs_0.obj\n",
+        )
+        .unwrap();
+        let f = function_at(&map, 0x1150).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(f, "swrc_f_8000040+0x50 = guest function 0x8000040");
+    }
+}

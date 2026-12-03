@@ -1,0 +1,262 @@
+//! The Vulkan back end for NVN.
+//!
+//! NVN command buffers are replayed on Vulkan: render targets and textures
+//! become Vulkan images, NVN programs become SPIR-V through `swrc_xlate`
+//! (Ryujinx's shader translator), and draws become Vulkan draws. Vulkan is
+//! loaded at run time from the GPU driver (vulkan-1.dll / libvulkan), so no
+//! SDK is needed to build or run.
+
+pub mod astc;
+pub mod backend;
+pub mod draw;
+pub mod dump;
+pub mod fsr;
+pub mod gpuprof;
+pub mod pipeline;
+pub mod shader;
+pub mod target;
+
+use ash::vk;
+use std::ffi::{CStr, c_char};
+
+/// A Vulkan device and its graphics queue.
+pub struct Device {
+    pub entry: ash::Entry,
+    pub instance: ash::Instance,
+    pub physical: vk::PhysicalDevice,
+    pub device: ash::Device,
+    pub queue: vk::Queue,
+    pub queue_family: u32,
+    pub memory: vk::PhysicalDeviceMemoryProperties,
+    pub name: String,
+    /// VK_EXT_depth_clip_control: NVN's [-1, 1] clip-space depth.
+    pub depth_clip_control: bool,
+    /// VK_EXT_external_memory_host: guest memory pools become buffers in place.
+    pub host_memory: Option<ash::ext::external_memory_host::Device>,
+    pub host_pointer_align: u64,
+    /// VK_EXT_index_type_uint8.
+    pub index_u8: bool,
+    pub limits: vk::PhysicalDeviceLimits,
+    /// VK_KHR_push_descriptor: per-draw resources are pushed into the
+    /// command buffer instead of allocating and writing a descriptor set
+    /// (a sixth of the GPU thread's time outdoors). SWRC_NO_PUSH: off.
+    pub push: Option<ash::khr::push_descriptor::Device>,
+    /// Most descriptors one push may hold.
+    pub max_push: u32,
+    /// samplerAnisotropy.
+    pub anisotropy: bool,
+}
+
+impl Device {
+    /// Creates a device on the best GPU (discrete first) with a graphics queue.
+    pub fn new() -> Result<Device, String> {
+        let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan is not available: {e}"))?;
+        let app = vk::ApplicationInfo::default()
+            .application_name(c"swrc")
+            .engine_name(c"swrc")
+            .api_version(vk::API_VERSION_1_3);
+        let instance =
+            unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }.map_err(|e| format!("vkCreateInstance: {e}"))?;
+        let physicals = unsafe { instance.enumerate_physical_devices() }.map_err(|e| format!("no Vulkan GPU: {e}"))?;
+        let rank = |p: &vk::PhysicalDevice| {
+            let props = unsafe { instance.get_physical_device_properties(*p) };
+            match props.device_type {
+                vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+                _ => 2,
+            }
+        };
+        let mut chosen = None;
+        for p in physicals.iter().copied() {
+            let families = unsafe { instance.get_physical_device_queue_family_properties(p) };
+            if let Some(q) = families
+                .iter()
+                .position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+                && chosen.as_ref().is_none_or(|(c, _)| rank(&p) < rank(c))
+            {
+                chosen = Some((p, q as u32));
+            }
+        }
+        let (physical, queue_family) = chosen.ok_or("no Vulkan GPU with a graphics queue")?;
+        let props = unsafe { instance.get_physical_device_properties(physical) };
+        target::probe_depth_formats(&instance, physical);
+        let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy().into_owned();
+        if props.api_version < vk::API_VERSION_1_3 {
+            return Err(format!(
+                "{name} supports Vulkan {}.{}; 1.3 is needed",
+                vk::api_version_major(props.api_version),
+                vk::api_version_minor(props.api_version)
+            ));
+        }
+        let extensions = unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+        let has = |n: &CStr| extensions.iter().any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) } == n);
+        let depth_clip_control = has(c"VK_EXT_depth_clip_control");
+        // Guest memory imported in place (VK_EXT_external_memory_host), except
+        // on AMD's Linux drivers: imported memory is "userptr" there, which
+        // the kernel revalidates on every submission (ACNH on a Steam Deck:
+        // vkQueueSubmit 3.3 ms each, 46 ms a frame; copying instead: 1 ms,
+        // 15 -> 30 fps). SWRC_HOST_IMPORT=1 / SWRC_NO_HOST_IMPORT=1 force it.
+        let amd_linux = {
+            let mut drv = vk::PhysicalDeviceDriverProperties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drv);
+            unsafe { instance.get_physical_device_properties2(physical, &mut p2) };
+            cfg!(target_os = "linux")
+                && matches!(
+                    drv.driver_id,
+                    vk::DriverId::MESA_RADV | vk::DriverId::AMD_OPEN_SOURCE | vk::DriverId::AMD_PROPRIETARY
+                )
+        };
+        let import_wanted = if crate::env_flag!("SWRC_HOST_IMPORT") {
+            true
+        } else {
+            !amd_linux && !crate::env_flag!("SWRC_NO_HOST_IMPORT")
+        };
+        if amd_linux && !import_wanted {
+            eprintln!("[vk] AMD on Linux: guest memory is copied to the GPU, not imported (SWRC_HOST_IMPORT=1 imports)");
+        }
+        let host_memory = has(c"VK_EXT_external_memory_host") && import_wanted;
+        let index_u8 = has(c"VK_EXT_index_type_uint8");
+        let interlock = has(c"VK_EXT_fragment_shader_interlock");
+        let push = has(c"VK_KHR_push_descriptor") && !crate::env_flag!("SWRC_NO_PUSH");
+        let mut enabled: Vec<*const c_char> = Vec::new();
+        for (on, n) in [
+            (depth_clip_control, c"VK_EXT_depth_clip_control"),
+            (host_memory, c"VK_EXT_external_memory_host"),
+            (index_u8, c"VK_EXT_index_type_uint8"),
+            (interlock, c"VK_EXT_fragment_shader_interlock"),
+            (push, c"VK_KHR_push_descriptor"),
+        ] {
+            if on {
+                enabled.push(n.as_ptr());
+            }
+        }
+        // Every core feature the GPU has: translated shaders use many of them
+        // (clip distances, draw parameters, 16-bit floats, image formats...).
+        let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut features = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut v11)
+            .push_next(&mut v12)
+            .push_next(&mut v13);
+        unsafe { instance.get_physical_device_features2(physical, &mut features) };
+        let core = features.features;
+        if v13.dynamic_rendering == 0 || v13.synchronization2 == 0 {
+            return Err(format!("{name} lacks dynamic rendering or synchronization2"));
+        }
+        let mut v11 = vk::PhysicalDeviceVulkan11Features {
+            p_next: std::ptr::null_mut(),
+            ..v11
+        };
+        let mut v12 = vk::PhysicalDeviceVulkan12Features {
+            p_next: std::ptr::null_mut(),
+            ..v12
+        };
+        // Not used, and costly: with buffer device addresses or update-after-
+        // bind descriptors on, RADV (Steam Deck) hands the kernel every memory
+        // allocation with every submission (~3.5 ms each there, 14 a frame).
+        // SWRC_ALL_FEATURES=1 keeps them.
+        if !crate::env_flag!("SWRC_ALL_FEATURES") {
+            v12.buffer_device_address = 0;
+            v12.buffer_device_address_capture_replay = 0;
+            v12.buffer_device_address_multi_device = 0;
+            v12.descriptor_binding_uniform_buffer_update_after_bind = 0;
+            v12.descriptor_binding_sampled_image_update_after_bind = 0;
+            v12.descriptor_binding_storage_image_update_after_bind = 0;
+            v12.descriptor_binding_storage_buffer_update_after_bind = 0;
+            v12.descriptor_binding_uniform_texel_buffer_update_after_bind = 0;
+            v12.descriptor_binding_storage_texel_buffer_update_after_bind = 0;
+            v12.descriptor_binding_update_unused_while_pending = 0;
+        }
+        let mut v13 = vk::PhysicalDeviceVulkan13Features {
+            p_next: std::ptr::null_mut(),
+            ..v13
+        };
+        let priorities = [1.0f32];
+        let queues = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(queue_family)
+            .queue_priorities(&priorities)];
+        let mut clip = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default().depth_clip_control(true);
+        let mut u8 = vk::PhysicalDeviceIndexTypeUint8FeaturesEXT::default().index_type_uint8(true);
+        let mut il = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default()
+            .fragment_shader_pixel_interlock(true)
+            .fragment_shader_sample_interlock(true);
+        let mut info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .enabled_extension_names(&enabled)
+            .enabled_features(&core)
+            .push_next(&mut v11)
+            .push_next(&mut v12)
+            .push_next(&mut v13);
+        if depth_clip_control {
+            info = info.push_next(&mut clip);
+        }
+        if index_u8 {
+            info = info.push_next(&mut u8);
+        }
+        if interlock {
+            info = info.push_next(&mut il);
+        }
+        let device = unsafe { instance.create_device(physical, &info, None) }.map_err(|e| format!("vkCreateDevice on {name}: {e}"))?;
+        let queue = unsafe { device.get_device_queue(queue_family, 0) };
+        let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
+        let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+        let mut push_props = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut host_props).push_next(&mut push_props);
+        unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
+        let limits = props2.properties.limits;
+        let host_pointer_align = host_props.min_imported_host_pointer_alignment.max(0x1000);
+        let host_memory = host_memory.then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
+        let max_push = push_props.max_push_descriptors;
+        let push = push.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
+        Ok(Device {
+            entry,
+            instance,
+            physical,
+            device,
+            queue,
+            queue_family,
+            memory,
+            name,
+            depth_clip_control,
+            host_memory,
+            host_pointer_align,
+            index_u8,
+            limits,
+            push,
+            max_push,
+            anisotropy: core.sampler_anisotropy != 0,
+        })
+    }
+
+    /// A memory type index with `flags` among `bits`.
+    pub fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Option<u32> {
+        (0..self.memory.memory_type_count).find(|&i| bits & (1 << i) != 0 && self.memory.memory_types[i as usize].property_flags.contains(flags))
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_a_device_when_vulkan_is_present() {
+        match Device::new() {
+            Ok(d) => {
+                assert!(!d.name.is_empty());
+                eprintln!("Vulkan device: {} (depth clip control: {})", d.name, d.depth_clip_control);
+            }
+            Err(e) => eprintln!("SKIPPED: {e}"),
+        }
+    }
+}

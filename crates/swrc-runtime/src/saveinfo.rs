@@ -1,0 +1,123 @@
+//! When the game saves (commits its save data), the save's record learns
+//! the time and its picture becomes what was on screen: the save picker
+//! then shows "Saved in game: Mon 1 Dec, 9:41 pm" with a picture of the
+//! moment. Also local dates and times in plain words.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The save being played: (saves.json, its id, where its pictures go).
+static SLOT: Mutex<Option<(PathBuf, String, PathBuf)>> = Mutex::new(None);
+/// Saves committed so far (the window notices a change).
+static SAVES: AtomicU64 = AtomicU64::new(0);
+
+/// Set by the host: which save the game is playing.
+pub fn set_slot(saves_json: PathBuf, id: String, thumbs: PathBuf) {
+    *SLOT.lock().unwrap() = Some((saves_json, id, thumbs));
+}
+
+/// The game committed its save data (fsp-srv).
+pub fn game_saved() {
+    SAVES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn saves() -> u64 {
+    SAVES.load(Ordering::Relaxed)
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Records a save (called by the window with the picture on screen):
+/// `<id>_saved.bmp` and "saved_at" in saves.json.
+pub fn record(frame: &crate::display::Frame) {
+    let Some((json, id, thumbs)) = SLOT.lock().unwrap().clone() else { return };
+    let _ = std::fs::create_dir_all(&thumbs);
+    let _ = frame.write_bmp(&thumbs.join(format!("{id}_saved.bmp")));
+    let Some(mut v) = std::fs::read_to_string(&json)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+    else {
+        return;
+    };
+    if let Some(slots) = v.get_mut("slots").and_then(|s| s.as_array_mut()) {
+        for s in slots {
+            if s.get("id").and_then(|x| x.as_str()) == Some(id.as_str()) {
+                s["saved_at"] = now().into();
+            }
+        }
+    }
+    let _ = std::fs::write(&json, v.to_string());
+}
+
+/// (year, month 1-12, day, weekday 0 = Sunday, hour, minute) in local time.
+fn local(secs: u64) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+        let t = (secs + 11_644_473_600) * 10_000_000;
+        let ft = FILETIME {
+            dwLowDateTime: t as u32,
+            dwHighDateTime: (t >> 32) as u32,
+        };
+        let (mut utc, mut loc): (SYSTEMTIME, SYSTEMTIME) = (std::mem::zeroed(), std::mem::zeroed());
+        if FileTimeToSystemTime(&ft, &mut utc) == 0 || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut loc) == 0 {
+            return None;
+        }
+        Some((
+            loc.wYear as i32,
+            loc.wMonth as u32,
+            loc.wDay as u32,
+            loc.wDayOfWeek as u32,
+            loc.wHour as u32,
+            loc.wMinute as u32,
+        ))
+    }
+    #[cfg(unix)]
+    unsafe {
+        let t = secs as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return None;
+        }
+        Some((
+            tm.tm_year + 1900,
+            tm.tm_mon as u32 + 1,
+            tm.tm_mday as u32,
+            tm.tm_wday as u32,
+            tm.tm_hour as u32,
+            tm.tm_min as u32,
+        ))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = secs;
+        None
+    }
+}
+
+/// "Mon 1 Dec, 9:41 pm" (with the year when it isn't this year).
+pub fn date_text(secs: u64) -> String {
+    let Some((y, mo, d, wd, h, mi)) = local(secs) else { return String::new() };
+    let this_year = local(now()).map(|t| t.0).unwrap_or(y);
+    let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][wd as usize % 7];
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(mo as usize + 11) % 12];
+    let (h12, ampm) = (if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "am" } else { "pm" });
+    let year = if y != this_year { format!(" {y}") } else { String::new() };
+    format!("{day} {d} {month}{year}, {h12}:{mi:02} {ampm}")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dates_read_plainly() {
+        let t = super::date_text(1_796_185_064);
+        assert!(t.contains(", ") && (t.ends_with("am") || t.ends_with("pm")), "{t}");
+    }
+}

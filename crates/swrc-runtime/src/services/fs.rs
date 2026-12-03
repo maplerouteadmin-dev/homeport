@@ -1,0 +1,531 @@
+//! `fsp-srv`: the SD card file system, backed by a host folder.
+//!
+//! Guest paths are confined to the folder: `..`, drive prefixes and absolute
+//! host paths are rejected.
+
+use super::{Ctx, Reply, Service, unknown, write_out};
+use crate::ipc::Request;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+
+const fn fs_err(desc: u32) -> u32 {
+    2 | (desc << 9)
+}
+pub const PATH_NOT_FOUND: u32 = fs_err(1);
+pub const PATH_ALREADY_EXISTS: u32 = fs_err(2);
+pub const DIRECTORY_NOT_EMPTY: u32 = fs_err(8);
+pub const INVALID_PATH: u32 = fs_err(6001);
+pub const UNSUPPORTED: u32 = fs_err(6300);
+const MAX_PATH: usize = 0x301;
+
+/// Maps a guest path like `/switch/app/save.dat` to a host path under `root`.
+pub fn resolve(root: &Path, guest: &str) -> Option<PathBuf> {
+    // Strip a device prefix such as `sdmc:/` (a leading name without slashes).
+    let guest = match guest.split_once(":/") {
+        Some((dev, rest)) if !dev.is_empty() && !dev.contains('/') => rest,
+        _ => guest,
+    };
+    let mut out = root.to_path_buf();
+    for comp in Path::new(guest.trim_start_matches('/')).components() {
+        match comp {
+            Component::Normal(c) => {
+                let s = c.to_str()?;
+                if s.contains(':') || s.contains('\\') {
+                    return None;
+                }
+                out.push(s);
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn io_err(e: &std::io::Error) -> u32 {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        NotFound => PATH_NOT_FOUND,
+        AlreadyExists => PATH_ALREADY_EXISTS,
+        DirectoryNotEmpty => DIRECTORY_NOT_EMPTY,
+        _ => fs_err(1000),
+    }
+}
+
+fn reply<T>(r: Result<T, u32>, f: impl FnOnce(T) -> Reply) -> Reply {
+    match r {
+        Ok(v) => f(v),
+        Err(e) => Reply::err(e),
+    }
+}
+
+/// A host file shown at a fixed guest path (e.g. the running NRO, so libnx
+/// can mount its embedded RomFS).
+pub type Overlays = std::sync::Arc<Vec<(String, PathBuf)>>;
+
+pub struct FspSrv {
+    root: PathBuf,
+    overlays: Overlays,
+    save_root: PathBuf,
+    romfs: Option<PathBuf>,
+    /// System data archives from the console's firmware (`<id>.romfs`,
+    /// written by `swrc fonts` beside the fonts).
+    system_data: Option<PathBuf>,
+}
+
+impl FspSrv {
+    pub fn new(root: PathBuf, overlays: Overlays, save_root: PathBuf, romfs: Option<PathBuf>, system_data: Option<PathBuf>) -> Self {
+        FspSrv {
+            root,
+            overlays,
+            save_root,
+            romfs,
+            system_data,
+        }
+    }
+
+    /// Host folder of the save data a SaveDataAttribute names:
+    /// `<save root>/<program id>/<kind>` (user saves per user ID).
+    fn save_dir(&self, ctx: &Ctx, attr: &[u8]) -> PathBuf {
+        let u64_at = |o: usize| attr.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+        let program = match u64_at(0) {
+            0 => ctx.program_id,
+            id => id,
+        };
+        let uid = attr.get(8..24).unwrap_or(&[]);
+        let kind = match attr.get(32).copied().unwrap_or(0) {
+            0 => format!("system_{:016x}", u64_at(24)),
+            1 => format!("user_{}", uid.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+            2 => "bcat".to_string(),
+            3 => "device".to_string(),
+            4 => "temporary".to_string(),
+            _ => format!("cache_{}", attr.get(34..36).map(|b| u16::from_le_bytes([b[0], b[1]])).unwrap_or(0)),
+        };
+        self.save_root.join(format!("{program:016x}")).join(kind)
+    }
+
+    fn open_save(&self, ctx: &mut Ctx, attr: &[u8]) -> Reply {
+        let dir = self.save_dir(ctx, attr);
+        if let Err(e) = fs::create_dir_all(&dir) {
+            ctx.log.push(format!("[swrc] fsp-srv: cannot create {}: {e}", dir.display()));
+            return Reply::err(io_err(&e));
+        }
+        ctx.log.push(format!("[swrc] fsp-srv: save data is {}", dir.display()));
+        Reply::ok().move_service(Box::new(FileSystem {
+            root: dir,
+            overlays: Default::default(),
+            save: true,
+        }))
+    }
+}
+
+/// IStorage over a host file (a program's RomFS image), read-only.
+struct Storage {
+    file: File,
+    size: u64,
+}
+
+impl Service for Storage {
+    fn name(&self) -> &str {
+        "fsp-srv IStorage"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // Read(offset, size) -> buffer
+            0 => {
+                let (offset, size) = (req.arg_u64(0), req.arg_u64(8));
+                let Some(b) = req.out_buffer(0) else {
+                    return Reply::err(crate::result::INVALID_POINTER);
+                };
+                let n = size.min(b.size).min(self.size.saturating_sub(offset)) as usize;
+                let mut data = vec![0u8; n];
+                if let Err(e) = self.file.seek(SeekFrom::Start(offset)).and_then(|_| self.file.read_exact(&mut data)) {
+                    return Reply::err(io_err(&e));
+                }
+                match ctx.mem.write(b.addr, &data) {
+                    Ok(()) => Reply::ok(),
+                    Err(e) => Reply::err(e),
+                }
+            }
+            // Write / SetSize: read-only
+            1 | 3 => Reply::err(UNSUPPORTED),
+            // Flush
+            2 => Reply::ok(),
+            // GetSize
+            4 => Reply::ok().u64(self.size),
+            c => unknown(ctx, "fsp-srv IStorage", c),
+        }
+    }
+}
+
+impl Service for FspSrv {
+    fn name(&self) -> &str {
+        "fsp-srv"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // SetCurrentProcess / DisableAutoSaveDataCreation / OutputAccessLogToSdCard / SetGlobalAccessLogMode
+            1 | 1003 | 1004 | 1006 => Reply::ok(),
+            // OpenSdCardFileSystem
+            18 => {
+                if let Err(e) = fs::create_dir_all(&self.root) {
+                    ctx.log.push(format!("[swrc] fsp-srv: cannot create {}: {e}", self.root.display()));
+                    return Reply::err(io_err(&e));
+                }
+                ctx.log.push(format!("[swrc] fsp-srv: sdmc:/ is {}", self.root.display()));
+                Reply::ok().move_service(Box::new(FileSystem {
+                    root: self.root.clone(),
+                    overlays: self.overlays.clone(),
+                    save: false,
+                }))
+            }
+            // GetGlobalAccessLogMode
+            1005 => Reply::ok().u32(0),
+            // CreateSaveDataFileSystem(attribute, ...) / ...BySystemSaveDataId
+            22 | 23 => match fs::create_dir_all(self.save_dir(ctx, &req.args)) {
+                Ok(()) => Reply::ok(),
+                Err(e) => Reply::err(io_err(&e)),
+            },
+            // OpenSaveDataFileSystem / ...BySystemSaveDataId / OpenReadOnlySaveDataFileSystem
+            // (space id, then the SaveDataAttribute at offset 8)
+            51..=53 => {
+                let attr = req.args.get(8..).unwrap_or(&[]).to_vec();
+                self.open_save(ctx, &attr)
+            }
+            // OpenDataStorageByCurrentProcess: the program's RomFS image
+            200 => {
+                let Some(path) = &self.romfs else {
+                    ctx.log.push("[swrc] fsp-srv: the program asked for its RomFS; pass it with --romfs".into());
+                    return Reply::err(PATH_NOT_FOUND);
+                };
+                match File::open(path).and_then(|f| Ok((f.metadata()?.len(), f))) {
+                    Ok((size, file)) => Reply::ok().move_service(Box::new(Storage { file, size })),
+                    Err(e) => {
+                        ctx.log.push(format!("[swrc] fsp-srv: cannot open RomFS {}: {e}", path.display()));
+                        Reply::err(io_err(&e))
+                    }
+                }
+            }
+            // OpenDataStorageByDataId(storage id, data id): the game's DLC
+            // (dlc/<id>.bin beside its RomFS), or system data archives from
+            // the console's firmware.
+            202 if req.args.len() >= 16 => {
+                let id = req.arg_u64(8);
+                let dlc = super::dlc_files(self.romfs.as_deref()).into_iter().find(|(i, _)| *i == id).map(|(_, p)| p);
+                if let Some(path) = &dlc {
+                    match File::open(path).and_then(|f| Ok((f.metadata()?.len(), f))) {
+                        Ok((size, file)) => {
+                            ctx.log.push(format!("[swrc] fsp-srv: DLC {id:016x} from {}", path.display()));
+                            return Reply::ok().move_service(Box::new(Storage { file, size }));
+                        }
+                        Err(e) => return Reply::err(io_err(&e)),
+                    }
+                }
+                let path = self.system_data.as_ref().map(|d| d.join(format!("{id:016x}.romfs")));
+                if let Some(Ok(file)) = path.as_ref().map(File::open)
+                    && let Ok(size) = file.metadata().map(|m| m.len())
+                {
+                    return Reply::ok().move_service(Box::new(Storage { file, size }));
+                }
+                ctx.log.push(format!(
+                    "[swrc] fsp-srv: data {id:016x} is not here (system data comes from the console firmware with `swrc fonts`; DLC with Prepare game)"
+                ));
+                Reply::err(PATH_NOT_FOUND)
+            }
+            // OpenDataStorageByDataId (others) / OpenPatchDataStorageByCurrentProcess
+            201..=203 => {
+                ctx.log.push(format!("[swrc] fsp-srv: storage command {} is not supported yet", req.cmd));
+                Reply::err(UNSUPPORTED)
+            }
+            // OpenMultiCommitManager: the game commits several save file
+            // systems at once (ACNH, when it saves).
+            1200 => Reply::ok().move_service(Box::new(MultiCommitManager { added: 0 })),
+            c => unknown(ctx, "fsp-srv", c),
+        }
+    }
+}
+
+/// IMultiCommitManager. Writes go straight to the host files, so a commit
+/// has nothing left to do except count the save.
+struct MultiCommitManager {
+    added: u32,
+}
+
+/// fs result 2074 (MultiCommitFileSystemLimit): more than ten added.
+const MULTI_COMMIT_LIMIT: u32 = 2 | (2074 << 9);
+
+impl Service for MultiCommitManager {
+    fn name(&self) -> &str {
+        "IMultiCommitManager"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // Add(IFileSystem)
+            1 => {
+                if self.added >= 10 {
+                    return Reply::err(MULTI_COMMIT_LIMIT);
+                }
+                self.added += 1;
+                Reply::ok()
+            }
+            // Commit
+            2 => {
+                crate::saveinfo::game_saved();
+                Reply::ok()
+            }
+            c => unknown(ctx, "IMultiCommitManager", c),
+        }
+    }
+}
+
+struct FileSystem {
+    root: PathBuf,
+    overlays: Overlays,
+    /// The game's save data (a commit is the game saving).
+    save: bool,
+}
+
+impl FileSystem {
+    fn path(&self, ctx: &mut Ctx, req: &Request, i: usize) -> Result<PathBuf, u32> {
+        let b = req.in_buffer(i).ok_or(INVALID_PATH)?;
+        let s = ctx.mem.read_cstr(b.addr, (b.size as usize).clamp(1, MAX_PATH))?;
+        let host = resolve(&self.root, &s).ok_or(INVALID_PATH)?;
+        // Overlays match on the normalised path relative to the SD root.
+        for (guest, file) in self.overlays.iter() {
+            if resolve(&self.root, guest).as_ref() == Some(&host) {
+                return Ok(file.clone());
+            }
+        }
+        Ok(host)
+    }
+}
+
+impl Service for FileSystem {
+    fn name(&self) -> &str {
+        "IFileSystem"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        let p = self.path(ctx, req, 0);
+        match req.cmd {
+            // CreateFile(option, size, path)
+            0 => reply(p, |p| {
+                if p.exists() {
+                    return Reply::err(PATH_ALREADY_EXISTS);
+                }
+                match File::create(&p).and_then(|f| f.set_len(req.arg_u64(8))) {
+                    Ok(()) => Reply::ok(),
+                    Err(e) => Reply::err(io_err(&e)),
+                }
+            }),
+            1 => reply(p, |p| unit(fs::remove_file(p))),
+            2 => reply(p, |p| unit(fs::create_dir(p))),
+            3 => reply(p, |p| unit(fs::remove_dir(p))),
+            4 => reply(p, |p| unit(fs::remove_dir_all(p))),
+            // RenameFile / RenameDirectory(old, new)
+            5 | 6 => {
+                let to = self.path(ctx, req, 1);
+                reply(p.and_then(|a| to.map(|b| (a, b))), |(a, b)| {
+                    if b.exists() {
+                        Reply::err(PATH_ALREADY_EXISTS)
+                    } else {
+                        unit(fs::rename(a, b))
+                    }
+                })
+            }
+            // GetEntryType -> 0 directory, 1 file
+            7 => reply(p, |p| match fs::metadata(p) {
+                Ok(m) => Reply::ok().u32(if m.is_dir() { 0 } else { 1 }),
+                Err(e) => Reply::err(io_err(&e)),
+            }),
+            // OpenFile(mode, path)
+            8 => reply(p, |p| {
+                let mode = req.arg_u32(0);
+                let f = OpenOptions::new().read(true).write(mode & 6 != 0).open(&p);
+                match f {
+                    Ok(f) if f.metadata().map(|m| m.is_file()).unwrap_or(false) => Reply::ok().move_service(Box::new(OpenFile { file: f })),
+                    Ok(_) => Reply::err(PATH_NOT_FOUND),
+                    Err(e) => Reply::err(io_err(&e)),
+                }
+            }),
+            // OpenDirectory(mode, path)
+            9 => reply(p, |p| match Directory::open(&p, req.arg_u32(0)) {
+                Ok(d) => Reply::ok().move_service(Box::new(d)),
+                Err(e) => Reply::err(e),
+            }),
+            // Commit: on save data, the game just saved.
+            10 => {
+                if self.save {
+                    crate::saveinfo::game_saved();
+                }
+                Reply::ok()
+            }
+            // GetFreeSpaceSize / GetTotalSpaceSize
+            11 => Reply::ok().u64(32 << 30),
+            12 => Reply::ok().u64(64 << 30),
+            // CleanDirectoryRecursively
+            13 => reply(p, |p| match fs::read_dir(&p) {
+                Ok(rd) => {
+                    for e in rd.flatten() {
+                        let path = e.path();
+                        let r = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+                        if let Err(e) = r {
+                            return Reply::err(io_err(&e));
+                        }
+                    }
+                    Reply::ok()
+                }
+                Err(e) => Reply::err(io_err(&e)),
+            }),
+            // GetFileTimeStampRaw -> {created, modified, accessed, is_valid}
+            14 => reply(p, |p| match fs::metadata(p) {
+                Ok(m) => {
+                    let secs = |t: std::io::Result<std::time::SystemTime>| {
+                        t.ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0)
+                    };
+                    let mut v = Vec::with_capacity(0x20);
+                    v.extend_from_slice(&secs(m.created()).to_le_bytes());
+                    v.extend_from_slice(&secs(m.modified()).to_le_bytes());
+                    v.extend_from_slice(&secs(m.accessed()).to_le_bytes());
+                    v.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+                    Reply::ok().with_data(&v)
+                }
+                Err(e) => Reply::err(io_err(&e)),
+            }),
+            c => unknown(ctx, "IFileSystem", c),
+        }
+    }
+}
+
+fn unit(r: std::io::Result<()>) -> Reply {
+    match r {
+        Ok(()) => Reply::ok(),
+        Err(e) => Reply::err(io_err(&e)),
+    }
+}
+
+struct OpenFile {
+    file: File,
+}
+
+impl Service for OpenFile {
+    fn name(&self) -> &str {
+        "IFile"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        // Read/Write args: u32 option, u32 pad, s64 offset, s64 size
+        let (offset, size) = (req.arg_u64(8), req.arg_u64(16));
+        match req.cmd {
+            0 => {
+                let Some(b) = req.out_buffer(0) else { return Reply::err(INVALID_PATH) };
+                let n = size.min(b.size) as usize;
+                let mut buf = vec![0u8; n];
+                let read = self.file.seek(SeekFrom::Start(offset)).and_then(|_| {
+                    let mut total = 0;
+                    while total < n {
+                        match self.file.read(&mut buf[total..])? {
+                            0 => break,
+                            k => total += k,
+                        }
+                    }
+                    Ok(total)
+                });
+                match read {
+                    Ok(k) => match ctx.mem.write(b.addr, &buf[..k]) {
+                        Ok(()) => Reply::ok().u64(k as u64),
+                        Err(e) => Reply::err(e),
+                    },
+                    Err(e) => Reply::err(io_err(&e)),
+                }
+            }
+            1 => {
+                let Some(b) = req.in_buffer(0) else { return Reply::err(INVALID_PATH) };
+                let data = match ctx.mem.read_vec(b.addr, size.min(b.size) as usize) {
+                    Ok(d) => d,
+                    Err(e) => return Reply::err(e),
+                };
+                let r = self.file.seek(SeekFrom::Start(offset)).and_then(|_| self.file.write_all(&data));
+                unit(r)
+            }
+            2 => unit(self.file.flush()),
+            3 => unit(self.file.set_len(req.arg_u64(0))),
+            4 => match self.file.metadata() {
+                Ok(m) => Reply::ok().u64(m.len()),
+                Err(e) => Reply::err(io_err(&e)),
+            },
+            c => unknown(ctx, "IFile", c),
+        }
+    }
+}
+
+struct Directory {
+    /// Pre-encoded FsDirectoryEntry records (0x310 bytes each).
+    entries: Vec<Vec<u8>>,
+    next: usize,
+}
+
+impl Directory {
+    fn open(p: &Path, mode: u32) -> Result<Directory, u32> {
+        let rd = fs::read_dir(p).map_err(|e| io_err(&e))?;
+        let mut entries = Vec::new();
+        for e in rd.flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            let is_dir = meta.is_dir();
+            if (is_dir && mode & 1 == 0) || (!is_dir && mode & 2 == 0) {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            let mut rec = vec![0u8; 0x310];
+            let n = name.len().min(MAX_PATH - 1);
+            rec[..n].copy_from_slice(&name.as_bytes()[..n]);
+            rec[0x304] = if is_dir { 0 } else { 1 };
+            let size = if is_dir || mode & 0x8000_0000 != 0 { 0 } else { meta.len() };
+            rec[0x308..0x310].copy_from_slice(&size.to_le_bytes());
+            entries.push(rec);
+        }
+        Ok(Directory { entries, next: 0 })
+    }
+}
+
+impl Service for Directory {
+    fn name(&self) -> &str {
+        "IDirectory"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            0 => {
+                let cap = req.out_buffer(0).map(|b| b.size as usize / 0x310).unwrap_or(0);
+                let take = cap.min(self.entries.len() - self.next);
+                let data: Vec<u8> = self.entries[self.next..self.next + take].concat();
+                if take > 0
+                    && let Err(e) = write_out(ctx, req, 0, &data)
+                {
+                    return Reply::err(e);
+                }
+                self.next += take;
+                Reply::ok().u64(take as u64)
+            }
+            1 => Reply::ok().u64(self.entries.len() as u64),
+            c => unknown(ctx, "IDirectory", c),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn paths_stay_inside_root() {
+        let root = Path::new("root");
+        assert_eq!(resolve(root, "/switch/a.txt"), Some(root.join("switch").join("a.txt")));
+        assert_eq!(resolve(root, "sdmc:/x/./y"), Some(root.join("x").join("y")));
+        assert_eq!(resolve(root, "/"), Some(root.to_path_buf()));
+        assert_eq!(resolve(root, "/../etc/passwd"), None);
+        assert_eq!(resolve(root, "/a/../../b"), None);
+        assert_eq!(resolve(root, "/C:/Windows"), None);
+        assert_eq!(resolve(root, "/a\\..\\b"), None);
+    }
+}

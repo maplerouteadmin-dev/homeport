@@ -1,0 +1,383 @@
+//! Report a problem: everything needed to look into a problem with a game,
+//! packed into one zip the player sends.
+//!
+//! What goes in: what the player wrote; Homeport's version and the system;
+//! the game's ids and version (meta.json); the last run's log and the
+//! latest crash reports; the moments marked in the game (Game > Report a
+//! problem here: picture, figures, settings, a copy of the save then); what
+//! the converter said about the game (unsupported instructions, suspect
+//! switches, code learned at run time); and, when the player allows it, the
+//! save. Never keys, never the game's own files. The player's home folder
+//! is cut out of every path in the text files.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// Where reports are sent, when the build was given an address
+/// (HOMEPORT_REPORT_URL, as the update feed is): a page the player opens
+/// to attach the zip.
+pub fn address() -> Option<&'static str> {
+    option_env!("HOMEPORT_REPORT_URL").filter(|u| !u.is_empty())
+}
+
+/// The moments marked in the game, newest first.
+pub fn marked(folder: &Path) -> Vec<PathBuf> {
+    newest(&folder.join("problem_reports"), |p| p.is_dir())
+}
+
+fn newest(dir: &Path, keep: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| keep(p))
+        .collect();
+    v.sort();
+    v.reverse();
+    v
+}
+
+/// One line per thing a report would hold, for the player to read first.
+pub fn contents(folder: &Path, include_save: bool) -> Vec<String> {
+    let mut v = vec![
+        "What you write here".to_owned(),
+        "Homeport's version, your system (Windows or Linux, graphics card)".to_owned(),
+        "The game's id and version, and which update and DLC it was prepared with".to_owned(),
+    ];
+    if folder.join("last_run.log").is_file() {
+        v.push("The log of the last time you played".to_owned());
+    }
+    let crashes = newest(&folder.join("crash_reports"), |p| p.is_file()).len().min(3);
+    if crashes > 0 {
+        v.push(format!("The last {crashes} crash report{}", if crashes == 1 { "" } else { "s" }));
+    }
+    let marks = marked(folder).len().min(3);
+    if marks > 0 {
+        v.push(format!(
+            "{marks} moment{} you marked in the game (a picture and performance figures{})",
+            if marks == 1 { "" } else { "s" },
+            if include_save { ", with a copy of your save at that moment" } else { "" }
+        ));
+    }
+    v.push("What the converter noted about the game's code (no game code or files)".to_owned());
+    if include_save && marks == 0 {
+        v.push("A copy of your current save".to_owned());
+    }
+    v
+}
+
+/// The largest report: what a GitHub issue takes, with a little room.
+const LIMIT: usize = 24 << 20;
+
+/// Builds the report; returns the zip's path.
+pub fn build(folder: &Path, described: &str, homeport_log: &str, include_save: bool) -> Result<PathBuf, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let name = crate::games::name(folder);
+    let zip = build_zip(folder, described, homeport_log, include_save)?;
+    // GitHub issues take attachments up to 25 MB: a report that would be
+    // larger is made again without the saves (said in report.txt).
+    let mut bytes = zip.finish();
+    if bytes.len() > LIMIT && include_save {
+        let mut again = build_zip(folder, described, homeport_log, false)?;
+        again.add(
+            "note.txt",
+            b"The save was left out: with it the report was larger than an issue page takes (25 MB).",
+        );
+        bytes = again.finish();
+    }
+    let dir = folder.join("reports");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
+    let path = dir.join(format!("Homeport report - {} - {stamp}.zip", crate::games::file_name_for(&name)));
+    std::fs::write(&path, bytes).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Everything in the report, as a zip not yet written.
+fn build_zip(folder: &Path, described: &str, homeport_log: &str, include_save: bool) -> Result<Zip, String> {
+    let name = crate::games::name(folder);
+    let mut zip = Zip::default();
+    let read = |p: &Path| std::fs::read_to_string(p).ok();
+    let log = read(&folder.join("last_run.log")).unwrap_or_default();
+
+    // The summary a person reads first.
+    let gpu: Vec<&str> = log.lines().filter(|l| l.contains("rendering with") || l.starts_with("swrc ")).take(3).collect();
+    let extras: Vec<String> = read(&folder.join("homeport_game.json"))
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .map(|v| {
+            let file = |p: &str| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let mut names: Vec<String> = v
+                .get("nsp")
+                .and_then(|x| x.as_str())
+                .map(|n| format!("game: {}", file(n)))
+                .into_iter()
+                .collect();
+            names.extend(
+                v.get("extras")
+                    .and_then(|x| x.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str())
+                    .map(|n| format!("with: {}", file(n))),
+            );
+            names
+        })
+        .unwrap_or_default();
+    let meta = read(&folder.join("meta.json")).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let field = |k: &str| meta.as_ref().and_then(|m| m.get(k)).map(|v| v.to_string()).unwrap_or_else(|| "?".into());
+    let summary = format!(
+        "Homeport problem report\n\nGame: {name}\nTitle id: {}\nVersion: {}\n{}\n\nHomeport {} ({}) on {} {}\n{}\n\nWhat happened, in the player's words:\n\n{}\n",
+        field("title_id"),
+        field("version"),
+        extras.join("\n"),
+        crate::updater::VERSION,
+        crate::updater::GIT,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        gpu.join("\n"),
+        if described.trim().is_empty() { "(nothing written)" } else { described.trim() },
+    );
+    zip.add("report.txt", scrub(&summary).as_bytes());
+
+    // The last run, whole when small, else its start (the system, what
+    // was opened) and its end (what went wrong).
+    if !log.is_empty() {
+        zip.add("last_run.log", scrub(&ends(&log, 400 << 10, 1600 << 10)).as_bytes());
+    }
+    if !homeport_log.trim().is_empty() {
+        zip.add("homeport_log.txt", scrub(&ends(homeport_log, 100 << 10, 400 << 10)).as_bytes());
+    }
+    for c in newest(&folder.join("crash_reports"), |p| p.is_file()).into_iter().take(3) {
+        if let (Some(t), Some(n)) = (read(&c), c.file_name()) {
+            zip.add(&format!("crash_reports/{}", n.to_string_lossy()), scrub(&t).as_bytes());
+        }
+    }
+
+    // The moments marked in the game.
+    let marks: Vec<PathBuf> = marked(folder).into_iter().take(3).collect();
+    for m in &marks {
+        let at = format!("marked/{}", m.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        if let Some(t) = read(&m.join("diagnostics.txt")) {
+            zip.add(&format!("{at}/diagnostics.txt"), scrub(&t).as_bytes());
+        }
+        // The picture as a PNG (a tenth of the BMP).
+        if let Ok(img) = image::open(m.join("screenshot.bmp")) {
+            let mut png = std::io::Cursor::new(Vec::new());
+            if img.write_to(&mut png, image::ImageFormat::Png).is_ok() {
+                zip.add(&format!("{at}/screenshot.png"), png.get_ref());
+            }
+        }
+        if include_save {
+            zip.add_tree(&m.join("save"), &format!("{at}/save"), 256 << 20);
+        }
+    }
+    if include_save && marks.is_empty() {
+        let slots = crate::games::Slots::load(folder);
+        if let Some(slot) = slots.get(&slots.current) {
+            zip.add_tree(&folder.join(&slot.dir), "save", 256 << 20);
+        }
+    }
+
+    // What the converter said about this game's code: counts and
+    // addresses, nothing of the game's own.
+    if let Some(v) = read(&folder.join("recomp").join("recomp_report.json")).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+        let pick = |k: &str| v.get(k).cloned().unwrap_or(serde_json::Value::Null);
+        let unresolved = v.get("unresolved_indirect_jumps").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+        let short = serde_json::json!({
+            "functions": pick("functions"), "instructions": pick("instructions"),
+            "unimplemented_total": pick("unimplemented_total"), "unimplemented_by_class": pick("unimplemented_by_class"),
+            "unresolved_indirect_jumps": unresolved, "suspect_jump_tables": pick("suspect_jump_tables"),
+            "modules": pick("modules"),
+        });
+        zip.add("converter/report.json", serde_json::to_string_pretty(&short).unwrap_or_default().as_bytes());
+    }
+    for f in ["learned_functions.txt", "swrc_build_opt.txt"] {
+        if let Some(t) = read(&folder.join("recomp").join(f)) {
+            zip.add(&format!("converter/{f}"), scrub(&t).as_bytes());
+        }
+    }
+    if let Some(t) = read(&folder.join("meta.json")) {
+        zip.add("meta.json", t.as_bytes());
+    }
+
+    Ok(zip)
+}
+
+/// The start and the end of a long text, with a line saying what was cut.
+fn ends(text: &str, head: usize, tail: usize) -> String {
+    if text.len() <= head + tail {
+        return text.to_owned();
+    }
+    let cut = |i: usize, back: bool| {
+        let mut i = i;
+        while !text.is_char_boundary(i) {
+            i = if back { i - 1 } else { i + 1 };
+        }
+        i
+    };
+    let (a, b) = (cut(head, true), cut(text.len() - tail, false));
+    format!("{}\n\n[... {} bytes left out ...]\n\n{}", &text[..a], b - a, &text[b..])
+}
+
+/// The text without the player's home folder (which holds their user
+/// name) in its paths.
+fn scrub(text: &str) -> String {
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+    scrub_home(text, &home)
+}
+
+fn scrub_home(text: &str, home: &str) -> String {
+    if home.len() < 4 {
+        return text.to_owned();
+    }
+    let mut out = text.to_owned();
+    for h in [home.to_owned(), home.replace('\\', "/"), home.replace('\\', "\\\\")] {
+        out = out.replace(&h, "~");
+    }
+    out
+}
+
+/// A zip written whole in memory, files stored as they are (logs and a
+/// save are small; no compression library needed).
+#[derive(Default)]
+struct Zip {
+    data: Vec<u8>,
+    /// (name, crc, size, offset of the local header)
+    entries: Vec<(String, u32, u32, u32)>,
+}
+
+impl Zip {
+    fn add(&mut self, name: &str, bytes: &[u8]) {
+        let (Ok(size), Ok(offset)) = (u32::try_from(bytes.len()), u32::try_from(self.data.len())) else {
+            return;
+        };
+        let crc = crc32(bytes);
+        let d = &mut self.data;
+        d.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        // Version 2.0, UTF-8 names, stored, no time.
+        d.extend_from_slice(&[20, 0, 0, 8, 0, 0, 0, 0, 0x21, 0]);
+        d.extend_from_slice(&crc.to_le_bytes());
+        d.extend_from_slice(&size.to_le_bytes());
+        d.extend_from_slice(&size.to_le_bytes());
+        d.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        d.extend_from_slice(&0u16.to_le_bytes());
+        d.extend_from_slice(name.as_bytes());
+        d.extend_from_slice(bytes);
+        self.entries.push((name.to_owned(), crc, size, offset));
+    }
+
+    /// Every file under `dir`, as `at/...` (at most `limit` bytes in all).
+    fn add_tree(&mut self, dir: &Path, at: &str, limit: usize) {
+        let mut todo = vec![(dir.to_path_buf(), at.to_owned())];
+        let mut total = 0;
+        while let Some((d, at)) = todo.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let name = format!("{at}/{}", e.file_name().to_string_lossy());
+                if e.path().is_dir() {
+                    todo.push((e.path(), name));
+                } else if let Ok(bytes) = std::fs::read(e.path()) {
+                    total += bytes.len();
+                    if total > limit {
+                        return;
+                    }
+                    self.add(&name, &bytes);
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        let start = self.data.len() as u32;
+        for (name, crc, size, offset) in &self.entries {
+            let d = &mut self.data;
+            d.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            d.extend_from_slice(&[20, 0, 20, 0, 0, 8, 0, 0, 0, 0, 0x21, 0]);
+            d.extend_from_slice(&crc.to_le_bytes());
+            d.extend_from_slice(&size.to_le_bytes());
+            d.extend_from_slice(&size.to_le_bytes());
+            d.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            d.extend_from_slice(&[0; 12]);
+            d.extend_from_slice(&offset.to_le_bytes());
+            d.extend_from_slice(name.as_bytes());
+        }
+        let size = self.data.len() as u32 - start;
+        let n = self.entries.len() as u16;
+        let d = &mut self.data;
+        d.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        d.extend_from_slice(&[0; 4]);
+        d.extend_from_slice(&n.to_le_bytes());
+        d.extend_from_slice(&n.to_le_bytes());
+        d.extend_from_slice(&size.to_le_bytes());
+        d.extend_from_slice(&start.to_le_bytes());
+        d.extend_from_slice(&0u16.to_le_bytes());
+        let _ = d.flush();
+        self.data
+    }
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for b in bytes {
+        crc ^= *b as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (!(crc & 1)).wrapping_add(1));
+        }
+    }
+    !crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc_and_zip_layout() {
+        // The standard check value.
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        let mut z = Zip::default();
+        z.add("a.txt", b"hello");
+        z.add("dir/b.txt", b"");
+        let bytes = z.finish();
+        assert_eq!(&bytes[..4], b"PK\x03\x04");
+        // End record: two entries, and the directory where it says.
+        let end = bytes.len() - 22;
+        assert_eq!(&bytes[end..end + 4], b"PK\x05\x06");
+        assert_eq!(u16::from_le_bytes([bytes[end + 10], bytes[end + 11]]), 2);
+        let dir = u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[dir..dir + 4], b"PK\x01\x02");
+    }
+
+    #[test]
+    fn home_is_cut_out_and_long_logs_keep_their_ends() {
+        let t = scrub_home(r"opened C:\Users\sam\Games\x and C:/Users/sam/y", r"C:\Users\sam");
+        assert_eq!(t, r"opened ~\Games\x and ~/y");
+        let long = "a".repeat(1000) + "END";
+        let e = ends(&long, 10, 3);
+        assert!(e.starts_with("aaaaaaaaaa\n") && e.ends_with("END") && e.contains("left out"));
+    }
+
+    #[test]
+    fn a_report_holds_what_the_folder_has() {
+        let dir = std::env::temp_dir().join(format!("homeport_report_test_{}", std::process::id()));
+        let mark = dir.join("problem_reports").join("100");
+        std::fs::create_dir_all(mark.join("save")).unwrap();
+        std::fs::write(mark.join("diagnostics.txt"), "figures").unwrap();
+        std::fs::write(mark.join("save").join("main"), [1, 2, 3]).unwrap();
+        std::fs::write(dir.join("last_run.log"), "swrc 0.1.0\n[nvn] rendering with Vulkan on a card\n").unwrap();
+        std::fs::write(dir.join("meta.json"), r#"{"title_id":"0100","version":0}"#).unwrap();
+        let zip = build(&dir, "the screen went black", "", true).unwrap();
+        let bytes = std::fs::read(&zip).unwrap();
+        let has = |name: &str| bytes.windows(name.len()).any(|w| w == name.as_bytes());
+        assert!(has("report.txt") && has("the screen went black") && has("last_run.log"));
+        assert!(has("marked/100/diagnostics.txt") && has("marked/100/save/main"));
+        // Without the save when the player says no.
+        let zip = build(&dir, "", "", false).unwrap();
+        let bytes = std::fs::read(&zip).unwrap();
+        assert!(!bytes.windows(9).any(|w| w == b"save/main"));
+        assert_eq!(contents(&dir, true).len(), 6);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

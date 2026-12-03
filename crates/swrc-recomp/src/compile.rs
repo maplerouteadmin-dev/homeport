@@ -1,0 +1,632 @@
+//! Builds generated C sources with the host C compiler (MSVC, clang or gcc),
+//! located through the `cc` crate so a developer prompt is not required.
+
+use crate::{Error, Result};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A module loadable by `swrc-run` (.dll / .so / .dylib).
+    SharedLibrary,
+    /// A standalone executable (the sources must provide `main`).
+    Executable,
+}
+
+pub fn host_target() -> &'static str {
+    if cfg!(all(target_env = "msvc", target_arch = "aarch64")) {
+        "aarch64-pc-windows-msvc"
+    } else if cfg!(target_env = "msvc") {
+        "x86_64-pc-windows-msvc"
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "aarch64-apple-darwin"
+    } else if cfg!(target_os = "macos") {
+        "x86_64-apple-darwin"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64-unknown-linux-gnu"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    }
+}
+
+/// File name of a shared module for this host, e.g. `game.dll`.
+pub fn module_file_name(stem: &str) -> String {
+    if cfg!(windows) {
+        format!("{stem}.dll")
+    } else if cfg!(target_os = "macos") {
+        format!("{stem}.dylib")
+    } else {
+        format!("{stem}.so")
+    }
+}
+
+/// The generated sources in `dir` that make up a module.
+pub fn module_sources(dir: &Path) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let name = e?.file_name().to_string_lossy().into_owned();
+        let generated = (name.starts_with("swrc_funcs_") && name.ends_with(".c")) || name == "swrc_table.c" || name == "swrc_glue.c";
+        if generated {
+            out.push(name);
+        }
+    }
+    out.sort();
+    if out.is_empty() {
+        return Err(Error::Compile(format!("no generated sources in {} (run `swrc recomp` first)", dir.display())));
+    }
+    Ok(out)
+}
+
+/// Compiles `sources` (paths relative to `dir`) into `out`.
+pub fn build(dir: &Path, sources: &[String], out: &Path, kind: Kind, opt_level: u32) -> Result<()> {
+    build_with(dir, sources, out, kind, opt_level, &mut |_, _, _| {})
+}
+
+/// [`build`] reporting progress: "compile" (bytes of C whose object file is
+/// written) and then "link". Object files are watched as the compiler writes
+/// them (MSVC writes one per source beside it).
+pub fn build_with(dir: &Path, sources: &[String], out: &Path, kind: Kind, opt_level: u32, progress: crate::Progress) -> Result<()> {
+    let target = host_target();
+    let mut build = cc::Build::new();
+    if let Some(clang) = preferred_clang_cl() {
+        build.compiler(clang);
+    }
+    let tool = build
+        .target(target)
+        .host(target)
+        .opt_level(opt_level)
+        .cargo_metadata(false)
+        .try_get_compiler()
+        .map_err(|e| Error::Compile(format!("no C compiler found: {e}")))?;
+    let out: PathBuf = if out.is_absolute() {
+        out.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(out)
+    };
+    let mut cmd: Command = quiet(tool.to_command());
+    cmd.current_dir(dir);
+    if tool.is_like_msvc() {
+        let o = match opt_level {
+            0 => "/Od",
+            1 => "/O1",
+            _ => "/O2",
+        };
+        // Incremental: sources whose object file is older (or built at another
+        // optimisation level) are compiled; then everything is linked.
+        let stamp = dir.join("swrc_build_opt.txt");
+        // The instruction helpers every file includes: a change rebuilds all.
+        let runtime_h = std::fs::metadata(dir.join("swrc_runtime.h")).and_then(|m| m.modified()).ok();
+        // clang-cl (CC=clang-cl) takes the MSVC flags but not /MP: files are
+        // compiled by parallel processes instead. The stamp names it, so a
+        // switch of compiler rebuilds everything.
+        let clang = tool
+            .path()
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("clang"));
+        // Extra compiler flags (SWRC_CFLAGS, space separated), in the stamp too.
+        let extra: Vec<String> = std::env::var("SWRC_CFLAGS")
+            .map(|v| v.split_whitespace().map(String::from).collect())
+            .unwrap_or_default();
+        let mut stamp_text = if clang { format!("{o} clang") } else { o.to_string() };
+        for f in &extra {
+            stamp_text += " ";
+            stamp_text += f;
+        }
+        let same_opt = std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == stamp_text);
+        // Other flags: every object goes, and the stamp is written now, so an
+        // interrupted build keeps the objects it finished (they all match it).
+        if !same_opt {
+            restamp(dir, sources, "obj", &stamp, &stamp_text)?;
+        }
+        let stale: Vec<String> = sources
+            .iter()
+            .filter(|s| {
+                let src = std::fs::metadata(dir.join(s)).and_then(|m| m.modified()).ok();
+                let obj = std::fs::metadata(dir.join(s).with_extension("obj")).and_then(|m| m.modified()).ok();
+                !same_opt || obj.is_none() || matches!((src, obj), (Some(a), Some(b)) if b < a) || matches!((runtime_h, obj), (Some(h), Some(b)) if b < h)
+            })
+            .cloned()
+            .collect();
+        if !stale.is_empty() {
+            if clang {
+                let mut flags = vec!["/nologo", "/std:c11", "/W0", o, "/c"];
+                flags.extend(extra.iter().map(String::as_str));
+                run_parallel(&tool, dir, &stale, &flags, progress)?;
+            } else {
+                let mut c = quiet(tool.to_command());
+                c.current_dir(dir)
+                    .args(["/nologo", "/std:c11", "/MP", "/W3", o, "/c"])
+                    .args(&extra)
+                    .args(&stale);
+                run_compiler(c, dir, &stale, "obj", progress)?;
+            }
+            std::fs::write(&stamp, &stamp_text)?;
+        }
+        progress("compile", 1, 1);
+        cmd.args(["/nologo"]);
+        cmd.args(sources.iter().map(|s| Path::new(s).with_extension("obj")));
+        if kind == Kind::SharedLibrary {
+            cmd.arg("/LD");
+        }
+        cmd.arg(format!("/Fe:{}", out.display()));
+        // A linker map beside the module lets the runtime name the function
+        // a host crash happened in.
+        cmd.arg("/link").arg(format!("/MAP:{}", out.with_extension("map").display()));
+        progress("link", 0, 0);
+        let res = cmd.output()?;
+        progress("link", 1, 1);
+        if !res.status.success() {
+            return Err(Error::Compile(format!(
+                "{}
+{}",
+                String::from_utf8_lossy(&res.stdout),
+                String::from_utf8_lossy(&res.stderr)
+            )));
+        }
+        Ok(())
+    } else {
+        // gcc/clang: each file compiled by its own process, all cores at
+        // once (one driver run compiles its files one after another), then
+        // linked. Incremental as above, the stamp naming compiler and flags.
+        let o = format!("-O{}", opt_level.min(3));
+        let pic = kind == Kind::SharedLibrary;
+        let extra: Vec<String> = std::env::var("SWRC_CFLAGS")
+            .map(|v| v.split_whitespace().map(String::from).collect())
+            .unwrap_or_default();
+        let stamp = dir.join("swrc_build_opt.txt");
+        let stamp_text = format!("{o} {} {}{}", tool.path().display(), if pic { "pic " } else { "" }, extra.join(" "));
+        let same = std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == stamp_text.trim());
+        if !same {
+            restamp(dir, sources, "o", &stamp, &stamp_text)?;
+        }
+        let runtime_h = std::fs::metadata(dir.join("swrc_runtime.h")).and_then(|m| m.modified()).ok();
+        let stale: Vec<String> = sources
+            .iter()
+            .filter(|s| {
+                let src = std::fs::metadata(dir.join(s)).and_then(|m| m.modified()).ok();
+                let obj = std::fs::metadata(dir.join(s).with_extension("o")).and_then(|m| m.modified()).ok();
+                !same || obj.is_none() || matches!((src, obj), (Some(a), Some(b)) if b < a) || matches!((runtime_h, obj), (Some(h), Some(b)) if b < h)
+            })
+            .cloned()
+            .collect();
+        if !stale.is_empty() {
+            let mut flags = vec!["-std=c11", "-w", o.as_str(), "-c"];
+            if pic {
+                flags.push("-fPIC");
+            }
+            flags.extend(extra.iter().map(String::as_str));
+            run_parallel(&tool, dir, &stale, &flags, progress)?;
+            std::fs::write(&stamp, &stamp_text)?;
+        }
+        progress("compile", 1, 1);
+        if pic {
+            cmd.arg("-shared");
+        }
+        cmd.arg("-o")
+            .arg(&out)
+            .args(sources.iter().map(|s| Path::new(s).with_extension("o")))
+            .arg("-lm");
+        progress("link", 0, 0);
+        let res = cmd.output()?;
+        progress("link", 1, 1);
+        if !res.status.success() {
+            return Err(Error::Compile(format!(
+                "{}
+{}",
+                String::from_utf8_lossy(&res.stdout),
+                String::from_utf8_lossy(&res.stderr)
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// clang-cl, when installed and no compiler is chosen (CC or SWRC_CC; set
+/// SWRC_CC=cl for MSVC): on the generated code it built a module that walks
+/// at 55 fps where MSVC's managed 40 (Postwick, unpaced), and in a third of
+/// the time.
+fn preferred_clang_cl() -> Option<PathBuf> {
+    if !cfg!(target_env = "msvc") {
+        return preferred_clang();
+    }
+    if let Some(cc) = std::env::var_os("SWRC_CC") {
+        let p = PathBuf::from(cc);
+        return p.to_string_lossy().to_ascii_lowercase().contains("clang").then_some(p);
+    }
+    if std::env::var_os("CC").is_some() {
+        return None;
+    }
+    let exe = "clang-cl.exe";
+    if let Some(p) = std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|d| d.join(exe)).find(|p| p.is_file())) {
+        return Some(p);
+    }
+    // The LLVM installer records its folder in the registry.
+    for key in [r"HKLM\SOFTWARE\LLVM\LLVM", r"HKLM\SOFTWARE\WOW6432Node\LLVM\LLVM"] {
+        let Ok(out) = quiet(Command::new("reg")).args(["query", key, "/ve"]).output() else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(dir) = text.lines().find_map(|l| l.split_once("REG_SZ").map(|(_, v)| v.trim().to_string())) {
+            let p = Path::new(&dir).join("bin").join(exe);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let p = PathBuf::from(r"C:\Program Files\LLVM\bin").join(exe);
+    p.is_file().then_some(p)
+}
+
+/// Linux and others: clang when installed and no compiler is chosen (CC
+/// or SWRC_CC), for the same reason as clang-cl on Windows; else the
+/// default (cc, usually gcc).
+fn preferred_clang() -> Option<PathBuf> {
+    if let Some(cc) = std::env::var_os("SWRC_CC") {
+        return Some(PathBuf::from(cc));
+    }
+    if std::env::var_os("CC").is_some() {
+        return None;
+    }
+    std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|d| d.join("clang")).find(|p| p.is_file()))
+}
+
+/// Compiles `sources` one process per file, as many at once as the machine
+/// has threads, biggest first; progress is the bytes of C compiled.
+fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str], progress: crate::Progress) -> Result<()> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    let mut jobs: Vec<(String, u64)> = sources
+        .iter()
+        .map(|s| (s.clone(), std::fs::metadata(dir.join(s)).map(|m| m.len()).unwrap_or(0)))
+        .collect();
+    jobs.sort_by_key(|j| std::cmp::Reverse(j.1));
+    let total: u64 = jobs.iter().map(|j| j.1).sum();
+    let next = AtomicUsize::new(0);
+    let done = AtomicU64::new(0);
+    let files_done = AtomicUsize::new(0);
+    let errors = Mutex::new(String::new());
+    let retry_alone: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+    let threads = std::env::var("SWRC_BUILD_JOBS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let slow = slow_limit();
+    let light = light_flags(flags);
+    progress("compile", 0, total);
+    progress("compile.files", 0, jobs.len() as u64);
+    std::thread::scope(|sc| {
+        for _ in 0..threads.max(1) {
+            sc.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((src, size)) = jobs.get(i) else { break };
+                    let run = |flags: &[&str], limit: Option<std::time::Duration>| {
+                        let mut c = quiet(tool.to_command());
+                        c.current_dir(dir).args(flags).arg(src);
+                        run_limited(c, limit)
+                    };
+                    // A file still compiling after the limit is built again
+                    // with lighter optimisation: a few of Animal Crossing's
+                    // (dozens of 10,000-line functions) took over 25 minutes
+                    // at /O2 and 80 seconds at /O1.
+                    let mut result = run(flags, light.as_ref().map(|_| slow));
+                    if matches!(result, Ok(None))
+                        && let Some(light) = &light
+                    {
+                        eprintln!(
+                            "{src}: still compiling after {} min: building it with lighter optimisation instead",
+                            slow.as_secs() / 60
+                        );
+                        let lighter: Vec<&str> = light.iter().map(String::as_str).collect();
+                        // Still going after three times as long (Animal
+                        // Crossing 3.0.3's two largest files, 200-290 MB of C,
+                        // ran for over an hour at /O1): no optimisation, which
+                        // finishes in minutes. Only those functions run slower.
+                        result = run(&lighter, Some(slow * 3));
+                        if matches!(result, Ok(None)) {
+                            eprintln!("{src}: still compiling after {} min: building it without optimisation", slow.as_secs() * 4 / 60);
+                            let none = if flags.contains(&"/c") { "/Od" } else { "-O0" };
+                            let flags: Vec<&str> = flags.iter().copied().chain([none]).collect();
+                            result = run(&flags, None);
+                        }
+                    }
+                    // The compiler itself crashed (clang 18's instruction
+                    // scheduler on two of Animal Crossing 3.0.3's largest
+                    // functions, on Linux): once more without that pass,
+                    // then without optimisation, which every compiler
+                    // survives. Only that file runs slower.
+                    let crashed = |r: &std::io::Result<Option<(bool, String)>>| {
+                        matches!(r, Ok(Some((false, out))) if out.contains("PLEASE submit a bug report") || out.contains("internal compiler error") || out.contains("fatal error C1001") || out.contains("probably out of memory"))
+                    };
+                    let msvc_style = flags.contains(&"/c");
+                    let retries: [&[&str]; 2] = if msvc_style {
+                        [&["/clang:-mllvm", "/clang:-enable-misched=false"], &["/Od"]]
+                    } else {
+                        [&["-mllvm", "-enable-misched=false"], &["-O0"]]
+                    };
+                    for (n, more) in retries.iter().enumerate() {
+                        if !crashed(&result) || (n == 0 && !tool.is_like_clang()) {
+                            continue;
+                        }
+                        eprintln!("{src}: the compiler crashed: building it again with {}", more.join(" "));
+                        let again: Vec<&str> = flags.iter().chain(more.iter()).copied().collect();
+                        result = run(&again, None);
+                    }
+                    // Out of memory again: once more on its own, when the
+                    // other compilers have finished (the largest files go
+                    // first, so this is near the end).
+                    if matches!(&result, Ok(Some((false, out))) if out.contains("probably out of memory")) {
+                        eprintln!("{src}: ran out of memory: building it again on its own after the others");
+                        retry_alone.lock().unwrap().push((src.clone(), *size));
+                        done.fetch_add(*size, Ordering::Relaxed);
+                        files_done.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    match result {
+                        Ok(Some((true, _))) => {}
+                        Ok(Some((false, out))) => errors.lock().unwrap().push_str(&out),
+                        Ok(None) => errors.lock().unwrap().push_str(&format!(
+                            "{src}: timed out
+"
+                        )),
+                        Err(err) => errors.lock().unwrap().push_str(&format!(
+                            "{src}: {err}
+"
+                        )),
+                    }
+                    done.fetch_add(*size, Ordering::Relaxed);
+                    files_done.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        // Progress from this thread (the callback is not Send).
+        let mut workers = threads.max(1);
+        while workers > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let d = done.load(Ordering::Relaxed);
+            progress("compile", d, total);
+            progress("compile.files", files_done.load(Ordering::Relaxed) as u64, jobs.len() as u64);
+            if d >= total && next.load(Ordering::Relaxed) >= jobs.len() {
+                workers = 0;
+            }
+        }
+    });
+    let mut e = errors.into_inner().unwrap();
+    // The files that ran out of memory, one at a time with nothing else
+    // compiling, lighter optimisation first and none if that fails too.
+    for (src, _) in retry_alone.into_inner().unwrap() {
+        let mut result = Ok(None);
+        let lighter: Vec<String> = light.clone().unwrap_or_else(|| flags.iter().map(|f| f.to_string()).collect());
+        let none: Vec<String> = flags
+            .iter()
+            .map(|f| f.to_string())
+            .chain([if flags.contains(&"/c") { "/Od" } else { "-O0" }.to_string()])
+            .collect();
+        for f in [lighter, none] {
+            let mut c = quiet(tool.to_command());
+            c.current_dir(dir).args(&f).arg(&src);
+            result = run_limited(c, None);
+            if matches!(result, Ok(Some((true, _)))) {
+                break;
+            }
+        }
+        match result {
+            Ok(Some((true, _))) => {}
+            Ok(Some((false, out))) => e.push_str(&format!(
+                "{src}: {out}
+"
+            )),
+            Ok(None) => e.push_str(&format!(
+                "{src}: timed out
+"
+            )),
+            Err(err) => e.push_str(&format!(
+                "{src}: {err}
+"
+            )),
+        }
+    }
+    if e.is_empty() { Ok(()) } else { Err(Error::Compile(e)) }
+}
+
+/// Starts over with other flags: removes the objects built with the old
+/// ones and records the new flags.
+fn restamp(dir: &Path, sources: &[String], ext: &str, stamp: &Path, text: &str) -> Result<()> {
+    for s in sources {
+        let _ = std::fs::remove_file(dir.join(s).with_extension(ext));
+    }
+    std::fs::write(stamp, text)?;
+    Ok(())
+}
+
+/// How long one file may compile before it is built again with lighter
+/// optimisation (SWRC_COMPILE_SLOW_SECS, default 5 minutes).
+fn slow_limit() -> std::time::Duration {
+    std::time::Duration::from_secs(std::env::var("SWRC_COMPILE_SLOW_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(300))
+}
+
+/// `flags` with the optimisation level lowered to 1, or None when they
+/// don't optimise beyond that (nothing to fall back to).
+fn light_flags(flags: &[&str]) -> Option<Vec<String>> {
+    let mut changed = false;
+    let out = flags
+        .iter()
+        .map(|f| match *f {
+            "/O2" | "/Ox" => {
+                changed = true;
+                "/O1".to_string()
+            }
+            "-O2" | "-O3" => {
+                changed = true;
+                "-O1".to_string()
+            }
+            f => f.to_string(),
+        })
+        .collect();
+    changed.then_some(out)
+}
+
+/// Runs `cmd`, collecting its output; None when it was still running after
+/// `limit` (it is stopped). Some((succeeded, stdout + stderr)) otherwise.
+fn run_limited(mut cmd: Command, limit: Option<std::time::Duration>) -> std::io::Result<Option<(bool, String)>> {
+    use std::io::Read;
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    // Drain both pipes while it runs, so a chatty compiler can't block.
+    let mut out = child.stdout.take();
+    let mut err = child.stderr.take();
+    let readers = [
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(o) = out.as_mut() {
+                let _ = o.read_to_string(&mut s);
+            }
+            s
+        }),
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(e) = err.as_mut() {
+                let _ = e.read_to_string(&mut s);
+            }
+            s
+        }),
+    ];
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if limit.is_some_and(|l| started.elapsed() > l) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    let mut text: String = readers.into_iter().map(|r| r.join().unwrap_or_default()).collect();
+    // A compiler stopped from outside (out of memory on a Steam Deck)
+    // prints nothing: say so, or the failure reads as success.
+    if let Some(s) = status
+        && !s.success()
+        && text.trim().is_empty()
+    {
+        text = format!("the compiler stopped without a message ({s}): probably out of memory");
+    }
+    Ok(status.map(|s| (s.success(), text)))
+}
+
+/// Runs a compiler over `sources`, reporting "compile" progress by the bytes
+/// of C whose object file (`ext`, beside the source) has been written, and
+/// "link" once all are done while the process is still running.
+fn run_compiler(mut cmd: Command, dir: &Path, sources: &[String], ext: &str, progress: crate::Progress) -> Result<()> {
+    let watch: Vec<(PathBuf, u64)> = sources
+        .iter()
+        .map(|s| {
+            let src = dir.join(s);
+            let size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+            (src.with_extension(ext), size)
+        })
+        .collect();
+    let total: u64 = watch.iter().map(|w| w.1).sum();
+    let started = std::time::SystemTime::now();
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Error::Compile(if cfg!(windows) {
+                "no C compiler found: install Visual Studio Build Tools (C++) or LLVM".to_string()
+            } else {
+                "no C compiler found (cc/gcc/clang). SteamOS has none: install gcc inside a \
+                 distrobox container (see docs/steam-deck.md), or build the game on another Linux PC"
+                    .to_string()
+            })
+        } else {
+            e.into()
+        }
+    })?;
+    // Drain the compiler's output on threads so it never blocks on a full pipe.
+    let drain = |r: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out_thread = drain(child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>));
+    let err_thread = drain(child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>));
+    progress("compile", 0, total);
+    let mut linking = false;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let done: u64 = watch
+            .iter()
+            .filter(|(obj, _)| std::fs::metadata(obj).and_then(|m| m.modified()).is_ok_and(|t| t >= started))
+            .map(|w| w.1)
+            .sum();
+        if done >= total && total > 0 {
+            if !linking {
+                progress("compile", total, total);
+                linking = true;
+            }
+            // gcc/clang link in the same run; MSVC's compile-only run just exits.
+            if ext != "obj" {
+                progress("link", 0, 0);
+            }
+        } else {
+            progress("compile", done, total);
+        }
+    };
+    struct Res {
+        status: std::process::ExitStatus,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    }
+    let res = Res {
+        status,
+        stdout: out_thread.join().unwrap_or_default(),
+        stderr: err_thread.join().unwrap_or_default(),
+    };
+    if ext != "obj" {
+        progress("link", 1, 1);
+    }
+    if !res.status.success() {
+        return Err(Error::Compile(format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        )));
+    }
+    Ok(())
+}
+
+/// A command that opens no window: on Windows 11 with Windows Terminal as
+/// the default console, every compiler process otherwise flashed a terminal
+/// window while Homeport prepared a game.
+#[cfg(windows)]
+fn quiet(mut c: Command) -> Command {
+    use std::os::windows::process::CommandExt;
+    c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    c
+}
+
+#[cfg(not(windows))]
+fn quiet(c: Command) -> Command {
+    c
+}
+
+#[cfg(test)]
+mod slow_tests {
+    use super::light_flags;
+
+    #[test]
+    fn lighter_optimisation_flags() {
+        assert_eq!(light_flags(&["/nologo", "/O2", "/c"]).unwrap(), ["/nologo", "/O1", "/c"]);
+        assert_eq!(light_flags(&["-std=c11", "-O3", "-c"]).unwrap(), ["-std=c11", "-O1", "-c"]);
+        assert!(light_flags(&["/O1", "/c"]).is_none());
+        assert!(light_flags(&["-O0"]).is_none());
+    }
+}

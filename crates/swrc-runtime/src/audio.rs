@@ -1,0 +1,466 @@
+//! Audio output: buffers queued by the guest (audout) are played at 48 kHz
+//! stereo through the host's default output device (cpal), or through a
+//! real-time null sink that can record what was played (tests, `--mute`).
+
+use crate::kernel::Event;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const SAMPLE_RATE: u32 = 48_000;
+pub const CHANNELS: u32 = 2;
+
+struct Pending {
+    tag: u64,
+    /// Interleaved stereo i16 samples.
+    samples: Vec<i16>,
+    pos: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sink {
+    /// The default output device (falls back to `Null` if unavailable).
+    Device,
+    /// Consume in real time without playing.
+    Null,
+    /// Like `Null`, and keep every played sample.
+    Capture,
+}
+
+pub struct AudioOut {
+    queue: Mutex<VecDeque<Pending>>,
+    released: Mutex<VecDeque<u64>>,
+    /// Signalled whenever a buffer has finished playing.
+    pub event: Arc<Event>,
+    pub started: AtomicBool,
+    played_frames: AtomicU64,
+    volume_bits: AtomicU64,
+    captured: Mutex<Vec<i16>>,
+    sink: Sink,
+    stop: Arc<AtomicBool>,
+    /// Frames to have queued before playing (again, after running dry), so
+    /// a source that produces in real time (the audio renderer) has a
+    /// cushion against jitter; 0 plays at once.
+    prime: AtomicU64,
+    primed: AtomicBool,
+    prime_waits: AtomicU64,
+}
+
+impl AudioOut {
+    /// Creates the output and starts its consumer thread.
+    pub fn open(sink: Sink) -> Arc<AudioOut> {
+        let out = Arc::new(AudioOut {
+            queue: Mutex::new(VecDeque::new()),
+            released: Mutex::new(VecDeque::new()),
+            event: Arc::new(Event::default()),
+            started: AtomicBool::new(false),
+            played_frames: AtomicU64::new(0),
+            volume_bits: AtomicU64::new(1.0f64.to_bits()),
+            captured: Mutex::new(Vec::new()),
+            sink,
+            stop: Arc::new(AtomicBool::new(false)),
+            prime: AtomicU64::new(0),
+            primed: AtomicBool::new(false),
+            prime_waits: AtomicU64::new(0),
+        });
+        let device_ok = sink == Sink::Device && start_device(out.clone());
+        if !device_ok {
+            start_null(out.clone());
+        }
+        out
+    }
+
+    pub fn append(&self, tag: u64, samples: Vec<i16>) {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(Pending { tag, samples, pos: 0 });
+    }
+    pub fn take_released(&self, max: usize) -> Vec<u64> {
+        let mut r = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        let n = max.min(r.len());
+        r.drain(..n).collect()
+    }
+    /// Buffers released and not yet taken.
+    pub fn released_count(&self) -> usize {
+        self.released.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+    /// Whether buffer `tag` is still the output's: queued, or released and
+    /// not yet taken back (as the console's ContainsAudioOutBuffer).
+    pub fn contains(&self, tag: u64) -> bool {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.tag == tag)
+            || self.released.lock().unwrap_or_else(|e| e.into_inner()).contains(&tag)
+    }
+    /// Stops playing: every queued buffer is released (the title takes them
+    /// back after StopAudioOut, as on the console) and the event signalled.
+    pub fn stop(&self) {
+        self.started.store(false, Ordering::Relaxed);
+        self.flush();
+    }
+    pub fn queued(&self) -> usize {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+    /// Releases every queued buffer without playing it.
+    pub fn flush(&self) -> bool {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let any = !q.is_empty();
+        let mut r = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        r.extend(q.drain(..).map(|p| p.tag));
+        if any {
+            self.event.signal();
+        }
+        any
+    }
+    pub fn played_frames(&self) -> u64 {
+        self.played_frames.load(Ordering::Relaxed)
+    }
+    pub fn set_volume(&self, v: f32) {
+        self.volume_bits.store((v.clamp(0.0, 1.0) as f64).to_bits(), Ordering::Relaxed);
+    }
+    pub fn volume(&self) -> f32 {
+        f64::from_bits(self.volume_bits.load(Ordering::Relaxed)) as f32
+    }
+    /// Waits for `frames` queued frames before playing, and again after
+    /// running dry.
+    pub fn set_prime(&self, frames: u64) {
+        self.prime.store(frames, Ordering::Relaxed);
+    }
+    pub fn captured(&self) -> Vec<i16> {
+        self.captured.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Fills `out` (interleaved stereo at 48 kHz) from the queue; silence when
+    /// stopped or empty. Finished buffers are released.
+    pub fn render(&self, out: &mut [i16]) {
+        out.fill(0);
+        if crate::env_flag!("SWRC_AUDIOLOG") {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed).is_multiple_of(200) {
+                let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                eprintln!(
+                    "audio: render {} frames, started {}, {} queued (front {:?}), {} released waiting",
+                    out.len() / 2,
+                    self.started.load(Ordering::Relaxed),
+                    q.len(),
+                    q.front().map(|p| (p.pos, p.samples.len())),
+                    self.released.lock().unwrap_or_else(|e| e.into_inner()).len()
+                );
+            }
+        }
+        if !self.started.load(Ordering::Relaxed) {
+            return;
+        }
+        let vol = self.volume();
+        let mut written = 0;
+        let mut finished = Vec::new();
+        {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let prime = self.prime.load(Ordering::Relaxed);
+            if prime > 0 && !self.primed.load(Ordering::Relaxed) {
+                let queued: usize = q.iter().map(|p| p.samples.len() - p.pos).sum();
+                // At most ~100 ms of waiting: a source that stops short of
+                // the cushion still gets played.
+                if (queued / CHANNELS as usize) < prime as usize && self.prime_waits.fetch_add(1, Ordering::Relaxed) < 10 {
+                    return;
+                }
+                self.primed.store(true, Ordering::Relaxed);
+                self.prime_waits.store(0, Ordering::Relaxed);
+            }
+            while written < out.len() {
+                let Some(front) = q.front_mut() else { break };
+                let n = (out.len() - written).min(front.samples.len() - front.pos);
+                for (d, s) in out[written..written + n].iter_mut().zip(&front.samples[front.pos..front.pos + n]) {
+                    *d = (*s as f32 * vol) as i16;
+                }
+                front.pos += n;
+                written += n;
+                if front.pos >= front.samples.len() {
+                    finished.push(q.pop_front().map(|p| p.tag).unwrap_or(0));
+                }
+            }
+            if written < out.len() && prime > 0 {
+                self.primed.store(false, Ordering::Relaxed);
+                if crate::env_flag!("SWRC_AUDIOLOG") {
+                    eprintln!("audio: ran dry ({} of {} frames)", written / 2, out.len() / 2);
+                }
+            }
+        }
+        self.played_frames.fetch_add((written / CHANNELS as usize) as u64, Ordering::Relaxed);
+        if self.sink == Sink::Capture {
+            self.captured.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&out[..written]);
+        }
+        if !finished.is_empty() {
+            self.released.lock().unwrap_or_else(|e| e.into_inner()).extend(finished);
+            self.event.signal();
+        }
+    }
+}
+
+impl Drop for AudioOut {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Consumes audio in real time (10 ms periods) without a device.
+fn start_null(out: Arc<AudioOut>) {
+    let stop = out.stop.clone();
+    let weak = Arc::downgrade(&out);
+    drop(out);
+    std::thread::spawn(move || {
+        let period = Duration::from_millis(10);
+        let frames = (SAMPLE_RATE / 100) as usize;
+        let mut buf = vec![0i16; frames * CHANNELS as usize];
+        let mut next = Instant::now();
+        while !stop.load(Ordering::Relaxed) {
+            let Some(out) = weak.upgrade() else { break };
+            out.render(&mut buf);
+            drop(out);
+            next += period;
+            let now = Instant::now();
+            if next > now {
+                std::thread::sleep(next - now);
+            } else {
+                next = now;
+            }
+        }
+    });
+}
+
+struct Resampler {
+    /// Position of the next device frame in source frames, relative to the
+    /// first frame not yet taken (-1..0: `prev`, the last one taken).
+    frac: f64,
+    prev: [i16; 2],
+    step: f64,
+}
+
+impl Resampler {
+    fn new(rate: u32) -> Self {
+        Self {
+            frac: 0.0,
+            prev: [0; 2],
+            step: SAMPLE_RATE as f64 / rate as f64,
+        }
+    }
+
+    /// Source frames needed to fill `frames` device frames, through the frame
+    /// under the last device frame and no further.
+    fn need(&self, frames: usize) -> usize {
+        if frames == 0 {
+            return 0;
+        }
+        let last = self.frac + (frames - 1) as f64 * self.step;
+        (last.floor() as i64 + 1).max(0) as usize
+    }
+
+    fn fill(&mut self, src: &[i16], data: &mut [f32], channels: usize) {
+        let frames = data.len() / channels;
+        let need = self.need(frames);
+        debug_assert_eq!(src.len(), need * CHANNELS as usize);
+
+        let mut pos = self.frac;
+        for frame in data.chunks_exact_mut(channels) {
+            let i = pos.floor() as i64;
+            let stereo = if i >= 0 && (i as usize) < need {
+                [src[i as usize * 2], src[i as usize * 2 + 1]]
+            } else {
+                self.prev
+            };
+            for (channel, sample) in frame.iter_mut().enumerate() {
+                *sample = stereo[channel % 2] as f32 / 32768.0;
+            }
+            pos += self.step;
+        }
+        if need > 0 {
+            self.prev = [src[need * 2 - 2], src[need * 2 - 1]];
+        }
+        self.frac = pos - need as f64;
+    }
+}
+
+/// Plays through the default output device. Returns false if unavailable.
+fn start_device(out: Arc<AudioOut>) -> bool {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let stop = out.stop.clone();
+    let weak = Arc::downgrade(&out);
+    drop(out);
+    // cpal streams are not Send on every platform: keep it on its own thread.
+    std::thread::spawn(move || {
+        let host = cpal::default_host();
+        let Some(device) = host.default_output_device() else {
+            let _ = ready_tx.send(false);
+            return;
+        };
+        let Ok(config) = device.default_output_config() else {
+            let _ = ready_tx.send(false);
+            return;
+        };
+        let rate = config.sample_rate().0;
+        let channels = config.channels() as usize;
+        let mut scratch: Vec<i16> = Vec::new();
+        let mut resampler = Resampler::new(rate);
+        let err = |e| eprintln!("swrc: audio output error: {e}");
+        let stream = device.build_output_stream(
+            &config.config(),
+            move |data: &mut [f32], _| {
+                let frames = data.len() / channels;
+                let need = resampler.need(frames);
+                scratch.resize(need * 2, 0);
+                match weak.upgrade() {
+                    Some(out) => out.render(&mut scratch),
+                    None => scratch.fill(0),
+                }
+                resampler.fill(&scratch, data, channels);
+            },
+            err,
+            None,
+        );
+        let Ok(stream) = stream else {
+            let _ = ready_tx.send(false);
+            return;
+        };
+        if stream.play().is_err() {
+            let _ = ready_tx.send(false);
+            return;
+        }
+        let _ = ready_tx.send(true);
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(stream);
+    });
+    ready_rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_value(frame: usize) -> i16 {
+        frame.min(i16::MAX as usize) as i16
+    }
+
+    fn run_resampler(rate: u32, callback_sizes: &[usize], total_frames: usize) -> (usize, Vec<f32>) {
+        let mut resampler = Resampler::new(rate);
+        let mut taken = 0;
+        let mut output = Vec::with_capacity(total_frames);
+        let mut callback = 0;
+        while output.len() < total_frames {
+            let frames = callback_sizes[callback % callback_sizes.len()].min(total_frames - output.len());
+            callback += 1;
+            let need = resampler.need(frames);
+            let src: Vec<i16> = (taken..taken + need).flat_map(|frame| [sample_value(frame); 2]).collect();
+            taken += need;
+            let start = output.len();
+            output.resize(start + frames, f32::NAN);
+            resampler.fill(&src, &mut output[start..], 1);
+        }
+        (taken, output)
+    }
+
+    fn test_out() -> AudioOut {
+        AudioOut {
+            queue: Mutex::new(VecDeque::new()),
+            released: Mutex::new(VecDeque::new()),
+            event: Arc::new(Event::default()),
+            started: AtomicBool::new(true),
+            played_frames: AtomicU64::new(0),
+            volume_bits: AtomicU64::new(1.0f64.to_bits()),
+            captured: Mutex::new(Vec::new()),
+            sink: Sink::Capture,
+            stop: Arc::new(AtomicBool::new(true)),
+            prime: AtomicU64::new(0),
+            primed: AtomicBool::new(false),
+            prime_waits: AtomicU64::new(0),
+        }
+    }
+
+    #[test]
+    fn primed_output_waits_for_its_cushion_and_again_after_running_dry() {
+        let out = test_out();
+        out.set_prime(2);
+        let mut buf = [9i16; 2];
+        out.append(1, vec![1, 1]);
+        out.render(&mut buf);
+        assert_eq!(buf, [0, 0], "one frame queued, two wanted: silence");
+        out.append(2, vec![2, 2]);
+        out.render(&mut buf);
+        assert_eq!(buf, [1, 1]);
+        out.render(&mut buf);
+        assert_eq!(buf, [2, 2]);
+        out.render(&mut buf);
+        assert_eq!(buf, [0, 0], "dry");
+        out.append(3, vec![3, 3]);
+        out.render(&mut buf);
+        assert_eq!(buf, [0, 0], "waits for the cushion again");
+        for _ in 0..10 {
+            out.render(&mut buf);
+        }
+        assert_eq!(buf, [3, 3], "plays a short tail after waiting long enough");
+    }
+
+    #[test]
+    fn render_plays_buffers_in_order_and_releases_them() {
+        let out = test_out();
+        out.append(1, vec![1, 2, 3, 4]);
+        out.append(2, vec![5, 6]);
+        let mut buf = [0i16; 4];
+        out.render(&mut buf);
+        assert_eq!(buf, [1, 2, 3, 4]);
+        assert_eq!(out.take_released(8), [1]);
+        assert!(out.event.is_signaled());
+        out.render(&mut buf);
+        assert_eq!(buf, [5, 6, 0, 0]);
+        assert_eq!(out.take_released(8), [2]);
+        assert_eq!(out.played_frames(), 3);
+        assert_eq!(out.captured(), [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn stop_hands_queued_buffers_back() {
+        let out = test_out();
+        out.append(7, vec![1, 2]);
+        out.append(8, vec![3, 4]);
+        out.stop();
+        assert!(!out.started.load(Ordering::Relaxed));
+        assert!(out.event.is_signaled());
+        // Released and not yet taken: still "contained", then given back.
+        assert!(out.contains(7) && out.contains(8));
+        assert_eq!(out.take_released(8), [7, 8]);
+        assert!(!out.contains(7));
+    }
+
+    #[test]
+    fn resampler_at_48k_takes_exactly_what_it_plays_and_is_continuous() {
+        let sizes = [441, 480, 512, 1];
+        let device_frames = sizes.iter().sum::<usize>() * 20;
+        let (taken, output) = run_resampler(48_000, &sizes, device_frames);
+        assert_eq!(taken, device_frames);
+        let actual: Vec<i16> = output.iter().map(|sample| (sample * 32768.0) as i16).collect();
+        let expected: Vec<i16> = (0..device_frames).map(sample_value).collect();
+        assert_eq!(actual, expected, "ramp must have no skipped or repeated frames");
+    }
+
+    #[test]
+    fn resampler_rate_conversion_consumes_one_second_without_going_backwards() {
+        let sizes = [441, 480, 512, 1];
+        for rate in [44_100, 96_000] {
+            let (taken, output) = run_resampler(rate, &sizes, rate as usize);
+            assert!(taken.abs_diff(SAMPLE_RATE as usize) <= 1, "{rate} Hz device took {taken} source frames");
+            assert!(output.windows(2).all(|pair| pair[0] <= pair[1]), "{rate} Hz output ramp went backwards");
+        }
+    }
+
+    #[test]
+    fn resampler_fills_mono_and_surround_device_channels() {
+        for channels in [1, 6] {
+            let mut resampler = Resampler::new(48_000);
+            let src = [123, -456];
+            let mut data = vec![f32::NAN; channels];
+            assert_eq!(resampler.need(1), 1);
+            resampler.fill(&src, &mut data, channels);
+            let expected: Vec<f32> = (0..channels).map(|channel| src[channel % 2] as f32 / 32768.0).collect();
+            assert_eq!(data, expected);
+        }
+    }
+}

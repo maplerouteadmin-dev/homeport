@@ -1,0 +1,18 @@
+[package]
+name = "swrc-gui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe.workspace = true
+rfd.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+# Steam library artwork from the game's icon (JPEG in, PNG out).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp"] }
+# Paste in the right-click menu (already part of the window toolkit).
+arboard = { version = "3", default-features = false }
+
+[[bin]]
+name = "swrc-gui"
+path = "src/main.rs"

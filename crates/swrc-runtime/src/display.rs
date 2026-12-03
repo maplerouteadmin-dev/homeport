@@ -1,0 +1,970 @@
+//! Frames queued by the guest: block-linear decoding, 60 Hz pacing, the latest
+//! frame (for tests and screenshots) and an optional host window.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const WIDTH: u32 = 1280;
+pub const HEIGHT: u32 = 720;
+const FRAME_TIME: Duration = Duration::from_nanos(16_666_667);
+
+/// An RGBA8 image, row-major, `width * height * 4` bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl Frame {
+    pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        let o = ((y * self.width + x) * 4) as usize;
+        self.rgba[o..o + 4].try_into().unwrap()
+    }
+
+    /// Writes a 32-bit BMP (no external image crates needed).
+    pub fn write_bmp(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let (w, h) = (self.width, self.height);
+        let data_len = w * h * 4;
+        let mut out = Vec::with_capacity(54 + data_len as usize);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&(54 + data_len).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(w as i32).to_le_bytes());
+        out.extend_from_slice(&(-(h as i32)).to_le_bytes()); // top-down
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&[0u8; 24]);
+        for px in self.rgba.as_chunks::<4>().0 {
+            out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        }
+        std::fs::write(path, out)
+    }
+}
+
+/// Pixel formats a guest buffer can use (Android PIXEL_FORMAT_* values).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgba8888,
+    Rgbx8888,
+    Rgb565,
+    Bgra8888,
+    Other(u32),
+}
+
+impl PixelFormat {
+    pub fn from_android(v: u32) -> Self {
+        match v {
+            1 => PixelFormat::Rgba8888,
+            2 => PixelFormat::Rgbx8888,
+            4 => PixelFormat::Rgb565,
+            5 => PixelFormat::Bgra8888,
+            o => PixelFormat::Other(o),
+        }
+    }
+    pub fn bytes_per_pixel(self) -> u32 {
+        match self {
+            PixelFormat::Rgb565 => 2,
+            _ => 4,
+        }
+    }
+}
+
+/// Description of one guest surface (a configured buffer-queue slot).
+#[derive(Clone, Copy, Debug)]
+pub struct Surface {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub format: PixelFormat,
+    pub block_linear: bool,
+    pub block_height_log2: u32,
+}
+
+impl Surface {
+    /// Bytes the guest buffer spans.
+    pub fn byte_size(&self) -> usize {
+        let bh = 8u32 << self.block_height_log2;
+        let rows = if self.block_linear { self.height.div_ceil(bh) * bh } else { self.height };
+        (self.pitch * rows) as usize
+    }
+}
+
+/// Converts a block-linear (16Bx2 sector order) image to linear rows of `pitch` bytes.
+/// This is the inverse of libnx's `_convertToBlocklinear`.
+pub fn deswizzle(src: &[u8], pitch: u32, height: u32, block_height_log2: u32) -> Vec<u8> {
+    let pitch = pitch as usize;
+    let height = height as usize;
+    let gobs_per_block = 1usize << block_height_log2;
+    let block_px = 8usize << block_height_log2;
+    let width_blocks = pitch / 64;
+    let height_blocks = height.div_ceil(block_px);
+    let mut out = vec![0u8; pitch * height];
+    let mut gob = 0usize;
+    for block_y in 0..height_blocks {
+        for block_x in 0..width_blocks {
+            for gob_y in 0..gobs_per_block {
+                let x = block_x * 64;
+                let y = block_y * block_px + gob_y * 8;
+                let base = gob * 512;
+                gob += 1;
+                if y >= height || base + 512 > src.len() {
+                    continue;
+                }
+                for i in 0..32usize {
+                    let yy = ((i >> 1) & 6) | (i & 1);
+                    let xx = ((i << 3) & 0x10) | ((i << 1) & 0x20);
+                    if y + yy >= height {
+                        continue;
+                    }
+                    let d = (y + yy) * pitch + x + xx;
+                    out[d..d + 16].copy_from_slice(&src[base + i * 16..base + i * 16 + 16]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Builds an RGBA frame from guest surface bytes.
+pub fn decode(surface: &Surface, bytes: &[u8]) -> Frame {
+    let linear = if surface.block_linear {
+        deswizzle(bytes, surface.pitch, surface.height, surface.block_height_log2)
+    } else {
+        bytes.to_vec()
+    };
+    let (w, h) = (surface.width, surface.height);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    let bpp = surface.format.bytes_per_pixel() as usize;
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let s = y * surface.pitch as usize + x * bpp;
+            let d = (y * w as usize + x) * 4;
+            let Some(p) = linear.get(s..s + bpp) else { continue };
+            let px = match surface.format {
+                PixelFormat::Rgba8888 => [p[0], p[1], p[2], p[3]],
+                PixelFormat::Rgbx8888 => [p[0], p[1], p[2], 255],
+                PixelFormat::Bgra8888 => [p[2], p[1], p[0], p[3]],
+                PixelFormat::Rgb565 => {
+                    let v = u16::from_le_bytes([p[0], p[1]]);
+                    let r = ((v >> 11) & 0x1f) as u8;
+                    let g = ((v >> 5) & 0x3f) as u8;
+                    let b = (v & 0x1f) as u8;
+                    [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2), 255]
+                }
+                PixelFormat::Other(_) => [p[0], p[1], p[2], 255],
+            };
+            rgba[d..d + 4].copy_from_slice(&px);
+        }
+    }
+    Frame { width: w, height: h, rgba }
+}
+
+thread_local! {
+    static PACE_UNTIL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sleeps until the frame presented by this thread is due (60 Hz pacing).
+pub fn wait_for_pacing() {
+    if let Some(t) = PACE_UNTIL.with(|p| p.take()) {
+        let now = Instant::now();
+        if t > now {
+            std::thread::sleep(t - now);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Display {
+    pub frames: AtomicU64,
+    last: Mutex<Option<Frame>>,
+    last_present: Mutex<Option<Instant>>,
+    window: Mutex<Option<Sender<Frame>>>,
+    /// Pace presents to 60 Hz (off for tests).
+    pub pace: AtomicBool,
+    /// Vertical blanks per present (the title's present interval; 0 = 1).
+    pub interval: std::sync::atomic::AtomicU32,
+}
+
+impl Display {
+    pub fn new() -> Self {
+        let d = Display::default();
+        // Titles presenting through NVN are paced at their present call
+        // (nvn::cmd::pace); the display paces the others.
+        d.pace.store(std::env::var_os("SWRC_UNPACED").is_none(), Ordering::Relaxed);
+        d
+    }
+
+    /// Records a frame. Pacing to 60 Hz happens in [`wait_for_pacing`], which
+    /// the host calls after releasing the kernel lock.
+    pub fn present(&self, frame: Frame) {
+        if self.pace.load(Ordering::Relaxed) {
+            let mut last = self.last_present.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let blanks = self.interval.load(Ordering::Relaxed).clamp(1, 4);
+            let due = last.map(|t| t + FRAME_TIME * blanks).filter(|d| *d > now).unwrap_or(now);
+            *last = Some(due);
+            PACE_UNTIL.with(|p| p.set(Some(due)));
+        }
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        if let Some(tx) = self.window.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = tx.send(frame.clone());
+        }
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+    }
+
+    pub fn last_frame(&self) -> Option<Frame> {
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Routes future frames to a receiver (the window thread).
+    pub fn subscribe(&self) -> Receiver<Frame> {
+        let (tx, rx) = channel();
+        *self.window.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        rx
+    }
+
+    pub fn unsubscribe(&self) {
+        *self.window.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// A host window showing guest frames. Closing it calls `on_close` once.
+pub struct Window {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// A System to follow from now on (see `rebind`).
+    rebind: Arc<std::sync::Mutex<Option<Arc<crate::services::System>>>>,
+}
+
+impl Window {
+    /// Opens a window for `sys`'s display. Keyboard input drives player 1's
+    /// controller; closing the window asks the program to exit.
+    pub fn open(sys: Arc<crate::services::System>, title: &str) -> Window {
+        let rx = sys.display.subscribe();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let title = title.to_string();
+        let rebind: Arc<std::sync::Mutex<Option<Arc<crate::services::System>>>> = Default::default();
+        let rebind2 = rebind.clone();
+        let thread = std::thread::spawn(move || run_window(&title, rx, stop2, sys, rebind2));
+        Window {
+            stop,
+            thread: Some(thread),
+            rebind,
+        }
+    }
+
+    /// Shows `sys` (its frames, input and exit) from now on: the window
+    /// opened before the game was set up (to choose a save) and setting up
+    /// replaces the System.
+    pub fn rebind(&self, sys: Arc<crate::services::System>) {
+        *self.rebind.lock().unwrap() = Some(sys);
+    }
+    pub fn close(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+use crate::input::PadSample;
+
+/// Maps held keys to a controller sample, by the keyboard bindings.
+pub fn keyboard_state(win: &minifb::Window, kb: &crate::devices::KeyboardSettings) -> PadSample {
+    use crate::devices::KeyAction as A;
+    use crate::input::STICK_MAX;
+    let down = |a: A| kb.key(a).is_some_and(|k| win.is_key_down(k));
+    let buttons = A::ALL.iter().filter_map(|a| a.button().filter(|_| down(*a))).fold(0, |acc, bit| acc | bit);
+    let axis = |neg, pos| match (down(neg), down(pos)) {
+        (true, false) => -STICK_MAX,
+        (false, true) => STICK_MAX,
+        _ => 0,
+    };
+    (
+        buttons,
+        (axis(A::LeftStickLeft, A::LeftStickRight), axis(A::LeftStickDown, A::LeftStickUp)),
+        (axis(A::RightStickLeft, A::RightStickRight), axis(A::RightStickDown, A::RightStickUp)),
+    )
+}
+
+/// Converts a gamepad axis value (-1.0..=1.0) to a hid stick value with a deadzone.
+pub fn stick_axis(v: f32) -> i32 {
+    const DEADZONE: f32 = 0.15;
+    if v.abs() < DEADZONE {
+        return 0;
+    }
+    let scaled = (v.abs() - DEADZONE) / (1.0 - DEADZONE) * v.signum();
+    (scaled.clamp(-1.0, 1.0) * crate::input::STICK_MAX as f32).round() as i32
+}
+
+/// The window's icon (an .ico; Windows), set before the window opens.
+static ICON: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+pub fn set_icon(path: std::path::PathBuf) {
+    *ICON.lock().unwrap() = Some(path);
+}
+
+/// The game's icon on the window and its taskbar button (Windows; minifb's
+/// own set_icon passes a freed path).
+#[cfg(windows)]
+fn apply_icon(win: &minifb::Window) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_LOADFROMFILE, LoadImageW, SendMessageW, WM_SETICON};
+    let Some(p) = ICON.lock().unwrap().clone() else { return };
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    let hwnd = win.get_window_handle() as windows_sys::Win32::Foundation::HWND;
+    for (kind, size) in [(ICON_BIG, 48), (ICON_SMALL, 16)] {
+        let icon = unsafe { LoadImageW(std::ptr::null_mut(), wide.as_ptr(), IMAGE_ICON, size, size, LR_LOADFROMFILE) };
+        if !icon.is_null() {
+            unsafe { SendMessageW(hwnd, WM_SETICON, kind as usize, icon as isize) };
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_icon(_win: &minifb::Window) {}
+
+/// Full screen as a borderless window over the whole monitor (Windows), or
+/// the window manager's full screen (Linux, X11). A Steam Deck's Game
+/// Mode shows games full screen already.
+/// Windows: full screen is a borderless window covering the monitor the
+/// window is on; switching makes a new window (changing the style of
+/// minifb's window left it drawing at its old size).
+#[cfg(windows)]
+mod fullscreen {
+    use windows_sys::Win32::Foundation::{HWND, POINT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    };
+
+    pub struct Saved;
+
+    /// The monitor (x, y, w, h) `win` is on, or the main one.
+    fn monitor(win: Option<&minifb::Window>) -> Option<(isize, isize, usize, usize)> {
+        unsafe {
+            let mon = match win {
+                Some(w) => MonitorFromWindow(w.get_window_handle() as HWND, MONITOR_DEFAULTTONEAREST),
+                None => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+            };
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(mon, &mut mi) == 0 {
+                return None;
+            }
+            let r = mi.rcMonitor;
+            Some((r.left as isize, r.top as isize, (r.right - r.left) as usize, (r.bottom - r.top) as usize))
+        }
+    }
+
+    /// A window for the game: full screen (borderless, the monitor's size
+    /// and place) or a normal one.
+    pub fn make(title: &str, full: bool, near: Option<&minifb::Window>) -> Result<minifb::Window, minifb::Error> {
+        if full && let Some((x, y, w, h)) = monitor(near) {
+            let opts = minifb::WindowOptions {
+                none: true,
+                borderless: true,
+                title: false,
+                resize: false,
+                ..Default::default()
+            };
+            let mut win = minifb::Window::new(title, w, h, opts)?;
+            win.set_position(x, y);
+            return Ok(win);
+        }
+        let opts = minifb::WindowOptions {
+            resize: true,
+            ..Default::default()
+        };
+        minifb::Window::new(title, super::WIDTH as usize, super::HEIGHT as usize, opts)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod fullscreen {
+    use x11_dl::xlib;
+
+    pub struct Saved;
+
+    pub fn make(title: &str, _full: bool, _near: Option<&minifb::Window>) -> Result<minifb::Window, minifb::Error> {
+        let opts = minifb::WindowOptions {
+            resize: true,
+            ..Default::default()
+        };
+        minifb::Window::new(title, super::WIDTH as usize, super::HEIGHT as usize, opts)
+    }
+
+    /// Asks the window manager (EWMH _NET_WM_STATE_FULLSCREEN).
+    pub fn set(win: &minifb::Window, on: bool, saved: &mut Option<Saved>) {
+        if on == saved.is_some() {
+            return;
+        }
+        let Ok(x) = xlib::Xlib::open() else { return };
+        unsafe {
+            let d = (x.XOpenDisplay)(std::ptr::null());
+            if d.is_null() {
+                return;
+            }
+            let state = (x.XInternAtom)(d, c"_NET_WM_STATE".as_ptr(), 0);
+            let full = (x.XInternAtom)(d, c"_NET_WM_STATE_FULLSCREEN".as_ptr(), 0);
+            let mut ev: xlib::XEvent = std::mem::zeroed();
+            ev.client_message.type_ = xlib::ClientMessage;
+            ev.client_message.window = win.get_window_handle() as xlib::Window;
+            ev.client_message.message_type = state;
+            ev.client_message.format = 32;
+            ev.client_message.data.set_long(0, on as i64);
+            ev.client_message.data.set_long(1, full as i64);
+            let root = (x.XDefaultRootWindow)(d);
+            (x.XSendEvent)(d, root, 0, xlib::SubstructureRedirectMask | xlib::SubstructureNotifyMask, &mut ev);
+            (x.XFlush)(d);
+            (x.XCloseDisplay)(d);
+        }
+        *saved = on.then_some(Saved);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod fullscreen {
+    pub struct Saved;
+    pub fn make(title: &str, _full: bool, _near: Option<&minifb::Window>) -> Result<minifb::Window, minifb::Error> {
+        let opts = minifb::WindowOptions {
+            resize: true,
+            ..Default::default()
+        };
+        minifb::Window::new(title, super::WIDTH as usize, super::HEIGHT as usize, opts)
+    }
+    pub fn set(_win: &minifb::Window, _on: bool, _saved: &mut Option<Saved>) {}
+}
+
+/// Where the game's last picture goes when it's closed (the save's picture;
+/// set by the host).
+static EXIT_SHOT: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+pub fn set_exit_shot(path: std::path::PathBuf) {
+    *EXIT_SHOT.lock().unwrap() = Some(path);
+}
+
+/// The window was closed (or Quit game): the game is asked to exit, and
+/// stopped after five seconds if it hasn't (games keep running otherwise,
+/// with their sound); its last picture is kept first.
+fn quit(sys: &Arc<crate::services::System>) {
+    sys.request_exit();
+    let sys = sys.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        if let (Some(path), Some(f)) = (EXIT_SHOT.lock().unwrap().clone(), sys.display.last_frame()) {
+            let _ = f.write_bmp(&path);
+        }
+        eprintln!("swrc: the game didn't exit by itself; stopping it");
+        std::process::exit(0);
+    });
+}
+
+fn run_window(
+    title: &str,
+    rx: Receiver<Frame>,
+    stop: Arc<AtomicBool>,
+    sys: Arc<crate::services::System>,
+    rebind: Arc<std::sync::Mutex<Option<Arc<crate::services::System>>>>,
+) {
+    let (mut rx, mut sys) = (rx, sys);
+    // The settings (full screen or not) before the window.
+    let mut devices = crate::devices::Devices::new(crate::devices::InputSettings::default_path());
+    let mut win = match fullscreen::make(title, crate::graphics::fullscreen(), None) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("swrc: could not open a window: {e}");
+            return;
+        }
+    };
+    apply_icon(&win);
+    let mut full: Option<fullscreen::Saved> = (cfg!(windows) && crate::graphics::fullscreen()).then_some(fullscreen::Saved);
+    // The title shows the figures (Performance > Stats: Title bar).
+    let mut titled = false;
+    // In-game saves seen, and when the last one's picture was taken.
+    let mut saves_seen = crate::saveinfo::saves();
+    let mut last_save_shot: Option<Instant> = None;
+    let mut buf = vec![0u32; (WIDTH * HEIGHT) as usize];
+    let (mut w, mut h) = (WIDTH as usize, HEIGHT as usize);
+    devices.attach(&mut win);
+    // Games can now ask the player for text in this window.
+    crate::swkbd::set_window_open(true);
+    struct Closed;
+    impl Drop for Closed {
+        fn drop(&mut self) {
+            crate::swkbd::set_window_open(false);
+        }
+    }
+    let _closed = Closed;
+    crate::vsync::start();
+    // SWRC_FRAMETIMES: how evenly frames reach the screen.
+    let log_shown = crate::env_flag!("SWRC_FRAMETIMES");
+    // SWRC_REPORT_AFTER=<seconds>: marks a problem by itself that long
+    // after the window opens (testing Report a problem here unattended).
+    let mut marked_until: Option<std::time::Instant> = None;
+    let mut report_after = crate::envs::var("SWRC_REPORT_AFTER")
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|s| std::time::Instant::now() + std::time::Duration::from_secs(s));
+    let mut shown_at: Option<Instant> = None;
+    let mut shown_gaps: Vec<u32> = Vec::new();
+    let mut base = buf.clone();
+    let mut scaled: Vec<u32> = Vec::new();
+    let mut fitted: Vec<u32> = Vec::new();
+    // Performance figures in the title bar.
+    let mut stats = crate::stats::Stats::new();
+    let mut pending: std::collections::VecDeque<Frame> = std::collections::VecDeque::new();
+    let mut next_vb: Option<u64> = None;
+    let mut overlay_was = false;
+    let mut modes_seen = crate::graphics::mode_changes();
+    let mut last_size = (0usize, 0usize);
+    while !stop.load(Ordering::Relaxed) {
+        if let Some(n) = rebind.lock().unwrap().take() {
+            rx = n.display.subscribe();
+            sys = n;
+        }
+        if !win.is_open() || devices.take_quit() {
+            quit(&sys);
+            break;
+        }
+        devices.frame(&mut win, &sys.input);
+        // Docked/handheld changed: wake the game to read its messages.
+        let modes = crate::graphics::mode_changes();
+        if modes != modes_seen {
+            modes_seen = modes;
+            sys.applet_event.signal();
+        }
+        // Right after a refresh: frames are composed on the next one.
+        crate::vsync::wait_next(Duration::from_millis(16));
+        // Frames that arrived, oldest first (at most two waiting: a backlog
+        // is dropped to stay current).
+        while let Ok(f) = rx.try_recv() {
+            stats.frame();
+            pending.push_back(f);
+            if pending.len() > 2 {
+                pending.pop_front();
+            }
+        }
+        // Paced by refreshes: a frame every `per` refreshes, so each stays on
+        // screen equally long however long it took to render (render time
+        // varies by more than a refresh at 144-180 Hz, which showed frames
+        // for 4 refreshes, then 7). Otherwise the newest frame at once.
+        let per = crate::vsync::FRAME_REFRESHES.load(Ordering::Relaxed);
+        let now_vb = crate::vsync::count();
+        let due = match (per, next_vb) {
+            (0, _) | (_, None) => true,
+            (_, Some(v)) => now_vb >= v,
+        };
+        let mut redraw = false;
+        if due && let Some(mut frame) = pending.pop_front() {
+            if per == 0 {
+                while let Some(f) = pending.pop_front() {
+                    frame = f;
+                }
+            }
+            // Behind by more than a frame: restart the cadence from now.
+            next_vb = Some(match next_vb {
+                Some(v) if per != 0 && now_vb < v + per => v + per,
+                _ => now_vb + per.max(1),
+            });
+            {
+                let now = Instant::now();
+                if let Some(t) = shown_at {
+                    let gap = now.duration_since(t).as_micros() as u32;
+                    crate::stats::record_shown(gap);
+                    if log_shown {
+                        shown_gaps.push(gap);
+                    }
+                }
+                shown_at = Some(now);
+                if shown_gaps.len() >= 300 {
+                    shown_gaps.sort_unstable();
+                    let q = |f: f64| shown_gaps[((shown_gaps.len() - 1) as f64 * f) as usize] as f64 / 1000.0;
+                    eprintln!(
+                        "[shown] 300 frames: p5 {:.1} ms, median {:.1}, p95 {:.1}, max {:.1}",
+                        q(0.05),
+                        q(0.5),
+                        q(0.95),
+                        q(1.0)
+                    );
+                    shown_gaps.clear();
+                }
+            }
+            w = frame.width as usize;
+            h = frame.height as usize;
+            base.resize(w * h, 0);
+            for (d, p) in base.iter_mut().zip(frame.rgba.as_chunks::<4>().0) {
+                *d = ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32;
+            }
+            redraw = true;
+        }
+        // The game saved: its picture and time go with the save (written
+        // off this thread; saves a few seconds apart are one save).
+        let saves_now = crate::saveinfo::saves();
+        if saves_now != saves_seen && w > 0 && h > 0 && base.len() == w * h && last_save_shot.is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(5)) {
+            saves_seen = saves_now;
+            last_save_shot = Some(Instant::now());
+            let rgba: Vec<u8> = base.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+            let frame = Frame {
+                width: w as u32,
+                height: h as u32,
+                rgba,
+            };
+            std::thread::spawn(move || crate::saveinfo::record(&frame));
+        } else if saves_now != saves_seen && last_save_shot.is_some_and(|t| t.elapsed() <= Duration::from_secs(5)) {
+            saves_seen = saves_now;
+        }
+        if stats.tick() {
+            // The game's name; the figures are on F1 > Performance
+            // (SWRC_TITLE_STATS=1 puts them in the title too).
+            if crate::graphics::stats_mode() == 1 {
+                win.set_title(&format!("{title}   |   {}", stats.text));
+                titled = true;
+            } else if titled {
+                win.set_title(title);
+                titled = false;
+            }
+            crate::stats::set_summary(&stats.text);
+        }
+        // F9: Report a problem here, without opening the menu.
+        if win.is_key_pressed(minifb::Key::F9, minifb::KeyRepeat::No) {
+            devices.problem_requested = true;
+        }
+        // F11, or F1 > Graphics > Display.
+        if win.is_key_pressed(minifb::Key::F11, minifb::KeyRepeat::No) {
+            devices.toggle_fullscreen();
+        }
+        if crate::graphics::fullscreen() != full.is_some() {
+            let on = crate::graphics::fullscreen();
+            #[cfg(windows)]
+            match fullscreen::make(title, on, Some(&win)) {
+                Ok(mut w) => {
+                    apply_icon(&w);
+                    devices.attach(&mut w);
+                    win = w;
+                    full = on.then_some(fullscreen::Saved);
+                    last_size = (0, 0);
+                }
+                Err(e) => {
+                    eprintln!("swrc: could not switch full screen: {e}");
+                    full = on.then_some(fullscreen::Saved);
+                }
+            }
+            #[cfg(not(windows))]
+            fullscreen::set(&win, on, &mut full);
+        }
+        // Redrawn only when there is something new: scaling 1440p every
+        // refresh (180 a second) took CPU time from the title's threads.
+        let (ww, wh) = win.get_size();
+        if crate::env_flag!("SWRC_SIZELOG") && (ww, wh) != last_size {
+            eprintln!("[window] size {ww}x{wh}, picture {w}x{h}, full screen {}", full.is_some());
+        }
+        let overlay = devices.overlay_open();
+        if !(redraw || overlay || overlay_was || (ww, wh) != last_size) {
+            // Still pumps the window's messages (input, resizing, closing).
+            win.update();
+            continue;
+        }
+        overlay_was = overlay;
+        last_size = (ww, wh);
+        buf.clear();
+        buf.extend_from_slice(&base);
+        // F1 > Debug > Save a screenshot: the game's picture, without the menu.
+        if std::mem::take(&mut devices.screenshot_requested) {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let rgba: Vec<u8> = base.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+            let frame = Frame {
+                width: w as u32,
+                height: h as u32,
+                rgba,
+            };
+            let _ = std::fs::create_dir_all("screenshots");
+            let path = std::path::PathBuf::from(format!("screenshots/swrc_{stamp}.bmp"));
+            devices.debug_note = match frame.write_bmp(&path) {
+                Ok(()) => format!("Saved {}", std::fs::canonicalize(&path).unwrap_or(path).display()),
+                Err(e) => format!("Could not save the screenshot: {e}"),
+            };
+        }
+        // Game > Report a problem here: this moment, kept for Homeport's
+        // Report a problem (the picture without the menu, the figures and
+        // settings, a copy of the save as it is now), and a line in the log
+        // so the report shows where in the run it was.
+        if report_after.is_some_and(|t| std::time::Instant::now() >= t) {
+            report_after = None;
+            devices.problem_requested = true;
+        }
+        if std::mem::take(&mut devices.problem_requested) {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let dir = std::path::PathBuf::from(format!("problem_reports/{stamp}"));
+            let rgba: Vec<u8> = base.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+            let frame = Frame {
+                width: w as u32,
+                height: h as u32,
+                rgba,
+            };
+            let kept = std::fs::create_dir_all(&dir)
+                .and_then(|_| frame.write_bmp(&dir.join("screenshot.bmp")))
+                .and_then(|_| std::fs::write(dir.join("diagnostics.txt"), crate::devices::diagnostics_text(&devices.settings)));
+            let save = crate::services::save_root().map(|s| copy_tree(s, &dir.join("save"), 256 << 20));
+            devices.game_note = match kept {
+                Ok(()) => {
+                    eprintln!(
+                        "[report] problem marked by the player: {} (save copy: {})",
+                        dir.display(),
+                        match save {
+                            Some(Ok(n)) => format!("{n} bytes"),
+                            Some(Err(ref e)) => format!("failed, {e}"),
+                            None => "none".to_string(),
+                        }
+                    );
+                    "Problem marked. Report it from Homeport when you've finished playing.".to_string()
+                }
+                Err(e) => format!("Could not mark the problem: {e}"),
+            };
+            // Said on the picture for a few seconds: play goes on.
+            marked_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+        }
+        if marked_until.is_some_and(|t| std::time::Instant::now() < t) && !devices.overlay_open() {
+            crate::menu_ui::draw_stats(&mut buf, w, h, &devices.game_note);
+        } else {
+            marked_until = None;
+        }
+        // Performance > Stats: On screen.
+        if crate::graphics::stats_mode() == 2 && !devices.overlay_open() {
+            crate::menu_ui::draw_stats(&mut buf, w, h, &stats.text);
+        }
+        devices.draw_overlay(&mut buf, w, h);
+        // Scale to the window ourselves: Windows' own stretch (GDI
+        // StretchDIBits in its default mode) ANDs the pixels it drops, which
+        // put magenta and dark speckle along every brightness edge.
+        if (ww, wh) == (w, h) {
+            crate::graphics::set_shown_size(w, h);
+        }
+        let r = if (ww, wh) != (w, h) && ww > 0 && wh > 0 {
+            let (fx, fy, fw, fh) = if crate::graphics::stretch() {
+                (0, 0, ww, wh)
+            } else {
+                crate::graphics::fit(w, h, ww, wh)
+            };
+            crate::graphics::set_shown_size(fw, fh);
+            if (fw, fh) == (ww, wh) {
+                resample(&buf, w, h, &mut scaled, ww, wh);
+            } else {
+                // Kept in shape: the picture in the middle, black bars.
+                resample(&buf, w, h, &mut fitted, fw, fh);
+                scaled.clear();
+                scaled.resize(ww * wh, 0);
+                for (row, src) in fitted.chunks_exact(fw).enumerate() {
+                    let at = (fy + row) * ww + fx;
+                    scaled[at..at + fw].copy_from_slice(src);
+                }
+            }
+            win.update_with_buffer(&scaled, ww, wh)
+        } else {
+            win.update_with_buffer(&buf, w, h)
+        };
+        if r.is_err() {
+            break;
+        }
+    }
+}
+
+/// Taps for one axis: for each output position, the first source index and
+/// its weights (fixed point, summing to 1 << 14). Shrinking averages the
+/// source pixels under the output pixel's footprint (area filter);
+/// enlarging interpolates linearly.
+fn taps(src: usize, dst: usize) -> Vec<(usize, Vec<u32>)> {
+    let f = src as f32 / dst as f32;
+    (0..dst)
+        .map(|o| {
+            let mut w: Vec<(usize, f32)> = Vec::new();
+            if f > 1.0 {
+                let (a, b) = (o as f32 * f, (o + 1) as f32 * f);
+                let mut i = a.floor() as usize;
+                while (i as f32) < b && i < src {
+                    let cover = (b.min(i as f32 + 1.0) - a.max(i as f32)).max(0.0);
+                    w.push((i, cover));
+                    i += 1;
+                }
+            } else {
+                let c = ((o as f32 + 0.5) * f - 0.5).clamp(0.0, (src - 1) as f32);
+                let i = c as usize;
+                let t = c - i as f32;
+                w.push((i, 1.0 - t));
+                if i + 1 < src {
+                    w.push((i + 1, t));
+                }
+            }
+            let total: f32 = w.iter().map(|x| x.1).sum::<f32>().max(1e-6);
+            let first = w[0].0;
+            let mut q: Vec<u32> = w.iter().map(|x| (x.1 / total * 16384.0).round() as u32).collect();
+            let sum: u32 = q.iter().sum();
+            // Rounding error goes to the largest tap, so flat colours stay exact.
+            let big = (0..q.len()).max_by_key(|&k| q[k]).unwrap();
+            q[big] = (q[big] + 16384).wrapping_sub(sum);
+            (first, q)
+        })
+        .collect()
+}
+
+/// Scales a 0RGB image to `dw` x `dh` (separable area / linear filter).
+fn resample(src: &[u32], sw: usize, sh: usize, dst: &mut Vec<u32>, dw: usize, dh: usize) {
+    dst.resize(dw * dh, 0);
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return;
+    }
+    let (tx, ty) = (taps(sw, dw), taps(sh, dh));
+    // Horizontal pass: sh rows of dw pixels, 3 channels in 8.14 fixed point.
+    let mut mid = vec![[0u32; 3]; dw * sh];
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    let rows = sh.div_ceil(threads);
+    std::thread::scope(|sc| {
+        for (k, chunk) in mid.chunks_mut(rows * dw).enumerate() {
+            let tx = &tx;
+            sc.spawn(move || {
+                for (r, out) in chunk.chunks_mut(dw).enumerate() {
+                    let row = &src[(k * rows + r) * sw..][..sw];
+                    for (o, (first, w)) in out.iter_mut().zip(tx) {
+                        let mut a = [0u32; 3];
+                        for (i, &wt) in w.iter().enumerate() {
+                            let p = row[first + i];
+                            a[0] += (p >> 16 & 0xFF) * wt;
+                            a[1] += (p >> 8 & 0xFF) * wt;
+                            a[2] += (p & 0xFF) * wt;
+                        }
+                        *o = a;
+                    }
+                }
+            });
+        }
+    });
+    // Vertical pass.
+    let rows = dh.div_ceil(threads);
+    std::thread::scope(|sc| {
+        for (k, chunk) in dst.chunks_mut(rows * dw).enumerate() {
+            let (ty, mid) = (&ty, &mid);
+            sc.spawn(move || {
+                for (r, out) in chunk.chunks_mut(dw).enumerate() {
+                    let (first, w) = &ty[k * rows + r];
+                    for (x, o) in out.iter_mut().enumerate() {
+                        let mut a = [0u64; 3];
+                        for (i, &wt) in w.iter().enumerate() {
+                            let m = mid[(first + i) * dw + x];
+                            for c in 0..3 {
+                                a[c] += m[c] as u64 * wt as u64;
+                            }
+                        }
+                        let px = |v: u64| ((v + (1 << 27)) >> 28).min(255) as u32;
+                        *o = px(a[0]) << 16 | px(a[1]) << 8 | px(a[2]);
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Copies a folder (a save: small files) into `to`, at most `limit` bytes;
+/// returns how many were copied.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path, limit: u64) -> std::io::Result<u64> {
+    let mut total = 0;
+    let mut todo = vec![(from.to_path_buf(), to.to_path_buf())];
+    while let Some((src, dst)) = todo.pop() {
+        std::fs::create_dir_all(&dst)?;
+        for e in std::fs::read_dir(&src)? {
+            let e = e?;
+            let (s, d) = (e.path(), dst.join(e.file_name()));
+            if e.file_type()?.is_dir() {
+                todo.push((s, d));
+            } else {
+                total += std::fs::copy(&s, &d)?;
+                if total > limit {
+                    return Err(std::io::Error::other("the save is larger than a report can carry"));
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resample_keeps_flat_colours() {
+        let src = vec![0x00_80_7F_81u32; 1920 * 1080];
+        let mut dst = Vec::new();
+        resample(&src, 1920, 1080, &mut dst, 1264, 704);
+        assert!(dst.iter().all(|&p| p == 0x00_80_7F_81));
+    }
+
+    /// Mirror of libnx's _convertToBlocklinear, to check our inverse against.
+    fn swizzle(lin: &[u8], pitch: usize, height: usize, bhl2: u32) -> Vec<u8> {
+        let block_px = 8usize << bhl2;
+        let hb = height.div_ceil(block_px);
+        let mut out = vec![0u8; pitch * hb * block_px];
+        let mut o = 0;
+        for by in 0..hb {
+            for bx in 0..pitch / 64 {
+                for gy in 0..(1usize << bhl2) {
+                    let (x, y) = (bx * 64, by * block_px + gy * 8);
+                    if y < height {
+                        for i in 0..32usize {
+                            let yy = ((i >> 1) & 6) | (i & 1);
+                            let xx = ((i << 3) & 0x10) | ((i << 1) & 0x20);
+                            let s = (y + yy) * pitch + x + xx;
+                            if y + yy < height {
+                                out[o + i * 16..o + i * 16 + 16].copy_from_slice(&lin[s..s + 16]);
+                            }
+                        }
+                    }
+                    o += 512;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn deswizzle_inverts_libnx_swizzle() {
+        let (pitch, height) = (256usize, 200usize);
+        let lin: Vec<u8> = (0..pitch * height).map(|i| (i * 7 + i / 251) as u8).collect();
+        let sw = swizzle(&lin, pitch, height, 4);
+        assert_eq!(deswizzle(&sw, pitch as u32, height as u32, 4), lin);
+    }
+
+    #[test]
+    fn stick_deadzone_and_range() {
+        assert_eq!(stick_axis(0.1), 0);
+        assert_eq!(stick_axis(-0.14), 0);
+        assert_eq!(stick_axis(1.0), crate::input::STICK_MAX);
+        assert_eq!(stick_axis(-1.0), -crate::input::STICK_MAX);
+        let half = stick_axis(0.575);
+        assert!((half - crate::input::STICK_MAX / 2).abs() <= 1, "{half}");
+    }
+
+    #[test]
+    fn decode_formats() {
+        let s = Surface {
+            width: 2,
+            height: 1,
+            pitch: 8,
+            format: PixelFormat::Bgra8888,
+            block_linear: false,
+            block_height_log2: 0,
+        };
+        let f = decode(&s, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(f.pixel(0, 0), [3, 2, 1, 4]);
+        assert_eq!(f.pixel(1, 0), [7, 6, 5, 8]);
+    }
+}
