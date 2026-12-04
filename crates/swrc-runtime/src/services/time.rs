@@ -53,6 +53,10 @@ impl Clock {
     }
     fn with_zone(zone: Zone) -> Self {
         let epoch = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        // SWRC_DAYS=n: the game's clock runs n days ahead (or behind) of the
+        // PC's (testing seasons; a game may react to the jump as to a
+        // console's clock being changed).
+        let epoch = epoch + crate::envs::var("SWRC_DAYS").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) * 86400;
         Clock {
             epoch,
             start: Instant::now(),
@@ -102,6 +106,16 @@ impl Clock {
         put(0x38, &self.context());
         put(0x80, &self.context());
         put(0xC8, &[0u8]);
+        // ContinuousAdjustmentTimePoint (firmware 15+, as Ryujinx writes
+        // it): clock offset (ns of the tick it was taken at: 0, the steady
+        // clock's start), multiplier 1, divisor shift 0, then a
+        // SystemClockContext { offset 0, steady time point 0 + source id }.
+        // Newer SDKs (Animal Crossing 3.0.x) take the time from here; left
+        // zero, every date read as 1970 ("set a date between 2000 and 2060").
+        let mut adj = vec![0u8; 0x38];
+        adj[0x08..0x10].copy_from_slice(&1i64.to_le_bytes());
+        adj[0x20..0x38].copy_from_slice(&self.time_point(0));
+        put(0xD0, &adj);
         m
     }
 }
@@ -388,6 +402,10 @@ impl Service for TimeZone {
             }
             // ToCalendarTime(time, rule) / ToCalendarTimeWithMyRule(time)
             100 => {
+                // SWRC_TIMELOG=1: the times games turn into dates.
+                if crate::env_flag!("SWRC_TIMELOG") {
+                    ctx.log.push(format!("[time] ToCalendarTime({})", req.arg_u64(0) as i64));
+                }
                 let rule = self.rule_in(ctx, req, 0);
                 Reply::ok().with_data(&calendar_in(&rule, req.arg_u64(0) as i64))
             }

@@ -773,7 +773,12 @@ impl Image {
             layer.min(self.surface.layer_count().saturating_sub(1)),
             level.min(self.levels.saturating_sub(1)),
         );
-        if (layer, level) == (0, 0) {
+        // A 3D image's own view is 3D, which can't be a render target: its
+        // slices (slice 0 too) render through 2D views (the image is 2D
+        // array compatible). Animal Crossing builds its 8x8x8 colour grading
+        // cube in one pass with a slice per target; with slice 0 bound as the
+        // 3D view the cube stayed black, and so did the airport's picture.
+        if (layer, level) == (0, 0) && self.kind != Kind::Tex3D {
             return self.view;
         }
         if let Some((_, v)) = self.attach_views.iter().find(|(k, _)| *k == (layer, level)) {

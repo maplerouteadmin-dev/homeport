@@ -218,7 +218,9 @@ pub fn proc_address(hle: &mut Hle, name: &str) -> u64 {
     hle.host_fn(&format!("nvn:{name}"), || {
         // SWRC_NVNCALLS=1: every NVN call with its first four arguments and
         // the caller (finding which call a title's start-up trips on).
+        // SWRC_NVNCALLS=<text>: only calls whose name contains it.
         if crate::env_flag!("SWRC_NVNCALLS")
+            && crate::envs::var("SWRC_NVNCALLS").is_none_or(|f| f == "1" || name.contains(f))
             && let Some(inner) = implemented(name)
         {
             let name = name.to_string();

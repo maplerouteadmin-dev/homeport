@@ -124,13 +124,24 @@ static class SwrcXlate
             if (_job["attr"] is JsonObject a) foreach (var kv in a) attr[int.Parse(kv.Key)] = Attr((string)kv.Value);
             if (_job["fout"] is JsonObject f) foreach (var kv in f) fout[int.Parse(kv.Key)] = Attr((string)kv.Value);
             bool earlyZ = _job["early_fragment_tests"] is JsonValue ez && ez.TryGetValue<bool>(out bool eb) && eb;
+            // The alpha test, done in the shader as on Maxwell: [NVN AlphaFunc (1 never .. 8 always), reference].
+            AlphaTestOp alphaOp = AlphaTestOp.Always;
+            float alphaRef = 0f;
+            if (_job["alpha_test"] is JsonArray at && at.Count == 2)
+            {
+                alphaOp = (AlphaTestOp)(int)at[0];
+                alphaRef = (float)at[1];
+            }
             // VK_EXT_depth_clip_control handles NVN's [-1, 1] depth, so the shader is never rewritten for it.
             return new GpuGraphicsState(earlyZ, InputTopology.Triangles, false, TessPatchType.Triangles, TessSpacing.EqualSpacing,
-                false, false, false, false, false, 1f, AlphaTestOp.Always, 0f, attr, false, fout, false,
+                false, false, false, false, false, 1f, alphaOp, alphaRef, attr, false, fout, false,
                 false /* no Y flip */, true /* origin upper-left */, false);
         }
 
         public bool QueryHostSupportsDepthClipControl() => true;
+        // Render targets whose format is an unsigned float: "uflt": [rt, ...].
+        public bool QueryFlushUnsignedFloatOutput(int rtIndex) =>
+            _job["uflt"] is JsonArray u && u.Any(n => (int)n == rtIndex);
         // Vulkan needs constant texture offsets; non-constant ones are emulated.
         public bool QueryHostSupportsNonConstantTextureOffset() => false;
         public bool QueryHostSupportsShaderFloat64() => _job["softfloat64"] is not JsonValue v || !(v.TryGetValue<bool>(out bool b) && b);

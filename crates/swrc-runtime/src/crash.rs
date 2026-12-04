@@ -452,6 +452,26 @@ pub fn backtrace_text() -> String {
         .join(" <- ")
 }
 
+/// Every guest thread's return addresses with names, one thread a line: what
+/// each was doing when the game stalled (the threads are blocked, so their
+/// saved registers hold still). Windows keeps the thread list.
+pub fn all_backtraces_text() -> String {
+    let Some(info) = INFO.get() else { return String::new() };
+    let threads = THREADS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut out = String::new();
+    for (i, (_, cpu)) in threads.iter().enumerate().filter(|(_, (_, c))| *c != 0) {
+        let trace: Vec<String> = backtrace_of(*cpu as *const crate::cpu::Cpu, info.mem_base)
+            .iter()
+            .map(|a| format!("0x{a:x}{}", symbol(&info.map, *a)))
+            .collect();
+        out += &format!("  thread {i}: {}\n", trace.join(" <- "));
+    }
+    if out.is_empty() {
+        out = "  (no guest thread list on this system)\n".into();
+    }
+    out
+}
+
 /// Return addresses from the guest frame-pointer chain of the current
 /// thread, reading guest memory directly (stack addresses only).
 fn guest_backtrace(mem_base: usize) -> Vec<u64> {
@@ -469,8 +489,23 @@ fn backtrace_of(cpu: *const crate::cpu::Cpu, mem_base: usize) -> Vec<u64> {
         if !stack.contains(&fp) || !fp.is_multiple_of(8) {
             break;
         }
-        let read = |a: u64| unsafe { std::ptr::read_unaligned((mem_base + a as usize) as *const u64) };
-        let (next, ret) = (read(fp), read(fp + 8));
+        // Read so that an unmapped page gives up instead of faulting (stack
+        // dumps read other threads' stacks while they run).
+        let read = |a: u64| -> Option<u64> {
+            let at = mem_base + a as usize;
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+                use windows_sys::Win32::System::Threading::GetCurrentProcess;
+                let mut v = 0u64;
+                let mut got = 0usize;
+                let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, &mut v as *mut u64 as *mut _, 8, &mut got) };
+                (ok != 0 && got == 8).then_some(v)
+            }
+            #[cfg(not(windows))]
+            Some(unsafe { std::ptr::read_unaligned(at as *const u64) })
+        };
+        let (Some(next), Some(ret)) = (read(fp), read(fp + 8)) else { break };
         if ret == 0 {
             break;
         }

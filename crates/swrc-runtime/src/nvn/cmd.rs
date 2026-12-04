@@ -920,6 +920,12 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
     static OPPROF: OnceLock<bool> = OnceLock::new();
     let prof = *OPPROF.get_or_init(|| crate::env_flag!("SWRC_OPPROF"));
     for op in ops {
+        // Regions read back for guest memory land before anything that
+        // could look at it (a run of such copies waits for the GPU once).
+        if READS_PENDING.load(std::sync::atomic::Ordering::Relaxed) && !matches!(op.kind, K::CopyTextureToBuffer | K::SetCopyRowStride | K::SetCopyImageStride)
+        {
+            flush_reads(c);
+        }
         if oplog.is_some_and(|n| PRESENTS.load(std::sync::atomic::Ordering::Relaxed) >= n) {
             eprintln!("[op] f{} {} {:x?}", PRESENTS.load(std::sync::atomic::Ordering::Relaxed), op.name, &op.x[1..6]);
         }
@@ -969,6 +975,20 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     }
                 }
                 let subs: Vec<(u32, u32)> = (0..=n).map(sub).collect();
+                // SWRC_RTLOG=1: each render target set (address, size, levels, view layer/level, raw view words).
+                if crate::env_flag!("SWRC_RTLOG") {
+                    for (i, t) in colors.iter().enumerate() {
+                        if let Some(t) = t {
+                            let v = op.data.get(i * ENTRY + TEXTURE_CAPTURE..(i + 1) * ENTRY).unwrap_or(&[]);
+                            let words: Vec<String> = v.chunks(4).take(8).map(|b| format!("{:x}", u32::from_le_bytes(b.try_into().unwrap_or([0; 4])))).collect();
+                            eprintln!(
+                                "[rt] {i}: {:x} {}x{}x{} levels {} fmt {:x} sub {:?} view [{}] (frame {})",
+                                t.addr, t.width, t.height, t.depth, t.levels, t.format, subs[i], words.join(" "),
+                                PRESENTS.load(std::sync::atomic::Ordering::Relaxed)
+                            );
+                        }
+                    }
+                }
                 {
                     let mut s = state().lock().unwrap();
                     s.colors = colors.clone();
@@ -1173,11 +1193,19 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                         op.name, t.addr, t.format, t.width, t.height, t.target, r
                     ));
                 }
-                // On the GPU, straight between the image and guest memory.
+                // On the GPU, straight between the image and guest memory, or
+                // (memory not imported) through a buffer of the region's size
+                // written to guest memory before the next other op.
                 if let Some(mut g) = gpu() {
-                    let done = g
-                        .image(&c.k.mem, t.surface())
-                        .and_then(|k| g.copy_guest(&c.k.mem, k, r, buffer, row_stride, !to_buffer));
+                    let done = g.image(&c.k.mem, t.surface()).and_then(|k| {
+                        let direct = g.copy_guest(&c.k.mem, k, r, buffer, row_stride, !to_buffer)?;
+                        if !direct && to_buffer {
+                            let read = g.read_region(k, r, buffer, row_stride)?;
+                            READS_PENDING.store(g.reads_pending(), std::sync::atomic::Ordering::Relaxed);
+                            return Ok(read);
+                        }
+                        Ok(direct)
+                    });
                     match done {
                         Ok(true) => continue,
                         Ok(false) => {}
@@ -1237,6 +1265,24 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                 }
             }
         }
+    }
+    if READS_PENDING.load(std::sync::atomic::Ordering::Relaxed) {
+        flush_reads(c);
+    }
+}
+
+/// Set while `read_region` copies wait for `flush_reads`.
+static READS_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Writes the regions read back from images into guest memory.
+fn flush_reads(c: &mut Exec) {
+    READS_PENDING.store(false, std::sync::atomic::Ordering::Relaxed);
+    let r = match gpu() {
+        Some(mut g) => g.flush_reads(&mut c.k.mem),
+        None => Ok(()),
+    };
+    if let Err(e) = r {
+        gpu_error(c, "texture/buffer copy", e);
     }
 }
 
@@ -1980,6 +2026,24 @@ fn present(c: &mut Exec, window: u64, index: u32) {
                 });
                 return;
             }
+            if crate::graphics::fxaa() {
+                match g.read_rows_fxaa(t.addr, tag) {
+                    Ok(Some(rb)) => {
+                        // FXAA's output is RGBA8, whatever the window
+                        // texture's format.
+                        PENDING.lock().unwrap().push_back(PendingFrame {
+                            n,
+                            target: Target { format: 0x25, ..t },
+                            readback: rb,
+                            system: c.k.system.clone(),
+                            crop,
+                        });
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(e) => gpu_error(c, "FXAA present", e),
+                }
+            }
             match g.read_rows_async(t.addr, tag) {
                 Ok(Some(rb)) => {
                     PENDING.lock().unwrap().push_back(PendingFrame {
@@ -2166,24 +2230,29 @@ fn show(c: &mut Exec, n: u64, frame: crate::display::Frame) {
 fn show_on(system: &crate::services::System, n: u64, frame: crate::display::Frame) {
     crate::calltrace::frame(n);
     crate::input::note_presented(n);
-    if let Some(buttons) = crate::input::scripted(n) {
+    if let Some(held) = crate::input::scripted(n) {
         // Directions also push the left stick (games move with the stick).
         use crate::input::{STICK_MAX, button as b};
-        let x = if buttons & b::STICK_L_RIGHT != 0 {
-            STICK_MAX
-        } else if buttons & b::STICK_L_LEFT != 0 {
-            -STICK_MAX
-        } else {
-            0
+        let stick = |buttons: u64| {
+            let x = if buttons & b::STICK_L_RIGHT != 0 {
+                STICK_MAX
+            } else if buttons & b::STICK_L_LEFT != 0 {
+                -STICK_MAX
+            } else {
+                0
+            };
+            let y = if buttons & b::STICK_L_UP != 0 {
+                STICK_MAX
+            } else if buttons & b::STICK_L_DOWN != 0 {
+                -STICK_MAX
+            } else {
+                0
+            };
+            (x, y)
         };
-        let y = if buttons & b::STICK_L_UP != 0 {
-            STICK_MAX
-        } else if buttons & b::STICK_L_DOWN != 0 {
-            -STICK_MAX
-        } else {
-            0
-        };
-        system.input.set(buttons, (x, y), (0, 0));
+        for (p, buttons) in held.iter().enumerate().take(crate::input::scripted_players()) {
+            system.input.set_player(p, Some((*buttons, stick(*buttons), (0, 0))));
+        }
     }
     // Live scripted runs keep the newest frame in live.bmp (every 15th).
     if crate::env_flag!("SWRC_PRESS_LIVE") && n.is_multiple_of(15) {

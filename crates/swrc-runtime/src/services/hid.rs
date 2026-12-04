@@ -2,6 +2,7 @@
 //! controller samples into it (see `input.rs`).
 
 use super::{Ctx, Reply, Service, System, unknown};
+use crate::input;
 use crate::ipc::Request;
 use crate::kernel::{Event, Object, SharedMemory};
 use std::sync::Arc;
@@ -10,17 +11,11 @@ pub const SHMEM_SIZE: u64 = 0x40000;
 
 pub struct Hid {
     sys: Arc<System>,
-    style_set: u32,
-    hold_type: u64,
 }
 
 impl Hid {
     pub fn new(sys: Arc<System>) -> Self {
-        Hid {
-            sys,
-            style_set: 0,
-            hold_type: 0,
-        }
+        Hid { sys }
     }
 }
 
@@ -29,31 +24,99 @@ impl Service for Hid {
         "hid"
     }
     fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        if crate::env_flag!("SWRC_HIDLOG") {
+            eprintln!("[hid] cmd {} args {:02x?}", req.cmd, &req.args[..req.args.len().min(24)]);
+        }
         match req.cmd {
             // CreateAppletResource(aruid, pid)
             0 => Reply::ok().move_service(Box::new(AppletResource { sys: self.sys.clone() })),
             // Activate*/Start*/Stop*/Set* commands that only change state.
             1 | 11 | 21 | 31 | 32 | 40 | 51 | 55 | 66 | 67 | 68 | 69 | 70 | 71 | 72 | 73 | 74 | 75 | 76 | 77 | 78 | 79 | 80 | 81 | 83 | 84 | 85 | 86 | 87
-            | 91 | 102 | 103 | 104 | 107 | 108 | 109 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 132 | 133 | 134 | 136 | 201 | 206 | 208
-            | 209 | 210 | 212 | 1000 => Reply::ok(),
-            // SetSupportedNpadStyleSet / GetSupportedNpadStyleSet
-            100 => {
-                self.style_set = req.arg_u32(0);
+            | 91 | 103 | 104 | 109 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 131 | 132 | 134 | 136 | 201 | 206 | 208 | 209 | 210 | 212 | 1000 => {
                 Reply::ok()
             }
-            101 => Reply::ok().u32(self.style_set),
-            // AcquireNpadStyleSetUpdateEventHandle
+            // SetSupportedNpadStyleSet / GetSupportedNpadStyleSet
+            // (the writer in input.rs presents each player in a style the
+            // game supports)
+            100 => {
+                let styles = req.arg_u32(0);
+                eprintln!("[hid] supported npad styles {styles:#x}");
+                input::npad_config().style_set = Some(styles);
+                Reply::ok()
+            }
+            101 => Reply::ok().u32(input::npad_config().style_set.unwrap_or(0)),
+            // SetSupportedNpadIdType(buffer of u32 ids)
+            102 => {
+                let ids: Vec<u32> = req
+                    .in_buffer(0)
+                    .and_then(|b| ctx.mem.read_vec(b.addr, (b.size as usize).min(0x40)).ok())
+                    .map(|v| v.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect())
+                    .unwrap_or_default();
+                eprintln!("[hid] supported npad ids {ids:x?}");
+                input::npad_config().ids = Some(ids);
+                Reply::ok()
+            }
+            // AcquireNpadStyleSetUpdateEventHandle(u32 id, aruid, u64): the
+            // entry's event, signalled now if the controller is already
+            // there (as a console does).
             106 => {
+                let cfg = input::npad_config();
+                let ev = match input::npad_entry(req.arg_u32(0)) {
+                    Some(i) => {
+                        if cfg.connected[i] {
+                            cfg.events[i].signal();
+                        }
+                        cfg.events[i].clone()
+                    }
+                    None => Arc::new(Event::default()),
+                };
                 let mut r = Reply::ok();
-                r.copy.push(Object::Event(Arc::new(Event::default())));
+                r.copy.push(Object::Event(ev));
                 r
             }
-            // SetNpadJoyHoldType / GetNpadJoyHoldType
-            120 => {
-                self.hold_type = req.arg_u64(0);
+            // SetNpadJoyAssignmentModeSingleWithDestination(id, device) ->
+            // (bool assigned elsewhere, u32 id): never split here.
+            133 => Reply::ok().u32(0).u32(req.arg_u32(0)),
+            // DisconnectNpad(u32 id, aruid): the controller goes away until
+            // it presses L and R (party play's "press L and R" asks the
+            // joining player to do just that).
+            107 => {
+                let id = req.arg_u32(0);
+                eprintln!("[hid] the game disconnects npad {id:#x}");
+                if let Some(i) = input::npad_entry(id).filter(|i| *i < input::MAX_PLAYERS) {
+                    input::npad_config().dropped[i] = true;
+                }
                 Reply::ok()
             }
-            121 => Reply::ok().u64(self.hold_type),
+            // SwapNpadAssignment(u32 id, u32 id, aruid): the two controllers
+            // change places.
+            130 => {
+                let (a, b) = (req.arg_u32(0), req.arg_u32(4));
+                eprintln!("[hid] the game swaps the controllers of npads {a:#x} and {b:#x}");
+                if let (Some(a), Some(b)) = (input::npad_entry(a), input::npad_entry(b))
+                    && a < input::MAX_PLAYERS
+                    && b < input::MAX_PLAYERS
+                {
+                    let mut cfg = input::npad_config();
+                    for e in cfg.entry_of.iter_mut() {
+                        if *e == a {
+                            *e = b;
+                        } else if *e == b {
+                            *e = a;
+                        }
+                    }
+                }
+                Reply::ok()
+            }
+            // GetPlayerLedPattern(u32 id) -> u64
+            108 => Reply::ok().u64(input::led_pattern(req.arg_u32(0))),
+            // SetNpadJoyHoldType / GetNpadJoyHoldType
+            // (aruid first, then the hold type: 0 vertical, 1 horizontal)
+            120 => {
+                input::npad_config().hold_type = req.arg_u64(8);
+                Reply::ok()
+            }
+            121 => Reply::ok().u64(input::npad_config().hold_type),
             // IsSixAxisSensorAtRest / IsSixAxisSensorFusionEnabled -> bool
             82 | 65 => Reply::ok().u32(1),
             // GetVibrationDeviceInfo -> {u32 type, u32 position}

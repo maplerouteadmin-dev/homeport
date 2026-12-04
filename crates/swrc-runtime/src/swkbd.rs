@@ -46,7 +46,13 @@ pub fn set_window_open(open: bool) {
     WINDOW.store(open, Ordering::SeqCst);
     if !open {
         answer(None);
+        crate::party::answer(None);
     }
+}
+
+/// Whether a game window is open to ask the player in.
+pub fn window_open() -> bool {
+    WINDOW.load(Ordering::SeqCst)
 }
 
 /// Asks the player; `reply` gets the text, or None if they cancel. Without

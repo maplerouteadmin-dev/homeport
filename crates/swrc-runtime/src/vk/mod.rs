@@ -11,6 +11,7 @@ pub mod backend;
 pub mod draw;
 pub mod dump;
 pub mod fsr;
+pub mod fxaa;
 pub mod gpuprof;
 pub mod pipeline;
 pub mod shader;

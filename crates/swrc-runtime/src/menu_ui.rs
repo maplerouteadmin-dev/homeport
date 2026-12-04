@@ -332,9 +332,85 @@ pub fn draw_hint(buf: &mut [u32], w: usize, h: usize, controller: bool, fade: f3
     text_at(&mut c, f, x + 6.0 * s, cy - size * 0.62, size, tail, TEXT);
 }
 
+/// "Connect controllers" (the game asks for players, party play): a box per
+/// player, filled in the order controllers joined.
+pub fn draw_join(buf: &mut [u32], w: usize, h: usize, min: u8, max: u8, names: &[String]) {
+    let mut c = Canvas { buf, w, h };
+    rect(&mut c, 0.0, 0.0, w as f32, h as f32, 0x000000, 0.55, 0.0);
+    let s = (h as f32 / 720.0).clamp(0.75, 2.2);
+    let f = font();
+    let (bw, row) = (640.0 * s, 46.0 * s);
+    let bh = 150.0 * s + row * max as f32;
+    let (bx, by) = ((w as f32 - bw) / 2.0, (h as f32 - bh) / 2.0);
+    rect(&mut c, bx, by, bw, bh, PANEL, 0.96, 14.0 * s);
+    let x = bx + 32.0 * s;
+    text_at(&mut c, f, x, by + 22.0 * s, 26.0 * s, "Connect controllers", TEXT);
+    let players = if min == max { format!("{max}") } else { format!("{min}-{max}") };
+    let sub = format!("Press a button on each controller to join ({players} players). The keyboard counts as one.");
+    text_at(&mut c, f, x, by + 60.0 * s, 15.0 * s, &sub, MUTED);
+    for i in 0..max as usize {
+        let y = by + 96.0 * s + row * i as f32;
+        let joined = names.get(i);
+        rect(
+            &mut c,
+            x,
+            y,
+            bw - 64.0 * s,
+            row - 8.0 * s,
+            if joined.is_some() { ROW_ON } else { SIDE },
+            1.0,
+            6.0 * s,
+        );
+        let label = format!("Player {}", i + 1);
+        text_at(
+            &mut c,
+            f,
+            x + 14.0 * s,
+            y + 8.0 * s,
+            18.0 * s,
+            &label,
+            if joined.is_some() { CYAN } else { MUTED },
+        );
+        let who = joined.map(String::as_str).unwrap_or("press a button...");
+        text_at(
+            &mut c,
+            f,
+            x + 150.0 * s,
+            y + 8.0 * s,
+            18.0 * s,
+            who,
+            if joined.is_some() { TEXT } else { LINE + 0x404040 },
+        );
+    }
+    let foot = if names.len() >= min as usize && !names.is_empty() {
+        "Player 1: A or Enter to start, B or Esc to cancel"
+    } else {
+        "Player 1: B or Esc to cancel"
+    };
+    text_at(&mut c, f, x, by + bh - 40.0 * s, 15.0 * s, foot, MUTED);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SWRC_JOIN_PREVIEW=out.bmp cargo test -p swrc-runtime --lib menu_ui::tests::join_preview -- --ignored
+    #[test]
+    #[ignore]
+    fn join_preview() {
+        let (w, h) = (1280usize, 720usize);
+        let mut buf = vec![0x3060a0u32; w * h];
+        draw_join(&mut buf, w, h, 2, 4, &["Keyboard".into(), "Xbox Wireless Controller".into()]);
+        let rgba: Vec<u8> = buf.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+        let out = std::env::var("SWRC_JOIN_PREVIEW").unwrap_or_else(|_| "join_preview.bmp".into());
+        crate::display::Frame {
+            width: w as u32,
+            height: h as u32,
+            rgba,
+        }
+        .write_bmp(std::path::Path::new(&out))
+        .unwrap();
+    }
 
     #[test]
     fn pages_become_rows() {

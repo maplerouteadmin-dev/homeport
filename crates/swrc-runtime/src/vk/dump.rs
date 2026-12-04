@@ -81,37 +81,47 @@ impl Backend {
             // (Animal Crossing crashed after a dump).
             let Ok(Some(guest)) = self.read_back(mem, k) else { continue };
             let Some(img) = self.get(k) else { continue };
-            let (s, bpp) = (img.surface, img.bpp);
-            let rows = s.unpack(bpp, &guest);
-            let mut rgba = Vec::with_capacity((s.width * s.height * 4) as usize);
-            let mut ok = true;
-            for px in rows.chunks_exact(bpp as usize) {
-                match texel(s.format, px) {
-                    Some(c) => rgba.extend(c.map(|v| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8).iter().take(3).chain([&255u8])),
-                    None => {
-                        ok = false;
-                        break;
+            let (s0, bpp) = (img.surface, img.bpp);
+            // Every mip level (SWRC_DUMP_MIPS=1), else level 0.
+            let levels = if crate::env_flag!("SWRC_DUMP_MIPS") { s0.levels.max(1) } else { 1 };
+            for level in 0..levels {
+                let s = s0.level(0, level);
+                let Some(lv_guest) = guest.get((s.addr - s0.addr) as usize..) else { continue };
+                let rows = s.unpack(bpp, lv_guest);
+                let mut rgba = Vec::with_capacity((s.width * s.height * 4) as usize);
+                let mut ok = true;
+                for px in rows.chunks_exact(bpp as usize) {
+                    match texel(s.format, px) {
+                        Some(c) => rgba.extend(c.map(|v| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8).iter().take(3).chain([&255u8])),
+                        None => {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
-            }
-            if !ok {
-                continue;
-            }
-            // Lower-left origin (NVN's default): row 0 is the bottom; dump
-            // the image the right way up.
-            let rgba = if crate::nvn::origin_upper_left() {
-                rgba
-            } else {
-                rgba.chunks_exact(s.width as usize * 4).rev().flatten().copied().collect()
-            };
-            let f = Frame {
-                width: s.width,
-                height: s.height,
-                rgba,
-            };
-            let name = format!("{:x}_{}x{}_f{:x}.bmp", s.addr, s.width, s.height, s.format);
-            if f.write_bmp(&dir.join(name)).is_ok() {
-                n += 1;
+                if !ok {
+                    continue;
+                }
+                // Lower-left origin (NVN's default): row 0 is the bottom; dump
+                // the image the right way up.
+                let rgba = if crate::nvn::origin_upper_left() {
+                    rgba
+                } else {
+                    rgba.chunks_exact(s.width as usize * 4).rev().flatten().copied().collect()
+                };
+                let f = Frame {
+                    width: s.width,
+                    height: s.height,
+                    rgba,
+                };
+                let name = if level == 0 {
+                    format!("{:x}_{}x{}_f{:x}.bmp", s0.addr, s.width, s.height, s.format)
+                } else {
+                    format!("{:x}_{}x{}_f{:x}_mip{level}.bmp", s0.addr, s.width, s.height, s.format)
+                };
+                if f.write_bmp(&dir.join(name)).is_ok() {
+                    n += 1;
+                }
             }
         }
         n

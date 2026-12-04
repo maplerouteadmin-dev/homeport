@@ -20,6 +20,13 @@ pub fn auto_continue(program_id: u64) -> bool {
     matches!(program_id, SWORD | SHIELD)
 }
 
+/// Whether several people take turns on one console in this game (each a
+/// user of their own: Animal Crossing's residents and party play), so
+/// Homeport asks who is playing at start even while there is one user.
+pub fn multi_user(program_id: u64) -> bool {
+    program_id == ACNH
+}
+
 /// The engine's memory budget table in `main` (u64 sizes: cSys, cGfx,
 /// cRes, cSnd, cScene, cOthers; the last is "whatever is left"). On PC
 /// the system budget (cSys) runs out during start-up, because host

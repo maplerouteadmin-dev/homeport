@@ -230,6 +230,15 @@ namespace Ryujinx.Graphics.Shader
         }
 
         /// <summary>
+        /// Whether render target <paramref name="rtIndex"/> stores unsigned floats (R11G11B10F, E5B9G9R9): Maxwell writes
+        /// NaN and negative values to them as 0, where a PC GPU keeps NaN (which then spreads through blurs and mips).
+        /// </summary>
+        bool QueryFlushUnsignedFloatOutput(int rtIndex)
+        {
+            return false;
+        }
+
+        /// <summary>
         /// Queries host support for fragment shader ordering critical sections on the shader code.
         /// </summary>
         /// <returns>True if fragment shader interlock is supported, false otherwise</returns>

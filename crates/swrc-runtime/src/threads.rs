@@ -279,7 +279,8 @@ fn dispatch_inner(g: &mut Guard, cv: &Condvar, cpu: &mut Cpu, imm: u32) -> bool 
         0x1D => {
             let count = x[1] as i32;
             if let Some(q) = g.cv_waiters.get_mut(&x[0]) {
-                let n = if count < 0 { q.len() } else { (count as usize).min(q.len()) };
+                // As Horizon: a count of 0 or less wakes them all.
+                let n = if count <= 0 { q.len() } else { (count as usize).min(q.len()) };
                 for w in q.drain(..n) {
                     w.woken.wake();
                 }
@@ -521,9 +522,14 @@ fn signal_to_address(g: &mut Guard, addr: u64, ty: u32, value: u32, count: i32) 
             let v = value as i32;
             // As mesosphere's KAddressArbiter: with waiters, the value drops by
             // one unless more than `count` would remain queued after the first.
+            // Signalling all of them (count <= 0) drops it by two (mesosphere
+            // KAddressArbiter::SignalAndModifyByWaitingCountIfEqual; newer
+            // SDKs' light events depend on it).
             let new = if ty == 1 || waiting == 0 {
                 v.wrapping_add(1)
-            } else if count <= 0 || waiting - 1 < count {
+            } else if count <= 0 {
+                v.wrapping_sub(2)
+            } else if waiting - 1 < count {
                 v.wrapping_sub(1)
             } else {
                 v
@@ -547,13 +553,25 @@ fn signal_to_address(g: &mut Guard, addr: u64, ty: u32, value: u32, count: i32) 
 }
 
 fn wait_process_wide_key(g: &mut Guard, cpu: &mut Cpu, mutex: u64, key: u64, tag: u32, timeout: i64) {
-    if let Err(e) = unlock(g, mutex) {
-        cpu.x[0] = e as u64;
-        return;
-    }
+    // Queued and "has waiters" written before the mutex is let go: the
+    // game reads that word without a system call, so in the other order a
+    // thread could take the freed mutex, post, see no waiter and never
+    // signal, and this one would sleep forever (Animal Crossing 3.0.3's
+    // loader threads hung at start this way; Project Dodo, MIT, kernel.cpp).
     let woken = Arc::new(WakeFlag::default());
     g.cv_waiters.entry(key).or_default().push_back(Waiter { tag, woken: woken.clone() });
     let _ = g.mem.store_u32(key, 1);
+    if let Err(e) = unlock(g, mutex) {
+        if let Some(q) = g.cv_waiters.get_mut(&key) {
+            q.retain(|w| !Arc::ptr_eq(&w.woken, &woken));
+            if q.is_empty() {
+                g.cv_waiters.remove(&key);
+                let _ = g.mem.store_u32(key, 0);
+            }
+        }
+        cpu.x[0] = e as u64;
+        return;
+    }
     let rc = match block(g, &woken.cv, deadline(timeout), |_| woken.is_set()) {
         Wake::Ready => 0,
         Wake::TimedOut => {

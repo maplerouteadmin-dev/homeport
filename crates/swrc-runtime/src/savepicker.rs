@@ -27,6 +27,10 @@ pub enum Choice {
 }
 
 struct Request {
+    /// "Choose a save", "Who's playing?".
+    heading: String,
+    /// The last row's label ("New save").
+    new_label: String,
     title: String,
     cards: Vec<Card>,
     /// The selected row: the cards, then "New save".
@@ -40,9 +44,17 @@ static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
 
 /// Shows the saves in the game window and waits for the player's choice.
 pub fn ask(title: &str, cards: Vec<Card>) -> Choice {
+    ask_with("Choose a save", "New save", title, cards)
+}
+
+/// The same list for another choice (Who's playing?), with its own heading
+/// and last row.
+pub fn ask_with(heading: &str, new_label: &str, title: &str, cards: Vec<Card>) -> Choice {
     let (tx, rx): (Sender<Choice>, Receiver<Choice>) = channel();
     let selected = cards.iter().position(|c| c.last).unwrap_or(0);
     *REQUEST.lock().unwrap() = Some(Request {
+        heading: heading.to_owned(),
+        new_label: new_label.to_owned(),
         title: title.to_owned(),
         cards,
         selected,
@@ -110,8 +122,8 @@ pub(crate) fn draw(buf: &mut [u32], w: usize, h: usize, controller: bool) {
     }
     let s = (h as f32 / 720.0).clamp(0.75, 2.2);
     let f = font();
-    text_at(&mut c, f, 48.0 * s, 30.0 * s, 30.0 * s, "Choose a save", TEXT);
-    let tw = text_width(f, 30.0 * s, "Choose a save");
+    text_at(&mut c, f, 48.0 * s, 30.0 * s, 30.0 * s, &r.heading, TEXT);
+    let tw = text_width(f, 30.0 * s, &r.heading);
     text_at(&mut c, f, 48.0 * s + tw + 18.0 * s, 38.0 * s, 20.0 * s, &r.title, MUTED);
     // Rows: picture on the left, name and details beside it; the window
     // scrolls to keep the selected row in view.
@@ -172,7 +184,7 @@ pub(crate) fn draw(buf: &mut [u32], w: usize, h: usize, controller: bool) {
                     CYAN,
                 );
                 let lx = tx + tw + 22.0 * s;
-                text_at(&mut c, f, lx, y + 18.0 * s, 24.0 * s, "New save", TEXT);
+                text_at(&mut c, f, lx, y + 18.0 * s, 24.0 * s, &r.new_label, TEXT);
                 text_at(
                     &mut c,
                     f,

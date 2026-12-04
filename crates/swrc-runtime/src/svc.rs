@@ -159,7 +159,9 @@ pub fn dispatch(k: &mut Kernel, cpu: &mut Cpu, imm: u32) {
                     // mask that excludes the ideal core, the lowest allowed core.
                     let new = match core {
                         -2 => 0,
-                        -1 => t.core.load(std::sync::atomic::Ordering::Relaxed),
+                        // -1 and -3 (keep): unchanged.
+                        -1 | -3 => t.core.load(std::sync::atomic::Ordering::Relaxed),
+                        c if !(0..4).contains(&c) => 0,
                         c => c,
                     };
                     let new = if mask != 0 && mask & (1 << new) == 0 {

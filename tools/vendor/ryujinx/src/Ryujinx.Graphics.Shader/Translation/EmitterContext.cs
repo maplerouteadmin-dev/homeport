@@ -493,6 +493,13 @@ namespace Ryujinx.Graphics.Shader.Translation
 
                         Operand src = Register(regIndexBase + component, RegisterType.Gpr);
 
+                        // Unsigned float targets: NaN and negative values are stored as 0, as on Maxwell.
+                        if (TranslatorContext.GpuAccessor.QueryFlushUnsignedFloatOutput(rtIndex))
+                        {
+                            Operand positive = this.FPMaximum(src, ConstF(0f));
+                            src = this.ConditionalSelect(this.IsNan(src), ConstF(0f), positive);
+                        }
+
                         // Perform B <-> R swap if needed, for BGRA formats (not supported on OpenGL).
                         if (!supportsBgra && (component == 0 || component == 2))
                         {

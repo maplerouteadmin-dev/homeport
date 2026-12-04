@@ -1091,6 +1091,96 @@ fn choose_save(game: &Path, title: &str) -> Result<(PathBuf, PathBuf)> {
     Ok((game.join(dir), game.join("save_thumbs").join(format!("{chosen}_exit.bmp"))))
 }
 
+/// The console's users for a save (users.json in its folder: their names
+/// and numbers, and who played last) and who plays now: asked in the window
+/// ("Who's playing?") when there are several or the game is played by
+/// several people on one console (`multi`), where Add a player makes a new
+/// one. SWRC_USERS=n makes sure there are n (tests); SWRC_USER=k plays as
+/// user k.
+fn choose_user(save_root: &Path, title: &str, ask: bool, multi: bool) -> Result<()> {
+    use swrc_runtime::services::sdk::{User, set_users, user_id};
+    let path = save_root.join("users.json");
+    let mut v: serde_json::Value = fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({ "current": 1, "users": [{ "n": 1, "name": "Player" }] }));
+    let mut list: Vec<(u64, String)> = v
+        .get("users")
+        .and_then(|u| u.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|u| Some((u.get("n")?.as_u64()?, u.get("name")?.as_str()?.to_owned())))
+                .filter(|(n, _)| (1..=99).contains(n))
+                .collect()
+        })
+        .unwrap_or_default();
+    if list.is_empty() {
+        list.push((1, "Player".into()));
+    }
+    let add = |list: &mut Vec<(u64, String)>| {
+        let n = (1..).find(|n| !list.iter().any(|(m, _)| m == n)).unwrap();
+        list.push((n, format!("Player {n}")));
+        n
+    };
+    let want: usize = std::env::var("SWRC_USERS").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(8);
+    while list.len() < want {
+        add(&mut list);
+    }
+    let mut current = v.get("current").and_then(|c| c.as_u64()).unwrap_or(1);
+    if let Some(k) = std::env::var("SWRC_USER").ok().and_then(|v| v.parse::<usize>().ok()) {
+        current = list.get(k.saturating_sub(1)).map(|u| u.0).unwrap_or(current);
+    } else if ask && (list.len() > 1 || multi) {
+        // Each user gets a colour of their own on the card.
+        const COLOURS: [u32; 6] = [0x2f7fd8, 0xe0603a, 0x3aa65a, 0xb05ad0, 0xd8b030, 0x30b0b0];
+        let mut heading = "Who's playing?".to_string();
+        // Add a player shows the list again with the new one chosen, so
+        // the player sees it was added and starts with it (or another).
+        loop {
+            let cards = list
+                .iter()
+                .enumerate()
+                .map(|(i, (n, name))| swrc_runtime::savepicker::Card {
+                    id: n.to_string(),
+                    name: name.clone(),
+                    lines: vec![format!("User {n} on this console")],
+                    thumb: Some((16, 9, vec![COLOURS[i % COLOURS.len()]; 16 * 9])),
+                    last: *n == current,
+                })
+                .collect();
+            match swrc_runtime::savepicker::ask_with(&heading, "Add a player", title, cards) {
+                swrc_runtime::savepicker::Choice::Save(id) => {
+                    current = id.parse().unwrap_or(1);
+                    break;
+                }
+                swrc_runtime::savepicker::Choice::New if list.len() < 8 => {
+                    current = add(&mut list);
+                    heading = format!("Added {}. Who's playing?", list.last().map(|u| u.1.as_str()).unwrap_or("a player"));
+                }
+                swrc_runtime::savepicker::Choice::New => heading = "Who's playing? (8 players at most)".to_string(),
+            }
+        }
+    }
+    let users: Vec<User> = list
+        .iter()
+        .map(|(n, name)| User {
+            uid: user_id(*n as usize),
+            name: name.clone(),
+        })
+        .collect();
+    let index = list.iter().position(|(n, _)| *n == current).unwrap_or(0);
+    println!("Playing as {} ({} of {} users)", list[index].1, index + 1, list.len());
+    set_users(users, index);
+    v["current"] = current.into();
+    v["users"] = list
+        .iter()
+        .map(|(n, name)| serde_json::json!({ "n": n, "name": name }))
+        .collect::<Vec<_>>()
+        .into();
+    let _ = fs::create_dir_all(save_root);
+    fs::write(&path, serde_json::to_string_pretty(&v)?)?;
+    Ok(())
+}
+
 /// A picture the runtime saved (32-bit BMP, top row first) as (width,
 /// height, 0RGB pixels), made small.
 fn read_bmp_rgb(path: &Path) -> Option<(usize, usize, Vec<u32>)> {
@@ -1198,6 +1288,29 @@ fn run_module(r: &Run) -> Result<i32> {
         save_root = Some(root);
         screenshot = Some(shot);
     }
+    // The console's users (each save keeps its own), and who plays.
+    {
+        let root = save_root.clone().unwrap_or_else(|| r.module.parent().unwrap_or(Path::new(".")).join("save"));
+        let program = std::path::absolute(&r.module)
+            .ok()
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(|g| fs::read_to_string(g.join("meta.json")).ok())
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|m| m.get("title_id").and_then(|t| t.as_str()).and_then(|t| u64::from_str_radix(t, 16).ok()))
+            .unwrap_or(0);
+        let ask = !r.headless && (early_window.is_some() || swrc_runtime::quirks::multi_user(program));
+        if ask && early_window.is_none() && swrc_runtime::quirks::multi_user(program) {
+            early_window = Some(open_window(&system));
+        }
+        choose_user(
+            &root,
+            r.title.as_deref().unwrap_or("Game"),
+            ask && early_window.is_some(),
+            swrc_runtime::quirks::multi_user(program),
+        )?;
+    }
     // A copy of the save before play: a crash while the game writes it (it
     // commits over live files) cannot cost the island or the journey.
     if !r.headless {
@@ -1263,9 +1376,36 @@ fn run_module(r: &Run) -> Result<i32> {
     } else {
         Some(early_window.take().unwrap_or_else(|| open_window(&system)))
     };
+    // A stall: no new frame for SWRC_STALL_SECS (default 90 s for headless
+    // test runs, off otherwise; 0 turns it off). Prints every guest thread's
+    // stack and stops with exit code 3, instead of a test sitting out its
+    // whole time limit on a hang.
+    let stall = std::env::var("SWRC_STALL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(if r.headless { 90 } else { 0 });
+    if stall > 0 {
+        let sys = system.clone();
+        std::thread::spawn(move || {
+            let mut last = (0u64, std::time::Instant::now());
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let f = sys.display.frames.load(std::sync::atomic::Ordering::Relaxed);
+                if f != last.0 {
+                    last = (f, std::time::Instant::now());
+                } else if last.1.elapsed().as_secs() >= stall {
+                    eprintln!("[stall] no new frame for {stall} s (frames so far: {f}); each guest thread's stack:");
+                    eprint!("{}", swrc_runtime::crash::all_backtraces_text());
+                    std::process::exit(3);
+                }
+            }
+        });
+    }
+    let exit = rt.exit_handle();
     if let Some(n) = r.exit_after_frames {
         let sys = system.clone();
         let capture = r.capture_audio.clone();
+        let exit = rt.exit_handle();
         std::thread::spawn(move || {
             while sys.display.frames.load(std::sync::atomic::Ordering::Relaxed) < n {
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1278,7 +1418,7 @@ fn run_module(r: &Run) -> Result<i32> {
             if let Some(path) = &capture {
                 write_capture(&sys, path);
             }
-            std::process::exit(0);
+            exit.exit(0);
         });
     }
     let out = rt.run(&opts);
@@ -1323,11 +1463,20 @@ fn run_module(r: &Run) -> Result<i32> {
     }
     if let Some(f) = &out.fatal {
         eprintln!("swrc: program stopped: {f}");
-        return Ok(101);
+        exit.exit(101);
     }
-    let code = out.exit_code.unwrap_or(0);
+    // Asked to exit (window closed, --exit-after-frames): a clean stop,
+    // whatever the main thread left in its result register (Shield leaves
+    // a pointer).
+    let code = if system.exit_requested.load(std::sync::atomic::Ordering::SeqCst) {
+        0
+    } else {
+        out.exit_code.unwrap_or(0)
+    };
     eprintln!("swrc: program exited with code {code}");
-    Ok(code as i32)
+    // The game's other threads and the GPU worker may still be running: end
+    // the process without tearing down under them (see ExitHandle).
+    exit.exit(code as i32)
 }
 
 fn recomp(r: &Recomp) -> Result<()> {

@@ -165,7 +165,12 @@ fn keeps_flags(w: u32) -> bool {
     // add/sub (immediate or shifted register) without S.
     let add_sub = (w & 0x1F00_0000 == 0x1100_0000 || w & 0x1F20_0000 == 0x0B00_0000) && w & 0x2000_0000 == 0;
     let test_branch = w & 0x7E00_0000 == 0x3600_0000 || w & 0x7E00_0000 == 0x3400_0000;
-    loadstore || mov || mov_wide || adr || logic_imm || add_sub || test_branch
+    // Shifts by register, divides (2-source) and multiplies (3-source):
+    // `cmp w2, #0x15; ldr w9, [x9, x10]; lsr w9, w9, w2; ...; b.hi` in
+    // Animal Crossing 3.0.3's 0xb8de0c4.
+    let two_source = w & 0x5FE0_0000 == 0x1AC0_0000;
+    let three_source = w & 0x1F00_0000 == 0x1B00_0000;
+    loadstore || mov || mov_wide || adr || logic_imm || add_sub || test_branch || two_source || three_source
 }
 
 /// Registers holding the table index shortly before the load: copies
@@ -175,7 +180,12 @@ fn keeps_flags(w: u32) -> bool {
 /// w10, #0x7fffffff`, either direction) and stack spills (`ldr x10, [sp,
 /// #72]` of a register stored there).
 fn index_aliases(img: &Image, func_start: u64, load_pc: u64, index_reg: u32) -> Vec<u32> {
+    // `live` holds the registers whose value at this point (walking back)
+    // still is the index; a register written here held something else before
+    // (Animal Crossing 3.0.3's 0xb8de100: `and w0, w9, #1` on an older w9,
+    // then `mov w9, w2` for the index, `cmp w2, #0x15` above both).
     let mut regs = vec![index_reg];
+    let mut live = vec![index_reg];
     for i in 1..=32u64 {
         let p = load_pc.wrapping_sub(4 * i);
         if p < func_start {
@@ -183,26 +193,52 @@ fn index_aliases(img: &Image, func_start: u64, load_pc: u64, index_reg: u32) -> 
         }
         let Some(w) = img.read_u32(p) else { break };
         let (rd, rn) = (bits(w, 0, 5), bits(w, 5, 5));
+        // (alias, whether the alias is the source this value came from)
         let found = if w & 0x7FE0_FFE0 == 0x2A00_03E0 {
             let rm = bits(w, 16, 5);
-            if regs.contains(&rd) { Some(rm) } else { regs.contains(&rm).then_some(rd) }
+            if live.contains(&rd) {
+                Some((rm, true))
+            } else {
+                live.contains(&rm).then_some((rd, false))
+            }
         } else if is_low_mask(w).is_some() {
             // and xD, xS, #low-bit mask: the same index (masked copies are
             // checked as often as the original).
-            if regs.contains(&rd) { Some(rn) } else { regs.contains(&rn).then_some(rd) }
-        } else if w & 0xFFC0_03E0 == 0xF940_03E0 && regs.contains(&rd) {
-            spilled_from(img, func_start, p, bits(w, 10, 12))
+            if live.contains(&rd) {
+                Some((rn, true))
+            } else {
+                live.contains(&rn).then_some((rd, false))
+            }
+        } else if w & 0xFFC0_03E0 == 0xF940_03E0 && live.contains(&rd) {
+            spilled_from(img, func_start, p, bits(w, 10, 12)).map(|r| (r, true))
         } else {
             None
         };
-        if let Some(r) = found
+        if writes_rd(w) && rd != 31 {
+            live.retain(|&r| r != rd);
+        }
+        if let Some((r, source)) = found
             && r != 31
-            && !regs.contains(&r)
         {
-            regs.push(r);
+            if !regs.contains(&r) {
+                regs.push(r);
+            }
+            if source && !live.contains(&r) {
+                live.push(r);
+            }
         }
     }
     regs
+}
+
+/// Whether the instruction writes its Rd/Rt field (bits 0..5): data
+/// processing (immediate or register) and loads.
+fn writes_rd(w: u32) -> bool {
+    let dp_imm = (w >> 26) & 7 == 0b100;
+    // ccmp/ccmn keep nzcv where Rd would be.
+    let dp_reg = (w >> 25) & 7 == 0b101 && w & 0x1FE0_0000 != 0x1A40_0000;
+    let load = (w >> 27) & 7 == 0b111 && (w >> 26) & 1 == 0 && (w >> 22) & 3 != 0;
+    dp_imm || dp_reg || load
 }
 
 fn bound(img: &Image, func_start: u64, load_pc: u64, index_reg: u32) -> Option<Bound> {
@@ -363,7 +399,7 @@ pub fn looks_like_table(img: &Image, br_pc: u64) -> bool {
         return false;
     }
     let reg = bits(br, 5, 5);
-    for i in 1..=24u64 {
+    for i in 1..=32u64 {
         let Some(w) = img.read_u32(br_pc.wrapping_sub(4 * i)) else { return false };
         if bits(w, 0, 5) != reg {
             continue;
@@ -390,8 +426,10 @@ pub fn detect(img: &Image, func_start: u64, br_pc: u64) -> Option<Vec<u64>> {
     // compiler may schedule unrelated instructions (mov x19, x0) in between:
     // eight address set-ups for the case blocks in Animal Crossing 3.0.3's
     // 0xb88d390, a 221-way switch (`add x9, x9, x10, lsl #2` nine back).
+    // Animal Crossing 3.0.3's 0xa8da8c4 sets up 22 registers for its cases
+    // between the add and the br.
     let mut add = None;
-    for i in 1..=16u64 {
+    for i in 1..=32u64 {
         let p = br_pc.wrapping_sub(4 * i);
         if p < func_start {
             break;
@@ -415,12 +453,15 @@ pub fn detect(img: &Image, func_start: u64, br_pc: u64) -> Option<Vec<u64>> {
         return None;
     };
     let window = |n: u64| (1..=n).map(move |i| br_pc.wrapping_sub(4 * i)).filter(move |p| *p >= func_start);
+    // The entry load comes shortly before the add (however far the add is
+    // from the br).
+    let before_add = move |n: u64| (1..=n).map(move |i| add_pc.wrapping_sub(4 * i)).filter(move |p| *p >= func_start);
     // The load of a table entry into `reg`:
     // ldr{b,h,sb,sh,,sw} wE/xE, [xT, wI/xI, <ext> {#s}]. A store of the
     // same form (opc 0, e.g. `str x9, [x10, x25, lsl #3]` storing the
     // register) does not define it.
     let load_of = |reg: u32| {
-        window(20).find_map(|p| {
+        before_add(16).find_map(|p| {
             let w = img.read_u32(p)?;
             // Not a 64-bit load: table entries are narrower, and an unrelated
             // `ldr x10, [x8, x9, lsl #3]` further up must not be taken for
@@ -486,6 +527,9 @@ pub fn detect(img: &Image, func_start: u64, br_pc: u64) -> Option<Vec<u64>> {
             return None;
         }
     };
+    if std::env::var_os("SWRC_JTLOG").is_some() {
+        eprintln!("[jt] {br_pc:#x}: bound {count} (exact {exact}, guess {guess})");
+    }
     if count > MAX_ENTRIES {
         why("sane count");
         return None;
@@ -512,6 +556,9 @@ pub fn detect(img: &Image, func_start: u64, br_pc: u64) -> Option<Vec<u64>> {
     // the same index can undercount, and an extra case label is harmless
     // where a missing one stops the program.
     const EXTRA: u64 = 16;
+    // Either side of the start: a shared tail split off as its own function
+    // jumps back into the code before it (Animal Crossing 3.0.3's
+    // 0xb5220e0, cases from 0xb521fd8).
     const NEAR: u64 = 0x2_0000;
     for i in 0..if guess { count } else { count + EXTRA } {
         let a = table + i * esize;
@@ -548,7 +595,7 @@ pub fn detect(img: &Image, func_start: u64, br_pc: u64) -> Option<Vec<u64>> {
             _ => loaded,
         };
         let t = base.wrapping_add(ext << shift);
-        if beyond && !(img.in_text(t) && t.is_multiple_of(4) && t >= func_start && t - func_start < NEAR) {
+        if beyond && !(img.in_text(t) && t.is_multiple_of(4) && t.abs_diff(func_start) < NEAR) {
             break;
         }
         if !img.in_text(t) || t % 4 != 0 {
@@ -774,6 +821,56 @@ mod tests {
         };
         let img = crate::image::from_module(&nso, base).unwrap();
         assert_eq!(detect(&img, base, base + 0x18), Some(cases));
+    }
+
+    #[test]
+    fn mask_on_an_older_value_of_the_index_register() {
+        // Animal Crossing 3.0.3's 0xb8de0c4: `and w0, w9, #1` works on w9
+        // before `mov w9, w2` makes it the index, so it doesn't bound the
+        // table; `cmp w2` does, past a shift by register.
+        let code: [u32; 11] = [
+            0x7100_4C5F, // cmp w2, #19
+            0x1AC2_2529, // lsr w9, w9, w2
+            0x1200_0120, // and w0, w9, #1
+            0x5400_01A8, // b.hi 0x40
+            0xB000_000A, // adrp x10, 0x11000
+            0x9100_814A, // add x10, x10, #0x20
+            0x2A02_03E9, // mov w9, w2
+            0x1000_008B, // adr x11, 0x2c
+            0x3869_694C, // ldrb w12, [x10, x9]
+            0x8B0C_096B, // add x11, x11, x12, lsl #2
+            0xD61F_0160, // br x11
+        ];
+        let base = 0x10000u64;
+        let mut text = vec![0u8; 0x200];
+        for (i, w) in code.iter().enumerate() {
+            text[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        for a in (0x2c..0x60).step_by(4) {
+            text[a..a + 4].copy_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        }
+        let mut ro = vec![0u8; 0x100];
+        for i in 0..19 {
+            ro[0x20 + i] = (i % 5) as u8;
+        }
+        ro[0x20 + 19] = 10;
+        let nso = Nso {
+            text: Segment { memory_offset: 0, bytes: text },
+            rodata: Segment {
+                memory_offset: 0x1000,
+                bytes: ro,
+            },
+            data: Segment {
+                memory_offset: 0x2000,
+                bytes: vec![0; 0x10],
+            },
+            bss_size: 0,
+            module_id: [0; 32],
+        };
+        let img = crate::image::from_module(&nso, base).unwrap();
+        let mut want: Vec<u64> = (0..5).map(|i| base + 0x2c + 4 * i).collect();
+        want.push(base + 0x2c + 40);
+        assert_eq!(detect(&img, base, base + 0x28), Some(want));
     }
 
     #[test]

@@ -82,6 +82,16 @@ struct Staging {
     class: u64,
 }
 
+/// A region `read_region` copied: `rows` rows of `row_bytes`, `stride`
+/// bytes apart, for guest memory at `addr`.
+struct PendingRead {
+    st: Staging,
+    addr: u64,
+    rows: u64,
+    row_bytes: u64,
+    stride: u64,
+}
+
 /// Upload staging kept for reuse, at most this many bytes.
 const STAGING_POOL_MAX: u64 = 256 << 20;
 
@@ -209,6 +219,9 @@ pub struct Backend {
     /// FSR 1 for showing frames larger than rendered (made on first use;
     /// Err: not available on this GPU).
     fsr: Option<Result<super::fsr::Fsr, String>>,
+    /// FXAA for presented frames (made on first use; Err: not available on
+    /// this GPU).
+    fxaa: Option<Result<super::fxaa::Fxaa, String>>,
     /// Dynamic state already set in the recording command buffer.
     pub dyn_cache: super::draw::DynCache,
     /// Lists `descriptors` fills on every draw, kept to skip allocating.
@@ -221,6 +234,8 @@ pub struct Backend {
     pass_draws: u32,
     /// Readback buffers for reuse, by size.
     readbacks: Vec<(u64, Staging)>,
+    /// Image regions copied for guest memory, written there by `flush_reads`.
+    pending_reads: Vec<PendingRead>,
     /// Pool base -> its GPU copy (None: could not be made).
     mirrors: crate::fasthash::FastMap<u64, Option<Mirror>>,
     /// Pool pages written by the GPU before the pool was mirrored.
@@ -345,7 +360,9 @@ impl Backend {
             timeline_value: 0,
             images: Default::default(),
             fsr: None,
+            fxaa: None,
             readbacks: Vec::new(),
+            pending_reads: Vec::new(),
             dyn_cache: Default::default(),
             descriptor_scratch: Default::default(),
             chunk_draws: 0,
@@ -1106,6 +1123,95 @@ impl Backend {
         Ok(true)
     }
 
+    /// Copies a region of image `key` toward guest memory at `addr` (rows
+    /// `row_stride` bytes apart, 0: packed) through a buffer of the region's
+    /// size; the bytes reach guest memory at `flush_reads`. For guest memory
+    /// the GPU can't write in place: reading the whole image back and
+    /// converting it for a texel or two took Pokémon Sword/Shield's depth
+    /// probes ~14 ms each on a Steam Deck (24 a frame). False when the GPU's
+    /// bytes are not the guest's (decoded ASTC, depth stored in another
+    /// format, several layers): copied on the CPU.
+    pub fn read_region(&mut self, key: u64, r: Region, addr: u64, row_stride: u64) -> Result<bool, String> {
+        let Some(img) = self.images.get(&key) else { return Ok(false) };
+        let f = img.surface.format;
+        let same_bytes = super::target::vk_format(f).is_some_and(|(v, _)| v == img.format);
+        // Depth: only formats stored as the guest stores them.
+        if img.astc || !same_bytes || (img.depth && !matches!(f, 0x32 | 0x34)) || r.d > 1 {
+            return Ok(false);
+        }
+        let (bw, bh) = super::target::block_dims(f);
+        let bpp = img.bpp as u64;
+        let (w, h) = (r.w.max(0) as u32, r.h.max(0) as u32);
+        if w == 0 || h == 0 {
+            return Ok(true);
+        }
+        let rows = h.div_ceil(bh) as u64;
+        let row_bytes = w.div_ceil(bw) as u64 * bpp;
+        if row_stride != 0 && (!row_stride.is_multiple_of(bpp) || row_stride < row_bytes) {
+            return Ok(false);
+        }
+        let stride = if row_stride != 0 { row_stride } else { row_bytes };
+        let size = stride * (rows - 1) + row_bytes;
+        let copy = vk::BufferImageCopy::default()
+            .buffer_row_length(if row_stride != 0 { (row_stride / bpp) as u32 * bw } else { 0 })
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(img.aspect())
+                    .base_array_layer(if img.kind == Kind::Tex3D { 0 } else { r.z.max(0) as u32 })
+                    .layer_count(1),
+            )
+            .image_offset(vk::Offset3D {
+                x: r.x,
+                y: r.y,
+                z: if img.kind == Kind::Tex3D { r.z.max(0) } else { 0 },
+            })
+            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+        let st = self.staging(size, true)?;
+        self.end_rendering();
+        self.barrier();
+        let image = self.guest_sized(key, true)?;
+        let cb = self.cmd();
+        unsafe { self.d().cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::GENERAL, st.buffer, &[copy]) };
+        self.pending_reads.push(PendingRead {
+            st,
+            addr,
+            rows,
+            row_bytes,
+            stride,
+        });
+        Ok(true)
+    }
+
+    /// Whether `read_region` copies wait for `flush_reads`.
+    pub fn reads_pending(&self) -> bool {
+        !self.pending_reads.is_empty()
+    }
+
+    /// Waits for the GPU and writes the regions `read_region` copied into
+    /// guest memory.
+    pub fn flush_reads(&mut self, mem: &mut GuestMemory) -> Result<(), String> {
+        if self.pending_reads.is_empty() {
+            return Ok(());
+        }
+        self.wait_idle();
+        let mut first_err = None;
+        for p in std::mem::take(&mut self.pending_reads) {
+            for y in 0..p.rows {
+                let bytes = unsafe { std::slice::from_raw_parts(p.st.ptr.add((y * p.stride) as usize), p.row_bytes as usize) };
+                if let Err(e) = mem.write(p.addr + y * p.stride, bytes) {
+                    first_err.get_or_insert(format!("buffer at 0x{:x}: 0x{e:x}", p.addr + y * p.stride));
+                    break;
+                }
+            }
+            unsafe {
+                self.d().destroy_buffer(p.st.buffer, None);
+                self.d().free_memory(p.st.memory, None);
+            }
+            self.stats.downloads += 1;
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
     /// Writes a rendered image back to guest memory (when it changed).
     pub fn download(&mut self, mem: &mut GuestMemory, addr: u64) -> Result<(), String> {
         let Some(img) = self.images.get(&addr) else { return Ok(()) };
@@ -1394,6 +1500,60 @@ impl Backend {
         }))
     }
 
+    /// Makes FXAA on first use. A failed creation is retained so the error is
+    /// logged once and later frames can fall back without trying it again.
+    fn ensure_fxaa(&mut self) -> bool {
+        if self.fxaa.is_none() {
+            let f = super::fxaa::Fxaa::new(&self.dev);
+            if let Err(e) = &f {
+                eprintln!("swrc: FXAA is not available: {e}");
+            }
+            self.fxaa = Some(f);
+        }
+        matches!(self.fxaa, Some(Ok(_)))
+    }
+
+    /// Reads image `addr` back after applying FXAA (RGBA8 rows); None when
+    /// the image cannot be presented or FXAA is unavailable on this GPU.
+    pub fn read_rows_fxaa(&mut self, addr: u64, tag: u64) -> Result<Option<Readback>, String> {
+        let Some(img) = self.images.get(&addr) else { return Ok(None) };
+        if img.depth || !img.rendered {
+            return Ok(None);
+        }
+        let (w, h) = img.dims(0);
+        let (src, surface) = (img.view, img.surface);
+        let srgb = format!("{:?}", img.format).contains("SRGB");
+        if !self.ensure_fxaa() {
+            return Ok(None);
+        }
+        let size = w as u64 * h as u64 * 4;
+        let st = match self.readbacks.iter().position(|(n, _)| *n == size) {
+            Some(i) => self.readbacks.swap_remove(i).1,
+            None => self.staging(size, true)?,
+        };
+        self.end_rendering();
+        self.barrier();
+        let cb = self.cmd();
+        let Some(Ok(fxaa)) = self.fxaa.as_mut() else { unreachable!() };
+        let (out, _) = fxaa.run(&self.dev, cb, src, srgb, w, h)?;
+        let region = [vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })];
+        unsafe { self.d().cmd_copy_image_to_buffer(cb, out, vk::ImageLayout::GENERAL, st.buffer, &region) };
+        self.tag = self.tag.max(tag);
+        self.stats.downloads += 1;
+        Ok(Some(Readback {
+            surface: Surface {
+                width: w,
+                height: h,
+                ..surface
+            },
+            size,
+            staging: st,
+            tag: self.tag,
+        }))
+    }
+
     /// Reads image `addr` back upscaled to `w` x `h` with FSR 1 (RGBA8
     /// rows); None when it can't (not rendered, or no FSR on this GPU).
     pub fn read_rows_fsr(&mut self, addr: u64, w: u32, h: u32, tag: u64) -> Result<Option<Readback>, String> {
@@ -1401,6 +1561,7 @@ impl Backend {
         if img.depth || !img.rendered {
             return Ok(None);
         }
+        let (src_w, src_h) = img.dims(0);
         let (src, surface) = (img.view, img.surface);
         let srgb = format!("{:?}", img.format).contains("SRGB");
         if self.fsr.is_none() {
@@ -1421,6 +1582,13 @@ impl Backend {
         self.end_rendering();
         self.barrier();
         let cb = self.cmd();
+        let (src, srgb) = if crate::graphics::fxaa() && self.ensure_fxaa() {
+            let Some(Ok(fxaa)) = self.fxaa.as_mut() else { unreachable!() };
+            let (_, view) = fxaa.run(&self.dev, cb, src, srgb, src_w, src_h)?;
+            (view, false)
+        } else {
+            (src, srgb)
+        };
         let Some(Ok(fsr)) = self.fsr.as_mut() else { unreachable!() };
         let out = fsr.run(&self.dev, cb, src, srgb, w, h)?;
         let region = [vk::BufferImageCopy::default()
@@ -1994,9 +2162,16 @@ impl Drop for Backend {
         if let Some(Ok(f)) = self.fsr.take() {
             f.destroy(&self.dev.device);
         }
+        if let Some(Ok(f)) = self.fxaa.take() {
+            f.destroy(&self.dev.device);
+        }
         let d = &self.dev.device;
         unsafe {
             let _ = d.device_wait_idle();
+            for p in self.pending_reads.drain(..) {
+                d.destroy_buffer(p.st.buffer, None);
+                d.free_memory(p.st.memory, None);
+            }
             for img in self.images.values().chain(self.parked.iter()) {
                 img.destroy(d);
             }

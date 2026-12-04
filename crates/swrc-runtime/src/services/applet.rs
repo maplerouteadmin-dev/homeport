@@ -275,12 +275,19 @@ impl Service for Simple {
                 let mut p = vec![0u8; 0x88];
                 p[..4].copy_from_slice(&0xC794_97CAu32.to_le_bytes());
                 p[4] = 1;
-                p[8..24].copy_from_slice(&super::sdk::USER_ID);
+                p[8..24].copy_from_slice(&super::sdk::current_user());
                 Reply::ok().move_service(Box::new(Storage::new(p)))
             }
             ("IApplicationFunctions", 1) => Reply::err(am_err(2)),
             // IApplicationFunctions::EnsureSaveData(uid) -> required size (0: exists)
             ("IApplicationFunctions", 20) => Reply::ok().u64(0),
+            // ExtendSaveData(type, uid, size, journal size) -> required
+            // size (0: done) and GetSaveDataSize(type, uid) -> (size,
+            // journal size). Saves are host folders with room to grow;
+            // Animal Crossing checks the island's size before a new
+            // resident moves in.
+            ("IApplicationFunctions", 25) => Reply::ok().u64(0),
+            ("IApplicationFunctions", 26) => Reply::ok().u64(SAVE_DATA_SIZE).u64(SAVE_DATA_SIZE / 4),
             // IApplicationFunctions::GetGpuErrorDetectedSystemEvent (130) and
             // GetFriendInvitationStorageChannelEvent (140): events that never
             // fire here. Animal Crossing waits on 130's at start; answering
@@ -308,6 +315,10 @@ impl Service for Simple {
 }
 
 // ---------------------------------------------------------------- library applets
+
+/// What GetSaveDataSize reports: more than any game asks for (Animal
+/// Crossing's island grows towards 1 GiB as residents move in).
+const SAVE_DATA_SIZE: u64 = 4 << 30;
 
 /// Applet ids (AppletId).
 const APPLET_CONTROLLER: u32 = 0x0C;
@@ -415,6 +426,26 @@ fn keyboard_result(text: Option<&str>, utf8: bool) -> Vec<u8> {
     out
 }
 
+/// What the controller applet was asked (the arguments pushed in: the
+/// private arguments, recognised by their size word, then the
+/// ControllerSupportArg created after them).
+fn controller_request() -> Option<crate::party::Request> {
+    let recent = RECENT_STORAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let data: Vec<Vec<u8>> = recent.iter().map(|d| d.lock().unwrap_or_else(|e| e.into_inner()).clone()).collect();
+    let i = data.iter().rposition(|d| d.len() == 0x14 && d[..4] == [0x14, 0, 0, 0])?;
+    crate::party::parse(&data[i], data.get(i + 1)?)
+}
+
+/// The controller a single player chose: No1, or the handheld controls when
+/// the game takes nothing else.
+fn selected_npad() -> u32 {
+    use crate::input::{STYLE_FULL_KEY, STYLE_JOY_DUAL};
+    match crate::input::npad_config().style_set {
+        Some(s) if s & (STYLE_FULL_KEY | STYLE_JOY_DUAL) == 0 => 0x20,
+        _ => 0,
+    }
+}
+
 /// Creates library applets (keyboard, user selector, error viewer...). They
 /// are built in: the keyboard asks the player in the game window, the
 /// others finish as soon as they start, with a fixed answer.
@@ -426,9 +457,17 @@ impl Service for LibraryAppletCreator {
     }
     fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
         match req.cmd {
-            // CreateLibraryApplet(applet id, mode)
-            0 => {
+            // CreateLibraryApplet(applet id, mode), and the newer form
+            // (3) with more arguments after them (the controller screen
+            // of SDK 20's nn::hid::ShowControllerSupport).
+            0 | 3 => {
                 let id = req.arg_u32(0);
+                if req.cmd == 3 {
+                    ctx.log.push(format!(
+                        "[swrc] applet: CreateLibraryApplet (3) args {:02x?}",
+                        &req.args[..req.args.len().min(32)]
+                    ));
+                }
                 ctx.log.push(format!("[swrc] applet: library applet 0x{id:x} (built in)"));
                 Reply::ok().move_service(Box::new(LibraryApplet::new(id)))
             }
@@ -493,19 +532,17 @@ impl LibraryApplet {
             // PlayerSelect: u64 result (0 = OK) and the chosen user.
             APPLET_PLAYER_SELECT => {
                 let mut out = vec![0u8; 0x18];
-                out[8..24].copy_from_slice(&super::sdk::USER_ID);
+                out[8..24].copy_from_slice(&super::sdk::current_user());
                 out
             }
             APPLET_ERROR => Vec::new(),
-            // ControllerSupportResultInfo: player count (s8), 3 pad bytes,
-            // the chosen controller (npad id: No1) and the result (0 = OK).
-            // The controllers connected on the PC are the players (a game
-            // asking for two or more, as for party play, gets them).
+            // Without a window to ask in: the controllers connected are the
+            // players (as many as the game takes).
             APPLET_CONTROLLER => {
-                let n = crate::input::CONNECTED_PLAYERS.load(std::sync::atomic::Ordering::Relaxed).max(1);
-                let mut out = vec![0u8; 0x10];
-                out[0] = n.min(crate::input::MAX_PLAYERS) as u8;
-                out
+                let req = controller_request().unwrap_or_default();
+                let n = crate::input::CONNECTED_PLAYERS.load(std::sync::atomic::Ordering::Relaxed);
+                let n = if req.single { 1 } else { (n as u8).clamp(req.min, req.max) };
+                crate::party::result(Some(n), selected_npad())
             }
             _ => vec![0u8; 0x10],
         }
@@ -554,6 +591,32 @@ impl Service for LibraryApplet {
                     });
                     if crate::swkbd::ask(prompt, reply).is_ok() {
                         return Reply::ok();
+                    }
+                }
+                // Controllers: the players join in the window.
+                if self.id == APPLET_CONTROLLER
+                    && let Some(req) = controller_request()
+                {
+                    ctx.log.push(format!(
+                        "[swrc] applet: controllers: the game asks for {}-{} players{}",
+                        req.min,
+                        req.max,
+                        if req.single { " (one, choosing a controller)" } else { "" }
+                    ));
+                    if !req.single {
+                        let (output, out, finished) = (self.output.clone(), self.out.clone(), self.finished.clone());
+                        let reply = Box::new(move |players: Option<u8>| {
+                            match players {
+                                Some(n) => eprintln!("[swrc] applet: controllers: {n} players joined"),
+                                None => eprintln!("[swrc] applet: controllers: cancelled"),
+                            }
+                            output.lock().unwrap_or_else(|e| e.into_inner()).push_back(crate::party::result(players, 0));
+                            out.signal();
+                            finished.signal();
+                        });
+                        if crate::party::ask(req, reply).is_ok() {
+                            return Reply::ok();
+                        }
                     }
                 }
                 let a = self.answer();

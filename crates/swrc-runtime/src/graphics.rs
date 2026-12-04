@@ -19,6 +19,8 @@ pub struct GraphicsSettings {
     pub stretch: bool,
     /// FSR 1 when the window is bigger than the picture rendered.
     pub fsr: bool,
+    /// FXAA on the game's final picture before it is presented.
+    pub fxaa: bool,
     /// The console mode games are told: handheld (720p, the Switch's own
     /// screen; lighter, for the Steam Deck) or docked (1080p).
     pub handheld: bool,
@@ -40,6 +42,7 @@ impl Default for GraphicsSettings {
             resolution_scale: 1.0,
             stretch: false,
             fsr: true,
+            fxaa: true,
             handheld: deck,
             fullscreen: false,
             stats: 0,
@@ -82,6 +85,7 @@ impl GraphicsSettings {
         CURRENT_SCALE.store(self.resolution_scale.clamp(0.25, 4.0).to_bits(), Ordering::Relaxed);
         STRETCH.store(self.stretch, Ordering::Relaxed);
         FSR.store(self.fsr, Ordering::Relaxed);
+        FXAA.store(self.fxaa, Ordering::Relaxed);
         FULLSCREEN.store(self.fullscreen, Ordering::Relaxed);
         STATS.store(self.stats.min(2) as u32, Ordering::Relaxed);
         if HANDHELD.swap(self.handheld, Ordering::Relaxed) != self.handheld {
@@ -174,6 +178,22 @@ static FSR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(t
 /// Whether frames smaller than the window are upscaled with FSR 1.
 pub fn fsr() -> bool {
     FSR.load(Ordering::Relaxed)
+}
+
+static FXAA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether presented frames use FXAA. SWRC_FXAA=0 or 1 overrides the saved
+/// setting.
+pub fn fxaa() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    if let Some(value) = *ENV.get_or_init(|| match crate::envs::var("SWRC_FXAA") {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    }) {
+        return value;
+    }
+    FXAA.load(Ordering::Relaxed)
 }
 
 /// The size the window shows the picture at (set by the window; 0: not

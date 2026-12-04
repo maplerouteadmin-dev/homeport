@@ -6,6 +6,14 @@ docs/releasing.md for how a release is made.
 
 ## Unreleased
 
+- FXAA anti-aliasing smooths jagged edges by default and can be switched off in the in-game Graphics menu.
+- Party play: when a game asks for players (Animal Crossing's party play),
+  a **Connect controllers** screen opens; each player presses a button on
+  their controller (the keyboard counts as one) and player 1 starts. The
+  order they joined in is the player order for the session. Games now see
+  each controller in a style they accept (full controller or a pair of
+  Joy-Con), only on the player numbers they support, and are told when a
+  controller comes or goes.
 - Animal Crossing: New Horizons (1.0.0) is playable at a steady 30 fps on
   Windows and on a Steam Deck.
 - Updates and DLC: add any number below the game. Homeport recognises each

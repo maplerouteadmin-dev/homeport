@@ -12,12 +12,14 @@ repeatable runs, and `--saves <copy>` so a test never touches a real save.
 
 | Switch | What it does |
 |---|---|
-| `SWRC_PRESS="A:600-6000/90;PLUS:300-301/1"` | Presses buttons by presented frame: `BUTTON:from-to/period` (each press lasts a few frames; directions also push the left stick). Names: A, B, X, Y, L, R, ZL, ZR, PLUS, MINUS, UP, DOWN, LEFT, RIGHT, … |
+| `SWRC_PRESS="A:600-6000/90;PLUS:300-301/1"` | Presses buttons by presented frame: `BUTTON:from-to/period` (each press lasts a few frames; directions also push the left stick). Names: A, B, X, Y, L, R, ZL, ZR, PLUS, MINUS, UP, DOWN, LEFT, RIGHT, … A `Pn.` prefix presses for player n (`P2.A:700-710/1`). |
+| `SWRC_PLAYERS=<n>` | Players 1..n are connected with no device behind them (party play headless): the controller applet answers at once with them, and `SWRC_PRESS` drives them. |
 | `SWRC_PRESS_LIVE=<file>` | The same, from a file re-read whenever it changes (frames relative to the read), for steering a running game; keeps `live.bmp` and `live_frame.txt` current. Lines `TRACE`, `DIFF`, `CALLTRACE <frames> <file>` arm those tools; `DUMP` writes the next frame's textures and render targets to `targets/`; `DRAWLOG` logs the next frame's draws (as `SWRC_DRAWLOG`). |
 | `SWRC_PICK=<row>` | Choose a save picks row N by itself after two seconds (0 = the first card). |
 | `SWRC_EXIT_AFTER=N` | A clean exit after N presented frames (`--exit-after-frames` does the same). |
 | `SWRC_SETTINGS=<file>` | Use this `input.toml` instead of the player's (benchmarks with fixed graphics settings). |
 | `SWRC_SCALE=1.5`, `SWRC_HANDHELD=1`, `SWRC_PROMPTS=xbox` | Override the resolution scale, console mode and prompt style for the run. |
+| `SWRC_FXAA=0` or `SWRC_FXAA=1` | Override the saved FXAA anti-aliasing setting for the run. |
 | `SWRC_TIMEZONE=Asia/Tokyo` | The time zone games see instead of the host's (an IANA name, or a POSIX TZ string such as `EST5EDT,M3.2.0,M11.1.0`). Rules come from the firmware's time zone data (`swrc fonts`), else the host; the log's `time: time zone` line says which. |
 
 ## Seeing what happened

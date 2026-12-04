@@ -3553,11 +3553,13 @@ name = "swrc-recomp"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "libc",
  "serde",
  "serde_json",
  "swrc-formats",
  "thiserror 2.0.21",
  "toml",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

@@ -251,14 +251,75 @@ impl Service for Pl {
 
 // ---------------------------------------------------------------- acc
 
-/// The one local user.
+/// The first local user (every save made before there were more).
 pub const USER_ID: [u8; 16] = *b"swrc-local-user1";
 pub const USER_NAME: &str = "Player";
 
-fn profile_base() -> Vec<u8> {
+/// A console user: an id that stays the same and a name (up to 32 bytes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct User {
+    pub uid: [u8; 16],
+    pub name: String,
+}
+
+/// The id of local user `n` (1-based): "swrc-local-user1", ...2 and so on
+/// (from 10 the number takes the last two characters).
+pub fn user_id(n: usize) -> [u8; 16] {
+    let mut id = *b"swrc-local-user1";
+    let digits = format!("{n}");
+    let d = digits.as_bytes();
+    id[16 - d.len()..].copy_from_slice(d);
+    id
+}
+
+struct Users {
+    list: Vec<User>,
+    current: usize,
+}
+
+static USERS: std::sync::RwLock<Option<Users>> = std::sync::RwLock::new(None);
+
+/// Sets the console's users and who is playing (the host, before the game
+/// starts). Without this there is one, "Player".
+pub fn set_users(list: Vec<User>, current: usize) {
+    if list.is_empty() {
+        return;
+    }
+    let current = current.min(list.len() - 1);
+    *USERS.write().unwrap_or_else(|e| e.into_inner()) = Some(Users { list, current });
+}
+
+/// The console's users.
+pub fn users() -> Vec<User> {
+    USERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|u| u.list.clone())
+        .unwrap_or_else(|| {
+            vec![User {
+                uid: USER_ID,
+                name: USER_NAME.to_string(),
+            }]
+        })
+}
+
+/// The user playing (chosen at start).
+pub fn current_user() -> [u8; 16] {
+    USERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|u| u.list[u.current].uid)
+        .unwrap_or(USER_ID)
+}
+
+fn profile_base(user: &User) -> Vec<u8> {
     let mut b = vec![0u8; 0x38];
-    b[..16].copy_from_slice(&USER_ID);
-    b[0x18..0x18 + USER_NAME.len()].copy_from_slice(USER_NAME.as_bytes());
+    b[..16].copy_from_slice(&user.uid);
+    let name = user.name.as_bytes();
+    let n = name.len().min(32);
+    b[0x18..0x18 + n].copy_from_slice(&name[..n]);
     b
 }
 
@@ -271,23 +332,43 @@ impl Service for Acc {
         self.name
     }
     fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
-        let is_user = req.args.get(..16) == Some(&USER_ID[..]);
+        let users = users();
+        let asked = users.iter().find(|u| req.args.get(..16) == Some(&u.uid[..])).cloned();
         match req.cmd {
             // GetUserCount
-            0 => Reply::ok().u32(1),
+            0 => Reply::ok().u32(users.len() as u32),
             // GetUserExistence(uid)
-            1 => Reply::ok().u32(is_user as u32),
-            // ListAllUsers / ListOpenUsers / ListOpenContextStoredUsers / ListQualifiedUsers
+            1 => {
+                if asked.is_none() {
+                    ctx.log.push(format!(
+                        "[swrc] acc: the game asked about a user that isn't here ({:02x?})",
+                        req.args.get(..16).unwrap_or(&[])
+                    ));
+                }
+                Reply::ok().u32(asked.is_some() as u32)
+            }
+            // ListAllUsers / ListQualifiedUsers: everyone; ListOpenUsers /
+            // ListOpenContextStoredUsers: the one playing.
             2 | 3 | 131 | 141 => {
                 let mut list = vec![0u8; 16 * 8];
-                list[..16].copy_from_slice(&USER_ID);
+                if matches!(req.cmd, 2 | 141) {
+                    for (i, u) in users.iter().take(8).enumerate() {
+                        list[16 * i..16 * i + 16].copy_from_slice(&u.uid);
+                    }
+                } else {
+                    list[..16].copy_from_slice(&current_user());
+                }
                 let _ = write_out(ctx, req, 0, &list);
                 Reply::ok()
             }
             // GetLastOpenedUser / TrySelectUserWithoutInteraction
-            4 | 51 => Reply::ok().with_data(&USER_ID),
+            4 | 51 => Reply::ok().with_data(&current_user()),
             // GetProfile(uid) -> IProfile
-            5 => Reply::ok().move_service(Box::new(Profile)),
+            5 => match asked {
+                Some(user) => Reply::ok().move_service(Box::new(Profile { user })),
+                // acc's ResultUserNotFound (124/100).
+                None => Reply::err(124 | (100 << 9)),
+            },
             // IsUserRegistrationRequestPermitted / IsUserAccountSwitchLocked
             50 | 150 => Reply::ok().u32(0),
             // InitializeApplicationInfoV0 / InitializeApplicationInfo / ...Restricted
@@ -304,7 +385,9 @@ impl Service for Acc {
     }
 }
 
-struct Profile;
+struct Profile {
+    user: User,
+}
 
 /// The user's profile picture: an original plain avatar (assets/profile.jpg).
 const PROFILE_IMAGE: &[u8] = include_bytes!("../../assets/profile.jpg");
@@ -318,10 +401,10 @@ impl Service for Profile {
             // Get -> ProfileBase, and UserData into the buffer
             0 => {
                 let _ = write_out(ctx, req, 0, &[0u8; 0x80]);
-                Reply::ok().with_data(&profile_base())
+                Reply::ok().with_data(&profile_base(&self.user))
             }
             // GetBase -> ProfileBase
-            1 => Reply::ok().with_data(&profile_base()),
+            1 => Reply::ok().with_data(&profile_base(&self.user)),
             // GetImageSize / LoadImage (into the out buffer): every console
             // user has a 256x256 JPEG; games decode it (Animal Crossing's
             // libjpeg gave up on an empty one and longjmp'd out).
@@ -459,6 +542,44 @@ impl Service for ParentalControl {
             // Everything is permitted: checks and confirmations succeed and
             // queries (IsRestrictionEnabled, GetSafetyLevel...) read 0.
             _ => ok_zero(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- ngc:u
+
+/// The profanity filter (nn::ngc, newer SDKs: Animal Crossing 3.0.x checks
+/// names and messages with it). Nothing is filtered: every word passes and
+/// masked text comes back as it went in.
+pub struct Ngc;
+
+impl Service for Ngc {
+    fn name(&self) -> &str {
+        "ngc:u"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // GetContentVersion -> u32
+            0 => Reply::ok().u32(1),
+            // Check(flags, text) -> u32 mask of the patterns hit: none
+            1 => Reply::ok().u32(0),
+            // Mask(flags, text in) -> (u32 words masked, text out): the same text
+            2 => {
+                let text = match req.in_buffer(0) {
+                    Some(b) => match ctx.mem.read_vec(b.addr, b.size as usize) {
+                        Ok(v) => v,
+                        Err(e) => return Reply::err(e),
+                    },
+                    None => Vec::new(),
+                };
+                match write_out(ctx, req, 0, &text) {
+                    Ok(_) => Reply::ok().u32(0),
+                    Err(e) => Reply::err(e),
+                }
+            }
+            // Reload
+            3 => Reply::ok(),
+            c => unknown(ctx, "ngc:u", c),
         }
     }
 }
@@ -724,6 +845,7 @@ impl Service for Bcat {
 /// Registers every service in this module.
 pub fn register(r: &mut super::Registry, shared_fonts: Option<PathBuf>, dlc: Vec<(u64, PathBuf)>) {
     r.register("lm", || Box::new(Lm));
+    r.register("ngc:u", || Box::new(Ngc));
     r.register("fatal:u", || Box::new(Fatal));
     let fonts = Arc::new(SharedFonts::load(shared_fonts.as_deref()));
     // The software keyboard draws with the console's standard font.
@@ -944,6 +1066,18 @@ impl Service for Ssl {
             6 => Reply::ok().u32(0),
             c => unknown(ctx, "ssl", c),
         }
+    }
+}
+
+#[cfg(test)]
+mod user_tests {
+    use super::*;
+
+    #[test]
+    fn user_ids_stay_sixteen_bytes() {
+        assert_eq!(&user_id(1), b"swrc-local-user1");
+        assert_eq!(&user_id(2), b"swrc-local-user2");
+        assert_eq!(&user_id(12), b"swrc-local-use12");
     }
 }
 

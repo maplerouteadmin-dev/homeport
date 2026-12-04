@@ -609,13 +609,55 @@ fn run_compiler(mut cmd: Command, dir: &Path, sources: &[String], ext: &str, pro
 #[cfg(windows)]
 fn quiet(mut c: Command) -> Command {
     use std::os::windows::process::CommandExt;
+    stop_children_with_us();
     c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     c
 }
 
 #[cfg(not(windows))]
-fn quiet(c: Command) -> Command {
+fn quiet(mut c: Command) -> Command {
+    // The compiler is stopped when this process ends (a cancelled Prepare
+    // game): an orphan keeps the generated files open, and the next
+    // prepare can't write them.
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        c.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
     c
+}
+
+/// Puts this process in a job whose processes all end when it does, so the
+/// compilers it starts stop with it (a cancelled Prepare game, a killed
+/// build): an orphan keeps the generated files open and the next prepare
+/// can't write them ("a user-mapped section open"). Once per process.
+#[cfg(windows)]
+fn stop_children_with_us() {
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        // The handle is left open on purpose: it closes when this process
+        // ends, and that ends the job's processes.
+        AssignProcessToJobObject(job, GetCurrentProcess());
+    });
 }
 
 #[cfg(test)]

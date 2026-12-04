@@ -816,6 +816,50 @@ pub struct Devices {
     stick_menu: Option<(minifb::Key, std::time::Instant, std::time::Instant)>,
     /// How the last-used controller labels its buttons, for the hint line.
     keyboard_hint: String,
+    /// The game asks for players (party play): the request's number and
+    /// the devices that joined so far, in order.
+    joining: Option<(u64, Vec<Joiner>)>,
+    /// The players chosen last time the game asked: device order is player
+    /// order, and devices that didn't join drive no one. Lasts the session.
+    party: Option<Vec<Joiner>>,
+    /// Each controller's place this session: one that goes away leaves its
+    /// place for the next to connect, so a pad that drops out and comes
+    /// back is the same player again.
+    slots: Vec<Option<gilrs::GamepadId>>,
+}
+
+/// A device taking part in party play.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Joiner {
+    Keyboard,
+    /// A controller, by its place (see `Devices::slots`).
+    Pad(usize),
+}
+
+/// What a press means on the "Connect controllers" screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinPress {
+    /// Any button.
+    Other,
+    Confirm,
+    Cancel,
+}
+
+/// Applies a press from `device` to the players joined so far: a new device
+/// joins (while there is room); player 1's confirm finishes (once enough
+/// joined) and cancel gives up. Returns Some(answer) when done.
+pub fn join_press(joined: &mut Vec<Joiner>, req: crate::party::Request, device: Joiner, press: JoinPress) -> Option<Option<u8>> {
+    if joined.first() == Some(&device) {
+        return match press {
+            JoinPress::Confirm if joined.len() >= req.min as usize => Some(Some(joined.len() as u8)),
+            JoinPress::Cancel => Some(None),
+            _ => None,
+        };
+    }
+    if !joined.contains(&device) && joined.len() < req.max as usize {
+        joined.push(device);
+    }
+    None
 }
 
 /// Characters typed and keys pressed (with the system's key repeat).
@@ -877,7 +921,7 @@ const DEBUG_TITLE: &str = "Debug   F1/Esc: close   Tab: controllers   Up/Down: s
 const PAD_ROWS: usize = 2;
 
 /// Rows of the Graphics page.
-const GRAPHICS_ROWS: usize = 5;
+const GRAPHICS_ROWS: usize = 6;
 const KEYS_TITLE: &str = "Keyboard   Esc: back   Up/Down: select   Enter: rebind   Backspace: default";
 const PERF_TITLE: &str = "Performance   F1/Esc: close   Tab: debug";
 /// Text rows the frame-time graph takes on the Performance page.
@@ -913,6 +957,9 @@ impl Devices {
             debug_note: String::new(),
             keyboard: Default::default(),
             keyboard_open: false,
+            joining: None,
+            party: None,
+            slots: Vec::new(),
             typed: Default::default(),
             held_dir: None,
             hold_until_release: false,
@@ -1073,21 +1120,43 @@ impl Devices {
             }
         }
         let connected: Vec<gilrs::GamepadId> = g.gamepads().filter(|(_, p)| p.is_connected()).map(|(id, _)| id).collect();
-        // Keep connection order: existing pads first, then new ones.
-        self.pads.retain(|(id, _)| connected.contains(id));
-        for id in connected {
-            if !self.pads.iter().any(|(i, _)| *i == id) {
-                let p = g.gamepad(id);
+        // Places: a pad that went away frees its place; a new one takes the
+        // first free place, else a new one at the end.
+        for slot in self.slots.iter_mut() {
+            if slot.is_some_and(|id| !connected.contains(&id)) {
+                *slot = None;
+            }
+        }
+        for id in &connected {
+            if !self.slots.contains(&Some(*id)) {
+                match self.slots.iter_mut().find(|s| s.is_none()) {
+                    Some(free) => *free = Some(*id),
+                    None => self.slots.push(Some(*id)),
+                }
+            }
+        }
+        // The pads in place order.
+        self.pads = self
+            .slots
+            .iter()
+            .flatten()
+            .map(|id| {
+                let p = g.gamepad(*id);
                 let uuid: String = p.uuid().iter().map(|b| format!("{b:02x}")).collect();
-                self.pads.push((
-                    id,
+                (
+                    *id,
                     PadInfo {
                         id: uuid,
                         name: p.name().to_string(),
                     },
-                ));
-            }
-        }
+                )
+            })
+            .collect();
+    }
+
+    /// The place of a connected pad.
+    fn slot_of(&self, id: gilrs::GamepadId) -> usize {
+        self.slots.iter().position(|s| *s == Some(id)).unwrap_or(usize::MAX)
     }
 
     /// The saved setting of pad `index`, or one with its defaults.
@@ -1141,10 +1210,90 @@ impl Devices {
         )
     }
 
+    /// Players for (keyboard, each pad) as played now: the party's order
+    /// while one was chosen, else the settings.
+    fn live_players(&self) -> (u8, Vec<u8>) {
+        let (kb, pads) = self.players();
+        let Some(party) = &self.party else { return (kb, pads) };
+        let player = |j: Joiner| party.iter().position(|p| *p == j).map(|i| i as u8 + 1).unwrap_or(0);
+        (
+            player(Joiner::Keyboard),
+            self.pads.iter().map(|(id, _)| player(Joiner::Pad(self.slot_of(*id)))).collect(),
+        )
+    }
+
+    /// The "Connect controllers" screen's input: presses join, player 1
+    /// confirms or cancels.
+    fn join_input(&mut self, req: crate::party::Request, pressed: &[minifb::Key], pad_presses: &[(gilrs::GamepadId, gilrs::Button)]) {
+        use minifb::Key;
+        let Some((n, mut joined)) = self.joining.take() else { return };
+        let mut events: Vec<(Joiner, JoinPress)> = Vec::new();
+        for k in pressed {
+            let press = match k {
+                Key::Enter | Key::NumPadEnter | Key::Space => JoinPress::Confirm,
+                Key::Escape | Key::Backspace => JoinPress::Cancel,
+                _ => JoinPress::Other,
+            };
+            events.push((Joiner::Keyboard, press));
+        }
+        for (id, btn) in pad_presses {
+            let Some(i) = self.pads.iter().position(|(p, _)| p == id) else { continue };
+            let map = self.pad_setting(i).mapping();
+            let press = match map.iter().find(|(_, h)| h == btn).map(|(bit, _)| *bit) {
+                Some(b::A | b::PLUS) => JoinPress::Confirm,
+                Some(b::B | b::MINUS) => JoinPress::Cancel,
+                _ => JoinPress::Other,
+            };
+            events.push((Joiner::Pad(self.slot_of(*id)), press));
+        }
+        for (device, press) in events {
+            if let Some(answer) = join_press(&mut joined, req, device, press) {
+                if answer.is_some() {
+                    self.party = Some(joined);
+                }
+                crate::party::answer(answer);
+                self.hold_until_release = true;
+                return;
+            }
+        }
+        self.joining = Some((n, joined));
+    }
+
+    /// Names of the players who joined, for the screen.
+    fn joiner_names(&self) -> Vec<String> {
+        let Some((_, joined)) = &self.joining else { return Vec::new() };
+        joined
+            .iter()
+            .map(|j| match j {
+                Joiner::Keyboard => "Keyboard".to_string(),
+                Joiner::Pad(slot) => self
+                    .pads
+                    .iter()
+                    .find(|(p, _)| self.slot_of(*p) == *slot)
+                    .map(|(_, i)| i.name.clone())
+                    .unwrap_or_default(),
+            })
+            .collect()
+    }
+
     /// Players for (keyboard, each pad), current settings applied.
     fn players(&self) -> (u8, Vec<u8>) {
-        let infos: Vec<PadInfo> = self.pads.iter().map(|(_, i)| i.clone()).collect();
-        (self.settings.keyboard.player, assign_players(&self.settings, &infos))
+        // Assigned over the places, a free one standing in for its pad (so
+        // the others keep their numbers while it is away).
+        let infos: Vec<PadInfo> = self
+            .slots
+            .iter()
+            .map(|s| match s.and_then(|id| self.pads.iter().find(|(p, _)| *p == id)) {
+                Some((_, info)) => info.clone(),
+                None => PadInfo {
+                    id: String::new(),
+                    name: String::new(),
+                },
+            })
+            .collect();
+        let by_slot = assign_players(&self.settings, &infos);
+        let pads = self.pads.iter().map(|(id, _)| by_slot.get(self.slot_of(*id)).copied().unwrap_or(0)).collect();
+        (self.settings.keyboard.player, pads)
     }
 
     fn set_pad_player(&mut self, index: usize, player: u8) {
@@ -1190,6 +1339,18 @@ impl Devices {
             self.keyboard_open = false;
             *self.typed.lock().unwrap_or_else(|e| e.into_inner()) = Typed::default();
         }
+        // The game asks for players: a fresh "Connect controllers" screen
+        // for each request.
+        let party_req = crate::party::current();
+        match (party_req, &self.joining) {
+            (Some((n, _)), j) if j.as_ref().is_none_or(|(m, _)| *m != n) => {
+                self.joining = Some((n, Vec::new()));
+                self.panel = None;
+                self.release_mouse(win);
+            }
+            (None, Some(_)) => self.joining = None,
+            _ => {}
+        }
         // Per-thread CPU figures only while the Performance page shows.
         crate::stats::want_threads(self.panel == Some(Panel::Performance));
         // Choose a save (before the game starts): it takes all input.
@@ -1227,6 +1388,8 @@ impl Devices {
         });
         if self.keyboard_open {
             self.keyboard_input(&pad_presses);
+        } else if let (Some((_, req)), Some(_)) = (party_req, &self.joining) {
+            self.join_input(req, &pressed, &pad_presses);
         } else if pressed.contains(&Key::F1) || combo {
             self.panel = match self.panel {
                 Some(_) => {
@@ -1290,7 +1453,7 @@ impl Devices {
             }
         }
         // Mouse capture: click to capture, Esc or losing focus releases.
-        let kb_player = self.settings.keyboard.player;
+        let (kb_player, pad_players) = self.live_players();
         if self.mouse.captured && (pressed.contains(&Key::Escape) || !win.is_active() || self.keyboard_open) {
             self.release_mouse(win);
         } else if !self.mouse.captured
@@ -1336,7 +1499,6 @@ impl Devices {
             }
             samples.push((kb_player, kb));
         }
-        let (_, pad_players) = self.players();
         for (i, player) in pad_players.iter().enumerate() {
             samples.push((*player, self.pad_sample(i)));
         }
@@ -1345,7 +1507,7 @@ impl Devices {
         if self.hold_until_release && merged.iter().flatten().all(|p| p.0 == 0) {
             self.hold_until_release = false;
         }
-        if self.panel.is_some() || self.keyboard_open || self.hold_until_release {
+        if self.panel.is_some() || self.keyboard_open || self.joining.is_some() || self.hold_until_release {
             // The game sees controllers but no input while the panel or the
             // keyboard is open (and until the buttons that closed it are
             // let go).
@@ -1489,6 +1651,7 @@ impl Devices {
                                 1 => g.step_anisotropy(*k == Key::Right),
                                 2 => g.stretch = !g.stretch,
                                 3 => g.fsr = !g.fsr,
+                                4 => g.fxaa = !g.fxaa,
                                 _ => g.fullscreen = !g.fullscreen,
                             }
                             g.apply();
@@ -1645,7 +1808,11 @@ impl Devices {
     }
 
     pub fn overlay_open(&self) -> bool {
-        self.panel.is_some() || self.keyboard_open || self.hint_until.is_some_and(|t| std::time::Instant::now() < t) || crate::savepicker::active()
+        self.panel.is_some()
+            || self.keyboard_open
+            || self.joining.is_some()
+            || self.hint_until.is_some_and(|t| std::time::Instant::now() < t)
+            || crate::savepicker::active()
     }
 
     /// The game's button prompts follow player 1's controller: its prompt
@@ -1689,6 +1856,10 @@ impl Devices {
         }
         if self.keyboard_open {
             self.keyboard.draw(buf, w, h, &self.keyboard_hint);
+            return;
+        }
+        if let (Some(_), Some((_, req))) = (&self.joining, crate::party::current()) {
+            crate::menu_ui::draw_join(buf, w, h, req.min, req.max, &self.joiner_names());
             return;
         }
         let Some(panel) = self.panel else {
@@ -1815,9 +1986,10 @@ impl Devices {
                     sel == 2,
                 ));
                 lines.push((format!("Upscaling               < {} >", if g.fsr { "FSR 1" } else { "Off" }), sel == 3));
+                lines.push((format!("Anti-aliasing           < {} >", if g.fxaa { "FXAA" } else { "Off" }), sel == 4));
                 lines.push((
                     format!("Display                 < {} >", if g.fullscreen { "Full screen" } else { "Window" }),
-                    sel == 4,
+                    sel == 5,
                 ));
                 lines.push((String::new(), false));
                 let help = match sel {
@@ -1825,6 +1997,7 @@ impl Devices {
                     1 => "Sharper ground and walls at an angle; almost free on a PC GPU.",
                     2 => "Ultrawide and 16:10 screens (Steam Deck): black bars keep the picture's shape.",
                     3 => "When the window is bigger than the picture: AMD FSR 1, sharper than plain scaling.",
+                    4 => "Smooths jagged edges in the game's final picture with fast approximate anti-aliasing.",
                     _ => "Full screen from the start next time too. F11 switches at any time.",
                 };
                 lines.push((help.to_string(), false));
@@ -1975,6 +2148,20 @@ mod tests {
         s.gamepads.push(g("b", 1));
         s.gamepads.push(g("c", 0));
         assert_eq!(assign_players(&s, &[pad("a"), pad("b"), pad("c")]), [2, 1, 0]);
+    }
+
+    #[test]
+    fn players_join_and_player_one_confirms() {
+        let req = crate::party::Request { min: 2, max: 2, single: false };
+        let mut joined = Vec::new();
+        // The keyboard's Enter joins it (as player 1) rather than starting.
+        assert_eq!(join_press(&mut joined, req, Joiner::Keyboard, JoinPress::Confirm), None);
+        assert_eq!(joined, vec![Joiner::Keyboard]);
+        // Not enough players yet: confirm does nothing.
+        assert_eq!(join_press(&mut joined, req, Joiner::Keyboard, JoinPress::Confirm), None);
+        joined.push(Joiner::Keyboard);
+        assert_eq!(join_press(&mut joined, req, Joiner::Keyboard, JoinPress::Confirm), Some(Some(2)));
+        assert_eq!(join_press(&mut joined, req, Joiner::Keyboard, JoinPress::Cancel), Some(None));
     }
 
     #[test]

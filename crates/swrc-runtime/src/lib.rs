@@ -24,6 +24,7 @@ pub mod logfile;
 pub mod memory;
 pub mod menu_ui;
 pub mod mme;
+pub mod party;
 pub mod movie;
 pub mod nvn;
 pub mod prompts;

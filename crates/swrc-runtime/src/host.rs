@@ -56,6 +56,29 @@ pub struct Runtime {
     _table: Box<HostTable>,
 }
 
+/// Ends the process at a moment no guest thread is inside a service call:
+/// with the kernel lock held, no save write is half done (they happen in
+/// fs service calls, under that lock). Then the logs are flushed and the
+/// process ends without running global teardown, which on Linux raced the
+/// game's and the GPU worker's threads still running and crashed (exit 139,
+/// seen on the Steam Deck after --exit-after-frames).
+pub struct ExitHandle(Arc<Inner>);
+
+impl ExitHandle {
+    pub fn exit(&self, code: i32) -> ! {
+        let _quiet = self.0.kernel.lock();
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        #[cfg(unix)]
+        unsafe {
+            libc::_exit(code)
+        }
+        #[cfg(not(unix))]
+        std::process::exit(code)
+    }
+}
+
 #[derive(Debug)]
 pub struct Outcome {
     pub exit_code: Option<u64>,
@@ -214,6 +237,11 @@ impl Runtime {
 
     pub fn kernel(&self) -> MutexGuard<'_, Kernel> {
         self.inner.kernel.lock()
+    }
+
+    /// Something that can end the process from any thread (see `ExitHandle`).
+    pub fn exit_handle(&self) -> ExitHandle {
+        ExitHandle(self.inner.clone())
     }
 
     /// Runs the module's entry point on the calling thread until the process exits.

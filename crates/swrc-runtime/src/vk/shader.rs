@@ -519,3 +519,63 @@ mod tests {
         assert_eq!(t.notes, vec!["x".to_string()]);
     }
 }
+
+/// The input locations a SPIR-V vertex shader declares, with their numeric
+/// kind: 'f' float, 'i' signed, 'u' unsigned integer (built-ins have no
+/// location and are left out).
+pub fn vertex_inputs(spirv: &[u32]) -> Vec<(u32, char)> {
+    use std::collections::HashMap;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_FLOAT: u32 = 22;
+    const OP_TYPE_VECTOR: u32 = 23;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_VARIABLE: u32 = 59;
+    const OP_DECORATE: u32 = 71;
+    const DECORATION_LOCATION: u32 = 30;
+    const STORAGE_INPUT: u32 = 1;
+    let mut kinds: HashMap<u32, char> = HashMap::new();
+    let mut pointers: HashMap<u32, u32> = HashMap::new();
+    let mut inputs: Vec<(u32, u32)> = Vec::new();
+    let mut locations: HashMap<u32, u32> = HashMap::new();
+    let mut i = 5;
+    while i < spirv.len() {
+        let (op, n) = (spirv[i] & 0xFFFF, (spirv[i] >> 16) as usize);
+        if n == 0 || i + n > spirv.len() {
+            break;
+        }
+        let w = &spirv[i + 1..i + n];
+        match op {
+            OP_TYPE_INT if w.len() >= 3 => {
+                kinds.insert(w[0], if w[2] != 0 { 'i' } else { 'u' });
+            }
+            OP_TYPE_FLOAT if !w.is_empty() => {
+                kinds.insert(w[0], 'f');
+            }
+            OP_TYPE_VECTOR if w.len() >= 2 => {
+                if let Some(k) = kinds.get(&w[1]).copied() {
+                    kinds.insert(w[0], k);
+                }
+            }
+            OP_TYPE_POINTER if w.len() >= 3 && w[1] == STORAGE_INPUT => {
+                pointers.insert(w[0], w[2]);
+            }
+            OP_VARIABLE if w.len() >= 3 && w[2] == STORAGE_INPUT => inputs.push((w[1], w[0])),
+            OP_DECORATE if w.len() >= 3 && w[1] == DECORATION_LOCATION => {
+                locations.insert(w[0], w[2]);
+            }
+            _ => {}
+        }
+        i += n;
+    }
+    let mut out: Vec<(u32, char)> = inputs
+        .iter()
+        .filter_map(|(id, ptr)| {
+            let loc = *locations.get(id)?;
+            let kind = pointers.get(ptr).and_then(|t| kinds.get(t)).copied().unwrap_or('f');
+            Some((loc, kind))
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}

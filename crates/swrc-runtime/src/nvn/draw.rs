@@ -39,6 +39,10 @@ pub struct Stage {
 /// NVNshaderStage order: vertex, fragment, geometry, tess control, tess eval, compute.
 const NVN_STAGES: usize = 6;
 
+/// The vertex stream that feeds zeros to inputs with no attribute (NVN has
+/// streams 0-15).
+const ZERO_STREAM: u32 = 16;
+
 fn nvn_stage(s: ShaderStage) -> usize {
     match s {
         ShaderStage::Vertex => 0,
@@ -73,6 +77,10 @@ pub struct DrawState {
     pub depth_stencil: u64,
     pub polygon: u32,
     pub blend_color: [f32; 4],
+    /// SetAlphaRef: what the alpha test (ColorState bits 12-15) compares with.
+    pub alpha_ref: f32,
+    /// MultisampleState byte 2: alpha to coverage.
+    pub alpha_to_coverage: bool,
     /// x, y, w, h as the title gives them.
     pub viewport: Option<[f32; 4]>,
     pub depth_range: (f32, f32),
@@ -106,6 +114,8 @@ impl Default for DrawState {
             depth_stencil: 0,
             polygon: 1 << 2 | 2 << 3,
             blend_color: [0.0; 4],
+            alpha_ref: 0.0,
+            alpha_to_coverage: false,
             viewport: None,
             depth_range: (0.0, 1.0),
             polygon_offset: (0.0, 0.0, 0.0),
@@ -279,6 +289,7 @@ pub fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Option<Vec<u8>> {
         "nvnCommandBufferBindTextures" | "nvnCommandBufferBindImages" => read(c.arg(4), 8 * n(3)),
         "nvnCommandBufferBindBlendState" | "nvnCommandBufferBindDepthStencilState" => read(c.arg(1), 8),
         "nvnCommandBufferBindChannelMaskState" | "nvnCommandBufferBindColorState" | "nvnCommandBufferBindPolygonState" => read(c.arg(1), 4),
+        "nvnCommandBufferBindMultisampleState" => read(c.arg(1), 0x18),
         "nvnCommandBufferSetBlendColor" => read(c.arg(1), 16),
         "nvnCommandBufferSetDepthRanges" => read(c.arg(3), 8 * n(2)),
         // Set{Texture,Sampler}Pool(cmd, pool): {memory pool, offset, count} -> {base, count}
@@ -366,12 +377,18 @@ pub fn execute(c: &mut Exec, op: &Op, g: Option<&mut Backend>) -> bool {
         }
         // Bind{Uniform,Storage}Buffer(cmd, stage, index, address, size)
         K::BindUniformBuffer | K::BindStorageBuffer => {
+            if crate::env_flag!("SWRC_BINDLOG") && op.kind == K::BindUniformBuffer {
+                eprintln!("[bind] ubo stage {} index {} @{:x}+{:x}", x[1], x[2], x[3], x[4]);
+            }
             let list = if op.kind == K::BindUniformBuffer { &mut s.ubos } else { &mut s.ssbos };
             if let Some(b) = list.get_mut(x[1] as usize).and_then(|l| l.get_mut(x[2] as usize)) {
                 *b = (x[3], x[4]);
             }
         }
         K::BindUniformBuffers | K::BindStorageBuffers => {
+            if crate::env_flag!("SWRC_BINDLOG") && op.kind == K::BindUniformBuffers {
+                eprintln!("[bind] ubos stage {} first {} count {}", x[1], x[2], d.len() / 16);
+            }
             let list = if op.kind == K::BindUniformBuffers { &mut s.ubos } else { &mut s.ssbos };
             for (i, r) in d.as_chunks::<16>().0.iter().enumerate() {
                 if let Some(b) = list.get_mut(x[1] as usize).and_then(|l| l.get_mut(x[2] as usize + i)) {
@@ -448,13 +465,10 @@ pub fn execute(c: &mut Exec, op: &Op, g: Option<&mut Backend>) -> bool {
         K::SetDepthClamp => s.depth_clamp = x[1] & 0xFF != 0,
         K::SetPatchSize => s.patch_size = x[1] as u32,
         // Accepted, not modelled yet.
-        K::BindMultisampleState
-        | K::SetLineWidth
-        | K::SetPointSize
-        | K::SetSampleMask
-        | K::SetConservativeRasterEnable
-        | K::SetShaderScratchMemory
-        | K::SetAlphaRef => {}
+        K::BindMultisampleState => s.alpha_to_coverage = d.get(2).is_some_and(|b| *b != 0),
+        K::SetLineWidth | K::SetPointSize | K::SetSampleMask | K::SetConservativeRasterEnable | K::SetShaderScratchMemory => {}
+        // SetAlphaRef(cmd, float reference)
+        K::SetAlphaRef => s.alpha_ref = op.f[0],
         // DispatchCompute(cmd, groups x, y, z)
         K::DispatchCompute => {
             // GPU execution runs on one thread: the state is borrowed, not copied.
@@ -930,6 +944,35 @@ fn prepare(
             used_streams.push(stream);
         }
     }
+    // Inputs the vertex shader declares but the game left without an
+    // attribute read zero, as on the console (NVN gives disabled attributes
+    // a constant): from a stride-0 zero buffer on a stream of their own.
+    // Left undefined, Animal Crossing's ground read leftover vertex data
+    // as a colour it adds to the grass (white or cyan, changing frame to
+    // frame). Project Dodo does the same (nvn_pipeline.cpp).
+    if let Some(vs) = st.stages.iter().find(|s| s.program.stage == ShaderStage::Vertex) {
+        let mut zero = false;
+        for (loc, kind) in crate::vk::shader::vertex_inputs(&vs.spirv.spirv) {
+            if attribs.iter().any(|a: &Attrib| a.location == loc) {
+                continue;
+            }
+            let format = match kind {
+                'i' => vk::Format::R32G32B32A32_SINT,
+                'u' => vk::Format::R32G32B32A32_UINT,
+                _ => vk::Format::R32G32B32A32_SFLOAT,
+            };
+            attribs.push(Attrib {
+                location: loc,
+                stream: ZERO_STREAM,
+                format,
+                offset: 0,
+            });
+            zero = true;
+        }
+        if zero {
+            used_streams.push(ZERO_STREAM);
+        }
+    }
     used_streams.sort();
     let streams: Vec<(u32, bool)> = used_streams
         .iter()
@@ -963,12 +1006,46 @@ fn prepare(
     order.sort_by_key(|s| pipeline::stage_index(s.program.stage));
     // Integer vertex inputs and integer colour targets change the shaders.
     let fout: serde_json::Map<String, serde_json::Value> = key_colors_int(&color_formats);
+    // The alpha test (NVN's AlphaFunc in ColorState bits 12-15: 1 never ...
+    // 8 always) is done in the fragment shader, as on Maxwell: the game's
+    // effects draw a sprite's depth first with it (a flat colour, cut to
+    // the sprite's shape by the test), so without it every particle was a
+    // hard-edged quad (Animal Crossing's campfire; Project Dodo,
+    // nvn_spirv_alpha.cpp, found the same).
+    // Unsigned float targets (R11G11B10F, E5B9G9R9): Maxwell stores NaN and
+    // negative results there as 0, a PC GPU keeps NaN, which then spreads
+    // through the game's blurs and mips (Animal Crossing's sky probe: black
+    // and red cliff tops, and a washed-out white ground lighting the grass).
+    let uflt: Vec<usize> = color_formats
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(**f, vk::Format::B10G11R11_UFLOAT_PACK32 | vk::Format::E5B9G9R9_UFLOAT_PACK32))
+        .map(|(i, _)| i)
+        .collect();
+    let alpha_func = bits(st.color as u64, 12, 4);
+    let alpha_test = (1..=7).contains(&alpha_func).then(|| serde_json::json!([alpha_func, st.alpha_ref]));
     for s in order.iter_mut() {
-        let extra = match s.program.stage {
-            ShaderStage::Vertex if !attr_types.is_empty() => serde_json::Map::from_iter([("attr".to_string(), serde_json::Value::Object(attr_types.clone()))]),
-            ShaderStage::Fragment if !fout.is_empty() => serde_json::Map::from_iter([("fout".to_string(), serde_json::Value::Object(fout.clone()))]),
-            _ => continue,
-        };
+        let mut extra = serde_json::Map::new();
+        match s.program.stage {
+            ShaderStage::Vertex if !attr_types.is_empty() => {
+                extra.insert("attr".to_string(), serde_json::Value::Object(attr_types.clone()));
+            }
+            ShaderStage::Fragment => {
+                if !fout.is_empty() {
+                    extra.insert("fout".to_string(), serde_json::Value::Object(fout.clone()));
+                }
+                if let Some(a) = &alpha_test {
+                    extra.insert("alpha_test".to_string(), a.clone());
+                }
+                if !uflt.is_empty() {
+                    extra.insert("uflt".to_string(), serde_json::json!(uflt));
+                }
+            }
+            _ => {}
+        }
+        if extra.is_empty() {
+            continue;
+        }
         match variant(c, s, extra) {
             Some(v) => *s = v,
             None if VARIANT_PENDING.with(|p| p.replace(false)) => return Err(crate::vk::shader::PENDING.into()),
@@ -989,6 +1066,7 @@ fn prepare(
         depth_clamp: st.depth_clamp,
         depth_minus_one,
         patch_points: st.patch_size,
+        alpha_to_coverage: st.alpha_to_coverage,
     };
     // SWRC_SKIP=key,key: skip draws whose shaders match (debugging).
     static SKIP: std::sync::LazyLock<Option<&'static str>> = std::sync::LazyLock::new(|| crate::envs::var("SWRC_SKIP"));
@@ -1293,7 +1371,16 @@ fn draw_on(
         topology: topo,
         depth_test: bits(ds, 0, 1) != 0 && !crate::env_flag!("SWRC_NODEPTH"),
         depth_write: bits(ds, 1, 1) != 0,
-        depth_op: compare(bits(ds, 2, 4)),
+        // EQUAL with depth writes off (a pass over the depth an earlier pass
+        // laid down) as LEQUAL: the two passes' depths differ in the last
+        // bits on PC GPUs, so EQUAL dropped most of the later pass and the
+        // layer under it showed (Animal Crossing's ground: snow over the
+        // grass; Project Dodo's nvn_pipeline.cpp does the same).
+        // SWRC_EXACT_EQUAL=1 keeps EQUAL (comparing).
+        depth_op: match compare(bits(ds, 2, 4)) {
+            vk::CompareOp::EQUAL if bits(ds, 1, 1) == 0 && !crate::env_flag!("SWRC_EXACT_EQUAL") => vk::CompareOp::LESS_OR_EQUAL,
+            op => op,
+        },
         depth_bounds: st.depth_bounds,
         stencil_test: bits(ds, 6, 1) != 0,
         stencil_ops: [(f.0, f.1, f.2, compare(bits(ds, 7, 4))), (b.0, b.1, b.2, compare(bits(ds, 11, 4)))],
@@ -1303,6 +1390,42 @@ fn draw_on(
         primitive_restart: st.primitive_restart,
         rasterizer_discard: st.rasterizer_discard,
     };
+    // SWRC_UBOLOG=<shader key part>: the vertex uniform buffers (first 0x100
+    // bytes, as read now from guest memory) of draws using that shader,
+    // once per buffer contents (debugging).
+    if let Some(k) = crate::envs::var("SWRC_UBOLOG")
+        && st.stages.iter().any(|s| s.key.contains(k))
+    {
+        static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+        static TABLES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if TABLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            eprintln!("[ubolog] table vertex {:x?} fragment {:x?}", &st.ubos[0][..8], &st.ubos[1][..8]);
+        }
+        for (stage, ns) in [("vertex", nvn_stage(ShaderStage::Vertex)), ("fragment", nvn_stage(ShaderStage::Fragment))] {
+            for (i, (addr, size)) in st.ubos[ns].iter().enumerate().filter(|(_, u)| u.0 != 0) {
+                let bytes = c.k.mem.read_vec(*addr, (*size).min(0x400) as usize).unwrap_or_default();
+                let h = {
+                    use std::hash::{Hash, Hasher};
+                    let mut x = std::collections::hash_map::DefaultHasher::new();
+                    bytes.hash(&mut x);
+                    i.hash(&mut x);
+                    x.finish()
+                };
+                let mut seen = SEEN.lock().unwrap();
+                if seen.contains(&h) || seen.len() > 2000 {
+                    continue;
+                }
+                seen.push(h);
+                let words: Vec<String> = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|w| format!("{:.4}", f32::from_bits(u32::from_le_bytes(*w))))
+                    .collect();
+                eprintln!("[ubolog] {stage} c{} @{addr:x}+{size:x}: {}", i + 3, words.join(" "));
+            }
+        }
+    }
     let by_size = drawlog_size().is_some_and(|v| v == format!("{}x{}", extent.width, extent.height));
     if by_size {
         // Each fragment uniform buffer's first 0x400 bytes, as words.

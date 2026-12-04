@@ -119,6 +119,41 @@ fn after_call(f: &Function, ret: u64) -> String {
 /// crashed reading a font another thread had just reset).
 const SERIALIZED: &[&str] = &["_ZN2nn6fontll", "FSS_"];
 
+/// C run before one instruction of one game build: a race the console's
+/// thread order never shows, guarded where it bites. Matched by address
+/// and the exact words from there on, so any other build is left alone.
+struct Guard {
+    at: u64,
+    words: &'static [u32],
+    code: &'static str,
+    why: &'static str,
+}
+
+const GUARDS: &[Guard] = &[
+    // Animal Crossing 3.0.2/3.0.3, main+0x6d659c (`cbz x8` on the Phive
+    // world singleton): a Havok job worker can run while the singleton is
+    // half built (its system pointer still null) and fault on address 8,
+    // about one start in twelve during the Nook Inc. scene load. Treated
+    // as not there yet, as the cbz already does for a null singleton.
+    // Found by Project Dodo (MIT), games/acnh/game.cpp phive_half_built.
+    Guard {
+        at: 0x86d_c59c,
+        words: &[0xb400_0108, 0xf940_0508, 0xf940_0500, 0xf940_0008],
+        code: "if (c->x[8] != 0) { uint64_t s_ = swrc_ld64(m, c->x[8] + 8); if (s_ == 0 || swrc_ld64(m, s_ + 8) == 0) c->x[8] = 0; }",
+        why: "Animal Crossing 3.0.x: Phive singleton half built",
+    },
+];
+
+fn guard_at(f: &Function, a: u64) -> Option<&'static Guard> {
+    let g = GUARDS.iter().find(|g| g.at == a)?;
+    let matches = g
+        .words
+        .iter()
+        .enumerate()
+        .all(|(i, w)| f.insns.get(&(a + 4 * i as u64)).is_some_and(|l| l.word == *w));
+    matches.then_some(g)
+}
+
 fn serialized(f: &Function) -> bool {
     f.name.as_deref().is_some_and(|n| SERIALIZED.iter().any(|p| n.starts_with(p)))
 }
@@ -152,8 +187,16 @@ fn emit_function(out: &mut String, prog: &Program, f: &Function) {
         return;
     }
     let mut body = String::new();
+    // Code before the entry (a jump table pointing back into the code
+    // before a split-off tail): instructions are written in address order,
+    // so start at the entry, not the first of them. Without this the
+    // loader's relocation function ran from the wrong instruction.
+    let entry_after_code = f.insns.keys().next().is_some_and(|first| *first < f.start);
+    if entry_after_code {
+        let _ = writeln!(body, "    goto L_{:x};", f.start);
+    }
     for (&a, l) in &f.insns {
-        if f.labels.contains(&a) {
+        if f.labels.contains(&a) || (entry_after_code && a == f.start) {
             let _ = writeln!(body, "L_{a:x}:;");
         }
         let (pre, post) = sync_markers(&l.code);
@@ -225,6 +268,9 @@ fn emit_function(out: &mut String, prog: &Program, f: &Function) {
                 false
             }
         };
+        if let Some(g) = guard_at(f, a) {
+            let _ = writeln!(body, "    /* guard: {} */ {}", g.why, g.code);
+        }
         let _ = writeln!(body, "    /* {a:x}: {:08x} */ {}", l.word, s.trim_start());
         if falls && !f.insns.contains_key(&(a + 4)) {
             let _ = writeln!(body, "    {SPILL}swrc_unimpl(c, 0x{:x}ull, 0); return;", a + 4);

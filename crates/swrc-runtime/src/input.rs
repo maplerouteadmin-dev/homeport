@@ -2,7 +2,9 @@
 //! guest's hid shared memory as player 1's Pro Controller, in the layout libnx
 //! reads (offsets from libnx's hid.h, measured with devkitA64).
 
+use crate::kernel::Event;
 use crate::memory::GuestMemory;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -49,15 +51,25 @@ pub fn live_trace() -> bool {
     LIVE_TRACE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A scripted press: (buttons, first frame, end frame, period).
-type Press = (u64, u64, u64, u64);
+/// A scripted press: (player index, buttons, first frame, end frame, period).
+type Press = (usize, u64, u64, u64, u64);
 
-/// Parses "A:600-6000/90;PLUS:300-301/1" (button, frame range, period),
-/// shifting frames by `base`.
+/// Parses "A:600-6000/90;PLUS:300-301/1;P2.A:700-710/1" (an optional
+/// player, button, frame range, period), shifting frames by `base`.
 fn parse_script(text: &str, base: u64) -> Vec<Press> {
     text.split([';', '\n'])
         .filter_map(|part| {
             let (name, range) = part.trim().split_once(':')?;
+            let (player, name) = match name.split_once('.') {
+                Some((p, n)) if p.len() >= 2 && p.as_bytes()[0].eq_ignore_ascii_case(&b'p') => {
+                    let p: usize = p[1..].parse().ok()?;
+                    if !(1..=MAX_PLAYERS).contains(&p) {
+                        return None;
+                    }
+                    (p - 1, n)
+                }
+                _ => (0, name),
+            };
             let (range, period) = range.split_once('/').unwrap_or((range, "1"));
             let (from, to) = range.split_once('-')?;
             let b = match name.to_ascii_uppercase().as_str() {
@@ -78,16 +90,41 @@ fn parse_script(text: &str, base: u64) -> Vec<Press> {
                 _ => return None,
             };
             let (from, to): (u64, u64) = (from.trim().parse().ok()?, to.trim().parse().ok()?);
-            Some((b, base + from, base + to, period.trim().parse::<u64>().ok()?.max(1)))
+            Some((player, b, base + from, base + to, period.trim().parse::<u64>().ok()?.max(1)))
         })
         .collect()
 }
 
-fn held_by(script: &[Press], frame: u64) -> u64 {
-    script
-        .iter()
-        .filter(|(_, from, to, period)| frame >= *from && frame < *to && (frame - from) % period < 4.min(*period))
-        .fold(0, |acc, (b, ..)| acc | b)
+/// Buttons each player holds at `frame`.
+pub type Held = [u64; MAX_PLAYERS];
+
+fn held_by(script: &[Press], frame: u64) -> Held {
+    let mut held = [0; MAX_PLAYERS];
+    for (p, b, from, to, period) in script {
+        if frame >= *from && frame < *to && (frame - from) % period < 4.min(*period) {
+            held[*p] |= b;
+        }
+    }
+    held
+}
+
+/// Players a test run has (SWRC_PLAYERS=n: players 1..n connected with no
+/// device behind them, for party play headless), or those its script
+/// presses for.
+pub fn scripted_players() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let from_script = parse_script(&std::env::var("SWRC_PRESS").unwrap_or_default(), 0)
+            .iter()
+            .map(|p| p.0 + 1)
+            .max()
+            .unwrap_or(1);
+        crate::envs::var("SWRC_PLAYERS")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(from_script)
+            .clamp(1, MAX_PLAYERS)
+    })
 }
 
 /// Buttons a test script holds at presented frame `frame`, from
@@ -96,13 +133,13 @@ fn held_by(script: &[Press], frame: u64) -> u64 {
 /// re-read whenever it changes and its script (same format, frames relative
 /// to when it was read) is added, for driving a running game step by step.
 /// None when no script is set.
-pub fn scripted(frame: u64) -> Option<u64> {
+pub fn scripted(frame: u64) -> Option<Held> {
     static SCRIPT: std::sync::OnceLock<Vec<Press>> = std::sync::OnceLock::new();
     /// The live script file's modification time and script.
     static LIVE: std::sync::Mutex<(Option<std::time::SystemTime>, Vec<Press>)> = std::sync::Mutex::new((None, Vec::new()));
     let script = SCRIPT.get_or_init(|| parse_script(&std::env::var("SWRC_PRESS").unwrap_or_default(), 0));
     let live = std::env::var_os("SWRC_PRESS_LIVE");
-    if script.is_empty() && live.is_none() {
+    if script.is_empty() && live.is_none() && scripted_players() == 1 {
         return None;
     }
     let mut held = held_by(script, frame);
@@ -142,7 +179,9 @@ pub fn scripted(frame: u64) -> Option<u64> {
             l.1 = parse_script(&text, frame);
             eprintln!("swrc: live script at frame {frame}");
         }
-        held |= held_by(&l.1, frame);
+        for (h, l) in held.iter_mut().zip(held_by(&l.1, frame)) {
+            *h |= l;
+        }
     }
     Some(held)
 }
@@ -279,9 +318,22 @@ const LIFO_ENTRIES: u64 = 17;
 const LIFO_STORAGE: u64 = 0x20;
 const STORAGE_SIZE: u64 = 0x30;
 
-const STYLE_FULL_KEY: u32 = 1;
-const STYLE_HANDHELD: u32 = 2;
+/// NpadInternalState: the two-Joy-Con and system lifos.
+const JOY_DUAL_LIFO: u64 = 0x6C8;
+const SYSTEM_EXT_LIFO: u64 = 0x1408;
+/// Joy assignment mode (0: dual) and the colour block's attribute word.
+const JOY_ASSIGNMENT: u64 = 0x4;
+const FULL_KEY_COLOR: u64 = 0x8;
+const JOY_COLOR: u64 = 0x14;
+
+pub const STYLE_FULL_KEY: u32 = 1;
+pub const STYLE_HANDHELD: u32 = 2;
+pub const STYLE_JOY_DUAL: u32 = 4;
 const DEVICE_FULL_KEY: u32 = 1;
+/// JoyLeft | JoyRight
+const DEVICE_JOY_DUAL: u32 = (1 << 4) | (1 << 5);
+/// IsLeftConnected | IsRightConnected (with IsConnected).
+const ATTR_JOYS_CONNECTED: u32 = (1 << 2) | (1 << 4);
 /// HandheldLeft | HandheldRight
 const DEVICE_HANDHELD: u32 = (1 << 2) | (1 << 3);
 const ATTR_IS_CONNECTED: u32 = 1;
@@ -289,18 +341,131 @@ const ATTR_IS_CONNECTED: u32 = 1;
 const SYSTEM_PROPS: u64 = (1 << 11) | (1 << 13) | (1 << 14) | (1 << 15);
 const MIN_INTERVAL: Duration = Duration::from_millis(4);
 
+/// NpadCondition (newer SDKs' npad accessor attaches it at 0x3E200, after
+/// the npad entries and gesture/six-axis blocks): the hold type at +8 and
+/// a "set" byte at +0xC. nn::hid::GetNpadJoyHoldType reads it and aborts
+/// with 202-710 while the byte is 0 (Animal Crossing 3.0.3's party play,
+/// on the controller screen).
+const NPAD_CONDITION: u64 = 0x3E200;
+
 /// The touch screen's lifo (TouchScreenState: sampling number, touch count,
 /// reserved, 16 TouchStates of 0x28 bytes; each kept behind its own
 /// sampling number).
 const TOUCH: u64 = 0x400;
 const TOUCH_STORAGE_SIZE: u64 = 8 + 0x10 + 16 * 0x28;
 
+/// What the game told hid about the controllers it takes (hid commands
+/// 100-125), shared by every hid session and the writer.
+pub struct NpadConfig {
+    /// SetSupportedNpadStyleSet; None until the game sets one (then every
+    /// player is a full controller and player 1 also the handheld, as
+    /// before any game asked).
+    pub style_set: Option<u32>,
+    /// SetSupportedNpadIdType; None: all.
+    pub ids: Option<Vec<u32>>,
+    pub hold_type: u64,
+    /// The style-set update event of each entry (No1-No8, Handheld, Other).
+    pub events: [Arc<Event>; NPAD_ENTRIES],
+    /// Entries connected now (by entry index), for signalling at acquisition.
+    pub connected: [bool; NPAD_ENTRIES],
+    /// Entries the game disconnected (DisconnectNpad): they stay away until
+    /// their controller presses L and R together, as on a console.
+    pub dropped: [bool; NPAD_ENTRIES],
+    /// Which npad entry each player's controller drives (SwapNpadAssignment
+    /// exchanges two: party play hands the controller that pressed L and R
+    /// to the resident who asked).
+    pub entry_of: [usize; MAX_PLAYERS],
+}
+
+pub const NPAD_ENTRIES: usize = 10;
+
+impl Default for NpadConfig {
+    fn default() -> Self {
+        NpadConfig {
+            style_set: None,
+            ids: None,
+            hold_type: 0,
+            events: std::array::from_fn(|_| Arc::new(Event::default())),
+            connected: [false; NPAD_ENTRIES],
+            dropped: [false; NPAD_ENTRIES],
+            entry_of: std::array::from_fn(|i| i),
+        }
+    }
+}
+
+pub static NPAD_CONFIG: std::sync::LazyLock<std::sync::Mutex<NpadConfig>> = std::sync::LazyLock::new(Default::default);
+
+pub fn npad_config() -> std::sync::MutexGuard<'static, NpadConfig> {
+    NPAD_CONFIG.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The shared-memory entry of an NpadIdType (No1-No8 = 0-7, Handheld =
+/// 0x20, Other = 0x10).
+pub fn npad_entry(id: u32) -> Option<usize> {
+    match id {
+        0..=7 => Some(id as usize),
+        0x20 => Some(8),
+        0x10 => Some(9),
+        _ => None,
+    }
+}
+
+/// The player LEDs a console lights for No1-No8.
+pub fn led_pattern(id: u32) -> u64 {
+    [1, 3, 7, 15, 9, 5, 13, 6].get(id as usize).copied().unwrap_or(0)
+}
+
+/// How a player shows up for the game's supported styles: (style set,
+/// device type, attributes, lifos), or None to leave it unplugged.
+fn player_style(cfg: &NpadConfig, player: usize) -> Option<(u32, u32, u32, &'static [u64])> {
+    let Some(styles) = cfg.style_set else {
+        return Some((STYLE_FULL_KEY, DEVICE_FULL_KEY, ATTR_IS_CONNECTED, &[FULL_KEY_LIFO]));
+    };
+    if let Some(ids) = &cfg.ids
+        && !ids.contains(&(player as u32))
+    {
+        return None;
+    }
+    let both = styles & (STYLE_FULL_KEY | STYLE_JOY_DUAL);
+    if both == STYLE_FULL_KEY | STYLE_JOY_DUAL {
+        // Read as a Joy-Con pair, a sample keeps only the buttons of the
+        // halves it says are attached: without IsLeftConnected and
+        // IsRightConnected, L and R never reach the game (Animal Crossing's
+        // party play reads player 2 this way for its "press L and R").
+        Some((
+            both,
+            DEVICE_FULL_KEY,
+            ATTR_IS_CONNECTED | ATTR_JOYS_CONNECTED,
+            &[FULL_KEY_LIFO, JOY_DUAL_LIFO, SYSTEM_EXT_LIFO],
+        ))
+    } else if both == STYLE_FULL_KEY {
+        Some((both, DEVICE_FULL_KEY, ATTR_IS_CONNECTED, &[FULL_KEY_LIFO, SYSTEM_EXT_LIFO]))
+    } else if both == STYLE_JOY_DUAL {
+        Some((
+            both,
+            DEVICE_JOY_DUAL,
+            ATTR_IS_CONNECTED | ATTR_JOYS_CONNECTED,
+            &[JOY_DUAL_LIFO, SYSTEM_EXT_LIFO],
+        ))
+    } else {
+        None
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct LifoCursor {
+    /// The samples' sampling number (+1 a sample). Each storage entry is
+    /// headed by twice it: newer SDKs (Animal Crossing 3.0.x's nn::hid) read
+    /// that word as a sequence lock, odd meaning "being written, read
+    /// again", and also want consecutive samples' numbers one apart; older
+    /// SDKs only check the word reads the same before and after the copy.
+    /// An odd word made 3.0.3's input read spin before its first frame.
     sampling: u64,
     tail: u64,
     count: u64,
     connected: bool,
+    /// The style set written while connected (a change is announced).
+    style: u32,
 }
 
 /// Writes controller samples into the hid shared memory's npad lifos
@@ -327,8 +492,26 @@ impl HidWriter {
         }
         self.last = Some(Instant::now());
         self.last_generation = generation;
+        let mut cfg = npad_config();
+        let _ = mem.write_u32(shmem + NPAD_CONDITION + 8, cfg.hold_type as u32);
+        let _ = mem.write(shmem + NPAD_CONDITION + 0xC, &[1]);
+        self.write_players(mem, shmem, input, &mut cfg);
+        drop(cfg);
+        write_touch(mem, shmem + TOUCH, &mut self.touch);
+    }
+
+    #[cfg(test)]
+    fn update_with(&mut self, mem: &mut GuestMemory, shmem: u64, input: &InputState, cfg: &mut NpadConfig) {
+        self.write_players(mem, shmem, input, cfg);
+    }
+
+    fn write_players(&mut self, mem: &mut GuestMemory, shmem: u64, input: &InputState, cfg: &mut NpadConfig) {
+        let handheld_ok = cfg.style_set.is_none_or(|s| s & STYLE_HANDHELD != 0) && cfg.ids.as_ref().is_none_or(|ids| ids.contains(&0x20));
+        // `player` is the npad entry here; the controller driving it is
+        // the host player assigned to it (swaps exchange them).
         for player in 0..MAX_PLAYERS {
-            let sample = input.snapshot(player);
+            let source = cfg.entry_of.iter().position(|&e| e == player).unwrap_or(player);
+            let sample = input.snapshot(source);
             let npad = shmem + NPAD + player as u64 * NPAD_ENTRY;
             // SWRC_HANDHELD_ONLY: player 1 is only the handheld controls (debugging).
             let full = if player == 0 && crate::env_flag!("SWRC_HANDHELD_ONLY") {
@@ -336,15 +519,46 @@ impl HidWriter {
             } else {
                 sample
             };
-            write_npad(mem, npad, &mut self.players[player], full, STYLE_FULL_KEY, DEVICE_FULL_KEY, FULL_KEY_LIFO);
+            // Disconnected by the game: back with L and R together.
+            if cfg.dropped[player] {
+                match full {
+                    Some((b, ..)) if b & button::L != 0 && b & button::R != 0 => {
+                        eprintln!("[hid] player {} connects again (L + R)", player + 1);
+                        cfg.dropped[player] = false;
+                    }
+                    _ => {}
+                }
+            }
+            let full = if cfg.dropped[player] { None } else { full };
+            let style = player_style(cfg, player);
+            let (full, (st, device, attrs, lifos)) = match style {
+                Some(s) => (full, s),
+                None => (None, (0, 0, 0, &[][..])),
+            };
+            if write_npad(mem, npad, &mut self.players[player], full, st, device, attrs, lifos) {
+                cfg.events[player].signal();
+            }
+            cfg.connected[player] = self.players[player].connected;
             // Player 1 is also the console's own controls (handheld mode):
             // many titles read only the Handheld npad.
             if player == 0 {
                 let handheld = shmem + NPAD + HANDHELD_INDEX * NPAD_ENTRY;
-                write_npad(mem, handheld, &mut self.handheld, sample, STYLE_HANDHELD, DEVICE_HANDHELD, HANDHELD_LIFO);
+                let sample = if handheld_ok { sample } else { None };
+                if write_npad(
+                    mem,
+                    handheld,
+                    &mut self.handheld,
+                    sample,
+                    STYLE_HANDHELD,
+                    DEVICE_HANDHELD,
+                    ATTR_IS_CONNECTED,
+                    &[HANDHELD_LIFO],
+                ) {
+                    cfg.events[HANDHELD_INDEX as usize].signal();
+                }
+                cfg.connected[HANDHELD_INDEX as usize] = self.handheld.connected;
             }
         }
-        write_touch(mem, shmem + TOUCH, &mut self.touch);
     }
 }
 
@@ -360,7 +574,7 @@ fn write_touch(mem: &mut GuestMemory, lifo: u64, cur: &mut LifoCursor) {
     let idx = if cur.count == 0 { 0 } else { (cur.tail + 1) % LIFO_ENTRIES };
     let slot = lifo + LIFO_STORAGE + idx * TOUCH_STORAGE_SIZE;
     let mut state = vec![0u8; TOUCH_STORAGE_SIZE as usize];
-    state[0..8].copy_from_slice(&cur.sampling.to_le_bytes());
+    state[0..8].copy_from_slice(&(cur.sampling * 2).to_le_bytes());
     state[8..16].copy_from_slice(&cur.sampling.to_le_bytes());
     // Touch count (+0x10 of the state) stays 0.
     let _ = mem.write(slot, &state);
@@ -370,43 +584,77 @@ fn write_touch(mem: &mut GuestMemory, lifo: u64, cur: &mut LifoCursor) {
     let _ = mem.write_u64(lifo + 24, cur.count);
 }
 
-/// Appends one sample to an npad entry's lifo (or marks it unplugged).
-fn write_npad(mem: &mut GuestMemory, npad: u64, cur: &mut LifoCursor, sample: Option<(u64, [i32; 2], [i32; 2])>, style: u32, device: u32, lifo_off: u64) {
+/// Appends one sample to each of an npad entry's `lifos` (or marks it
+/// unplugged). Every lifo gets the same sample under the same sampling
+/// number, so one cursor serves them all. Returns whether the entry was
+/// connected, disconnected or changed style (the game's style-set update
+/// event is due).
+#[allow(clippy::too_many_arguments)]
+fn write_npad(
+    mem: &mut GuestMemory,
+    npad: u64,
+    cur: &mut LifoCursor,
+    sample: Option<(u64, [i32; 2], [i32; 2])>,
+    style: u32,
+    device: u32,
+    attrs: u32,
+    lifos: &[u64],
+) -> bool {
     let Some((buttons, l, r)) = sample else {
         if cur.connected {
             // Unplugged: the style set goes away; readers stop reading the lifo.
             let _ = mem.write_u32(npad + STYLE_SET, 0);
             let _ = mem.write_u32(npad + DEVICE_TYPE, 0);
             cur.connected = false;
+            cur.style = 0;
+            return true;
         }
-        return;
+        return false;
     };
-    if !cur.connected {
+    let changed = !cur.connected || cur.style != style;
+    if changed {
         let _ = mem.write_u32(npad + STYLE_SET, style);
+        let _ = mem.write_u32(npad + JOY_ASSIGNMENT, 0);
         let _ = mem.write_u32(npad + DEVICE_TYPE, device);
         let _ = mem.write_u64(npad + SYSTEM_PROPERTIES, SYSTEM_PROPS);
-        let _ = mem.write_u32(npad + BATTERY_LEVEL, 4);
-        let _ = mem.write_u64(npad + lifo_off + 8, LIFO_ENTRIES);
+        // Battery levels (dual, left, right): full.
+        for i in 0..3 {
+            let _ = mem.write_u32(npad + BATTERY_LEVEL + 4 * i, 4);
+        }
+        // Colours: attribute 0 (ok), grey body, dark buttons.
+        let _ = mem.write(npad + FULL_KEY_COLOR, &[0, 0, 0, 0, 0x82, 0x82, 0x82, 0xFF, 0x0F, 0x0F, 0x0F, 0xFF]);
+        let mut joy = vec![0u8; 0x14];
+        for side in 0..2 {
+            joy[4 + side * 8..8 + side * 8].copy_from_slice(&[0x82, 0x82, 0x82, 0xFF]);
+            joy[8 + side * 8..12 + side * 8].copy_from_slice(&[0x0F, 0x0F, 0x0F, 0xFF]);
+        }
+        let _ = mem.write(npad + JOY_COLOR, &joy);
+        for &off in lifos {
+            let _ = mem.write_u64(npad + off + 8, LIFO_ENTRIES);
+        }
         cur.connected = true;
+        cur.style = style;
     }
     cur.sampling += 1;
     let idx = if cur.count == 0 { 0 } else { (cur.tail + 1) % LIFO_ENTRIES };
-    let lifo = npad + lifo_off;
-    let slot = lifo + LIFO_STORAGE + idx * STORAGE_SIZE;
     let mut state = Vec::with_capacity(STORAGE_SIZE as usize);
-    state.extend_from_slice(&cur.sampling.to_le_bytes());
+    state.extend_from_slice(&(cur.sampling * 2).to_le_bytes());
     state.extend_from_slice(&cur.sampling.to_le_bytes());
     state.extend_from_slice(&buttons.to_le_bytes());
     for v in [l[0], l[1], r[0], r[1]] {
         state.extend_from_slice(&v.to_le_bytes());
     }
-    state.extend_from_slice(&ATTR_IS_CONNECTED.to_le_bytes());
+    state.extend_from_slice(&attrs.to_le_bytes());
     state.extend_from_slice(&0u32.to_le_bytes());
-    let _ = mem.write(slot, &state);
     cur.tail = idx;
     cur.count = (cur.count + 1).min(LIFO_ENTRIES - 1);
-    let _ = mem.write_u64(lifo + 16, cur.tail);
-    let _ = mem.write_u64(lifo + 24, cur.count);
+    for &off in lifos {
+        let lifo = npad + off;
+        let _ = mem.write(lifo + LIFO_STORAGE + idx * STORAGE_SIZE, &state);
+        let _ = mem.write_u64(lifo + 16, cur.tail);
+        let _ = mem.write_u64(lifo + 24, cur.count);
+    }
+    changed
 }
 
 /// Default keyboard layout (also shown by `swrc run --help`).
@@ -442,5 +690,54 @@ mod tests {
         input.set_player(1, None);
         w.update(&mut mem, shm, &input);
         assert_eq!(mem.read_u32(entry(1) + STYLE_SET).unwrap(), 0);
+    }
+
+    #[test]
+    fn scripts_press_for_other_players() {
+        let script = parse_script("A:10-20/1;P2.B:10-20/1;P9.X:10-20/1;p3.UP:15-16/1", 0);
+        assert_eq!(script.len(), 3);
+        let held = held_by(&script, 15);
+        assert_eq!(held[0], button::A);
+        assert_eq!(held[1], button::B);
+        assert_eq!(held[2], button::UP | button::STICK_L_UP);
+        assert_eq!(held_by(&script, 30), [0; MAX_PLAYERS]);
+    }
+
+    #[test]
+    fn players_take_a_style_the_game_supports() {
+        let mut mem = GuestMemory::new().unwrap();
+        let shm = 0x10_0000;
+        mem.map(shm, 0x40000, state::SHARED, perm::RW).unwrap();
+        let entry = |p: u64| shm + NPAD + p * NPAD_ENTRY;
+        let newest = |mem: &GuestMemory, lifo: u64| {
+            let tail = mem.read_u64(lifo + 16).unwrap();
+            let slot = lifo + LIFO_STORAGE + tail * STORAGE_SIZE;
+            (mem.read_u64(slot).unwrap(), mem.read_u64(slot + 8).unwrap(), mem.read_u64(slot + 16).unwrap())
+        };
+        let cfg = NpadConfig {
+            // Two Joy-Con only, players 1 and 2 (no handheld).
+            style_set: Some(STYLE_JOY_DUAL),
+            ids: Some(vec![0, 1]),
+            ..Default::default()
+        };
+        let input = InputState::default();
+        input.set_player(1, Some((button::A, (0, 0), (0, 0))));
+        input.set_player(2, Some((button::B, (0, 0), (0, 0))));
+        let mut w = HidWriter::default();
+        let events: Vec<_> = cfg.events.iter().cloned().collect();
+        w.update_with(&mut mem, shm, &input, &mut { cfg });
+        assert_eq!(mem.read_u32(entry(1) + STYLE_SET).unwrap(), STYLE_JOY_DUAL);
+        assert_eq!(mem.read_u32(entry(1) + DEVICE_TYPE).unwrap(), DEVICE_JOY_DUAL);
+        // The sample is in the two-Joy-Con lifo, under header 2n / number n.
+        let (header, n, buttons) = newest(&mem, entry(1) + JOY_DUAL_LIFO);
+        assert_eq!((header, n, buttons), (2, 1, button::A));
+        // Player 3 isn't among the supported ids: unplugged.
+        assert_eq!(mem.read_u32(entry(2) + STYLE_SET).unwrap(), 0);
+        // Nor is the handheld.
+        assert_eq!(mem.read_u32(entry(8) + STYLE_SET).unwrap(), 0);
+        // Connecting announced players 1 and 2.
+        assert!(events[0].signaled.load(Ordering::SeqCst));
+        assert!(events[1].signaled.load(Ordering::SeqCst));
+        assert!(!events[2].signaled.load(Ordering::SeqCst));
     }
 }

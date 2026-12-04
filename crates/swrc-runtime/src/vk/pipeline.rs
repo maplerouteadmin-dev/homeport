@@ -238,6 +238,9 @@ pub struct Key {
     pub depth_clamp: bool,
     pub depth_minus_one: bool,
     pub patch_points: u32,
+    /// Alpha to coverage (MultisampleState): with one sample, a fragment
+    /// whose alpha is under one half is dropped (foliage edges).
+    pub alpha_to_coverage: bool,
 }
 
 impl Key {
@@ -257,6 +260,7 @@ impl Key {
             "dc": self.depth_clamp,
             "dm": self.depth_minus_one,
             "pp": self.patch_points,
+            "atc": self.alpha_to_coverage,
         })
     }
 
@@ -306,6 +310,7 @@ impl Key {
             depth_clamp: v.get("dc")?.as_bool()?,
             depth_minus_one: v.get("dm")?.as_bool()?,
             patch_points: u(v.get("pp")?)?,
+            alpha_to_coverage: v.get("atc").and_then(|b| b.as_bool()).unwrap_or(false),
         })
     }
 }
@@ -400,7 +405,9 @@ fn build(
         .polygon_mode(vk::PolygonMode::from_raw(key.polygon_mode))
         .depth_clamp_enable(key.depth_clamp)
         .line_width(1.0);
-    let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1)
+        .alpha_to_coverage_enable(key.alpha_to_coverage);
     let ds = vk::PipelineDepthStencilStateCreateInfo::default();
     let attachments: Vec<vk::PipelineColorBlendAttachmentState> = (0..key.colors.len())
         .map(|i| {
@@ -914,6 +921,7 @@ mod tests {
             depth_clamp: true,
             depth_minus_one: false,
             patch_points: 4,
+            alpha_to_coverage: false,
         };
         let line = key.to_json().to_string();
         assert_eq!(Key::from_json(&serde_json::from_str(&line).unwrap()), Some(key.clone()));
