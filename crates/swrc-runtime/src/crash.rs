@@ -364,6 +364,8 @@ static WATCH_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 thread_local! {
     /// This thread stepped over a watched write and must re-protect.
     static REARM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The host address (8-aligned) of the watched access being stepped over.
+    static LAST_HIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(windows)]
@@ -404,6 +406,11 @@ unsafe fn watch_exception(ep: *mut windows_sys::Win32::System::Diagnostics::Debu
     if code == 0x8000_0004 {
         // Single step after a watched write: protect again.
         if REARM.with(|r| r.replace(false)) {
+            // The access is done: log what the watched bytes hold now.
+            if let Some(host) = LAST_HIT.with(|h| h.replace(None)) {
+                let v = unsafe { std::ptr::read_unaligned(host as *const u64) };
+                eprintln!("swrc: watch:   now {v:#x} at 0x{:x}", host - info.mem_base);
+            }
             protect_watch(info, true);
             ctx.EFlags &= !0x100;
             return Some(true);
@@ -421,14 +428,23 @@ unsafe fn watch_exception(ep: *mut windows_sys::Win32::System::Diagnostics::Debu
         return None;
     }
     let guest = (host - info.mem_base) as u64;
-    if guest + 16 > watch.0 && guest < watch.0 + watch.1 && WATCH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
-        let rip = ctx.Rip as usize;
-        let at = match rip.checked_sub(info.module_base).filter(|r| *r < 0x4000_0000) {
+    let rip = ctx.Rip as usize;
+    let rva = rip.checked_sub(info.module_base).filter(|r| *r < 0x4000_0000);
+    // SWRC_WATCH_GUEST=1: only the guest's own accesses (the runtime writes
+    // the hid shared memory every frame, which would use up the budget).
+    let counts = rva.is_some() || guest_fn_at(rip as u64).is_some() || std::env::var_os("SWRC_WATCH_GUEST").is_none();
+    if counts
+        && guest + 16 > watch.0
+        && guest < watch.0 + watch.1
+        && WATCH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < std::env::var("SWRC_WATCH_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(64)
+    {
+        let at = match rva {
             Some(rva) => function_at(&info.map, rva as u64).unwrap_or_default(),
             None => format!("host code 0x{rip:x}"),
         };
         let exact = guest_fn_at(rip as u64).map(|g| format!(" [guest function 0x{g:x}]")).unwrap_or_default();
         eprintln!("swrc: watch: {kind} 0x{guest:x} in {at}{exact}; guest {}", backtrace_text());
+        LAST_HIT.with(|h| h.set(Some(host & !7)));
     }
     protect_watch(info, false);
     REARM.with(|r| r.set(true));

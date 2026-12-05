@@ -222,7 +222,14 @@ pub struct Kernel {
     /// Bytes of HOST_ALLOC_BASE handed out (`alloc_host`).
     host_alloc_used: u64,
     /// Set when the process is exiting: blocked threads wake and stop.
+    /// Set it with [`Kernel::set_exiting`], which also raises `exit_flag`.
     pub exiting: bool,
+    /// `exiting`, readable without the kernel lock: a service call blocked
+    /// outside the lock (`services::Blocking`) watches it.
+    pub exit_flag: Arc<AtomicBool>,
+    /// A service call that asked to block (`Reply::blocking`), parked here by
+    /// `svc::send_sync_request` for the SVC handler to finish outside the lock.
+    pub pending_ipc: Option<crate::svc::PendingIpc>,
     /// svcArbitrateLock waiters by mutex address.
     pub mutex_waiters: BTreeMap<u64, VecDeque<Waiter>>,
     /// svcWaitProcessWideKeyAtomic waiters by condition-variable key.
@@ -272,6 +279,8 @@ impl Kernel {
             free_tls: Vec::new(),
             host_alloc_used: 0,
             exiting: false,
+            exit_flag: Arc::new(AtomicBool::new(false)),
+            pending_ipc: None,
             mutex_waiters: BTreeMap::new(),
             cv_waiters: BTreeMap::new(),
             arb_waiters: BTreeMap::new(),
@@ -348,6 +357,12 @@ impl Kernel {
     }
 
     /// Applies host settings (e.g. the SD card folder) to the service registry.
+    /// Marks the process as exiting (blocked threads wake and stop).
+    pub fn set_exiting(&mut self) {
+        self.exiting = true;
+        self.exit_flag.store(true, Ordering::SeqCst);
+    }
+
     pub fn configure(&mut self, cfg: &HostConfig) {
         self.registry = Registry::with_defaults(cfg);
     }

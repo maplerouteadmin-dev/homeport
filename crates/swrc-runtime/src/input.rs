@@ -310,7 +310,7 @@ const FULL_KEY_LIFO: u64 = 0x28;
 /// NpadInternalState: the handheld lifo follows the full-key one.
 const HANDHELD_LIFO: u64 = 0x378;
 /// The Handheld npad's entry (after No1-No8).
-const HANDHELD_INDEX: u64 = 8;
+pub const HANDHELD_INDEX: u64 = 8;
 const DEVICE_TYPE: u64 = 0x4188;
 const SYSTEM_PROPERTIES: u64 = 0x4190;
 const BATTERY_LEVEL: u64 = 0x419C;
@@ -369,7 +369,9 @@ pub struct NpadConfig {
     /// Entries connected now (by entry index), for signalling at acquisition.
     pub connected: [bool; NPAD_ENTRIES],
     /// Entries the game disconnected (DisconnectNpad): they stay away until
-    /// their controller presses L and R together, as on a console.
+    /// their controller presses a button, as on a console (a title screen's
+    /// "press any button" disconnects every npad and takes the controller
+    /// that comes back; party play's "press L and R" is a press too).
     pub dropped: [bool; NPAD_ENTRIES],
     /// Which npad entry each player's controller drives (SwapNpadAssignment
     /// exchanges two: party play hands the controller that pressed L and R
@@ -378,6 +380,24 @@ pub struct NpadConfig {
 }
 
 pub const NPAD_ENTRIES: usize = 10;
+
+/// Whether npad style-set update events are signalled (on connect, style
+/// change and acquisition, as a console does). Party play needs them; titles
+/// that already worked without them keep them off (quirks.rs): Shield's
+/// controller refresh, run by the event, met a switch its older builds
+/// never resolved and stopped at start-up.
+static STYLE_EVENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn quiet_style_events() {
+    STYLE_EVENTS.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Signals an npad's style-set update event, unless they are kept quiet.
+pub fn signal_style(ev: &Event) {
+    if STYLE_EVENTS.load(std::sync::atomic::Ordering::Relaxed) {
+        ev.signal();
+    }
+}
 
 impl Default for NpadConfig {
     fn default() -> Self {
@@ -506,7 +526,12 @@ impl HidWriter {
     }
 
     fn write_players(&mut self, mem: &mut GuestMemory, shmem: u64, input: &InputState, cfg: &mut NpadConfig) {
-        let handheld_ok = cfg.style_set.is_none_or(|s| s & STYLE_HANDHELD != 0) && cfg.ids.as_ref().is_none_or(|ids| ids.contains(&0x20));
+        // The console's own controls exist in handheld mode only: docked,
+        // the Handheld npad stays disconnected, as on a console. (Link's
+        // Awakening takes input on it as "the player picked up the console"
+        // and switches to handheld assignment, over and over.)
+        let handheld_ok =
+            crate::graphics::handheld() && cfg.style_set.is_none_or(|s| s & STYLE_HANDHELD != 0) && cfg.ids.as_ref().is_none_or(|ids| ids.contains(&0x20));
         // `player` is the npad entry here; the controller driving it is
         // the host player assigned to it (swaps exchange them).
         for player in 0..MAX_PLAYERS {
@@ -519,15 +544,13 @@ impl HidWriter {
             } else {
                 sample
             };
-            // Disconnected by the game: back with L and R together.
-            if cfg.dropped[player] {
-                match full {
-                    Some((b, ..)) if b & button::L != 0 && b & button::R != 0 => {
-                        eprintln!("[hid] player {} connects again (L + R)", player + 1);
-                        cfg.dropped[player] = false;
-                    }
-                    _ => {}
-                }
+            // Disconnected by the game: back at a button press.
+            if cfg.dropped[player]
+                && let Some((b, ..)) = full
+                && b != 0
+            {
+                eprintln!("[hid] player {} connects again (button {b:#x})", player + 1);
+                cfg.dropped[player] = false;
             }
             let full = if cfg.dropped[player] { None } else { full };
             let style = player_style(cfg, player);
@@ -536,14 +559,22 @@ impl HidWriter {
                 None => (None, (0, 0, 0, &[][..])),
             };
             if write_npad(mem, npad, &mut self.players[player], full, st, device, attrs, lifos) {
-                cfg.events[player].signal();
+                signal_style(&cfg.events[player]);
             }
             cfg.connected[player] = self.players[player].connected;
             // Player 1 is also the console's own controls (handheld mode):
             // many titles read only the Handheld npad.
             if player == 0 {
                 let handheld = shmem + NPAD + HANDHELD_INDEX * NPAD_ENTRY;
-                let sample = if handheld_ok { sample } else { None };
+                let hi = HANDHELD_INDEX as usize;
+                if cfg.dropped[hi]
+                    && let Some((b, ..)) = sample
+                    && b != 0
+                {
+                    eprintln!("[hid] the handheld controls connect again (button {b:#x})");
+                    cfg.dropped[hi] = false;
+                }
+                let sample = if handheld_ok && !cfg.dropped[hi] { sample } else { None };
                 if write_npad(
                     mem,
                     handheld,
@@ -554,7 +585,7 @@ impl HidWriter {
                     ATTR_IS_CONNECTED,
                     &[HANDHELD_LIFO],
                 ) {
-                    cfg.events[HANDHELD_INDEX as usize].signal();
+                    signal_style(&cfg.events[HANDHELD_INDEX as usize]);
                 }
                 cfg.connected[HANDHELD_INDEX as usize] = self.handheld.connected;
             }
@@ -724,7 +755,7 @@ mod tests {
         input.set_player(1, Some((button::A, (0, 0), (0, 0))));
         input.set_player(2, Some((button::B, (0, 0), (0, 0))));
         let mut w = HidWriter::default();
-        let events: Vec<_> = cfg.events.iter().cloned().collect();
+        let events = cfg.events.to_vec();
         w.update_with(&mut mem, shm, &input, &mut { cfg });
         assert_eq!(mem.read_u32(entry(1) + STYLE_SET).unwrap(), STYLE_JOY_DUAL);
         assert_eq!(mem.read_u32(entry(1) + DEVICE_TYPE).unwrap(), DEVICE_JOY_DUAL);

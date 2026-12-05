@@ -418,6 +418,79 @@ impl Surface {
     /// Guest bytes -> tightly packed rows of blocks.
     pub fn unpack(&self, bpp: u32, guest: &[u8]) -> Vec<u8> {
         let (w, h) = self.blocks();
+        let mut out = vec![0u8; w as usize * h as usize * bpp as usize];
+        self.unpack_rows(bpp, guest, 0, h, &mut out);
+        out
+    }
+
+    /// For each row `y0..y1` of blocks, the runs of bytes that are
+    /// contiguous in guest memory: `f(row index from y0, byte in the row,
+    /// guest byte offset, length)`. Block-linear GOB rows are four runs of
+    /// 16 bytes; a pitch-linear row is one run.
+    fn row_runs(&self, bpp: u32, y0: u32, y1: u32, mut f: impl FnMut(usize, usize, usize, usize)) {
+        let (w, _) = self.blocks();
+        let row = w as usize * bpp as usize;
+        if self.stride != 0 {
+            for (i, y) in (y0..y1).enumerate() {
+                f(i, 0, y as usize * self.stride as usize, row);
+            }
+            return;
+        }
+        let gob_cols = (row as u64).div_ceil(64);
+        let rows_per_block = 8u64 << self.tile_h;
+        let block_bytes = 512u64 << self.tile_h;
+        for (i, y) in (y0..y1).enumerate() {
+            let y = y as u64;
+            let yy = y % 8;
+            let row_base = (y / rows_per_block) * gob_cols * block_bytes + ((y % rows_per_block) / 8) * 512 + (yy / 2) * 64 + (yy % 2) * 16;
+            let mut xb = 0usize;
+            while xb < row {
+                let bx = (xb % 64) as u64;
+                let src = row_base + (xb as u64 / 64) * block_bytes + (bx / 32) * 256 + ((bx % 32) / 16) * 32;
+                let n = (16 - xb % 16).min(row - xb);
+                f(i, xb, src as usize + xb % 16, n);
+                xb += n;
+            }
+        }
+    }
+
+    /// Rows `y0..y1` of blocks, tightly packed, into `out` (which holds
+    /// exactly those rows). Block-linear GOB rows are four runs of 16 bytes,
+    /// copied as such (byte positions, so texels of 12 bytes that straddle
+    /// a run land right too); bytes past the end of `guest` are zero.
+    pub fn unpack_rows(&self, bpp: u32, guest: &[u8], y0: u32, y1: u32, out: &mut [u8]) {
+        let row = self.blocks().0 as usize * bpp as usize;
+        self.row_runs(bpp, y0, y1, |i, xb, src, n| {
+            let dst = &mut out[i * row + xb..i * row + xb + n];
+            match guest.get(src..src + n) {
+                Some(s) => dst.copy_from_slice(s),
+                None => {
+                    for (j, d) in dst.iter_mut().enumerate() {
+                        *d = guest.get(src + j).copied().unwrap_or(0);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Tightly packed rows of blocks -> guest bytes (in place).
+    /// Bytes that fall outside `guest` or `rows` are skipped.
+    pub fn pack(&self, bpp: u32, rows: &[u8], guest: &mut [u8]) {
+        let (w, h) = self.blocks();
+        let row = w as usize * bpp as usize;
+        self.row_runs(bpp, 0, h, |i, xb, dst, n| {
+            let at = i * row + xb;
+            let n = n.min(rows.len().saturating_sub(at)).min(guest.len().saturating_sub(dst));
+            if n > 0 {
+                guest[dst..dst + n].copy_from_slice(&rows[at..at + n]);
+            }
+        });
+    }
+
+    /// One block at a time (the reference the run copies are tested against).
+    #[cfg(test)]
+    fn unpack_texels(&self, bpp: u32, guest: &[u8]) -> Vec<u8> {
+        let (w, h) = self.blocks();
         let (w, h, bpp) = (w as usize, h as usize, bpp as usize);
         let mut out = vec![0u8; w * h * bpp];
         for y in 0..h {
@@ -431,48 +504,8 @@ impl Surface {
         out
     }
 
-    /// Rows `y0..y1` of blocks, tightly packed, into `out` (which holds
-    /// exactly those rows). Block-linear GOB rows are four runs of 16 bytes,
-    /// copied as such (byte positions, so texels of 12 bytes that straddle
-    /// a run land right too); bytes past the end of `guest` are zero.
-    pub fn unpack_rows(&self, bpp: u32, guest: &[u8], y0: u32, y1: u32, out: &mut [u8]) {
-        let (w, _) = self.blocks();
-        let row = w as usize * bpp as usize;
-        let copy = |out: &mut [u8], src: usize| match guest.get(src..src + out.len()) {
-            Some(s) => out.copy_from_slice(s),
-            None => {
-                for (i, d) in out.iter_mut().enumerate() {
-                    *d = guest.get(src + i).copied().unwrap_or(0);
-                }
-            }
-        };
-        if self.stride != 0 {
-            for (i, y) in (y0..y1).enumerate() {
-                copy(&mut out[i * row..(i + 1) * row], y as usize * self.stride as usize);
-            }
-            return;
-        }
-        let gob_cols = (row as u64).div_ceil(64);
-        let rows_per_block = 8u64 << self.tile_h;
-        let block_bytes = 512u64 << self.tile_h;
-        for (i, y) in (y0..y1).enumerate() {
-            let y = y as u64;
-            let yy = y % 8;
-            let row_base = (y / rows_per_block) * gob_cols * block_bytes + ((y % rows_per_block) / 8) * 512 + (yy / 2) * 64 + (yy % 2) * 16;
-            let dst = &mut out[i * row..(i + 1) * row];
-            let mut xb = 0usize;
-            while xb < row {
-                let bx = (xb % 64) as u64;
-                let src = row_base + (xb as u64 / 64) * block_bytes + (bx / 32) * 256 + ((bx % 32) / 16) * 32;
-                let n = (16 - xb % 16).min(row - xb);
-                copy(&mut dst[xb..xb + n], src as usize + xb % 16);
-                xb += n;
-            }
-        }
-    }
-
-    /// Tightly packed rows of blocks -> guest bytes (in place).
-    pub fn pack(&self, bpp: u32, rows: &[u8], guest: &mut [u8]) {
+    #[cfg(test)]
+    fn pack_texels(&self, bpp: u32, rows: &[u8], guest: &mut [u8]) {
         let (w, h) = self.blocks();
         let (w, h, b) = (w as usize, h as usize, bpp as usize);
         for y in 0..h {
@@ -485,6 +518,7 @@ impl Surface {
         }
     }
 
+    #[cfg(test)]
     fn offset(&self, x: u32, y: u32, bpp: u32) -> u64 {
         if self.stride != 0 {
             y as u64 * self.stride as u64 + (x * bpp) as u64
@@ -532,6 +566,9 @@ pub struct Image {
     /// Consecutive checks that found it unchanged (stable textures are
     /// checked less often).
     pub stable: u32,
+    /// The title initialised a texture here since the last check: the next
+    /// check compares every slice, not one.
+    pub verify: bool,
     /// Resolution scale: the GPU image is this many times the guest size.
     pub scale: f32,
     /// For a scaled image: a copy at the guest size, for transfers to and
@@ -573,6 +610,16 @@ pub fn scalable_surface(s: &Surface) -> bool {
         return true;
     }
     if s.level_count() > 3 || s.width == s.height {
+        return false;
+    }
+    // Pitch linear and not the screen's width: a picture the CPU writes or
+    // reads at the game's size (Animal Crossing's Happy Home Paradise
+    // decodes each photo's JPEG into a 960x540 one and reads another back
+    // to encode a new photo). Scaled, each transfer goes through a filtered
+    // copy at the guest size. Project Dodo (MIT) keeps these at the game's
+    // size (nvn_ultrawide.cpp, uw_widen_texture); the camera's 1280x720
+    // photo stays scaled like the screen.
+    if s.stride != 0 && s.width != 1920 && s.width != 1280 {
         return false;
     }
     if s.height < 360 {
@@ -736,6 +783,7 @@ impl Image {
             dynamic: false,
             checked: u64::MAX,
             stable: 0,
+            verify: false,
             stale: false,
             scale,
             shadow: None,
@@ -851,6 +899,12 @@ impl Image {
             b: component(swizzle >> 6),
             a: component(swizzle >> 9),
         };
+        if crate::env_flag!("SWRC_TEXLOG") {
+            eprintln!(
+                "[vk] view of {:?} {}x{} as {want:?} with swizzle {swizzle:03x}: {mapping:?}",
+                self.format, self.surface.width, self.surface.height
+            );
+        }
         let view = unsafe {
             d.create_image_view(
                 &vk::ImageViewCreateInfo::default()
@@ -1115,7 +1169,7 @@ mod tests {
                 for tile_h in 0..5 {
                     for stride in [0u32, 0] {
                         let s = Surface::texture(0, w, h, format, tile_h, stride, 1, 1, 1, 0);
-                        let want = s.unpack(bpp, &guest);
+                        let want = s.unpack_texels(bpp, &guest);
                         let (_, bh) = s.blocks();
                         let mut got = vec![0u8; want.len()];
                         // In two bands, as uploads split them.
@@ -1125,13 +1179,20 @@ mod tests {
                         s.unpack_rows(bpp, &guest, 0, mid, a);
                         s.unpack_rows(bpp, &guest, mid, bh, b);
                         assert!(got == want, "format {format:x} {w}x{h} tile_h {tile_h}");
+                        // Packing writes the same bytes as block by block.
+                        let mut a = vec![0x5Au8; s.guest_size(bpp) as usize];
+                        let mut b = a.clone();
+                        let rows: Vec<u8> = (0..want.len()).map(|i| (i * 7 % 251) as u8).collect();
+                        s.pack(bpp, &rows, &mut a);
+                        s.pack_texels(bpp, &rows, &mut b);
+                        assert!(a == b, "pack: format {format:x} {w}x{h} tile_h {tile_h}");
                     }
                 }
             }
         }
         // Linear (pitched) surfaces.
         let s = Surface::texture(0, 50, 20, 0x25, 0, 256, 1, 1, 1, 0);
-        let want = s.unpack(4, &guest);
+        let want = s.unpack_texels(4, &guest);
         let mut got = vec![0u8; want.len()];
         s.unpack_rows(4, &guest, 0, 20, &mut got);
         assert_eq!(got, want);
@@ -1153,6 +1214,12 @@ mod tests {
         assert!(!scalable_surface(&t(160, 90, 1)));
         assert!(!scalable_surface(&t(480, 270, 1)));
         assert!(!scalable_surface(&t(40, 22, 1)));
+        // Pitch linear: a 960x540 photo the CPU fills stays at its size; a
+        // screen-wide one is scaled like the screen.
+        let linear = |w: u32, h| Surface::texture(0x1000, w, h, 0x25, 0, w * 4, 1, 1, 1, 0);
+        assert!(!scalable_surface(&linear(960, 540)));
+        assert!(scalable_surface(&linear(1280, 720)));
+        assert!(scalable_surface(&linear(1920, 1080)));
     }
 
     #[test]

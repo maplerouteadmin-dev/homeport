@@ -295,6 +295,12 @@ fn exit_flow(a: &mut Asm) {
 
 /// Builds and runs a guest program; None when no C compiler is available.
 fn run_guest(name: &str, prog: impl Fn(&mut Asm)) -> Option<Outcome> {
+    run_guest_with(name, prog, Config::default(), |_| {})
+}
+
+/// [`run_guest`] with a recompiler configuration and a hook that sees the
+/// runtime before the program starts (to register test services).
+fn run_guest_with(name: &str, prog: impl Fn(&mut Asm), config: Config, before: impl FnOnce(&Runtime)) -> Option<Outcome> {
     let words = assemble(prog);
     let mut text = vec![0u8; 0x100];
     text[..4].copy_from_slice(&0x1400_0040u32.to_le_bytes()); // b 0x100
@@ -302,7 +308,7 @@ fn run_guest(name: &str, prog: impl Fn(&mut Asm)) -> Option<Outcome> {
         text.extend_from_slice(&w.to_le_bytes());
     }
     let nro = swrc_formats::nro::build(&text, b"", &[0u8; 16], 0x100);
-    let out = recompile(&nro, &Config::default()).unwrap();
+    let out = recompile(&nro, &config).unwrap();
     assert_eq!(out.report.unimplemented_total, 0, "{:#?}", out.report.unimplemented_by_class);
     let dir: PathBuf = std::env::temp_dir().join(format!("swrc-rt-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -318,6 +324,7 @@ fn run_guest(name: &str, prog: impl Fn(&mut Asm)) -> Option<Outcome> {
         panic!("{msg}");
     }
     let rt = Runtime::load(&module, &dir.join("swrc_image.bin")).unwrap();
+    before(&rt);
     let outcome = rt
         .run(&LaunchOptions {
             heap_size: 0x20_0000,
@@ -340,6 +347,145 @@ fn libnx_style_startup_and_ipc() {
     assert!(o.log.iter().any(|l| l == "hello from guest"), "{:#?}", o.log);
     assert!(o.log.iter().any(|l| l.contains("sm: opened set:sys")));
     assert!(o.log.iter().any(|l| l.contains("xyz:u is not emulated")));
+}
+
+/// A service whose command 0 waits outside the kernel lock (B1 blocking
+/// replies) until command 1 has been called from another thread; command 2
+/// waits until the process exits.
+struct BlockingToy {
+    called: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl swrc_runtime::services::Service for BlockingToy {
+    fn name(&self) -> &str {
+        "blk:t"
+    }
+    fn call(&mut self, _ctx: &mut swrc_runtime::services::Ctx, req: &swrc_runtime::ipc::Request) -> swrc_runtime::services::Reply {
+        use std::sync::atomic::Ordering;
+        use swrc_runtime::services::Reply;
+        let called = self.called.clone();
+        match req.cmd {
+            0 => Reply::block(
+                move |exit| {
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !called.load(Ordering::SeqCst) && !exit.load(Ordering::SeqCst) && std::time::Instant::now() < end {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    called.load(Ordering::SeqCst)
+                },
+                |_ctx, seen: bool, _req| Reply::ok().u32(seen as u32 + 0x40),
+            ),
+            1 => {
+                called.store(true, Ordering::SeqCst);
+                Reply::ok()
+            }
+            2 => Reply::block(
+                |exit| {
+                    while !exit.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                },
+                |ctx, (), _req| {
+                    ctx.log.push("blk:t: the waiting thread saw the exit".to_string());
+                    Reply::ok()
+                },
+            ),
+            _ => Reply::err(1),
+        }
+    }
+}
+
+/// Main thread: calls blk:t command 0, which blocks until a second thread
+/// (started just before) gets its own call through: possible only when the
+/// waiting call does not hold the kernel lock. The second thread then waits
+/// in command 2 until the process exits. Exit code: the reply word (0x41 =
+/// the other call came through meanwhile).
+fn blocking_flow(a: &mut Asm) {
+    let over = a.off("main") as u32 & 0x3FF_FFFF;
+    a.e(0x1400_0000 | over); // b main: over the second thread's code
+    // Second thread (CODE + 4): x0 = the blk:t session handle.
+    a.e(mov(22, 0));
+    a.e(0xD53B_D077); // mrs x23, tpidrro_el0
+    a.copy_to_tls("msg_cmd1", 32);
+    a.e(mov(0, 22));
+    a.svc(0x21);
+    a.copy_to_tls("msg_cmd2", 32);
+    a.e(mov(0, 22));
+    a.svc(0x21);
+    a.svc(0x0A);
+    // Main thread.
+    a.label("main");
+    a.e(0xD53B_D077); // mrs x23, tpidrro_el0
+    a.adr(1, "smname");
+    a.svc(0x1F);
+    a.e(0x2A01_03F5); // mov w21, w1
+    a.copy_to_tls("msg_register", 64);
+    a.e(mov(0, 21));
+    a.svc(0x21);
+    a.copy_to_tls("msg_blk", 48);
+    a.e(mov(0, 21));
+    a.svc(0x21);
+    a.e(ldr_w(22, 23, 12));
+    // Heap for the second thread's stack.
+    a.movz(1, 0x40, 1);
+    a.svc(0x01);
+    a.e(mov(24, 1));
+    // CreateThread(_, entry, arg, stack top, priority, core) -> w1
+    a.movz(1, (CODE + 4) as u32 & 0xFFFF, 0);
+    a.e(0xF2A0_0001 | ((((CODE + 4) >> 16) as u32 & 0xFFFF) << 5)); // movk x1, #hi, lsl #16
+    a.e(mov(2, 22));
+    a.e(0x9140_0000 | (0x10 << 10) | (24 << 5) | 3); // add x3, x24, #0x10, lsl #12
+    a.movz(4, 0x2C, 0);
+    a.movz(5, 0, 0);
+    a.svc(0x08);
+    a.e(0x2A01_03F9); // mov w25, w1
+    a.e(mov(0, 25));
+    a.svc(0x09);
+    // The waiting call.
+    a.copy_to_tls("msg_cmd0", 32);
+    a.e(mov(0, 22));
+    a.svc(0x21);
+    a.e(ldr_w(0, 23, 32));
+    a.e(0xD65F_03C0); // ret -> process exit with x0
+
+    a.label("smname");
+    a.data(b"sm: ");
+    a.e(0);
+    a.label("msg_register");
+    a.data(&words(&[4, 10 | (1 << 31), 1, 0, 0, 0, 0, 0, SFCI, 0, 0, 0], 64));
+    a.label("msg_blk");
+    a.data(&cmif(1, 10, 0, b"blk:t   ", 48));
+    a.label("msg_cmd0");
+    a.data(&cmif(0, 8, 0, &[], 32));
+    a.label("msg_cmd1");
+    a.data(&cmif(1, 8, 0, &[], 32));
+    a.label("msg_cmd2");
+    a.data(&cmif(2, 8, 0, &[], 32));
+}
+
+#[test]
+fn blocking_service_call_lets_other_threads_run() {
+    let config = Config {
+        functions: vec![CODE + 4],
+        ..Config::default()
+    };
+    let start = std::time::Instant::now();
+    let Some(o) = run_guest_with("blocking", blocking_flow, config, |rt| {
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        rt.kernel().registry.register("blk:t", move || Box::new(BlockingToy { called: called.clone() }));
+    }) else {
+        return;
+    };
+    assert!(
+        o.fatal.is_none(),
+        "fatal: {:?}
+log: {:#?}",
+        o.fatal,
+        o.log
+    );
+    assert_eq!(o.exit_code, Some(0x41), "log: {:#?}", o.log);
+    assert!(o.log.iter().any(|l| l.contains("the waiting thread saw the exit")), "{:#?}", o.log);
+    assert!(start.elapsed() < std::time::Duration::from_secs(60));
 }
 
 #[test]

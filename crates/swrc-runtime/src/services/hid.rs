@@ -64,7 +64,7 @@ impl Service for Hid {
                 let ev = match input::npad_entry(req.arg_u32(0)) {
                     Some(i) => {
                         if cfg.connected[i] {
-                            cfg.events[i].signal();
+                            input::signal_style(&cfg.events[i]);
                         }
                         cfg.events[i].clone()
                     }
@@ -78,12 +78,17 @@ impl Service for Hid {
             // (bool assigned elsewhere, u32 id): never split here.
             133 => Reply::ok().u32(0).u32(req.arg_u32(0)),
             // DisconnectNpad(u32 id, aruid): the controller goes away until
-            // it presses L and R (party play's "press L and R" asks the
-            // joining player to do just that).
+            // it presses a button (party play's "press L and R"; a title
+            // screen's "press any button", which disconnects them all,
+            // handheld included, Link's Awakening).
             107 => {
                 let id = req.arg_u32(0);
-                eprintln!("[hid] the game disconnects npad {id:#x}");
-                if let Some(i) = input::npad_entry(id).filter(|i| *i < input::MAX_PLAYERS) {
+                if crate::env_flag!("SWRC_HIDLOG") {
+                    eprintln!("[hid] the game disconnects npad {id:#x}");
+                }
+                if let Some(i) = input::npad_entry(id).filter(|i| *i <= input::HANDHELD_INDEX as usize)
+                    && !crate::env_flag!("SWRC_NPAD_KEEP")
+                {
                     input::npad_config().dropped[i] = true;
                 }
                 Reply::ok()

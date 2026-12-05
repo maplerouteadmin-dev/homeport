@@ -6,7 +6,83 @@ docs/releasing.md for how a release is made.
 
 ## Unreleased
 
+- Animal Crossing with its 3.0.3 update has sound again. Newer games
+  send the audio renderer voices in a longer layout (its two filters
+  take floats), and every voice update was being dropped. The sound
+  output also no longer goes quiet for good when the device can't be
+  opened at launch (a Steam Deck just woken from sleep, say) or is lost
+  while playing: it tries again every two seconds, and the log says which
+  device it opened or why it couldn't.
+- Link's Awakening's long-session crash (a frame job's delegate wiped
+  by the previous run's late finish) is fixed with LAS Recomp's fix,
+  ported: the converted game asks the runtime first at seven places in
+  the 1.0.0 and 1.0.1/1.1.0 programs (checked by build ID and
+  instruction, so any other build is left alone), which waits for the
+  last run's finish before rebuilding the job. A startup hang on PCs
+  with few cores (a notify missed by a loader not waiting yet) is fixed
+  the same way. `SWRC_LA_JOBS=0` turns it off.
+- Fewer black flashes: a render pass that draws into an image a draw
+  sampled earlier waits for those reads first. Recording draws costs
+  less CPU (fewer allocations and lookups per draw).
+- Animal Crossing's opening movie plays at 30 fps on a Steam Deck (it
+  ran at about 15): a texture the game writes each frame is moved
+  between its tiled layout and rows a run of bytes at a time, not one
+  texel at a time. Textures a game sets up again in memory an earlier
+  one used are checked in full at their next use, so a new room doesn't
+  show the last one's textures garbled on a Steam Deck; and new images
+  are prepared outside a render pass, as Vulkan requires (the Deck's
+  AMD driver garbled them otherwise).
+- Profiles, as on a Switch. Each player has a profile (a name and a
+  colour) that is the same in every game and on your linked computers;
+  manage them under **Profiles** in Homeport's side panel. A game starts
+  with **Who's playing?**, then that profile's saves (in Animal Crossing,
+  its islands, plus the others' islands to move in to); **New save** or
+  **New island** always makes a save of its own. Every profile is one of
+  the console's users in the game, so in Animal Crossing another profile
+  can move in to the island. Saves record which profiles play them (shown
+  in **Saves…**), and profiles sync with your saves. The players each
+  save had before (users.json) become profiles the first time, with the
+  same ids, so island residents stay who they were.
+- The Legend of Zelda: Link's Awakening (1.1.0, and the base game) is
+  in progress: the opening movie plays with its 5.1 sound folded to
+  stereo, the title takes L+R, and the game runs at 60 fps on a PC
+  (its own frame rate) from file select and the keyboard into Marin's
+  house, and at 60 fps on a Steam Deck too. Behind it: the movie draws
+  into one of the game's textures, its video decodes on a thread of its
+  own (decoding on the game's feeder thread starved the movie's sound
+  on a Steam Deck, and the movie crawled), and its decoder paces input
+  as a hardware decoder's does; its rooms' tiled light lists are bound
+  to the right storage buffers (a fragment shader's storage buffers are
+  found through its own stage's descriptor table; with the count and
+  list buffers swapped the rooms had pale squares); texture copies and
+  clears honour a view's mip level and layer; the display's
+  vsync event is a real 60 Hz event (it stayed signalled, and the title
+  never took a button); and the console's own controls exist only in
+  handheld mode (docked, the game took them as the player picking the
+  console up and disconnected every controller twice a second).
+  Its job threads take turns on emulated cores, as on a console (two of
+  them race over one job; a long session can still crash after an hour
+  or two, which is being worked on).
+- Who's playing? and Choose a save (in the game window, so on a Steam
+  Deck too): name a profile when adding it, Y to rename a profile or a
+  save, X to delete one (it asks first; a save's files are kept in the
+  game's save_backups folder), B in Choose a save to go back to Who's
+  playing?. Each profile sees only its own saves; in Animal Crossing,
+  "Move in to another island" lists the other profiles' islands.
+- The tagline: "At home on PC. On the go on Steam Deck."
+- Pokémon Sword and Shield start again with modules built before
+  2 December: party play's controller events (made for Animal Crossing)
+  are kept off for them, so they run as they did.
+- Animal Crossing: the campfire's flame is whole (it was cut in half: a
+  vertex shader's storage buffers are now bound by their NVN index).
 - FXAA anti-aliasing smooths jagged edges by default and can be switched off in the in-game Graphics menu.
+- Local wireless play over your home network (experimental, off by
+  default): `swrc run --local-play`, or `local_play = true` under
+  `[network]` in the settings file. Games' "local play" finds and joins
+  other computers running Homeport, and consoles or emulators using
+  ldn_mitm's LAN mode, on the same network. Both sides need the same game
+  update. Windows asks once to let the game through its firewall: allow
+  it on private networks. See docs/local-play.md.
 - Party play: when a game asks for players (Animal Crossing's party play),
   a **Connect controllers** screen opens; each player presses a button on
   their controller (the keyboard counts as one) and player 1 starts. The

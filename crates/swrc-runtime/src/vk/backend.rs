@@ -16,6 +16,7 @@ use crate::memory::GuestMemory;
 use ash::vk;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Guest memory pools the GPU may read (base -> size), registered by NVN.
@@ -24,17 +25,65 @@ pub fn pools() -> &'static Mutex<BTreeMap<u64, u64>> {
     P.get_or_init(Default::default)
 }
 
+/// Changes whenever `pools` changes. `Resources` uses it to validate its
+/// last-pool fast path without taking the mutex on every buffer binding.
+static POOLS_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub fn pools_generation() -> u64 {
+    POOLS_GENERATION.load(Ordering::Acquire)
+}
+
 pub fn register_pool(base: u64, size: u64) {
     if crate::env_flag!("SWRC_POOLLOG") {
         eprintln!("[vk] pool 0x{base:x} + 0x{size:x}");
     }
-    pools().lock().unwrap().insert(base, size);
+    let mut p = pools().lock().unwrap();
+    p.insert(base, size);
+    POOLS_GENERATION.fetch_add(1, Ordering::Release);
+    drop(p);
     super::draw::pre_import(base, size);
 }
 
 pub fn unregister_pool(base: u64) {
-    pools().lock().unwrap().remove(&base);
+    let mut p = pools().lock().unwrap();
+    p.remove(&base);
+    POOLS_GENERATION.fetch_add(1, Ordering::Release);
+    drop(p);
     super::draw::forget_import(base);
+}
+
+/// Storage addresses of textures the title (re)initialised since the GPU
+/// thread last looked (`take_reinitialised`), and whether some were dropped
+/// (more than `REINIT_MAX`: every CPU-written texture is checked again).
+static REINIT: Mutex<(Vec<u64>, bool)> = Mutex::new((Vec::new(), false));
+const REINIT_MAX: usize = 1 << 14;
+
+/// nvnTextureInitialize at `addr`: the memory may hold a new texture of the
+/// same shape as one cached there before (a scene change loading into
+/// memory the last scene used). Without page write tracking (Linux) such a
+/// texture is only found by its periodic check, which for one long
+/// unchanged comes every 64 submissions (a slice at a time for big ones),
+/// and the old texels show meanwhile. The cached image is checked again, in
+/// full, at its next use.
+pub fn texture_initialized(addr: u64) {
+    if addr == 0 {
+        return;
+    }
+    let mut r = REINIT.lock().unwrap();
+    if r.0.len() >= REINIT_MAX {
+        r.0.clear();
+        r.1 = true;
+    } else {
+        r.0.push(addr);
+    }
+}
+
+fn take_reinitialised() -> (Vec<u64>, bool) {
+    let mut r = REINIT.lock().unwrap();
+    if r.0.is_empty() && !r.1 {
+        return (Vec::new(), false);
+    }
+    (std::mem::take(&mut r.0), std::mem::replace(&mut r.1, false))
 }
 
 /// Submissions signal a timeline semaphore; a watcher learns of each
@@ -272,6 +321,12 @@ pub struct Backend {
     /// Images render passes wrote since the last barrier: a later pass that
     /// renders to or samples one needs a barrier first (others do not).
     unsynced: std::collections::HashSet<u64>,
+    /// Images sampled since the last barrier: rendering into one of them
+    /// waits for those reads first (write after read). AMD GPUs overlap
+    /// consecutive passes, so without the wait a pass could overwrite a
+    /// texture an earlier pass was still reading (black flashes on a Steam
+    /// Deck); NVIDIA happened to run them one after the other.
+    sampled: std::collections::HashSet<u64>,
     pub stats: Stats,
     /// Draw resources (pipelines, samplers, transient memory...).
     pub res: super::draw::Resources,
@@ -382,6 +437,7 @@ impl Backend {
             depth: None,
             subs: Vec::new(),
             unsynced: Default::default(),
+            sampled: Default::default(),
             rendering: false,
             stats: Stats::default(),
         })
@@ -415,6 +471,7 @@ impl Backend {
     /// A full memory barrier.
     pub fn barrier(&mut self) {
         self.unsynced.clear();
+        self.sampled.clear();
         self.stats.barriers += 1;
         let cb = self.cmd();
         let b = [vk::MemoryBarrier2::default()
@@ -601,6 +658,9 @@ impl Backend {
                         if img.chunk_fps.is_empty() {
                             let fp = super::target::fingerprint(bytes);
                             changed = fp != img.fingerprint;
+                        } else if img.verify {
+                            // Reinitialised: every slice at once.
+                            changed = super::target::chunk_fingerprints(bytes) != img.chunk_fps;
                         } else {
                             // Large: one slice per check, in turn.
                             let i = img.chunk_next % img.chunk_fps.len();
@@ -608,8 +668,16 @@ impl Backend {
                             changed = super::target::chunk_fingerprint(bytes, i) != img.chunk_fps[i];
                         }
                         img.stable = if changed { 0 } else { img.stable.saturating_add(1) };
-                        img.dynamic |= changed;
+                        // A new texture in reinitialised memory is not one
+                        // that keeps changing.
+                        img.dynamic |= changed && !img.verify;
+                        img.verify = false;
                     }
+                }
+                // SWRC_RELOAD_ALL=1: every CPU texture re-uploaded each submission (comparing).
+                if !img.rendered && !img.depth && img.checked != submit && crate::env_flag!("SWRC_RELOAD_ALL") {
+                    img.checked = submit;
+                    changed = true;
                 }
                 if changed {
                     self.upload(mem, s.addr)?;
@@ -626,8 +694,10 @@ impl Backend {
             // anyway); CPU-written textures are retired as before.
             if (old.rendered || old.depth) && !crate::env_flag!("SWRC_NO_PARK") {
                 self.parked.push(old);
-                const MAX_PARKED: usize = 64;
-                if self.parked.len() > MAX_PARKED {
+                // SWRC_PARKED=N: how many parked targets are kept (comparing).
+                static MAX_PARKED: std::sync::LazyLock<usize> =
+                    std::sync::LazyLock::new(|| crate::envs::var("SWRC_PARKED").and_then(|v| v.parse().ok()).unwrap_or(64));
+                if self.parked.len() > *MAX_PARKED {
                     let gone = self.parked.remove(0);
                     self.retired[self.slot].push(gone);
                 }
@@ -641,7 +711,15 @@ impl Backend {
                 return Ok(s.addr);
             }
         }
+        if crate::env_flag!("SWRC_SAMPLE") {
+            eprintln!("[vk] surface 0x{:x} created: {:?} (parked {})", s.addr, s, self.parked.len());
+        }
         let mut img = Image::new(&self.dev, s)?;
+        // A layout transition may not be recorded inside a render pass
+        // instance (the image is often first seen by a draw mid-pass). Out
+        // of UNDEFINED, RADV initialises the image's compression metadata
+        // (DCC, HTILE) in that transition; NVIDIA tolerated it in the pass.
+        self.end_pass();
         let cb = self.cmd();
         img.transition(&self.dev.device, cb, vk::ImageLayout::GENERAL);
         self.images.insert(s.addr, img);
@@ -670,6 +748,25 @@ impl Backend {
 
     fn poll_writes_inner(&mut self, mem: &GuestMemory) {
         self.mem_view = Some(mem.view());
+        // Textures (re)initialised over cached CPU-written images: checked
+        // in full at their next use (see texture_initialized).
+        let (reinit, all) = take_reinitialised();
+        let recheck = |img: &mut Image| {
+            if !img.rendered && !img.depth {
+                img.stable = 0;
+                img.checked = u64::MAX;
+                img.verify = true;
+            }
+        };
+        if all {
+            self.images.values_mut().for_each(recheck);
+        } else {
+            for addr in reinit {
+                if let Some(img) = self.images.get_mut(&addr) {
+                    recheck(img);
+                }
+            }
+        }
         // Prompt style or button mapping changed: redraw the icons.
         let generation = crate::prompts::generation();
         if generation != self.prompt_gen {
@@ -793,13 +890,17 @@ impl Backend {
     /// Debugging: writes every rendered depth image (each layer of level 0,
     /// up to 8) to `dir` as greyscale, stretched between its min and max.
     pub fn dump_depth(&mut self, dir: &std::path::Path) -> usize {
-        let keys: Vec<u64> = self.images.iter().filter(|(_, i)| i.rendered && i.depth).map(|(k, _)| *k).collect();
+        // Bound and parked (a depth image whose address another texture
+        // took over later in the frame: Animal Crossing's scene depth).
+        let mut list: Vec<(Surface, vk::Format, vk::Image)> = self
+            .images
+            .values()
+            .filter(|i| i.rendered && i.depth)
+            .map(|i| (i.surface, i.format, i.image))
+            .collect();
+        list.extend(self.parked.iter().filter(|i| i.rendered && i.depth).map(|i| (i.surface, i.format, i.image)));
         let mut n = 0;
-        for k in keys {
-            let (s, format, image) = {
-                let i = &self.images[&k];
-                (i.surface, i.format, i.image)
-            };
+        for (s, format, image) in list {
             let bpp: u64 = if format == vk::Format::D16_UNORM { 2 } else { 4 };
             for layer in 0..s.layer_count().min(8) {
                 let size = s.width as u64 * s.height as u64 * bpp;
@@ -807,7 +908,7 @@ impl Backend {
                 self.end_rendering();
                 self.barrier();
                 let cb = self.cmd();
-                let (base, z) = self.images.get(&k).map(|i| i.slice(layer)).unwrap_or((layer, 0));
+                let (base, z) = if s.kind == Kind::Tex3D { (0, layer as i32) } else { (layer, 0) };
                 let region = [vk::BufferImageCopy::default()
                     .image_subresource(
                         vk::ImageSubresourceLayers::default()
@@ -836,6 +937,9 @@ impl Backend {
                     self.d().destroy_buffer(st.buffer, None);
                     self.d().free_memory(st.memory, None);
                 }
+                // The values themselves too (reading exact depths).
+                let raw_name = format!("depth_{:x}_{}x{}_l{layer}.f32", s.addr, s.width, s.height);
+                let _ = std::fs::write(dir.join(raw_name), vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
                 let (lo, hi) = vals.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
                 let span = (hi - lo).max(1e-9);
                 let rgba: Vec<u8> = vals
@@ -925,6 +1029,7 @@ impl Backend {
             img.fingerprint = fp;
             img.chunk_fps = chunks;
             img.checked = submit;
+            img.verify = false;
         }
         // A button-prompt icon: drawn for the player's controller instead.
         let swapped;
@@ -1062,8 +1167,10 @@ impl Backend {
     /// Copies a region of image `key` (or, `to_image`, into it) from/to
     /// guest memory at `addr` on the GPU, rows `row_stride` bytes apart (0:
     /// packed). False when that memory is not imported (copy on the CPU).
-    pub fn copy_guest(&mut self, mem: &GuestMemory, key: u64, r: Region, addr: u64, row_stride: u64, to_image: bool) -> Result<bool, String> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_guest(&mut self, mem: &GuestMemory, key: u64, r: Region, level: u32, addr: u64, row_stride: u64, to_image: bool) -> Result<bool, String> {
         let Some(img) = self.images.get(&key) else { return Ok(false) };
+        let level = level.min(img.levels.saturating_sub(1));
         // A decoded ASTC image no longer has the guest's block layout.
         if img.astc {
             return Ok(false);
@@ -1085,6 +1192,7 @@ impl Backend {
             .image_subresource(
                 vk::ImageSubresourceLayers::default()
                     .aspect_mask(img.aspect())
+                    .mip_level(level)
                     .base_array_layer(if img.kind == Kind::Tex3D { 0 } else { r.z.max(0) as u32 })
                     .layer_count(if img.kind == Kind::Tex3D { 1 } else { r.d.max(1) as u32 }),
             )
@@ -1131,8 +1239,9 @@ impl Backend {
     /// probes ~14 ms each on a Steam Deck (24 a frame). False when the GPU's
     /// bytes are not the guest's (decoded ASTC, depth stored in another
     /// format, several layers): copied on the CPU.
-    pub fn read_region(&mut self, key: u64, r: Region, addr: u64, row_stride: u64) -> Result<bool, String> {
+    pub fn read_region(&mut self, key: u64, r: Region, level: u32, addr: u64, row_stride: u64) -> Result<bool, String> {
         let Some(img) = self.images.get(&key) else { return Ok(false) };
+        let level = level.min(img.levels.saturating_sub(1));
         let f = img.surface.format;
         let same_bytes = super::target::vk_format(f).is_some_and(|(v, _)| v == img.format);
         // Depth: only formats stored as the guest stores them.
@@ -1157,6 +1266,7 @@ impl Backend {
             .image_subresource(
                 vk::ImageSubresourceLayers::default()
                     .aspect_mask(img.aspect())
+                    .mip_level(level)
                     .base_array_layer(if img.kind == Kind::Tex3D { 0 } else { r.z.max(0) as u32 })
                     .layer_count(1),
             )
@@ -1735,7 +1845,7 @@ impl Backend {
         super::target::blit_all(&d, cb, &old, &new);
         (new.dirty, new.rendered, new.fingerprint, new.checked, new.stable, new.stale) =
             (old.dirty, old.rendered, old.fingerprint, old.checked, old.stable, old.stale);
-        (new.chunk_fps, new.chunk_next, new.dynamic) = (old.chunk_fps.clone(), old.chunk_next, old.dynamic);
+        (new.chunk_fps, new.chunk_next, new.dynamic, new.verify) = (old.chunk_fps.clone(), old.chunk_next, old.dynamic, old.verify);
         self.images.insert(key, new);
         self.retired[self.slot].push(old);
         self.barrier();
@@ -1868,6 +1978,11 @@ impl Backend {
         }
         let targets: Vec<u64> = self.colors.iter().flatten().copied().chain(self.depth).collect();
         self.sync_images(&targets);
+        // Rendering into something sampled since the last barrier: wait
+        // for those reads (SWRC_NO_WAR_SYNC=1: off, comparing).
+        if !self.sampled.is_empty() && targets.iter().any(|k| self.sampled.contains(k)) && !crate::env_flag!("SWRC_NO_WAR_SYNC") {
+            self.barrier();
+        }
         if !self.pending.is_empty()
             && let Some(mem) = self.mem_view.take()
         {
@@ -1988,6 +2103,11 @@ impl Backend {
 
     /// A barrier if any of `keys` was rendered since the last one (ending
     /// the current pass first when it must).
+    /// Records that `keys` are sampled (see `sampled`).
+    pub fn note_sampled(&mut self, keys: &[u64]) {
+        self.sampled.extend(keys.iter().copied());
+    }
+
     pub fn sync_images(&mut self, keys: &[u64]) {
         if keys.iter().any(|k| self.unsynced.contains(k)) {
             self.end_pass();
@@ -2041,7 +2161,10 @@ impl Backend {
 
     /// Copies (or, for different sizes, formats or a mirror flag, blits) a
     /// region of one image into another. `flags` are NVN copy flags.
-    pub fn copy(&mut self, src: u64, sr: Region, dst: u64, dr: Region, flags: u32) {
+    /// Copies (or, between sizes or formats, blits) region `sr` of mip
+    /// `sl` of `src` to region `dr` of mip `dl` of `dst`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy(&mut self, src: u64, sr: Region, sl: u32, dst: u64, dr: Region, dl: u32, flags: u32) {
         let linear = flags & copy_flags::LINEAR_FILTER != 0;
         let (mirror_x, mirror_y) = (flags & copy_flags::MIRROR_X != 0, flags & copy_flags::MIRROR_Y != 0);
         self.end_rendering();
@@ -2066,9 +2189,11 @@ impl Backend {
         // A 3D image's slices are depth: copies take them one at a time.
         let three_d = s.kind == Kind::Tex3D || d.kind == Kind::Tex3D;
         let n = if three_d { 1 } else { n };
-        let sub = |img: &Image, z: u32| {
+        let (sl, dl) = (sl.min(s.levels.saturating_sub(1)), dl.min(d.levels.saturating_sub(1)));
+        let sub = |img: &Image, z: u32, level: u32| {
             vk::ImageSubresourceLayers::default()
                 .aspect_mask(img.aspect())
+                .mip_level(level)
                 .base_array_layer(img.slice(z).0)
                 .layer_count(n)
         };
@@ -2080,13 +2205,13 @@ impl Backend {
             let w = s_area.0.min(d_area.0);
             let h = s_area.1.min(d_area.1);
             let region = [vk::ImageCopy::default()
-                .src_subresource(sub(s, sz))
+                .src_subresource(sub(s, sz, sl))
                 .src_offset(vk::Offset3D {
                     x: sr.x,
                     y: sr.y,
                     z: zo(s, sz),
                 })
-                .dst_subresource(sub(d, dz))
+                .dst_subresource(sub(d, dz, dl))
                 .dst_offset(vk::Offset3D {
                     x: dr.x,
                     y: dr.y,
@@ -2099,7 +2224,7 @@ impl Backend {
             };
         } else {
             let region = [vk::ImageBlit::default()
-                .src_subresource(sub(s, sz))
+                .src_subresource(sub(s, sz, sl))
                 .src_offsets([
                     vk::Offset3D {
                         x: sr.x,
@@ -2112,7 +2237,7 @@ impl Backend {
                         z: zo(s, sz) + 1,
                     },
                 ])
-                .dst_subresource(sub(d, dz))
+                .dst_subresource(sub(d, dz, dl))
                 // A mirror swaps the destination's edges on that axis.
                 .dst_offsets({
                     let (x0, x1) = if mirror_x { (dr.x + dr.w, dr.x) } else { (dr.x, dr.x + dr.w) };
@@ -2198,6 +2323,22 @@ mod tests {
     use crate::memory::{perm, state};
 
     #[test]
+    fn reinitialised_textures_are_handed_over_once() {
+        take_reinitialised();
+        texture_initialized(0);
+        texture_initialized(0x1000);
+        texture_initialized(0x2000);
+        assert_eq!(take_reinitialised(), (vec![0x1000, 0x2000], false));
+        assert_eq!(take_reinitialised(), (vec![], false));
+        // Too many to list: every texture is checked again.
+        for i in 0..=REINIT_MAX as u64 {
+            texture_initialized(0x1000 * (i + 1));
+        }
+        assert!(take_reinitialised().1);
+        assert_eq!(take_reinitialised(), (vec![], false));
+    }
+
+    #[test]
     fn clears_and_copies_on_the_gpu() {
         let mut b = match Backend::new() {
             Ok(b) => b,
@@ -2240,6 +2381,7 @@ mod tests {
                 h: 32,
                 ..Default::default()
             },
+            0,
             kc,
             Region {
                 x: 0,
@@ -2248,6 +2390,7 @@ mod tests {
                 h: 16,
                 ..Default::default()
             },
+            0,
             0,
         );
         b.download(&mut mem, ka).unwrap();

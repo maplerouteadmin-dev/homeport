@@ -15,11 +15,14 @@ repeatable runs, and `--saves <copy>` so a test never touches a real save.
 | `SWRC_PRESS="A:600-6000/90;PLUS:300-301/1"` | Presses buttons by presented frame: `BUTTON:from-to/period` (each press lasts a few frames; directions also push the left stick). Names: A, B, X, Y, L, R, ZL, ZR, PLUS, MINUS, UP, DOWN, LEFT, RIGHT, … A `Pn.` prefix presses for player n (`P2.A:700-710/1`). |
 | `SWRC_PLAYERS=<n>` | Players 1..n are connected with no device behind them (party play headless): the controller applet answers at once with them, and `SWRC_PRESS` drives them. |
 | `SWRC_PRESS_LIVE=<file>` | The same, from a file re-read whenever it changes (frames relative to the read), for steering a running game; keeps `live.bmp` and `live_frame.txt` current. Lines `TRACE`, `DIFF`, `CALLTRACE <frames> <file>` arm those tools; `DUMP` writes the next frame's textures and render targets to `targets/`; `DRAWLOG` logs the next frame's draws (as `SWRC_DRAWLOG`). |
-| `SWRC_PICK=<row>` | Choose a save picks row N by itself after two seconds (0 = the first card). |
+| `SWRC_PICK=<row>` | Choose a save (and Who's playing?) picks row N by itself after two seconds (0 = the first card). |
+| `SWRC_USERS=<n>`, `SWRC_USER=<k>` | At least n profiles (missing ones are "Player N" with the ids earlier versions gave player N), and play as the k-th, without asking. In headless runs, profiles made this way aren't saved. |
+| `SWRC_PROFILES=<file>` | Keep the profiles in this file instead of profiles.json beside Homeport's settings (tests). |
 | `SWRC_EXIT_AFTER=N` | A clean exit after N presented frames (`--exit-after-frames` does the same). |
 | `SWRC_SETTINGS=<file>` | Use this `input.toml` instead of the player's (benchmarks with fixed graphics settings). |
 | `SWRC_SCALE=1.5`, `SWRC_HANDHELD=1`, `SWRC_PROMPTS=xbox` | Override the resolution scale, console mode and prompt style for the run. |
 | `SWRC_FXAA=0` or `SWRC_FXAA=1` | Override the saved FXAA anti-aliasing setting for the run. |
+| `SWRC_LDN=1`, `SWRC_LDN_IP=a.b.c.d`, `SWRC_LDN_PEERS=a.b.c.d[:port],…`, `SWRC_LDN_PORT=n` | Local wireless play on; this machine's address (and what its sockets bind to); addresses a scan also asks by unicast; the discovery port (11452). Two copies on one PC: `SWRC_LDN_IP=127.0.0.1` for one, `SWRC_LDN_IP=127.0.0.2 SWRC_LDN_PEERS=127.0.0.1` for the other, separate `--saves`. Log lines start `ldn:` and `vsock:`. |
 | `SWRC_TIMEZONE=Asia/Tokyo` | The time zone games see instead of the host's (an IANA name, or a POSIX TZ string such as `EST5EDT,M3.2.0,M11.1.0`). Rules come from the firmware's time zone data (`swrc fonts`), else the host; the log's `time: time zone` line says which. |
 
 ## Seeing what happened
@@ -38,13 +41,16 @@ repeatable runs, and `--saves <copy>` so a test never touches a real save.
 | `SWRC_KEEP_SHADER_CODE=1`, `SWRC_XLATE_GLSL=1` | Keep each translated shader's Maxwell code, and write it as GLSL too (`<key>.glsl` in the shader cache): reading what a shader does. Translations only happen for shaders not in the cache: point `SWRC_SHADER_CACHE` at an empty folder. |
 | `SWRC_OPLOG=N` | Every executed NVN command from frame N on (big). `SWRC_OPPROF=1`: time per command kind. |
 | `SWRC_WRITESLOG=1` | With `SWRC_OPPROF`: which threads write guest memory through the kernel's API (count, bytes) per 120 frames. The `[perf] draw phases` line also counts guest-buffer copies reused and made. |
-| `SWRC_PROGLOG=1`, `SWRC_RTLOG=1`, `SWRC_POOLLOG=1`, `SWRC_IMPORTLOG=1`, `SWRC_COPYLOG=1`, `SWRC_SYNCLOG=1`, `SWRC_MEMLOG=1`, `SWRC_AUDIOLOG=1` | One-line logs of, respectively: shader programs bound, render targets made, memory pools, guest memory imports into Vulkan, texture copies, NVN sync objects, memory mappings, audio buffers. |
-| `SWRC_DUMP_TARGETS=N`, `SWRC_DUMP_TEXTURES=N` | Write frame N's render targets, or the textures sampled for frame N+1, to `targets/` as images. |
+| `SWRC_PROGLOG=1`, `SWRC_RTLOG=1`, `SWRC_POOLLOG=1`, `SWRC_IMPORTLOG=1`, `SWRC_COPYLOG=1`, `SWRC_SYNCLOG=1`, `SWRC_MEMLOG=1`, `SWRC_AUDIOLOG=1`, `SWRC_TEXLOG=1` | One-line logs of, respectively: shader programs bound, render targets made, memory pools, guest memory imports into Vulkan, texture copies, NVN sync objects, memory mappings, audio buffers, texture views made for sampling (format, size, swizzle) and bindings that got a dummy texture. |
+| `SWRC_DUMP_TARGETS=N`, `SWRC_DUMP_TEXTURES=N` | Write frame N's render targets, or the textures sampled for frame N+1, to `targets/` as images. `SWRC_DUMP_MIPS=1` writes every mip level, and every layer or cube face, of each texture too (`_lL_mipK` files). The DDS files have a 148-byte header (DX10). |
+| `SWRC_SAMPLE=1` | Also logs every surface created or redefined (`[vk] surface …`). `SWRC_PARKED=N` keeps N rendered targets parked instead of 64; `SWRC_RELOAD_ALL=1` re-uploads every CPU texture each submission (a stale upload suspected). |
 | `--trace`, `--trace-svc`, `--trace-gpu` (flags, not variables) | Every IPC request, system call, or GPU command with its result. |
 | `SWRC_IPC_DUMP=<service>`, `SWRC_IPC_BT=<text>` | Hex-dump IPC messages of a service; print a guest backtrace at IPC traces containing the text. |
 | `SWRC_REPORT_AFTER=<seconds>` | Marks a problem by itself that long after the window opens, as Game > Report a problem here does (`problem_reports/<time>/`: picture, figures, a copy of the save). Needs a window (not `--headless`). |
 | `SWRC_NVNCALLS=1` | Every NVN call by name with its first four arguments (big): which call a title's start-up trips on. Pair with `SWRC_WATCH`/`SWRC_WATCH_AT` (needs `--trace`) to find which call wrote a guest address. |
-| `SWRC_MOVIE_TRACE=1` | Every call of nn::movie's decoder (ours), with its arguments, result and the caller's address. |
+| `SWRC_MOVIE_TRACE=1` | Every call of nn::movie's decoder (ours), with its arguments, result and the caller's address; the media data the title configures it with (key by key); each output handed out (index, time, flags) and each end-of-stream input. |
+| `SWRC_DISPATCHLOG=1` | Every compute dispatch: shader key, group counts and, per bound guest buffer, its address, size and how many bytes are non-zero (is a compute pass reading anything?). |
+| `SWRC_STACKS_AT=N` | Once frame N is shown, every guest thread's stack (as the stall dump prints them): where a title's threads are parked while the picture still updates, such as a cutscene that never ends. |
 | `SWRC_OBSERVE=name,...` | For functions recompiled as `hle_try` (config `hle_try = [...]`): each call's arguments and result, the original running (finding why a library gives up). |
 | `SWRC_AUDIOLOG=1` | audout commands, appended and released buffers, and the output threads' queues. |
 | `SWRC_WATCH_AT=<text>` + `SWRC_WATCH=<addr>` | Log a guest address's value at IPC traces containing the text. |
@@ -72,7 +78,7 @@ repeatable runs, and `--saves <copy>` so a test never touches a real save.
 | `SWRC_POKE="addr=value,…"` (+ `SWRC_POKE_FROM=N`) | Write values into guest memory from frame N on (what-if tests: "is this the frame step?"). |
 | `SWRC_SCAN="what@frame"`, `SWRC_SCAN_KEEP` | Scan writable memory for a value at a frame; keep the candidates that hold it. |
 | `SWRC_DELTA_SCAN=N` (+ `SWRC_DELTA_MOVE=1`) | Snapshot at frame N, then list words that advance by a constant each frame: clocks (seconds) or, with DELTA_MOVE, positions moving at a steady speed. |
-| `SWRC_WATCH=addr[,len]` + `SWRC_WATCH_FRAME=N` (+ `SWRC_WATCH_READS=1`) | A data watchpoint from frame N: every writer (or reader) is logged with a guest backtrace (Windows). |
+| `SWRC_WATCH=addr[,len]` + `SWRC_WATCH_FRAME=N` (+ `SWRC_WATCH_READS=1`) | A data watchpoint from frame N: every writer (or reader) is logged with a guest backtrace (Windows). Both numbers are hex; `addr` may be `hid+off`, an offset into the hid shared memory (its address differs per run; `SWRC_HIDLOG=1` prints it). `SWRC_WATCH_GUEST=1` ignores the runtime's own accesses; `SWRC_WATCH_MAX=N` logs more than the first 64. |
 | `SWRC_CALLTRACE=<spec>` | Trace calls between recompiled functions for some frames into a file (`tools/calltrace_diff.py` compares two). |
 | `SWRC_MATHTEST=<spec>` | Run a math self-test at start (FP conformance). |
 

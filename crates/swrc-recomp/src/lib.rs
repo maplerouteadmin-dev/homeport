@@ -6,6 +6,7 @@ pub mod compile;
 pub mod config;
 pub mod eh;
 pub mod emit;
+pub mod hooks;
 pub mod image;
 pub mod jumptable;
 pub mod lift;
@@ -87,7 +88,13 @@ pub fn recompile_set_with(inputs: &[(String, &[u8])], cfg: &Config, progress: Pr
     progress("load", 0, inputs.len() as u64);
     let img = image::load_set(inputs, cfg.load_base())?;
     progress("load", inputs.len() as u64, inputs.len() as u64);
-    let prog = analyze::analyze_with(&img, cfg, progress);
+    let mut prog = analyze::analyze_with(&img, cfg, progress);
+    // Game-specific hook sites (hooks.rs).
+    let (hook_sites, mismatched) = hooks::sites(inputs, &img);
+    for (a, w) in &mismatched {
+        eprintln!("swrc-recomp: hook site 0x{a:x} holds 0x{w:08x}, not the instruction expected; this build gets no hooks");
+    }
+    prog.hooks = hook_sites.iter().filter(|(_, n)| !n.starts_with("data:")).map(|(a, _)| *a).collect();
     let mut files = emit::generate_with(&prog, &img, cfg.file_insn_budget.unwrap_or(20_000), progress);
     let nro = inputs.len() == 1 && inputs[0].1.get(0x10..0x14) == Some(b"NRO0");
     // Homebrew reads its embedded assets (icon, NACP, RomFS) from its own NRO.
@@ -101,6 +108,7 @@ pub fn recompile_set_with(inputs: &[(String, &[u8])], cfg: &Config, progress: Pr
     let hle: BTreeMap<String, String> = analyze::hle_addresses(&img, cfg)
         .into_iter()
         .chain(analyze::hle_try_addresses(&img, cfg))
+        .chain(hook_sites)
         .map(|(a, n)| (format!("0x{a:x}"), n))
         .collect();
     files.push(emit::OutFile {

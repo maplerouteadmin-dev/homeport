@@ -548,3 +548,273 @@ change.
   summary and meta.json into `reports/*.zip` (stored zip written by
   report.rs; home folder cut from paths). HOMEPORT_REPORT_URL at build
   time gives the window a page to open. SWRC_REPORT_AFTER tests it.
+
+## Two-hour soak (4 December)
+
+Animal Crossing 3.0.3, paced, headless, on the island with Tom Nook's
+tent in view: 216,000 frames (two hours at 30 fps) without a crash,
+stall or warning. Working set 4396 MB at the start, 4528 MB at the end
+(+132 MB, growing ever slower: +18 MB over the last 50 minutes). Slow
+windows: the boot (frames 1-1560, 3-7 fps), the island load
+(6961-8521, 6-28 fps) and a dozen single 120-frame windows at 10-16 fps
+through the run, most while a build ran on the same PC.
+
+# The Legend of Zelda: Link's Awakening (01006BB00C6F0000)
+
+Bring-up on 1.0.0 + update 1.1.0 (account dump, base NSP and the update
+as its own NSP), started 4 December 2026, following docs/process.md.
+
+## Triage
+
+- Dump: base NSP (6.3 GB, no title key: standard crypto) plus update 1.1.0
+  (v131072) as its own NSP; `swrc extract` applied the update and checked
+  every RomFS block against the dump's hashes (3,836 files, 5.8 GB).
+- Modules: rtld, main (30 MB), subsdk0 (9.7 MB), subsdk1 (7.4 MB), sdk
+  (13.6 MB). 206,177 functions, 14.1 M instructions, 99.99% translated:
+  2 SIMD scalar gaps, 892 unallocated/reserved encodings (data in text),
+  17,797 unresolved `br`, 3 suspect jump tables (0x9e42c80, 0x9fd3920,
+  0xadf7da8). Recomp 69 s; 587 C files, 2.6 GB.
+- Build: `cargo build` of the recompiled module on A:\builds\swrc-la (the
+  main target was held by the Animal Crossing soak). First boot, headless:
+  30 fps from frame 1, 22 draws a frame, no unimplemented calls; the
+  opening movie's audio played but the picture stayed black, and after
+  the movie the title sat on its last frame.
+
+## The opening movie
+
+Three findings, each one fix in the runtime (nn::movie is ours, HLE):
+
+- **Output format 3 is "blit into the title's NVN texture".** The title
+  asks GetOutputBufferFormat for format 3 (hardware); the SDK's
+  `NnCodecConsumer::acquireBuffer` then reads the 8-byte `movie::Buffer`
+  payload as the address of one of the title's own NVNtexture objects and
+  blits the decoded picture into it (`SfNvnUtil::GetNativeHandleFromTexture`,
+  `SfNvnUtil::Blit`), fencing the Buffer's NVNsync. Our decoder had copied
+  NV12 bytes into the buffer (format 4, Animal Crossing's way): the title's
+  texture never changed, so the movie was black. Now GetOutputBuffer on
+  such a buffer converts the picture to the texture's format (RGBA or
+  BGRA, BT.601), packs it into the texture's tiled guest memory, re-uploads
+  it (`nvn::write_texture_rows`) and marks the sync fenced to the last
+  queued job. The media-data trace (SWRC_MOVIE_TRACE dumps the Configure
+  keys through a MediaData visitor) showed 1920x1080 VP9 at 59 fps, 118.9 s,
+  with 6-channel 48 kHz Vorbis.
+- **Input buffers must come back at playback pace.** The title's player
+  runs three threads: one waits on the decoder's events (WaitAny) and, on
+  "input free", acquires the index, pushes it on a free list and posts a
+  message to a feeder thread; the video and audio feeders pop an index,
+  demux a packet, send it, and post messages to each other (and to
+  themselves) while free indexes remain. Our decoder decoded a packet on
+  SendInputBufferForDecode and signalled "input free" at once, so every
+  send bred two messages and consumed one; nn::os message queues block
+  when full, and after ~45 s both the event thread and the video feeder
+  sat in SendMessageQueue on the same full queue (SWRC_STACKS_AT, new,
+  printed every guest thread's stack; SWRC_WAITLOG misses threads that
+  never return from their wait). A hardware decoder holds an input until
+  it has consumed it, so now a sent input stays held while its frame is
+  queued and comes back when the frame is taken (audio: acquired; video:
+  shown by GetOutputBuffer), which keeps at most 8 packets in flight.
+- **A 6-channel audout.** The movie's sound goes through nn::audio's
+  AudioOut, opened for 6 channels (the request's u16, under 0xCAFE), with
+  11,520-byte buffers: 960 frames of 5.1. Our audout always answered 2
+  channels and played the data as stereo: a third of the speed (and the
+  video, chosen by the wall clock, raced 3x ahead). audout now accepts 6
+  and folds each buffer to stereo on append (centre and surrounds at
+  -3 dB, LFE dropped).
+
+With the three: picture and sound in step through the whole movie at 30
+fps headless (video and audio both at 110 s after 110 s).
+
+## The title screen (4 December)
+
+After the movie the title (logo over the clouds, a looping 34-second
+clip with the opening's last shot replayed for a couple of seconds
+between loops) took no button. Found in order:
+
+- **The title disconnected every npad twice a second.** Its controller
+  manager (main 0x8019d80) polls nine slots a frame; input on the
+  Handheld slot while the style set lacks Handheld means "the player
+  picked the console up" (SwapNpadAssignment, DisconnectNpad x9). We
+  wrote player 1's sample to the Handheld entry even when docked; now
+  that entry stays disconnected unless the runtime is in handheld mode
+  (`graphics::handheld()`), as a docked console's does.
+- **The press did arrive.** A read watchpoint on npad 0 (SWRC_WATCH now
+  takes `hid+OFF`, a hex length and SWRC_WATCH_GUEST=1 to skip the
+  runtime's own writes, and prints the bytes after each access) showed
+  the game reading the JoyDual lifo (style 5 = FullKey|JoyDual: its poll
+  picks JoyDual first), and a watch on its pad object's button word saw
+  our A land there. A call trace of the press frames (SWRC_CALLTRACE)
+  found nothing the game did with it: the title was not listening.
+- **The vsync event was permanently signalled.** The trace was 7.4 M
+  lines by frame 3600, 1.9 M of them one thread looping WaitSystemEvent
+  on the display's vsync event (vi GetDisplayVsyncEvent, which we handed
+  out as a sticky event) and SignalLightEvent: the game forwards each
+  vertical blank to its frame loop, and got 530 a frame. vi's vsync
+  events are now real events, signalled 60 times a second by a clock
+  thread that also wakes blocked guest threads (host::wake on the
+  kernel condvar, now a static so host threads can reach it). With it
+  the game runs its own 60 Hz loop (it had settled for 30 fps against
+  the dead event); headless on this PC that comes out at 45 fps, with the
+  movie, which the game steps one frame per game frame, slowed to match.
+- **The title wants L+R.** With a live vsync event the title reaches
+  its prompt, and the prompt is "Press L+R" (the docked controller
+  choice), so A alone was never going to open it. L and R together at
+  frame 6000 open file select (the logo shows from about frame 5900 at
+  this pace). An hour of that search went into a build older than the
+  sources: the boot script now checks the binary against them first.
+
+## Into the game (4 December)
+
+File select, New Game, the name box (the built-in keyboard applet
+answers "Player" headless; DOWN then A on the OK button), and Link wakes
+in Marin's house with her dialogue. The game asks for a present interval
+of 1 and holds it: 60.0 fps headless on this PC in the house (frame times
+median 16.67 ms, p95 17.0, none over 34.5 ms), 37-45 fps while the title
+movie decodes (VP9 1080p on eight threads beside the game). A boot that
+ran while the base game compiled on every core stalled at its first frame
+(every guest thread waiting, 120 s): the stall watchdog's limit, not a
+hang; keep builds and runs apart.
+
+Driven live from there (SWRC_PRESS_LIVE, a step at a time against
+live.bmp): Tarin's shield, out into Mabe Village, two houses, the menu
+(items, map), the south gate, the beach by the banana house, Game Over
+to the octoroks and Retry; the autosave continues in the village from
+file select. 60.0 fps throughout on this PC headless. Not reached: the
+sword (the octoroks won twice). To look at: pale square patches drift
+over the picture after a transition (the house interior, the beach),
+likely a particle or fade texture decoded wrong.
+
+**The Deck's movie crawled: the decode held the feeder.** On the Steam
+Deck the title movie played at under half speed (audio 1200 frames by
+game frame 2800, against 900 on the PC), the game then held L+R through
+it and disconnected and reconnected the controllers for thousands of
+frames. A timestamped SWRC_MOVIE_TRACE showed where the time went: the
+1080p VP9 decode ran inside SendInputBufferForDecode, on the title's
+own feeder thread, and that thread also feeds the audio decoder and
+audout. A picture took 10-50 ms on the Deck's CPU beside the game
+(5 ms on the PC), so audio fell behind, the movie is clocked by its
+audio, and the video (paced by the wall clock) ran ahead and waited.
+Video now decodes on its own thread (movie.rs `Worker`): SendInput
+queues the compressed frame and returns, the first picture is waited
+for, Flush drops the queue by generation. The Deck plays the movie in
+time (audio 1200 at game frame 700), the game runs 27-33 fps while it
+decodes (the game's own frames, not the movie's) and 60.0 fps paced in
+Marin's house (GPU waits 5-6 ms per frame). The old "gentle
+backpressure" sleep in SendInput only applies to audio now; video is
+bounded by its held inputs.
+
+**The pale squares were the tiled light lists, bound swapped.** The
+patches in Madam MeowMeow's house were in the HDR scene before any
+post-processing, and skipping the sprites, the fullscreen overlay and
+the refraction quads (SWRC_SKIP) left them; the shadow map and the
+house's reflection cube map (every face and level, dumped with the
+texture dump extended to layers) were clean. At full size they are
+crisp, screen-aligned 64-pixel tiles, and the room's fragment shaders
+read two storage buffers by a tile index: a count per tile and sixteen
+light indices per tile, built by a compute shader dispatched 30x17
+(one group per tile). The shaders reach those buffers through c0
+descriptors at 0x510 and 0x520; the runtime knew only the vertex
+stage's table at 0x110 (the campfire's flame) and fell back to the
+translator's discovery order, which gave the count buffer the light
+list and the list buffer the counts: tiles with a stray index lit up.
+The driver constants hold a table of sixteen descriptors per graphics
+stage, in pipeline order (vertex 0x110 ... fragment 0x510), and
+`stage_buffer` now looks a shader's up in its own stage's table. The
+candles light the room now. Found on the way and fixed too: a texture
+copy or clear through a view that picks a mip level or a layer ignored
+it (copies between the levels of one texture all hit level 0).
+
+**Shield stopped at start-up: an old build met new controller events.**
+Pokémon Shield (its module built 1 December) stopped right after
+opening audren: "jump to 0x8ea70d0, which has no recompiled function".
+A bisect of the runtime (git bisect, a minute a build, booting a copy
+of the main save) found 3 December's party-play change: hid now
+signals each npad's style-set update event when a controller connects
+and when the game acquires the event, as a console does. Silencing
+both for controller 1 brought the old behaviour back. The event makes
+Shield refresh its controllers, and for the Handheld id that runs a
+six-way switch (0x8ea7074) its 1 December build listed as a suspect
+switch and never resolved; today's recompiler resolves it, and a
+rebuilt module boots too. But a game that works should not change
+because another game needed something: the events are now kept quiet
+for Sword and Shield (quirks.rs, `input::quiet_style_events`), so
+their modules run as they did, on every machine, without a rebuild.
+Shield's 1 December module is back in place on the PC and the Deck
+(the rebuilt one is kept in `recomp_rebuilt_dec4`). Before a shared
+runtime change is committed or deployed, the games that already work
+(Animal Crossing and Shield) now boot from copies of their saves on
+the new build, with screenshots, on the PC and on the Deck.
+
+**Link's Awakening's job workers raced.** Two long village wanders
+crashed (frames 7560 and 48000) on a null read in a worker thread
+(0x90d0f20, called from the job runner at 0x93c62b0). Codex traced
+it: a job is reset (vtable slot 0x10 clears it and swaps its vtable)
+while another worker still runs it (slot 0x38). On the console those
+workers share a core and never overlap. With emulated core scheduling
+the first 60000 frames ran clean at a steady 60 fps, so it is on for
+Link's Awakening (quirks.rs; SWRC_NO_CORES=1 turns it off) — but it only
+makes the crash rarer: two full-length wanders still crashed the same way
+(frames 107000 and 122000). Codex found why cores don't close it: a core
+whose holder ignores preemption for 20 ms is handed on while the old
+holder keeps running (sched.rs), so threads of one core can still
+overlap. The job queue itself (93c5c80 submits, 93c62b0 runs) has no
+"already running" guard. A kernel change tried on the way (svcWaitForAddress
+type 1's decrement made atomic) didn't help and was taken out again: the
+queue uses its own spinlocks and a mutex/condition-variable event, not the
+address arbiter. Still open: who resets a job while a worker runs it.
+
+**Who's playing? and Choose a save got their own controls.** In the game
+window before a game starts: Add a profile asks for the name (the
+runtime's own keyboard, so a controller types it), Y renames a profile
+or a save, X deletes one after asking (a profile is hidden, so sync
+doesn't bring it back; a save's files move to save_backups/ and its id
+is recorded as removed, as Homeport's Choose a save does), and B in
+Choose a save goes back to Who's playing?. Each profile sees only its own
+saves (and those nobody still shown plays); in Animal Crossing "Move in
+to another island" lists the others'. `swrc-gui --add-to-steam --folder
+<game>` adds a game other than the last one prepared.
+
+**Animal Crossing's movie ran at 15 fps on a Steam Deck.** The game
+waited ~56 ms a frame in nvnSyncWait; the GPU queue thread was the one
+busy (94% of a core): perf put 70% of it in Surface::pack/unpack and 10%
+in format_info. The movie's picture reaches its textures through a texel
+write, which unpacked and repacked the whole texture one texel at a time
+(block dims looked up per texel). Both now copy GOB runs of 16 bytes
+(the upload path's unpack_rows); tests check they match the per-texel
+versions byte for byte. 30 fps, submits ~7 ms.
+
+**Garbled interiors on the Deck (an Opus subagent's review).** Linux has
+no page write tracking by default, so a texture loaded where a same-shaped
+one was cached is found only by its periodic check (every 64 submissions
+for a long-unchanged one, a 4 MB slice at a time). nvnTextureInitialize
+now queues the address; the GPU thread checks that image in full at its
+next use. And a new image's first layout transition was recorded inside
+an open render pass, which Vulkan forbids (RADV sets up DCC/HTILE there);
+the pass ends first now, the dummy texture's too. Black flashes: not yet
+found (a missing barrier before uploads is the suspect).
+
+**No sound in Animal Crossing 3.0.3 on the Deck.** Two causes. The
+renderer never opened an output: it does so at the first non-silent
+frame, and there wasn't one, because the game (REV15) sends 0x188-byte
+VoiceInParameters (float biquad filters, 0x18 bytes each instead of
+0xC; every field from 0x3C on moves by 0x18) and the update dropped any
+voices section not 0x170 x count. Both sizes are read now (a test checks
+the long layout plays like the short one). And a cpal output that
+failed to open fell back to the null sink for good, silently: it now
+logs why, plays silent for two seconds and tries again, and reopens a
+stream that errors or stops calling back for two seconds.
+
+**Link's Awakening's crash at 0x90d0f20: LAS Recomp's fix, ported.** The
+recompiler takes per-build hook sites (swrc-recomp hooks.rs: build ID,
+offset, expected word; any mismatch and no site is used) and emits a
+swrc_hle_try before each; la_jobs.rs registers the handlers. The
+kick-off waits for the previous run's finish (base vtable back and
+J+0x10 cleared) before rebuilding J; the two forwarders, given a null
+delegate on a live job, wait for it (up to 1 s) and otherwise return 0.
+40,500 frames clean before the soak was stopped; the long soak is next.
+
+**Black flashes: a write-after-read hazard.** Lazy barriers covered
+images written by ended passes, not a pass that renders into an image an
+earlier draw sampled. Sampled images are noted per draw; a pass whose
+targets include one gets a barrier first (~4-5 more a frame, no
+measurable cost). SWRC_NO_WAR_SYNC=1 turns it off.
+

@@ -57,7 +57,10 @@ status = "open"
 
 [[checkpoint]]
 name = "Two-hour soak on the island: memory flat, no crash"
-status = "open"
+status = "pass"
+# 4 December, 3.0.3 paced, headless, PC: 216,000 frames at 30 fps; working
+# set 4396 -> 4528 MB (+132 MB, flattening); dips only at boot, the island
+# load and single 120-frame windows while builds ran beside it.
 
 [[checkpoint]]
 name = "Steam Deck: 30 fps in 3D (handheld)"

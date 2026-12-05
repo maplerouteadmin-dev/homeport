@@ -201,6 +201,10 @@ fn emit_function(out: &mut String, prog: &Program, f: &Function) {
         }
         let (pre, post) = sync_markers(&l.code);
         let mut s = String::new();
+        // A hook site (hooks.rs): the runtime first; nonzero returns here.
+        if prog.hooks.contains(&a) {
+            let _ = write!(s, "{SPILL}{{ if (swrc_hle_try(c, m, 0x{a:x}ull)) SWRC_RETURN(); }}{RELOAD} ");
+        }
         if pre {
             s.push_str(SPILL);
         }

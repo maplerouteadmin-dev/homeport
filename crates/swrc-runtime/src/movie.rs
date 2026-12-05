@@ -23,7 +23,7 @@
 
 use crate::hle::{GuestCall, Hle};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const CTORS: [&str; 2] = [
@@ -76,6 +76,12 @@ struct Dec {
     /// Guest memory for out-parameters of calls into the SDK.
     scratch: u64,
     free_inputs: VecDeque<i32>,
+    /// Inputs decoded but not yet given back: a real decoder returns an
+    /// input once it has consumed it, at playback pace. Returning them at
+    /// once made Link's Awakening's feeder threads flood each other's
+    /// message queues and deadlock (nn::os::SendMessageQueue blocks when
+    /// the queue is full).
+    held_inputs: VecDeque<i32>,
     free_outputs: VecDeque<i32>,
     decoded: VecDeque<Frame>,
     active: BTreeMap<i32, Frame>,
@@ -93,8 +99,34 @@ struct Dec {
     acquired: u64,
     copied: u64,
     released: u64,
-    vpx: Option<swrc_vpx::Decoder>,
+    /// Video: the thread that decodes. Decoding in SendInputBufferForDecode
+    /// held the title's feeder thread, which also feeds the audio: on a
+    /// Steam Deck a 1080p VP9 picture took 10-50 ms, the audio fell to half
+    /// speed, and the movie (clocked by its audio) crawled.
+    worker: Option<Arc<Worker>>,
+    /// Inputs handed to the worker and not decoded yet.
+    pending: usize,
+    /// Bumped by Flush: the worker drops pictures of an older generation.
+    generation: u64,
     vorbis: Option<Vorbis>,
+}
+
+struct Worker {
+    jobs: Mutex<Jobs>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct Jobs {
+    queue: VecDeque<Job>,
+    quit: bool,
+}
+
+struct Job {
+    data: Vec<u8>,
+    pts: i64,
+    flags: u32,
+    generation: u64,
 }
 
 impl Dec {
@@ -108,10 +140,135 @@ impl Dec {
     fn elapsed_us(&self) -> Option<i64> {
         self.play_start.map(|t| self.first_pts + t.elapsed().as_micros() as i64)
     }
+    /// Gives back the inputs whose frames have been consumed: as many stay
+    /// held as there are frames still waiting (decoded, or with the video
+    /// thread). True when any were.
+    fn return_inputs(&mut self) -> bool {
+        let mut any = false;
+        while self.held_inputs.len() > self.decoded.len() + self.pending
+            && let Some(i) = self.held_inputs.pop_front()
+        {
+            self.free_inputs.push_back(i);
+            any = true;
+        }
+        any
+    }
     fn reset_outputs(&mut self) {
+        self.held_inputs.clear();
         self.free_inputs = (0..INPUTS as i32).collect();
         self.free_outputs = (0..self.max_outputs() as i32).collect();
     }
+    /// Queues a decoded frame; the first picture goes on screen.
+    fn push(&mut self, f: Frame) {
+        if !self.audio() && self.current.data.is_empty() && !f.data.is_empty() {
+            self.current = Frame {
+                data: f.data.clone(),
+                pts: f.pts,
+                flags: f.flags,
+            };
+        }
+        self.decoded.push_back(f);
+    }
+    /// Queues the end of the stream, once.
+    fn push_eos(&mut self, pts: i64) {
+        if self.decoded.back().is_none_or(|f| f.flags & FLAG_EOS == 0) {
+            self.push(Frame {
+                data: Vec::new(),
+                pts,
+                flags: FLAG_EOS,
+            });
+            if !self.audio() {
+                eprintln!("[movie] end of stream after {} frames", self.frames);
+            }
+        }
+    }
+    /// Drops everything with the video thread.
+    fn drop_pending(&mut self) {
+        if let Some(w) = &self.worker {
+            w.jobs.lock().unwrap().queue.clear();
+        }
+        self.generation += 1;
+        self.pending = 0;
+    }
+    /// Stops the video thread.
+    fn quit_worker(&mut self) {
+        if let Some(w) = self.worker.take() {
+            w.jobs.lock().unwrap().quit = true;
+            w.wake.notify_all();
+        }
+    }
+}
+
+/// Starts the thread that decodes video for `d` with `vpx`.
+fn spawn_worker(d: &Shared, mut vpx: swrc_vpx::Decoder) -> Option<Arc<Worker>> {
+    let w = Arc::new(Worker {
+        jobs: Mutex::new(Jobs::default()),
+        wake: Condvar::new(),
+    });
+    let weak = Arc::downgrade(d);
+    let worker = w.clone();
+    let spawned = std::thread::Builder::new().name("movie-decode".into()).spawn(move || {
+        loop {
+            let job = {
+                let mut j = worker.jobs.lock().unwrap();
+                loop {
+                    if j.quit {
+                        return;
+                    }
+                    if let Some(job) = j.queue.pop_front() {
+                        break job;
+                    }
+                    j = worker.wake.wait(j).unwrap();
+                }
+            };
+            let pictures = decode_video(&mut vpx, &job.data, job.pts);
+            let Some(d) = weak.upgrade() else { return };
+            let mut g = d.lock().unwrap();
+            if g.generation != job.generation {
+                continue;
+            }
+            g.pending = g.pending.saturating_sub(1);
+            for (w, h, nv12) in pictures {
+                if g.width == 0 {
+                    (g.width, g.height) = (w, h);
+                }
+                g.push(Frame {
+                    data: nv12,
+                    pts: job.pts,
+                    flags: 0,
+                });
+                g.frames += 1;
+            }
+            if job.flags & FLAG_EOS != 0 {
+                g.push_eos(job.pts);
+            }
+        }
+    });
+    match spawned {
+        Ok(_) => Some(w),
+        Err(e) => {
+            eprintln!("[movie] no decode thread: {e}");
+            None
+        }
+    }
+}
+
+/// The pictures (width, height, NV12) in one compressed frame.
+fn decode_video(vpx: &mut swrc_vpx::Decoder, data: &[u8], pts: i64) -> Vec<(i32, i32, Vec<u8>)> {
+    let mut pictures = Vec::new();
+    if data.is_empty() {
+        return pictures;
+    }
+    if let Err(e) = vpx.decode(data) {
+        static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            eprintln!("[movie] frame at {pts} us: {e}");
+        }
+    }
+    while let Some(f) = vpx.next_frame() {
+        pictures.push((f.width as i32 & !1, f.height as i32 & !1, f.to_nv12()));
+    }
+    pictures
 }
 
 type Shared = Arc<Mutex<Dec>>;
@@ -187,17 +344,9 @@ fn signal(c: &mut GuestCall, events: u64, which: u64) {
 // ---- decoding ----
 
 /// One compressed frame in, zero or more frames out (onto `d.decoded`).
+/// Decodes audio, or video without a decoder, in the caller's thread.
 fn decode(d: &mut Dec, data: &[u8], pts: i64, flags: u32) {
-    let push = |d: &mut Dec, f: Frame| {
-        if !d.audio() && d.current.data.is_empty() && !f.data.is_empty() {
-            d.current = Frame {
-                data: f.data.clone(),
-                pts: f.pts,
-                flags: f.flags,
-            };
-        }
-        d.decoded.push_back(f);
-    };
+    let push = |d: &mut Dec, f: Frame| d.push(f);
     if d.audio() {
         if let Some(v) = d.vorbis.as_mut()
             && !data.is_empty()
@@ -215,26 +364,6 @@ fn decode(d: &mut Dec, data: &[u8], pts: i64, flags: u32) {
                 d.frames += 1;
             }
         }
-    } else if let Some(vpx) = d.vpx.as_mut() {
-        if !data.is_empty() {
-            if let Err(e) = vpx.decode(data) {
-                static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-                    eprintln!("[movie] frame at {pts} us: {e}");
-                }
-            }
-            let mut pictures = Vec::new();
-            while let Some(f) = vpx.next_frame() {
-                pictures.push((f.width as i32 & !1, f.height as i32 & !1, f.to_nv12()));
-            }
-            for (w, h, nv12) in pictures {
-                if d.width == 0 {
-                    (d.width, d.height) = (w, h);
-                }
-                push(d, Frame { data: nv12, pts, flags: 0 });
-                d.frames += 1;
-            }
-        }
     } else if !data.is_empty() && d.width > 0 {
         // No decoder: black pictures, so the movie still runs its course.
         let (w, h) = (d.width as usize, d.height as usize);
@@ -243,18 +372,8 @@ fn decode(d: &mut Dec, data: &[u8], pts: i64, flags: u32) {
         push(d, Frame { data: nv12, pts, flags: 0 });
         d.frames += 1;
     }
-    if flags & FLAG_EOS != 0 && d.decoded.back().is_none_or(|f| f.flags & FLAG_EOS == 0) {
-        push(
-            d,
-            Frame {
-                data: Vec::new(),
-                pts,
-                flags: FLAG_EOS,
-            },
-        );
-        if !d.audio() {
-            eprintln!("[movie] end of stream after {} frames", d.frames);
-        }
+    if flags & FLAG_EOS != 0 {
+        d.push_eos(pts);
     }
 }
 
@@ -263,7 +382,10 @@ fn decode(d: &mut Dec, data: &[u8], pts: i64, flags: u32) {
 fn destroy(c: &mut GuestCall) {
     let me = c.arg(0);
     if let Some(d) = decoders().lock().unwrap().remove(&me) {
-        let inputs = d.lock().unwrap().inputs;
+        let mut g = d.lock().unwrap();
+        g.quit_worker();
+        let inputs = g.inputs;
+        drop(g);
         if inputs[0] != 0 {
             INPUT_POOL.lock().unwrap().push(inputs);
         }
@@ -300,6 +422,51 @@ fn find_buffer(c: &mut GuestCall, md: u64, scratch: u64, k: &str) -> Vec<u8> {
     c.read(p, n)
 }
 
+/// DEBUG: logs every entry of a MediaData through its Visitor interface
+/// (each virtual slot logged with its raw arguments).
+fn dump_media_data(c: &mut GuestCall, md: u64) {
+    static VT: Mutex<u64> = Mutex::new(0);
+    let visit = sym(c, "_ZNK5movie9MediaData5VisitERKNS0_7VisitorE");
+    if visit == 0 {
+        return;
+    }
+    let vt = {
+        let mut g = VT.lock().unwrap();
+        if *g == 0 {
+            let at = c.alloc(0x1000);
+            let mut bytes = vec![0u8; 16];
+            for i in 0..24usize {
+                let mut a = 0;
+                c.env.with_kernel(&mut |k| {
+                    a = k.hle.guest_fn(&format!("movie-visitor-{i}"), move |c: &mut GuestCall| {
+                        let key = c.read(c.arg(1), 64);
+                        let key = key
+                            .split(|b| *b == 0)
+                            .next()
+                            .map(|k| String::from_utf8_lossy(k).into_owned())
+                            .unwrap_or_default();
+                        eprintln!(
+                            "[movie] visitor slot {i}: key {key:?} x2 {:x} x3 {:x} x4 {:x} x5 {:x}",
+                            c.arg(2),
+                            c.arg(3),
+                            c.arg(4),
+                            c.arg(5),
+                        );
+                        c.ret(0);
+                    })
+                });
+                bytes.extend_from_slice(&a.to_le_bytes());
+            }
+            c.write(at, &bytes);
+            *g = at + 16;
+        }
+        *g
+    };
+    let obj = c.alloc(0x100);
+    c.write(obj, &vt.to_le_bytes());
+    c.call(visit, &[md, obj]);
+}
+
 fn configure(c: &mut GuestCall) {
     let Some(d) = of(c) else { return c.ret(INVALID) };
     let (audio, scratch) = {
@@ -307,6 +474,9 @@ fn configure(c: &mut GuestCall) {
         (g.audio(), g.scratch)
     };
     let md = c.arg(1);
+    if trace() && md != 0 {
+        dump_media_data(c, md);
+    }
     if audio {
         let ident = find_buffer(c, md, scratch, "csd-0");
         let setup = find_buffer(c, md, scratch, "csd-1");
@@ -349,11 +519,13 @@ fn configure(c: &mut GuestCall) {
     (g.width, g.height) = (w & !1, h & !1);
     let codec = if g.kind == VP8 { swrc_vpx::Codec::Vp8 } else { swrc_vpx::Codec::Vp9 };
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8)) as u32;
-    g.vpx = swrc_vpx::Decoder::new(codec, threads);
+    g.quit_worker();
+    g.drop_pending();
+    g.worker = swrc_vpx::Decoder::new(codec, threads).and_then(|vpx| spawn_worker(&d, vpx));
     eprintln!(
         "[movie] configure {w}x{h}, output format {}: {codec:?} decoder {} (libvpx {}, {threads} threads)",
         g.out_format,
-        if g.vpx.is_some() { "ready" } else { "failed" },
+        if g.worker.is_some() { "ready" } else { "failed" },
         swrc_vpx::version()
     );
     c.ret(OK);
@@ -394,6 +566,21 @@ fn output_format(c: &mut GuestCall, d: &Shared, md: u64) {
     set(c, "height", h);
     set(c, "stride", w);
     set(c, "slice-height", h);
+    // The NV12 layout, as NnCodec describes its pictures: Link's Awakening
+    // reads the plane offsets and strides (without them: a black movie);
+    // Animal Crossing only the size.
+    set(c, "nv12-width", w);
+    set(c, "nv12-height", h);
+    set(c, "nv12-y-offset", 0);
+    set(c, "nv12-y-stride", w);
+    set(c, "nv12-uv-offset", w * h);
+    set(c, "nv12-uv-stride", w);
+    set(c, "nv12-y-alignment", 1);
+    set(c, "nv12-uv-alignment", 1);
+    set(c, "nv12-y-stride-alignment", 1);
+    set(c, "nv12-uv-stride-alignment", 1);
+    set(c, "nv12-hw-bufSize", w * h * 3 / 2);
+    set(c, "nv12-colorspace", 0);
     // Inclusive, as in Android.
     let kc = key(c, "crop");
     c.call(rect, &[md, kc, 0, 0, (w - 1) as u32 as u64, (h - 1) as u32 as u64]);
@@ -447,6 +634,7 @@ fn start(c: &mut GuestCall) {
 fn flush(c: &mut GuestCall) {
     let Some(d) = of(c) else { return c.ret(INVALID) };
     let mut g = d.lock().unwrap();
+    g.drop_pending();
     g.decoded.clear();
     g.active.clear();
     g.current = Frame::default();
@@ -513,23 +701,14 @@ fn send_input_buffer_for_decode(c: &mut GuestCall) {
     if i < 0 || i as usize >= INPUTS || offset < 0 || size < 0 || offset as u64 + size as u64 > INPUT_CAPACITY {
         return c.ret(INVALID);
     }
-    // Gentle backpressure on the demuxer while playing: the decoded queue
-    // stays bounded, and Skip never blocks.
+    // Gentle backpressure on the audio demuxer while playing: the decoded
+    // queue stays bounded, and Skip never blocks. (Video is bounded by its
+    // inputs: one comes back per picture consumed.)
     for _ in 0..16 {
         {
             let g = d.lock().unwrap();
-            if !g.started || g.eos {
+            if !g.started || g.eos || !g.audio() || g.released == 0 || g.decoded.len() < 24 {
                 break;
-            }
-            if g.audio() {
-                if g.released == 0 || g.decoded.len() < 24 {
-                    break;
-                }
-            } else {
-                let playing = g.play_start.is_some() && g.last_copy.is_some_and(|t| t.elapsed() < Duration::from_millis(60));
-                if !playing || g.decoded.len() < 12 {
-                    break;
-                }
             }
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -542,18 +721,43 @@ fn send_input_buffer_for_decode(c: &mut GuestCall) {
             return c.ret(OK);
         }
         let before = g.decoded.len();
-        decode(&mut g, &data, pts, flags);
+        let worker = if g.audio() { None } else { g.worker.clone() };
+        match &worker {
+            // Video goes to its thread: the title's feeder carries on.
+            Some(w) => {
+                g.pending += 1;
+                let generation = g.generation;
+                w.jobs.lock().unwrap().queue.push_back(Job { data, pts, flags, generation });
+                w.wake.notify_one();
+            }
+            None => decode(&mut g, &data, pts, flags),
+        }
         if g.sent.is_multiple_of(300) {
             eprintln!(
                 "[movie] {} input {}: {size} bytes at {pts} us, flags {flags:#x}; {} frames decoded, {} waiting",
                 if g.audio() { "audio" } else { "video" },
                 g.sent,
                 g.frames,
-                g.decoded.len()
+                g.decoded.len() + g.pending
             );
         }
         g.sent += 1;
-        let grew = g.decoded.len() > before;
+        // The first picture is waited for: the title takes none before it.
+        if worker.is_some() && g.current.data.is_empty() {
+            drop(g);
+            for _ in 0..200 {
+                std::thread::sleep(Duration::from_millis(2));
+                let w = d.lock().unwrap();
+                if !w.started || !w.current.data.is_empty() || w.pending == 0 {
+                    break;
+                }
+            }
+            g = d.lock().unwrap();
+            if !g.started {
+                return c.ret(OK);
+            }
+        }
+        let grew = g.decoded.len() > before || (worker.is_some() && !g.current.data.is_empty());
         let output = grew && !g.free_outputs.is_empty() && !g.eos_sent;
         let mut format_changed = false;
         if grew && !g.format_sent && (g.width != 0 || g.channels != 0) {
@@ -562,9 +766,17 @@ fn send_input_buffer_for_decode(c: &mut GuestCall) {
         }
         if flags & FLAG_EOS != 0 {
             g.eos = true;
+            if trace() {
+                eprintln!(
+                    "[movie] {} input {}: end of stream at {pts} us",
+                    if g.audio() { "audio" } else { "video" },
+                    g.sent
+                );
+            }
         }
-        g.free_inputs.push_back(i);
-        (format_changed, output, g.started && !g.eos, g.events)
+        g.held_inputs.push_back(i);
+        let input_back = g.return_inputs() && g.started && !g.eos;
+        (format_changed, output, input_back, g.events)
     };
     if format_changed {
         signal(c, events, 2);
@@ -594,6 +806,7 @@ fn acquire_output_buffer_index(c: &mut GuestCall) {
         return c.ret(NO_OUTPUT_BUFFER);
     }
     let (idx, pts, flags, remaining);
+    let mut input_back = false;
     if g.audio() {
         let Some(front) = g.decoded.front() else { return c.ret(NO_OUTPUT_BUFFER) };
         if front.flags & FLAG_EOS != 0 {
@@ -612,6 +825,7 @@ fn acquire_output_buffer_index(c: &mut GuestCall) {
         }
         remaining = if flags & FLAG_EOS != 0 { 0 } else { r };
         g.active.insert(idx, f);
+        input_back = g.return_inputs() && !g.eos;
     } else {
         if g.decoded.is_empty() && g.current.data.is_empty() {
             return c.ret(NO_OUTPUT_BUFFER);
@@ -628,6 +842,9 @@ fn acquire_output_buffer_index(c: &mut GuestCall) {
             let p = f.pts;
             g.active.insert(i, f);
             drop(g);
+            if trace() {
+                eprintln!("[movie] video output {i}: pts {p} end of stream");
+            }
             c.w32(pi, i as u32);
             c.w64(pp, p as u64);
             c.w32(pf, FLAG_EOS);
@@ -648,7 +865,18 @@ fn acquire_output_buffer_index(c: &mut GuestCall) {
         );
     }
     g.acquired += 1;
+    let audio = g.audio();
+    let events = g.events;
     drop(g);
+    if trace() {
+        eprintln!(
+            "[movie] {} output {idx}: pts {pts} flags {flags:#x} remaining {remaining}",
+            if audio { "audio" } else { "video" }
+        );
+    }
+    if input_back {
+        signal(c, events, 0);
+    }
     c.w32(pi, idx as u32);
     c.w64(pp, pts as u64);
     c.w32(pf, flags);
@@ -657,6 +885,43 @@ fn acquire_output_buffer_index(c: &mut GuestCall) {
 }
 
 /// (int index, Buffer* out): the frame copied into the title's buffer.
+/// Logs `msg` once per `key`.
+fn report_once(c: &mut GuestCall, key: &str, msg: impl FnOnce() -> String) {
+    let mut first = false;
+    c.env.with_kernel(&mut |k| first = k.hle.first_report(key));
+    if first {
+        eprintln!("{}", msg());
+    }
+}
+
+/// An NV12 picture of `pw` x `ph` (luma plane, then interleaved chroma at
+/// half resolution) as `tw` x `th` rows of RGBA8 (or BGRA8), BT.601 limited
+/// range; the picture is placed at the top left, the rest black.
+fn nv12_to_rgba(nv12: &[u8], pw: usize, ph: usize, tw: usize, th: usize, bgra: bool) -> Vec<u8> {
+    let mut out = vec![0u8; tw * th * 4];
+    let uv0 = pw * ph;
+    if nv12.len() < uv0 + (pw / 2) * (ph / 2) * 2 {
+        return out;
+    }
+    for y in 0..ph.min(th) {
+        let luma = &nv12[y * pw..y * pw + pw];
+        let chroma = &nv12[uv0 + (y / 2) * pw..uv0 + (y / 2) * pw + pw];
+        let row = &mut out[y * tw * 4..(y * tw + pw.min(tw)) * 4];
+        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let yy = 298 * (luma[x] as i32 - 16);
+            let (u, v) = (chroma[x & !1] as i32 - 128, chroma[x | 1] as i32 - 128);
+            let r = ((yy + 409 * v + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((yy - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((yy + 516 * u + 128) >> 8).clamp(0, 255) as u8;
+            px.copy_from_slice(&if bgra { [b, g, r, 255] } else { [r, g, b, 255] });
+        }
+        for px in out[(y * tw + pw.min(tw)) * 4..(y + 1) * tw * 4].as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+    out
+}
+
 fn get_output_buffer(c: &mut GuestCall) {
     let Some(d) = of(c) else { return c.ret(INVALID) };
     let (i, buf) = (c.arg(1) as i32, c.arg(2));
@@ -668,6 +933,7 @@ fn get_output_buffer(c: &mut GuestCall) {
     let set_range = sym(c, "_ZN5movie6Buffer8SetRangeEii");
     let dst = c.call(base, &[buf]);
     let cap = c.call(capacity, &[buf]) as usize;
+    let mut input_back = None;
     let bytes = {
         let mut g = d.lock().unwrap();
         if !g.active.contains_key(&i) {
@@ -694,9 +960,18 @@ fn get_output_buffer(c: &mut GuestCall) {
                     g.current = g.decoded.pop_front().unwrap();
                 }
             }
+            if g.return_inputs() && g.started && !g.eos {
+                input_back = Some(g.events);
+            }
             g.current.data.clone()
         };
-        let n = if cap > 0 { data.len().min(cap) } else { data.len() };
+        // Output format 3 (Link's Awakening): the title's Buffer wraps an
+        // NVNtexture (8 bytes: its address); the decoder blits the picture
+        // into that texture. Format 4 (Animal Crossing): the picture is
+        // copied into the title's buffer.
+        let to_texture = !g.audio() && cap == 8 && data.len() > 8;
+        let (pw, ph) = (g.width.max(0) as usize, g.height.max(0) as usize);
+        let n = if to_texture || cap == 0 { data.len() } else { data.len().min(cap) };
         if g.copied.is_multiple_of(300) {
             eprintln!(
                 "[movie] {} frame {} -> buffer {dst:x} (capacity {cap}, {n} of {} bytes); {} sent, {} decoded, {} acquired, {} released",
@@ -712,8 +987,44 @@ fn get_output_buffer(c: &mut GuestCall) {
         g.copied += 1;
         let mut data = data;
         data.truncate(n);
-        data
+        (data, to_texture, pw, ph)
     };
+    let (bytes, to_texture, pw, ph) = bytes;
+    if let Some(events) = input_back {
+        signal(c, events, 0);
+    }
+    if to_texture {
+        let mut info = None;
+        c.env.with_kernel(&mut |k| info = crate::nvn::texture_info(k, dst));
+        let Some((tw, th, format)) = info else {
+            report_once(c, "movie:no-texture", || {
+                format!("[movie] output buffer at {dst:x} is not a texture; the movie stays black")
+            });
+            c.call(set_range, &[buf, 0, 0]);
+            return c.ret(OK);
+        };
+        let bgra = matches!(format, 0x99..=0x9C);
+        let rows = nv12_to_rgba(&bytes, pw, ph, tw as usize, th as usize, bgra);
+        let mut r = Ok(());
+        c.env.with_kernel(&mut |k| r = crate::nvn::write_texture_rows(k, dst, &rows));
+        if let Err(e) = r {
+            report_once(c, &format!("movie:blit:{e}"), || {
+                format!("[movie] picture blit into texture {dst:x} ({tw}x{th} format 0x{format:x}): {e}")
+            });
+        }
+        // The title waits on the Buffer's NVNsync for the blit: fenced to
+        // the work queued so far, as nvnQueueFenceSync does.
+        let get_sync = sym(c, "_ZNK5movie6Buffer10GetNvnSyncEv");
+        if get_sync != 0 {
+            let sync = c.call(get_sync, &[buf]);
+            if sync != 0 {
+                c.w32(sync + 4, 1);
+                c.w64(sync + 8, crate::nvn::last_job());
+            }
+        }
+        c.call(set_range, &[buf, 0, 0]);
+        return c.ret(OK);
+    }
     if !bytes.is_empty() && dst != 0 {
         c.write(dst, &bytes);
     }

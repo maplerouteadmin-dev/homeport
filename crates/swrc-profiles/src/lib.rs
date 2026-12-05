@@ -1,0 +1,672 @@
+//! Player profiles, Homeport-wide, as on a Switch: each has an account id
+//! that never changes (the user id the game sees), a name and a colour.
+//! They're kept in profiles.json beside Homeport's settings, synced between
+//! linked machines (merged by id: the newer name and colour win) and shared
+//! by every game. A save slot (saves.json in the game's folder) records the
+//! profiles that have played it in "players".
+//!
+//! Used by the game launcher (`swrc run`: Who's playing?, then that
+//! profile's saves) and by Homeport (the Profiles window, save sync).
+
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+/// A profile's account id (the console's user id).
+pub type Uid = [u8; 16];
+
+/// The colours a profile can have (0RGB); new ones take the first unused.
+pub const COLOURS: [u32; 8] = [0x2f7fd8, 0xe0603a, 0x3aa65a, 0xb05ad0, 0xd8b030, 0x30b0b0, 0xd84f86, 0x7a8a99];
+
+/// The most profiles there can be (a console's limit).
+pub const MAX: usize = 8;
+
+/// One profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub id: Uid,
+    pub name: String,
+    /// 0RGB.
+    pub colour: u32,
+    /// When the name or colour last changed (the newer one wins in sync).
+    pub modified: u64,
+    /// Removed here: hidden, never deleted (sync doesn't carry removals,
+    /// and saves keep pointing at the id).
+    pub hidden: bool,
+    /// The game it played last and when ("Last played ...").
+    pub last_game: String,
+    pub last_played: u64,
+}
+
+/// The id of the n-th player of earlier versions (1-based):
+/// "swrc-local-user1", ...2 (from 10 the number takes the last two
+/// characters). Animal Crossing's islands link residents to these, so
+/// profiles made from those players keep them.
+pub fn local_user_id(n: usize) -> Uid {
+    let mut id = *b"swrc-local-user1";
+    let digits = format!("{n}");
+    let d = digits.as_bytes();
+    id[16 - d.len()..].copy_from_slice(d);
+    id
+}
+
+/// The id as 32 hex digits (as stored).
+pub fn hex(id: &Uid) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// An id from 32 hex digits (never all zeros: that is no user).
+pub fn parse(s: &str) -> Option<Uid> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    (id != [0; 16]).then_some(id)
+}
+
+/// A new random id: never one of the earlier players' ids, never zero,
+/// never one in `taken`.
+pub fn new_id(taken: &[Uid]) -> Uid {
+    use std::hash::{BuildHasher, Hasher};
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let mut id = [0u8; 16];
+        for (i, half) in id.chunks_mut(8).enumerate() {
+            // RandomState is seeded from the OS's random source.
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_usize(i);
+            h.write_u64(N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            h.write_u128(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0),
+            );
+            half.copy_from_slice(&h.finish().to_le_bytes());
+        }
+        if id != [0; 16] && !id.starts_with(b"swrc-local-us") && !taken.contains(&id) {
+            return id;
+        }
+    }
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Homeport's settings folder (%APPDATA%\swrc, or ~/.config/swrc).
+pub fn config_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("swrc"))
+}
+
+/// Where the profiles are kept: profiles.json in the settings folder
+/// (SWRC_PROFILES=FILE elsewhere, for tests).
+pub fn store_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("SWRC_PROFILES") {
+        return Some(PathBuf::from(p));
+    }
+    Some(config_dir()?.join("profiles.json"))
+}
+
+/// The game folders in Homeport's library (its settings' "games").
+pub fn library_games() -> Vec<PathBuf> {
+    config_dir()
+        .and_then(|d| std::fs::read_to_string(d.join("homeport.json")).ok())
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("games")?.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|g| g.as_str().map(PathBuf::from))
+        .collect()
+}
+
+/// A name as a console keeps it: trimmed, at most 32 bytes.
+pub fn clean_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.trim().chars().filter(|c| !c.is_control()) {
+        if out.len() + c.len_utf8() > 32 {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn profile_from_json(v: &Value) -> Option<Profile> {
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default();
+    let num = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    let name = clean_name(text("name"));
+    Some(Profile {
+        id: parse(text("id"))?,
+        name: if name.is_empty() { "Player".into() } else { name },
+        colour: u32::from_str_radix(text("colour").trim_start_matches('#'), 16).unwrap_or(COLOURS[0]) & 0xff_ffff,
+        modified: num("modified"),
+        hidden: v.get("hidden").and_then(|x| x.as_bool()).unwrap_or(false),
+        last_game: text("last_game").chars().take(80).collect(),
+        last_played: num("last_played"),
+    })
+}
+
+fn profile_to_json(p: &Profile, with_hidden: bool) -> Value {
+    let mut v = json!({
+        "id": hex(&p.id),
+        "name": p.name,
+        "colour": format!("#{:06x}", p.colour),
+        "modified": p.modified,
+        "last_game": p.last_game,
+        "last_played": p.last_played,
+    });
+    if with_hidden && p.hidden {
+        v["hidden"] = true.into();
+    }
+    v
+}
+
+/// Profiles from a list sent by another machine (or stored).
+pub fn from_list(v: &Value) -> Vec<Profile> {
+    let mut out: Vec<Profile> = Vec::new();
+    for p in v.as_array().into_iter().flatten().filter_map(profile_from_json) {
+        if !out.iter().any(|q| q.id == p.id) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Every profile on this machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Store {
+    pub profiles: Vec<Profile>,
+    /// The profile chosen last here.
+    pub last: Option<Uid>,
+    /// The players of earlier versions (users.json) were made profiles.
+    pub migrated: bool,
+}
+
+impl Store {
+    pub fn from_json(v: &Value) -> Store {
+        Store {
+            profiles: from_list(v.get("profiles").unwrap_or(&Value::Null)),
+            last: v.get("last").and_then(|x| x.as_str()).and_then(parse),
+            migrated: v.get("migrated").and_then(|x| x.as_bool()).unwrap_or(false),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "profiles": self.profiles.iter().map(|p| profile_to_json(p, true)).collect::<Vec<_>>(),
+            "last": self.last.as_ref().map(hex),
+            "migrated": self.migrated,
+        })
+    }
+
+    pub fn load(path: &Path) -> Store {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .map(|v| Store::from_json(&v))
+            .unwrap_or_default()
+    }
+
+    /// Writes the store (through a temporary file, so a reader never sees
+    /// half of it).
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_string_pretty(&self.to_json()).unwrap_or_default())?;
+        std::fs::rename(&tmp, path)
+    }
+
+    /// This machine's profiles, with the players of earlier versions made
+    /// profiles the first time (from every game in Homeport's library), and
+    /// "Player" when there are none at all. Saved when that changed it.
+    pub fn load_default() -> Store {
+        let Some(path) = store_path() else {
+            let mut s = Store::default();
+            s.ensure_one();
+            return s;
+        };
+        let mut s = Store::load(&path);
+        let before = s.clone();
+        if !s.migrated {
+            for game in library_games() {
+                s.migrate_game(&game);
+            }
+            s.migrated = true;
+        }
+        s.ensure_one();
+        if s != before {
+            let _ = s.save(&path);
+        }
+        s
+    }
+
+    /// The profiles shown (not removed here).
+    pub fn visible(&self) -> Vec<&Profile> {
+        self.profiles.iter().filter(|p| !p.hidden).collect()
+    }
+
+    pub fn get(&self, id: &Uid) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.id == *id)
+    }
+
+    pub fn get_mut(&mut self, id: &Uid) -> Option<&mut Profile> {
+        self.profiles.iter_mut().find(|p| p.id == *id)
+    }
+
+    fn free_colour(&self) -> u32 {
+        let used: Vec<u32> = self.visible().iter().map(|p| p.colour).collect();
+        COLOURS
+            .iter()
+            .copied()
+            .find(|c| !used.contains(c))
+            .unwrap_or(COLOURS[self.profiles.len() % COLOURS.len()])
+    }
+
+    /// Adds a profile with this id (or shows it again, if it was removed
+    /// here). Its id.
+    pub fn add_with_id(&mut self, id: Uid, name: &str) -> Uid {
+        if let Some(p) = self.get_mut(&id) {
+            p.hidden = false;
+            return id;
+        }
+        let colour = self.free_colour();
+        let name = clean_name(name);
+        self.profiles.push(Profile {
+            id,
+            name: if name.is_empty() { "Player".into() } else { name },
+            colour,
+            modified: now_secs(),
+            hidden: false,
+            last_game: String::new(),
+            last_played: 0,
+        });
+        id
+    }
+
+    /// The name a newly added profile gets by default.
+    pub fn next_name(&self) -> String {
+        let n = (1..)
+            .find(|n| {
+                let name = if *n == 1 { "Player".to_string() } else { format!("Player {n}") };
+                !self.visible().iter().any(|p| p.name == name)
+            })
+            .unwrap();
+        if n == 1 { "Player".to_string() } else { format!("Player {n}") }
+    }
+
+    /// A new profile, "Player N" (the first N no shown profile is called),
+    /// with a new random id. Its id.
+    pub fn add(&mut self) -> Uid {
+        let taken: Vec<Uid> = self.profiles.iter().map(|p| p.id).collect();
+        let name = self.next_name();
+        self.add_with_id(new_id(&taken), &name)
+    }
+
+    /// Adds a profile with the player's chosen name. Empty names use the
+    /// same default as `add`.
+    pub fn add_named(&mut self, name: &str) -> Uid {
+        let name = clean_name(name);
+        let name = if name.is_empty() { self.next_name() } else { name };
+        let taken: Vec<Uid> = self.profiles.iter().map(|p| p.id).collect();
+        self.add_with_id(new_id(&taken), &name)
+    }
+
+    /// At least one profile: "Player", the first player of earlier versions.
+    pub fn ensure_one(&mut self) {
+        if self.visible().is_empty() {
+            self.add_with_id(local_user_id(1), "Player");
+        }
+    }
+
+    /// At least `n` shown profiles (tests: SWRC_USERS=n), the missing ones
+    /// "Player N" with the earlier versions' ids (local_user_id(N)).
+    pub fn ensure_count(&mut self, n: usize) {
+        let mut k = 1;
+        while self.visible().len() < n.min(MAX) {
+            let id = local_user_id(k);
+            if self.get(&id).is_none_or(|p| p.hidden) {
+                self.add_with_id(id, &if k == 1 { "Player".to_string() } else { format!("Player {k}") });
+            }
+            k += 1;
+        }
+    }
+
+    pub fn rename(&mut self, id: &Uid, name: &str) {
+        let name = clean_name(name);
+        if let Some(p) = self.get_mut(id)
+            && !name.is_empty()
+            && p.name != name
+        {
+            p.name = name;
+            p.modified = now_secs();
+        }
+    }
+
+    pub fn set_colour(&mut self, id: &Uid, colour: u32) {
+        if let Some(p) = self.get_mut(id)
+            && p.colour != colour & 0xff_ffff
+        {
+            p.colour = colour & 0xff_ffff;
+            p.modified = now_secs();
+        }
+    }
+
+    /// Removes a profile here: hidden, never deleted (its saves stay, and
+    /// another machine keeps it).
+    pub fn hide(&mut self, id: &Uid) {
+        if let Some(p) = self.get_mut(id) {
+            p.hidden = true;
+        }
+    }
+
+    /// Records that the profile played `game` now.
+    pub fn played(&mut self, id: &Uid, game: &str) {
+        self.last = Some(*id);
+        if let Some(p) = self.get_mut(id) {
+            p.last_game = game.chars().take(80).collect();
+            p.last_played = now_secs();
+        }
+    }
+
+    /// The profiles to send another machine (the shown ones; removing one
+    /// here doesn't remove it there).
+    pub fn export(&self) -> Value {
+        self.visible().iter().map(|p| profile_to_json(p, false)).collect::<Vec<_>>().into()
+    }
+
+    /// Takes in another machine's profiles: new ones are added, the same
+    /// id takes the newer name and colour and the latest game played. One
+    /// removed here stays removed here. Whether anything changed.
+    pub fn merge(&mut self, theirs: &[Profile]) -> bool {
+        let mut changed = false;
+        for t in theirs {
+            match self.get_mut(&t.id) {
+                Some(p) => {
+                    if t.modified > p.modified {
+                        (p.name, p.colour, p.modified) = (t.name.clone(), t.colour, t.modified);
+                        changed = true;
+                    }
+                    if t.last_played > p.last_played {
+                        (p.last_game, p.last_played) = (t.last_game.clone(), t.last_played);
+                        changed = true;
+                    }
+                }
+                None => {
+                    self.profiles.push(Profile { hidden: false, ..t.clone() });
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Makes profiles of a game's earlier players (users.json in each of
+    /// its save folders: same ids, same names) and records them as the
+    /// players of those saves (in saves.json, for saves with none yet).
+    /// Nothing is overwritten; users.json files are left as they were.
+    pub fn migrate_game(&mut self, game: &Path) {
+        let path = game.join("saves.json");
+        let Some(mut v) = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else {
+            // Before saves.json: the one save folder.
+            self.import(&read_users_json(&game.join("save")));
+            return;
+        };
+        let mut changed = false;
+        for slot in v.get_mut("slots").and_then(|s| s.as_array_mut()).into_iter().flatten() {
+            let dir = slot.get("dir").and_then(|d| d.as_str()).unwrap_or_default().to_owned();
+            if dir.is_empty() || dir.contains("..") || Path::new(&dir).is_absolute() {
+                continue;
+            }
+            let users = read_users_json(&game.join(&dir));
+            self.import(&users);
+            if !users.is_empty() && slot.get("players").is_none() {
+                slot["players"] = users.iter().map(|(id, _)| hex(id)).collect::<Vec<_>>().into();
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = std::fs::write(&path, v.to_string());
+        }
+    }
+
+    /// Adds the players not here yet (by id).
+    pub fn import(&mut self, users: &[(Uid, String)]) {
+        for (id, name) in users {
+            if self.get(id).is_none() {
+                self.add_with_id(*id, name);
+            }
+        }
+    }
+}
+
+/// The players a save folder's users.json lists (earlier versions): ids
+/// local_user_id(n), names.
+pub fn read_users_json(save_dir: &Path) -> Vec<(Uid, String)> {
+    let Some(v) = std::fs::read_to_string(save_dir.join("users.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    else {
+        return Vec::new();
+    };
+    let mut out: Vec<(Uid, String)> = Vec::new();
+    for u in v.get("users").and_then(|u| u.as_array()).into_iter().flatten() {
+        let (Some(n), Some(name)) = (u.get("n").and_then(|n| n.as_u64()), u.get("name").and_then(|n| n.as_str())) else {
+            continue;
+        };
+        let id = local_user_id(n as usize);
+        if (1..=99).contains(&n) && !out.iter().any(|(i, _)| *i == id) {
+            out.push((id, name.to_owned()));
+        }
+    }
+    out
+}
+
+/// The players a save slot (saves.json entry) records.
+pub fn slot_players(slot: &Value) -> Vec<Uid> {
+    slot.get("players")
+        .and_then(|p| p.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str().and_then(parse))
+        .collect()
+}
+
+/// Records that `id` played the slot; whether it was new to it.
+pub fn add_player(slot: &mut Value, id: &Uid) -> bool {
+    let mut players = slot_players(slot);
+    if players.contains(id) {
+        return false;
+    }
+    players.push(*id);
+    slot["players"] = players.iter().map(hex).collect::<Vec<_>>().into();
+    true
+}
+
+/// Whether a save is shown to a profile: it played it, or nobody is
+/// recorded yet (saves from before profiles).
+pub fn shown_to(players: &[Uid], id: &Uid) -> bool {
+    players.is_empty() || players.contains(id)
+}
+
+/// Player ids from a list of hex strings (another machine's, checked).
+pub fn parse_players(v: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in v.as_array().into_iter().flatten().filter_map(|s| s.as_str()) {
+        if let Some(id) = parse(s) {
+            let h = hex(&id);
+            if !out.contains(&h) && out.len() < 64 {
+                out.push(h);
+            }
+        }
+    }
+    out
+}
+
+/// Both lists of players, each id once (theirs after ours).
+pub fn union_players(ours: &[String], theirs: &[String]) -> Vec<String> {
+    let mut out = ours.to_vec();
+    for t in theirs {
+        if !out.contains(t) {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("swrc_profiles_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn ids() {
+        assert_eq!(&local_user_id(1), b"swrc-local-user1");
+        assert_eq!(&local_user_id(12), b"swrc-local-use12");
+        assert_eq!(parse(&hex(&local_user_id(3))), Some(local_user_id(3)));
+        assert_eq!(parse("00000000000000000000000000000000"), None);
+        assert_eq!(parse("abc"), None);
+        let a = new_id(&[]);
+        let b = new_id(&[a]);
+        assert_ne!(a, b);
+        assert!(!a.starts_with(b"swrc-local"));
+    }
+
+    #[test]
+    fn migration_keeps_ids_and_marks_players() {
+        let game = temp("migrate");
+        std::fs::create_dir_all(game.join("save")).unwrap();
+        std::fs::create_dir_all(game.join("saves/2")).unwrap();
+        std::fs::create_dir_all(game.join("saves/3")).unwrap();
+        std::fs::write(
+            game.join("save/users.json"),
+            r#"{"current":2,"users":[{"n":1,"name":"Ann"},{"n":2,"name":"Ben"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(game.join("saves/2/users.json"), r#"{"current":1,"users":[{"n":1,"name":"Other name"}]}"#).unwrap();
+        std::fs::write(
+            game.join("saves.json"),
+            r#"{"current":"1","slots":[{"id":"1","dir":"save","uid":"a","extra":5},{"id":"2","dir":"saves/2","uid":"b"},{"id":"3","dir":"saves/3","uid":"c"}]}"#,
+        )
+        .unwrap();
+        let mut s = Store::default();
+        s.migrate_game(&game);
+        s.ensure_one();
+        assert_eq!(s.profiles.len(), 2);
+        assert_eq!(s.profiles[0].id, local_user_id(1));
+        assert_eq!(s.profiles[0].name, "Ann");
+        assert_eq!(s.profiles[1].id, local_user_id(2));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(game.join("saves.json")).unwrap()).unwrap();
+        let slots = v["slots"].as_array().unwrap();
+        assert_eq!(slot_players(&slots[0]), vec![local_user_id(1), local_user_id(2)]);
+        assert_eq!(slot_players(&slots[1]), vec![local_user_id(1)]);
+        assert!(slots[2].get("players").is_none());
+        assert_eq!(slots[0]["extra"], 5);
+        // users.json stays; a second run changes nothing.
+        assert!(game.join("save/users.json").is_file());
+        let again = s.clone();
+        s.migrate_game(&game);
+        assert_eq!(s, again);
+        let _ = std::fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn default_player_when_none() {
+        let mut s = Store::default();
+        s.ensure_one();
+        assert_eq!(s.visible().len(), 1);
+        assert_eq!(s.profiles[0].id, local_user_id(1));
+        assert_eq!(s.profiles[0].name, "Player");
+    }
+
+    #[test]
+    fn add_and_count() {
+        let mut s = Store::default();
+        s.ensure_one();
+        let id = s.add();
+        assert_eq!(s.get(&id).unwrap().name, "Player 2");
+        assert_ne!(s.get(&id).unwrap().colour, s.profiles[0].colour);
+        s.ensure_count(3);
+        assert_eq!(s.visible().len(), 3);
+        assert_eq!(s.profiles[2].id, local_user_id(2));
+        s.hide(&id);
+        assert_eq!(s.visible().len(), 2);
+    }
+
+    #[test]
+    fn merge_by_id_newer_wins_removals_stay() {
+        let mut a = Store::default();
+        a.add_with_id(local_user_id(1), "Ann");
+        let b_id = a.add();
+        let mut b = a.clone();
+        // Renamed there later; a new one there; removed here.
+        b.profiles[0].name = "Annie".into();
+        b.profiles[0].modified = a.profiles[0].modified + 10;
+        let c_id = b.add();
+        a.hide(&b_id);
+        a.profiles[0].last_played = 50;
+        a.profiles[0].last_game = "Game".into();
+        let theirs = from_list(&b.export());
+        assert!(a.merge(&theirs));
+        assert_eq!(a.get(&local_user_id(1)).unwrap().name, "Annie");
+        assert_eq!(a.get(&local_user_id(1)).unwrap().last_game, "Game");
+        assert!(a.get(&b_id).unwrap().hidden);
+        assert!(a.get(&c_id).is_some());
+        assert!(!a.merge(&theirs));
+        // Older there: ours stays.
+        let mut old = from_list(&b.export());
+        old[0].name = "Old".into();
+        old[0].modified = 1;
+        a.merge(&old);
+        assert_eq!(a.get(&local_user_id(1)).unwrap().name, "Annie");
+    }
+
+    #[test]
+    fn slots_per_profile() {
+        let mut slot = json!({ "id": "1" });
+        let (a, b) = (local_user_id(1), local_user_id(2));
+        assert!(shown_to(&slot_players(&slot), &a));
+        assert!(add_player(&mut slot, &a));
+        assert!(!add_player(&mut slot, &a));
+        assert!(shown_to(&slot_players(&slot), &a));
+        assert!(!shown_to(&slot_players(&slot), &b));
+        let p = parse_players(&json!([hex(&a), "junk", hex(&a), hex(&b)]));
+        assert_eq!(p.len(), 2);
+        assert_eq!(union_players(&p[..1], &p), p);
+    }
+
+    #[test]
+    fn store_round_trip() {
+        let dir = temp("store");
+        let path = dir.join("profiles.json");
+        let mut s = Store::default();
+        s.ensure_one();
+        let id = s.add();
+        s.rename(&id, "  A very long name that goes on and on beyond the limit ");
+        s.set_colour(&id, 0x123456);
+        s.played(&id, "Some game");
+        s.hide(&s.profiles[0].id.clone());
+        s.migrated = true;
+        s.save(&path).unwrap();
+        assert_eq!(Store::load(&path), s);
+        assert!(s.get(&id).unwrap().name.len() <= 32);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

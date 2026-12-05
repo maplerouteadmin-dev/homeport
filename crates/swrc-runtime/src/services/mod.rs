@@ -6,9 +6,11 @@ pub mod applet;
 pub mod audout;
 pub mod audren;
 pub mod audren_engine;
+pub mod bsd;
 pub mod fs;
 pub mod hid;
 pub mod hwopus;
+pub mod ldn;
 pub mod nvdrv;
 pub mod sdk;
 pub mod set;
@@ -50,6 +52,31 @@ pub struct Reply {
     pub data: Vec<u8>,
     pub copy: Vec<Object>,
     pub moves: Vec<Object>,
+    /// Set when the command has to wait (a socket receive, an ldn scan): the
+    /// rest of this reply is ignored and the caller's guest thread blocks in
+    /// [`Blocking::wait`] with the kernel lock released, then gets
+    /// [`Blocking::finish`]'s reply. Other threads keep running meanwhile,
+    /// on this session too.
+    pub blocking: Option<Blocking>,
+}
+
+/// What a waiting command returns when it is done waiting.
+pub type Waited = Box<dyn std::any::Any + Send>;
+
+/// [`Blocking::wait`]: gets the process's exit flag.
+pub type WaitFn = Box<dyn FnOnce(&std::sync::atomic::AtomicBool) -> Waited + Send>;
+/// [`Blocking::finish`].
+pub type FinishFn = Box<dyn FnOnce(&mut Ctx, Waited, &Request) -> Reply + Send>;
+
+/// The two halves of a command that waits (see [`Reply::blocking`]).
+pub struct Blocking {
+    /// Runs on the calling guest thread with the kernel lock and the
+    /// emulated core released. It must not touch guest memory, and must
+    /// return promptly (every 50 ms at most) once `exit` is set.
+    pub wait: WaitFn,
+    /// Runs with the lock held again: writes output buffers and builds the
+    /// reply from what `wait` returned. It must not block itself.
+    pub finish: FinishFn,
 }
 
 impl Reply {
@@ -68,6 +95,22 @@ impl Reply {
     }
     pub fn u64(self, v: u64) -> Self {
         self.with_data(&v.to_le_bytes())
+    }
+    /// A reply that waits: see [`Reply::blocking`].
+    pub fn block<T: Send + 'static>(
+        wait: impl FnOnce(&std::sync::atomic::AtomicBool) -> T + Send + 'static,
+        finish: impl FnOnce(&mut Ctx, T, &Request) -> Reply + Send + 'static,
+    ) -> Self {
+        Reply {
+            blocking: Some(Blocking {
+                wait: Box::new(move |exit| Box::new(wait(exit)) as Waited),
+                finish: Box::new(move |ctx, v, req| match v.downcast::<T>() {
+                    Ok(v) => finish(ctx, *v, req),
+                    Err(_) => Reply::err(result::INVALID_STATE),
+                }),
+            }),
+            ..Self::default()
+        }
     }
     pub fn move_service(mut self, s: Box<dyn Service>) -> Self {
         self.moves.push(Object::Session(crate::kernel::Session::Single(s)));
@@ -155,11 +198,18 @@ pub struct System {
     /// Every output opened (--capture-audio: a game may play through
     /// audout and the audio renderer both).
     pub audio_outs: std::sync::Mutex<Vec<std::sync::Arc<crate::audio::AudioOut>>>,
+    /// Local wireless play (`ldn:u`, `bsd`): settings and the session.
+    pub net: std::sync::Arc<crate::net::Net>,
 }
 
 impl System {
     pub fn new() -> Self {
+        Self::with_net(crate::net::Net::new(crate::net::NetSettings::from_env(), None, Vec::new()))
+    }
+
+    pub fn with_net(net: std::sync::Arc<crate::net::Net>) -> Self {
         System {
+            net,
             nv: Default::default(),
             display: crate::display::Display::new(),
             applet_event: std::sync::Arc::new(crate::kernel::Event::default()),
@@ -194,6 +244,13 @@ impl System {
     }
     pub fn set_audio_sink(&self, sink: crate::audio::Sink) {
         *self.audio_sink_mode.lock().unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+    /// Where the hid shared memory is mapped in the guest, once it is.
+    pub fn hid_shmem_base(&self) -> Option<u64> {
+        match self.hid_shmem.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(shm) => shm.lock().unwrap_or_else(|e| e.into_inner()).mapped_at,
+            None => None,
+        }
     }
     /// Writes the current controller state into the guest's hid shared memory.
     pub fn update_input(&self, mem: &mut crate::memory::GuestMemory) {
@@ -231,7 +288,16 @@ impl Registry {
         }
     }
     pub fn with_defaults(cfg: &HostConfig) -> Self {
-        let mut r = Self::empty();
+        let dlc = dlc_files(cfg.romfs.as_deref());
+        let net = crate::net::Net::new(
+            crate::net::NetSettings::from_env(),
+            crate::net::title_version(cfg.romfs.as_deref()),
+            dlc.iter().map(|(id, _)| *id).collect(),
+        );
+        let mut r = Registry {
+            factories: BTreeMap::new(),
+            system: std::sync::Arc::new(System::with_net(net)),
+        };
         r.register("set:sys", || Box::new(set::SetSys));
         r.register("set", || Box::new(set::Set));
         let clock = std::sync::Arc::new(time::Clock::with_fonts(cfg.shared_fonts.as_deref()));
@@ -273,7 +339,7 @@ impl Registry {
         let sys = r.system.clone();
         r.register("audren:u", move || Box::new(audren::AudRenU { sys: sys.clone() }));
         r.register("hwopus", || Box::new(hwopus::HwOpus));
-        sdk::register(&mut r, cfg.shared_fonts.clone(), dlc_files(cfg.romfs.as_deref()));
+        sdk::register(&mut r, cfg.shared_fonts.clone(), dlc);
         r
     }
     pub fn register(&mut self, name: &str, f: impl Fn() -> Box<dyn Service> + Send + Sync + 'static) {

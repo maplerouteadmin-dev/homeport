@@ -170,7 +170,22 @@ fn keeps_flags(w: u32) -> bool {
     // Animal Crossing 3.0.3's 0xb8de0c4.
     let two_source = w & 0x5FE0_0000 == 0x1AC0_0000;
     let three_source = w & 0x1F00_0000 == 0x1B00_0000;
-    loadstore || mov || mov_wide || adr || logic_imm || add_sub || test_branch || two_source || three_source
+    loadstore || mov || mov_wide || adr || logic_imm || add_sub || test_branch || two_source || three_source || fp_simd_keeps_flags(w)
+}
+
+/// Scalar floating-point and SIMD data processing other than the float
+/// compares (`fcmp`/`fcmpe`, `fccmp`/`fccmpe`), which alone set NZCV:
+/// Animal Crossing 3.0.3's 0xa36333c checks its 4-way index with `cmp w8,
+/// #3; scvtf s2, s2; fmul s2, s2, s10; b.hi` and was left unresolved (its
+/// function starts 1.3 MB before it, too far for entries read without a
+/// bound), which would stop the game the first time it switched there.
+fn fp_simd_keeps_flags(w: u32) -> bool {
+    if w & 0x0E00_0000 != 0x0E00_0000 {
+        return false;
+    }
+    let fcmp = w & 0xFF20_FC07 == 0x1E20_2000;
+    let fccmp = w & 0xFF20_0C00 == 0x1E20_0400;
+    !(fcmp || fccmp)
 }
 
 /// Registers holding the table index shortly before the load: copies
@@ -728,6 +743,64 @@ mod tests {
         assert!(!keeps_flags(0x7100_791F)); // cmp w8, #0x1e
         assert!(keeps_flags(0x5100_0908)); // sub w8, w8, #2 (no S)
         assert!(!keeps_flags(0x7100_091F)); // cmp w8, #2 (subs)
+    }
+
+    #[test]
+    fn float_arithmetic_keeps_the_flags() {
+        assert!(keeps_flags(0x5E21_D842)); // scvtf s2, s2
+        assert!(keeps_flags(0x1E2A_0842)); // fmul s2, s2, s10
+        assert!(keeps_flags(0x4EA1_1C20)); // mov v0.16b, v1.16b
+        assert!(keeps_flags(0x1E26_0000)); // fmov w0, s0
+        assert!(!keeps_flags(0x1E21_2000)); // fcmp s0, s1
+        assert!(!keeps_flags(0x1E20_2018)); // fcmpe s0, #0.0
+        assert!(!keeps_flags(0x1E21_0400)); // fccmp s0, s1, #0, eq
+    }
+
+    #[test]
+    fn bound_across_float_arithmetic_far_from_the_function_start() {
+        // Animal Crossing 3.0.3's 0xa36333c: float work between the compare
+        // and its b.hi, in a function that starts far (more than 128 KB)
+        // before the switch, so entries can't be read without a bound.
+        let code: [u32; 10] = [
+            0x7100_0D1F, // cmp w8, #3
+            0x5E21_D842, // scvtf s2, s2
+            0x1E2A_0842, // fmul s2, s2, s10
+            0x5400_0208, // b.hi +0x40 (default)
+            0x9000_0049, // adrp x9, +0x8000
+            0x9100_8129, // add x9, x9, #0x20
+            0x1000_008A, // adr x10, +0x10 (after the br)
+            0x3868_692B, // ldrb w11, [x9, x8]
+            0x8B0B_094A, // add x10, x10, x11, lsl #2
+            0xD61F_0140, // br x10
+        ];
+        let base = 0x10000u64;
+        let at = 0x28000usize;
+        let mut text = vec![0u8; 0x30000];
+        for (i, w) in code.iter().enumerate() {
+            text[at + i * 4..at + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        for a in (at + 0x28..at + 0x60).step_by(4) {
+            text[a..a + 4].copy_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        }
+        let mut ro = vec![0u8; 0x100];
+        ro[0x20..0x28].copy_from_slice(&[0, 1, 2, 3, 4, 5, 6, 0xFF]);
+        let nso = Nso {
+            text: Segment { memory_offset: 0, bytes: text },
+            rodata: Segment {
+                memory_offset: 0x30000,
+                bytes: ro,
+            },
+            data: Segment {
+                memory_offset: 0x31000,
+                bytes: vec![0; 0x10],
+            },
+            bss_size: 0,
+            module_id: [0; 32],
+        };
+        let img = crate::image::from_module(&nso, base).unwrap();
+        let after = base + at as u64 + 0x28;
+        let cases: Vec<u64> = (0..4).map(|i| after + 4 * i).collect();
+        assert_eq!(detect(&img, base, base + at as u64 + 0x24), Some(cases));
     }
 
     #[test]

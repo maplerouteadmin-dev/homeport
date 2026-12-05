@@ -7,7 +7,7 @@
 //! into transient memory instead.
 
 use super::Device;
-use super::backend::{Backend, pools};
+use super::backend::{Backend, pools, pools_generation};
 use super::pipeline::{Kind, Pipeline};
 use super::target::Surface;
 use crate::memory::GuestMemory;
@@ -248,6 +248,8 @@ struct Imported {
     size: u64,
 }
 
+type SamplerKey = ([u8; 32], bool, u32);
+
 /// Transient memory and descriptor pools of one submission slot.
 #[derive(Default)]
 struct SlotRes {
@@ -266,8 +268,14 @@ pub struct Resources {
     /// Imported guest memory, by start address: whole aligned chunks around
     /// the pools (see `chunk_for`), None where an import failed.
     imported: std::collections::BTreeMap<u64, Option<Imported>>,
+    /// Generation, base and size of the last pool containing a guest buffer.
+    last_pool: Option<(u64, u64, u64)>,
+    /// Base, size and buffer of the last imported range used.
+    last_imported: Option<(u64, u64, vk::Buffer)>,
     /// (descriptor, depth compare, anisotropy) -> sampler.
-    samplers: crate::fasthash::FastMap<([u8; 32], bool, u32), vk::Sampler>,
+    samplers: crate::fasthash::FastMap<SamplerKey, vk::Sampler>,
+    /// The last sampler lookup (consecutive draws usually keep it bound).
+    last_sampler: Option<(SamplerKey, vk::Sampler)>,
     descriptor_pools: Vec<vk::DescriptorPool>,
     pool_index: usize,
     dummy_buffer: Option<(vk::Buffer, vk::DeviceMemory)>,
@@ -380,8 +388,8 @@ pub enum Index {
 
 pub struct Draw {
     pub pipeline: Arc<Pipeline>,
-    /// One entry per pipeline binding (arrays: one per element).
-    pub resources: Vec<Vec<Res>>,
+    /// Pipeline bindings flattened in order (arrays: one entry per element).
+    pub resources: Vec<Res>,
     /// (stream, address, size, stride)
     pub vertex: Vec<(u32, u64, u64, u32)>,
     pub index: Option<Index>,
@@ -409,7 +417,10 @@ impl Resources {
             current: 0,
             slots: (0..super::backend::SLOTS).map(|_| SlotRes::default()).collect(),
             imported: std::collections::BTreeMap::new(),
+            last_pool: None,
+            last_imported: None,
             samplers: Default::default(),
+            last_sampler: None,
             descriptor_pools: Vec::new(),
             pool_index: 0,
             dummy_buffer: None,
@@ -555,7 +566,7 @@ impl Resources {
     /// range is in an imported memory pool (writes land in guest memory).
     pub fn guest_in_place(&mut self, dev: &Device, mem: &GuestMemory, addr: u64, size: u64) -> Option<(vk::Buffer, u64)> {
         let (buf, off) = self.guest(dev, mem, addr, size).ok()?;
-        self.imported.values().flatten().any(|i| i.buffer == buf).then_some((buf, off))
+        self.last_imported.is_some_and(|(_, _, b)| b == buf).then_some((buf, off))
     }
 
     /// The guest range to import for pool [base, base + size): the largest
@@ -588,32 +599,78 @@ impl Resources {
             return self.guest(dev, mem, addr, size);
         }
         use std::sync::atomic::Ordering::Relaxed;
+        // Counted only for the draw-phase report (shared atomics per uniform
+        // buffer were a measurable cost on a Steam Deck).
+        let count = crate::env_flag!("SWRC_OPPROF");
         if let Some(&(b, o, n)) = self.copies.get(&(addr, size)) {
             if crate::memory::unwritten_since(addr, size, n) {
-                COPY_STATS[0].fetch_add(1, Relaxed);
+                if count {
+                    COPY_STATS[0].fetch_add(1, Relaxed);
+                }
                 return Ok((b, o));
             }
-            COPY_STATS[2].fetch_add(1, Relaxed);
+            if count {
+                COPY_STATS[2].fetch_add(1, Relaxed);
+            }
         }
-        COPY_STATS[1].fetch_add(1, Relaxed);
-        COPY_STATS[3].fetch_add(size, Relaxed);
+        if count {
+            COPY_STATS[1].fetch_add(1, Relaxed);
+            COPY_STATS[3].fetch_add(size, Relaxed);
+        }
         let n = crate::memory::write_count();
         let r = self.guest(dev, mem, addr, size)?;
         self.copies.insert((addr, size), (r.0, r.1, n));
         Ok(r)
     }
 
+    /// The registered pool containing `[addr, end)`. Pool registration can
+    /// happen on another thread, so the cached hit carries its generation.
+    fn pool_at(&mut self, addr: u64, end: u64) -> Option<(u64, u64)> {
+        let generation = pools_generation();
+        if let Some((g, base, size)) = self.last_pool
+            && g == generation
+            && addr >= base
+            && end <= base + size
+        {
+            return Some((base, size));
+        }
+        let hit = pools().lock().unwrap().range(..=addr).next_back().map(|(b, s)| (*b, *s));
+        if let Some((base, size)) = hit
+            && end <= base + size
+        {
+            self.last_pool = Some((generation, base, size));
+            return Some((base, size));
+        }
+        None
+    }
+
+    /// An imported range containing `[addr, end)`. Imports are only added,
+    /// and are destroyed with `Resources`, so this cache needs no generation.
+    fn imported_at(&mut self, addr: u64, end: u64) -> Option<(vk::Buffer, u64)> {
+        if let Some((base, size, buffer)) = self.last_imported
+            && addr >= base
+            && end <= base + size
+        {
+            return Some((buffer, addr - base));
+        }
+        if let Some((&base, Some(i))) = self.imported.range(..=addr).next_back()
+            && end <= base + i.size
+        {
+            self.last_imported = Some((base, i.size, i.buffer));
+            return Some((i.buffer, addr - base));
+        }
+        None
+    }
+
     /// The buffer holding guest range [addr, addr + size).
     pub fn guest(&mut self, dev: &Device, mem: &GuestMemory, addr: u64, size: u64) -> Result<(vk::Buffer, u64), String> {
+        let end = addr + size;
         if let Some(host) = &dev.host_memory
-            && let Some((base, psize)) = pools().lock().unwrap().range(..=addr).next_back().map(|(b, s)| (*b, *s))
-            && addr + size <= base + psize
+            && let Some((base, psize)) = self.pool_at(addr, end)
         {
             // An import already covering the range (chunks hold many pools).
-            if let Some((&cb, Some(i))) = self.imported.range(..=addr).next_back()
-                && addr + size <= cb + i.size
-            {
-                return Ok((i.buffer, addr - cb));
+            if let Some(r) = self.imported_at(addr, end) {
+                return Ok(r);
             }
             let (cbase, csize) = Self::chunk_for(dev, mem, base, psize);
             if !self.imported.contains_key(&cbase) {
@@ -646,10 +703,8 @@ impl Resources {
                 };
                 self.imported.insert(key, r);
             }
-            if let Some((&cb, Some(i))) = self.imported.range(..=addr).next_back()
-                && addr + size <= cb + i.size
-            {
-                return Ok((i.buffer, addr - cb));
+            if let Some(r) = self.imported_at(addr, end) {
+                return Ok(r);
             }
         }
         // Mapped memory is copied straight into the upload chunk.
@@ -776,7 +831,13 @@ impl Resources {
     pub fn sampler(&mut self, dev: &Device, desc: &[u8; 32], compare: bool) -> Result<vk::Sampler, String> {
         let aniso = crate::graphics::anisotropy();
         let key = (*desc, compare, aniso);
+        if let Some((last, sampler)) = &self.last_sampler
+            && *last == key
+        {
+            return Ok(*sampler);
+        }
         if let Some(s) = self.samplers.get(&key) {
+            self.last_sampler = Some((key, *s));
             return Ok(*s);
         }
         let w = |i: usize| u32::from_le_bytes(desc[4 * i..4 * i + 4].try_into().unwrap());
@@ -832,6 +893,7 @@ impl Resources {
             });
         let s = unsafe { dev.device.create_sampler(&info, None) }.map_err(|e| format!("vkCreateSampler: {e}"))?;
         self.samplers.insert(key, s);
+        self.last_sampler = Some((key, s));
         Ok(s)
     }
 
@@ -969,6 +1031,9 @@ pub(crate) struct DescriptorScratch {
     buffers: Vec<vk::DescriptorBufferInfo>,
     images: Vec<vk::DescriptorImageInfo>,
     spans: Vec<(bool, usize, usize)>,
+    /// The pointers in these entries are refreshed before every Vulkan call;
+    /// keeping the allocation avoids one short-lived Vec per draw.
+    writes: Vec<vk::WriteDescriptorSet<'static>>,
 }
 
 fn descriptor_infos_eq(a: &[vk::DescriptorBufferInfo], b: &[vk::DescriptorBufferInfo]) -> bool {
@@ -1020,12 +1085,16 @@ impl Backend {
 
     /// Image views and samplers for a pipeline's texture bindings (loading
     /// a texture ends the render pass, so this runs before rendering).
-    fn texture_views(&mut self, mem: &GuestMemory, p: &Pipeline, resources: &[Vec<Res>]) -> Result<Views, String> {
+    fn texture_views(&mut self, mem: &GuestMemory, p: &Pipeline, resources: &[Res]) -> Result<Views, String> {
         let mut views = Views::default();
         let mut used: Vec<u64> = Vec::new();
+        let mut offset = 0;
         for (i, b) in p.bindings.iter().enumerate() {
+            let n = b.count as usize;
+            let rs = resources.get(offset..offset + n).unwrap_or_default();
+            offset += n;
             let Kind::Texture { ty, buffer: false, .. } = b.kind else { continue };
-            for (j, r) in resources.get(i).into_iter().flatten().enumerate() {
+            for (j, r) in rs.iter().enumerate() {
                 let want = view_type(ty);
                 // Ryujinx SamplerType: Shadow = 1 << 10.
                 let shadow = ty & 0x400 != 0;
@@ -1048,8 +1117,20 @@ impl Backend {
                 let v = match v {
                     Some(v) => v,
                     None => {
+                        if crate::env_flag!("SWRC_TEXLOG") {
+                            eprintln!("[vk] binding {i}.{j}: no view for {r:?} as {want:?}; a dummy texture");
+                        }
+                        // Made (transitioned and cleared) outside any render
+                        // pass, and the clear finished before it is sampled.
+                        let fresh = !self.res.dummy_images.contains_key(&want);
+                        if fresh {
+                            self.end_rendering();
+                        }
                         let cb = self.cmd();
                         let view = self.res.dummy_image(&self.dev, cb, want)?;
+                        if fresh {
+                            self.barrier();
+                        }
                         let s = if shadow {
                             self.res.sampler(&self.dev, &[0; 32], true)?
                         } else {
@@ -1063,18 +1144,20 @@ impl Backend {
         }
         // Sampling what an earlier pass rendered: make it visible.
         self.sync_images(&used);
+        self.note_sampled(&used);
         Ok(views)
     }
 
     /// Binds `resources` for `p` at `point`: pushed into the command buffer
     /// (push descriptors), or written to a new descriptor set and bound.
-    fn descriptors(&mut self, mem: &GuestMemory, p: &Pipeline, resources: &[Vec<Res>], views: &Views, point: vk::PipelineBindPoint) -> Result<(), String> {
+    fn descriptors(&mut self, mem: &GuestMemory, p: &Pipeline, resources: &[Res], views: &Views, point: vk::PipelineBindPoint) -> Result<(), String> {
         // Flat lists, kept between draws (allocating them was a few percent
         // of recording on a Steam Deck).
         let mut s = std::mem::take(&mut self.descriptor_scratch);
         s.buffers.clear();
         s.images.clear();
         s.spans.clear();
+        s.writes.clear();
         let r = self.descriptors_with(mem, p, resources, views, point, &mut s);
         self.descriptor_scratch = s;
         r
@@ -1084,7 +1167,7 @@ impl Backend {
         &mut self,
         mem: &GuestMemory,
         p: &Pipeline,
-        resources: &[Vec<Res>],
+        resources: &[Res],
         views: &Views,
         point: vk::PipelineBindPoint,
         s: &mut DescriptorScratch,
@@ -1093,10 +1176,13 @@ impl Backend {
             buffers: buffer_infos,
             images: image_infos,
             spans,
+            writes,
         } = s;
+        let mut offset = 0;
         for (i, b) in p.bindings.iter().enumerate() {
-            let rs: &[Res] = resources.get(i).map_or(&[], Vec::as_slice);
             let n = b.count as usize;
+            let rs = resources.get(offset..offset + n).unwrap_or_default();
+            offset += n;
             match b.descriptor_type() {
                 ty @ (vk::DescriptorType::UNIFORM_BUFFER | vk::DescriptorType::STORAGE_BUFFER) => {
                     let limit = if ty == vk::DescriptorType::STORAGE_BUFFER {
@@ -1170,27 +1256,26 @@ impl Backend {
         } else {
             self.res.descriptor_set(&self.dev, p.set_layout)?
         };
-        let writes: Vec<vk::WriteDescriptorSet> = p
-            .bindings
-            .iter()
-            .zip(spans.iter())
-            .map(|(b, &(buffer, start, n))| {
-                let w = vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(b.binding)
-                    .descriptor_type(b.descriptor_type());
-                if buffer {
-                    w.buffer_info(&buffer_infos[start..start + n])
-                } else {
-                    w.image_info(&image_infos[start..start + n])
-                }
-            })
-            .collect();
+        for (b, &(buffer, start, n)) in p.bindings.iter().zip(spans.iter()) {
+            // `WriteDescriptorSet` only carries raw pointers. They remain valid
+            // through the Vulkan call below; the info Vecs are no longer grown.
+            let mut w: vk::WriteDescriptorSet<'static> = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(b.binding)
+                .descriptor_type(b.descriptor_type());
+            w.descriptor_count = n as u32;
+            if buffer {
+                w.p_buffer_info = buffer_infos[start..start + n].as_ptr();
+            } else {
+                w.p_image_info = image_infos[start..start + n].as_ptr();
+            }
+            writes.push(w);
+        }
         let cb = self.cmd();
         unsafe {
             match (&self.dev.push, p.push) {
                 (Some(push), true) => {
-                    push.cmd_push_descriptor_set(cb, point, p.layout, 0, &writes);
+                    push.cmd_push_descriptor_set(cb, point, p.layout, 0, writes);
                     if point == vk::PipelineBindPoint::GRAPHICS {
                         // Kept in place (no allocation once the lists have grown).
                         let e = self.dyn_cache.push.get_or_insert_with(|| (p.layout, Vec::new(), Vec::new()));
@@ -1203,7 +1288,7 @@ impl Backend {
                 }
                 _ => {
                     self.dyn_cache.push = None;
-                    self.dev.device.update_descriptor_sets(&writes, &[]);
+                    self.dev.device.update_descriptor_sets(writes, &[]);
                     self.dev.device.cmd_bind_descriptor_sets(cb, point, p.layout, 0, &[set], &[]);
                 }
             }
@@ -1213,7 +1298,7 @@ impl Backend {
 
     /// Runs a compute pipeline over `groups` workgroups. Storage buffers are
     /// guest memory, so the results land where the title reads them.
-    pub fn dispatch(&mut self, mem: &GuestMemory, p: &Pipeline, resources: &[Vec<Res>], groups: [u32; 3]) -> Result<(), String> {
+    pub fn dispatch(&mut self, mem: &GuestMemory, p: &Pipeline, resources: &[Res], groups: [u32; 3]) -> Result<(), String> {
         let t = std::time::Instant::now();
         self.end_rendering();
         let views = self.texture_views(mem, p, resources)?;

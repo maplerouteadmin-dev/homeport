@@ -223,10 +223,61 @@ fn ends(text: &str, head: usize, tail: usize) -> String {
 }
 
 /// The text without the player's home folder (which holds their user
-/// name) in its paths.
+/// name) in its paths, and without the LAN addresses local play logs.
 fn scrub(text: &str) -> String {
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
-    scrub_home(text, &home)
+    scrub_addresses(&scrub_home(text, &home))
+}
+
+/// Local play's log lines (`ldn:`, `vsock:`) name machines on the player's
+/// network: their addresses keep the first two numbers only (loopback
+/// stays, it is the same on every machine).
+fn scrub_addresses(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if !(line.contains("ldn:") || line.contains("vsock:")) {
+            out.push_str(line);
+            continue;
+        }
+        let b = line.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            // An a.b.c.d starting here (not inside a longer number).
+            let start_ok = i == 0 || !(b[i - 1].is_ascii_digit() || b[i - 1] == b'.');
+            if start_ok && b[i].is_ascii_digit() {
+                let mut parts = Vec::new();
+                let mut j = i;
+                loop {
+                    let k = j;
+                    while j < b.len() && b[j].is_ascii_digit() && j - k < 3 {
+                        j += 1;
+                    }
+                    if j == k {
+                        break;
+                    }
+                    parts.push(&line[k..j]);
+                    if parts.len() == 4 || j >= b.len() || b[j] != b'.' {
+                        break;
+                    }
+                    j += 1;
+                }
+                let end_ok = j >= b.len() || !(b[j].is_ascii_digit());
+                if parts.len() == 4 && end_ok {
+                    if parts[0] == "127" {
+                        out.push_str(&line[i..j]);
+                    } else {
+                        out.push_str(&format!("{}.{}.x.x", parts[0], parts[1]));
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn scrub_home(text: &str, home: &str) -> String {
@@ -348,6 +399,29 @@ mod tests {
         assert_eq!(u16::from_le_bytes([bytes[end + 10], bytes[end + 11]]), 2);
         let dir = u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap()) as usize;
         assert_eq!(&bytes[dir..dir + 4], b"PK\x01\x02");
+    }
+
+    #[test]
+    fn local_play_addresses_are_cut_out() {
+        let input = [
+            "[swrc] ldn: joined 192.168.1.5 as node 1 (192.168.1.20:11452), version 1.2.3",
+            "[swrc] vsock: fd 3 got 9 bytes from 127.0.0.2:12345",
+            "frame 10.20.30.40 stays outside local play lines",
+        ]
+        .join(
+            "
+",
+        );
+        let want = [
+            "[swrc] ldn: joined 192.168.x.x as node 1 (192.168.x.x:11452), version 1.2.3",
+            "[swrc] vsock: fd 3 got 9 bytes from 127.0.0.2:12345",
+            "frame 10.20.30.40 stays outside local play lines",
+        ]
+        .join(
+            "
+",
+        );
+        assert_eq!(scrub_addresses(&input), want);
     }
 
     #[test]

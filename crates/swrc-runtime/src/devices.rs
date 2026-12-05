@@ -564,6 +564,8 @@ pub struct InputSettings {
     pub gamepads: Vec<GamepadSetting>,
     /// F1 > Graphics (kept in the same file).
     pub graphics: crate::graphics::GraphicsSettings,
+    /// Local wireless play (`[network]`; `SWRC_LDN*` override it).
+    pub network: crate::net::NetworkFile,
 }
 
 impl InputSettings {
@@ -1371,7 +1373,20 @@ impl Devices {
             let down_now = win.get_mouse_down(MouseButton::Left);
             let click = (down_now && !self.picker_mouse).then(|| win.get_mouse_pos(MouseMode::Discard)).flatten();
             self.picker_mouse = down_now;
-            crate::savepicker::input(up, down, choose, click);
+            // B / Esc back, X / Delete delete, Y / F2 rename (the Steam
+            // Deck's and Xbox pads' labels: East, West, North).
+            let back = pressed.contains(&Key::Escape) || pressed.contains(&Key::Backspace) || pad(gilrs::Button::East);
+            let delete = pressed.contains(&Key::Delete) || pad(gilrs::Button::West);
+            let rename = pressed.contains(&Key::F2) || pad(gilrs::Button::North);
+            crate::savepicker::input(crate::savepicker::Nav {
+                up,
+                down,
+                choose,
+                back,
+                delete,
+                rename,
+                click,
+            });
             // The game doesn't see the button that chose.
             self.hold_until_release = true;
             self.hint_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
@@ -1551,12 +1566,18 @@ impl Devices {
             Panel::Game(_) if keys.contains(&Key::Tab) => Some(Panel::List(0)),
             Panel::Game(_) if keys.contains(&Key::Escape) => None,
             Panel::Game(sel) => {
-                let mut sel = sel.min(2);
+                let mut sel = sel.min(3);
                 for k in keys {
                     match k {
                         Key::Up => sel = sel.saturating_sub(1),
-                        Key::Down => sel = (sel + 1).min(2),
+                        Key::Down => sel = (sel + 1).min(3),
                         Key::Enter if sel == 0 => return None,
+                        // Local wireless play on or off (saved; read when a
+                        // game starts).
+                        Key::Enter | Key::Left | Key::Right if sel == 2 => {
+                            self.settings.network.local_play = !self.settings.network.local_play;
+                            self.save();
+                        }
                         // Marks the moment and goes straight back to the
                         // game (the window says so on the picture).
                         Key::Enter if sel == 1 => {
@@ -1946,10 +1967,17 @@ impl Devices {
                 lines.push((String::new(), false));
                 lines.push(("Resume".to_string(), sel == 0));
                 lines.push(("Report a problem here".to_string(), sel == 1));
-                lines.push(("Quit game".to_string(), sel == 2));
+                let lp = if self.settings.network.local_play { "On" } else { "Off" };
+                lines.push((format!("Local wireless play     < {lp} >"), sel == 2));
+                lines.push(("Quit game".to_string(), sel == 3));
                 lines.push((String::new(), false));
                 lines.push((
                     "Report a problem here (or F9 while playing) keeps this moment for a report you send from Homeport later, and returns to the game."
+                        .to_string(),
+                    false,
+                ));
+                lines.push((
+                    "Local wireless play lets games find each other on your home network (Animal Crossing's airport, Pokémon's Y-Comm). It takes effect the next time the game starts."
                         .to_string(),
                     false,
                 ));

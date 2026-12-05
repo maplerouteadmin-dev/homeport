@@ -623,6 +623,8 @@ pub fn handler(name: &str) -> Option<Handler> {
             if pkg != 0 && addr != 0 && pkg != addr {
                 c.copy(addr, pkg, l.size as usize);
             }
+            // A cached image of this memory is checked again before use.
+            crate::vk::backend::texture_initialized(addr);
             c.ret(1);
         }),
         "nvnTextureFinalize" | "nvnTextureSetDebugLabel" => h(|c| c.w32(c.arg(0) + tex::MAGIC, 0)),

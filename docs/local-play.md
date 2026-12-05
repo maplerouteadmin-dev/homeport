@@ -1,0 +1,87 @@
+# Local play over your network
+
+Status: experimental, off by default. Tested between two copies on one
+PC: Animal Crossing hosts and finds a network through it; a whole visit
+has not been played yet (see "Known" below).
+
+On a Switch, "local play" (Animal Crossing's airport, Pokémon's Y-Comm,
+link trades and battles) uses `nn::ldn`: a wireless network the consoles
+make between themselves. Homeport carries that network over your home
+network instead, the way ldn_mitm does on a modded console, and speaks the
+same protocol, so it plays with:
+
+- other computers or Steam Decks running Homeport,
+- consoles running ldn_mitm, and emulators in their ldn_mitm/LAN mode,
+
+on the same network. Nintendo's servers are never contacted.
+
+## Turning it on
+
+- `swrc run --local-play`, or in the settings file (`input.toml` in
+  `%APPDATA%\swrc` on Windows, `~/.config/swrc` elsewhere):
+
+  ```toml
+  [network]
+  local_play = true
+  # address = "192.168.1.5"     # optional: this machine's address
+  # peers = ["192.168.1.20"]    # optional: a friend's address to search
+  ```
+
+- Both sides need **the same game and the same update**. A Homeport game
+  on another update is left out of the search (the log says which update
+  it runs). Different DLC is allowed and only noted in the log.
+- **Firewall:** the first time a game hosts or searches, Windows asks
+  whether to let it through: allow it on **private** networks. Homeport
+  does not add firewall rules itself. Linux and the Steam Deck need
+  nothing by default.
+- Ports: UDP and TCP 11452 (finding and joining), and the game's own UDP
+  port.
+- Wi-Fi "client isolation" (common on guest networks) stops it.
+
+`peers` (or `--ldn-peer`) is for networks that carry no broadcasts, such
+as some VPNs (Tailscale): searches also go to those addresses directly.
+
+## Privacy and safety
+
+Only private (192.168.x.x, 10.x.x.x, 172.16-31.x.x), link-local, CGNAT
+(100.64.0.0/10) and loopback addresses get an answer, and the game's
+sockets only take packets from the machines in its local play session.
+What goes on the wire is what a console sends: the game's own data and
+the player name the game supplies. Between Homeport machines a small
+extra packet carries the game's title ID, update version and DLC IDs,
+nothing else.
+
+## Two copies on one PC (testing)
+
+```
+SWRC_LDN=1 SWRC_LDN_IP=127.0.0.1                          swrc run ... --saves saveA
+SWRC_LDN=1 SWRC_LDN_IP=127.0.0.2 SWRC_LDN_PEERS=127.0.0.1 swrc run ... --saves saveB
+```
+
+Each copy needs its own save; two copies of one save are one player, and
+Animal Crossing does not list an island its player already lives on. With
+`SWRC_LDN_IP` on 127.x and no peers named, a search asks 127.0.0.1-8. Log
+lines starting `ldn:` (searches, joins, state changes) and `vsock:` (the
+game's first packets each way) show what happens.
+
+## Known
+
+- Animal Crossing 3.0.3, two copies on one PC (December 2026): the host's
+  "I want visitors > local play > Fling 'em open" creates the network and
+  opens the game's UDP port (12345); the visitor's "I wanna fly > local
+  play" scans and finds it ("Homeport, same version" in the log), but
+  Orville says there are no islands: both copies ran one save, and the
+  game hides an island its own player already lives on (Project Dodo saw
+  the same). Testing a visit needs two saves with different islands.
+- Pokémon Shield 1.3.2, two copies on one PC with local play on: from the
+  overworld, Y-Comm hosts a two-player network and scans every couple of
+  seconds; each copy finds the other's network. No joins were tried (one
+  save on both sides). With local play off Shield boots and polls as
+  before.
+- The airport's inside is drawn black on this build (the scene renders,
+  the final picture does not; the game runs and Orville can be talked to),
+  with local play on or off: a graphics issue of its own.
+- The game's network code beyond the scan (joining, Pia's traffic) has not
+  run here yet; parts of it may not be recompiled ("jump to 0x..., which
+  has no recompiled function").
+- No settings page in the F1 menu or in Homeport yet.

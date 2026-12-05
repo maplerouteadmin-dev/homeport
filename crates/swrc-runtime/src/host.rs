@@ -34,13 +34,23 @@ pub enum Error {
 
 type RunFn = unsafe extern "C" fn(*mut Cpu, *mut u8, u64) -> u32;
 
+/// Woken whenever a guest thread may have something to do: a system call
+/// that changes state, the process exiting, or a host-side event signal
+/// (`wake()`); blocked guest threads re-check their condition on it.
+pub static KERNEL_CV: Condvar = Condvar::new();
+
+/// Wakes blocked guest threads to re-check what they wait on, after a host
+/// thread signalled an event (the vsync clock).
+pub fn wake() {
+    KERNEL_CV.notify_all();
+}
+
 pub struct Inner {
     run_fn: RunFn,
     pub info: ModuleInfo,
     /// Host address of guest address 0; fixed for the reservation's lifetime.
     mem_base: usize,
     kernel: Mutex<Kernel>,
-    cv: Condvar,
     image: Vec<u8>,
     /// `swrc_modules.json` and `main.npdm` beside the image, when present.
     pub layout: Option<loader::Layout>,
@@ -189,7 +199,6 @@ impl Runtime {
             info,
             mem_base: mem.host_base() as usize,
             kernel: Mutex::new(Kernel::new(mem)),
-            cv: Condvar::new(),
             image,
             layout,
             npdm,
@@ -275,15 +284,15 @@ impl Runtime {
         }
         // Stop the remaining guest threads: blocked ones wake up and exit,
         // running ones stop at their next system call.
-        k.exiting = true;
-        inner.cv.notify_all();
+        k.set_exiting();
+        KERNEL_CV.notify_all();
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline
             && k.threads
                 .values()
                 .any(|t| t.started.load(Ordering::SeqCst) && !t.exited.load(Ordering::SeqCst) && t.id != MAIN_THREAD_ID)
         {
-            inner.cv.wait_for(&mut k, Duration::from_millis(10));
+            KERNEL_CV.wait_for(&mut k, Duration::from_millis(10));
         }
         Ok(Outcome {
             exit_code: if k.fatal.is_some() { None } else { k.exit_code },
@@ -366,9 +375,9 @@ fn spawn_thread(weak: &Weak<Inner>, t: Arc<GuestThread>) {
             t.exited.store(true, Ordering::SeqCst);
             k.release_thread_if_done(&t);
             if code == halt::EXIT_PROCESS || code == halt::FATAL {
-                k.exiting = true;
+                k.set_exiting();
             }
-            inner.cv.notify_all();
+            KERNEL_CV.notify_all();
         })
         .expect("spawning a guest thread");
 }
@@ -385,8 +394,8 @@ fn set_fatal(inner: &Inner, cpu: &mut Cpu, msg: String) {
     let mut k = inner.kernel.lock();
     k.log_line(format!("[swrc] fatal: {msg}"));
     k.fatal = Some(msg);
-    k.exiting = true;
-    inner.cv.notify_all();
+    k.set_exiting();
+    KERNEL_CV.notify_all();
     cpu.halt = halt::FATAL;
 }
 
@@ -412,7 +421,7 @@ unsafe extern "C" fn host_svc(ctx: *mut c_void, cpu: *mut Cpu, _m: *mut u8, imm:
                 args[3]
             ));
         }
-        if !threads::dispatch(&mut g, &inner.cv, cpu, imm) {
+        if !threads::dispatch(&mut g, &KERNEL_CV, cpu, imm) {
             // SWRC_SLOWFRAMES: the longest kernel-locked system call this frame.
             if crate::env_flag!("SWRC_SLOWFRAMES") {
                 let label = match imm {
@@ -431,6 +440,16 @@ unsafe extern "C" fn host_svc(ctx: *mut c_void, cpu: *mut Cpu, _m: *mut u8, imm:
                 crate::threads::note_locked(t.elapsed().as_micros() as u64, label);
             } else {
                 svc::dispatch(&mut g, cpu, imm);
+            }
+            // A service call that waits (a socket receive, an ldn scan):
+            // finished here, where the lock can be let go.
+            if let Some(p) = g.pending_ipc.take() {
+                cpu.x[0] = svc::complete_blocking(&mut g, p) as u64;
+                if g.fatal.is_some() {
+                    cpu.halt = halt::FATAL;
+                } else if g.exiting {
+                    cpu.halt = if is_main(cpu) { halt::EXIT_PROCESS } else { halt::EXIT_THREAD };
+                }
             }
         }
         // SWRC_FPCR_LOG: report every distinct FPCR value a thread runs with.
@@ -452,7 +471,7 @@ unsafe extern "C" fn host_svc(ctx: *mut c_void, cpu: *mut Cpu, _m: *mut u8, imm:
             ));
         }
         if g.exiting {
-            inner.cv.notify_all();
+            KERNEL_CV.notify_all();
         }
         let sys = g.registry.system.clone();
         sys.update_input(&mut g.mem);
@@ -631,7 +650,7 @@ unsafe extern "C" fn host_missing(ctx: *mut c_void, cpu: *mut Cpu, m: *mut u8, a
                 crate::threads::note_locked(t.elapsed().as_micros() as u64, format!("host fn 0x{addr:x}"));
             }
             if k.exiting {
-                inner.cv.notify_all();
+                KERNEL_CV.notify_all();
             }
             drop(k);
             // GPU waits (syncs, frame backpressure) happen unlocked.
@@ -723,7 +742,7 @@ unsafe extern "C" fn host_stub(ctx: *mut c_void, cpu: *mut Cpu, _m: *mut u8, add
         let mut k = inner.kernel.lock();
         let handled = crate::hle::dispatch(&mut k, cpu, addr);
         if k.exiting {
-            inner.cv.notify_all();
+            KERNEL_CV.notify_all();
         }
         handled
     };

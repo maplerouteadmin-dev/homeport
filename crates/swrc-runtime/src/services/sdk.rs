@@ -4,8 +4,8 @@
 //! state (`nifm:u`, always offline), parental controls (`pctl*`), play
 //! reports (`prepo:*`), add-on content (`aoc:u`), friends (`friend:*`),
 //! battery state (`psm`), error reports (`erpt:c`) and random numbers
-//! (`csrng`), plus the offline network stack: local wireless (`ldn:u`),
-//! sockets (`bsd:*`) and TLS (`ssl`).
+//! (`csrng`), plus TLS (`ssl`), always offline. Local wireless (`ldn:u`) and
+//! sockets (`bsd:*`) are registered here and live in `ldn.rs` / `bsd.rs`.
 //!
 //! Behaviour is that of a console with one local user, no network, no
 //! parental restrictions and no add-on content.
@@ -874,13 +874,21 @@ pub fn register(r: &mut super::Registry, shared_fonts: Option<PathBuf>, dlc: Vec
     r.register("bcat:u", || Box::new(Bcat { name: "bcat:u" }));
     r.register("erpt:c", || Box::new(Acknowledge { name: "erpt:c", events: &[] }));
     r.register("csrng", || Box::new(Csrng));
-    r.register("ldn:u", || Box::new(Ldn));
+    let net = r.system.net.clone();
+    r.register("ldn:u", move || Box::new(super::ldn::Ldn { net: net.clone() }));
     for name in ["nfp:user", "nfc:user"] {
         r.register(name, move || Box::new(NfpUser { name }));
     }
     r.register("ssl", || Box::new(Ssl));
     for name in ["bsd:u", "bsd:s"] {
-        r.register(name, move || Box::new(Bsd { name }));
+        let net = r.system.net.clone();
+        r.register(name, move || {
+            Box::new(super::bsd::Bsd {
+                name,
+                net: net.clone(),
+                seen: Default::default(),
+            })
+        });
     }
 }
 
@@ -947,93 +955,6 @@ impl Service for NfpIUser {
             19 => Reply::ok().u32(self.state),
             // Anything about a device: there is none (2115-0064, "device not found").
             _ => Reply::err(115 | (64 << 9)),
-        }
-    }
-}
-
-// ---------------------------------------------------------------- ldn:u
-
-/// Local wireless play (`ldn:u`), as on a console with it unavailable: the
-/// service exists, its state is "none" and initializing it fails, which
-/// titles take as local play being off.
-///
-/// Pokémon Sword/Shield's Y-Comm polls this about every two seconds: it
-/// brings up sockets and ssl, tries `InitializeWithVersion`, tears both down
-/// on failure and starts over. It does not consult nifm and reacts the same
-/// way to every failure code (22, 23, 32, 96, 97, 113 were tried), so the
-/// poll is the title's own behaviour with local wireless off. Letting the
-/// initialization succeed instead runs Pia's session code into guest code
-/// that is not recompiled yet.
-pub struct Ldn;
-
-/// ResultDeviceDisabled (module 203).
-const LDN_DEVICE_DISABLED: u32 = 203 | (22 << 9);
-
-impl Service for Ldn {
-    fn name(&self) -> &str {
-        "ldn:u"
-    }
-    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
-        match req.cmd {
-            // CreateUserLocalCommunicationService
-            0 => Reply::ok().move_service(Box::new(LdnUser {
-                event: Arc::new(Event::default()),
-            })),
-            c => unknown(ctx, "ldn:u", c),
-        }
-    }
-}
-
-struct LdnUser {
-    event: Arc<Event>,
-}
-
-impl Service for LdnUser {
-    fn name(&self) -> &str {
-        "IUserLocalCommunicationService"
-    }
-    fn call(&mut self, _ctx: &mut Ctx, req: &Request) -> Reply {
-        match req.cmd {
-            // GetState -> None
-            0 => Reply::ok().u32(0),
-            // AttachStateChangeEvent
-            100 => {
-                let mut r = Reply::ok();
-                r.copy.push(Object::Event(self.event.clone()));
-                r
-            }
-            // CloseAccessPoint / DestroyNetwork / CloseStation / Disconnect / Finalize
-            201 | 204 | 301 | 304 | 401 => Reply::ok(),
-            // Initialize / InitializeWithVersion and everything that needs it.
-            _ => Reply::err(LDN_DEVICE_DISABLED),
-        }
-    }
-}
-
-// ---------------------------------------------------------------- bsd:u
-
-/// BSD sockets (`bsd:u` / `bsd:s`) on a console with no network: the client
-/// registers, and every socket call fails with ENETDOWN (as nifm reports
-/// offline, titles only touch sockets at startup).
-pub struct Bsd {
-    name: &'static str,
-}
-
-/// errno ENETDOWN.
-const ENETDOWN: u32 = 50;
-
-impl Service for Bsd {
-    fn name(&self) -> &str {
-        self.name
-    }
-    fn call(&mut self, _ctx: &mut Ctx, req: &Request) -> Reply {
-        match req.cmd {
-            // RegisterClient(config, pid, transfer memory size; transfer memory) -> u64
-            0 => Reply::ok().u64(0),
-            // StartMonitoring(pid)
-            1 => Reply::ok(),
-            // Socket and the rest: (ret = -1, errno)
-            _ => Reply::ok().u32(u32::MAX).u32(ENETDOWN),
         }
     }
 }

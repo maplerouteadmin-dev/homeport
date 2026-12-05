@@ -1,0 +1,56 @@
+# The Legend of Zelda: Link's Awakening: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 4 December 2026:
+# in SUPPORTED and TESTED (1.1.0); runs at 60 fps on the PC and the Deck.
+
+title_id = "01006bb00c6f0000"
+name = "The Legend of Zelda: Link's Awakening"
+# Versions on hand: the base game and update 1.1.0 (v131072). The base
+# game boots headless on the PC into its opening movie (4 December).
+versions = ["1.0.0", "1.1.0"]
+tested_version = "1.1.0"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "Boot to the title screen"
+status = "pass"
+# The title asks for L+R (docked); the logo shows from about frame 5900.
+script = "L:6000-6010/90;R:6000-6010/90"
+
+[[checkpoint]]
+name = "File select, new game, name entry (keyboard applet), wake in Marin's house"
+status = "pass"
+# L+R opens the title, A through file select and New Game, A opens the
+# keyboard (answered "Player" headless), DOWN then A on OK.
+script = "L:6000-7000/60;R:6000-7000/60;A:7200-8000/120;DOWN:8100-8103/1;A:8200-9800/120"
+
+[[checkpoint]]
+name = "Walk out of Marin's house, through Mabe Village, to the beach"
+status = "pass"
+# Driven live (SWRC_PRESS_LIVE): Tarin's shield, the village, two houses,
+# the menu and map, the south gate, the beach by the banana house. The
+# pale 64-pixel squares over rooms and the beach were the tiled light
+# lists bound swapped (fixed 4 December; the candles light the rooms).
+
+[[checkpoint]]
+name = "Find the sword on the beach (first fight)"
+status = "open"
+# Not reached yet: octoroks on the beach (Game Over and Retry work).
+
+[[checkpoint]]
+name = "Save and reload"
+status = "pass"
+# The autosave (file select, fourth slot) continues in the village.
+
+[[checkpoint]]
+name = "Steam Deck: 60 fps in the village and indoors (handheld)"
+status = "pass"
+# 4 December, headless, paced: 60.0 fps from the autosave through Mabe
+# Village into a house (GPU waits 5-7 ms per frame); 27-33 fps while the
+# title movie decodes (VP9 1080p on the CPU, on its own thread since
+# today; before that the movie crawled and the title disconnected the
+# controllers endlessly). The Deck's test used ~/Games/homeport/la.
+
+[[checkpoint]]
+name = "Two-hour soak: memory flat, no crash"
+status = "open"

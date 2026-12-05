@@ -671,9 +671,14 @@ fn support_buffer(w: f32, h: f32, scales: &[f32]) -> Vec<u8> {
 }
 
 /// The render scales of a stage's support buffer (see `support_buffer`).
-fn stage_scales(g: &Backend, p: &crate::vk::pipeline::Pipeline, stage: ShaderStage, resources: &[Vec<Res>], target: f32) -> Vec<f32> {
-    let mut out = vec![target];
-    for (b, r) in p.bindings.iter().zip(resources) {
+fn stage_scales(g: &Backend, p: &crate::vk::pipeline::Pipeline, stage: ShaderStage, resources: &[Res], target: f32, out: &mut Vec<f32>) {
+    out.clear();
+    out.push(target);
+    let mut offset = 0;
+    for b in &p.bindings {
+        let n = b.count as usize;
+        let r = resources.get(offset..offset + n).unwrap_or_default();
+        offset += n;
         if b.stage != stage || !matches!(b.kind, Kind::Texture { .. }) {
             continue;
         }
@@ -690,7 +695,6 @@ fn stage_scales(g: &Backend, p: &crate::vk::pipeline::Pipeline, stage: ShaderSta
             scale
         });
     }
-    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -762,6 +766,7 @@ thread_local! {
     /// backend uploads once per slot (vk::draw::Resources::shared_upload).
     static C2: std::cell::RefCell<C2Cache> = const { std::cell::RefCell::new(Vec::new()) };
     static SUPPORT: std::cell::RefCell<SupportCache> = const { std::cell::RefCell::new(Vec::new()) };
+    static SCALES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn cached_c2(textures: &[u64]) -> Arc<[u8]> {
@@ -783,18 +788,36 @@ fn cached_c2(textures: &[u64]) -> Arc<[u8]> {
 }
 
 fn cached_support(w: f32, h: f32, scales: &[f32]) -> Arc<[u8]> {
-    let key: Vec<u32> = scales.iter().map(|s| s.to_bits()).collect();
     SUPPORT.with_borrow_mut(|cache| {
-        if let Some((.., b)) = cache.iter().find(|(cw, ch, k, _)| *cw == w.to_bits() && *ch == h.to_bits() && *k == key) {
+        if let Some((.., b)) = cache
+            .iter()
+            .find(|(cw, ch, k, _)| *cw == w.to_bits() && *ch == h.to_bits() && k.len() == scales.len() && k.iter().zip(scales).all(|(a, b)| *a == b.to_bits()))
+        {
             return b.clone();
         }
         let b: Arc<[u8]> = support_buffer(w, h, scales).into();
         if cache.len() >= 16 {
             cache.remove(0);
         }
-        cache.push((w.to_bits(), h.to_bits(), key, b.clone()));
+        cache.push((w.to_bits(), h.to_bits(), scales.iter().map(|s| s.to_bits()).collect(), b.clone()));
         b
     })
+}
+
+fn stage_support(g: &Backend, p: &crate::vk::pipeline::Pipeline, stage: ShaderStage, resources: &[Res], target: f32, w: f32, h: f32) -> Arc<[u8]> {
+    SCALES.with_borrow_mut(|scales| {
+        stage_scales(g, p, stage, resources, target, scales);
+        cached_support(w, h, scales)
+    })
+}
+
+/// Adds a scalar binding and pads descriptor arrays with nulls.
+fn push_binding(resources: &mut Vec<Res>, count: u32, first: Res) {
+    if count == 0 {
+        return;
+    }
+    resources.push(first);
+    resources.resize_with(resources.len() + count as usize - 1, || Res::Null);
 }
 
 /// What a draw's bound state resolves to: the pipeline, the stages (with
@@ -807,6 +830,8 @@ pub struct Prepared {
     key: Key,
     /// SWRC_SKIP matched.
     skip: bool,
+    /// An effect's depth pass (writes_depth_pass_yellow): no colour, no depth.
+    depth_pass: bool,
 }
 
 /// FNV-1a over u64 words: the state signatures are short and hashed per draw.
@@ -978,7 +1003,14 @@ fn prepare(
         .iter()
         .map(|s| (*s, st.streams.get(*s as usize).is_some_and(|(_, div)| *div > 0)))
         .collect();
-    let cmask = st.channel_mask;
+    // An effect's depth pass writes neither its yellow nor depth (the shaded
+    // pass after it does). SWRC_DEPTH_PASS_COLOUR=1 draws it as it is.
+    let depth_pass = !crate::env_flag!("SWRC_DEPTH_PASS_COLOUR")
+        && st
+            .stages
+            .iter()
+            .any(|s| s.program.stage == ShaderStage::Fragment && crate::vk::shader::writes_depth_pass_yellow(&s.spirv.spirv));
+    let cmask = if depth_pass { 0 } else { st.channel_mask };
     let blends: Vec<Blend> = (0..colors.len())
         .map(|i| {
             let b = st.blend[i.min(7)];
@@ -1079,6 +1111,7 @@ fn prepare(
             streams: Vec::new(),
             key,
             skip: true,
+            depth_pass: false,
         }));
     }
     let inputs: Vec<StageInput> = order
@@ -1100,6 +1133,7 @@ fn prepare(
         streams,
         key,
         skip: false,
+        depth_pass,
     }))
 }
 
@@ -1185,29 +1219,29 @@ fn draw_on(
     };
     // Resources, per binding.
     let (w, h) = (extent.width as f32, extent.height as f32);
-    let mut resources = Vec::new();
+    let mut resources = Vec::with_capacity(p.bindings.iter().map(|b| b.count as usize).sum());
     let mut texlog: Vec<String> = Vec::new();
     // The per-texture log lines are only built for SWRC_DRAWLOG frames.
     let logging = drawlog_now();
     for b in &p.bindings {
         let stage = order.iter().find(|s| s.program.stage == b.stage).unwrap();
         let ns = nvn_stage(b.stage);
-        let r: Vec<Res> = match b.kind {
+        let r = match b.kind {
             // Filled in below, once the textures are known.
-            Kind::Support => vec![Res::Null],
-            Kind::Uniform(1) => vec![Res::Bytes(stage.program.c1.clone())],
-            Kind::Uniform(2) => vec![Res::Bytes(cached_c2(&st.textures[ns]))],
+            Kind::Support => Res::Null,
+            Kind::Uniform(1) => Res::Bytes(stage.program.c1.clone()),
+            Kind::Uniform(2) => Res::Bytes(cached_c2(&st.textures[ns])),
             Kind::Uniform(bank) if bank >= 3 => {
                 let (addr, size) = st.ubos[ns].get(bank as usize - 3).copied().unwrap_or((0, 0));
-                vec![if addr != 0 { Res::Guest { addr, size } } else { Res::Null }]
+                if addr != 0 { Res::Guest { addr, size } } else { Res::Null }
             }
-            Kind::Uniform(_) => vec![Res::Null],
-            Kind::Storage { slot, .. } => {
-                let (addr, size) = st.ssbos[ns].get(slot as usize).copied().unwrap_or((0, 0));
-                vec![if addr != 0 { Res::Guest { addr, size } } else { Res::Null }]
+            Kind::Uniform(_) => Res::Null,
+            Kind::Storage { slot, cb } => {
+                let (addr, size) = stage_buffer(st, ns, cb, slot);
+                if addr != 0 { Res::Guest { addr, size } } else { Res::Null }
             }
-            Kind::Texture { slot, .. } => (0..b.count)
-                .map(|j| {
+            Kind::Texture { slot, .. } => {
+                resources.extend((0..b.count).map(|j| {
                     let handle = st.textures[ns].get((slot + j) as usize).copied().unwrap_or(0);
                     match texture(c, st, handle) {
                         Some((surface, sampler, target, swizzle)) if !logging => {
@@ -1249,17 +1283,20 @@ fn draw_on(
                         }
                         None => Res::Null,
                     }
-                })
-                .collect(),
-            Kind::Image { .. } => vec![Res::Null],
+                }));
+                continue;
+            }
+            Kind::Image { .. } => Res::Null,
         };
-        resources.push(r);
+        push_binding(&mut resources, b.count, r);
     }
-    for (i, b) in p.bindings.iter().enumerate() {
+    let mut offset = 0;
+    for b in &p.bindings {
         if matches!(b.kind, Kind::Support) {
-            let scales = stage_scales(g, p, b.stage, &resources, scale);
-            resources[i] = vec![Res::Bytes(cached_support(w, h, &scales))];
+            let support = stage_support(g, p, b.stage, &resources, scale, w, h);
+            resources[offset] = Res::Bytes(support);
         }
+        offset += b.count as usize;
     }
     let t2 = (*PHASES_ON).then(std::time::Instant::now);
     // Vertex buffers.
@@ -1370,7 +1407,7 @@ fn draw_on(
         front,
         topology: topo,
         depth_test: bits(ds, 0, 1) != 0 && !crate::env_flag!("SWRC_NODEPTH"),
-        depth_write: bits(ds, 1, 1) != 0,
+        depth_write: bits(ds, 1, 1) != 0 && !prep.depth_pass,
         // EQUAL with depth writes off (a pass over the depth an earlier pass
         // laid down) as LEQUAL: the two passes' depths differ in the last
         // bits on PC GPUs, so EQUAL dropped most of the later pass and the
@@ -1393,7 +1430,8 @@ fn draw_on(
     // SWRC_UBOLOG=<shader key part>: the vertex uniform buffers (first 0x100
     // bytes, as read now from guest memory) of draws using that shader,
     // once per buffer contents (debugging).
-    if let Some(k) = crate::envs::var("SWRC_UBOLOG")
+    static UBOLOG: std::sync::LazyLock<Option<&'static str>> = std::sync::LazyLock::new(|| crate::envs::var("SWRC_UBOLOG"));
+    if let Some(k) = *UBOLOG
         && st.stages.iter().any(|s| s.key.contains(k))
     {
         static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
@@ -1401,9 +1439,58 @@ fn draw_on(
         if TABLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
             eprintln!("[ubolog] table vertex {:x?} fragment {:x?}", &st.ubos[0][..8], &st.ubos[1][..8]);
         }
+        // The vertex and index buffers too, once: vbuf_<stream>.bin, ibuf.bin.
+        static VB_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !VB_DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            for (s, addr, size, stride) in &vertex {
+                if let Ok(b) = c.k.mem.read_vec(*addr, (*size).min(1 << 20) as usize) {
+                    let _ = std::fs::write(format!("vbuf_{s}_stride{stride}.bin"), b);
+                }
+            }
+            if let Some(Index::Guest(a, t)) = &index
+                && let Ok(b) = c.k.mem.read_vec(
+                    *a,
+                    (count as u64
+                        * if *t == vk::IndexType::UINT8_EXT {
+                            1
+                        } else if *t == vk::IndexType::UINT16 {
+                            2
+                        } else {
+                            4
+                        }) as usize,
+                )
+            {
+                let _ = std::fs::write(format!("ibuf_{:?}.bin", t), b);
+            }
+        }
+        // The storage buffers too.
+        for (ns, list) in st.ssbos.iter().enumerate() {
+            for (i, (addr, size)) in list.iter().enumerate().filter(|(_, u)| u.0 != 0) {
+                let bytes = c.k.mem.read_vec(*addr, (*size).min(0x400) as usize).unwrap_or_default();
+                let words: Vec<String> = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|w| format!("{:.4}", f32::from_bits(u32::from_le_bytes(*w))))
+                    .collect();
+                eprintln!("[ubolog] stage{ns} s{i} @{addr:x}+{size:x}: {}", words.join(" "));
+            }
+        }
+        // The programs' own constant banks (c1) too.
+        for s in &st.stages {
+            let words: Vec<String> = s
+                .program
+                .c1
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| format!("{:.4}", f32::from_bits(u32::from_le_bytes(*w))))
+                .collect();
+            eprintln!("[ubolog] {} c1 ({} bytes): {}", s.key, s.program.c1.len(), words.join(" "));
+        }
         for (stage, ns) in [("vertex", nvn_stage(ShaderStage::Vertex)), ("fragment", nvn_stage(ShaderStage::Fragment))] {
             for (i, (addr, size)) in st.ubos[ns].iter().enumerate().filter(|(_, u)| u.0 != 0) {
-                let bytes = c.k.mem.read_vec(*addr, (*size).min(0x400) as usize).unwrap_or_default();
+                let bytes = c.k.mem.read_vec(*addr, (*size).min(0x1000) as usize).unwrap_or_default();
                 let h = {
                     use std::hash::{Hash, Hasher};
                     let mut x = std::collections::hash_map::DefaultHasher::new();
@@ -1412,7 +1499,8 @@ fn draw_on(
                     x.finish()
                 };
                 let mut seen = SEEN.lock().unwrap();
-                if seen.contains(&h) || seen.len() > 2000 {
+                // Every buffer of a logged (DRAWLOG) frame; otherwise once per contents, 2000 at most.
+                if !drawlog_now() && (seen.contains(&h) || seen.len() > 2000) {
                     continue;
                 }
                 seen.push(h);
@@ -1431,7 +1519,7 @@ fn draw_on(
         // Each fragment uniform buffer's first 0x400 bytes, as words.
         let ns = nvn_stage(ShaderStage::Fragment);
         for (i, (addr, size)) in st.ubos[ns].iter().enumerate().filter(|(_, u)| u.0 != 0) {
-            let bytes = c.k.mem.read_vec(*addr, (*size).min(0x400) as usize).unwrap_or_default();
+            let bytes = c.k.mem.read_vec(*addr, (*size).min(0x1000) as usize).unwrap_or_default();
             let words: Vec<String> = bytes
                 .as_chunks::<4>()
                 .0
@@ -1481,7 +1569,7 @@ fn draw_on(
                 .collect::<Vec<_>>()
         });
         eprintln!(
-            "[draw] poly {:x} tex {texlog:?} {} mode {mode} n {count} inst {instances} idx {:?} vp {:?} sc {:?} colors {:?} depth {:?} attribs {:?} vb {:?} vb0 {:?} ubos {:?} c3[0..16] {:?} ds 0x{:x}",
+            "[draw] poly {:x} tex {texlog:?} {} mode {mode} n {count} inst {instances} idx {:?} vp {:?} sc {:?} colors {:?} depth {:?} attribs {:?} streams {:?} rawstreams {:?} vb {:?} vb0 {:?} ubos {:?} c3[0..16] {:?} ds 0x{:x} po {:?} blendc {:?} blend {:x?} color {:x} cmask {:x} aref {} a2c {} ssbo {:x?}",
             st.polygon,
             key.stages.join("+"),
             index.as_ref().map(|i| matches!(i, Index::Generated(_))),
@@ -1493,11 +1581,21 @@ fn draw_on(
                 .iter()
                 .map(|a| (a.location, a.stream, a.format.as_raw(), a.offset))
                 .collect::<Vec<_>>(),
+            key.streams,
+            st.streams,
             vertex,
             vb0,
             ubo,
             fl,
-            ds
+            ds,
+            st.polygon_offset,
+            st.blend_color,
+            &st.blend[..2],
+            st.color,
+            st.channel_mask,
+            st.alpha_ref,
+            st.alpha_to_coverage,
+            st.ssbos.iter().map(|l| &l[..2]).collect::<Vec<_>>()
         );
     }
     let d = Draw {
@@ -1581,6 +1679,47 @@ fn compute_c0(st: &DrawState) -> Vec<u8> {
     c0
 }
 
+/// NVN's driver constants (c0) for the graphics stages: {address, size}
+/// descriptors of a stage's storage buffers at 0x110 + 16 * index for the
+/// vertex stage, and a table of 16 per stage after it in pipeline order
+/// (tessellation control, evaluation, geometry, then the fragment stage at
+/// 0x510). Vertex and fragment are what titles were seen to use.
+const STAGE_SSBO_DESCS: usize = 0x110;
+const STAGE_SSBO_DESCS_LEN: usize = 0x100;
+
+/// Where a stage's storage buffer descriptors are, by NVN stage number.
+fn stage_ssbo_descs(ns: usize) -> usize {
+    let order = match ns {
+        0 => 0, // vertex
+        3 => 1, // tessellation control
+        4 => 2, // tessellation evaluation
+        2 => 3, // geometry
+        _ => 4, // fragment
+    };
+    STAGE_SSBO_DESCS + order * STAGE_SSBO_DESCS_LEN
+}
+
+/// The buffer a graphics-stage shader reaches through the c0 descriptor at
+/// `cb`. The translator numbers a shader's storage buffers in the order it
+/// meets them (`slot`), which is not the NVN binding index: a shader whose
+/// only storage buffer is NVN index 1 has slot 0. The descriptor offset
+/// gives the index (the campfire's flame read its particle UVs from index 0
+/// instead of 1, and was cut in half; Link's Awakening's fragment shaders
+/// read their tiled light lists through 0x510 and 0x520, and with the
+/// count and list buffers swapped the rooms had pale squares).
+fn stage_buffer(st: &DrawState, ns: usize, cb: i32, slot: u32) -> (u64, u64) {
+    let cb = cb as i64;
+    let at = |base: usize, list: &[(u64, u64); 16]| {
+        let i = (cb - base as i64) / 16;
+        (cb >= base as i64 && (cb - base as i64) % 16 == 0 && i < 16).then(|| list[i as usize])
+    };
+    at(stage_ssbo_descs(ns), &st.ssbos[ns])
+        .or_else(|| at(STAGE_SSBO_DESCS, &st.ssbos[ns]))
+        .or_else(|| at(COMPUTE_SSBO_DESCS, &st.ssbos[ns]))
+        .or_else(|| at(COMPUTE_UBO_DESCS, &st.ubos[ns]))
+        .unwrap_or_else(|| st.ssbos[ns].get(slot as usize).copied().unwrap_or((0, 0)))
+}
+
 /// The buffer a compute shader reaches through the c0 descriptor at `cb`.
 fn compute_buffer(st: &DrawState, cb: i32, slot: u32) -> (u64, u64) {
     let ns = nvn_stage(ShaderStage::Compute);
@@ -1606,47 +1745,64 @@ fn dispatch(c: &mut Exec, g: &mut Backend, st: &DrawState, groups: [u32; 3]) -> 
         g.res.pipelines.get_compute(dev, &input)?
     };
     let ns = nvn_stage(ShaderStage::Compute);
-    let mut resources = Vec::new();
+    let mut resources = Vec::with_capacity(p.bindings.iter().map(|b| b.count as usize).sum());
     for b in &p.bindings {
-        let r: Vec<Res> = match b.kind {
-            Kind::Support => vec![Res::Null],
-            Kind::Uniform(0) => vec![Res::Bytes(compute_c0(st).into())],
-            Kind::Uniform(1) => vec![Res::Bytes(s.program.c1.clone())],
+        let r = match b.kind {
+            Kind::Support => Res::Null,
+            Kind::Uniform(0) => Res::Bytes(compute_c0(st).into()),
+            Kind::Uniform(1) => Res::Bytes(s.program.c1.clone()),
             Kind::Uniform(2) => {
                 let mut c2 = vec![0u8; 0x800];
                 for (i, t) in st.textures[ns].iter().enumerate() {
                     c2[0x20 + 8 * i..0x28 + 8 * i].copy_from_slice(&t.to_le_bytes());
                 }
-                vec![Res::Bytes(c2.into())]
+                Res::Bytes(c2.into())
             }
             Kind::Uniform(bank) => {
                 let (addr, size) = st.ubos[ns].get(bank as usize - 3).copied().unwrap_or((0, 0));
-                vec![if addr != 0 { Res::Guest { addr, size } } else { Res::Null }]
+                if addr != 0 { Res::Guest { addr, size } } else { Res::Null }
             }
             Kind::Storage { slot, cb } => {
                 let (addr, size) = compute_buffer(st, cb, slot);
-                vec![if addr != 0 { Res::Guest { addr, size } } else { Res::Null }]
+                if addr != 0 { Res::Guest { addr, size } } else { Res::Null }
             }
-            Kind::Texture { slot, .. } => (0..b.count)
-                .map(|j| {
+            Kind::Texture { slot, .. } => {
+                resources.extend((0..b.count).map(|j| {
                     let handle = st.textures[ns].get((slot + j) as usize).copied().unwrap_or(0);
                     match texture(c, st, handle) {
                         Some((surface, sampler, _, swizzle)) => Res::Texture { surface, sampler, swizzle },
                         None => Res::Null,
                     }
-                })
-                .collect(),
-            Kind::Image { .. } => vec![Res::Null],
+                }));
+                continue;
+            }
+            Kind::Image { .. } => Res::Null,
         };
-        resources.push(r);
+        push_binding(&mut resources, b.count, r);
     }
-    for (i, b) in p.bindings.iter().enumerate() {
+    let mut offset = 0;
+    for b in &p.bindings {
         if matches!(b.kind, Kind::Support) {
-            let scales = stage_scales(g, &p, ShaderStage::Compute, &resources, 1.0);
-            resources[i] = vec![Res::Bytes(support_buffer(1.0, 1.0, &scales).into())];
+            let support = stage_support(g, &p, ShaderStage::Compute, &resources, 1.0, 1.0, 1.0);
+            resources[offset] = Res::Bytes(support);
         }
+        offset += b.count as usize;
     }
     let mem = &c.k.mem;
+    if crate::env_flag!("SWRC_DISPATCHLOG") {
+        let mut parts = Vec::new();
+        let mut offset = 0;
+        for b in &p.bindings {
+            let r = resources.get(offset);
+            offset += b.count as usize;
+            if let Some(Res::Guest { addr, size }) = r {
+                let n = (*size as usize).min(0x10000);
+                let nz = mem.read_vec(*addr, n).map(|v| v.iter().filter(|x| **x != 0).count()).unwrap_or(0);
+                parts.push(format!("{:?}=0x{addr:x}+0x{size:x} nz{nz}/{n}", b.kind));
+            }
+        }
+        eprintln!("[dispatch] {} groups {groups:?} {}", s.key, parts.join(" "));
+    }
     g.dispatch(mem, &p, &resources, groups)
 }
 

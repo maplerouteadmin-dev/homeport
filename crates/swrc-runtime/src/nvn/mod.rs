@@ -16,7 +16,7 @@
 //! calls).
 
 mod cmd;
-pub use cmd::after_unlock;
+pub use cmd::{after_unlock, last_job, texture_info, write_texture_rows};
 mod draw;
 pub mod layout;
 pub mod objects;

@@ -276,7 +276,11 @@ fn local_games() -> Vec<(String, PathBuf)> {
         .into_iter()
         .flatten()
         .filter_map(|g| g.as_str().map(PathBuf::from))
-        .filter_map(|g| Some((title_id(&g)?, g)))
+        // Keyed by title AND update version: a save converted by an update
+        // can't be played by the game as released, so folders of the same
+        // game at different versions never exchange saves (a 3.0.3 island
+        // synced over a 1.0 one read as damaged).
+        .filter_map(|g| Some((format!("{}-v{}", title_id(&g)?, crate::games::update_version(&g)), g)))
         .collect()
 }
 
@@ -494,6 +498,11 @@ fn handle_sync(mut s: TcpStream, hello: &serde_json::Value) -> std::io::Result<(
                     None => c.send_json(serde_json::json!({ "missing": true }))?,
                 }
             }
+            // Profiles: theirs merged into ours, and ours (merged) back.
+            Some("profiles") => {
+                let theirs = swrc_profiles::from_list(req.get("profiles").unwrap_or(&serde_json::Value::Null));
+                c.send_json(serde_json::json!({ "profiles": merge_profiles(&theirs) }))?;
+            }
             // From older versions: removals no longer travel.
             Some("forget") => c.send_json(serde_json::json!({ "ok": true }))?,
             Some("put") => {
@@ -698,6 +707,11 @@ pub fn sync_now() -> Outcome {
                 }
             }
         }
+        // Profiles last: a Homeport from before profiles ends the
+        // connection at an op it doesn't know.
+        if ok && let Ok(n) = sync_profiles(&mut c, &peer.name) {
+            out.notes.extend(n);
+        }
         if ok {
             update_peer(&peer.id, |p| p.last_sync = crate::games::now_secs());
             out.reached.push(peer.name.clone());
@@ -724,8 +738,12 @@ fn sync_game(c: &mut Conn, tid: &str, game: &Path, peer_name: &str) -> std::io::
     for t in &theirs {
         let mut here = Slots::load(game);
         if let Some(s) = here.slots.iter_mut().find(|s| s.uid == t.uid && s.last_played >= t.last_played) {
-            if s.last_played == t.last_played && s.synced != t.last_played {
-                s.synced = t.last_played;
+            let players = swrc_profiles::union_players(&s.players, &t.players);
+            if (s.last_played == t.last_played && s.synced != t.last_played) || players != s.players {
+                if s.last_played == t.last_played {
+                    s.synced = t.last_played;
+                }
+                s.players = players;
                 here.store(game);
             }
             continue;
@@ -758,6 +776,34 @@ fn sync_game(c: &mut Conn, tid: &str, game: &Path, peer_name: &str) -> std::io::
         notes.push(format!("\"{}\" sent to {peer_name}.", s.name));
     }
     Ok(notes)
+}
+
+/// Merges another machine's profiles into this one's (see
+/// swrc_profiles::Store::merge); this machine's list after.
+fn merge_profiles(theirs: &[swrc_profiles::Profile]) -> serde_json::Value {
+    let mut store = swrc_profiles::Store::load_default();
+    if store.merge(theirs)
+        && let Some(p) = swrc_profiles::store_path()
+    {
+        let _ = store.save(&p);
+    }
+    store.export()
+}
+
+/// Swaps profiles with a linked machine: each side ends up with both
+/// lists, merged by id. Says what came in.
+fn sync_profiles(c: &mut Conn, peer_name: &str) -> std::io::Result<Vec<String>> {
+    let before = swrc_profiles::Store::load_default();
+    c.send_json(serde_json::json!({ "op": "profiles", "profiles": before.export() }))?;
+    let r = c.recv_json()?;
+    let theirs = swrc_profiles::from_list(r.get("profiles").unwrap_or(&serde_json::Value::Null));
+    merge_profiles(&theirs);
+    let new: Vec<String> = theirs.iter().filter(|t| before.get(&t.id).is_none()).map(|t| t.name.clone()).collect();
+    Ok(if new.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!("Profiles from {peer_name}: {}.", new.join(", "))]
+    })
 }
 
 // --- The helper that keeps saves in sync with Homeport closed ------------------------------

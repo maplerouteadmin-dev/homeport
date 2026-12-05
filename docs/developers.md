@@ -47,6 +47,7 @@ them together, with `swrc_xlate` beside them (`tools/package.ps1` and
 | `swrc-recomp` | The AArch64 → C recompiler: loads the ExeFS modules as Horizon's loader places them, finds functions (entry, symbols, `bl` targets, code pointers, config), lifts every reachable instruction into C over an explicit `SwrcCpu`, and builds the result with the host C compiler (`compile.rs`). |
 | `swrc-runtime` | The Horizon runtime the recompiled module runs on: guest memory, system calls, threads, IPC, the services, the GPU (NVN → Vulkan), audio, input, the window and the in-game menu. |
 | `swrc-cli` | `swrc`: info, extract, control, fonts, shaders, recomp, build, run. |
+| `swrc-profiles` | Player profiles (profiles.json beside Homeport's settings): ids, names, colours, merging between machines, which profiles play each save (`players` in saves.json), and making profiles of the players earlier versions kept in each save's users.json. Used by `swrc run` and Homeport. |
 | `swrc-gui` | Homeport: the game list, preparing, Choose a save, save management and sync, Steam and shortcuts, self-update. |
 
 ## The pipeline (`swrc`)
@@ -114,8 +115,23 @@ Homeport runs the same commands (`crates/swrc-gui/src/main.rs`,
   through gilrs), `vi` and the buffer queue, `nvdrv` (the GPU), `audout`
   (48 kHz stereo) and `audren`, `hwopus`, `pl:u` (the console's shared
   fonts), `lm`, `fatal`, `acc`, `nifm` (offline), `pctl`, `prepo`, `aoc`
-  (no DLC), `friend`, `psm`, `erpt`, `csrng`. Unknown services fail, or
-  succeed as stubs with `--lenient` (Homeport passes it).
+  (no DLC), `friend`, `psm`, `erpt`, `csrng`, `ldn:u` and `bsd:u`/`bsd:s`
+  (off, or local wireless play over the LAN: see below). Unknown services
+  fail, or succeed as stubs with `--lenient` (Homeport passes it). A
+  command that has to wait (a socket receive, an ldn scan) returns a
+  `Reply::block`: its wait runs without the kernel lock, its finish with
+  it, and other threads keep using the session meanwhile.
+- **Local wireless play** (`net/`, `services/ldn.rs`, `services/bsd.rs`;
+  off unless `[network] local_play = true`, `--local-play` or
+  `SWRC_LDN=1`): the Switch's `ldn` network carried over the LAN with
+  ldn_mitm's protocol (UDP and TCP port 11452; reimplemented from its
+  description, after Project Dodo's design), so Homeport plays with other
+  Homeport machines, consoles running ldn_mitm and emulators in that mode.
+  Each machine keeps its LAN address; the game's sockets become host
+  sockets; broadcasts go to each node by unicast; only private,
+  link-local, CGNAT and loopback addresses are answered. Between Homeport
+  peers a version hello leaves out a game on another update (other DLC is
+  only logged). See docs/local-play.md.
 - **GPU** (`nvn/`, `vk/`): NVN's command buffers are decoded (including
   the macro engine) and executed on Vulkan: render targets at any
   resolution scale, textures from guest memory (block-linear unswizzled

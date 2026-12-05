@@ -352,6 +352,11 @@ struct SwrcApp {
     move_note: String,
     /// The Link another computer window is open.
     link_open: bool,
+    /// Homeport's profiles (players), as last read; the Profiles window is
+    /// open; the profile being renamed and the name typed.
+    profiles: swrc_profiles::Store,
+    profiles_open: bool,
+    profile_edit: Option<(swrc_profiles::Uid, String)>,
     /// Linking: the code shown here, the code typed in.
     link_code: Option<String>,
     link_input: String,
@@ -423,6 +428,9 @@ impl Default for SwrcApp {
             sync_open: false,
             sync_note: String::new(),
             link_open: false,
+            profiles: swrc_profiles::Store::default(),
+            profiles_open: false,
+            profile_edit: None,
             confirm_delete: None,
             properties: None,
             reporting: None,
@@ -881,6 +889,8 @@ impl SwrcApp {
         }
         let mut notes: Vec<String> = std::mem::take(&mut *net::INCOMING.lock().unwrap());
         for out in self.net_rx.try_iter().collect::<Vec<_>>() {
+            // Profiles may have come in.
+            self.profiles = swrc_profiles::Store::load_default();
             notes.extend(out.notes);
             if !out.missed.is_empty() && out.reached.is_empty() {
                 self.sync_note = format!(
@@ -978,6 +988,7 @@ impl SwrcApp {
         // The last time any linked computer synced (for "Synced" marks).
         let synced_at = links.iter().map(|p| p.last_sync).max().unwrap_or(0);
         let mut rename_text = renaming.as_ref().map(|r| r.1.clone()).unwrap_or_default();
+        let profiles = self.profiles.clone();
         egui::Window::new(egui::RichText::new(format!("Saves: {name}")).size(18.0).strong())
             .open(&mut open)
             .collapsible(false)
@@ -1049,6 +1060,22 @@ impl SwrcApp {
                                         };
                                         ui.label(egui::RichText::new(when).color(brand::MUTED));
                                         ui.label(egui::RichText::new(format!("Play time: {}", games::play_time_text(s.play_secs))).color(brand::MUTED));
+                                        // Who plays it (profiles).
+                                        let players: Vec<&swrc_profiles::Profile> = s
+                                            .players
+                                            .iter()
+                                            .filter_map(|p| swrc_profiles::parse(p))
+                                            .filter_map(|id| profiles.get(&id))
+                                            .collect();
+                                        if !players.is_empty() {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(egui::RichText::new("Played by").color(brand::MUTED));
+                                                for p in players {
+                                                    profile_dot(ui, p.colour, 5.0);
+                                                    ui.label(egui::RichText::new(&p.name).color(brand::TEXT));
+                                                }
+                                            });
+                                        }
                                         if last_used {
                                             ui.label(egui::RichText::new("The save you played last").size(12.0).color(brand::TEAL));
                                         }
@@ -2015,6 +2042,161 @@ impl SwrcApp {
         }
     }
 
+    /// The profiles in the side panel, and Edit profiles.
+    fn profiles_box(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("PROFILES").size(13.0).strong().color(brand::MUTED));
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for p in self.profiles.visible() {
+                profile_dot(ui, p.colour, 5.0);
+                ui.label(egui::RichText::new(&p.name).size(12.0).color(brand::TEXT));
+            }
+        });
+        if ui.small_button("Edit profiles").clicked() {
+            self.profiles = swrc_profiles::Store::load_default();
+            self.profiles_open = true;
+        }
+        ui.add_space(10.0);
+    }
+
+    /// Profiles: add, rename, colour, remove (here only).
+    fn profiles_window(&mut self, ctx: &egui::Context) {
+        if !self.profiles_open {
+            return;
+        }
+        enum Op {
+            Colour(swrc_profiles::Uid, u32),
+            Rename(swrc_profiles::Uid, String),
+            Hide(swrc_profiles::Uid),
+            Show(swrc_profiles::Uid, String),
+            Add,
+        }
+        let mut ops = Vec::new();
+        let mut open = true;
+        let editing = self.profile_edit.as_ref().map(|e| e.0);
+        let mut edit_text = self.profile_edit.as_ref().map(|e| e.1.clone()).unwrap_or_default();
+        let mut start_edit = None;
+        let mut stop_edit = false;
+        let store = &self.profiles;
+        egui::Window::new(egui::RichText::new("Profiles").size(18.0).strong())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(16)))
+            .show(ctx, |ui| {
+                ui.set_width(440.0_f32.min(ctx.content_rect().width() - 80.0));
+                ui.label(
+                    egui::RichText::new(
+                        "Each profile is one player, as on a Switch: the same in every game and on your linked computers. \
+                         When a game starts you choose who's playing, then one of their saves.",
+                    )
+                    .size(12.0)
+                    .color(brand::MUTED),
+                );
+                ui.add_space(8.0);
+                let shown = store.visible();
+                for p in &shown {
+                    egui::Frame::new()
+                        .fill(brand::CARD)
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                if profile_dot(ui, p.colour, 10.0).on_hover_text("Change the colour").clicked() {
+                                    let at = swrc_profiles::COLOURS.iter().position(|c| *c == p.colour).map(|i| i + 1).unwrap_or(0);
+                                    ops.push(Op::Colour(p.id, swrc_profiles::COLOURS[at % swrc_profiles::COLOURS.len()]));
+                                }
+                                if editing == Some(p.id) {
+                                    let r = ui.add(egui::TextEdit::singleline(&mut edit_text).desired_width(180.0).char_limit(32));
+                                    text_menu(&r, &mut edit_text);
+                                    if ui.button("Save name").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                        ops.push(Op::Rename(p.id, edit_text.clone()));
+                                        stop_edit = true;
+                                    }
+                                } else {
+                                    ui.vertical(|ui| {
+                                        ui.label(egui::RichText::new(&p.name).size(16.0).strong().color(brand::TEXT));
+                                        let when = if p.last_played == 0 || p.last_game.is_empty() {
+                                            "Not played yet".to_owned()
+                                        } else {
+                                            format!("Last played {} {}", p.last_game, ago_text(p.last_played))
+                                        };
+                                        ui.label(egui::RichText::new(when).size(12.0).color(brand::MUTED));
+                                    });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if shown.len() > 1
+                                            && ui
+                                                .small_button("Remove")
+                                                .on_hover_text("Removes it from this computer only; its saves stay")
+                                                .clicked()
+                                        {
+                                            ops.push(Op::Hide(p.id));
+                                        }
+                                        if ui.small_button("Rename").clicked() {
+                                            start_edit = Some((p.id, p.name.clone()));
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+                ui.add_space(4.0);
+                if shown.len() < swrc_profiles::MAX && ui.add(Self::big("Add a profile", brand::TEAL)).clicked() {
+                    ops.push(Op::Add);
+                }
+                let removed: Vec<&swrc_profiles::Profile> = store.profiles.iter().filter(|p| p.hidden).collect();
+                if !removed.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("Removed from this computer").size(12.0).color(brand::MUTED));
+                    for p in removed {
+                        ui.horizontal(|ui| {
+                            profile_dot(ui, p.colour, 5.0);
+                            ui.label(egui::RichText::new(&p.name).size(12.0).color(brand::MUTED));
+                            if shown.len() < swrc_profiles::MAX && ui.small_button("Bring back").clicked() {
+                                ops.push(Op::Show(p.id, p.name.clone()));
+                            }
+                        });
+                    }
+                }
+            });
+        if stop_edit {
+            self.profile_edit = None;
+        } else if let Some(e) = start_edit {
+            self.profile_edit = Some(e);
+        } else if let Some(e) = &mut self.profile_edit {
+            e.1 = edit_text;
+        }
+        if !ops.is_empty() {
+            // On the file as it is now (a sync may have changed it).
+            let mut s = swrc_profiles::Store::load_default();
+            for op in ops {
+                match op {
+                    Op::Colour(id, c) => s.set_colour(&id, c),
+                    Op::Rename(id, name) => s.rename(&id, &name),
+                    Op::Hide(id) => s.hide(&id),
+                    Op::Show(id, name) => {
+                        s.add_with_id(id, &name);
+                    }
+                    Op::Add => {
+                        let id = s.add();
+                        self.profile_edit = s.get(&id).map(|p| (id, p.name.clone()));
+                    }
+                }
+            }
+            if let Some(p) = swrc_profiles::store_path() {
+                let _ = s.save(&p);
+            }
+            self.profiles = s;
+        }
+        if !open {
+            self.profiles_open = false;
+            self.profile_edit = None;
+        }
+    }
+
     /// Link another computer: show a code here, or type the other's code.
     fn link_window(&mut self, ctx: &egui::Context) {
         if !self.link_open {
@@ -2193,7 +2375,9 @@ impl SwrcApp {
         let mut shortcut = None;
         let mut setup = None;
         let mut explain = None;
-        for g in self.games.clone() {
+        // One entry per game: its newest version plays on a click, older
+        // ones are in the right-click menu.
+        for (g, older) in games::by_title(&self.games) {
             let folder = PathBuf::from(&g);
             let ready = games::is_prepared(&folder);
             let tex = self.icon_for(ui.ctx(), &folder, ready);
@@ -2237,9 +2421,22 @@ impl SwrcApp {
                 explain = Some(folder.clone());
             }
             card.context_menu(|ui| {
-                if ui.add_enabled(ready, egui::Button::new("Play")).clicked() {
+                if ui
+                    .add_enabled(ready, egui::Button::new(format!("Play (version {})", games::version_name(&folder))))
+                    .clicked()
+                {
                     play = Some(folder.clone());
                     ui.close();
+                }
+                for o in &older {
+                    let o = PathBuf::from(o);
+                    if ui
+                        .add_enabled(games::is_prepared(&o), egui::Button::new(format!("Play version {}", games::version_name(&o))))
+                        .clicked()
+                    {
+                        play = Some(o.clone());
+                        ui.close();
+                    }
                 }
                 if ui.button("Saves…").clicked() {
                     saves = Some(folder.clone());
@@ -2688,7 +2885,7 @@ impl SwrcApp {
             ui.label(egui::RichText::new("⚓").size(40.0).color(brand::TEAL));
             ui.vertical(|ui| {
                 ui.label(egui::RichText::new("HOMEPORT").size(30.0).strong().color(brand::TEXT));
-                ui.label(egui::RichText::new("Bring your games home to PC.").size(15.0).color(brand::SAND));
+                ui.label(egui::RichText::new("At home on PC. On the go on Steam Deck.").size(15.0).color(brand::SAND));
             });
         });
         ui.add_space(4.0);
@@ -2737,13 +2934,17 @@ impl eframe::App for SwrcApp {
                 // Save sync, always in view at the bottom of the list.
                 egui::TopBottomPanel::bottom("sync_box")
                     .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 8)))
-                    .show_inside(ui, |ui| self.sync_box(ui));
+                    .show_inside(ui, |ui| {
+                        self.profiles_box(ui);
+                        self.sync_box(ui);
+                    });
                 egui::ScrollArea::vertical()
                     .id_salt("library")
                     .auto_shrink([false, false])
                     .show(ui, |ui| self.library(ui));
             });
         self.link_window(context);
+        self.profiles_window(context);
         self.delete_build_window(context);
         self.properties_window(context);
         self.report_window(context);
@@ -3334,6 +3535,14 @@ fn emulator_game_dirs_in(roaming: &Path, dirs: &mut Vec<PathBuf>) {
     }
 }
 
+/// A profile's colour as a dot (clickable).
+fn profile_dot(ui: &mut egui::Ui, colour: u32, radius: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(radius * 2.0 + 2.0, radius * 2.0 + 2.0), egui::Sense::click());
+    let c = egui::Color32::from_rgb((colour >> 16) as u8, (colour >> 8) as u8, colour as u8);
+    ui.painter().circle_filled(rect.center(), radius, c);
+    resp
+}
+
 /// Homeport's settings file (%APPDATA%\\swrc\\homeport.json, or
 /// ~/.config/swrc/homeport.json).
 fn settings_path() -> Option<PathBuf> {
@@ -3784,7 +3993,13 @@ fn main() -> eframe::Result {
         let name = args.iter().position(|a| a == "--name").and_then(|i| args.get(i + 1)).cloned();
         let mut app = SwrcApp::default();
         app.load_settings();
-        let folder = PathBuf::from(app.output.trim());
+        // --folder <game folder>: that game; else the last one prepared.
+        let folder = args
+            .iter()
+            .position(|a| a == "--folder")
+            .and_then(|i| args.get(i + 1))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(app.output.trim()));
         match app.add_to_steam_text(&folder, name) {
             Ok(m) => println!("{m}"),
             Err(e) => {
@@ -3794,6 +4009,8 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    // Profiles: made from the players of earlier versions the first time.
+    let profiles = swrc_profiles::Store::load_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Homeport")
@@ -3805,10 +4022,11 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Homeport",
         options,
-        Box::new(|context| {
+        Box::new(move |context| {
             context.egui_ctx.set_visuals(homeport_visuals());
             let mut app = SwrcApp::default();
             app.load_settings();
+            app.profiles = profiles;
             // First run: where games go, as Steam asks.
             if !app.library_chosen {
                 app.open_library_pick(PickFor::Library);

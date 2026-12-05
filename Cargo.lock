@@ -3517,6 +3517,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "swrc-formats",
+ "swrc-profiles",
  "swrc-recomp",
  "swrc-runtime",
  "xts-mode",
@@ -3546,6 +3547,14 @@ dependencies = [
  "rfd",
  "serde_json",
  "sha2",
+ "swrc-profiles",
+]
+
+[[package]]
+name = "swrc-profiles"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

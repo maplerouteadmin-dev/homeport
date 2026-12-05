@@ -12,6 +12,7 @@ serde_json.workspace = true
 # Save pictures in Choose a save.
 png = "0.18"
 swrc-formats = { path = "../swrc-formats" }
+swrc-profiles = { path = "../swrc-profiles" }
 swrc-recomp = { path = "../swrc-recomp" }
 swrc-runtime = { path = "../swrc-runtime" }
 

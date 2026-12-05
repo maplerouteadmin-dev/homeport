@@ -7,7 +7,11 @@ use std::process::Command;
 
 /// The games Homeport supports (title id, name): always in the list, grey
 /// until they're set up here.
-pub const SUPPORTED: &[(&str, &str)] = &[("01008db008c2c000", "Pokémon Shield"), ("01006f8002326000", "Animal Crossing: New Horizons")];
+pub const SUPPORTED: &[(&str, &str)] = &[
+    ("01008db008c2c000", "Pokémon Shield"),
+    ("01006f8002326000", "Animal Crossing: New Horizons"),
+    ("01006bb00c6f0000", "The Legend of Zelda: Link's Awakening"),
+];
 
 /// What has been tested for a game beyond its base game: the update (its
 /// version number and the version players see) and DLC played with it.
@@ -27,7 +31,16 @@ pub const TESTED: &[Tested] = &[
     },
     Tested {
         title_id: 0x01006f8002326000,
-        update: None,
+        update: Some((2228224, "3.0.3")),
+        dlc: &[
+            (0x01006f80023273e8, "Happy Home Paradise"),
+            (0x01006f800232712d, "Nintendo Switch Online items"),
+            (0x01006f800232712c, "Special Order Ticket"),
+        ],
+    },
+    Tested {
+        title_id: 0x01006bb00c6f0000,
+        update: Some((131072, "1.1.0")),
         dlc: &[],
     },
 ];
@@ -171,6 +184,9 @@ pub struct Slot {
     pub synced: u64,
     /// When the game last saved into it (recorded by the game window).
     pub saved_at: u64,
+    /// The profiles that have played it (their ids, 32 hex digits; see
+    /// swrc_profiles). None recorded: a save from before profiles.
+    pub players: Vec<String>,
 }
 
 /// A new save's shared id: 16 hex digits from the time, the process and
@@ -187,6 +203,55 @@ pub fn new_uid() -> String {
     std::process::id().hash(&mut h);
     N.fetch_add(1, std::sync::atomic::Ordering::Relaxed).hash(&mut h);
     format!("{:016x}", h.finish())
+}
+
+/// The update version a game folder was prepared with (meta.json; 0: the
+/// game as released).
+pub fn update_version(folder: &Path) -> u32 {
+    std::fs::read_to_string(folder.join("meta.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("version")?.as_u64())
+        .unwrap_or(0) as u32
+}
+
+/// A version's name as players know it: "1.0" for the game as released,
+/// the known update's number ("3.0.3"), else "update <n>".
+pub fn version_name(folder: &Path) -> String {
+    let v = update_version(folder);
+    if v == 0 {
+        return "1.0".to_string();
+    }
+    let tid = title_id(folder).and_then(|t| u64::from_str_radix(&t, 16).ok()).unwrap_or(0);
+    TESTED
+        .iter()
+        .find(|t| t.title_id == tid)
+        .and_then(|t| t.update)
+        .filter(|(n, _)| *n == v)
+        .map(|(_, name)| name.to_string())
+        .unwrap_or_else(|| format!("update {}", v >> 16))
+}
+
+/// The library's game folders as one entry per game: folders of the same
+/// title (a game prepared again with an update, the old one kept) share an
+/// entry led by the newest version; the others are listed after it, newest
+/// first. Folders whose title can't be read stand alone.
+pub fn by_title(games: &[String]) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    for g in games {
+        let tid = title_id(Path::new(g));
+        match out.iter_mut().find(|(t, _)| t.is_some() && *t == tid) {
+            Some((_, list)) => list.push(g.clone()),
+            None => out.push((tid, vec![g.clone()])),
+        }
+    }
+    out.into_iter()
+        .map(|(_, mut list)| {
+            list.sort_by_key(|g| std::cmp::Reverse(update_version(Path::new(g))));
+            let first = list.remove(0);
+            (first, list)
+        })
+        .collect()
 }
 
 /// The game's title id (from meta.json, written when it was prepared).
@@ -251,6 +316,7 @@ impl Slots {
                     device: text("device"),
                     synced: num("synced"),
                     saved_at: num("saved_at"),
+                    players: swrc_profiles::parse_players(s.get("players").unwrap_or(&serde_json::Value::Null)),
                 };
                 // Only plain relative folders inside the game's folder.
                 if !slot.id.is_empty() && !slot.dir.is_empty() && !slot.dir.contains("..") && !Path::new(&slot.dir).is_absolute() {
@@ -276,6 +342,7 @@ impl Slots {
                 device: String::new(),
                 synced: 0,
                 saved_at: 0,
+                players: Vec::new(),
             });
         }
         if !slots.iter().any(|s| s.id == current) {
@@ -295,7 +362,15 @@ impl Slots {
         let list: Vec<serde_json::Value> = self
             .slots
             .iter()
-            .map(|s| serde_json::json!({ "id": s.id, "name": s.name, "dir": s.dir, "created": s.created, "last_played": s.last_played, "play_secs": s.play_secs, "uid": s.uid, "device": s.device, "synced": s.synced, "saved_at": s.saved_at }))
+            .map(|s| {
+                let mut v = serde_json::json!({ "id": s.id, "name": s.name, "dir": s.dir, "created": s.created, "last_played": s.last_played, "play_secs": s.play_secs, "uid": s.uid, "device": s.device, "synced": s.synced, "saved_at": s.saved_at });
+                // Left out when none are recorded (the first run with
+                // profiles fills it in from the save's users.json).
+                if !s.players.is_empty() {
+                    v["players"] = s.players.clone().into();
+                }
+                v
+            })
             .collect();
         let _ = std::fs::write(
             folder.join(Self::NAME),
@@ -346,6 +421,7 @@ impl Slots {
             device: String::new(),
             synced: 0,
             saved_at: 0,
+            players: Vec::new(),
         });
         id
     }
@@ -479,20 +555,38 @@ pub fn has_fonts(dir: &Path) -> bool {
 /// once): for the game window, the taskbar and shortcuts.
 pub fn game_ico(folder: &Path) -> Option<PathBuf> {
     let ico = folder.join("control").join("icon.ico");
-    if ico.is_file() {
+    // One made earlier with a single 256x256 image: Windows could not
+    // always scale it down for the taskbar and title bar (a blank icon).
+    let current = std::fs::read(&ico).ok().is_some_and(|b| b.len() > 6 && u16::from_le_bytes([b[4], b[5]]) > 1);
+    if current {
         return Some(ico);
     }
     let jpeg = crate::steam::icon_jpeg(folder)?;
     let img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).ok()?;
-    let mut png = Vec::new();
-    img.resize_exact(256, 256, image::imageops::FilterType::Lanczos3)
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .ok()?;
-    // An ICO holding one 256x256 PNG (Windows Vista and later).
-    let mut b = vec![0u8, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 32, 0];
-    b.extend_from_slice(&(png.len() as u32).to_le_bytes());
-    b.extend_from_slice(&22u32.to_le_bytes());
-    b.extend_from_slice(&png);
+    // An ICO holding PNGs at the sizes Windows asks for (title bar, taskbar,
+    // Explorer, large views).
+    const SIZES: [u32; 4] = [16, 32, 48, 256];
+    let mut images = Vec::new();
+    for size in SIZES {
+        let mut png = Vec::new();
+        img.resize_exact(size, size, image::imageops::FilterType::Lanczos3)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .ok()?;
+        images.push((size, png));
+    }
+    let mut b = vec![0u8, 0, 1, 0];
+    b.extend_from_slice(&(images.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * images.len() as u32;
+    for (size, png) in &images {
+        let d = if *size >= 256 { 0 } else { *size as u8 };
+        b.extend_from_slice(&[d, d, 0, 0, 1, 0, 32, 0]);
+        b.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        b.extend_from_slice(&offset.to_le_bytes());
+        offset += png.len() as u32;
+    }
+    for (_, png) in &images {
+        b.extend_from_slice(png);
+    }
     std::fs::write(&ico, b).ok()?;
     Some(ico)
 }

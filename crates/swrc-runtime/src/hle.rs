@@ -59,7 +59,7 @@ impl Call<'_> {
     pub fn fatal(&mut self, msg: String) {
         self.k.log_line(format!("[swrc] fatal: {msg}"));
         self.k.fatal = Some(msg);
-        self.k.exiting = true;
+        self.k.set_exiting();
         self.cpu.halt = halt::FATAL;
     }
     /// Reads a NUL-terminated string from guest memory.
@@ -305,12 +305,18 @@ impl Hle {
         crate::nvn::install(&mut h);
         crate::movie::install(&mut h);
         crate::fontpatch::install(&mut h);
+        crate::la_jobs::install(&mut h);
         h
     }
 
     /// The replaced functions of the loaded program (address -> name).
     pub fn set_symbols(&mut self, symbols: HashMap<u64, String>) {
         self.symbols = symbols;
+    }
+
+    /// The address `swrc_hle.json` lists under `name` (hook data addresses).
+    pub fn hle_address(&self, name: &str) -> Option<u64> {
+        self.symbols.iter().find(|(_, n)| *n == name).map(|(a, _)| *a)
     }
 
     /// Parses `swrc_hle.json` ({"0x...": "name"}).

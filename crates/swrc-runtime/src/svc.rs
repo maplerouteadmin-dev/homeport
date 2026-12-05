@@ -135,7 +135,7 @@ pub fn dispatch(k: &mut Kernel, cpu: &mut Cpu, imm: u32) {
             if k.exit_code.is_none() {
                 k.exit_code = Some(0);
             }
-            k.exiting = true;
+            k.set_exiting();
             cpu.halt = halt::EXIT_PROCESS;
         }
         // ExitThread: unwind this thread's guest code.
@@ -203,6 +203,9 @@ pub fn dispatch(k: &mut Kernel, cpu: &mut Cpu, imm: u32) {
                     };
                     if res.is_ok() {
                         shm.mapped_at = Some(x[1]);
+                        if crate::env_flag!("SWRC_HIDLOG") {
+                            eprintln!("[shm] shared memory {:#x} mapped at {:#x} ({:#x} bytes)", x[0], x[1], x[2]);
+                        }
                         let n = shm.init.len().min(shm.size as usize);
                         let _ = k.mem.write(x[1], &shm.init[..n]);
                     }
@@ -438,6 +441,7 @@ pub fn send_sync_request(k: &mut Kernel, handle: u32, msg_addr: u64, size: u64) 
         String::new()
     };
     let mut resp_domain = is_domain && !tipc;
+    let mut blocking = None;
     let resp: Option<Response> = match req.ty {
         ty::CLOSE | 15 => None,
         ty::CONTROL | ty::CONTROL_WITH_CONTEXT => {
@@ -446,8 +450,14 @@ pub fn send_sync_request(k: &mut Kernel, handle: u32, msg_addr: u64, size: u64) 
         }
         _ => match &mut session {
             Session::Single(s) => {
-                let reply = call_service(k, s.as_mut(), &req);
-                Some(finish_reply(k, reply, None))
+                let mut reply = call_service(k, s.as_mut(), &req);
+                match reply.blocking.take() {
+                    Some(b) => {
+                        blocking = Some(b);
+                        None
+                    }
+                    None => Some(finish_reply(k, reply, None)),
+                }
             }
             Session::Domain(d) => {
                 let mut d = d.lock().unwrap_or_else(|e| e.into_inner());
@@ -456,9 +466,15 @@ pub fn send_sync_request(k: &mut Kernel, handle: u32, msg_addr: u64, size: u64) 
                     d.objects.remove(&dh.object_id);
                     Some(Response::default())
                 } else if let Some(mut obj) = d.objects.remove(&dh.object_id) {
-                    let reply = call_service(k, obj.as_mut(), &req);
+                    let mut reply = call_service(k, obj.as_mut(), &req);
                     d.objects.insert(dh.object_id, obj);
-                    Some(finish_reply(k, reply, Some(&mut d)))
+                    match reply.blocking.take() {
+                        Some(b) => {
+                            blocking = Some(b);
+                            None
+                        }
+                        None => Some(finish_reply(k, reply, Some(&mut d))),
+                    }
                 } else {
                     Some(Response {
                         result: result::SF_TARGET_NOT_FOUND,
@@ -474,6 +490,120 @@ pub fn send_sync_request(k: &mut Kernel, handle: u32, msg_addr: u64, size: u64) 
         }
     }
     k.put_back(handle, Object::Session(session));
+    if let Some(blocking) = blocking {
+        // The session is back in the table first: other threads may use it
+        // while this one waits.
+        k.pending_ipc = Some(PendingIpc {
+            handle,
+            msg_addr,
+            len,
+            msg,
+            req,
+            resp_domain,
+            tipc,
+            trace_name,
+            blocking,
+        });
+        return 0;
+    }
+    write_back(k, msg_addr, len, msg, &req, resp, resp_domain, tipc, &trace_name)
+}
+
+/// A service call that waits outside the kernel lock: everything needed to
+/// answer it afterwards ([`complete_blocking`]).
+pub struct PendingIpc {
+    handle: u32,
+    msg_addr: u64,
+    len: usize,
+    msg: Vec<u8>,
+    req: Request,
+    resp_domain: bool,
+    tipc: bool,
+    trace_name: String,
+    blocking: crate::services::Blocking,
+}
+
+/// Runs a parked service call's wait with the kernel lock and the emulated
+/// core released, then its finish with the lock held, and writes the reply
+/// to the caller's message buffer. Returns the SVC result.
+pub fn complete_blocking(g: &mut parking_lot::MutexGuard<'_, Kernel>, p: PendingIpc) -> u32 {
+    let PendingIpc {
+        handle,
+        msg_addr,
+        len,
+        msg,
+        req,
+        resp_domain,
+        tipc,
+        trace_name,
+        blocking,
+    } = p;
+    let exit = g.exit_flag.clone();
+    let wait = blocking.wait;
+    crate::sched::release();
+    let waited = parking_lot::MutexGuard::unlocked(g, || {
+        let v = wait(&exit);
+        crate::sched::acquire(false);
+        v
+    });
+    let k: &mut Kernel = g;
+    let log_before = k.log.len();
+    let transfer_memory = Vec::new();
+    let mut ctx = Ctx {
+        mem: &mut k.mem,
+        registry: &k.registry,
+        log: &mut k.log,
+        lenient: k.lenient,
+        hos_version: k.hos_version,
+        trace: k.trace_ipc || crate::input::live_trace(),
+        trace_gpu: k.trace_gpu,
+        program_id: k.program_id,
+        fatal: None,
+        transfer_memory,
+    };
+    let mut reply = (blocking.finish)(&mut ctx, waited, &req);
+    if let Some(msg) = ctx.fatal {
+        k.log_line(format!("[swrc] fatal: {msg}"));
+        k.fatal = Some(msg);
+    }
+    if reply.blocking.take().is_some() {
+        k.log_line(format!("[swrc] {trace_name}: cmd {} asked to wait twice", req.cmd));
+    }
+    // A domain session's new objects go into its domain, as for any reply;
+    // the session may have been closed while this thread waited.
+    let resp = match k.take(handle) {
+        Some(Object::Session(Session::Domain(d))) => {
+            let resp = finish_reply(k, reply, Some(&mut d.lock().unwrap_or_else(|e| e.into_inner())));
+            k.put_back(handle, Object::Session(Session::Domain(d)));
+            resp
+        }
+        Some(other) => {
+            k.put_back(handle, other);
+            finish_reply(k, reply, None)
+        }
+        None => finish_reply(k, reply, None),
+    };
+    if k.echo {
+        for l in &k.log[log_before..] {
+            eprintln!("{l}");
+        }
+    }
+    write_back(k, msg_addr, len, msg, &req, Some(resp), resp_domain, tipc, &trace_name)
+}
+
+/// Traces a reply and writes it to the caller's message buffer.
+#[allow(clippy::too_many_arguments)]
+fn write_back(
+    k: &mut Kernel,
+    msg_addr: u64,
+    len: usize,
+    mut msg: Vec<u8>,
+    req: &Request,
+    resp: Option<Response>,
+    resp_domain: bool,
+    tipc: bool,
+    trace_name: &str,
+) -> u32 {
     if k.trace_ipc || crate::input::live_trace() {
         let what = match req.ty {
             ty::CLOSE | 15 => "close".to_string(),

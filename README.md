@@ -1,12 +1,12 @@
 # ⚓ Homeport
 
-**Bring your games home to PC.**
+**At home on PC. On the go on Steam Deck.**
 
 Homeport turns a game you dumped from your own Nintendo Switch into a native
 PC program. It isn't an emulator: the game's code is translated once into
 real PC code. It then runs like any other PC game, with higher resolutions,
 your own controller and settings, and steady frame pacing, on Windows and
-on a Steam Deck.
+on a Steam Deck. Link the two and your saves follow you between them.
 
 > Homeport contains no keys, firmware or game data, and it never downloads
 > any. Use only files dumped from your own console and your own cartridges
@@ -52,6 +52,11 @@ When it's done, the game lights up on the left: click it to play, or press
 
 ## Playing
 
+- **Who's playing?** Each player has a profile (name and colour), the same
+  in every game and on your linked computers (edit them under **Profiles**
+  in Homeport). When there are several, or in a game several people play
+  on one console (Animal Crossing), the game starts by asking who's
+  playing, with **Add a profile**; then it shows that profile's saves.
 - **Choose a save.** Every start shows your saves: a picture of where you
   were, when the game last saved, when and where it was last played, play
   time. Continue one, or start a **New save**. (Rename, copy or remove
@@ -98,7 +103,8 @@ list is kept up to date as games are tried.
 | Game | Title ID | Version | Status | Notes |
 |---|---|---|---|---|
 | Pokémon Shield | `01008DB008C2C000` | 1.0.0 (base) | ✅ Playable | Steady 30 fps on Windows and a Steam Deck; tested through Postwick, the Slumbering Weald, wild and trainer battles, menus, saving; a two-hour soak test passes. Resolution up to 6K. |
-| Animal Crossing: New Horizons | `01006F8002326000` | 1.0.0 (base) | ✅ Playable | Steady 30 fps on Windows and a Steam Deck (handheld, 1x resolution); tested from the opening and the character creator through the first day on the island: the tent, Resident Services, the phone, the campfire, saving. |
+| Animal Crossing: New Horizons | `01006F8002326000` | 1.0.0 (base), 3.0.3 | ✅ Playable | Steady 30 fps on Windows and a Steam Deck (handheld, 1x resolution); tested from the opening and the character creator through the first day on the island: the tent, Resident Services, the phone, the campfire, saving. With the 3.0.3 update: the opening, the island and its sound. |
+| The Legend of Zelda: Link's Awakening | `01006BB00C6F0000` | 1.1.0 (and the base game) | 🟡 In progress | Runs at 60 fps on Windows and a Steam Deck; the opening movie, the title (press L+R), file select, name entry and Marin's house. The long-session crash has LAS Recomp's fix (a 40,000-frame run passes); longer runs and the rest of the island are still being tested. |
 | Pokémon Sword | `0100ABF008968000` | 1.0.0 (base) | ❔ Untested | The same engine and code as Shield, so expected to behave the same. |
 
 ✅ Playable: through what was tested without crashes or blocking glitches.
@@ -148,3 +154,7 @@ pipeline), [docs/process.md](docs/process.md) (bringing up a new game),
 [docs/debugging.md](docs/debugging.md) (every diagnostic switch),
 [docs/worklog.md](docs/worklog.md) and [docs/roadmap.md](docs/roadmap.md).
 Homeport is MIT licensed ([LICENSE](LICENSE)).
+
+Thanks to [LAS Recomp](https://github.com/peiikai/LASRecomp) (MIT), whose
+work on Link's Awakening's frame jobs is ported in `la_jobs.rs`, and to
+Ryujinx (MIT), whose audio renderer layouts the audio code follows.

@@ -152,6 +152,18 @@ struct Run {
     /// Do not echo guest debug output and runtime diagnostics
     #[arg(long)]
     quiet: bool,
+    /// Local wireless play over the LAN (the game's "local play"; ldn_mitm's
+    /// protocol, UDP and TCP port 11452). Same as SWRC_LDN=1
+    #[arg(long)]
+    local_play: bool,
+    /// This machine's address for local play, and what its sockets bind to
+    /// (two copies on one PC: 127.0.0.1 and 127.0.0.2). Same as SWRC_LDN_IP
+    #[arg(long, value_name = "A.B.C.D")]
+    ldn_ip: Option<String>,
+    /// A friend's address to search besides the broadcast (a VPN without
+    /// broadcasts; repeatable). Same as SWRC_LDN_PEERS
+    #[arg(long, value_name = "A.B.C.D[:PORT]")]
+    ldn_peer: Vec<String>,
     /// Arguments passed to the program (after `--`)
     #[arg(last = true)]
     args: Vec<String>,
@@ -986,82 +998,180 @@ fn build(b: &Build) -> Result<()> {
     Ok(())
 }
 
-/// Choose a save, in the game window: the game folder's saves.json (as
-/// Homeport writes it) with each save's picture. Records the choice (and a
-/// new save) there; returns the save folder and where the exit picture goes.
-fn choose_save(game: &Path, title: &str) -> Result<(PathBuf, PathBuf)> {
+/// Choose a save for `who`, in the game window: the game folder's
+/// saves.json (as Homeport writes it) with each save's picture. Shown are
+/// the saves this profile plays, and those nobody (still shown) is
+/// recorded on (from before profiles, or whose players were deleted). In
+/// games several people play on one console (`multi`: Animal Crossing's
+/// island) "Move in to another island" lists the others', so a profile can
+/// move in. Y renames a save, X deletes one (its files move to
+/// save_backups/), B goes back to Who's playing? (None). Records the choice
+/// (the profile as one of the save's players, and a new save) there;
+/// returns the save folder and where the exit picture goes.
+fn choose_save(game: &Path, title: &str, who: &swrc_profiles::Uid, multi: bool, profiles: &swrc_profiles::Store) -> Result<Option<(PathBuf, PathBuf)>> {
     let path = game.join("saves.json");
-    let mut v: serde_json::Value = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| {
-        serde_json::json!({ "current": "1", "slots": [{ "id": "1", "name": "Main save", "dir": "save", "created": 0, "last_played": 0, "play_secs": 0, "uid": "", "device": "" }] })
-    });
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let text = |s: &serde_json::Value, k: &str| s.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
     let num = |s: &serde_json::Value, k: &str| s.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-    let current = text(&v, "current");
-    let slots: Vec<serde_json::Value> = v.get("slots").and_then(|s| s.as_array()).cloned().unwrap_or_default();
-    let mut cards = Vec::new();
-    let mut order: Vec<&serde_json::Value> = slots.iter().collect();
-    order.sort_by_key(|s| std::cmp::Reverse(num(s, "last_played")));
-    for s in order {
-        let id = text(s, "id");
-        let played = num(s, "last_played");
-        let saved = num(s, "saved_at");
-        let mut lines = Vec::new();
-        if saved > 0 {
-            lines.push(format!("Saved in game: {}", swrc_runtime::saveinfo::date_text(saved)));
-        }
-        if played == 0 {
-            lines.push("Not played yet".to_owned());
-        } else {
-            let on = text(s, "device");
-            let when = swrc_runtime::saveinfo::date_text(played);
-            lines.push(if on.is_empty() {
-                format!("Last played: {when}")
-            } else {
-                format!("Last played: {when}, on {on}")
-            });
-            let secs = num(s, "play_secs");
-            if secs >= 60 {
-                lines.push(format!("Play time: {} h {} min", secs / 3600, secs % 3600 / 60));
+    let load = || -> serde_json::Value {
+        fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| {
+            serde_json::json!({ "current": "1", "slots": [{ "id": "1", "name": "Main save", "dir": "save", "created": 0, "last_played": 0, "play_secs": 0, "uid": "", "device": "" }] })
+        })
+    };
+    let who_name = profiles.get(who).map(|p| p.name.clone()).unwrap_or_default();
+    let kind = if multi { "Island" } else { "Save" };
+    // The list being shown: this profile's, or (moving in) the others'.
+    let mut moving_in = false;
+    let mut note = String::new();
+    let (mut v, chosen) = loop {
+        let v = load();
+        let current = text(&v, "current");
+        let slots: Vec<serde_json::Value> = v.get("slots").and_then(|s| s.as_array()).cloned().unwrap_or_default();
+        let (mine, others) = slots_for(&slots, who, profiles);
+        let order = if moving_in { &others } else { &mine };
+        let mut cards = Vec::new();
+        for s in order {
+            let id = text(s, "id");
+            let played = num(s, "last_played");
+            let saved = num(s, "saved_at");
+            let mut lines = Vec::new();
+            let players: Vec<String> = swrc_profiles::slot_players(s)
+                .iter()
+                .filter_map(|p| profiles.get(p).filter(|p| !p.hidden).map(|p| p.name.clone()))
+                .collect();
+            if !players.is_empty() {
+                lines.push(if moving_in {
+                    format!("Lives here: {}", players.join(", "))
+                } else {
+                    format!("Players: {}", players.join(", "))
+                });
             }
+            if saved > 0 {
+                lines.push(format!("Saved in game: {}", swrc_runtime::saveinfo::date_text(saved)));
+            }
+            if played == 0 {
+                lines.push("Not played yet".to_owned());
+            } else {
+                let on = text(s, "device");
+                let when = swrc_runtime::saveinfo::date_text(played);
+                lines.push(if on.is_empty() {
+                    format!("Last played: {when}")
+                } else {
+                    format!("Last played: {when}, on {on}")
+                });
+                let secs = num(s, "play_secs");
+                if secs >= 60 {
+                    lines.push(format!("Play time: {} h {} min", secs / 3600, secs % 3600 / 60));
+                }
+            }
+            // Its picture: where the game last saved, else where it was left.
+            let thumbs = game.join("save_thumbs");
+            let thumb = read_bmp_rgb(&thumbs.join(format!("{id}_saved.bmp"))).or_else(|| read_png_rgb(&thumbs.join(format!("{id}.png"))));
+            cards.push(swrc_runtime::savepicker::Card {
+                id: id.clone(),
+                name: text(s, "name"),
+                lines,
+                thumb,
+                last: id == current,
+            });
         }
-        // Its picture: where the game last saved, else where it was left.
-        let thumbs = game.join("save_thumbs");
-        let thumb = read_bmp_rgb(&thumbs.join(format!("{id}_saved.bmp"))).or_else(|| read_png_rgb(&thumbs.join(format!("{id}.png"))));
-        cards.push(swrc_runtime::savepicker::Card {
-            id: id.clone(),
-            name: text(s, "name"),
-            lines,
-            thumb,
-            last: id == current,
-        });
-    }
-    let chosen = match swrc_runtime::savepicker::ask(title, cards) {
-        swrc_runtime::savepicker::Choice::Save(id) => id,
-        swrc_runtime::savepicker::Choice::New => {
-            let id = (1..)
-                .map(|n: u32| n.to_string())
-                .find(|id| !slots.iter().any(|s| text(s, "id") == *id))
-                .unwrap();
-            let uid: String = {
-                use std::hash::{BuildHasher, Hasher};
-                let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-                h.write_u64(now);
-                format!("{:016x}", h.finish())
-            };
-            let n = slots.len() + 1;
-            let dir = format!("saves/{id}");
-            fs::create_dir_all(game.join(&dir))?;
-            let mut all = slots.clone();
-            all.push(serde_json::json!({ "id": id, "name": format!("Save {n}"), "dir": dir, "created": now, "last_played": 0, "play_secs": 0, "uid": uid, "device": "" }));
-            v["slots"] = all.into();
-            id
+        // Selected first: the save played last here if it's in the list,
+        // else this profile's latest.
+        if !cards.iter().any(|c| c.last)
+            && let Some(c) = cards.first_mut()
+        {
+            c.last = true;
+        }
+        let what = if multi { "an island" } else { "a save" };
+        let opts = if moving_in {
+            swrc_runtime::savepicker::Options {
+                heading: format!("{who_name}: move in to an island"),
+                new_label: "New island".into(),
+                new_line: "Start an island of your own instead".into(),
+                back: true,
+                ..Default::default()
+            }
+        } else {
+            swrc_runtime::savepicker::Options {
+                heading: if note.is_empty() {
+                    format!("{who_name}: choose {what}")
+                } else {
+                    note.clone()
+                },
+                new_label: format!("New {}", kind.to_lowercase()),
+                new_line: "Start the game from the beginning (your other saves stay)".into(),
+                extra: (multi && !others.is_empty())
+                    .then(|| ("Move in to another island".to_string(), "Live on an island another profile started".to_string())),
+                back: true,
+                rename: true,
+                delete: true,
+                delete_note: "Its files are kept in the game's save_backups folder.".into(),
+            }
+        };
+        note.clear();
+        use swrc_runtime::savepicker::Choice;
+        match swrc_runtime::savepicker::ask_opts(opts, title, cards) {
+            Choice::Save(id) => break (v, id),
+            Choice::Extra => moving_in = true,
+            Choice::Back if moving_in => moving_in = false,
+            Choice::Back => return Ok(None),
+            Choice::Rename(id) => {
+                let old = slots.iter().find(|s| text(s, "id") == id).map(|s| text(s, "name")).unwrap_or_default();
+                if let Some(name) = ask_name(&format!("Rename {old}"), &old, 32) {
+                    let name = swrc_profiles::clean_name(&name);
+                    let mut v = v;
+                    if !name.is_empty()
+                        && let Some(s) = v
+                            .get_mut("slots")
+                            .and_then(|s| s.as_array_mut())
+                            .and_then(|a| a.iter_mut().find(|s| s.get("id").and_then(|x| x.as_str()) == Some(id.as_str())))
+                    {
+                        s["name"] = name.into();
+                        fs::write(&path, v.to_string())?;
+                    }
+                }
+            }
+            Choice::Delete(id) => match remove_slot(game, &path, v, &id) {
+                Ok(name) => note = format!("Deleted {name}. {who_name}: choose {what}"),
+                Err(e) => note = e,
+            },
+            Choice::New => {
+                let mut v = v;
+                // Always a slot of its own: nothing else is overwritten.
+                let id = (1..)
+                    .map(|n: u32| n.to_string())
+                    .find(|id| !slots.iter().any(|s| text(s, "id") == *id) && !game.join("saves").join(id).exists())
+                    .unwrap();
+                let uid: String = {
+                    use std::hash::{BuildHasher, Hasher};
+                    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+                    h.write_u64(now);
+                    format!("{:016x}", h.finish())
+                };
+                let n = (slots.len() + 1..)
+                    .find(|n| !slots.iter().any(|s| text(s, "name") == format!("{kind} {n}")))
+                    .unwrap();
+                let dir = format!("saves/{id}");
+                fs::create_dir_all(game.join(&dir))?;
+                let mut all = slots.clone();
+                all.push(serde_json::json!({ "id": id, "name": format!("{kind} {n}"), "dir": dir, "created": now, "last_played": 0, "play_secs": 0, "uid": uid, "device": "", "players": [] }));
+                v["slots"] = all.into();
+                break (v, id);
+            }
         }
     };
     v["current"] = chosen.clone().into();
+    // The profile plays this save from now on.
+    if let Some(s) = v
+        .get_mut("slots")
+        .and_then(|s| s.as_array_mut())
+        .and_then(|a| a.iter_mut().find(|s| s.get("id").and_then(|x| x.as_str()) == Some(chosen.as_str())))
+    {
+        swrc_profiles::add_player(s, who);
+    }
     fs::write(&path, v.to_string())?;
     // In-game saves are recorded on this save (time and picture).
     swrc_runtime::saveinfo::set_slot(path.clone(), chosen.clone(), game.join("save_thumbs"));
@@ -1088,97 +1198,235 @@ fn choose_save(game: &Path, title: &str) -> Result<(PathBuf, PathBuf)> {
         .filter(|d| !d.is_empty() && !d.contains(".."))
         .unwrap_or_else(|| "save".into());
     let _ = fs::create_dir_all(game.join("save_thumbs"));
-    Ok((game.join(dir), game.join("save_thumbs").join(format!("{chosen}_exit.bmp"))))
+    Ok(Some((game.join(dir), game.join("save_thumbs").join(format!("{chosen}_exit.bmp")))))
 }
 
-/// The console's users for a save (users.json in its folder: their names
-/// and numbers, and who played last) and who plays now: asked in the window
-/// ("Who's playing?") when there are several or the game is played by
-/// several people on one console (`multi`), where Add a player makes a new
-/// one. SWRC_USERS=n makes sure there are n (tests); SWRC_USER=k plays as
-/// user k.
-fn choose_user(save_root: &Path, title: &str, ask: bool, multi: bool) -> Result<()> {
-    use swrc_runtime::services::sdk::{User, set_users, user_id};
-    let path = save_root.join("users.json");
-    let mut v: serde_json::Value = fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_else(|| serde_json::json!({ "current": 1, "users": [{ "n": 1, "name": "Player" }] }));
-    let mut list: Vec<(u64, String)> = v
-        .get("users")
-        .and_then(|u| u.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|u| Some((u.get("n")?.as_u64()?, u.get("name")?.as_str()?.to_owned())))
-                .filter(|(n, _)| (1..=99).contains(n))
-                .collect()
-        })
-        .unwrap_or_default();
-    if list.is_empty() {
-        list.push((1, "Player".into()));
+/// Deletes save `id` as Homeport's Choose a save does: its files move to
+/// save_backups/ (nothing is lost), it leaves saves.json, and its shared
+/// id is recorded as removed so sync doesn't bring it back here. A game
+/// keeps at least one save. Returns its name.
+fn remove_slot(game: &Path, path: &Path, mut v: serde_json::Value, id: &str) -> std::result::Result<String, String> {
+    let text = |s: &serde_json::Value, k: &str| s.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
+    let slots: Vec<serde_json::Value> = v.get("slots").and_then(|s| s.as_array()).cloned().unwrap_or_default();
+    if slots.len() <= 1 {
+        return Err("A game keeps at least one save.".into());
     }
-    let add = |list: &mut Vec<(u64, String)>| {
-        let n = (1..).find(|n| !list.iter().any(|(m, _)| m == n)).unwrap();
-        list.push((n, format!("Player {n}")));
-        n
+    let slot = slots.iter().find(|s| text(s, "id") == id).ok_or("No such save.")?;
+    let name = text(slot, "name");
+    let dir = text(slot, "dir");
+    let src = game.join(&dir);
+    if !dir.is_empty() && !dir.contains("..") && src.exists() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let safe: String = name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+        let to = game.join("save_backups").join(format!("removed_{safe}_{now}"));
+        fs::create_dir_all(game.join("save_backups")).map_err(|e| e.to_string())?;
+        fs::rename(&src, &to).map_err(|e| format!("Could not set the save aside: {e}"))?;
+    }
+    let _ = fs::remove_file(game.join("save_thumbs").join(format!("{id}.png")));
+    let uid = text(slot, "uid");
+    let mut removed: Vec<serde_json::Value> = v.get("removed").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    if !uid.is_empty() && !removed.iter().any(|r| r.as_str() == Some(uid.as_str())) {
+        removed.push(uid.into());
+    }
+    let left: Vec<serde_json::Value> = slots.into_iter().filter(|s| text(s, "id") != id).collect();
+    if text(&v, "current") == id {
+        v["current"] = text(&left[0], "id").into();
+    }
+    v["slots"] = left.into();
+    v["removed"] = removed.into();
+    fs::write(path, v.to_string()).map_err(|e| e.to_string())?;
+    Ok(name)
+}
+
+/// Asks for a name with the game window's keyboard (typed, or picked with
+/// a controller); None if cancelled or there is no window.
+fn ask_name(header: &str, initial: &str, max_len: usize) -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let prompt = swrc_runtime::swkbd::Prompt {
+        header: header.to_owned(),
+        guide: "Name".to_owned(),
+        initial: initial.to_owned(),
+        min_len: 1,
+        max_len,
+        ..Default::default()
     };
-    let want: usize = std::env::var("SWRC_USERS").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(8);
-    while list.len() < want {
-        add(&mut list);
+    match swrc_runtime::swkbd::ask(
+        prompt,
+        Box::new(move |t| {
+            let _ = tx.send(t);
+        }),
+    ) {
+        Ok(()) => rx.recv().ok().flatten().filter(|t| !t.trim().is_empty()),
+        Err(reply) => {
+            reply(None);
+            None
+        }
     }
-    let mut current = v.get("current").and_then(|c| c.as_u64()).unwrap_or(1);
+}
+
+/// The saves shown to profile `who`: its own and those no shown profile is
+/// recorded on (from before profiles, or whose players were deleted); then
+/// the others' (moving in, in `multi` games). Most recently played first.
+fn slots_for<'a>(
+    slots: &'a [serde_json::Value],
+    who: &swrc_profiles::Uid,
+    profiles: &swrc_profiles::Store,
+) -> (Vec<&'a serde_json::Value>, Vec<&'a serde_json::Value>) {
+    let played = |s: &serde_json::Value| s.get("last_played").and_then(|x| x.as_u64()).unwrap_or(0);
+    let shown = |s: &serde_json::Value| {
+        let players: Vec<swrc_profiles::Uid> = swrc_profiles::slot_players(s)
+            .into_iter()
+            .filter(|p| p == who || profiles.get(p).is_some_and(|p| !p.hidden))
+            .collect();
+        swrc_profiles::shown_to(&players, who)
+    };
+    let (mut mine, mut others): (Vec<&serde_json::Value>, Vec<&serde_json::Value>) = slots.iter().partition(|s| shown(s));
+    mine.sort_by_key(|s| std::cmp::Reverse(played(s)));
+    others.sort_by_key(|s| std::cmp::Reverse(played(s)));
+    (mine, others)
+}
+
+/// Who plays: one of Homeport's profiles (see swrc_profiles), asked in the
+/// window ("Who's playing?") when there are several, the game is played by
+/// several people on one console (`multi`), or the player came back from
+/// Choose a save (`ask` forced). Add a profile asks for the new one's
+/// name; Y renames a profile, X deletes one (hidden, so sync doesn't bring
+/// it back; its saves stay). SWRC_USERS=n makes sure there are n profiles
+/// (tests; the missing ones get the ids players had before profiles);
+/// SWRC_USER=k plays as the k-th.
+fn choose_profile(store: &mut swrc_profiles::Store, title: &str, ask: bool, multi: bool) -> swrc_profiles::Uid {
+    let want: usize = std::env::var("SWRC_USERS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    store.ensure_count(want);
+    store.ensure_one();
+    let ids = |store: &swrc_profiles::Store| store.visible().iter().map(|p| p.id).collect::<Vec<_>>();
+    let mut current = store.last.filter(|id| ids(store).contains(id)).unwrap_or(ids(store)[0]);
     if let Some(k) = std::env::var("SWRC_USER").ok().and_then(|v| v.parse::<usize>().ok()) {
-        current = list.get(k.saturating_sub(1)).map(|u| u.0).unwrap_or(current);
-    } else if ask && (list.len() > 1 || multi) {
-        // Each user gets a colour of their own on the card.
-        const COLOURS: [u32; 6] = [0x2f7fd8, 0xe0603a, 0x3aa65a, 0xb05ad0, 0xd8b030, 0x30b0b0];
+        current = ids(store).get(k.saturating_sub(1)).copied().unwrap_or(current);
+    } else if ask && (ids(store).len() > 1 || multi || ask_always()) {
         let mut heading = "Who's playing?".to_string();
-        // Add a player shows the list again with the new one chosen, so
-        // the player sees it was added and starts with it (or another).
+        let save = |store: &swrc_profiles::Store| {
+            if let Some(p) = swrc_profiles::store_path() {
+                let _ = store.save(&p);
+            }
+        };
         loop {
-            let cards = list
+            let cards = store
+                .visible()
                 .iter()
-                .enumerate()
-                .map(|(i, (n, name))| swrc_runtime::savepicker::Card {
-                    id: n.to_string(),
-                    name: name.clone(),
-                    lines: vec![format!("User {n} on this console")],
-                    thumb: Some((16, 9, vec![COLOURS[i % COLOURS.len()]; 16 * 9])),
-                    last: *n == current,
+                .map(|p| swrc_runtime::savepicker::Card {
+                    id: swrc_profiles::hex(&p.id),
+                    name: p.name.clone(),
+                    lines: vec![if p.last_played == 0 || p.last_game.is_empty() {
+                        "Not played yet".to_string()
+                    } else {
+                        format!("Last played {}: {}", p.last_game, swrc_runtime::saveinfo::date_text(p.last_played))
+                    }],
+                    thumb: Some((16, 9, vec![p.colour; 16 * 9])),
+                    last: p.id == current,
                 })
                 .collect();
-            match swrc_runtime::savepicker::ask_with(&heading, "Add a player", title, cards) {
-                swrc_runtime::savepicker::Choice::Save(id) => {
-                    current = id.parse().unwrap_or(1);
+            let opts = swrc_runtime::savepicker::Options {
+                heading: std::mem::replace(&mut heading, "Who's playing?".to_string()),
+                new_label: "Add a profile".into(),
+                new_line: "Someone new: their own name and saves".into(),
+                rename: true,
+                delete: true,
+                delete_note: "Their saves stay (shown to everyone once nobody else plays them).".into(),
+                ..Default::default()
+            };
+            use swrc_runtime::savepicker::Choice;
+            match swrc_runtime::savepicker::ask_opts(opts, title, cards) {
+                Choice::Save(id) => {
+                    current = swrc_profiles::parse(&id).unwrap_or(current);
                     break;
                 }
-                swrc_runtime::savepicker::Choice::New if list.len() < 8 => {
-                    current = add(&mut list);
-                    heading = format!("Added {}. Who's playing?", list.last().map(|u| u.1.as_str()).unwrap_or("a player"));
+                // Add a profile shows the list again with the new one
+                // chosen, so the player sees it was added and starts with
+                // it (or another).
+                Choice::New if ids(store).len() < swrc_profiles::MAX => {
+                    let default = store.next_name();
+                    if let Some(name) = ask_name("Name the new profile", &default, PROFILE_NAME_MAX) {
+                        current = store.add_named(&name);
+                        save(store);
+                        let name = store.get(&current).map(|p| p.name.clone()).unwrap_or_default();
+                        heading = format!("Added {name}. Who's playing?");
+                    }
                 }
-                swrc_runtime::savepicker::Choice::New => heading = "Who's playing? (8 players at most)".to_string(),
+                Choice::New => heading = format!("Who's playing? ({} profiles at most)", swrc_profiles::MAX),
+                Choice::Rename(id) => {
+                    if let Some(id) = swrc_profiles::parse(&id) {
+                        let old = store.get(&id).map(|p| p.name.clone()).unwrap_or_default();
+                        if let Some(name) = ask_name(&format!("Rename {old}"), &old, PROFILE_NAME_MAX) {
+                            store.rename(&id, &name);
+                            save(store);
+                        }
+                        current = id;
+                    }
+                }
+                Choice::Delete(id) => {
+                    if let Some(id) = swrc_profiles::parse(&id) {
+                        let name = store.get(&id).map(|p| p.name.clone()).unwrap_or_default();
+                        if ids(store).len() <= 1 {
+                            heading = "There must be one profile: add another before deleting this one.".into();
+                        } else {
+                            store.hide(&id);
+                            save(store);
+                            heading = format!("Deleted {name}. Who's playing?");
+                            if current == id {
+                                current = ids(store)[0];
+                            }
+                        }
+                    }
+                }
+                Choice::Back | Choice::Extra => {}
             }
         }
     }
-    let users: Vec<User> = list
-        .iter()
-        .map(|(n, name)| User {
-            uid: user_id(*n as usize),
-            name: name.clone(),
-        })
-        .collect();
-    let index = list.iter().position(|(n, _)| *n == current).unwrap_or(0);
-    println!("Playing as {} ({} of {} users)", list[index].1, index + 1, list.len());
-    set_users(users, index);
-    v["current"] = current.into();
-    v["users"] = list
-        .iter()
-        .map(|(n, name)| serde_json::json!({ "n": n, "name": name }))
-        .collect::<Vec<_>>()
-        .into();
-    let _ = fs::create_dir_all(save_root);
-    fs::write(&path, serde_json::to_string_pretty(&v)?)?;
-    Ok(())
+    current
+}
+
+/// Profile names are as long as a console's (ten characters).
+const PROFILE_NAME_MAX: usize = 10;
+
+/// Who's playing? shows even with one profile once the player went back
+/// to it from Choose a save (to add a profile, or rename one).
+static ASK_ALWAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn ask_always() -> bool {
+    ASK_ALWAYS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The console's users for the game: every profile (at most eight, the one
+/// playing among them), the one playing current.
+fn set_console_users(store: &swrc_profiles::Store, who: &swrc_profiles::Uid) {
+    use swrc_runtime::services::sdk::{User, set_users};
+    let mut list: Vec<&swrc_profiles::Profile> = store.visible();
+    if let Some(p) = store.get(who)
+        && !list.iter().any(|q| q.id == *who)
+    {
+        list.insert(0, p);
+    }
+    if list.len() > swrc_profiles::MAX {
+        let at = list.iter().position(|p| p.id == *who).unwrap_or(0);
+        if at >= swrc_profiles::MAX {
+            list.swap(at, swrc_profiles::MAX - 1);
+        }
+        list.truncate(swrc_profiles::MAX);
+    }
+    let index = list.iter().position(|p| p.id == *who).unwrap_or(0);
+    println!("Playing as {} ({} of {} profiles)", list[index].name, index + 1, list.len());
+    set_users(
+        list.iter()
+            .map(|p| User {
+                uid: p.id,
+                name: p.name.clone(),
+            })
+            .collect(),
+        index,
+    );
 }
 
 /// A picture the runtime saved (32-bit BMP, top row first) as (width,
@@ -1258,6 +1506,17 @@ fn run_module(r: &Run) -> Result<i32> {
         // Set before any thread starts.
         unsafe { std::env::set_var("SWRC_SHADER_CACHE", game.join("shader_cache")) };
     }
+    // Local play settings travel as the runtime reads them (set before any
+    // thread starts).
+    if r.local_play {
+        unsafe { std::env::set_var("SWRC_LDN", "1") };
+    }
+    if let Some(ip) = &r.ldn_ip {
+        unsafe { std::env::set_var("SWRC_LDN_IP", ip) };
+    }
+    if !r.ldn_peer.is_empty() {
+        unsafe { std::env::set_var("SWRC_LDN_PEERS", r.ldn_peer.join(",")) };
+    }
     let image = r
         .image
         .clone()
@@ -1277,40 +1536,58 @@ fn run_module(r: &Run) -> Result<i32> {
     let mut early_window = None;
     let mut save_root = r.saves.clone();
     let mut screenshot = r.screenshot.clone();
-    if r.choose_save && !r.headless {
-        early_window = Some(open_window(&system));
-        let game = std::path::absolute(&r.module)?
-            .parent()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-            .context("the game's folder")?;
-        let (root, shot) = choose_save(&game, r.title.as_deref().unwrap_or("Game"))?;
-        save_root = Some(root);
-        screenshot = Some(shot);
+    // The game's folder (the module is in its recomp/) and title.
+    let game_dir = std::path::absolute(&r.module)
+        .ok()
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    let program = game_dir
+        .as_deref()
+        .and_then(|g| fs::read_to_string(g.join("meta.json")).ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|m| m.get("title_id").and_then(|t| t.as_str()).and_then(|t| u64::from_str_radix(t, 16).ok()))
+        .unwrap_or(0);
+    let multi = swrc_runtime::quirks::multi_user(program);
+    let game_name = r.title.clone().unwrap_or_else(|| "Game".into());
+    // Homeport's profiles (the players of earlier versions, kept in each
+    // save's users.json, become profiles with the same ids).
+    let mut profiles = swrc_profiles::Store::load_default();
+    if let Some(g) = &game_dir {
+        profiles.migrate_game(g);
     }
-    // The console's users (each save keeps its own), and who plays.
-    {
-        let root = save_root.clone().unwrap_or_else(|| r.module.parent().unwrap_or(Path::new(".")).join("save"));
-        let program = std::path::absolute(&r.module)
-            .ok()
-            .as_deref()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .and_then(|g| fs::read_to_string(g.join("meta.json")).ok())
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|m| m.get("title_id").and_then(|t| t.as_str()).and_then(|t| u64::from_str_radix(t, 16).ok()))
-            .unwrap_or(0);
-        let ask = !r.headless && (early_window.is_some() || swrc_runtime::quirks::multi_user(program));
-        if ask && early_window.is_none() && swrc_runtime::quirks::multi_user(program) {
+    if let Some(root) = &r.saves {
+        profiles.import(&swrc_profiles::read_users_json(root));
+    }
+    // Who plays, then (choosing in the window) which of their saves.
+    let who = if r.choose_save && !r.headless {
+        early_window = Some(open_window(&system));
+        let game = game_dir.clone().context("the game's folder")?;
+        // B in Choose a save comes back here.
+        loop {
+            let who = choose_profile(&mut profiles, &game_name, true, multi);
+            if let Some((root, shot)) = choose_save(&game, &game_name, &who, multi, &profiles)? {
+                save_root = Some(root);
+                screenshot = Some(shot);
+                break who;
+            }
+            ASK_ALWAYS.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    } else {
+        let ask = !r.headless && multi;
+        if ask {
             early_window = Some(open_window(&system));
         }
-        choose_user(
-            &root,
-            r.title.as_deref().unwrap_or("Game"),
-            ask && early_window.is_some(),
-            swrc_runtime::quirks::multi_user(program),
-        )?;
+        choose_profile(&mut profiles, &game_name, ask, multi)
+    };
+    profiles.played(&who, &game_name);
+    if !r.headless
+        && let Some(p) = swrc_profiles::store_path()
+    {
+        let _ = profiles.save(&p);
     }
+    set_console_users(&profiles, &who);
     // A copy of the save before play: a crash while the game writes it (it
     // commits over live files) cannot cost the island or the journey.
     if !r.headless {
@@ -1399,6 +1676,18 @@ fn run_module(r: &Run) -> Result<i32> {
                     std::process::exit(3);
                 }
             }
+        });
+    }
+    // SWRC_STACKS_AT=N: every guest thread's stack once frame N is shown
+    // (where a title's threads are parked while the picture still updates).
+    if let Some(at) = std::env::var("SWRC_STACKS_AT").ok().and_then(|v| v.parse::<u64>().ok()) {
+        let sys = system.clone();
+        std::thread::spawn(move || {
+            while sys.display.frames.load(std::sync::atomic::Ordering::Relaxed) < at {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            eprintln!("[stacks] frame {at}; each guest thread's stack:");
+            eprint!("{}", swrc_runtime::crash::all_backtraces_text());
         });
     }
     let exit = rt.exit_handle();
@@ -1571,6 +1860,30 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_ids_match_the_runtime_users() {
+        for n in 1..20 {
+            assert_eq!(swrc_profiles::local_user_id(n), swrc_runtime::services::sdk::user_id(n));
+        }
+    }
+
+    #[test]
+    fn saves_shown_per_profile() {
+        let (a, b) = (swrc_profiles::local_user_id(1), swrc_profiles::local_user_id(2));
+        let (ha, hb) = (swrc_profiles::hex(&a), swrc_profiles::hex(&b));
+        let slots = vec![
+            serde_json::json!({ "id": "1", "last_played": 5, "players": [ha] }),
+            serde_json::json!({ "id": "2", "last_played": 9, "players": [hb] }),
+            serde_json::json!({ "id": "3", "last_played": 7 }),
+            serde_json::json!({ "id": "4", "last_played": 1, "players": [ha, hb] }),
+        ];
+        let ids = |v: Vec<&serde_json::Value>| v.iter().map(|s| s["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(ids(slots_for(&slots, &a, false)), ["3", "1", "4"]);
+        assert_eq!(ids(slots_for(&slots, &b, false)), ["2", "3", "4"]);
+        // Several people on one console: the others' islands after.
+        assert_eq!(ids(slots_for(&slots, &a, true)), ["3", "1", "4", "2"]);
+    }
 
     #[test]
     fn save_backups_copy_skip_empty_and_keep_five() {

@@ -198,15 +198,18 @@ pub fn update(p: &Params, input: &[u8], frames: u64, eng: &mut Engine) -> Result
                 "[audren] update: {} bytes; behaviour {behaviour}, pools {pools_size}, voice resources {resources_size}, voices {voices_size} ({} x {}), effects {effects_size}, header {:x?}",
                 input.len(),
                 p.voices,
-                engine::VOICE_IN,
+                voices_size / (p.voices as usize).max(1),
                 (0..16).map(|i| w(i * 4).unwrap_or(0)).collect::<Vec<_>>()
             )
         });
     }
-    if voices_size == p.voices as usize * engine::VOICE_IN
+    let voice_in = [engine::VOICE_IN, engine::VOICE_IN_FLOAT_BIQUAD]
+        .into_iter()
+        .find(|n| p.voices > 0 && voices_size == p.voices as usize * n);
+    if let Some(size) = voice_in
         && let Some(section) = input.get(voices_in..voices_in + voices_size)
     {
-        eng.update_voices(section);
+        eng.update_voices_sized(section, size);
         let at = HEADER + sizes[0];
         eng.voice_status(&mut out[at..at + sizes[1]]);
     }

@@ -40,15 +40,26 @@ impl Service for AudOutU {
                 let mut name = vec![0u8; 0x100];
                 name[..DEVICE_NAME.len()].copy_from_slice(DEVICE_NAME);
                 let _ = write_out(ctx, req, 0, &name);
+                // The title's channel count: 6 (5.1, as Link's Awakening's
+                // movie sound asks) is accepted and folded to stereo on
+                // append; anything else is stereo. Answering 2 to a request
+                // for 6 does not stop a title writing 6-channel frames, which
+                // then played a third as fast.
+                // (A u16; the SDK leaves 0xCAFE in the half-word above it.)
+                let asked = req.arg_u32(4) & 0xFFFF;
+                let channels = if asked == 6 { 6 } else { audio::CHANNELS };
+                if std::env::var_os("SWRC_AUDIOLOG").is_some() {
+                    eprintln!("audout: open rate {} channels {asked} -> {channels}", req.arg_u32(0));
+                }
                 let out = AudioOut::open(self.sys.audio_sink());
                 *self.sys.audio_out.lock().unwrap_or_else(|e| e.into_inner()) = Some(out.clone());
                 self.sys.audio_outs.lock().unwrap_or_else(|e| e.into_inner()).push(out.clone());
                 Reply::ok()
                     .u32(audio::SAMPLE_RATE)
-                    .u32(audio::CHANNELS)
+                    .u32(channels)
                     .u32(PCM_FORMAT_INT16)
                     .u32(STATE_STOPPED)
-                    .move_service(Box::new(IAudioOut { out }))
+                    .move_service(Box::new(IAudioOut { out, channels }))
             }
             c => unknown(ctx, "audout:u", c),
         }
@@ -57,6 +68,23 @@ impl Service for AudOutU {
 
 struct IAudioOut {
     out: Arc<AudioOut>,
+    /// Channels per frame in the title's buffers (2 or 6).
+    channels: u32,
+}
+
+/// 5.1 (FL FR FC LFE BL BR) folded to stereo, as a receiver's downmix does:
+/// the centre at -3 dB into both sides, the surrounds at -3 dB into theirs,
+/// the LFE left out.
+fn fold_to_stereo(samples: &[i16]) -> Vec<i16> {
+    let mut out = Vec::with_capacity(samples.len() / 3);
+    for f in samples.as_chunks::<6>().0 {
+        let (fl, fr, fc, bl, br) = (f[0] as f32, f[1] as f32, f[2] as f32, f[4] as f32, f[5] as f32);
+        let l = (fl + 0.707 * (fc + bl)) / 1.707;
+        let r = (fr + 0.707 * (fc + br)) / 1.707;
+        out.push(l.clamp(-32768.0, 32767.0) as i16);
+        out.push(r.clamp(-32768.0, 32767.0) as i16);
+    }
+    out
 }
 
 impl Service for IAudioOut {
@@ -100,7 +128,10 @@ impl Service for IAudioOut {
                     Ok(v) => v,
                     Err(e) => return Reply::err(e),
                 };
-                let samples = bytes.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect();
+                let mut samples: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect();
+                if self.channels == 6 {
+                    samples = fold_to_stereo(&samples);
+                }
                 if std::env::var_os("SWRC_AUDIOLOG").is_some() {
                     eprintln!("audout: append tag {tag:x} size {data_size} (in {:?})", b);
                 }

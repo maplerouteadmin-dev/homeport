@@ -150,11 +150,14 @@ struct State {
     depth: Option<u64>,
     /// Inside SetRenderEnableConditional .. SetRenderEnable.
     conditional: bool,
-    /// Conditional clears applied: (target address, depth) -> frame.
-    cleared_in: crate::fasthash::FastMap<(u64, bool), u64>,
+    /// Conditional clears applied: target -> frame.
+    cleared_in: crate::fasthash::FastMap<ClearKey, u64>,
     next_handle: u64,
     /// The bound colour targets during execution.
     colors: Vec<Option<Target>>,
+    /// The (layer, level) each bound target's view selects: colours, then
+    /// depth (as `set_targets_at` takes them).
+    subs: Vec<(u32, u32)>,
     /// Scissor 0 as the title gives it (origin per the device's mode).
     scissor: Option<Rect>,
     /// Buffer row and image strides of texture/buffer copies (0: packed).
@@ -653,24 +656,31 @@ fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Vec<u8> {
         "nvnCommandBufferUpdateUniformBuffer" => read(c.arg(5), (c.arg(4) as usize).min(0x1_0000)),
         // SetScissors / SetViewports(cmd, first, count, values)
         "nvnCommandBufferSetScissors" | "nvnCommandBufferSetViewports" => read(c.arg(3), 16 * (c.arg(2) as usize).min(16)),
-        // CopyTextureToTexture(cmd, src, src view, src region, dst, dst view, dst region, flags)
+        // CopyTextureToTexture(cmd, src, src view, src region, dst, dst view, dst region, flags):
+        // the textures and regions, then both views (which pick a level and
+        // layer: a title builds a reflection probe's mip chain with filtered
+        // copies from each level into the next).
         "nvnCommandBufferCopyTextureToTexture" => {
             let mut out = read(c.arg(1), TEXTURE_CAPTURE);
             out.extend(read(c.arg(3), REGION));
             out.extend(read(c.arg(4), TEXTURE_CAPTURE));
             out.extend(read(c.arg(6), REGION));
+            out.extend(read(c.arg(2), VIEW_CAPTURE));
+            out.extend(read(c.arg(5), VIEW_CAPTURE));
             out
         }
         // CopyTextureToBuffer(cmd, src, src view, src region, dst, flags)
         "nvnCommandBufferCopyTextureToBuffer" => {
             let mut out = read(c.arg(1), TEXTURE_CAPTURE);
             out.extend(read(c.arg(3), REGION));
+            out.extend(read(c.arg(2), VIEW_CAPTURE));
             out
         }
         // CopyBufferToTexture(cmd, src, dst, dst view, dst region, flags)
         "nvnCommandBufferCopyBufferToTexture" => {
             let mut out = read(c.arg(2), TEXTURE_CAPTURE);
             out.extend(read(c.arg(4), REGION));
+            out.extend(read(c.arg(3), VIEW_CAPTURE));
             out
         }
         // CallCommands / CopyCommands(cmd, count, const NVNcommandHandle *handles)
@@ -680,6 +690,7 @@ fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Vec<u8> {
             let mut out = read(c.arg(1), TEXTURE_CAPTURE);
             out.extend(read(c.arg(3), REGION));
             out.extend(read(c.arg(4), 16));
+            out.extend(read(c.arg(2), VIEW_CAPTURE));
             out
         }
         _ => Vec::new(),
@@ -980,10 +991,21 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     for (i, t) in colors.iter().enumerate() {
                         if let Some(t) = t {
                             let v = op.data.get(i * ENTRY + TEXTURE_CAPTURE..(i + 1) * ENTRY).unwrap_or(&[]);
-                            let words: Vec<String> = v.chunks(4).take(8).map(|b| format!("{:x}", u32::from_le_bytes(b.try_into().unwrap_or([0; 4])))).collect();
+                            let words: Vec<String> = v
+                                .chunks(4)
+                                .take(8)
+                                .map(|b| format!("{:x}", u32::from_le_bytes(b.try_into().unwrap_or([0; 4]))))
+                                .collect();
                             eprintln!(
                                 "[rt] {i}: {:x} {}x{}x{} levels {} fmt {:x} sub {:?} view [{}] (frame {})",
-                                t.addr, t.width, t.height, t.depth, t.levels, t.format, subs[i], words.join(" "),
+                                t.addr,
+                                t.width,
+                                t.height,
+                                t.depth,
+                                t.levels,
+                                t.format,
+                                subs[i],
+                                words.join(" "),
                                 PRESENTS.load(std::sync::atomic::Ordering::Relaxed)
                             );
                         }
@@ -993,6 +1015,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     let mut s = state().lock().unwrap();
                     s.colors = colors.clone();
                     s.depth = depth.map(|t| t.addr);
+                    s.subs = subs.clone();
                 }
                 if let Some(mut g) = gpu() {
                     let mut key = |t: Option<Target>, c: &mut Exec| {
@@ -1097,20 +1120,31 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                 let d = &op.data;
                 let part = |o: usize| d.get(o..).unwrap_or(&[]);
                 let (src, dst) = (Target::from_bytes(d), Target::from_bytes(part(TEXTURE_CAPTURE + REGION)));
-                let (sr, dr) = (region(part(TEXTURE_CAPTURE)), region(part(2 * TEXTURE_CAPTURE + REGION)));
+                let (mut sr, mut dr) = (region(part(TEXTURE_CAPTURE)), region(part(2 * TEXTURE_CAPTURE + REGION)));
                 let (Some(src), Some(dst)) = (src.filter(|t| t.addr != 0), dst.filter(|t| t.addr != 0)) else {
                     continue;
                 };
-                if crate::env_flag!("SWRC_COPYLOG") && c.k.hle.first_report(&format!("t2t:{:x}:{:x}:{:x}", src.addr, dst.addr, op.x[7])) {
+                // The views' layer and level: the regions are relative to them.
+                let (sv, dv) = (
+                    view_sub(part(2 * (TEXTURE_CAPTURE + REGION))),
+                    view_sub(part(2 * (TEXTURE_CAPTURE + REGION) + VIEW_CAPTURE)),
+                );
+                sr.z += sv.0 as i32;
+                dr.z += dv.0 as i32;
+                if crate::env_flag!("SWRC_COPYLOG")
+                    && c.k
+                        .hle
+                        .first_report(&format!("t2t:{:x}:{:x}:{:x}:{}:{}", src.addr, dst.addr, op.x[7], sv.1, dv.1))
+                {
                     c.k.log_line(format!(
-                        "[copy] tex->tex 0x{:x} {}x{} fmt 0x{:x} region {:?} -> 0x{:x} {}x{} fmt 0x{:x} region {:?} flags 0x{:x}",
-                        src.addr, src.width, src.height, src.format, sr, dst.addr, dst.width, dst.height, dst.format, dr, op.x[7]
+                        "[copy] tex->tex 0x{:x} {}x{} fmt 0x{:x} level {} region {:?} -> 0x{:x} {}x{} fmt 0x{:x} level {} region {:?} flags 0x{:x}",
+                        src.addr, src.width, src.height, src.format, sv.1, sr, dst.addr, dst.width, dst.height, dst.format, dv.1, dr, op.x[7]
                     ));
                 }
                 if let Some(mut g) = gpu() {
                     let keys = g.image(&c.k.mem, src.surface()).and_then(|s| Ok((s, g.image(&c.k.mem, dst.surface())?)));
                     match keys {
-                        Ok((s, t)) => g.copy(s, sr, t, dr, op.x[7] as u32),
+                        Ok((s, t)) => g.copy(s, sr, sv.1, t, dr, dv.1, op.x[7] as u32),
                         Err(e) => gpu_error(c, "copy", e),
                     }
                 }
@@ -1151,6 +1185,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     let o = TEXTURE_CAPTURE + REGION + 4 * i;
                     d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0)
                 });
+                let (vlayer, vlevel) = view_sub(d.get(TEXTURE_CAPTURE + REGION + 16..).unwrap_or(&[]));
                 if let Some(mut g) = gpu() {
                     let value = match op.kind {
                         K::ClearTexture => ashvk::ClearColorValue {
@@ -1162,7 +1197,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     match g.image(&c.k.mem, t.surface()) {
                         Ok(k) => {
                             let (colors, depth, subs) = g.bound();
-                            let sub = (r.z.max(0) as u32, 0);
+                            let sub = (r.z.max(0) as u32 + vlayer, vlevel);
                             g.set_targets_at(vec![Some(k)], None, vec![sub, (0, 0)]);
                             let rect = Rect {
                                 x: r.x,
@@ -1184,12 +1219,15 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                 let Some(t) = Target::from_bytes(&op.data).filter(|t| t.addr != 0) else {
                     continue;
                 };
-                let r = region(op.data.get(TEXTURE_CAPTURE..).unwrap_or(&[]));
+                let mut r = region(op.data.get(TEXTURE_CAPTURE..).unwrap_or(&[]));
+                // The view's layer and level: the region is relative to them.
+                let (vlayer, level) = view_sub(op.data.get(TEXTURE_CAPTURE + REGION..).unwrap_or(&[]));
+                r.z += vlayer as i32;
                 let buffer = if to_buffer { op.x[4] } else { op.x[1] };
                 let row_stride = state().lock().unwrap().copy_strides.0;
-                if crate::env_flag!("SWRC_COPYLOG") && c.k.hle.first_report(&format!("copylog:{:x}:{:x}", t.addr, buffer)) {
+                if crate::env_flag!("SWRC_COPYLOG") && c.k.hle.first_report(&format!("copylog:{:x}:{:x}:{level}", t.addr, buffer)) {
                     c.k.log_line(format!(
-                        "[copy] {} tex 0x{:x} fmt 0x{:x} {}x{} tgt {} region {:?} buffer 0x{buffer:x} row stride {row_stride}",
+                        "[copy] {} tex 0x{:x} fmt 0x{:x} {}x{} tgt {} level {level} region {:?} buffer 0x{buffer:x} row stride {row_stride}",
                         op.name, t.addr, t.format, t.width, t.height, t.target, r
                     ));
                 }
@@ -1198,9 +1236,9 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                 // written to guest memory before the next other op.
                 if let Some(mut g) = gpu() {
                     let done = g.image(&c.k.mem, t.surface()).and_then(|k| {
-                        let direct = g.copy_guest(&c.k.mem, k, r, buffer, row_stride, !to_buffer)?;
+                        let direct = g.copy_guest(&c.k.mem, k, r, level, buffer, row_stride, !to_buffer)?;
                         if !direct && to_buffer {
-                            let read = g.read_region(k, r, buffer, row_stride)?;
+                            let read = g.read_region(k, r, level, buffer, row_stride)?;
                             READS_PENDING.store(g.reads_pending(), std::sync::atomic::Ordering::Relaxed);
                             return Ok(read);
                         }
@@ -1215,7 +1253,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                         }
                     }
                 }
-                if let Err(e) = copy_texels(c, t, r, buffer, !to_buffer, row_stride) {
+                if let Err(e) = copy_texels(c, t, r, level, buffer, !to_buffer, row_stride) {
                     gpu_error(c, "texture/buffer copy", e);
                 }
             }
@@ -1286,6 +1324,20 @@ fn flush_reads(c: &mut Exec) {
     }
 }
 
+/// What a conditional clear is remembered by: (texture address, depth,
+/// layer, level).
+type ClearKey = (u64, bool, u32, u32);
+
+/// The target a clear applies to: the texture and the layer and level its
+/// view selects. Each cube face, array layer, 3D slice and mip level is a
+/// target of its own: keyed by the address alone, the first clear of face 0
+/// made the clears of the other faces that frame look like repeats of it,
+/// and they kept the last frame's contents under the new draws. A re-bind
+/// of the same face or level is still a repeat.
+fn clear_key(addr: u64, depth: bool, (layer, level): (u32, u32)) -> ClearKey {
+    (addr, depth, layer, level)
+}
+
 /// Whether a clear is a repeat of a conditional clear already applied to the
 /// same target this frame (and so skipped); records it otherwise.
 fn conditional_repeat(op: &Op) -> bool {
@@ -1293,21 +1345,53 @@ fn conditional_repeat(op: &Op) -> bool {
     if !s.conditional {
         return false;
     }
-    let target = if op.kind == K::ClearDepthStencil {
-        s.depth.map(|a| (a, true))
+    let depth = op.kind == K::ClearDepthStencil;
+    // The depth target's view follows the colours' in `subs`.
+    let (addr, sub) = if depth {
+        (s.depth, s.subs.get(s.colors.len()))
     } else {
-        s.colors.get(op.x[1] as usize).copied().flatten().map(|t| (t.addr, false))
+        let i = op.x[1] as usize;
+        (s.colors.get(i).copied().flatten().map(|t| t.addr), s.subs.get(i))
     };
-    let Some(key) = target else { return false };
+    let Some(addr) = addr else { return false };
+    let key = clear_key(addr, depth, sub.copied().unwrap_or_default());
     let frame = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
-    if s.cleared_in.get(&key) == Some(&frame) {
+    repeat_in_frame(&mut s.cleared_in, key, frame)
+}
+
+/// Whether `key` was already cleared in `frame`; records it otherwise.
+fn repeat_in_frame(cleared_in: &mut crate::fasthash::FastMap<ClearKey, u64>, key: ClearKey, frame: u64) -> bool {
+    if cleared_in.get(&key) == Some(&frame) {
         return true;
     }
-    if s.cleared_in.len() > 4096 {
-        s.cleared_in.retain(|_, f| *f + 2 >= frame);
+    if cleared_in.len() > 4096 {
+        cleared_in.retain(|_, f| *f + 2 >= frame);
     }
-    s.cleared_in.insert(key, frame);
+    cleared_in.insert(key, frame);
     false
+}
+
+#[cfg(test)]
+mod clear_tests {
+    use super::{clear_key, repeat_in_frame};
+
+    #[test]
+    fn each_face_and_level_is_cleared_once_a_frame() {
+        let mut cleared = Default::default();
+        let face = |layer| clear_key(0x1000, false, (layer, 0));
+        assert!(!repeat_in_frame(&mut cleared, face(0), 7));
+        // The other faces of the cube are targets of their own.
+        for layer in 1..6 {
+            assert!(!repeat_in_frame(&mut cleared, face(layer), 7));
+        }
+        // A re-bind of a face (clear-on-bind) is a repeat; so is a level.
+        assert!(repeat_in_frame(&mut cleared, face(3), 7));
+        assert!(!repeat_in_frame(&mut cleared, clear_key(0x1000, false, (0, 1)), 7));
+        assert!(repeat_in_frame(&mut cleared, clear_key(0x1000, false, (0, 1)), 7));
+        // The depth aspect of the same address is apart; a new frame clears again.
+        assert!(!repeat_in_frame(&mut cleared, clear_key(0x1000, true, (0, 0)), 7));
+        assert!(!repeat_in_frame(&mut cleared, face(0), 8));
+    }
 }
 
 /// Scissor 0 in upper-left pixels of the bound targets.
@@ -1336,23 +1420,61 @@ fn texels(c: &mut Call, write: bool) {
     // In order with the queued GPU work.
     drain();
     let mut x = Exec::from_call(c);
-    if let Err(e) = copy_texels_strided(&mut x, t, r, data, write, 0, 0)
+    if let Err(e) = copy_texels_strided(&mut x, t, r, 0, data, write, 0, 0)
         && c.k.hle.first_report(&format!("texels:{e}"))
     {
         c.k.log_line(format!("[nvn] texel access: {e}"));
     }
 }
 
+/// A texture object's level-0 size and NVN format, for a host-side write
+/// (None: `texture` is not an initialised NVNtexture).
+pub fn texture_info(k: &crate::kernel::Kernel, texture: u64) -> Option<(u32, u32, u32)> {
+    let t = k.mem.read_vec(texture, TEXTURE_CAPTURE).ok().as_deref().and_then(Target::from_bytes)?;
+    (t.addr != 0).then_some((t.width, t.height, t.format))
+}
+
+/// Writes tightly packed rows of texels (host memory) over level 0 of the
+/// texture object at `texture`, as the hardware blit the movie decoder does
+/// into a title's texture would: packed into the texture's layout in guest
+/// memory, then uploaded.
+pub fn write_texture_rows(k: &mut crate::kernel::Kernel, texture: u64, rows: &[u8]) -> Result<(), String> {
+    let t = k
+        .mem
+        .read_vec(texture, TEXTURE_CAPTURE)
+        .ok()
+        .as_deref()
+        .and_then(Target::from_bytes)
+        .ok_or("not a texture")?;
+    let (_, bpp) = crate::vk::target::vk_format(t.format).ok_or_else(|| format!("format 0x{:x} is not supported yet", t.format))?;
+    // In order with the queued GPU work.
+    drain();
+    let s = t.surface();
+    let mut guest = k
+        .mem
+        .read_vec(s.addr, s.guest_size(bpp) as usize)
+        .map_err(|e| format!("texture at 0x{:x}: 0x{e:x}", s.addr))?;
+    s.pack(bpp, rows, &mut guest);
+    k.mem.write(s.addr, &guest).map_err(|e| format!("texture at 0x{:x}: 0x{e:x}", s.addr))?;
+    if let Some(mut g) = gpu()
+        && g.get(t.addr).is_some()
+    {
+        g.upload(&k.mem, t.addr)?;
+    }
+    Ok(())
+}
+
 /// Copies a region of a texture to (write: from) linear memory at `data`,
 /// rows `row_stride` bytes apart (0: packed).
-fn copy_texels(c: &mut Exec, t: Target, r: Region, data: u64, write: bool, row_stride: u64) -> Result<(), String> {
+fn copy_texels(c: &mut Exec, t: Target, r: Region, level: u32, data: u64, write: bool, row_stride: u64) -> Result<(), String> {
     let image_stride = state().lock().unwrap().copy_strides.1;
-    copy_texels_strided(c, t, r, data, write, row_stride, image_stride)
+    copy_texels_strided(c, t, r, level, data, write, row_stride, image_stride)
 }
 
 /// As `copy_texels`, for every layer of the region (layers `image_stride`
-/// bytes apart in linear memory; 0: packed).
-fn copy_texels_strided(c: &mut Exec, t: Target, r: Region, data: u64, write: bool, row_stride: u64, image_stride: u64) -> Result<(), String> {
+/// bytes apart in linear memory; 0: packed) at mip `level`.
+#[allow(clippy::too_many_arguments)]
+fn copy_texels_strided(c: &mut Exec, t: Target, r: Region, level: u32, data: u64, write: bool, row_stride: u64, image_stride: u64) -> Result<(), String> {
     let s = t.surface();
     let (_, bpp) = crate::vk::target::vk_format(t.format).ok_or_else(|| format!("format 0x{:x} is not supported yet", t.format))?;
     if !write && let Some(mut g) = gpu() {
@@ -1373,7 +1495,11 @@ fn copy_texels_strided(c: &mut Exec, t: Target, r: Region, data: u64, write: boo
         if layers > 1 && z >= layers {
             break;
         }
-        let ls = if layers > 1 { s.level(z, 0) } else { s };
+        let ls = if layers > 1 || level > 0 {
+            s.level(if layers > 1 { z } else { 0 }, level)
+        } else {
+            s
+        };
         let (tw, th) = ls.blocks();
         let at_data = data + k as u64 * layer_bytes as u64;
         let mut guest =
@@ -1563,9 +1689,16 @@ fn memory_tools(c: &mut Exec, n: u64) {
     if crate::envs::var("SWRC_WATCH_FRAME").and_then(|v| v.parse::<u64>().ok()) == Some(n)
         && let Some(w) = crate::envs::var("SWRC_WATCH")
     {
+        // `hid+OFF` is an offset into the hid shared memory (mapped at a
+        // different address each run); LEN is hex too.
         let mut it = w.split(',');
-        if let Some(a) = it.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
-            crate::crash::arm_watch(a, it.next().and_then(|l| l.parse().ok()).unwrap_or(4));
+        let hex = |a: &str| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok();
+        let addr = it.next().and_then(|a| match a.strip_prefix("hid+") {
+            Some(off) => Some(c.k.system.hid_shmem_base()? + hex(off)?),
+            None => hex(a),
+        });
+        if let Some(a) = addr {
+            crate::crash::arm_watch(a, it.next().and_then(hex).unwrap_or(4));
         }
     }
     if let Some(spec) = crate::envs::var("SWRC_POKE")

@@ -13,6 +13,10 @@ use crate::memory::GuestMemory;
 use std::sync::{Arc, Mutex};
 
 pub const VOICE_IN: usize = 0x170;
+/// VoiceInParameter with float biquad filters (newer renderer revisions; ACNH
+/// 3.0's REV15): each of the two filters grows from 0xC to 0x18 bytes, so
+/// every field from 0x3C on moves 0x18 further.
+pub const VOICE_IN_FLOAT_BIQUAD: usize = 0x188;
 pub const VOICE_OUT: usize = 0x10;
 const WAVE_BUFFER: usize = 0x38;
 const WAVE_BUFFERS_AT: usize = 0x60;
@@ -667,7 +671,24 @@ impl Engine {
 
     /// Takes the voices section of an update (`count` VoiceInParameters).
     pub fn update_voices(&mut self, section: &[u8]) {
-        for (i, p) in section.as_chunks::<VOICE_IN>().0.iter().enumerate() {
+        self.update_voices_sized(section, VOICE_IN);
+    }
+
+    /// As `update_voices`, with VoiceInParameters of `size` bytes (VOICE_IN
+    /// or VOICE_IN_FLOAT_BIQUAD).
+    pub fn update_voices_sized(&mut self, section: &[u8], size: usize) {
+        let shift = size - VOICE_IN;
+        let mut moved = [0u8; VOICE_IN];
+        for (i, raw) in section.chunks_exact(size).enumerate() {
+            // Back to the 0x170 layout: the fields before the filters, then
+            // the ones after them (the filters themselves are not used).
+            let p: &[u8; VOICE_IN] = if shift == 0 {
+                raw.try_into().unwrap()
+            } else {
+                moved[..0x3C].copy_from_slice(&raw[..0x3C]);
+                moved[0x3C..].copy_from_slice(&raw[0x3C + shift..]);
+                &moved
+            };
             let Some(v) = self.voices.get_mut(i) else { break };
             let is_new = r8(p, 0x08) != 0;
             let in_use = r8(p, 0x09) != 0;
@@ -1030,6 +1051,32 @@ mod tests {
             p[w + 0x1A] = *sent as u8;
         }
         p
+    }
+
+    /// The float-biquad layout (0x188) reads as the 0x170 one: the same
+    /// voice, with the 0x18 more filter bytes, plays the same.
+    #[test]
+    fn float_biquad_voices_read_like_the_short_layout() {
+        let widen = |p: Vec<u8>| {
+            let mut q = p[..0x3C].to_vec();
+            q.extend_from_slice(&[0xAA; 0x18]);
+            q.extend_from_slice(&p[0x3C..]);
+            assert_eq!(q.len(), VOICE_IN_FLOAT_BIQUAD);
+            q
+        };
+        let (mut a, mut b) = (Engine::new(1), Engine::new(1));
+        let first = voice_in(true, STARTED, 48000, &[(480, false), (480, false)]);
+        a.update_voices(&first);
+        b.update_voices_sized(&widen(first), VOICE_IN_FLOAT_BIQUAD);
+        for _ in 0..3 {
+            a.tick(240, 48000);
+            b.tick(240, 48000);
+        }
+        let (mut oa, mut ob) = (vec![0u8; VOICE_OUT], vec![0u8; VOICE_OUT]);
+        a.voice_status(&mut oa);
+        b.voice_status(&mut ob);
+        assert_eq!(u64::from_le_bytes(ob[0..8].try_into().unwrap()), 720);
+        assert_eq!(oa, ob);
     }
 
     #[test]

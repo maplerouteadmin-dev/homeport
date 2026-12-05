@@ -64,8 +64,9 @@ impl AudioOut {
             primed: AtomicBool::new(false),
             prime_waits: AtomicU64::new(0),
         });
-        let device_ok = sink == Sink::Device && start_device(out.clone());
-        if !device_ok {
+        if sink == Sink::Device {
+            start_device(out.clone());
+        } else {
             start_null(out.clone());
         }
         out
@@ -205,24 +206,27 @@ fn start_null(out: Arc<AudioOut>) {
     let stop = out.stop.clone();
     let weak = Arc::downgrade(&out);
     drop(out);
-    std::thread::spawn(move || {
-        let period = Duration::from_millis(10);
-        let frames = (SAMPLE_RATE / 100) as usize;
-        let mut buf = vec![0i16; frames * CHANNELS as usize];
-        let mut next = Instant::now();
-        while !stop.load(Ordering::Relaxed) {
-            let Some(out) = weak.upgrade() else { break };
-            out.render(&mut buf);
-            drop(out);
-            next += period;
-            let now = Instant::now();
-            if next > now {
-                std::thread::sleep(next - now);
-            } else {
-                next = now;
-            }
+    std::thread::spawn(move || run_null(&weak, &stop, None));
+}
+
+/// The null sink's loop: until `stop`, the output is dropped, or `until`.
+fn run_null(weak: &std::sync::Weak<AudioOut>, stop: &AtomicBool, until: Option<Instant>) {
+    let period = Duration::from_millis(10);
+    let frames = (SAMPLE_RATE / 100) as usize;
+    let mut buf = vec![0i16; frames * CHANNELS as usize];
+    let mut next = Instant::now();
+    while !stop.load(Ordering::Relaxed) && until.is_none_or(|t| next < t) {
+        let Some(out) = weak.upgrade() else { break };
+        out.render(&mut buf);
+        drop(out);
+        next += period;
+        let now = Instant::now();
+        if next > now {
+            std::thread::sleep(next - now);
+        } else {
+            next = now;
         }
-    });
+    }
 }
 
 struct Resampler {
@@ -277,59 +281,84 @@ impl Resampler {
     }
 }
 
-/// Plays through the default output device. Returns false if unavailable.
-fn start_device(out: Arc<AudioOut>) -> bool {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+/// Plays through the default output device. A device that cannot be opened
+/// (a Steam Deck just woken from sleep, say) or is lost while playing (an
+/// error from the stream, or no callback for two seconds) is tried again every
+/// two seconds; meanwhile the null sink keeps the guest's buffers moving, so
+/// the game runs on silently instead of for good.
+fn start_device(out: Arc<AudioOut>) {
     let stop = out.stop.clone();
     let weak = Arc::downgrade(&out);
     drop(out);
-    // cpal streams are not Send on every platform: keep it on its own thread.
     std::thread::spawn(move || {
-        let host = cpal::default_host();
-        let Some(device) = host.default_output_device() else {
-            let _ = ready_tx.send(false);
-            return;
-        };
-        let Ok(config) = device.default_output_config() else {
-            let _ = ready_tx.send(false);
-            return;
-        };
-        let rate = config.sample_rate().0;
-        let channels = config.channels() as usize;
-        let mut scratch: Vec<i16> = Vec::new();
-        let mut resampler = Resampler::new(rate);
-        let err = |e| eprintln!("swrc: audio output error: {e}");
-        let stream = device.build_output_stream(
+        let mut failures = 0u32;
+        while !stop.load(Ordering::Relaxed) && weak.strong_count() > 0 {
+            match play_device(&weak, &stop) {
+                Ok(()) => failures = 0,
+                Err(e) => {
+                    failures += 1;
+                    if failures <= 3 || failures.is_multiple_of(30) {
+                        eprintln!("swrc: audio output unavailable ({e}); silent, trying again in 2 s");
+                    }
+                }
+            }
+            run_null(&weak, &stop, Some(Instant::now() + Duration::from_secs(2)));
+        }
+    });
+}
+
+/// Opens the default device and plays until `stop` or the stream is lost.
+/// cpal streams are not Send on every platform: this runs on its own thread.
+fn play_device(weak: &std::sync::Weak<AudioOut>, stop: &AtomicBool) -> Result<(), String> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let host = cpal::default_host();
+    let device = host.default_output_device().ok_or("no default output device")?;
+    let config = device.default_output_config().map_err(|e| e.to_string())?;
+    let rate = config.sample_rate().0;
+    let channels = config.channels() as usize;
+    let mut scratch: Vec<i16> = Vec::new();
+    let mut resampler = Resampler::new(rate);
+    let lost = Arc::new(AtomicBool::new(false));
+    let started = Instant::now();
+    // Milliseconds since `started` of the last callback.
+    let last = Arc::new(AtomicU64::new(0));
+    let cb_weak = weak.clone();
+    let cb_last = last.clone();
+    let err_lost = lost.clone();
+    let stream = device
+        .build_output_stream(
             &config.config(),
             move |data: &mut [f32], _| {
+                cb_last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
                 let frames = data.len() / channels;
                 let need = resampler.need(frames);
                 scratch.resize(need * 2, 0);
-                match weak.upgrade() {
+                match cb_weak.upgrade() {
                     Some(out) => out.render(&mut scratch),
                     None => scratch.fill(0),
                 }
                 resampler.fill(&scratch, data, channels);
             },
-            err,
+            move |e| {
+                eprintln!("swrc: audio output error: {e}");
+                err_lost.store(true, Ordering::Relaxed);
+            },
             None,
-        );
-        let Ok(stream) = stream else {
-            let _ = ready_tx.send(false);
-            return;
-        };
-        if stream.play().is_err() {
-            let _ = ready_tx.send(false);
-            return;
+        )
+        .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    let name = device.name().unwrap_or_default();
+    eprintln!("swrc: audio output: {name} ({rate} Hz, {channels} channels)");
+    while !stop.load(Ordering::Relaxed) && weak.strong_count() > 0 {
+        std::thread::sleep(Duration::from_millis(50));
+        let now = started.elapsed().as_millis() as u64;
+        let quiet = now.saturating_sub(last.load(Ordering::Relaxed));
+        if lost.load(Ordering::Relaxed) || quiet > 2000 {
+            eprintln!("swrc: audio output lost (no callback for {quiet} ms or an error); reopening");
+            return Ok(());
         }
-        let _ = ready_tx.send(true);
-        while !stop.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        drop(stream);
-    });
-    ready_rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false)
+    }
+    Ok(())
 }
 
 #[cfg(test)]

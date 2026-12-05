@@ -218,5 +218,28 @@ impl Backend {
         let _ = std::fs::write(&name, dds(fmt, l0.width, l0.height, &packed));
         // The bytes as stored (swizzled), to find the texture in game files.
         let _ = std::fs::write(name.replace(".dds", ".raw"), &guest);
+        // SWRC_DUMP_MIPS=1: the other levels (and layers or cube faces)
+        // too, each with its own hash.
+        if crate::env_flag!("SWRC_DUMP_MIPS") {
+            let layers = img.surface.layer_count().max(1);
+            for layer in 0..layers {
+                for level in 0..img.levels {
+                    if (layer, level) == (0, 0) {
+                        continue;
+                    }
+                    let l = img.surface.level(layer, level);
+                    let Ok(guest) = mem.read_vec(l.addr, l.guest_size(img.bpp) as usize) else {
+                        continue;
+                    };
+                    let packed = l.unpack(img.bpp, &guest);
+                    let h = super::target::fingerprint(&packed);
+                    let n = format!(
+                        "textures/{:x}_{}x{}_{:?}_{hash:016x}_l{layer}_mip{level}_{h:016x}.dds",
+                        l0.addr, l0.width, l0.height, img.format
+                    );
+                    let _ = std::fs::write(&n, dds(fmt, l.width, l.height, &packed));
+                }
+            }
+        }
     }
 }

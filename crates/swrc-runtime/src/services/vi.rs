@@ -7,6 +7,42 @@ use crate::ipc::Request;
 use crate::kernel::{Event, Object};
 use std::sync::{Arc, Mutex};
 
+/// The display's vsync events (GetDisplayVsyncEvent), signalled 60 times a
+/// second by a clock thread. They used to stay signalled: a title that
+/// waits on one in a loop (Link's Awakening forwards each vsync to a
+/// light event) then spun through hundreds of "vsyncs" a frame, and its
+/// title screen, counting them, never settled to take a button.
+static VSYNC_EVENTS: Mutex<Vec<std::sync::Weak<Event>>> = Mutex::new(Vec::new());
+
+fn vsync_event() -> Arc<Event> {
+    let e = Arc::new(Event::default());
+    let mut list = VSYNC_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|w| w.strong_count() > 0);
+    list.push(Arc::downgrade(&e));
+    static CLOCK: std::sync::Once = std::sync::Once::new();
+    CLOCK.call_once(|| {
+        std::thread::Builder::new()
+            .name("vsync-event".into())
+            .spawn(|| {
+                let period = std::time::Duration::from_nanos(16_666_667);
+                let mut next = std::time::Instant::now() + period;
+                loop {
+                    std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
+                    // Missed ticks (a sleeping machine) are not made up.
+                    next = (next + period).max(std::time::Instant::now() - period);
+                    for e in VSYNC_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                        if let Some(e) = e.upgrade() {
+                            e.signal();
+                        }
+                    }
+                    crate::host::wake();
+                }
+            })
+            .ok();
+    });
+    e
+}
+
 /// Binder object id of the default layer's buffer producer.
 pub const BINDER_ID: u32 = 1;
 const DISPLAY_ID: u64 = 1;
@@ -340,7 +376,7 @@ impl Service for DisplayService {
     fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
         let vsync = || {
             let mut r = Reply::ok();
-            r.copy.push(Object::Event(Arc::new(Event::sticky())));
+            r.copy.push(Object::Event(vsync_event()));
             r
         };
         match req.cmd {

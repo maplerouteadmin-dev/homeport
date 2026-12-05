@@ -12,6 +12,8 @@ const ACNH: u64 = 0x0100_6F80_0232_6000;
 /// Pokémon Sword and Shield.
 const SWORD: u64 = 0x0100_ABF0_0896_8000;
 const SHIELD: u64 = 0x0100_8DB0_08C2_C000;
+/// The Legend of Zelda: Link's Awakening.
+const LINKS_AWAKENING: u64 = 0x0100_6BB0_0C6F_0000;
 
 /// Whether continuing a save presses A past the title by itself (input.rs,
 /// AUTO_CONTINUE_AT: frames measured on Shield's opening). Other games'
@@ -55,6 +57,22 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // console keeps on one core; the recompiler now runs that library
         // one thread at a time (emit.rs SERIALIZED). Emulated core
         // scheduling, the first fix, made frames of 50-130 ms on the island.
+    }
+    if matches!(k.program_id, SWORD | SHIELD) {
+        // Worked before npad style-set update events existed: keep them
+        // quiet, so a module built before 2 December still starts (the
+        // event ran a controller refresh through a switch those builds
+        // never resolved).
+        crate::input::quiet_style_events();
+        k.log_line("[quirks] Pokémon Sword/Shield: npad style-set update events off".to_string());
+    }
+    if k.program_id == LINKS_AWAKENING && crate::sched::enable() {
+        // Its job workers (0x93c62b0) reset a job (vtable slot 0x10) while
+        // another thread still runs it (slot 0x38): on the console those
+        // threads share a core and never overlap. Free-running, a long
+        // session read a null pointer (frames 7560 and 48000 of two soaks);
+        // with emulated cores 60000 frames ran clean at a steady 60 fps.
+        k.log_line("[quirks] Link's Awakening: emulated core scheduling (SWRC_NO_CORES=1: off)".to_string());
     }
 }
 

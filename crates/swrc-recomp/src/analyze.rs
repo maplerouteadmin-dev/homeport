@@ -30,6 +30,8 @@ pub struct Program {
     pub functions: BTreeMap<u64, Function>,
     /// `br` instructions with no known targets (lifted as tail calls).
     pub unresolved_indirect_jumps: Vec<u64>,
+    /// Instructions the runtime is asked about first (hooks.rs).
+    pub hooks: BTreeSet<u64>,
 }
 
 /// How a direct branch target is treated from inside function `start`.

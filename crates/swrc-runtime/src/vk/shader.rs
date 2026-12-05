@@ -118,10 +118,43 @@ impl Program {
         std::array::from_fn(|i| u32::from_le_bytes(self.control[0x748 + 4 * i..0x74C + 4 * i].try_into().unwrap()))
     }
 
+    /// A compute shader's shared memory per work group in bytes (control
+    /// +0x754, what Maxwell allocates; 0 for shaders using none), when
+    /// known. Without it the translator declares its 48 KB default, past
+    /// some GPUs' limit (32 KB on Apple's) and costly in occupancy on the
+    /// others. Project Dodo (MIT) found the field (its nvn_shaders.cpp).
+    pub fn shared_memory_size(&self) -> Option<u32> {
+        if self.stage != Stage::Compute {
+            return None;
+        }
+        let bytes = u32::from_le_bytes(self.control[0x754..0x758].try_into().unwrap());
+        (1..=0xC000).contains(&bytes).then_some(bytes)
+    }
+
+    /// The translation job's fields that come from the program itself.
+    fn job_fields(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut job = serde_json::Map::new();
+        if self.early_fragment_tests() {
+            job.insert("early_fragment_tests".into(), true.into());
+        }
+        if self.stage == Stage::Compute {
+            job.insert("local".into(), self.local_size().to_vec().into());
+            if let Some(bytes) = self.shared_memory_size() {
+                job.insert("shared".into(), bytes.into());
+            }
+        }
+        job
+    }
+
     /// Cache key: everything translation depends on.
     pub fn key(&self) -> String {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.stage.hash(&mut h);
+        // Compute translations cached before their shared memory was sized
+        // (they declare 48 KB) are not reused.
+        if self.stage == Stage::Compute {
+            "shared memory sized".hash(&mut h);
+        }
         self.control.hash(&mut h);
         self.code.hash(&mut h);
         self.c1.hash(&mut h);
@@ -385,11 +418,8 @@ impl Translator {
                 "key": key, "stage": p.stage.name(), "code": code.to_string_lossy(),
                 "c1": p.c1.iter().map(|b| format!("{b:02x}")).collect::<String>(), "debug": false,
             });
-            if p.early_fragment_tests() {
-                job["early_fragment_tests"] = true.into();
-            }
-            if p.stage == Stage::Compute {
-                job["local"] = p.local_size().to_vec().into();
+            for (k, v) in p.job_fields() {
+                job[k] = v;
             }
             for (k, v) in extra {
                 job[k] = v.clone();
@@ -503,6 +533,30 @@ mod tests {
     }
 
     #[test]
+    fn compute_shared_memory_from_the_control_section() {
+        let (mut control, code) = program(0, 0x100, 0x100);
+        control[0x748..0x74C].copy_from_slice(&64u32.to_le_bytes());
+        control[0x754..0x758].copy_from_slice(&0x908u32.to_le_bytes());
+        let p = Program::parse_as(&control, &code, Some(Stage::Compute)).unwrap();
+        assert_eq!(p.shared_memory_size(), Some(0x908));
+        let job = p.job_fields();
+        assert_eq!(job["shared"], 0x908);
+        assert_eq!(job["local"], serde_json::json!([64, 0, 0]));
+        // None used (0), or past what Maxwell has: the translator decides.
+        for bytes in [0u32, 0x10000] {
+            control[0x754..0x758].copy_from_slice(&bytes.to_le_bytes());
+            let p = Program::parse_as(&control, &code, Some(Stage::Compute)).unwrap();
+            assert!(!p.job_fields().contains_key("shared"));
+        }
+        // Graphics stages have none.
+        let (mut control, code) = program(2 | 3 << 5 | 5 << 10, 0x200, 0x180);
+        control[0x754..0x758].copy_from_slice(&0x400u32.to_le_bytes());
+        let p = Program::parse(&control, &code).unwrap();
+        assert_eq!(p.shared_memory_size(), None);
+        assert!(!p.job_fields().contains_key("shared"));
+    }
+
+    #[test]
     fn parses_resource_maps() {
         let t = parse_res(br#"{"cbufs":[{"binding":1,"slot":3}],"textures":[{"binding":2,"handle":45,"type":2}],"notes":["x"]}"#).unwrap();
         assert_eq!(
@@ -578,4 +632,82 @@ pub fn vertex_inputs(spirv: &[u32]) -> Vec<(u32, char)> {
     out.sort();
     out.dedup();
     out
+}
+
+/// Whether a fragment shader is an effect's depth pass: the game draws a
+/// sprite twice, first with a shader whose only output is colour 0 with x, y
+/// and z stored as the constants 1, 1, 0 (its alpha feeds the alpha test),
+/// then the shaded sprite over it. On the console nothing of the first
+/// pass's yellow is seen; drawn as it is here it showed as a flat yellow
+/// sheet (Animal Crossing's campfire). Project Dodo found and matches it
+/// the same way (nvn_spirv_patch.cpp, writes_depth_pass_yellow; MIT).
+pub fn writes_depth_pass_yellow(spirv: &[u32]) -> bool {
+    use std::collections::HashMap;
+    const OP_CONSTANT: u32 = 43;
+    const OP_VARIABLE: u32 = 59;
+    const OP_STORE: u32 = 62;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+    const OP_DECORATE: u32 = 71;
+    const DECORATION_LOCATION: u32 = 30;
+    const STORAGE_OUTPUT: u32 = 3;
+    if spirv.len() < 5 {
+        return false;
+    }
+    let mut constant: HashMap<u32, u32> = HashMap::new();
+    let mut location: HashMap<u32, u32> = HashMap::new();
+    let mut outputs: HashMap<u32, u32> = HashMap::new();
+    let mut component: HashMap<u32, u32> = HashMap::new();
+    let mut i = 5;
+    while i < spirv.len() {
+        let (len, op) = ((spirv[i] >> 16) as usize, spirv[i] & 0xFFFF);
+        if len == 0 || i + len > spirv.len() {
+            return false;
+        }
+        let w = &spirv[i..i + len];
+        match op {
+            OP_CONSTANT if len == 4 => {
+                constant.insert(w[2], w[3]);
+            }
+            OP_DECORATE if len == 4 && w[2] == DECORATION_LOCATION => {
+                location.insert(w[1], w[3]);
+            }
+            OP_VARIABLE if len >= 4 && w[3] == STORAGE_OUTPUT => {
+                outputs.insert(w[2], location.get(&w[2]).copied().unwrap_or(u32::MAX));
+            }
+            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if len == 5 && outputs.contains_key(&w[3]) => match (outputs.get(&w[3]), constant.get(&w[4])) {
+                (Some(0), Some(c)) => {
+                    component.insert(w[2], *c);
+                }
+                _ => return false,
+            },
+            _ => {}
+        }
+        i += len;
+    }
+    if outputs.len() != 1 || outputs.values().next() != Some(&0) {
+        return false;
+    }
+    let want = [0x3f80_0000u32, 0x3f80_0000, 0];
+    let mut seen = 0u32;
+    let mut i = 5;
+    while i < spirv.len() {
+        let len = (spirv[i] >> 16) as usize;
+        let w = &spirv[i..i + len];
+        if spirv[i] & 0xFFFF == OP_STORE && len >= 3 {
+            if outputs.contains_key(&w[1]) {
+                return false;
+            }
+            if let Some(&c) = component.get(&w[1])
+                && c < 3
+            {
+                match constant.get(&w[2]) {
+                    Some(v) if *v == want[c as usize] => seen |= 1 << c,
+                    _ => return false,
+                }
+            }
+        }
+        i += len;
+    }
+    seen == 7
 }

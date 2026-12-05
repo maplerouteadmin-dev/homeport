@@ -40,6 +40,8 @@ pub struct Remote {
     pub last_played: u64,
     pub play_secs: u64,
     pub device: String,
+    /// The profiles that have played it (ids, 32 hex digits).
+    pub players: Vec<String>,
 }
 
 impl Remote {
@@ -50,11 +52,12 @@ impl Remote {
             last_played: s.last_played,
             play_secs: s.play_secs,
             device: if s.device.is_empty() { device_name() } else { s.device.clone() },
+            players: s.players.clone(),
         }
     }
 
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({ "uid": self.uid, "name": self.name, "last_played": self.last_played, "play_secs": self.play_secs, "device": self.device })
+        serde_json::json!({ "uid": self.uid, "name": self.name, "last_played": self.last_played, "play_secs": self.play_secs, "device": self.device, "players": self.players })
     }
 
     pub fn from_json(s: &serde_json::Value) -> Option<Remote> {
@@ -67,6 +70,7 @@ impl Remote {
             last_played: num("last_played"),
             play_secs: num("play_secs"),
             device: text("device").chars().take(60).collect(),
+            players: swrc_profiles::parse_players(s.get("players").unwrap_or(&serde_json::Value::Null)),
         })
     }
 }
@@ -93,6 +97,7 @@ fn read_remote(dir: &Path) -> Vec<Remote> {
                 last_played: num("last_played"),
                 play_secs: num("play_secs"),
                 device: text("device"),
+                players: swrc_profiles::parse_players(s.get("players").unwrap_or(&serde_json::Value::Null)),
             })
         })
         .collect()
@@ -101,7 +106,7 @@ fn read_remote(dir: &Path) -> Vec<Remote> {
 fn write_remote(dir: &Path, saves: &[Remote]) -> std::io::Result<()> {
     let list: Vec<serde_json::Value> = saves
         .iter()
-        .map(|r| serde_json::json!({ "uid": r.uid, "name": r.name, "last_played": r.last_played, "play_secs": r.play_secs, "device": r.device }))
+        .map(|r| serde_json::json!({ "uid": r.uid, "name": r.name, "last_played": r.last_played, "play_secs": r.play_secs, "device": r.device, "players": r.players }))
         .collect();
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join("saves.json.tmp");
@@ -135,7 +140,14 @@ pub fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// The game's folder in the sync folder (by title id), if it has one.
 fn game_dir(game: &Path, root: &Path) -> Option<PathBuf> {
-    Some(root.join(crate::games::title_id(game)?))
+    // The game as released keeps its folder named by title id alone (as
+    // before); a game at an update gets its own, since its saves can't be
+    // played by the game as released.
+    let tid = crate::games::title_id(game)?;
+    Some(match crate::games::update_version(game) {
+        0 => root.join(tid),
+        v => root.join(format!("{tid}-v{v}")),
+    })
 }
 
 /// Brings save `r` (its files in `files`, its picture `thumb`) into the
@@ -180,6 +192,7 @@ pub fn bring_in(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thumb:
             let name = slots.unique_name(&r.name, &r.uid, &r.device);
             let s = &mut slots.slots[i];
             (s.name, s.last_played, s.play_secs, s.device, s.synced) = (name, r.last_played, r.play_secs, r.device.clone(), r.last_played);
+            s.players = swrc_profiles::union_players(&s.players, &r.players);
             Some(format!("\"{}\" brought up to date from {}.", r.name, r.device))
         }
         Some(i) => {
@@ -187,6 +200,8 @@ pub fn bring_in(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thumb:
             if slots.slots[i].last_played == r.last_played {
                 slots.slots[i].synced = r.last_played;
             }
+            // Who has played it: everyone either side knows of.
+            slots.slots[i].players = swrc_profiles::union_players(&slots.slots[i].players, &r.players);
             None
         }
         None => add_new(game, slots, r, files, thumb).map(|added| format!("{}{}", added[..1].to_uppercase(), &added[1..])),
@@ -218,6 +233,7 @@ fn add_new(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thumb: &Pat
             let _ = std::fs::copy(thumb, thumb_path(game, &id));
             let s = slots.slots.iter_mut().find(|s| s.id == id).unwrap();
             (s.uid, s.last_played, s.play_secs, s.device, s.synced) = (r.uid.clone(), r.last_played, r.play_secs, r.device.clone(), r.last_played);
+            s.players = r.players.clone();
             Some(format!("\"{name}\" added from {}.", r.device))
         }
     }
@@ -256,13 +272,7 @@ pub fn push(game: &Path, root: &Path, id: &str) -> Result<(), String> {
     }
     replace_dir(&here, &dir.join(&s.uid)).map_err(|e| format!("could not sync the save: {e}"))?;
     let _ = std::fs::copy(thumb_path(game, id), dir.join(format!("{}.png", s.uid)));
-    let rec = Remote {
-        uid: s.uid.clone(),
-        name: s.name.clone(),
-        last_played: s.last_played,
-        play_secs: s.play_secs,
-        device: if s.device.is_empty() { device_name() } else { s.device.clone() },
-    };
+    let rec = Remote::of(s);
     match remote.iter_mut().find(|r| r.uid == s.uid) {
         Some(r) => *r = rec,
         None => remote.push(rec),
@@ -432,6 +442,7 @@ mod tests {
             last_played: 200,
             play_secs: 9,
             device: "Steam Deck".into(),
+            players: vec![swrc_profiles::hex(&swrc_profiles::local_user_id(2))],
         };
         let note = bring_in(&game, &mut slots, &theirs, &incoming, &thumb).unwrap();
         assert!(note.contains("both are kept"), "{note}");
@@ -442,6 +453,9 @@ mod tests {
         let deck = slots.slots.iter().find(|s| s.uid == uid).unwrap();
         assert_eq!(std::fs::read(game.join(&deck.dir).join("main")).unwrap(), b"deck progress");
         assert_eq!(deck.name, "Main save");
+        assert_eq!(deck.players, theirs.players);
+        // The players travel with the save's record both ways.
+        assert_eq!(Remote::from_json(&Remote::of(deck).to_json()).unwrap().players, theirs.players);
         // Another save that happens to be called "Main save" too.
         let other = Remote {
             uid: "abc123".into(),
@@ -449,6 +463,7 @@ mod tests {
             last_played: 300,
             play_secs: 1,
             device: "Steam Deck".into(),
+            players: Vec::new(),
         };
         bring_in(&game, &mut slots, &other, &incoming, &thumb).unwrap();
         let names: Vec<&str> = slots.slots.iter().map(|s| s.name.as_str()).collect();
