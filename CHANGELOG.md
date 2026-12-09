@@ -4,7 +4,12 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
-## Unreleased
+## 0.1.0 (9 December 2026)
+
+The first public release. Pokémon Shield, Animal Crossing: New Horizons
+and Super Smash Bros. Ultimate are playable on Windows and a Steam Deck;
+The Legend of Zelda: Link's Awakening and Super Mario Odyssey are in
+progress. What changed since the first build:
 
 - Super Smash Bros. Ultimate joins the games list: tested with update
   13.0.5 on Windows (matches, four players, saving, a two-hour run of
@@ -176,7 +181,7 @@ docs/releasing.md for how a release is made.
   (guest-buffer copies kept until their own pages change, fewer
   allocations per draw).
 
-## 0.1.0 (unreleased, 1 December 2026)
+### The first build (1 December 2026)
 
 The first version of Homeport. Pokémon Shield (base game) plays at a steady
 30 fps on Windows and on a Steam Deck.
