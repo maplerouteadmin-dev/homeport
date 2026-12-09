@@ -67,6 +67,13 @@ pub struct ModuleLayout {
     pub text: (u64, u64),
     pub rodata: (u64, u64),
     pub data: (u64, u64),
+    /// Loaded by the program at run time through nn::ro (an NRO), so not
+    /// mapped at start: services/ro.rs maps it when the program asks.
+    #[serde(default)]
+    pub late: bool,
+    /// A late module's NRO module ID (hex), to recognise it by.
+    #[serde(default)]
+    pub module_id: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -94,6 +101,7 @@ pub struct Npdm {
     pub main_thread_core: u8,
     pub main_thread_stack_size: u32,
     pub program_id: u64,
+    pub system_resource_size: u32,
 }
 
 impl Npdm {
@@ -115,6 +123,7 @@ impl Npdm {
             main_thread_priority: *b.get(0xE)?,
             main_thread_core: *b.get(0xF)?,
             main_thread_stack_size: u32_at(0x1C)?,
+            system_resource_size: u32_at(0x14)?,
             program_id,
         })
     }
@@ -123,7 +132,8 @@ impl Npdm {
 /// Maps each module's segments with Horizon's states and permissions and
 /// copies the image into them.
 fn map_modules(k: &mut Kernel, layout: &Layout, image_base: u64, image: &[u8]) -> Result<(), String> {
-    for m in &layout.modules {
+    crate::services::ro::set_late_modules(layout.modules.iter().filter(|m| m.late).cloned().collect());
+    for m in layout.modules.iter().filter(|m| !m.late) {
         let mut mapped_to = m.base;
         let segments = [
             (m.text, state::CODE_STATIC, perm::RX),
@@ -164,6 +174,10 @@ fn setup_process(k: &mut Kernel, info: &ModuleInfo, image: &[u8], layout: &Layou
     let priority = npdm.map(|n| n.main_thread_priority as u32).unwrap_or(0x2C);
     if let Some(n) = npdm {
         k.program_id = n.program_id;
+        k.system_resource_size = n.system_resource_size as u64;
+        if n.system_resource_size > 0 {
+            k.alias = (layout::VAMM_ALIAS_BASE, layout::VAMM_ALIAS_SIZE);
+        }
     }
     crate::quirks::apply(k, layout);
     k.mem

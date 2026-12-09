@@ -566,6 +566,8 @@ pub struct InputSettings {
     pub graphics: crate::graphics::GraphicsSettings,
     /// Local wireless play (`[network]`; `SWRC_LDN*` override it).
     pub network: crate::net::NetworkFile,
+    /// A game's own switches in F1 > Game (options.rs), by key.
+    pub game_options: std::collections::BTreeMap<String, bool>,
 }
 
 impl InputSettings {
@@ -937,6 +939,7 @@ impl Devices {
     pub fn new(path: Option<PathBuf>) -> Self {
         let settings = path.as_deref().map(InputSettings::load).unwrap_or_default();
         settings.graphics.apply();
+        crate::options::remember(&settings.game_options);
         let gilrs = match gilrs::Gilrs::new() {
             Ok(g) => Some(g),
             Err(e) => {
@@ -1543,6 +1546,15 @@ impl Devices {
                 p.0 |= b::A;
             }
         }
+        // A test script (SWRC_PRESS) in a windowed run: its buttons too
+        // (this poll would otherwise undo them each time).
+        if let Some(held) = crate::input::scripted(crate::input::presented()) {
+            for (p, buttons) in held.iter().enumerate().take(crate::input::scripted_players()) {
+                if *buttons != 0 && p < merged.len() {
+                    merged[p].get_or_insert((0, (0, 0), (0, 0))).0 |= *buttons;
+                }
+            }
+        }
         for (player, s) in merged.iter().enumerate() {
             input.set_player(player, *s);
         }
@@ -1566,11 +1578,16 @@ impl Devices {
             Panel::Game(_) if keys.contains(&Key::Tab) => Some(Panel::List(0)),
             Panel::Game(_) if keys.contains(&Key::Escape) => None,
             Panel::Game(sel) => {
-                let mut sel = sel.min(3);
+                // Resume, Report, Local play, the game's options, Switch
+                // profile, Quit.
+                let options = crate::options::offered();
+                let switch = 3 + options.len();
+                let quit = switch + 1;
+                let mut sel = sel.min(quit);
                 for k in keys {
                     match k {
                         Key::Up => sel = sel.saturating_sub(1),
-                        Key::Down => sel = (sel + 1).min(3),
+                        Key::Down => sel = (sel + 1).min(quit),
                         Key::Enter if sel == 0 => return None,
                         // Local wireless play on or off (saved; read when a
                         // game starts).
@@ -1578,10 +1595,24 @@ impl Devices {
                             self.settings.network.local_play = !self.settings.network.local_play;
                             self.save();
                         }
+                        // A game's option: at once, and saved.
+                        Key::Enter | Key::Left | Key::Right if (3..switch).contains(&sel) => {
+                            let o = options[sel - 3];
+                            o.set(!o.on());
+                            self.settings.game_options.insert(o.key.to_string(), o.on());
+                            self.save();
+                        }
                         // Marks the moment and goes straight back to the
                         // game (the window says so on the picture).
                         Key::Enter if sel == 1 => {
                             self.problem_requested = true;
+                            return None;
+                        }
+                        // Switch profile: the game closes as with Quit and
+                        // starts again at Who's playing?.
+                        Key::Enter if sel == switch => {
+                            crate::host::request_restart();
+                            self.quit_requested = true;
                             return None;
                         }
                         Key::Enter => {
@@ -1969,7 +2000,13 @@ impl Devices {
                 lines.push(("Report a problem here".to_string(), sel == 1));
                 let lp = if self.settings.network.local_play { "On" } else { "Off" };
                 lines.push((format!("Local wireless play     < {lp} >"), sel == 2));
-                lines.push(("Quit game".to_string(), sel == 3));
+                let options = crate::options::offered();
+                for (i, o) in options.iter().enumerate() {
+                    let v = if o.on() { "On" } else { "Off" };
+                    lines.push((format!("{}     < {v} >", o.label), sel == 3 + i));
+                }
+                lines.push(("Switch profile".to_string(), sel == 3 + options.len()));
+                lines.push(("Quit game".to_string(), sel == 4 + options.len()));
                 lines.push((String::new(), false));
                 lines.push((
                     "Report a problem here (or F9 while playing) keeps this moment for a report you send from Homeport later, and returns to the game."
@@ -1981,12 +2018,15 @@ impl Devices {
                         .to_string(),
                     false,
                 ));
+                for o in &options {
+                    lines.push((o.note.to_string(), false));
+                }
                 if !self.game_note.is_empty() {
                     lines.push((self.game_note.clone(), false));
                 }
                 lines.push((String::new(), false));
                 lines.push((
-                    "Quit game closes the game. Save in the game first: progress since the game last saved is lost.".to_string(),
+                    "Switch profile closes the game and starts it again at Who's playing? (to play as someone else, or add a profile). Quit game closes the game. Save in the game first: progress since the game last saved is lost.".to_string(),
                     false,
                 ));
             }

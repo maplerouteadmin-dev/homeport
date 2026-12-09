@@ -88,6 +88,11 @@ impl Backend {
                 let s = s0.level(0, level);
                 let Some(lv_guest) = guest.get((s.addr - s0.addr) as usize..) else { continue };
                 let rows = s.unpack(bpp, lv_guest);
+                // SWRC_DUMP_RAW=1: the texels themselves too (small targets:
+                // float data a picture clips).
+                if crate::env_flag!("SWRC_DUMP_RAW") && s.width * s.height <= 512 * 512 {
+                    let _ = std::fs::write(dir.join(format!("{:x}_{}x{}_f{:x}_mip{level}.raw", s0.addr, s.width, s.height, s.format)), &rows);
+                }
                 let mut rgba = Vec::with_capacity((s.width * s.height * 4) as usize);
                 let mut ok = true;
                 for px in rows.chunks_exact(bpp as usize) {

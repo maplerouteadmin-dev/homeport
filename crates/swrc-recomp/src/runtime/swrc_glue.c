@@ -152,6 +152,13 @@ SWRC_EXPORT int swrc_module_set_host(const SwrcHost *h) {
  * Returns the halt code (0 when the guest function returned normally). */
 /* Indirect-jump log: each distinct (site, target) once, to ijump.txt when
  * SWRC_IJUMP_LOG is set (read once). */
+/* A function in this module or, through the host, another one. */
+static SwrcFn swrc_lookup_any(uint64_t addr) {
+    SwrcFn fn = swrc_lookup(addr);
+    if (!fn && g_has_host && g_host.lookup) fn = (SwrcFn)g_host.lookup(g_host.ctx, addr);
+    return fn;
+}
+
 static volatile int swrc_ijump_mode = -1;
 static uint64_t swrc_ijump_seen[1 << 16][2];
 void swrc_ijump(SwrcCpu *c, uint8_t *m, uint64_t t, uint64_t site, uint64_t func) {
@@ -172,12 +179,13 @@ void swrc_ijump(SwrcCpu *c, uint8_t *m, uint64_t t, uint64_t site, uint64_t func
     /* A branch to the link register that is no function entry is a return
      * (the SDK's longjmp ends `br x30` after restoring the registers its
      * setjmp saved): unwind to that call site as `ret` would. */
-    if (t == c->x[30] && !swrc_lookup(t)) { c->unwind = t; return; }
+    if (t == c->x[30] && !swrc_lookup_any(t)) { c->unwind = t; return; }
     swrc_icall(c, m, t);
 }
 
 void swrc_return_to(SwrcCpu *c, uint8_t *m, uint64_t addr) {
-    if (swrc_lookup(addr)) swrc_icall(c, m, addr);
+    SwrcFn fn = swrc_lookup_any(addr);
+    if (fn) fn(c, m);
     else if (addr == 0xD1FF00000000ull) swrc_missing_function(c, m, addr); /* differential testing */
     else c->unwind = addr;
 }

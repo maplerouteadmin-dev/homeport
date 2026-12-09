@@ -30,6 +30,14 @@ pub struct ModuleLayout {
     pub rodata: (u64, u64),
     /// .data and .bss.
     pub data: (u64, u64),
+    /// Loaded by the program itself at run time (an NRO given beside the
+    /// NSOs: nn::ro's LoadModule maps it here), not at start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub late: bool,
+    /// A late module's module ID (NRO header 0x40..0x60, hex): how ldr:ro
+    /// knows which one the program is loading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_id: Option<String>,
 }
 
 /// Modules are placed back to back, each starting on a page boundary.
@@ -102,6 +110,11 @@ pub fn load_set(inputs: &[(String, &[u8])], base: u64) -> Result<Image> {
     for (name, bytes) in inputs {
         let mut img = load(bytes, cur).map_err(|e| bad(format!("module `{name}`: {e}")))?;
         img.modules[0].name = name.clone();
+        // An NRO beside NSOs is one the program loads itself (nn::ro).
+        if inputs.len() > 1 && bytes.get(0x10..0x14) == Some(b"NRO0") {
+            img.modules[0].late = true;
+            img.modules[0].module_id = bytes.get(0x40..0x60).map(|b| b.iter().map(|x| format!("{x:02x}")).collect());
+        }
         cur += (img.mem.len() as u64).next_multiple_of(MODULE_ALIGN);
         parts.push(img);
     }
@@ -241,6 +254,8 @@ pub fn from_module(n: &Nso, base: u64) -> Result<Image> {
             text: range(&n.text, 0),
             rodata: range(&n.rodata, 0),
             data: range(&n.data, n.bss_size as u64),
+            late: false,
+            module_id: None,
         }],
         exports: BTreeMap::new(),
         raw: mem.clone(),

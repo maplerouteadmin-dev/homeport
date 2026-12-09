@@ -44,8 +44,27 @@ const LA_V101: &[Site] = &[
     site(0x159b0, 0x910782b3, "la:frame_job_kickoff_x21"),
     site(0x1049fd8, 0x9100e2a0, "la:owner_call_notify"),
 ];
+/// Animal Crossing: New Horizons 3.0.3: in the Nook Stop's purchase action,
+/// between looking the price up and taking it from the player's Nook Miles
+/// (swrc-runtime/src/acnh_miles.rs).
+const ACNH_V303: &[Site] = &[site(0xce1848, 0x2a0003e1, "acnh:nook_stop_price")];
+
 /// The frame job's vtable while it is live (both versions).
 const LA_FRAME_JOB_VTABLE: u64 = 0x1c51308;
+
+/// Super Mario Odyssey: sead::Heap's constructor, the instruction after the
+/// `csel` that picks the heap's flags with or without its lock (the
+/// constructor is at main+0x743eb8 in 1.0.0, by its symbol; the update has
+/// no symbols). The sites are from Super Odyssey PC Recomp
+/// (github.com/Simon3Sarkis/super-odyssey-pc-recomp, tools/odyssey_patches.py;
+/// MIT License, Copyright (c) 2026 Peiikai, Power Moon Recomp contributors
+/// and Super Odyssey PC Recomp contributors), which calls the update's build
+/// 1.4.1 (its file says 1.3.0). See swrc-runtime/src/smo.rs.
+// "smo:fog_read": in al::getF32FromLinearTextureF16, after the call that
+// maps the texture's memory pool (the sites Super Odyssey PC Recomp's
+// docs/FOG-READBACK.md gives for both builds; smo.rs).
+const SMO_V100: &[Site] = &[site(0x743fa4, 0x7901b66a, "smo:heap_lock"), site(0xa2b86c, 0x1b155b09, "smo:fog_read")];
+const SMO_V130: &[Site] = &[site(0x954ea8, 0x7901b66a, "smo:heap_lock"), site(0x7ac640, 0x1b155b09, "smo:fog_read")];
 
 /// (main module build ID, sites, data addresses: (offset, name)).
 type Table = (&'static str, &'static [Site], &'static [(u64, &'static str)]);
@@ -60,7 +79,64 @@ const TABLES: &[Table] = &[
         LA_V101,
         &[(LA_FRAME_JOB_VTABLE, "data:la:frame_job_vtable")],
     ),
+    ("FF1D1C05670DB6021C85B624A710B96300000000", ACNH_V303, &[]),
+    ("3CA12DFAAF9C82DA064D1698DF79CDA100000000", SMO_V100, &[]),
+    ("B424BE150A8E7D78701CBE7A439D9EBF00000000", SMO_V130, &[]),
 ];
+
+/// Instruction patches: (offset in main, word expected, word written).
+type Patch = (u64, u32, u32);
+
+/// Super Smash Bros. Ultimate 13.0.5: the nu:: engine allocator (a static
+/// constructor at main+0x37c9a20) reserves 62 GB of address space with
+/// nn::os::AllocateAddressRegion(0xf80000000), more than our whole guest
+/// reservation; these cut the region to 4 GB, with every constant derived
+/// from its size (the node pool at 4 GB - 14 MB, the first free range, the
+/// four bound checks). The application pool (3.2 GB) bounds what the game
+/// commits anyway. Sites and words from nxnative
+/// (github.com/seedds/nxnative, dm/games/01006A800016E000/patches.py; MIT
+/// License); checked against our dump.
+const SSBU_13_0_5_PATCHES: &[Patch] = &[
+    (0x37c9a5c, 0xb26113e1, 0xd2c00021), // mov x1, #0xf80000000 -> #0x100000000
+    (0x37c9a6c, 0xb27c7fe9, 0xd29ffe09), // node pool top, low: #0xffffffff0 -> #0xfff0
+    (0x37c9a70, 0xd2afe40b, 0xd2bfe40b), // node pool start: #0x7f200000 -> #0xff200000
+    (0x37c9a74, 0xf2afe409, 0xf2bfe409), // movk x9, #0x7f20, lsl 16 -> #0xff20
+    (0x37c9a78, 0xf2c001eb, 0xf2c0000b), // movk x11, #0xf, lsl 32 -> #0
+    (0x37c9a9c, 0xb26113e9, 0xd2c00029), // region end bound
+    (0x37c9b98, 0x528fe401, 0x529fe401), // first free range (64 KB units) #0x7f20 -> #0xff20
+    (0x37c9b9c, 0x72a001e1, 0x72a00001), // movk w1, #0xf, lsl 16 -> #0
+    (0x37c9c50, 0xb26113e9, 0xd2c00029), // region end bound
+    (0x37ca3cc, 0xb26113e8, 0xd2c00028), // region end bound (x8)
+    (0x37caf68, 0xb26113e9, 0xd2c00029), // region end bound
+];
+
+/// (main module build ID, patches): applied whole or not at all.
+const PATCH_TABLES: &[(&str, &[Patch])] = &[("21450C647B8C5940ED5B68218EA128FD3C5D597D", SSBU_13_0_5_PATCHES)];
+
+/// Applies this program's instruction patches to the image (both the
+/// analysed and the loaded bytes) before anything is lifted. Returns how
+/// many were applied; none if any site holds something else.
+pub fn patch(inputs: &[(String, &[u8])], img: &mut Image) -> usize {
+    let Some((_, main)) = inputs.iter().find(|(n, _)| n == "main") else { return 0 };
+    let Some(id) = build_id(main) else { return 0 };
+    let Some(mbase) = img.modules.iter().find(|m| m.name == "main").map(|m| m.base) else { return 0 };
+    let Some((_, table)) = PATCH_TABLES.iter().find(|(t, _)| *t == id) else { return 0 };
+    let at = |img: &Image, o: u64| (mbase + o - img.base) as usize;
+    let word = |b: &[u8], i: usize| b.get(i..i + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+    for &(o, old, _) in table.iter() {
+        let i = at(img, o);
+        if word(&img.raw, i) != Some(old) || word(&img.mem, i) != Some(old) {
+            eprintln!("swrc-recomp: patch site main+0x{o:x} holds something else; this build gets no patches");
+            return 0;
+        }
+    }
+    for &(o, _, new) in table.iter() {
+        let i = at(img, o);
+        img.raw[i..i + 4].copy_from_slice(&new.to_le_bytes());
+        img.mem[i..i + 4].copy_from_slice(&new.to_le_bytes());
+    }
+    table.len()
+}
 
 /// The main module's build ID (NSO header 0x40..0x54), as upper-case hex.
 fn build_id(nso: &[u8]) -> Option<String> {

@@ -559,6 +559,133 @@ windows: the boot (frames 1-1560, 3-7 fps), the island load
 (6961-8521, 6-28 fps) and a dozen single 120-frame windows at 10-16 fps
 through the run, most while a build ran on the same PC.
 
+## Steam Deck: a second GPU thread (5 December)
+
+On the island the Deck's GPU queue thread was near the whole frame (it
+translates the NVN command lists and records the Vulkan commands), so a
+busy frame missed 30 fps. Change (vk/record.rs, new; vk/backend.rs,
+vk/draw.rs): the queue thread still does everything that needs the back
+end's state or guest memory (it resolves each draw to Vulkan handles and
+copies what the draw reads), but the Vulkan calls inside a render pass
+(begin and end, dynamic state, descriptors, buffer bindings, draws,
+attachment clears) go in lists of handles and numbers to a recording
+thread, one primary command buffer per pass. Commands outside passes
+(uploads, copies, barriers) stay on the queue thread, in a command buffer
+for each stretch between passes. A submission waits for the recording
+thread, then submits all of them in the order they were begun, so the GPU
+sees the same commands in the same order. Objects stay alive as before:
+everything freed is freed after the submission that used it completed,
+which is after the recording thread finished with it. SWRC_GPU_THREADS=1
+is the one-thread path as before (the default is two; SWRC_GPUPROF also
+keeps one, its timestamps are taken in one command buffer). A command
+recorded on the queue thread while a pass is open would land after the
+pass: logged once ("recorded outside its render pass"); none seen in the
+runs below. A recording thread that stops is fatal at the next submit.
+
+Measured on the Deck (ACNH 1.0.0, headless, handheld, the island in front
+of the tent, ~3,800 draws a frame; averages of the 120-frame [perf]
+blocks on the island):
+
+| | queue thread (submits) | its draw recording | recording thread | fps (lowest block) |
+|---|---|---|---|---|
+| saves/2, one thread | 22.8 ms | 10.8 ms | - | 29.91 (28.1) |
+| saves/2, two threads | 21.7 ms | 8.0 ms | 5.1 ms | 30.01 (30.0) |
+| a later save, one thread | 26.7 ms | 10.7 ms | - | 29.85 (28.5) |
+| a later save, two threads | 25.8 ms | 8.1 ms | 5.0 ms | 29.93 (29.1) |
+
+The gain is small: about 1 ms a frame off the queue thread. The Vulkan
+calls themselves were never the bulk of it. With two threads, a sampling
+profile of the queue thread (perf, 15 s on the island) shows no driver
+time left; what remains is the NVN side (draw_on 6.8%, execute_at 6.3%,
+nvn::draw::execute 4.5%, stage_support 3.5%), memory copies in libc
+(~14%, mostly constant and geometry copies), the CPU-texture change
+checks (chunk_fingerprint and fingerprint, 8.2%), descriptors 3.8% and
+guest_uniform 2.7%. The recording thread spends most of its time waiting
+for lists. Cheaper uniform-buffer binding (dynamic offsets) would not
+help much for the same reason: binding is not where the time goes. Next
+for the Deck: the texture checks, the copies, and the NVN decode.
+
+Link's Awakening on the Deck gains more: the village wander, unpaced,
+frames 8041-9000, 38.7 fps with one thread and 48.9 with two (lowest
+block 36.9 and 40.9; queue thread 7.5 and 6.8 ms, recording thread
+1.8 ms; one run each).
+
+Checked with both settings, pictures compared run against run (they
+differ only by timing): Animal Crossing and Shield boot tests and Link's
+Awakening village wander on the PC and the Deck, Animal Crossing 3.0.3
+on the island on the Deck (4,200-4,350 draws: queue thread 22.4 -> 21.5
+ms, recording thread 5.4 ms, 29.82 -> 30.00 fps), Odyssey from the save
+after Cappy's scene into the Cap Kingdom on the PC.
+
+## Steam Deck: texture checks ask the kernel first (5 December)
+
+Without page write tracking (Linux), a CPU texture is found changed by
+hashing its bytes now and then (every submission for a texture seen
+changing, every 16 or 64 for steady ones, 4 MB slices of big ones). On
+the island that was about 50 checks and 12 MB hashed a frame, all but a
+hundredth of them finding nothing (SWRC_OPPROF's new "texture checks"
+line). Full write tracking (userfaultfd, SWRC_WRITE_TRACKING=1) stays
+off: its scans of every pool cost 25 ms a frame. What is new
+(memory.rs `texture_pages_written`, vk/backend.rs `TexWatch`): guest
+memory is registered with userfaultfd in asynchronous write-protect mode,
+but only the pages of the textures being checked are ever scanned, and so
+protected; a check first asks PAGEMAP_SCAN whether any page of the slice
+it would hash was written since that slice was last asked about, and
+hashes only if one was. Pages found written are remembered per page
+(slots modulo 65,536: a shared slot only costs a needless hash), so a
+scan for one texture doesn't lose a write to a page it shares with
+another. Hashed as before whatever the scan says: a slice never hashed
+since its upload, a verify (reinitialised) check, memory decommitted
+since (zeroed pages read as unwritten; counted after the madvise), a GPU
+write into guest memory overlapping it (imported memory; kept until its
+submission has surely completed), and a slice last hashed more than 512
+submissions ago. The cadence of checks is unchanged.
+SWRC_NO_TEXTURE_WATCH=1: as before. Windows: as before (write watching).
+
+Deck, ACNH 1.0.0 island (base1 save, frames 2761-3720, ~3,950 draws, no
+SWRC_OPPROF: it costs the queue thread ~5 ms), two runs each: hashed
+12 MB a frame -> 0; the scans cost 0.33 ms a frame; queue thread 23.0 and
+23.6 ms -> 22.4 and 22.8 ms; fps 30.0 both. Smaller than the 8% the
+profile gave the hashes: the scans and the kernel's side of them take
+part of it back.
+
+Not done, measured: the memory copies (~14%) are the constant and
+geometry copies of guest_uniform (no host import on AMD Linux): ~5,400
+copies and 6.4 MB a frame, nearly all made once per frame (a copy is
+reused within a submission; with SWRC_CHUNK=1000 instead of 300, 10%
+fewer copies). SWRC_CHUNK=1000 took ~2.4 ms off the queue thread (fewer
+submissions) but the GPU waited 1.6 ms more; see the next section. The NVN side
+(execute_at, draw_on, nvn::draw::execute) has no single hot spot in a
+frame-pointer profile (`target-fp`): texture views 12%, descriptors 16%
+(guest_uniform 14%) of the queue thread, inclusive.
+
+## Steam Deck: fewer submissions (5 December)
+
+The copies above are made per submission (the copy cache lives as long
+as its submission slot), and each submission has fixed work on the
+queue thread besides. SWRC_CHUNK, same window and save as above, no
+SWRC_OPPROF ("busy" is the queue thread less its GPU waits):
+
+| SWRC_CHUNK | queue thread | GPU waits | busy | fps |
+|---|---|---|---|---|
+| 300 (two runs) | 22.9, 23.0 ms | 3.0, 2.8 | 19.9, 20.2 | 30.0 |
+| 600 | 21.6 | 3.1 | 18.5 | 30.0 |
+| 1000 (two runs) | 20.2, 20.3 | 5.9, 5.6 | 14.3, 14.7 | 30.0 |
+| 2000 | 19.1 | 7.0 | 12.1 | 30.0 |
+| 0 (one per frame) | 18.7 | 6.6 | 12.1 | 30.0 |
+
+The GPU starts later with longer pieces, so the waits grow, but the
+thread's wall time still falls. A flat 1000 broke Link's Awakening on
+the Deck, though (village wander, frames 7921-9000, unpaced: 53.3 fps
+-> 37.9): at ~560 draws a frame it then submits once, at the end of
+the frame, and the GPU (the limit there) starts late. So the first piece
+of a frame stays at 300 draws, starting the GPU as before, and only the
+later ones are 1,000 (SWRC_CHUNK_LATER) on Linux: Link's Awakening
+submits as before, the island 5 times a frame instead of 13. Island,
+two runs: queue thread 19.5 and 20.1 ms (GPU waits 5.0, 5.2; busy 14.5,
+14.9), against 22.9 and 23.0 at 300; 30.0 fps. Windows keeps 300 for all
+pieces (not measured there). SWRC_CHUNK=300 gives the old behaviour.
+
 # The Legend of Zelda: Link's Awakening (01006BB00C6F0000)
 
 Bring-up on 1.0.0 + update 1.1.0 (account dump, base NSP and the update
@@ -818,3 +945,796 @@ earlier draw sampled. Sampled images are noted per draw; a pass whose
 targets include one gets a barrier first (~4-5 more a frame, no
 measurable cost). SWRC_NO_WAR_SYNC=1 turns it off.
 
+
+# Super Mario Odyssey (0100000000010000)
+
+Bring-up on 1.0.0 + the update (account dump, base NSP and the update as
+its own NSP), started 4 December 2026, following docs/process.md. The
+prior work was read first: the notes, with every source's licence, are
+in the bring-up's research file (summarised under "Leaned on" below).
+
+## Triage
+
+- Dump: base NSP (5.6 GB) plus the update NSP (0.6 GB; its file name says
+  1.3.0, v262144, and its CNMT is v4); `swrc extract` applied it and
+  checked every RomFS block against the dump's hashes (5.3 GB).
+- Modules: rtld, main, subsdk0, sdk. NintendoSDK 7.3 (the update): older
+  than any game so far (NVN API 53.313 chosen from the SDK string).
+- Build IDs of main: 1.0.0 `3CA12DFAAF9C82DA064D1698DF79CDA1`, the update
+  `B424BE150A8E7D78701CBE7A439D9EBF`. Other recompilation projects call
+  the update's build 1.4.1; it is the same program.
+- The update: 101,628 functions, 5.96 M instructions, 99.98% translated
+  (2 SIMD scalar gaps, 654 unallocated encodings: data in text), 16,211
+  unresolved `br`, 2 suspect jump tables (0x89b65e4, 0x9c900e8). Recomp
+  8 s; 155 C files, 513 MB; build 218 s (clang-cl), game.dll 132 MB.
+- 1.0.0: 119,127 functions, 8.28 M instructions, 99.99% (1 SIMD scalar
+  gap, 19 unallocated), 15,497 unresolved `br`, 6 suspect jump tables.
+  1.0.0 exports its C++ symbols (121,108 names: sead, al, the game's own
+  classes); the update is stripped (35,739 names, nearly all SDK).
+- The RomFS keeps its shaders inside SZS (Yaz0) archives
+  (ShaderData/*.szs), so `swrc shaders` finds none to prepare ahead.
+
+## First boot: three stops
+
+1. **No frame: the main thread spun in nn::hid's GetNpadStates.** SDK 7's
+   reader takes the lifo's count, copies that many samples and starts
+   again unless each sample's number follows the one before. Our writer
+   kept one count for all of an npad's lifos; when the game set its
+   styles (0x1f, then 0x7) the two-Joy-Con lifo joined with the count
+   carried over: 16 samples promised, one there. Found with SWRC_PROFILE
+   (12,001 of 12,001 samples in 0x9e05f80 itself) and the function's
+   generated C. Fixed for every game: a lifo set that changes starts its
+   count again (input.rs). Newer SDKs' readers never asked for more than
+   was there, so they were unaffected.
+2. **sead heaps without their lock** (not seen here: taken from Super
+   Odyssey PC Recomp, where it was an allocation failing now and then at
+   start-up in a heap with 392 MB free). The game makes some sead heaps
+   without a lock because its loader threads share the main thread's core;
+   on host threads they overlap. The recompiler hooks the instruction
+   after the constructor's flag choice (hooks.rs, both builds, by build ID
+   and instruction word) and the runtime sets the lock bit (smo.rs).
+3. **The shader translator** has to be beside swrc (`dotnet build
+   tools/xlate`); without it every draw is skipped and the log says so.
+
+With those: 60 fps from the first frame, the controller screen, then
+"Start / Start in Assist Mode" (the first-run choice) at about frame 700.
+
+## The opening was black: a table drawn once
+
+A on Start ran the opening (its subtitles showed, 520-620 draws a frame
+in 85 passes) on a black picture. The render-target dump had the scene
+lit and right in its HDR target; the pass after it, tone mapping, wrote
+black. That shader's whole output is one lookup in a 3D texture (8x8x8,
+B10G11R11): the colour grading table, which the game draws once when the
+scene loads, one draw into eight layers. That draw was skipped: a draw
+whose shader is still being translated, or whose pipeline is still being
+compiled, in the background is left out, which costs a repeated draw one
+frame and a one-off draw everything. SWRC_SYNC_PIPELINES=1 showed the
+whole opening. For this game draws now wait for their shader and
+pipeline (quirks.rs, `vk::pipeline::set_draws_wait`; SWRC_SMO_ASYNC=1
+turns it off); other games keep the background builds. From an empty
+shader cache the opening then plays whole: Bowser's airship, the fight,
+Mario's fall, the cap in the propeller, at 60.0 fps with the first
+scene's load at 19-45 fps while 1,400 shaders are translated.
+
+## Into the Cap Kingdom
+
+The opening ends, the game saves ("Saving..." shows), and Mario lies in
+the Cap Kingdom with Cappy circling him, at 60 fps (frame ~7,600 from a
+new game, about 2 min 10 s). The play guide ("Look Around") opens with
+its picture a black box: the guide's clips are H.264 MP4s
+(MovieData/*.mp4) through nn::movie, and the runtime's decoder takes
+VP8/VP9 only, leaving the SDK's own in place for the rest
+(`[movie] decoder type 1: the SDK's own`). SWRC_PRESS gained RUP, RDOWN,
+RLEFT and RRIGHT (the right stick) to answer the guide: the camera turns
+with it. Leaving and starting again loads the save ("Next Objective:
+Cappy of the Cap Kingdom" on the world map, then the same scene).
+
+## Mario "never gets up": the guide wants the camera raised
+
+Mario lay there with Cappy circling through 4,000 frames of A, B, Y and
+both sticks, which looked like a hang. It isn't one. 1.0.0's symbols name
+the scene's states: OpeningStageStartDemo goes Wait, BeforeCameraAuto,
+CameraAuto, CameraTutorial, WaitShowStandUpGuide, WaitStandUp, StandUp.
+exeCameraTutorial (0x80d9194 in 1.0.0) shows the "Look Around" guide and
+leaves only when the angle between the camera's direction and a fixed
+axis passes a threshold (al::calcAngleOnPlaneDegree): the player has to
+raise the camera from looking straight down to the horizon. Turning it
+left and right (what the first scripts did) never ends it. Holding the
+right stick up for a few seconds does: the guide changes to "Jump", a
+press stands Mario up, the HUD comes on, the game saves, and he runs and
+jumps about the Cap Kingdom at 60 fps (run `wake2`). Nothing to fix in
+the runtime; the play guide's clip and the motion sensors were not it.
+
+## A null read one load in eight: threads of one core
+
+The load from the title into the game crashed now and then (2 of 22
+loads): the main thread read a null pointer in the audio update (guest
+0x858b530 in the update's build: four mix values applied to an entry
+whose target was gone). Super Odyssey PC Recomp's kernel notes name the
+same crash: a helper thread on the main thread's core, at a lower
+priority, deletes the scene (HakoniwaStateDeleteScene, AudioDirector's
+finalize) and on a console never runs during the main thread's audio
+update. Its answer is ours too: emulated core scheduling (sched.rs, as
+for Link's Awakening), now on for this title (quirks.rs; SWRC_NO_CORES=1
+turns it off). 14 loads in a row ran clean with it, at the same 60 fps.
+
+## Shaders ahead of play
+
+`swrc shaders` found nothing: the game keeps its shaders in SZS archives
+(ShaderData/*.szs: Yaz0 over SARC), most of them BNSH files inside
+.bfsha (17,084 programs), the rest in the older SHAB format ("BAHS").
+The command now opens .szs archives and reads every BNSH inside.
+The keys didn't match the ones the game asked for, though: this NVN's
+control section is 0x848 bytes (its own header says so at 0x20) and we
+read 0x880, so the key took in 0x38 bytes of the file's next record,
+which holds addresses once the game has loaded the file. For this title
+those bytes are zeroed, in the runtime and in `swrc shaders`
+(`vk::shader::set_trim_control`). Other titles' keys are left as they are.
+17,021 programs prepare in about eight minutes, none failing. Of the 433
+shaders one load of the Cap Kingdom uses, 143 were then ready; 130 are
+variants made for a draw's state (never prepared ahead, in any game) and
+166 sit in the SHAB archives, whose table of code blobs isn't read yet
+(there are more blobs than control sections, so they don't pair off in
+order).
+
+## After a fall: the scene comes back white
+
+Fixed (see "Found" below). Mario runs off the island, the iris closes, and after the restart
+the ground is blown out to white (run `nav3`, frames 5050 on; `white1`
+has that frame's targets). The lit HDR target is already white, at both
+1600x900 and the dynamic 1440x810, and several of the small cube faces
+the lighting reads are solid white: what the scene's restart draws
+again (the environment maps, perhaps the exposure) comes out wrong the
+second time. Not seen before the first fall.
+
+Second look (still open). What is known:
+
+- It is the kingdom's ground fog, not exposure or lighting: a smooth
+  white layer with soft edges over the hills, Mario's cleared patch in
+  it, sky, moon and HUD untouched. It is there on the first frame the
+  iris opens (brightness of the lower half every ten frames, run
+  `wt_step`), not something that builds up.
+- It is intermittent: the same script gave the white scene in 6 restarts
+  and the right one in 2 (`wt_async`, `wt_final`: the right ones), so it
+  hangs on timing, not on a fixed sequence of draws.
+- It does not depend on draws waiting for pipelines (SWRC_SMO_ASYNC=1
+  gave one of each), on the image heap (SWRC_NO_IMAGE_HEAP=1) or on core
+  scheduling (SWRC_NO_CORES=1).
+- A load from the save without a fall has always been right.
+- The game reads the fog's height textures on the CPU
+  (al::getF32FromLinearTextureF16; Super Odyssey PC Recomp's
+  docs/FOG-READBACK.md). A hook that writes the texture back before the
+  read was added (smo.rs, SWRC_SMO_FOG_READ=1; off by default) and made
+  no difference to this.
+
+Found (5 December). The fog is an al::OceanWave: a sheet of 32,766
+vertices whose shader sets each vertex's height from three textures, one
+of them a top-down depth picture of the ground (al::OrthoDepthTexture,
+512x512 R16F), which is why the fog lies in the valleys. That picture is
+drawn once when the scene starts: three depth draws, then eight blur
+passes. Raw dumps of it (SWRC_DUMP_RAW=1) from a good and a white restart
+were the same inside and differed in an eight-texel frame round the
+edge: 0.41-0.49 on a good one, rising to 0.79-0.85 on a white one. The
+fog's shader samples the picture clamped to its edge, so ground outside
+it takes the edge's value (not checked, but it would be why a thin frame
+moves the fog over the whole start of the kingdom).
+
+The frame came from the blur's samplers. The game keeps one sampler
+object per blur pass and registers it in the pool again, under the same
+id, whenever a user changes its settings; the log of registrations
+(SWRC_VIEWLOG=1) shows each of the six set to linear / clamp to edge and,
+in the next batch of registrations (about a frame on), to clamp to
+border or back. A draw names its sampler by id and the descriptor was
+read when the draw ran, on the GPU thread: on time it read clamp to
+edge; late (the scene has just loaded) it read the later clamp to
+border, and the blur pulled the border colour in. At the first load all six read
+(5,1,7,7); at a restart the same passes read a mix of 7s and 5s
+(SWRC_DRAWLOG_KEY, new: one shader's draws with their samplers, cheap
+enough not to move the timing; logging by size made every restart white,
+which is what pointed at timing on our side).
+
+Fix, for this title (quirks.rs): the sampler descriptor is copied when
+the texture is bound (BindTexture/BindTextures are recorded with it) and
+the draw uses the copy. 16 restarts of 16 right with it, among them four
+under the logging that had made every one white; with it off
+(SWRC_SMO_LATE_SAMPLERS=1) 2 of 3 white again in the same batch. Other
+titles still read the pool when the draw runs.
+
+Not the cause, though real: every CPU read of the fog's textures is zero
+without the read-back hook (the depth picture and the 128x128 wave
+field; SWRC_SMO_FOG_LOG=1 logs the reads). The picture stays right with
+zeros; what the reads steer (Mario's and Cappy's ripples) is unchanged.
+
+The yellow strip at the right of the first screen is the game's own (the
+boot layout slides the picture left and shows the strap notice).
+
+## After Cappy's scene: the ground lit white
+
+Steered live (SWRC_PRESS_LIVE) from the Cap Kingdom save to the bridge:
+Cappy's scene plays (the talk, the flashback, Cappy becoming the cap), the
+"Throw Cap" guide comes up, play resumes and the game saves. From the
+flashback on the ground, the bridge and the roofs were lit flat white.
+
+Found (5 December): the frame's ambient occlusion picture (half size,
+two channels) was one flat value, and the pass that draws it bound its
+depth picture and its 4x4 noise texture with sampler id 0, where a good
+frame has three ids. Three more passes had lost theirs the same way. The
+engine keeps a table of the samplers in use, found by a 16-bit key and
+then compared with `nvnSamplerCompare`
+(agl::driver::NVNMgr::registerSampler / isEqual, by 1.0.0's symbols); the
+runtime did not have that call and answered 0, never equal, so every
+sampler took a row of its own: all 3,840 ids of the pool were handed out
+within one load (SWRC_SAMPLERLOG, new), about 640 in use in a frame, and
+some scenes in there was no row left for a new sampler.
+
+Fix (shared, nvn/objects.rs): `nvnSamplerCompare` and `nvnTextureCompare`
+compare what the two objects were made with. The same load now registers
+169 ids.
+
+Checked with it: a plain load, three falls and restarts (not white), the
+Animal Crossing and Shield boot tests. Not yet checked: a run through
+Cappy's scene itself (the scripted route to the bridge kept going wrong;
+it was steered by hand the first time), so the white ground there is
+explained and the cause removed, but not seen gone.
+
+## The play-test: fog over Mario, pacing, cutscene sound (5 December)
+
+The first windowed play (the update at 2560x1440, resolution scale 1.33,
+FXAA, 16x anisotropic filtering) gave four findings.
+
+**Fog over Mario.** In the Cap Kingdom's valleys the fog covered Mario.
+The game reads the fog's textures on the CPU
+(al::getF32FromLinearTextureF16) and, with nothing written back, read
+zeros. Super Odyssey PC Recomp found this first (docs/FOG-READBACK.md,
+MIT): with the texels read back the fog clears round Mario, and its
+1.0.0 trace reads 0x384f at depth texel (257,390). Ours, the update, now
+reads 0x3843 at (257,381). Same route from a save, shots every 60 frames
+(runs m_off*, m_on*, m_w*, m_still): without the read-back Mario was
+lost in the fog at the low-camera point in about three runs of four; with
+it he stayed visible in about half, the fog pressed down round him. So it
+helps and is on, but the fog's height still varies from run to run, also
+with the read-back that waits for the GPU; why is open.
+The first version waited for the GPU on each read: 1.6-1.9 ms of the
+game thread a frame, and a drain of the GPU queue. Now the GPU thread
+copies the two textures at each submission that drew them, and the game
+thread takes the newest copy once that submission is done (it waits for
+that one submission, never for the backend or the queue): 0.03-0.18 ms a
+frame, copies a frame old (SWRC_SMO_FOG_STATS=1). A version that took
+the backend's lock from the game thread found the GPU thread holding it
+on 6,000 of 9,600 reads, so its copies were two to four frames old, and
+Mario faded into the fog again. Odyssey only (its hook); other titles
+register no textures. SWRC_SMO_FOG_READ=0 off, =wait the waiting read.
+
+**Pacing.** The log had 49 windows of 120 frames at 65-75 fps: the vsync
+clock counted DwmFlush's returns, and on this 180 Hz desktop they came
+too often and too seldom (gaps of 2-10 ms where a refresh is 5.56). The
+clock now counts refreshes by time: the period and the last refresh's
+time from DwmGetCompositionTimingInfo, a thread sleeping to each refresh,
+the phase pulled towards the compositor's four times a second (shared,
+vsync.rs; SWRC_VSYNC_FLUSH=1 the old way). Windowed, from the same save:
+Odyssey 60.0 in every 120-frame window but a scene load's (DwmFlush:
+56-66); Animal Crossing 30.0 (DwmFlush: 30.0-34.0); Link's Awakening,
+held by its own frame time (28 ms), 33-36 either way. The clock's ticks:
+gaps of 4.4-7.7 ms round 5.56 (DwmFlush: 2.1-10.5).
+
+**Cutscene sound skips.** Not the audio renderer: DemoSoundSynchronizer
+(1.0.0 symbols, trySyncCommon at 0x800d4fc) pauses a cutscene's sound
+whenever it runs six frames or more ahead of the picture, so a cutscene
+below 60 fps skips. The opening ran at 42-45 fps in the play log (about
+1,200 draws a frame, the GPU thread's submissions 19 ms). Counters for
+the record (`[audren] gaps` lines; SWRC_SCHEDLOG=1 for waits for a core).
+
+## SHAB shader archives
+
+`swrc shaders` now reads the SHAB ("BAHS", version 9) archives too: a
+region of 0x20-byte records, one per stage of each program variation
+(size, stage, code offset into the code region, control section offset),
+then the code; the code region starts at the word at 0x1C and a code's
+length is in its control section, as in BNSH. 8,340 more programs
+(25,361 in all; 39 s on top of 76 s for the BNSH files). A load of the
+Cap Kingdom from a save with a copy of each cache (tools: the bring-up's
+shtest.sh): translated during the load, empty 639, BNSH only 381, both
+285 (215 of them variants made for a draw's state, which nothing
+prepares); the worst frame 1.66 s, 1.22 s, 1.15 s. What is left in that
+frame is pipelines (228 made, 0.46 s) and reading cached shaders (391,
+0.40 s), both cached after the first play.
+
+## The play guide's clips (H.264)
+
+The guide's clips (MovieData/*.mp4, H.264 480x272 with B-frames) now go
+to the system's own decoder (h264.rs; nothing bundled): Media Foundation's
+H.264 decoder on Windows, and on Linux libavcodec loaded at run time
+(sonames 58-62), with black pictures where there is none. movie.rs's
+decode thread takes it as it took libvpx. Two things made it work: the
+track format has no csd-0/csd-1, the extractor passes the whole avcC
+record under "avcc"; and both decoders are put in low-latency mode,
+because the title gives no more input until a picture comes out (Media
+Foundation held the first pictures back for reordering and the guide
+waited). The "Look Around" clip plays (run mv4). Codex wrote h264.rs from
+a brief; checked here with an MP4 (cargo test h264 -- --ignored, with
+SWRC_H264_TEST=<file>) and in the game. SWRC_MOVIE_AVC=0: the SDK's
+decoder, as before. Not yet tried on a Steam Deck.
+
+## Occlusion tests: the town's hidden objects
+
+At the play-test's settings (scale 1.33, FXAA, 16x anisotropy) the Cap
+Kingdom start (the town behind the hills) ran 50-58 fps windowed with the
+GPU thread's submissions at 15 ms a frame for about 1,250 draws; the
+opening's 600-draw scenes held 60 at 9.5 ms (runs pw_user, pw_cap). Draws
+are half of that time (about 6 us each to prepare and record). 490 of the
+1,250 are under a render condition: the game draws each object's bounding
+box between a samples-passed counter reset and a report, then the
+object's meshes under SetRenderEnableConditional on that report, so a
+console's GPU drops the hidden ones. Here every counter read 1 and all of
+them were recorded. Skipping all 490 (an experiment, wrong picture) gave
+10 ms and a steady 60, so they were worth testing for real.
+
+vk/occlusion.rs counts the boxes' samples with Vulkan occlusion queries
+(one pool per submission slot), reads the results back as soon as the
+timeline passes their submission, and a condition whose last two tests
+passed no samples skips its draws on the CPU. The guest's own report
+memory still reads 1. Odyssey only (quirks.rs); SWRC_SMO_OCCLUSION=0
+draws them all. Two windowed runs each way (ab_occ.sh): 225 of 476
+conditions skipped a frame, 1,242 draws down to 1,017, submissions
+13.3-14.8 ms down to 11.7, fps 54.6/58.7 to 59.0/58.7. The price is a
+frame's lag: with the camera turning, 5-44 skips in 120 frames (of about
+26,000) were of objects the same frame's test showed visible, drawn a
+frame late; 5-7 a window while the scene settled after the load, none with the camera still after that (runs rot1b, rot1c). A console
+skips them the same frame; a host GPU's condition (VK_EXT_conditional_
+rendering) would too but saves no recording time, which is the cost here.
+
+The cap "not seen in flight" (an earlier run, k_y1) does not happen on
+this build: thrown at frame 1700 from the Cap Kingdom start, Cappy flies
+out in front of Mario and back, with the fog read-back on and off (runs
+cy1, cy0). With it off the ground fog stands taller and the cap fades into
+it at the far end of the throw; k_y1 had that thick band in front of Mario
+with the camera lower, the likely reason it hid the cap. A scripted walk
+on from there (5,400 frames) ran without a crash or stall at 60 fps.
+
+## 1.0.0
+
+Builds in 632 s (two files fell back to lighter optimisation), game.dll
+178 MB. It stopped in GameSystem::init: nn::atk's
+HardwareManager::RequestUpdateAudioRenderer aborted. 1.0.0's SDK speaks
+the audio renderer's REV3, and the update's answer carried the render
+info (the elapsed frame count), which came with REV5; the old reader
+aborts on output it has no place for. The answer leaves it out below
+REV5 (audren.rs; no other game here is that old). With that 1.0.0 boots
+the same way and plays the opening at 60 fps.
+
+## Leaned on
+
+- Super Odyssey PC Recomp (github.com/Simon3Sarkis/super-odyssey-pc-recomp,
+  MIT; built on Power Moon Recomp and LAS Recomp, both MIT): the build
+  IDs, the heap-lock finding and its two sites, and the warning that the
+  game relies on threads of one core never overlapping (it emulates the
+  cores; ours is sched.rs, not turned on for this game yet).
+- OdysseyDecomp (github.com/MonsterDruide1/OdysseyDecomp, no licence
+  stated: read, nothing copied): names and the boot flow, against 1.0.0's
+  own symbols.
+- Open: the play guide's H.264 clips; the SHAB shader archives; the cap throw seen on
+  screen and play past it; emulated cores if a race shows; the Steam Deck.
+
+### Odyssey's occlusion tests and the two GPU threads
+
+Merging smo-next with the two-thread split: the occlusion queries
+(vk/occlusion.rs) are begun and ended in the render pass's command buffer,
+which on the two-thread path belongs to the recording thread. For now the
+recording thread stays off while occlusion tests are on (Backend::new,
+enable_occlusion), so Odyssey records on one thread as before; other games
+keep both threads. Checked: ACNH and Shield regress exit 0 at 30.0 fps
+(ACNH logs the recording thread), Odyssey from after_cappy at the user's
+settings 60.0 fps with 228 of 476 conditions skipped a frame.
+
+Now Odyssey has both. occlusion.rs no longer records anything itself: it
+keeps the bookkeeping and hands back the query to begin or end, which the
+back end records in the pass (one thread) or sends to the recording
+thread as Cmd::Query, in order with the pass's draws. The pool's reset may
+not be in a render pass, so with two threads it goes in a command buffer
+of the queue thread's, opened just before the submission's first pass
+(and so before it in the submission); a query is only begun once its
+slot's pool has been reset this submission. Results are read as before,
+when the timeline passes the submission or at the slot's fence.
+SWRC_GPU_THREADS=1 is the old path, SWRC_SMO_OCCLUSION=0 still draws all.
+Headless from after_cappy at the user's settings, standing still, frames
+1500-3000 (ab_thr.sh; runs th_g1_*, th_g2_*, th_g2o0_*): one thread
+submits 8.44/8.06 ms a frame, two threads 8.34/8.51 (the recording thread
+2.5-2.9 ms; the queue thread's own draw recording 3.5 -> 2.6-2.9 ms), two
+threads with occlusion off 9.27/9.05 at 1,242 draws; all 60 fps, 228
+conditions skipped a frame either way, none of them visible by then. So
+on this desktop, headless, the second thread is worth little here: the
+queue thread's time is the draws' resolving, not their Vulkan calls (it
+was the Vulkan calls that cost on the Steam Deck). The shots match: the
+same objects with one thread and two (th_cmp.png); what differs between
+runs is the height of the ground fog, which differs from run to run
+anyway (next section).
+
+### Odyssey's fog: why its height differs from run to run
+
+The fog read-back helped Mario stay visible at a low camera in about half
+the runs, and the fog's 128x128 wave field (al::OceanWave's displacement,
+RGBA16F, linear copy at 1a8438000) was much stronger in some runs than
+others. Followed back (runs fr_*; SWRC_RTLOG, SWRC_DRAWLOG_KEY,
+SWRC_WATCH):
+
+- The wave field is an FFT ocean. Its spectrum (128x128 RG16F,
+  1a6121000) is drawn once, when the scene starts, by ps_b3d10eb5 from a
+  256x1 RGBA16F table of random numbers (1a5f26000) and the wind (0.5,
+  0.866), speed 40, the same in every run. The spectrum differs per run
+  (its largest value 15.7, 20.2, 34.1 in runs fr_dc, fr_db, fr_da) and the
+  wave field with it (sd 136, 156, 188).
+- The table is written once by a loader thread (guest 0x8705750 in the update's main)
+  with numbers from a sead::Random it makes with Random::init()
+  (0x896e150): seeded from an SDK import of the tick counter, as sead's
+  Random::init() does. The table differs from run to run (fr_w1, fr_w2).
+  So each scene load draws a new sea, on a console too.
+- Within one run the field also swells and falls back over some 800
+  frames (one texel's value, read by the game every frame: -230 to +206
+  in fr_rip1, -338 to +272 in fr_rip1b; the shots of th_* standing still,
+  th_fog.png). Where Mario stands, the fog's surface is the depth picture
+  (the same every run: the game reads 0x3843 at (257,381)) plus this.
+
+So which copy the game reads is not the cause (the waiting read-back,
+exact to the frame, also lost him two runs in four), nor an uninitialised
+texture: the fog under Mario is higher or lower by a random sea per load
+and by the swell's phase. Nothing was changed for it; whether a console
+hides Mario the same way at those moments was not checked (no console).
+Seen on the way: a frame's reads can come from two copies (the newer one
+lands mid-frame; texel (1,60) read 0xcc68 five times, then 0xccbd, in
+frame 2000 of fr_rip1). SWRC_SMO_FOG_LOG lines now carry the frame.
+Super Odyssey PC Recomp's FOG-READBACK.md (MIT) has the read-back; it does
+not cover the wave field.
+
+### H.264 on Linux: planes with a negative stride
+
+h264.rs copied an FFmpeg plane with a negative linesize upside down: row
+y is at data + y * linesize whichever way the rows run, data pointing at
+the top row. Now it is read that way (plane(), moved out of the Linux
+module so a test runs everywhere). Not built for Linux here (the cross
+check stops at alsa-sys); the Steam Deck was busy.
+
+# Super Smash Bros. Ultimate (01006A800016E000)
+
+Bring-up on the base game + the 13.0.5 update (account dump, base NSP
+14.6 GB, the update as its own NSP 3.9 GB), started 6 December 2026,
+following docs/process.md.
+
+## Leaned on
+
+- OpenSmash-Ultimate (github.com/OpenSmash-Ultimate/OpenSmash-Ultimate):
+  a static recompilation of 13.0.5 to a Windows program, the merge of
+  WindowSmash and ssbu-recomp. GPL-3.0: read for understanding only, no
+  code copied.
+- nxnative (github.com/seedds/nxnative, dm/games/01006A800016E000; MIT):
+  a static recompilation of 13.0.5 for Apple devices. Its README and
+  patches are the main source for this bring-up (credited where used).
+- The prior-work notes, with every source's licence, are in the bring-up's
+  research file (32 findings; Codex did the reading).
+
+## Triage
+
+- Dump: base NSP (14.6 GB) plus the 13.0.5 update NSP (3.9 GB); `swrc
+  extract` applied it and checked every RomFS block (17.6 GB, almost all
+  of it `data.arc`). Modules rtld, main (41 MB compressed, text 0x39c8440),
+  subsdk0, sdk; NintendoSDK 8.2 (NVN 53.313). Main's build ID
+  21450C647B8C5940ED5B68218EA128FD3C5D597D.
+- Main and the SDK: 167,534 functions, 54.5 M instructions, 99.99%
+  translated (3 FP scalar, 2 SIMD scalar gaps; 920 unallocated encodings:
+  data in text), 23,891 unresolved `br`, 7 suspect jump tables. Recomp
+  2.5 min, 530 C files, 4.5 GB; build 60 min on 8 cores (clang-cl; many
+  files fall back to lighter optimisation after 5 min), game.dll 1.1 GB.
+
+## The engine reserves 62 GB at start
+
+First boot: a host crash at the first `nn::os::AllocateAddressRegion`,
+from main+0x37c9a64, before nnMain: the nu:: engine allocator's static
+constructor asks for 0xf80000000 bytes (the console's 64 GB alias region
+holds it; our whole guest reservation is 64 GB). nxnative cut it to 4 GB
+with 11 instruction patches in four functions (every constant derived
+from the region's size). The recompiler now has per-build instruction
+patches beside its hook sites (hooks.rs, applied to the image before
+analysis, all or none); the 11 words were checked against this dump.
+
+## Fighters are NROs inside data.arc
+
+The fighter, item and common code is 98 NROs (203 MB) inside data.arc,
+registered by 14 NRRs in `romfs:/.nrr` (764 hashes, 666 of them obsolete
+copies still in the archive) and loaded through nn::ro as they're needed.
+
+- `swrc nros --romfs game/romfs --out game/nro` (Codex: a data.arc reader
+  in swrc-formats, pure-Rust zstd) writes the 98 current ones.
+- `swrc recomp` takes them (`--nros`, default `nro` beside the ExeFS) as
+  *late* modules after the NSOs, in name order: recompiled into the same
+  image but not mapped at start (swrc_modules.json `late`, `module_id`).
+- `ldr:ro` / `ro:1` (services/ro.rs): MapManualLoadModuleMemory finds the
+  module by its NRO module ID, maps its segments at its fixed address and
+  copies the program's bytes there; the game's own nn::ro relocates and
+  links, as on the console. Unmap unmaps.
+- Size: lifted as they were, the NROs made 3.46 M functions and 23.4 GB
+  of C: the fighter scripts have a C++ landing pad every few instructions
+  (2.78 M), each lifted as its own function with the shared cleanup after
+  it. Landing pads in late modules are no longer seeds (an exception that
+  comes is learned at run time): 455 k functions, 7.1 GB of C with main.
+
+## First boot to the fighter select screen (6 December)
+
+With the 4 GB cut, in order:
+
+1. **AllocateAddressRegion still crashed: VAMM off.** nn::os's
+   VammManager (the SDK's virtual address memory, which the engine's
+   address region comes from) is set up only when GetInfo 16 (the
+   process's system resource size) is nonzero; we answered 0. Smash's
+   NPDM asks for 16 MB (offset 0x14), every other game here 0. GetInfo
+   16/17/20 now come from the NPDM; such a process gets an 8 GB alias
+   region at 32 GB (the 4 GB one can't hold a 4 GB region and its guard),
+   and svcMapPhysicalMemory / svcUnmapPhysicalMemory (0x2C/0x2D) map and
+   unmap the pages of a range there.
+2. **A switch the jump-table search missed** (main 0x83db950): between
+   the `add` into x8 and the `br x8`, fifteen vector instructions, one of
+   them `fmul v8.4s`, which the backwards search took for a write of x8.
+   FP/SIMD writes are skipped now: 16 more tables in main.
+3. **mii:e** was a stub with no database object: a minimal Mii database
+   (empty, six default Miis).
+4. **nn::hid asserted in GetVibrationDeviceHandles**: the npad's style
+   set had two styles (Full Key and Joy-Con pair, which Animal Crossing's
+   party play needs). Smash gets one style per controller (quirks.rs).
+5. **Fibers.** phx::Fiber jobs run on nn::os fibers, which switch stacks
+   in DispatchFiberContext (push callee-saved, store sp, load the other
+   sp, pop, ret). Recompiled code can't return into another stack's
+   frames: each guest fiber now runs on a host fiber of its own (Windows
+   fibers; ucontext on Linux) with its own Cpu, and DispatchFiberContext
+   is replaced (fiber.rs). A fiber resumed by another thread takes that
+   thread's identity (user pointer, TLS registers).
+   With that: the opening movie, whole, at 60 fps.
+6. **setjmp** was spelled `__setjmp` in the symbol the image kept, so its
+   call sites weren't resume points: a longjmp at the title stopped there.
+7. **The offline web applet** (0x17, at the first menu) must answer a
+   WebCommonReturnValue (0x1010 bytes: exit reason, last URL, its size);
+   nn::web asserted on our 16 bytes.
+
+Then: the title, the first-launch spirits, the main menu, and the fighter
+select screen, steady at 60 fps (4,200 frames, exit 0). The game loads
+its first NROs on the way (ldr:ro); with main alone it carries on without
+them until a match needs a fighter.
+
+## First match (7 December)
+
+A Solo Battle against a level 3 CPU plays. Seen: the countdown, the
+stage, both fighters, damage, a lost stock, the music track name, 60 fps.
+Headless runs use a press script from boot (A:/tmp/ssbu/run.sh). What it
+took after the fighter select screen:
+
+1. **The late modules' code in a DLL of its own** (game_late, from the
+   98 NROs: 1,270 C files).
+2. **Returns into the other DLL.** A return address in game_late, met
+   in game.dll's glue, wasn't found: SwrcHost gained a `lookup` callback
+   (V3; V1/V2 tables still load), so swrc_return_to and swrc_ijump find
+   functions in both.
+3. **Landing pads in the fighter scripts.** lua2cpp stops a script by
+   throwing L2CExceptionShutdown, so any fighter's pads may be landed on.
+   Each pad as a function of its own copied the rest of its script: 18 GB
+   of C. Late pads are now walked in block mode: a forward branch starts a
+   shared function (also block mode) and falling through into a pad
+   tail-calls it. 9.6 GB of C (7.7 without pads), 4.2M functions.
+4. **The late DLL past 2 GB** (2.16 GB at /O2) wouldn't load. game_late is
+   built at /O1 when its C passes 4 GB (SWRC_LATE_OPT overrides): 1.8 GB.
+   Each module has its own build stamp, so this leaves game.dll's
+   objects alone.
+5. **Shader control sections.** NVN reads a program's control section at
+   nvnProgramSetShaders, and Smash frees its copy after. We read it at
+   bind time, which gave garbage (lengths like 0x24924924) and no
+   fighters or stage. It's now copied at SetShaders and kept under a
+   tagged handle (draw.rs keep_control). A failed stage is retried when
+   its control section changes. The shader code cap is 64 MB (one real
+   program declares 10 MB; 4 MB made every frame black).
+6. svc: the ASLR region ends below the VAMM alias region, and unmapping
+   physical memory takes only Normal pages: the time service's shared
+   memory landed in the alias region and was handed out or unmapped.
+
+7. **Callbacks registered with adrp+add** (a dispatcher at 0xb8ffdfc
+   calls them) were found by the pointer scan but rejected: the
+   plausibility walk failed on any unsupported instruction among the
+   4,096 it follows, tail calls included. For main-program addresses it
+   is lenient past the first 16 instructions now: about 100 more
+   functions, and the learned ones stopped coming.
+
+Then a whole 2:30 timed match against a level 3 CPU to the results
+screen (Kirby won), 17,500 frames at 60 fps, no fatal.
+
+ACNH and Shield, headless with this runtime: exit 0, 30 fps, rendering
+(their DLLs weren't recompiled; the analysis change reaches them on the
+next recompile).
+
+## Colours (7 December)
+
+Matches were tinted neon (green skies, purple stone), some stages black
+with shards. A render target dump (SWRC_DUMP_TARGETS) showed the HDR
+scene right and the tonemap pass wrong. Its colour grading cube, a
+16x16x16 RGBA8 3D texture from the game's files, is block linear with
+GOBs stacked in Z (block depth 16); we read 3D textures as separate 2D
+slices, so the cube's slices were mixed. 3D textures with a block depth
+are recorded at nvnTextureInitialize and reordered into slices on upload
+(layout.rs slices_of_3d). Stages now show their real colours.
+
+Ruled out on the way: the vertex buffer mirror (SWRC_NO_MIRROR made no
+difference), compute (no compute shader in a match writes images).
+
+Open: a null read at a match start (guest 0x82b78c0, a thunk handed a
+null object; 2 runs in about 30; fixed later: an invalid Mii, see
+below); 4 suspect jump tables.
+
+## Stages from stale memory (7 December)
+
+Most stages drew giant flat slabs, black scenes, invisible fighters;
+which ones changed from run to run (stage and opponent are random), and
+the slabs flickered frame to frame. A wing of the plane on the
+Wii-Sports island stage drawn across the screen at the countdown said
+it was models, not scenery; the shadow map was full of junk triangles.
+
+Ruled out: the instruction translation (tools/fuzz_lift.py now reads
+NROs and directories: main's 49,747 SIMD/FP words and 80,000 of the
+NROs' 135,668 data-processing words against Unicorn, one edge case,
+FRSQRTS of a denormal times infinity), a single shader (SWRC_SKIP_CYCLE
+and SWRC_SKIP_IDX cycle skipped shader groups or draw-number ranges
+through windows of frames, so one run shows the same stage with and
+without each), the mirror, the recording thread.
+
+Three faults in how guest memory reaches the GPU, the last the big one:
+
+1. Imports can overlap (a chunk made around a later pool starts below an
+   earlier, smaller chunk). The lookup took the nearest import below an
+   address and gave up when that one didn't reach it, so a compute
+   shader's storage buffer (Smash skins on the GPU, into vertex buffers)
+   was bound as a copy and its writes were lost. It now looks further
+   back.
+2. When the chunk's start was taken by an import that didn't reach the
+   pool, nothing was imported and the range was copied. The pool is now
+   imported by itself (SWRC_NO_SELF_IMPORT=1 for the old way); a copy
+   that remains is reported once.
+3. A Vulkan import holds the physical pages it was made over. Guest
+   unmap decommitted pages (VirtualFree / madvise) and a later map
+   committed new ones at the same address: inside an imported chunk the
+   GPU kept the old pages, the title wrote the new. Smash unmaps and maps
+   heap memory inside imported chunks during a match. Imported ranges are
+   now recorded (memory::pin) and an unmap inside one zeroes the pages
+   instead of decommitting them. Every stage tried since draws right.
+
+Also: a storage buffer found through a c0 descriptor is bound from its
+address rounded down to 16 (the translator's GlobalToStorage offsets are
+from there); none unaligned seen in Smash.
+Recompile ~4 min, late build ~65 min at /O1.
+
+### Four players, and a hitch every 16 pipelines (7 December)
+
+SWRC_PLAYERS=4 with per-player press scripts (P2.A, P3.LEFT...): players
+2-4 join on the fighter select screen, pick and fight to TIME, all four
+inputs live. The hands all start on the same spot, so each needs its own
+offset to land on a different fighter.
+
+The match dipped to 47 fps at times: single draws of ~200 ms. SWRC_OPPROF
+now names any op over 50 ms ([slowop]) and the draw phase ([slowdraw]);
+the time was in `prepared`, in the pipeline cache's `collect`, which
+saved the whole Vulkan pipeline cache every 16 new pipelines on the GPU
+thread. Smash's is 86 MB. The save now runs on a thread of its own
+(skipped while the last one runs; a final save at exit waits for it).
+After: every two-second window of a four-player match at 59.9 fps or
+more.
+
+Fiber jobs now set the crash handler's current Cpu, so a fault inside
+one gives the fiber's backtrace, not the parked thread's (the 0x82b78c0
+match-start fault; found below).
+The lifter handles FCVT single/double to half (3 in Smash), fuzz-checked.
+
+### The match-start crash: an invalid Mii (7 December)
+
+The ~4% fault in 0x82b78c0 (reading 0x48b4) under the phx job system.
+Not ordering (STLR/LDAR now keep ARM's order anyway: no change in the
+rate) and not GPU writes: a crash dump of the context object (x24, now
+printed with SWRC_CRASH_REGS) showed NVN memory pools ("NVmp") and a
+null at +0x288. That pointer is a Mii model's 0x48d8-byte buffer, set
+only if nn::mii::ParamCharInfoAccessor::IsValid passes (the stubs at
+0xb9c5510/20 name it, by import order). Our mii service's plain Mii had
+its fields a few bytes off the CharInfo layout: eyebrow rotate 12, mouth
+scale 10, eyebrow y 0, out of range, so every Mii was invalid; the
+model was skipped and used anyway. The CharInfo is now the default Mii,
+field by field (a test keeps the ranges). 0 crashes in 45 match starts
+after, 2 in 45 before.
+
+## Smash on the Steam Deck, compiled with the PC's help (8 December)
+
+- Preparing on the Deck alone: game.so took 5.5 hours (530 files), and the
+  late module's 1,270 files were heading for another five. The PC
+  compiled the remaining 548 for the Deck (clang 22, Linux target, the
+  Deck's headers) in about 40 minutes while the Deck kept going; the
+  Deck then linked. Homeport now does this itself: Compile on > My PC
+  (`swrc_recomp::remote`, over the save sync link).
+- game_late.so failed to link on Linux: 2.0 GB of code and data,
+  "relocation truncated to fit". Its unwind tables were 15%: without
+  them (objcopy here; `-fno-asynchronous-unwind-tables` for the late
+  module from now on) it is 1.9 GB and links.
+- Played headless on the Deck from a fresh save (soak press script,
+  20,000 frames): opening, menus, two matches against a CPU, no crash.
+  Menus 60 fps; matches mostly 52-60 fps with dips to 28-40 at match
+  starts and transitions (first run: shaders translated as they came).
+- Compile on > My PC, tried between the Deck and the PC (8 December):
+  Super Mario Odyssey 1.3.0's 155 files (513 MB of C) built on the Deck
+  in 2 min 33 s with the PC compiling ten at a time (`swrc build` with
+  SWRC_HELPER, `swrc compile-helper` on the PC through an SSH tunnel:
+  the Windows firewall blocks a new program's port; Homeport's own port
+  is the one users get). The module ran the opening at 60 fps.
+
+### Stages black or flat on the Deck: lost compute writes (9 December)
+
+A 30-minute run on the Deck (108,000 frames, a screenshot every 6,000)
+showed Great Plateau Tower under one huge flat brown shape, and another
+stage cut off on the right in white streaks. With a screenshot every
+600: whole matches with only the HUD on black, and frames covered in
+flat red, brown or grey slabs, on most stages. The PC's two-hour soak
+never showed it.
+- SWRC_SYNC_GPU (the game waiting for every submission): no help.
+- SWRC_HOST_IMPORT=1 on the Deck: every stage right, at 13 fps.
+- The PC with SWRC_NO_HOST_IMPORT=1 (copying, as the Deck does): broken
+  like the Deck. Without copy reuse within a submission: still broken.
+So it is copy mode, not the Deck. Smash skins its models in compute
+shaders writing storage buffers its vertex shaders read; copied, those
+writes went to the copy and were lost (the same giant slabs fixed for
+imported memory on 7 December, imported_at).
+Now, for Smash (quirks.rs; SWRC_IMPORT_WRITTEN=1 for any title), the
+pools bound as storage buffers are imported by themselves, and reads in
+them use the import; everything else is still copied. One frame in 30
+minutes still showed grey slabs: a 144 KB storage pool freed between
+matches and made again larger at the same address kept its old, smaller
+import ("no import covers it"); a larger pool now replaces it.
+After: 30 minutes on the Deck, nine stages, every screenshot right,
+57.7 fps median (p10 48). On the PC with SWRC_NO_HOST_IMPORT=1 two
+matches right. ACNH and Shield on the PC unchanged (30 fps, both exit 0);
+neither sets it, so the Deck runs them as before.
+### Steam Deck (6 December)
+
+First run on the Deck: master's sources built in the distrobox container,
+game.so compiled there (155 C files, 513 MB, 725 s on the Deck's 4
+cores), 6.0 GB copied over (romfs.bin, the recomp's C, fonts, a save).
+Headless, update 1.3.0:
+- Boot to the controller screen and Start / Assist Mode: 60 fps (deck1).
+- New game, the opening on Bowser's airship whole: 57-60 fps (deck2).
+- The after_cappy save, Cap Kingdom: 52-55 fps at ~1,080 draws a frame
+  (60 on the PC); loads dip to 27-36. The "Throw Cap" guide clip plays:
+  "[movie] configure 480x544: H.264 with libavcodec 62" and pictures right
+  way up (deck3). No crash or stall in 10,400 frames.
+- The save was found only once copied to the Deck's own user folder
+  (user_930fec..., the PC's is user_7377...): a save carried by hand
+  between machines lands under the wrong user. Not changed here.
+Odyssey is in Homeport's SUPPORTED list from today, tested with update
+1.3.0.
+
+### Two players (6 December, PC)
+
+Headless from after_cappy with SWRC_PLAYERS=2, driven live (run p2a):
+the title offers "Resume 2P"; "Play as a Team" calls the controller
+applet (0xc) for 2-2 players, which the built-in one answers, and the
+Cap Kingdom loads in Two-Player Mode (the 2P marker over Mario). Player
+2's Y throws Cappy and their stick steers him (off screen and back) with
+Mario standing still; with player 1 walking Mario at the same time,
+player 2 throws Cappy the other way. Not tried: Joy-Con pairs held
+sideways, motion throws, a whole level.
+
+### Steam Deck tuning (6 December)
+
+Cap Kingdom from after_cappy, 3,600 frames, per-120-frame fps from frame
+1500 (smo_ab.sh on the Deck):
+- Handheld 1x (the Deck default) and docked 1x: 53-60, falling to 53-55.
+  The GPU thread: submits 13-14 ms (GPU waits 4.5, draw recording 5).
+- 0.75x: 60 locked after the arrival, docked and handheld; 0.85x: 54-59.
+- Handheld at 0.75x (960x540) breaks the picture: the ground dark and
+  speckled (cmp/sheet.png). Docked at 0.75x (1200x675) is right.
+- A cap at 30 is no way out: the game's logic runs per frame.
+So quirks.rs: Odyssey on a Steam Deck is told it is docked and draws at
+0.75x the chosen resolution (SWRC_SMO_DECK_FULL=1: off).
+While a guide clip played, frames fell to 44-58 with the GPU thread at
+12 ms: perf showed movie-decode (libavcodec, software) at 11% of all
+samples. The decode thread now runs at nice 10 on Linux. Result (nice1,
+nice2): 60.0 +-0.5 in every window from frame 1920 to 3600, both runs.
+Left: the first ~6 s after arriving in the kingdom (the autosave and the
+scene starting) run 42-51 with submits at 11.7 ms: the game's own work,
+not the GPU thread. Not looked into.

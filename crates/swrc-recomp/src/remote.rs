@@ -1,0 +1,450 @@
+//! Compiling on another machine: a Steam Deck's build hands its C files to
+//! a linked PC, which compiles them for the Deck many times faster.
+//!
+//! The Deck preprocesses each file itself (so the PC needs no Linux
+//! headers, only clang, which builds for any target), sends it, and gets
+//! the object file back; it still links the module itself. The two
+//! machines are the ones Homeport linked for save sync (`swrc-gui`'s
+//! `net.rs`): the same port, and a connection proves both sides know the
+//! link's secret, then every message carries an HMAC-SHA256, so nobody
+//! else on the network can send a file to compile or change an object
+//! file on its way back.
+//!
+//! Homeport passes the helper to `swrc build` in the environment:
+//! SWRC_HELPER (the PC's address), SWRC_HELPER_ID (this machine's link
+//! id) and SWRC_HELPER_SECRET (the link's secret, hex).
+
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::time::Duration;
+
+pub const PORT: u16 = 47821;
+const MAX_FRAME: usize = 1 << 30;
+
+pub fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(k.map(|b| b ^ 0x36));
+    for p in parts {
+        inner.update(p);
+    }
+    let mut outer = Sha256::new();
+    outer.update(k.map(|b| b ^ 0x5c));
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+fn nonce() -> [u8; 32] {
+    use std::hash::{BuildHasher, Hasher};
+    let mut out = [0u8; 32];
+    for (i, chunk) in out.chunks_mut(8).enumerate() {
+        // RandomState is seeded from the OS's random source.
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_usize(i);
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
+        chunk.copy_from_slice(&h.finish().to_le_bytes());
+    }
+    Sha256::digest(out).into()
+}
+
+fn send_raw(s: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
+    s.write_all(&(data.len() as u32).to_le_bytes())?;
+    s.write_all(data)
+}
+
+fn recv_raw(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut n = [0u8; 4];
+    s.read_exact(&mut n)?;
+    let n = u32::from_le_bytes(n) as usize;
+    if n > MAX_FRAME {
+        return Err(std::io::Error::other("frame too large"));
+    }
+    let mut b = vec![0u8; n];
+    s.read_exact(&mut b)?;
+    Ok(b)
+}
+
+fn json_raw(s: &mut TcpStream) -> std::io::Result<serde_json::Value> {
+    serde_json::from_slice(&recv_raw(s)?).map_err(std::io::Error::other)
+}
+
+/// An authenticated connection (as in net.rs): each frame carries an HMAC
+/// over a counter and its bytes.
+pub struct Conn {
+    s: TcpStream,
+    key: [u8; 32],
+    sent: u64,
+    got: u64,
+}
+
+impl Conn {
+    fn send(&mut self, data: &[u8]) -> std::io::Result<()> {
+        let mac = hmac(&self.key, &[b"s", &self.sent.to_le_bytes(), data]);
+        self.sent += 1;
+        let mut f = mac.to_vec();
+        f.extend_from_slice(data);
+        send_raw(&mut self.s, &f)
+    }
+    fn recv(&mut self) -> std::io::Result<Vec<u8>> {
+        let f = recv_raw(&mut self.s)?;
+        if f.len() < 32 || !same(&f[..32], &hmac(&self.key, &[b"s", &self.got.to_le_bytes(), &f[32..]])) {
+            return Err(std::io::Error::other("message failed its check"));
+        }
+        self.got += 1;
+        Ok(f[32..].to_vec())
+    }
+    fn send_json(&mut self, v: serde_json::Value) -> std::io::Result<()> {
+        self.send(v.to_string().as_bytes())
+    }
+    fn recv_json(&mut self) -> std::io::Result<serde_json::Value> {
+        serde_json::from_slice(&self.recv()?).map_err(std::io::Error::other)
+    }
+}
+
+fn pack(data: &[u8]) -> Vec<u8> {
+    use flate2::write::DeflateEncoder;
+    let mut e = DeflateEncoder::new(Vec::with_capacity(data.len() / 6), flate2::Compression::fast());
+    let _ = e.write_all(data);
+    e.finish().unwrap_or_default()
+}
+
+fn unpack(data: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len() * 6);
+    flate2::read::DeflateDecoder::new(data).read_to_end(&mut out)?;
+    Ok(out)
+}
+
+// --- The machine that asks (the Deck) -----------------------------------------------------
+
+/// The linked machine `swrc build` may hand files to (from the environment).
+#[derive(Clone, Debug)]
+pub struct Helper {
+    pub addr: String,
+    id: String,
+    secret: Vec<u8>,
+}
+
+impl Helper {
+    pub fn from_env() -> Option<Helper> {
+        let addr = std::env::var("SWRC_HELPER").ok().filter(|a| !a.trim().is_empty())?;
+        let id = std::env::var("SWRC_HELPER_ID").ok()?;
+        let secret = unhex(std::env::var("SWRC_HELPER_SECRET").ok()?.trim()).filter(|s| s.len() == 32)?;
+        Some(Helper {
+            addr: addr.trim().to_owned(),
+            id,
+            secret,
+        })
+    }
+
+    pub fn new(addr: &str, id: &str, secret_hex: &str) -> Option<Helper> {
+        let secret = unhex(secret_hex).filter(|s| s.len() == 32)?;
+        Some(Helper {
+            addr: addr.to_owned(),
+            id: id.to_owned(),
+            secret,
+        })
+    }
+
+    /// Opens a connection; the helper answers with how many files it
+    /// compiles at once.
+    pub fn connect(&self) -> std::io::Result<(Conn, usize)> {
+        // "ip", or "ip:port" (a helper on another port: `swrc compile-helper`).
+        let at: SocketAddr = match self.addr.parse::<std::net::IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, PORT),
+            Err(_) => self.addr.parse().map_err(std::io::Error::other)?,
+        };
+        let mut s = TcpStream::connect_timeout(&at, Duration::from_secs(5))?;
+        s.set_read_timeout(Some(Duration::from_secs(60)))?;
+        s.set_nodelay(true)?;
+        send_raw(&mut s, serde_json::json!({ "kind": "compile", "id": self.id }).to_string().as_bytes())?;
+        let r = json_raw(&mut s)?;
+        if let Some(e) = r.get("error").and_then(|e| e.as_str()) {
+            return Err(std::io::Error::other(e.to_owned()));
+        }
+        let theirs = r
+            .get("nonce")
+            .and_then(|v| v.as_str())
+            .and_then(unhex)
+            .filter(|n| n.len() == 32)
+            .ok_or_else(|| std::io::Error::other("not linked there"))?;
+        let mine = nonce();
+        let proof = hmac(&self.secret, &[b"compile-a", &theirs, &mine]);
+        send_raw(&mut s, serde_json::json!({ "nonce": hex(&mine), "proof": hex(&proof) }).to_string().as_bytes())?;
+        let back = recv_raw(&mut s)?;
+        if !same(&back, hex(&hmac(&self.secret, &[b"compile-b", &mine, &theirs])).as_bytes()) {
+            return Err(std::io::Error::other("the other side isn't who it says"));
+        }
+        let mut c = Conn {
+            s,
+            key: hmac(&self.secret, &[b"compile-key", &theirs, &mine]),
+            sent: 0,
+            got: 0,
+        };
+        let hello = c.recv_json()?;
+        if let Some(e) = hello.get("error").and_then(|e| e.as_str()) {
+            return Err(std::io::Error::other(e.to_owned()));
+        }
+        let slots = hello.get("slots").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 64) as usize;
+        Ok((c, slots))
+    }
+}
+
+/// Compiles one preprocessed file there with `flags`: Some((succeeded,
+/// compiler output, object file)), or None when it was still compiling
+/// after `limit`.
+pub fn compile(c: &mut Conn, flags: &[String], source: &[u8], limit: Option<Duration>) -> std::io::Result<Option<(bool, String, Vec<u8>)>> {
+    // Generous: a big file can take minutes, and the limit runs there.
+    let wait = limit.map_or(Duration::from_secs(3 * 3600), |l| l + Duration::from_secs(120));
+    c.s.set_read_timeout(Some(wait))?;
+    c.send_json(serde_json::json!({ "flags": flags, "limit": limit.map(|l| l.as_secs()) }))?;
+    c.send(&pack(source))?;
+    let r = c.recv_json()?;
+    if r.get("timed_out").and_then(|v| v.as_bool()) == Some(true) {
+        return Ok(None);
+    }
+    let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let out = r.get("out").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+    let obj = unpack(&c.recv()?)?;
+    Ok(Some((ok, out, obj)))
+}
+
+// --- The machine that helps (the PC) ------------------------------------------------------
+
+/// Flags a helper accepts: the ones `swrc build` uses. Anything else (an
+/// output path, a plugin to load) is refused.
+fn allowed(flag: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "-c",
+        "-w",
+        "-Wall",
+        "-Wextra",
+        "-fPIC",
+        "-fpic",
+        "-m64",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-std=c11",
+        "-O0",
+        "-O1",
+        "-O2",
+        "-O3",
+        "-Os",
+        "-g",
+        "-g0",
+        "-mllvm",
+        "-enable-misched=false",
+        "-gdwarf-4",
+        "-fno-omit-frame-pointer",
+    ];
+    EXACT.contains(&flag) || flag == "--target=x86_64-unknown-linux-gnu" || flag.starts_with("-march=") || flag.starts_with("-mtune=")
+}
+
+/// clang on this machine (it compiles for any target): SWRC_HELPER_CC, then
+/// PATH, then LLVM's own folder (registry, then the default on Windows).
+pub fn helper_clang() -> Option<PathBuf> {
+    if let Some(cc) = std::env::var_os("SWRC_HELPER_CC") {
+        return Some(PathBuf::from(cc));
+    }
+    let exe = if cfg!(windows) { "clang.exe" } else { "clang" };
+    if let Some(p) = std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|d| d.join(exe)).find(|p| p.is_file())) {
+        return Some(p);
+    }
+    #[cfg(windows)]
+    {
+        for key in [r"HKLM\SOFTWARE\LLVM\LLVM", r"HKLM\SOFTWARE\WOW6432Node\LLVM\LLVM"] {
+            let Ok(out) = crate::compile::quiet(std::process::Command::new("reg")).args(["query", key, "/ve"]).output() else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(dir) = text.lines().find_map(|l| l.split_once("REG_SZ").map(|(_, v)| v.trim().to_string())) {
+                let p = std::path::Path::new(&dir).join("bin").join(exe);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        let p = PathBuf::from(r"C:\Program Files\LLVM\bin").join(exe);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// How many files this machine compiles for a helper connection's owner
+/// at once: its threads, less two left for the desktop.
+pub fn helper_slots() -> usize {
+    std::env::var("SWRC_HELPER_JOBS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).max(1))
+}
+
+/// A helper on its own, without Homeport (`swrc compile-helper`: a Linux
+/// PC with no desktop, or testing): answers on `port` anyone who knows
+/// `secret_hex`, until stopped.
+pub fn listen(port: u16, secret_hex: &str) -> std::io::Result<()> {
+    let secret = unhex(secret_hex.trim())
+        .filter(|s| s.len() == 32)
+        .ok_or_else(|| std::io::Error::other("the secret is 64 hex digits"))?;
+    let l = std::net::TcpListener::bind(("0.0.0.0", port))?;
+    eprintln!(
+        "compiling for linked machines on port {port}, clang: {:?}, {} at once",
+        helper_clang(),
+        helper_slots()
+    );
+    for s in l.incoming().flatten() {
+        let secret = secret.clone();
+        std::thread::spawn(move || {
+            let mut s = s;
+            let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
+            if json_raw(&mut s).is_ok_and(|h| h.get("kind").and_then(|k| k.as_str()) == Some("compile")) {
+                let _ = serve(s, Some(&secret));
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Answers a "compile" connection (its hello already read) from the
+/// linked machine whose secret is `secret`; None when it isn't linked.
+pub fn serve(mut s: TcpStream, secret: Option<&[u8]>) -> std::io::Result<()> {
+    let Some(secret) = secret else {
+        return send_raw(&mut s, br#"{"error":"not linked"}"#);
+    };
+    let mine = nonce();
+    send_raw(&mut s, serde_json::json!({ "nonce": hex(&mine) }).to_string().as_bytes())?;
+    let answer = json_raw(&mut s)?;
+    let theirs = answer.get("nonce").and_then(|v| v.as_str()).and_then(unhex).unwrap_or_default();
+    let proof = answer.get("proof").and_then(|v| v.as_str()).and_then(unhex).unwrap_or_default();
+    if theirs.len() != 32 || !same(&proof, &hmac(secret, &[b"compile-a", &mine, &theirs])) {
+        return Ok(());
+    }
+    send_raw(&mut s, hex(&hmac(secret, &[b"compile-b", &theirs, &mine])).as_bytes())?;
+    let mut c = Conn {
+        s,
+        key: hmac(secret, &[b"compile-key", &mine, &theirs]),
+        sent: 0,
+        got: 0,
+    };
+    let Some(clang) = helper_clang() else {
+        return c.send_json(serde_json::json!({ "error": "this PC has no clang: install LLVM (winget install LLVM.LLVM)" }));
+    };
+    c.send_json(serde_json::json!({ "slots": helper_slots() }))?;
+    let dir = std::env::temp_dir().join(format!("homeport-compile-{}", hex(&nonce()[..6])));
+    std::fs::create_dir_all(&dir)?;
+    let result = (|| -> std::io::Result<()> {
+        // Waits for the next file as long as the build on the other side runs.
+        c.s.set_read_timeout(Some(Duration::from_secs(4 * 3600)))?;
+        loop {
+            let job = match c.recv_json() {
+                Ok(j) => j,
+                Err(_) => return Ok(()),
+            };
+            let flags: Vec<String> = job
+                .get("flags")
+                .and_then(|f| f.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f.as_str().map(str::to_owned))
+                .collect();
+            let limit = job.get("limit").and_then(|v| v.as_u64()).map(Duration::from_secs);
+            let source = unpack(&c.recv()?)?;
+            if let Some(bad) = flags.iter().find(|f| !allowed(f)) {
+                c.send_json(serde_json::json!({ "ok": false, "out": format!("the helper doesn't take the flag {bad}") }))?;
+                c.send(&pack(&[]))?;
+                continue;
+            }
+            let src = dir.join("job.i");
+            let obj = dir.join("job.o");
+            let _ = std::fs::remove_file(&obj);
+            std::fs::write(&src, &source)?;
+            let mut cmd = crate::compile::quiet(std::process::Command::new(&clang));
+            cmd.current_dir(&dir).args(&flags).args(["-x", "cpp-output", "-o"]).arg(&obj).arg(&src);
+            match crate::compile::run_limited(cmd, limit)? {
+                None => c.send_json(serde_json::json!({ "timed_out": true }))?,
+                Some((ok, out)) => {
+                    let bytes = if ok { std::fs::read(&obj).unwrap_or_default() } else { Vec::new() };
+                    c.send_json(serde_json::json!({ "ok": ok && !bytes.is_empty(), "out": out }))?;
+                    c.send(&pack(&bytes))?;
+                }
+            }
+        }
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A helper on this machine compiles a preprocessed file for Linux and
+    /// sends the object back; a flag it doesn't take is refused.
+    #[test]
+    fn compiles_for_another_machine() {
+        if helper_clang().is_none() {
+            eprintln!("no clang here: skipped");
+            return;
+        }
+        let secret = hex(&nonce());
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let key = unhex(&secret).unwrap();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let key = key.clone();
+                std::thread::spawn(move || {
+                    let mut s = s;
+                    let _ = json_raw(&mut s);
+                    let _ = serve(s, Some(&key));
+                });
+            }
+        });
+        let h = Helper::new(&format!("127.0.0.1:{port}"), "test", &secret).unwrap();
+        let (mut c, slots) = h.connect().unwrap();
+        assert!(slots >= 1);
+        let flags: Vec<String> = ["-O1", "-fPIC", "-m64", "--target=x86_64-unknown-linux-gnu", "-std=c11", "-w", "-c"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let src = b"int add(int a, int b) { return a + b; }
+";
+        let (ok, out, obj) = compile(&mut c, &flags, src, None).unwrap().unwrap();
+        assert!(ok, "{out}");
+        assert_eq!(&obj[..4], b"ELF");
+        let bad = vec!["-fplugin=evil.so".to_string()];
+        let (ok, out, _) = compile(&mut c, &bad, src, None).unwrap().unwrap();
+        assert!(!ok && out.contains("doesn't take"));
+        // The wrong secret gets nothing.
+        let wrong = Helper::new(&format!("127.0.0.1:{port}"), "test", &hex(&nonce())).unwrap();
+        assert!(wrong.connect().is_err());
+    }
+}

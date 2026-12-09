@@ -193,7 +193,7 @@ fn duration_text(d: Duration) -> String {
 }
 
 /// Runs `swrc` with `args`, forwarding its output and progress lines.
-fn run_step(cli: &Path, args: &[OsString], play: bool, sender: &Sender<JobEvent>) -> Result<bool, String> {
+fn run_step(cli: &Path, args: &[OsString], play: bool, env: &[(String, String)], sender: &Sender<JobEvent>) -> Result<bool, String> {
     use std::io::BufRead;
     use std::process::Stdio;
     let mut command = Command::new(cli);
@@ -204,7 +204,12 @@ fn run_step(cli: &Path, args: &[OsString], play: bool, sender: &Sender<JobEvent>
     {
         command.current_dir(game);
     }
-    command.args(args).env("SWRC_PROGRESS", "1").stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .args(args)
+        .envs(env.iter().cloned())
+        .env("SWRC_PROGRESS", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -332,6 +337,8 @@ struct SwrcApp {
     confirm_remove: Option<String>,
     /// The folder saves sync through (Syncthing's, or a cloud drive's).
     sync_folder: String,
+    /// Where Prepare compiles: a linked PC's id, or empty for this machine.
+    compile_on: String,
     /// The sync choices are showing in Choose a save; what linking said.
     sync_open: bool,
     sync_note: String,
@@ -425,6 +432,7 @@ impl Default for SwrcApp {
             picker: None,
             play_slot: String::new(),
             sync_folder: String::new(),
+            compile_on: String::new(),
             sync_open: false,
             sync_note: String::new(),
             link_open: false,
@@ -525,6 +533,11 @@ impl SwrcApp {
                     "--out".into(),
                     output.join("shader_cache").into(),
                 ]);
+                // Games that load code from their files as they play (Smash's
+                // fighters): it's taken out now and converted with the rest.
+                if peek_title_id(Path::new(self.nsp.trim())).is_some_and(|t| games::LOADS_NROS.contains(&t)) {
+                    c.push(vec!["nros".into(), "--romfs".into(), output.join("romfs").into(), "--out".into(), output.join("nro").into()]);
+                }
                 c.extend([recompile, build]);
                 c
             }
@@ -1071,7 +1084,7 @@ impl SwrcApp {
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.label(egui::RichText::new("Played by").color(brand::MUTED));
                                                 for p in players {
-                                                    profile_dot(ui, p.colour, 5.0);
+                                                    profile_pic(ui, p.avatar, p.colour, 9.0);
                                                     ui.label(egui::RichText::new(&p.name).color(brand::TEXT));
                                                 }
                                             });
@@ -1370,8 +1383,9 @@ impl SwrcApp {
         // log in a file, play time and picture recorded.
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let args = vec!["--launch".to_owned(), start_dir.display().to_string()];
-        // The name: the game's own (control.nacp), else its file's.
-        let name = steam::nacp_name(&start_dir).unwrap_or_else(|| {
+        // The name: as Homeport spells a supported game, else the game's own
+        // (control.nacp), else its file's.
+        let name = games::supported_name(&start_dir).or_else(|| steam::nacp_name(&start_dir)).unwrap_or_else(|| {
             if Path::new(self.output.trim()) == folder && !self.nsp.trim().is_empty() {
                 steam::name_from_file(Path::new(self.nsp.trim()))
             } else {
@@ -1458,12 +1472,30 @@ impl SwrcApp {
         self.step = (0, commands.len(), String::new());
         self.phase = None;
         let play = action == Action::Play;
+        let helper = Some(self.compile_on.clone()).filter(|id| !id.is_empty() && net::peers().iter().any(|p| &p.id == id));
         thread::spawn(move || {
             let count = commands.len();
             for (index, args) in commands.iter().enumerate() {
                 let name = args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
-                let _ = sender.send(JobEvent::Step { index, count, name });
-                match run_step(&cli, args, play, &sender) {
+                let _ = sender.send(JobEvent::Step {
+                    index,
+                    count,
+                    name: name.clone(),
+                });
+                // Compiling on a linked PC: found now, just before the
+                // build (the earlier steps can take a while). If it can't
+                // be reached, this machine compiles, as it would anyway.
+                let env = match (&helper, name.as_str()) {
+                    (Some(id), "build") => match net::compile_helper_env(id) {
+                        Ok(env) => env,
+                        Err(e) => {
+                            let _ = sender.send(JobEvent::Line(format!("{e} Compiling on this machine instead.")));
+                            Vec::new()
+                        }
+                    },
+                    _ => Vec::new(),
+                };
+                match run_step(&cli, args, play, &env, &sender) {
                     Ok(true) => {}
                     Ok(false) => {
                         let _ = sender.send(JobEvent::Finished { success: false });
@@ -1497,6 +1529,7 @@ impl SwrcApp {
                         "build" => "Build",
                         "fonts" => "Console fonts",
                         "shaders" => "Shaders",
+                        "nros" => "Code modules",
                         "run" => "Play",
                         "info" => "Inspect",
                         other => other,
@@ -1625,6 +1658,7 @@ impl SwrcApp {
             "shared_fonts": self.shared_fonts, "update_feed": self.update_feed,
             "firmware": self.firmware, "games": self.games, "games_root": self.games_root,
             "sync_folder": self.sync_folder, "library_chosen": self.library_chosen,
+            "compile_on": self.compile_on,
         })
         .to_string()
     }
@@ -1643,6 +1677,7 @@ impl SwrcApp {
             ("firmware", &mut self.firmware),
             ("games_root", &mut self.games_root),
             ("sync_folder", &mut self.sync_folder),
+            ("compile_on", &mut self.compile_on),
         ] {
             if let Some(x) = get(k) {
                 *field = x;
@@ -1999,7 +2034,7 @@ impl SwrcApp {
         let links = net::peers();
         if links.is_empty() {
             ui.label(
-                egui::RichText::new("Play on a Steam Deck or another PC too? Link it and your saves follow you.")
+                egui::RichText::new("Play on a Steam Deck or another PC too? Link it and your saves follow you, and a PC can compile games for a Deck.")
                     .size(12.0)
                     .color(brand::MUTED),
             );
@@ -2019,6 +2054,17 @@ impl SwrcApp {
                 };
                 ui.label(egui::RichText::new(format!("🔄 {}", p.name)).strong().color(brand::TEAL));
                 ui.label(egui::RichText::new(when).size(12.0).color(brand::MUTED));
+            }
+            // A PC linked with a Steam Deck can compile for it (Compile on:
+            // My PC on the Deck), when it has clang.
+            if !steam_deck() && links.iter().any(|p| p.name == "Steam Deck") {
+                let note = if can_compile_for_deck() {
+                    "Your Steam Deck can have this PC compile its games (Compile on: My PC when preparing there), many times faster. Keep Homeport or its save sync helper running here while it does."
+                } else {
+                    "Install LLVM on this PC (winget install LLVM.LLVM) and your Steam Deck can have it compile its games, many times faster than the Deck alone."
+                };
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new(note).size(12.0).color(brand::MUTED));
             }
             ui.add_space(4.0);
             if self.net_busy.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2048,7 +2094,7 @@ impl SwrcApp {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             for p in self.profiles.visible() {
-                profile_dot(ui, p.colour, 5.0);
+                profile_pic(ui, p.avatar, p.colour, 9.0);
                 ui.label(egui::RichText::new(&p.name).size(12.0).color(brand::TEXT));
             }
         });
@@ -2059,13 +2105,14 @@ impl SwrcApp {
         ui.add_space(10.0);
     }
 
-    /// Profiles: add, rename, colour, remove (here only).
+    /// Profiles: add, rename, picture, colour, remove (here only).
     fn profiles_window(&mut self, ctx: &egui::Context) {
         if !self.profiles_open {
             return;
         }
         enum Op {
             Colour(swrc_profiles::Uid, u32),
+            Avatar(swrc_profiles::Uid, u8),
             Rename(swrc_profiles::Uid, String),
             Hide(swrc_profiles::Uid),
             Show(swrc_profiles::Uid, String),
@@ -2104,7 +2151,14 @@ impl SwrcApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                if profile_dot(ui, p.colour, 10.0).on_hover_text("Change the colour").clicked() {
+                                let pic = profile_pic(ui, p.avatar, p.colour, 26.0).on_hover_text(format!(
+                                    "{}: click for the next picture",
+                                    swrc_profiles::avatar::NAMES[p.avatar as usize % swrc_profiles::avatar::NAMES.len()]
+                                ));
+                                if pic.clicked() {
+                                    ops.push(Op::Avatar(p.id, (p.avatar + 1) % swrc_profiles::avatar::COUNT));
+                                }
+                                if profile_dot(ui, p.colour, 7.0).on_hover_text("Change the colour").clicked() {
                                     let at = swrc_profiles::COLOURS.iter().position(|c| *c == p.colour).map(|i| i + 1).unwrap_or(0);
                                     ops.push(Op::Colour(p.id, swrc_profiles::COLOURS[at % swrc_profiles::COLOURS.len()]));
                                 }
@@ -2153,7 +2207,7 @@ impl SwrcApp {
                     ui.label(egui::RichText::new("Removed from this computer").size(12.0).color(brand::MUTED));
                     for p in removed {
                         ui.horizontal(|ui| {
-                            profile_dot(ui, p.colour, 5.0);
+                            profile_pic(ui, p.avatar, p.colour, 9.0);
                             ui.label(egui::RichText::new(&p.name).size(12.0).color(brand::MUTED));
                             if shown.len() < swrc_profiles::MAX && ui.small_button("Bring back").clicked() {
                                 ops.push(Op::Show(p.id, p.name.clone()));
@@ -2175,6 +2229,7 @@ impl SwrcApp {
             for op in ops {
                 match op {
                     Op::Colour(id, c) => s.set_colour(&id, c),
+                    Op::Avatar(id, a) => s.set_avatar(&id, a),
                     Op::Rename(id, name) => s.rename(&id, &name),
                     Op::Hide(id) => s.hide(&id),
                     Op::Show(id, name) => {
@@ -3137,15 +3192,59 @@ impl eframe::App for SwrcApp {
 
                     let output = PathBuf::from(self.output.trim());
                     let prepared = games::is_prepared(&output);
+                    let deck = steam_deck();
                     let hint = if prepared {
                             "Ready to play. Prepare again after choosing a different game or changing updates or DLC."
+                    } else if deck {
+                        "First press Prepare game: it converts the game for this Deck (once). On the Deck itself a big game takes hours: plugged in, overnight, or let your PC do the compiling. Then Play."
                     } else {
                         "First press Prepare game: it converts the game for your PC (once; 10 to 30 minutes). Then Play."
                     };
+                    // Linux (a Steam Deck): a linked PC can do the compiling.
+                    let helpers: Vec<(String, String)> = if cfg!(windows) {
+                        Vec::new()
+                    } else {
+                        net::peers().into_iter().map(|p| (p.id, p.name)).collect()
+                    };
+                    let mut compile_on = self.compile_on.clone();
+                    let mut open_link = false;
+                    let running = self.running;
                     let steam_found = self.steam_found;
                     let blockers = self.prepare_blockers();
                     let mut clicked = None;
                     Self::step_card(ui, 5, "Prepare, then play", hint, |ui| {
+                        if !cfg!(windows) {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Compile on:");
+                                let here = if deck { "This Deck" } else { "This computer" };
+                                let known = helpers.iter().any(|(id, _)| *id == compile_on);
+                                if ui
+                                    .add_enabled(!running, egui::RadioButton::new(!known, here))
+                                    .on_hover_text("Everything happens here. On a Steam Deck a big game takes hours: keep it plugged in and awake (overnight is best).")
+                                    .clicked()
+                                {
+                                    compile_on.clear();
+                                }
+                                for (id, name) in &helpers {
+                                    if ui
+                                        .add_enabled(!running, egui::RadioButton::new(compile_on == *id, format!("My PC ({name})")))
+                                        .on_hover_text("This machine converts the game and sends its code to that PC, which compiles it many times faster and sends it back. Homeport (or its save sync helper) must be running there, on the same network, with LLVM installed.")
+                                        .clicked()
+                                    {
+                                        compile_on = id.clone();
+                                    }
+                                }
+                                if helpers.is_empty()
+                                    && ui
+                                        .small_button("Use my PC…")
+                                        .on_hover_text("Have a PC with Homeport? Link it once and it can compile games for this machine many times faster.")
+                                        .clicked()
+                                {
+                                    open_link = true;
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
                             let prepare = if prepared { "Prepare again" } else { "Prepare game" };
@@ -3183,6 +3282,10 @@ impl eframe::App for SwrcApp {
                             ui.label(egui::RichText::new(format!("Before you can prepare the game:\n{}", blockers.join("\n"))).color(brand::WARN));
                         }
                     });
+                    self.compile_on = compile_on;
+                    if open_link {
+                        self.link_open = true;
+                    }
                     match clicked {
                         Some(0) => self.start(Action::Prepare),
                         Some(1) => self.play(output.clone()),
@@ -3535,6 +3638,29 @@ fn emulator_game_dirs_in(roaming: &Path, dirs: &mut Vec<PathBuf>) {
     }
 }
 
+/// A profile's picture, `radius` points across half (clickable).
+fn profile_pic(ui: &mut egui::Ui, avatar: u8, colour: u32, radius: f32) -> egui::Response {
+    let d = radius * 2.0;
+    let px = ((d * ui.ctx().pixels_per_point()).ceil() as usize).clamp(16, 256);
+    let id = egui::Id::new(("profile_pic", avatar, colour, px));
+    let tex = ui.ctx().data(|m| m.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+        let rgb = swrc_profiles::avatar::render(avatar, colour, px, px);
+        let pixels = rgb.iter().map(|p| egui::Color32::from_rgb((p >> 16) as u8, (p >> 8) as u8, *p as u8)).collect();
+        let tex = ui.ctx().load_texture(
+            format!("profile_pic_{avatar}_{colour:06x}_{px}"),
+            egui::ColorImage::new([px, px], pixels),
+            egui::TextureOptions::LINEAR,
+        );
+        ui.ctx().data_mut(|m| m.insert_temp(id, tex.clone()));
+        tex
+    });
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(d, d), egui::Sense::click());
+    // Round: the corners (the darker shade around the disc) masked off by
+    // drawing the image with fully rounded corners.
+    egui::Image::new(&tex).corner_radius(egui::CornerRadius::same(radius as u8)).paint_at(ui, rect);
+    resp
+}
+
 /// A profile's colour as a dot (clickable).
 fn profile_dot(ui: &mut egui::Ui, colour: u32, radius: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(radius * 2.0 + 2.0, radius * 2.0 + 2.0), egui::Sense::click());
@@ -3841,6 +3967,13 @@ fn detect_title_keys() -> Option<PathBuf> {
 }
 
 /// Whether this is a Steam Deck (LCD or OLED).
+/// This machine has clang, so it can compile for a linked Steam Deck
+/// (looked up once).
+fn can_compile_for_deck() -> bool {
+    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| swrc_recomp::remote::helper_clang().is_some())
+}
+
 fn steam_deck() -> bool {
     let read = |f: &str| {
         std::fs::read_to_string(format!("/sys/class/dmi/id/{f}"))

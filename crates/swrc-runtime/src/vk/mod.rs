@@ -13,12 +13,27 @@ pub mod dump;
 pub mod fsr;
 pub mod fxaa;
 pub mod gpuprof;
+pub mod occlusion;
 pub mod pipeline;
+pub mod record;
 pub mod shader;
 pub mod target;
 
 use ash::vk;
 use std::ffi::{CStr, c_char};
+
+static IMPORT_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Where guest memory is copied to the GPU (AMD on Linux), the pools the
+/// GPU writes are imported all the same (quirks.rs: Smash). Set before the
+/// device is made.
+pub fn set_import_written(on: bool) {
+    IMPORT_WRITTEN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn import_written_wanted() -> bool {
+    IMPORT_WRITTEN.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// A Vulkan device and its graphics queue.
 pub struct Device {
@@ -34,6 +49,9 @@ pub struct Device {
     pub depth_clip_control: bool,
     /// VK_EXT_external_memory_host: guest memory pools become buffers in place.
     pub host_memory: Option<ash::ext::external_memory_host::Device>,
+    /// Every pool is imported (else, with `host_memory`, only the pools the
+    /// GPU writes: storage buffers; the rest is copied).
+    pub import_all: bool,
     pub host_pointer_align: u64,
     /// VK_EXT_index_type_uint8.
     pub index_u8: bool,
@@ -115,7 +133,19 @@ impl Device {
         if amd_linux && !import_wanted {
             eprintln!("[vk] AMD on Linux: guest memory is copied to the GPU, not imported (SWRC_HOST_IMPORT=1 imports)");
         }
-        let host_memory = has(c"VK_EXT_external_memory_host") && import_wanted;
+        // Copying, the pools the GPU writes (storage buffers) are still
+        // imported, by themselves: a shader's writes to a copy are lost, and
+        // whatever reads them later (a vertex shader, the next compute pass)
+        // read stale memory. Smash on a Steam Deck drew stages black or as
+        // huge flat shapes; the same on a PC with SWRC_NO_HOST_IMPORT=1.
+        // SWRC_IMPORT_WRITTEN=1 for any title; SWRC_NO_IMPORT_WRITTEN=1 off.
+        let import_written = !import_wanted
+            && (import_written_wanted() || crate::env_flag!("SWRC_IMPORT_WRITTEN"))
+            && !crate::env_flag!("SWRC_NO_IMPORT_WRITTEN");
+        if import_written {
+            eprintln!("[vk] guest memory is copied, except pools the GPU writes (imported)");
+        }
+        let host_memory = has(c"VK_EXT_external_memory_host") && (import_wanted || import_written);
         let index_u8 = has(c"VK_EXT_index_type_uint8");
         let interlock = has(c"VK_EXT_fragment_shader_interlock");
         let push = has(c"VK_KHR_push_descriptor") && !crate::env_flag!("SWRC_NO_PUSH");
@@ -220,6 +250,7 @@ impl Device {
             memory,
             name,
             depth_clip_control,
+            import_all: host_memory.is_some() && import_wanted,
             host_memory,
             host_pointer_align,
             index_u8,

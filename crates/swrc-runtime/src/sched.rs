@@ -239,6 +239,38 @@ pub fn acquire(yielded: bool) {
     if id == 0 {
         return;
     }
+    if !crate::env_flag!("SWRC_SCHEDLOG") {
+        return acquire_core(id, yielded);
+    }
+    // SWRC_SCHEDLOG=1: how long threads wait for their core, per priority,
+    // every five seconds (a sound thread that waits longer than an audio
+    // frame, 5 ms, is heard).
+    static WAITS: Mutex<(Option<Instant>, BTreeMap<(u32, usize), (u32, u32, u32, f64, f64)>)> = Mutex::new((None, BTreeMap::new()));
+    let t0 = Instant::now();
+    acquire_core(id, yielded);
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    let (p, core) = {
+        let s = SCHED.lock();
+        (prio(&s, id), s.threads.get(&id).map_or(0, |t| core_of(&t.g)))
+    };
+    let mut w = WAITS.lock();
+    let e = w.1.entry((p, core)).or_default();
+    e.0 += 1;
+    e.1 += (ms > 2.0) as u32;
+    e.2 += (ms > 5.0) as u32;
+    e.3 += ms;
+    e.4 = e.4.max(ms);
+    if w.0.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+        w.0 = Some(Instant::now());
+        let lines: Vec<String> = w.1.iter().filter(|(_, v)| v.1 > 0).map(|((p, c), v)| format!("prio {p} core {c}: {} waits, {} over 2 ms, {} over 5 ms, {:.0} ms in all, longest {:.1}", v.0, v.1, v.2, v.3, v.4)).collect();
+        if !lines.is_empty() {
+            eprintln!("[sched] waits for a core in 5 s: {}", lines.join("; "));
+        }
+        w.1.clear();
+    }
+}
+
+fn acquire_core(id: u64, yielded: bool) {
     let mut s = SCHED.lock();
     if !s.threads.contains_key(&id) {
         return;

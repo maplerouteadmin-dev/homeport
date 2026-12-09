@@ -33,6 +33,10 @@ pub struct Config {
     pub jump_tables: Vec<JumpTable>,
     /// Approximate number of instructions per generated .c file.
     pub file_insn_budget: Option<usize>,
+    /// Where the generated C goes, when it is written as it is generated
+    /// (not held in memory: Smash with its NROs is 7 GB of C).
+    #[serde(skip)]
+    pub stream_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

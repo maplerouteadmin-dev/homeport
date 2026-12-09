@@ -78,10 +78,15 @@ pub struct HostTable {
     /// runtime handled the call, 0 to run the original code. Modules built
     /// before it have a table without this field.
     pub hle_try: unsafe extern "C" fn(Ctx, *mut Cpu, *mut u8, u64) -> u32,
+    /// The host function for a guest address in any loaded module (game
+    /// and game_late), or 0. Modules built before it lack this field.
+    pub lookup: unsafe extern "C" fn(Ctx, u64) -> usize,
 }
 
 /// The table's size for modules built before `hle_try`.
-pub const HOST_TABLE_V1_SIZE: usize = std::mem::size_of::<HostTable>() - std::mem::size_of::<usize>();
+pub const HOST_TABLE_V1_SIZE: usize = std::mem::size_of::<HostTable>() - 2 * std::mem::size_of::<usize>();
+/// The table's size for modules built before `lookup`.
+pub const HOST_TABLE_V2_SIZE: usize = std::mem::size_of::<HostTable>() - std::mem::size_of::<usize>();
 
 #[cfg(test)]
 mod tests {
@@ -94,7 +99,9 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Cpu, tpidrro_el0), 792);
         assert_eq!(std::mem::offset_of!(Cpu, halt), 840);
         assert_eq!(std::mem::size_of::<Cpu>(), 864);
-        assert_eq!(std::mem::size_of::<HostTable>(), 88);
+        assert_eq!(std::mem::size_of::<HostTable>(), 96);
+        // And before lookup, the 88-byte one.
+        assert_eq!(HOST_TABLE_V2_SIZE, 88);
         // Modules built before hle_try have the 80-byte table.
         assert_eq!(HOST_TABLE_V1_SIZE, 80);
     }

@@ -1,0 +1,56 @@
+# Super Smash Bros. Ultimate: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 8 December 2026:
+# in SUPPORTED (13.0.5); Windows and a Steam Deck tested.
+
+title_id = "01006A800016E000"
+name = "Super Smash Bros. Ultimate"
+# Versions on hand: the base game (1.0.0) and the updates 13.0.4
+# (v1966080) and 13.0.5 (v2031616, the last). Prior work targets 13.0.5.
+versions = ["1.0.0", "13.0.4", "13.0.5"]
+tested_version = "13.0.5"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "Boot: the opening movie and the title screen"
+status = "pass"
+
+[[checkpoint]]
+name = "Main menu"
+status = "pass"
+
+[[checkpoint]]
+name = "A Smash match (two fighters, a stage), to the results screen"
+# 7 December: 2:30 timed matches against a CPU to the results screen,
+# 60 fps. Colours fixed (3D grading cubes); stages fixed (imported guest
+# memory kept valid across unmap): every stage tried since draws right.
+status = "pass"
+
+[[checkpoint]]
+name = "Save and reload"
+# 7 December: a full match writes system_data.bin (6 MB), spirits and Miis;
+# booting from that save takes the returning-player path (opening movie,
+# the last mode's stage select) with no save errors.
+status = "pass"
+
+[[checkpoint]]
+name = "Four-player local match (four controllers)"
+# 7 December: SWRC_PLAYERS=4; players 2-4 join on the fighter select
+# screen (A), pick their own fighters and fight to TIME with all four
+# inputs live (DK, Mario, Kirby, Fox). 60 fps through the match: all 76
+# two-second windows at 59.9 or more once the pipeline cache was saved
+# off the GPU thread (it had cost ~200 ms every 16 new pipelines).
+# SWRC_PRESS, from a fresh save, 16600 frames:
+# A:1300-2100/90;A:3740-3741/1;A:4470-4471/1;UP:6315-6350/1;A:6830-6831/1;P2.A:6000-6001/1;P3.A:6100-6101/1;P4.A:6200-6201/1;P2.UP:6400-6420/1;P2.A:6440-6441/1;P3.UP:6500-6520/1;P3.LEFT:6520-6536/1;P3.A:6560-6561/1;P4.UP:6600-6620/1;P4.LEFT:6620-6650/1;P4.A:6680-6681/1;PLUS:7180-7181/1;A:7700-16000/45;P2.LEFT:8000-8060/120;P2.A:8000-16000/40;P3.RIGHT:8000-8050/150;P3.B:8000-16000/70;P4.RIGHT:8000-8080/200;P4.A:8000-16000/30;P4.UP:9000-16000/300
+status = "pass"
+
+[[checkpoint]]
+name = "Soak: two hours of matches unattended"
+# 7-8 December: 440,000 frames (2 h 04 min at 60 fps), about 35 matches
+# back to back on ~30 stages, no crash or stall. 93% of two-second
+# windows at 59 fps or more; the dips come in short stretches at the
+# match transitions (results, fighter select, stage load). Press script
+# (fresh save; PLUS pairs start each match and pause/unpause one, B
+# clears the challenge pop-ups, UP then A re-picks the fighter):
+# A:1300-2100/90;A:3740-3741/1;A:4470-4471/1;UP:6315-6350/1;A:6830-6831/1;PLUS:7180-7181/1;A:7700-500000/45;PLUS:17000-500000/600;PLUS:17030-500000/600;B:17300-500000/600;UP:17360-500000/600;UP:17364-500000/600;UP:17368-500000/600;UP:17372-500000/600;UP:17376-500000/600;UP:17380-500000/600;UP:17384-500000/600;UP:17388-500000/600;UP:17392-500000/600
+status = "pass"

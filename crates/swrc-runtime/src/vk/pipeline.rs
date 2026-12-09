@@ -504,6 +504,25 @@ pub static CREATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// took milliseconds on the GPU thread, dozens at once in a new area).
 pub const PENDING: &str = "pipeline compiling";
 
+/// Set for a title whose draws must wait for their shader and pipeline
+/// instead of being skipped while those are made in the background
+/// (quirks.rs): one that renders a table once, at a scene's load, and
+/// samples it for the rest of the scene. Super Mario Odyssey's colour
+/// grading table is one draw into eight layers; skipped, the whole scene
+/// stays black.
+static DRAWS_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_draws_wait(on: bool) {
+    DRAWS_WAIT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether shaders and pipelines are made on the GPU thread, the draw
+/// waiting (SWRC_SYNC_SHADERS and SWRC_SYNC_PIPELINES do the same for one
+/// run of any title).
+pub fn draws_wait() -> bool {
+    DRAWS_WAIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Pipelines finished by the workers, for `Cache::collect`.
 static BUILT: std::sync::Mutex<Vec<(Key, Result<Pipeline, String>)>> = std::sync::Mutex::new(Vec::new());
 
@@ -624,17 +643,53 @@ impl Cache {
     fn created(&mut self, dev: &Device) {
         self.unsaved += 1;
         if self.unsaved >= SAVE_EVERY {
-            self.save(&dev.device);
+            self.save_in_background(&dev.device);
         }
     }
 
-    /// Writes the pipeline cache to disk (via a temporary file).
+    /// Writes the pipeline cache to disk on a thread of its own: the cache of
+    /// a title with thousands of pipelines is tens of MB (Smash's 86 MB took
+    /// ~200 ms to read out and write, a hitch every 16 new pipelines when it
+    /// was done on the GPU thread). Skipped while the last save still runs
+    /// (the count stays, so the next new pipeline tries again).
+    fn save_in_background(&mut self, d: &ash::Device) {
+        if self.vk_cache == vk::PipelineCache::null() || self.unsaved == 0 {
+            return;
+        }
+        let mut saver = SAVER.lock().unwrap();
+        if saver.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        self.unsaved = 0;
+        // Pipeline caches are synchronized by the driver: reading one out
+        // while workers create pipelines with it is allowed.
+        let (d, cache) = (d.clone(), self.vk_cache);
+        *saver = std::thread::Builder::new()
+            .name("swrc-pipeline-save".into())
+            .spawn(move || write_cache(&d, cache))
+            .ok();
+    }
+
+    /// Writes the pipeline cache to disk now (after any save in progress).
     pub fn save(&mut self, d: &ash::Device) {
+        if let Some(h) = SAVER.lock().unwrap().take() {
+            let _ = h.join();
+        }
         if self.vk_cache == vk::PipelineCache::null() || self.unsaved == 0 {
             return;
         }
         self.unsaved = 0;
-        let Ok(data) = (unsafe { d.get_pipeline_cache_data(self.vk_cache) }) else {
+        write_cache(d, self.vk_cache);
+    }
+}
+
+/// The background pipeline-cache save in progress, if any.
+static SAVER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+/// Reads the pipeline cache out and writes it (via a temporary file).
+fn write_cache(d: &ash::Device, cache: vk::PipelineCache) {
+    {
+        let Ok(data) = (unsafe { d.get_pipeline_cache_data(cache) }) else {
             return;
         };
         let path = vk_cache_path();
@@ -646,7 +701,9 @@ impl Cache {
             let _ = std::fs::rename(&tmp, &path);
         }
     }
+}
 
+impl Cache {
     fn module(&mut self, dev: &Device, key: &str, stage: Stage, t: &Translated) -> Result<vk::ShaderModule, String> {
         if let Some(m) = self.modules.get(key) {
             return Ok(*m);
@@ -708,7 +765,7 @@ impl Cache {
         if self.building.contains(key) {
             return Err(PENDING.into());
         }
-        if !crate::env_flag!("SWRC_SYNC_PIPELINES") {
+        if !crate::env_flag!("SWRC_SYNC_PIPELINES") && !draws_wait() {
             return self.build_in_background(dev, key, stages);
         }
         let r = self.create(dev, key, stages);
@@ -770,7 +827,7 @@ impl Cache {
             }
         }
         if self.unsaved >= SAVE_EVERY {
-            self.save(&dev.device);
+            self.save_in_background(&dev.device);
         }
     }
 

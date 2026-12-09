@@ -65,6 +65,9 @@ pub struct DrawState {
     pub ssbos: [[(u64, u64); 16]; NVN_STAGES],
     /// Per NVN stage: texture handles by slot.
     pub textures: [[u64; 32]; NVN_STAGES],
+    /// Per NVN stage and slot: the bound handle's sampler descriptor as it
+    /// was when the bind was recorded (`set_sampler_snapshot`; None: off).
+    pub samplers: Option<Box<[[[u8; 32]; 32]; NVN_STAGES]>>,
     pub texture_pool: (u64, u64),
     pub sampler_pool: (u64, u64),
     pub attribs: Vec<u32>,
@@ -102,6 +105,7 @@ impl Default for DrawState {
             ubos: [[(0, 0); 16]; NVN_STAGES],
             ssbos: [[(0, 0); 16]; NVN_STAGES],
             textures: [[0; 32]; NVN_STAGES],
+            samplers: None,
             texture_pool: (0, 0),
             sampler_pool: (0, 0),
             attribs: Vec::new(),
@@ -133,6 +137,9 @@ struct Shaders {
     translator: Translator,
     /// (code address, control address) -> translated stage.
     stages: crate::fasthash::FastMap<(u64, u64), Option<Stage>>,
+    /// Stages that failed, with a hash of their control section then: read
+    /// again once it changes (Smash binds shaders before loading them).
+    failed: crate::fasthash::FastMap<(u64, u64), u64>,
     /// Variants translated for the bound state (integer attributes or outputs).
     variants: HashMap<String, Option<Stage>>,
     /// (stage key, extra fields as JSON) -> variant: found without hashing
@@ -207,6 +214,7 @@ fn shaders() -> &'static Mutex<Shaders> {
         Mutex::new(Shaders {
             translator: Translator::new(&dir),
             stages: Default::default(),
+            failed: Default::default(),
             variants: HashMap::new(),
             by_stage: HashMap::new(),
         })
@@ -225,17 +233,66 @@ fn report(c: &mut Exec, key: &str, msg: impl FnOnce() -> String) {
     }
 }
 
+/// The most shader code a program is read with (one of Smash's declares
+/// 10 MB; the bogus lengths are hundreds of MB and up).
+const MAX_CODE: usize = 64 << 20;
+
+/// Control sections as nvnProgramSetShaders saw them, by a tagged handle
+/// the program keeps in place of the address. NVN reads them there and the
+/// title may free them after (Smash does: read at bind time they were other
+/// data, and its fighters and stages drew nothing).
+const CONTROL_TAG: u64 = 0xC0DE_0000_0000_0000;
+static CONTROLS: std::sync::LazyLock<Mutex<HashMap<u64, Arc<Vec<u8>>>>> = std::sync::LazyLock::new(Default::default);
+
+/// Keeps a control section; returns its handle (from its contents).
+pub fn keep_control(bytes: Vec<u8>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    let id = CONTROL_TAG | (h.finish() & 0xFFFF_FFFF_FFFF);
+    CONTROLS.lock().unwrap().entry(id).or_insert_with(|| Arc::new(bytes));
+    id
+}
+
+/// A stage's control section: kept at SetShaders, else read from memory.
+fn control_bytes(c: &mut Exec, control: u64) -> Result<Vec<u8>, String> {
+    if control & 0xFFFF_0000_0000_0000 == CONTROL_TAG {
+        return CONTROLS.lock().unwrap().get(&control).map(|b| b.to_vec()).ok_or_else(|| format!("control section {control:x} not kept"));
+    }
+    c.k.mem.read_vec(control, shader::CONTROL_SIZE).map_err(|e| format!("control section at 0x{control:x}: 0x{e:x}"))
+}
+
 /// Reads and translates the stage at (code, control).
 fn stage(c: &mut Exec, code: u64, control: u64, compute: bool) -> Option<Stage> {
-    if let Some(s) = shaders().lock().unwrap().stages.get(&(code, control)) {
-        return s.clone();
+    let ctl_hash = |c: &mut Exec| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        control_bytes(c, control).ok().hash(&mut h);
+        h.finish()
+    };
+    let failed = {
+        let sh = shaders().lock().unwrap();
+        match sh.stages.get(&(code, control)) {
+            Some(Some(s)) => return Some(s.clone()),
+            Some(None) => sh.failed.get(&(code, control)).copied(),
+            None => None,
+        }
+    };
+    if let Some(h) = failed {
+        if ctl_hash(c) == h {
+            return None;
+        }
     }
     let result = (|| {
-        let ctl =
-            c.k.mem
-                .read_vec(control, shader::CONTROL_SIZE)
-                .map_err(|e| format!("control section at 0x{control:x}: 0x{e:x}"))?;
+        let ctl = control_bytes(c, control)?;
         let len = u32::from_le_bytes(ctl[0x704..0x708].try_into().unwrap()) as usize;
+        // Real programs are mostly tens of KB. A control section that isn't one
+        // (Smash binds some before their data is there) gave lengths up to
+        // gigabytes, and with the memory mapped they were copied: 5 GB of
+        // the PC's in seconds at a match start.
+        if len > MAX_CODE {
+            return Err(format!("code length 0x{len:x} (not a program)"));
+        }
         let bytes = c.k.mem.read_vec(code, len).map_err(|e| format!("code at 0x{code:x}: 0x{e:x}"))?;
         let p = Program::parse_as(&ctl, &bytes, compute.then_some(ShaderStage::Compute))?;
         let t = shaders().lock().unwrap().translator.translate(&p)?;
@@ -262,7 +319,14 @@ fn stage(c: &mut Exec, code: u64, control: u64, compute: bool) -> Option<Stage> 
             None
         }
     };
-    shaders().lock().unwrap().stages.insert((code, control), s.clone());
+    let h = if s.is_none() { Some(ctl_hash(c)) } else { None };
+    let mut sh = shaders().lock().unwrap();
+    match h {
+        Some(h) => sh.failed.insert((code, control), h),
+        None => sh.failed.remove(&(code, control)),
+    };
+    sh.stages.insert((code, control), s.clone());
+    drop(sh);
     s
 }
 
@@ -276,6 +340,35 @@ fn f32_at(d: &[u8], o: usize) -> f32 {
     f32::from_bits(u32_at(d, o))
 }
 
+/// Sampler descriptors are read when a texture bind is recorded, not when
+/// its draws run (quirks.rs: Super Mario Odyssey).
+static SAMPLER_SNAPSHOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The sampler pool last set in a command buffer being recorded.
+static RECORD_SAMPLER_POOL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A title registers a sampler again, with other settings, for each use of
+/// it (one sampler object serving several passes of a frame, and the next
+/// frame's): the descriptor a draw meant is the one in the pool when its
+/// texture was bound. Read when the draw runs, on the GPU thread, it may be
+/// a later use's by then.
+pub fn set_sampler_snapshot(on: bool) {
+    SAMPLER_SNAPSHOT.store(on, Ordering::Relaxed);
+}
+
+fn sampler_snapshot() -> bool {
+    SAMPLER_SNAPSHOT.load(Ordering::Relaxed)
+}
+
+/// The sampler descriptor `handle` selects, as the pool holds it now.
+fn sampler_now(c: &impl crate::hle::CallArgs, handle: u64) -> [u8; 32] {
+    let pool = RECORD_SAMPLER_POOL.load(Ordering::Relaxed);
+    let mut d = [0u8; 32];
+    if pool != 0 {
+        d.copy_from_slice(&c.read_vec(pool + ((handle >> 20) & 0xFFF) * 32, 32));
+    }
+    d
+}
+
 /// What to copy when a draw-state command is recorded (None: not one).
 pub fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Option<Vec<u8>> {
     let read = |a: u64, n: usize| if a == 0 { vec![0u8; n] } else { c.read_vec(a, n) };
@@ -286,6 +379,14 @@ pub fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Option<Vec<u8>> {
         "nvnCommandBufferBindVertexStreamState" => read(c.arg(2), 8 * n(1)),
         "nvnCommandBufferBindVertexBuffers" => read(c.arg(3), 16 * n(2)),
         "nvnCommandBufferBindUniformBuffers" | "nvnCommandBufferBindStorageBuffers" => read(c.arg(4), 16 * n(3)),
+        "nvnCommandBufferBindTexture" if sampler_snapshot() => sampler_now(c, c.arg(3)).to_vec(),
+        "nvnCommandBufferBindTextures" if sampler_snapshot() => {
+            let mut d = read(c.arg(4), 8 * n(3));
+            for i in 0..n(3) {
+                d.extend(sampler_now(c, u64_at(&d, 8 * i)));
+            }
+            d
+        }
         "nvnCommandBufferBindTextures" | "nvnCommandBufferBindImages" => read(c.arg(4), 8 * n(3)),
         "nvnCommandBufferBindBlendState" | "nvnCommandBufferBindDepthStencilState" => read(c.arg(1), 8),
         "nvnCommandBufferBindChannelMaskState" | "nvnCommandBufferBindColorState" | "nvnCommandBufferBindPolygonState" => read(c.arg(1), 4),
@@ -299,6 +400,9 @@ pub fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Option<Vec<u8>> {
                 vec![0; 16]
             } else {
                 let base = c.r64(c.r64(p) + mp::MEM) + c.r64(p + 8);
+                if name == "nvnCommandBufferSetSamplerPool" {
+                    RECORD_SAMPLER_POOL.store(base, Ordering::Relaxed);
+                }
                 [base.to_le_bytes(), c.r64(p + 0x10).to_le_bytes()].concat()
             }
         }
@@ -335,6 +439,13 @@ pub fn execute(c: &mut Exec, op: &Op, g: Option<&mut Backend>) -> bool {
                 {
                     stages.push(st);
                 }
+            }
+            if stages.is_empty() {
+                let entries: Vec<(u64, u64)> = (0..6)
+                    .map(|i| (u64_at(d, prog::STAGES as usize + 16 * i), u64_at(d, prog::STAGES as usize + 16 * i + 8)))
+                    .collect();
+                let key = format!("empty-bind:{n}:{:x}:{:x}", entries[0].0, entries[0].1);
+                report(c, &key, || format!("[nvn] program bind gave no stages: count {n}, bits {:x}, entries {entries:x?}", x[2]));
             }
             // Only the stages in the stage bits change (NVN_SHADER_STAGE_*_BIT:
             // vertex 1, fragment 2, geometry 4, tess control 8, tess eval 16,
@@ -400,12 +511,21 @@ pub fn execute(c: &mut Exec, op: &Op, g: Option<&mut Backend>) -> bool {
         K::BindTexture => {
             if let Some(t) = s.textures.get_mut(x[1] as usize).and_then(|l| l.get_mut(x[2] as usize)) {
                 *t = x[3];
+                if let Ok(snap) = <[u8; 32]>::try_from(&d[..]) {
+                    s.samplers.get_or_insert_with(Default::default)[x[1] as usize][x[2] as usize] = snap;
+                }
             }
         }
         K::BindTextures => {
-            for (i, h) in d.as_chunks::<8>().0.iter().enumerate() {
+            // The handles, then (sampler snapshots on) a descriptor each.
+            let count = (x[3] as usize).min(64).min(d.len() / 8);
+            let (handles, snaps) = d.split_at(8 * count);
+            for (i, h) in handles.as_chunks::<8>().0.iter().enumerate() {
                 if let Some(t) = s.textures.get_mut(x[1] as usize).and_then(|l| l.get_mut(x[2] as usize + i)) {
                     *t = u64::from_le_bytes(*h);
+                    if let Some(snap) = snaps.get(32 * i..32 * i + 32) {
+                        s.samplers.get_or_insert_with(Default::default)[x[1] as usize][x[2] as usize + i] = snap.try_into().unwrap();
+                    }
                 }
             }
         }
@@ -612,7 +732,7 @@ fn stencil_op(o: u32) -> vk::StencilOp {
 }
 
 /// The surface and sampler a texture handle selects.
-fn texture(c: &Exec, st: &DrawState, handle: u64) -> Option<(Surface, [u8; 32], u32, u16)> {
+fn texture(c: &Exec, st: &DrawState, handle: u64, snapshot: Option<[u8; 32]>) -> Option<(Surface, [u8; 32], u32, u16)> {
     let (tex, smp) = (handle & 0xF_FFFF, (handle >> 20) & 0xFFF);
     let (tpool, tcount) = st.texture_pool;
     let (spool, _) = st.sampler_pool;
@@ -644,7 +764,11 @@ fn texture(c: &Exec, st: &DrawState, handle: u64) -> Option<(Surface, [u8; 32], 
         if linear { 0 } else { stride_field as u64 * 512 },
     );
     let mut sampler = [0u8; 32];
-    if spool != 0 && c.k.mem.read(spool + smp * 32, &mut sampler).is_err() {
+    // (All zero: no pool was set when the bind was recorded, or nothing is
+    // registered there: read now, as without snapshots.)
+    if let Some(snap) = snapshot.filter(|s| s != &[0u8; 32]) {
+        sampler = snap;
+    } else if spool != 0 && c.k.mem.read(spool + smp * 32, &mut sampler).is_err() {
         sampler = [0u8; 32];
     }
     Some((surface, sampler, d[tdesc::TARGET as usize] as u32, swizzle))
@@ -758,6 +882,59 @@ pub(super) fn drawlog_now() -> bool {
     let span = *SPAN.get_or_init(|| crate::envs::var("SWRC_DRAWLOG_SPAN").and_then(|v| v.parse().ok()).unwrap_or(1));
     let now = super::cmd::PRESENTS.load(Ordering::Relaxed) + 1;
     drawlog_frame().is_some_and(|f| now >= f && now < f + span.max(1))
+}
+
+/// SWRC_SKIP_CYCLE=a,b;c;d with SWRC_SKIP_WINDOW=N (debugging): frames go
+/// in windows of N; window 0 draws everything, window k skips the draws
+/// whose shaders match group k (groups split by ';', keys by ','), then the
+/// cycle repeats. One run then shows the same scene with and without each
+/// group.
+fn skip_cycle(stages: &[String]) -> bool {
+    static CYCLE: std::sync::LazyLock<Option<(u64, Vec<Vec<&'static str>>)>> = std::sync::LazyLock::new(|| {
+        let groups: Vec<Vec<&'static str>> = crate::envs::var("SWRC_SKIP_CYCLE")?
+            .split(';')
+            .map(|g| g.split(',').filter(|k| !k.is_empty()).collect())
+            .collect();
+        let window = crate::envs::var("SWRC_SKIP_WINDOW").and_then(|v| v.parse().ok()).unwrap_or(120u64);
+        Some((window.max(1), groups))
+    });
+    // SWRC_SKIP_IDX=S,N: as the cycle, but window k (1..=N) skips the draws
+    // numbered [(k-1)*S, k*S) within each frame.
+    static IDX: std::sync::LazyLock<Option<(u64, u64)>> = std::sync::LazyLock::new(|| {
+        let (s, n) = crate::envs::var("SWRC_SKIP_IDX")?.split_once(',')?;
+        Some((s.parse().ok()?, n.parse().ok()?))
+    });
+    static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    static DRAW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_W: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    if CYCLE.is_none() && IDX.is_none() {
+        return false;
+    }
+    let window = crate::envs::var("SWRC_SKIP_WINDOW").and_then(|v| v.parse().ok()).unwrap_or(120u64).max(1);
+    let now = super::cmd::PRESENTS.load(Ordering::Relaxed);
+    let idx = if FRAME.swap(now, Ordering::Relaxed) != now {
+        DRAW.store(1, Ordering::Relaxed);
+        0
+    } else {
+        DRAW.fetch_add(1, Ordering::Relaxed)
+    };
+    let windows = match (CYCLE.as_ref(), *IDX) {
+        (Some((_, g)), _) => g.len() as u64 + 1,
+        (None, Some((_, n))) => n + 1,
+        _ => 1,
+    };
+    let w = (now / window) % windows;
+    if LAST_W.swap(w, Ordering::Relaxed) != w {
+        eprintln!("[skipcycle] presented {now}: window {w}");
+    }
+    if w == 0 {
+        return false;
+    }
+    if let Some((_, groups)) = CYCLE.as_ref() {
+        return groups[w as usize - 1].iter().any(|k| stages.iter().any(|s| s.contains(k)));
+    }
+    let (step, _) = IDX.unwrap();
+    idx >= (w - 1) * step && idx < w * step
 }
 
 thread_local! {
@@ -1209,9 +1386,20 @@ fn draw_on(
         _ => vk::PolygonMode::FILL,
     };
     let t0 = (*PHASES_ON).then(std::time::Instant::now);
-    let prep = prepared(c, g, st, class, &colors, color_formats, depth_format, stencil_format)?;
+    let prep = prepared(c, g, st, class, &colors, color_formats, depth_format, stencil_format);
+    if let Some(t0) = t0
+        && t0.elapsed().as_millis() >= 50
+    {
+        eprintln!("[slowdraw] prepared {} ms: {:?}", t0.elapsed().as_millis(), prep.as_ref().err());
+    }
+    let prep = prep?;
     let t1 = (*PHASES_ON).then(std::time::Instant::now);
-    if prep.skip {
+    if let (Some(t0), Some(t1)) = (t0, t1)
+        && (t1 - t0).as_millis() >= 50
+    {
+        eprintln!("[slowdraw] prepare {} ms (skip {}): {:?}", (t1 - t0).as_millis(), prep.skip, prep.key.stages);
+    }
+    if prep.skip || skip_cycle(&prep.key.stages) {
         return Ok(());
     }
     let (Some(p), order, streams, key) = (&prep.pipeline, &prep.order, &prep.streams, &prep.key) else {
@@ -1222,7 +1410,8 @@ fn draw_on(
     let mut resources = Vec::with_capacity(p.bindings.iter().map(|b| b.count as usize).sum());
     let mut texlog: Vec<String> = Vec::new();
     // The per-texture log lines are only built for SWRC_DRAWLOG frames.
-    let logging = drawlog_now();
+    let by_key = drawlog_key(st);
+    let logging = drawlog_now() || by_key;
     for b in &p.bindings {
         let stage = order.iter().find(|s| s.program.stage == b.stage).unwrap();
         let ns = nvn_stage(b.stage);
@@ -1238,12 +1427,14 @@ fn draw_on(
             Kind::Uniform(_) => Res::Null,
             Kind::Storage { slot, cb } => {
                 let (addr, size) = stage_buffer(st, ns, cb, slot);
+                let (addr, size) = if addr != 0 { storage_range(c, (addr, size), cb) } else { (addr, size) };
                 if addr != 0 { Res::Guest { addr, size } } else { Res::Null }
             }
             Kind::Texture { slot, .. } => {
                 resources.extend((0..b.count).map(|j| {
                     let handle = st.textures[ns].get((slot + j) as usize).copied().unwrap_or(0);
-                    match texture(c, st, handle) {
+                    let snap = st.samplers.as_ref().and_then(|s| s[ns].get((slot + j) as usize).copied());
+                    match texture(c, st, handle, snap) {
                         Some((surface, sampler, target, swizzle)) if !logging => {
                             let _ = target;
                             Res::Texture { surface, sampler, swizzle }
@@ -1533,7 +1724,7 @@ fn draw_on(
             eprintln!("[drawubo] fragment c{} @{addr:x}+{size:x}: {}", i + 3, words.join(" "));
         }
     }
-    if by_size || drawlog_now() {
+    if by_size || by_key || drawlog_now() {
         let ubo: Vec<String> = st
             .ubos
             .iter()
@@ -1597,6 +1788,26 @@ fn draw_on(
             st.alpha_to_coverage,
             st.ssbos.iter().map(|l| &l[..2]).collect::<Vec<_>>()
         );
+        // SWRC_DRAWLOG_VUBO=<block>:<floats>,...: also the first floats of
+        // these vertex uniform blocks (6:48 is c6's first 48: where a model
+        // is placed, when the picture doesn't show it).
+        static VUBO: std::sync::OnceLock<Vec<(usize, usize)>> = OnceLock::new();
+        let want = VUBO.get_or_init(|| {
+            crate::envs::var("SWRC_DRAWLOG_VUBO")
+                .map(|v| v.split(',').filter_map(|p| p.split_once(':')).filter_map(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?))).collect())
+                .unwrap_or_default()
+        });
+        for &(block, floats) in want {
+            let Some(&(addr, size)) = block.checked_sub(3).and_then(|i| st.ubos[0].get(i)) else {
+                continue;
+            };
+            if addr == 0 {
+                continue;
+            }
+            let n = (floats * 4).min(size as usize);
+            let v: Vec<String> = c.k.mem.read_vec(addr, n).unwrap_or_default().as_chunks::<4>().0.iter().map(|b| format!("{:?}", f32::from_le_bytes(*b))).collect();
+            eprintln!("[draw]   vertex c{block} 0x{addr:x}+{size:x}: {}", v.join(" "));
+        }
     }
     let d = Draw {
         pipeline: p.clone(),
@@ -1615,6 +1826,15 @@ fn draw_on(
     let r = g.draw(mem, &d);
     if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3) {
         let ns = |a: std::time::Instant, b: std::time::Instant| (b - a).as_nanos() as u64;
+        let end = std::time::Instant::now();
+        if (end - t1).as_millis() >= 50 {
+            eprintln!(
+                "[slowdraw] resources {} ms, set-up {} ms, record {} ms",
+                (t2 - t1).as_millis(),
+                (t3 - t2).as_millis(),
+                (end - t3).as_millis()
+            );
+        }
         for (slot, v) in DRAW_PHASES
             .iter()
             .zip([ns(t0, t1), ns(t1, t2), ns(t2, t3), ns(t3, std::time::Instant::now()), 1])
@@ -1625,10 +1845,22 @@ fn draw_on(
     r
 }
 
-/// SWRC_DRAWLOG_SIZE (looked up once: draws check it).
+/// SWRC_DRAWLOG_KEY=<part of a shader key>: every draw with such a shader,
+/// in any frame (its textures and state, not its uniform buffers: cheap
+/// enough not to disturb timing).
+fn drawlog_key(st: &DrawState) -> bool {
+    static V: std::sync::LazyLock<Option<&'static str>> = std::sync::LazyLock::new(|| crate::envs::var("SWRC_DRAWLOG_KEY"));
+    (*V).is_some_and(|k| k.split(',').any(|k| st.stages.iter().any(|s| s.key.contains(k))))
+}
+
+/// SWRC_DRAWLOG_SIZE (looked up once: draws check it), from presented frame
+/// SWRC_DRAWLOG_FROM on (a pass that runs at a scene's restart, not at the
+/// first load).
 fn drawlog_size() -> Option<&'static str> {
     static V: std::sync::LazyLock<Option<&'static str>> = std::sync::LazyLock::new(|| crate::envs::var("SWRC_DRAWLOG_SIZE"));
-    *V
+    static FROM: std::sync::LazyLock<u64> =
+        std::sync::LazyLock::new(|| crate::envs::var("SWRC_DRAWLOG_FROM").and_then(|v| v.parse().ok()).unwrap_or(0));
+    (*V).filter(|_| super::cmd::PRESENTS.load(Ordering::Relaxed) >= *FROM)
 }
 
 /// SWRC_OPPROF: time in each part of a draw (prepare, resources, the rest of
@@ -1720,6 +1952,22 @@ fn stage_buffer(st: &DrawState, ns: usize, cb: i32, slot: u32) -> (u64, u64) {
         .unwrap_or_else(|| st.ssbos[ns].get(slot as usize).copied().unwrap_or((0, 0)))
 }
 
+/// The translator reaches a storage buffer found through a c0 descriptor at
+/// offsets from the descriptor's address rounded down to its storage
+/// buffer alignment (16, GlobalToStorage), so the binding must start there
+/// too: bound at the exact address, a buffer that isn't 16-byte aligned
+/// was read and written shifted by the remainder.
+const SBUF_ALIGN: u64 = 16;
+
+fn storage_range(c: &mut Exec, (addr, size): (u64, u64), cb: i32) -> (u64, u64) {
+    let rem = addr % SBUF_ALIGN;
+    if cb < 0 || rem == 0 {
+        return (addr, size);
+    }
+    report(c, "sbuf-unaligned", || format!("[nvn] storage buffer 0x{addr:x}+0x{size:x} is not {SBUF_ALIGN}-byte aligned: bound from 0x{:x}", addr - rem));
+    (addr - rem, size + rem)
+}
+
 /// The buffer a compute shader reaches through the c0 descriptor at `cb`.
 fn compute_buffer(st: &DrawState, cb: i32, slot: u32) -> (u64, u64) {
     let ns = nvn_stage(ShaderStage::Compute);
@@ -1735,6 +1983,10 @@ fn compute_buffer(st: &DrawState, cb: i32, slot: u32) -> (u64, u64) {
 
 fn dispatch(c: &mut Exec, g: &mut Backend, st: &DrawState, groups: [u32; 3]) -> Result<(), String> {
     let s = st.compute.as_ref().ok_or("no compute program bound")?;
+    if !s.spirv.images.is_empty() {
+        let key = s.key.clone();
+        report(c, &format!("compute-image:{key}"), || format!("[nvn] compute {key} writes images (not bound yet): its output is lost"));
+    }
     let input = StageInput {
         stage: ShaderStage::Compute,
         key: &s.key,
@@ -1764,12 +2016,14 @@ fn dispatch(c: &mut Exec, g: &mut Backend, st: &DrawState, groups: [u32; 3]) -> 
             }
             Kind::Storage { slot, cb } => {
                 let (addr, size) = compute_buffer(st, cb, slot);
+                let (addr, size) = if addr != 0 { storage_range(c, (addr, size), cb) } else { (addr, size) };
                 if addr != 0 { Res::Guest { addr, size } } else { Res::Null }
             }
             Kind::Texture { slot, .. } => {
                 resources.extend((0..b.count).map(|j| {
                     let handle = st.textures[ns].get((slot + j) as usize).copied().unwrap_or(0);
-                    match texture(c, st, handle) {
+                    let snap = st.samplers.as_ref().and_then(|s| s[ns].get((slot + j) as usize).copied());
+                    match texture(c, st, handle, snap) {
                         Some((surface, sampler, _, swizzle)) => Res::Texture { surface, sampler, swizzle },
                         None => Res::Null,
                     }

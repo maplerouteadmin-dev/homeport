@@ -9,6 +9,7 @@ clap.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 # Save pictures in Choose a save.
 png = "0.18"
 swrc-formats = { path = "../swrc-formats" }

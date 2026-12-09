@@ -24,7 +24,16 @@ from unicorn import arm64_const as A
 
 
 def elf_code_words(path):
+    if os.path.isdir(path):
+        words = set()
+        for f in sorted(x for x in os.listdir(path) if x.endswith((".nro", ".elf"))):
+            words |= elf_code_words(os.path.join(path, f))
+        return words
     d = open(path, "rb").read()
+    if d[0x10:0x14] == b"NRO0":
+        # NRO: text segment {offset, size} at 0x20.
+        off, size = struct.unpack_from("<II", d, 0x20)
+        return set(struct.unpack_from("<%dI" % (size // 4), d, off))
     assert d[:4] == b"\x7fELF" and d[4] == 2, "64-bit ELF expected"
     phoff, = struct.unpack_from("<Q", d, 0x20)
     phentsize, phnum = struct.unpack_from("<HH", d, 0x36)

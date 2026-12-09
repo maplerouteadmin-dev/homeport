@@ -130,13 +130,24 @@ pub fn set_resolution_scale(s: f32) {
     CURRENT_SCALE.store(s.clamp(0.25, 4.0).to_bits(), Ordering::Relaxed);
 }
 
-/// The scale render targets are made at now (SWRC_SCALE overrides it).
+/// A game's own factor on the chosen scale (quirks.rs: Odyssey on a Steam
+/// Deck), 1.0 for most.
+static GAME_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+/// Sets the running game's factor on the chosen resolution scale.
+pub fn set_game_scale(f: f32) {
+    GAME_SCALE.store(f.clamp(0.25, 1.0).to_bits(), Ordering::Relaxed);
+}
+
+/// The scale render targets are made at now: the chosen one times the
+/// game's factor (SWRC_SCALE overrides both).
 pub fn resolution_scale() -> f32 {
     static ENV: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     if let Some(s) = *ENV.get_or_init(|| crate::envs::var("SWRC_SCALE").and_then(|v| v.parse::<f32>().ok()).map(|s| s.clamp(0.25, 4.0))) {
         return s;
     }
-    f32::from_bits(CURRENT_SCALE.load(Ordering::Relaxed))
+    let s = f32::from_bits(CURRENT_SCALE.load(Ordering::Relaxed)) * f32::from_bits(GAME_SCALE.load(Ordering::Relaxed));
+    s.clamp(0.25, 4.0)
 }
 
 static STRETCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -145,9 +156,18 @@ static HANDHELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// Counts console mode changes (the game is told with applet messages).
 static MODE_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Set for a game that is always told it is docked (quirks.rs: Odyssey on
+/// a Steam Deck), whatever the console mode setting says.
+static FORCE_DOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the running game it is docked from now on.
+pub fn force_docked() {
+    FORCE_DOCKED.store(true, Ordering::Relaxed);
+}
+
 /// Whether games are told they are handheld (SWRC_HANDHELD=1 too).
 pub fn handheld() -> bool {
-    HANDHELD.load(Ordering::Relaxed) || crate::env_flag!("SWRC_HANDHELD")
+    !FORCE_DOCKED.load(Ordering::Relaxed) && (HANDHELD.load(Ordering::Relaxed) || crate::env_flag!("SWRC_HANDHELD"))
 }
 
 /// How many times the console mode changed.

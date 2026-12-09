@@ -161,6 +161,9 @@ mod os {
             libc::madvise(p as _, len, libc::MADV_DONTNEED);
             libc::mprotect(p as _, len, libc::PROT_NONE);
         }
+        // Zeroed pages read as unwritten to `wp::written`: counted once they
+        // are zeroed (a check reading the count before sees it change later).
+        super::DECOMMITS.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
     pub unsafe fn release(p: *mut u8, size: usize) {
         #[cfg(target_os = "linux")]
@@ -253,10 +256,14 @@ mod wp {
     /// Tracks writes in [p, p + len) from now on (false: not available).
     pub fn register(p: usize, len: usize) -> bool {
         let Some((uffd, _)) = *STATE.get_or_init(|| unsafe {
-            // Opt-in: on a Steam Deck (Linux 7.2) scans cost 25 ms a frame
-            // and reported pages whose contents hadn't changed; comparing
-            // texture contents (vk::target::fingerprint) holds 30 fps.
-            std::env::var_os("SWRC_WRITE_TRACKING")?;
+            // Full tracking is opt-in: on a Steam Deck (Linux 7.2) scans
+            // of every watched pool cost 25 ms a frame and reported pages
+            // whose contents hadn't changed. Registered for texture checks
+            // alone otherwise (`written`): only the pages of the textures
+            // checked are ever protected, so only they cost a fault.
+            if !full() && !texture_watch() {
+                return None;
+            }
             // User-mode only: all this needs, and allowed without
             // privileges (vm.unprivileged_userfaultfd = 0).
             const UFFD_USER_MODE_ONLY: libc::c_int = 1;
@@ -294,9 +301,32 @@ mod wp {
         true
     }
 
-    /// Whether write tracking is on.
+    /// SWRC_WRITE_TRACKING=1: every watched pool tracked (`scan`).
+    fn full() -> bool {
+        static V: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("SWRC_WRITE_TRACKING").is_some());
+        *V
+    }
+
+    /// Written-page checks before texture comparisons (`written`), on
+    /// unless SWRC_NO_TEXTURE_WATCH=1.
+    fn texture_watch() -> bool {
+        static V: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("SWRC_NO_TEXTURE_WATCH").is_none());
+        *V
+    }
+
+    /// Whether full write tracking is on.
     pub fn active() -> bool {
-        STATE.get().is_some_and(|s| s.is_some())
+        full() && STATE.get().is_some_and(|s| s.is_some())
+    }
+
+    /// Pages written in [p, p + len) since they were last scanned (which
+    /// protects them again), for the texture checks; None when not
+    /// available.
+    pub fn written(p: usize, len: usize) -> Option<Vec<usize>> {
+        if !texture_watch() || full() {
+            return None;
+        }
+        scan_inner(p, len)
     }
 
     /// Stops treating the reservation at `p` as tracked (it's being freed).
@@ -307,6 +337,13 @@ mod wp {
     /// Pages written in [p, p + len) since the last scan of them, which
     /// protects them again.
     pub fn scan(p: usize, len: usize) -> Option<Vec<usize>> {
+        if !full() {
+            return None;
+        }
+        scan_inner(p, len)
+    }
+
+    fn scan_inner(p: usize, len: usize) -> Option<Vec<usize>> {
         let (_, pagemap) = (*STATE.get()?)?;
         // Only registered memory is tracked.
         if !RANGES.lock().unwrap().iter().any(|&(s, e)| s <= p && p + len <= e) {
@@ -344,6 +381,67 @@ mod wp {
         }
         Some(out)
     }
+}
+
+/// Guest memory decommitted (zeroed) so far: `texture_pages_written` can't
+/// see those pages change.
+pub static DECOMMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Guest ranges whose host pages the GPU imported (Vulkan external host
+/// memory). An import holds the physical pages it was made over: pages
+/// decommitted under it and committed again are new pages the GPU never
+/// sees, so the title's writes miss the GPU and the GPU's writes (compute
+/// skinning) miss the title. Smash unmaps and maps heap memory inside
+/// imported chunks during a match, and its stages drew from that stale
+/// memory: random slabs, black scenes, shadow maps of junk triangles.
+/// Unmapping inside these ranges zeroes the pages instead (what a commit
+/// after the decommit would have given) and keeps them.
+static PINNED: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn pin(addr: u64, size: u64) {
+    PINNED.lock().unwrap().push((addr, addr + size));
+}
+
+pub fn unpin(addr: u64, size: u64) {
+    let mut p = PINNED.lock().unwrap();
+    if let Some(i) = p.iter().position(|r| *r == (addr, addr + size)) {
+        p.swap_remove(i);
+    }
+}
+
+/// The pinned (GPU-imported) ranges holding `addr`, for crash reports:
+/// None when the list is busy.
+pub fn pinned_at(addr: u64) -> Option<Vec<(u64, u64)>> {
+    let g = PINNED.try_lock().ok()?;
+    Some(g.iter().filter(|(a, b)| *a <= addr && addr < *b).copied().collect())
+}
+
+/// [start, end) split into (piece, pinned) runs, in order.
+fn pinned_pieces(start: u64, end: u64) -> Vec<(u64, u64, bool)> {
+    let mut cover: Vec<(u64, u64)> = PINNED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(a, b)| *a < end && *b > start)
+        .map(|(a, b)| ((*a).max(start), (*b).min(end)))
+        .collect();
+    cover.sort();
+    let mut out = Vec::new();
+    let mut at = start;
+    for (a, b) in cover {
+        if b <= at {
+            continue;
+        }
+        if a > at {
+            out.push((at, a, false));
+        }
+        out.push((at.max(a), b, true));
+        at = b;
+    }
+    if at < end {
+        out.push((at, end, false));
+    }
+    out
 }
 
 /// Counts writes made through `write` and `copy` (the kernel, services and
@@ -517,6 +615,29 @@ impl GuestMemory {
         Some(pages.into_iter().map(|h| (h - self.base as usize) as u64).collect())
     }
 
+    /// For texture checks without full tracking (Linux): guest addresses of
+    /// the pages in [addr, addr + size) written since this range was last
+    /// asked about (only pages asked about are watched). None: not known
+    /// (compare contents). Pages zeroed meanwhile (`decommits`) read as
+    /// unwritten.
+    pub fn texture_pages_written(&self, addr: u64, size: u64) -> Option<Vec<u64>> {
+        if size == 0 || addr.checked_add(size).is_none_or(|e| e > RESERVED) {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Whole pages (the scan takes page-aligned ranges).
+            let (start, end) = (addr & !(PAGE - 1), (addr + size).next_multiple_of(PAGE));
+            let p = unsafe { self.base.add(start as usize) } as usize;
+            let pages = wp::written(p, (end - start) as usize)?;
+            Some(pages.into_iter().map(|h| (h - self.base as usize) as u64).collect())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     fn overlaps(&self, addr: u64, end: u64) -> bool {
         self.regions.range(..end).next_back().is_some_and(|(s, r)| s + r.size > addr)
     }
@@ -603,7 +724,15 @@ impl GuestMemory {
         MAP_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Published before the pages go, so lock-free readers stop first.
         self.publish();
-        unsafe { os::decommit(self.base.add(addr as usize), size as usize) };
+        for (a, b, pinned) in pinned_pieces(addr, end) {
+            let p = unsafe { self.base.add(a as usize) };
+            if pinned {
+                unsafe { std::ptr::write_bytes(p, 0, (b - a) as usize) };
+                DECOMMITS.fetch_add(1, std::sync::atomic::Ordering::Release);
+            } else {
+                unsafe { os::decommit(p, (b - a) as usize) };
+            }
+        }
         Ok(())
     }
 
@@ -786,6 +915,31 @@ impl GuestMemory {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn texture_watch_reports_writes() {
+        let mut m = GuestMemory::new().unwrap();
+        m.map(0x10_0000, 0x4000, state::HEAP, perm::RW).unwrap();
+        // Unavailable (no userfaultfd here): nothing to check.
+        if m.texture_pages_written(0x10_0000, 0x4000).is_none() {
+            return;
+        }
+        assert_eq!(m.texture_pages_written(0x10_0000, 0x4000), Some(vec![]));
+        m.write(0x10_2010, &[1, 2, 3]).unwrap();
+        // The title's own stores: plain host writes.
+        unsafe { *m.host_base().add(0x10_3008) = 7 };
+        assert_eq!(m.texture_pages_written(0x10_0000, 0x4000), Some(vec![0x10_2000, 0x10_3000]));
+        assert_eq!(m.texture_pages_written(0x10_0000, 0x4000), Some(vec![]));
+        // A part asked about alone; the rest keeps its own writes.
+        unsafe { *m.host_base().add(0x10_0000) = 1 };
+        unsafe { *m.host_base().add(0x10_1000) = 1 };
+        assert_eq!(m.texture_pages_written(0x10_0000, 0x1000), Some(vec![0x10_0000]));
+        assert_eq!(m.texture_pages_written(0x10_1000, 0x1000), Some(vec![0x10_1000]));
+        // Not page-aligned: the pages it touches.
+        unsafe { *m.host_base().add(0x10_2ff0) = 1 };
+        assert_eq!(m.texture_pages_written(0x10_1800, 0x1000), Some(vec![0x10_2000]));
+    }
 
     #[test]
     #[cfg(windows)]

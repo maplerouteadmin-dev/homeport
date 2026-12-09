@@ -11,7 +11,13 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("01008db008c2c000", "Pokémon Shield"),
     ("01006f8002326000", "Animal Crossing: New Horizons"),
     ("01006bb00c6f0000", "The Legend of Zelda: Link's Awakening"),
+    ("0100000000010000", "Super Mario Odyssey"),
+    ("01006a800016e000", "Super Smash Bros. Ultimate"),
 ];
+
+/// Games that load code modules (NROs) from their files as they play:
+/// Prepare extracts them (`swrc nros`) and converts them with the game.
+pub const LOADS_NROS: &[u64] = &[0x01006a800016e000];
 
 /// What has been tested for a game beyond its base game: the update (its
 /// version number and the version players see) and DLC played with it.
@@ -41,6 +47,16 @@ pub const TESTED: &[Tested] = &[
     Tested {
         title_id: 0x01006bb00c6f0000,
         update: Some((131072, "1.1.0")),
+        dlc: &[],
+    },
+    Tested {
+        title_id: 0x0100000000010000,
+        update: Some((262144, "1.3.0")),
+        dlc: &[],
+    },
+    Tested {
+        title_id: 0x01006a800016e000,
+        update: Some((2031616, "13.0.5")),
         dlc: &[],
     },
 ];
@@ -591,9 +607,19 @@ pub fn game_ico(folder: &Path) -> Option<PathBuf> {
     Some(ico)
 }
 
-/// The game's name: its own (control.nacp), else the folder's name.
+/// A supported game's name as SUPPORTED spells it.
+pub fn supported_name(folder: &Path) -> Option<String> {
+    let tid = title_id(folder)?;
+    SUPPORTED.iter().find(|(t, _)| *t == tid).map(|(_, n)| n.to_string())
+}
+
+/// The game's name: as SUPPORTED spells it (some games' own names are in
+/// capitals: "SUPER MARIO ODYSSEY"), else its own (control.nacp), else the
+/// folder's name.
 pub fn name(folder: &Path) -> String {
-    crate::steam::nacp_name(folder).unwrap_or_else(|| folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Game".into()))
+    supported_name(folder)
+        .or_else(|| crate::steam::nacp_name(folder))
+        .unwrap_or_else(|| folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Game".into()))
 }
 
 /// The `swrc run` arguments for the game in `folder`, playing save slot
@@ -871,7 +897,7 @@ mod tests {
         assert!(!ok && text.contains("Missing: update 1.3.2"));
         assert!(tested_note(shield, Some(Some(65536)), &[d1, d2]).unwrap().0.contains("yours is older"));
         assert!(!tested_note(0x01006f8002326000, Some(None), &[]).unwrap().1);
-        assert!(tested_note(0x0100000000010000, None, &[]).is_none());
+        assert!(tested_note(0x0100000000000001, None, &[]).is_none());
         assert_eq!(file_name_for("A: B/C?"), "A B C");
         assert_eq!(file_name_for("  "), "Game");
     }

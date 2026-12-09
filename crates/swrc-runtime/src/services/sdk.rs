@@ -260,6 +260,8 @@ pub const USER_NAME: &str = "Player";
 pub struct User {
     pub uid: [u8; 16],
     pub name: String,
+    /// The user's picture (a JPEG; empty: the plain default one).
+    pub picture: std::sync::Arc<Vec<u8>>,
 }
 
 /// The id of local user `n` (1-based): "swrc-local-user1", ...2 and so on
@@ -300,6 +302,7 @@ pub fn users() -> Vec<User> {
             vec![User {
                 uid: USER_ID,
                 name: USER_NAME.to_string(),
+                picture: Default::default(),
             }]
         })
 }
@@ -392,6 +395,12 @@ struct Profile {
 /// The user's profile picture: an original plain avatar (assets/profile.jpg).
 const PROFILE_IMAGE: &[u8] = include_bytes!("../../assets/profile.jpg");
 
+impl Profile {
+    fn picture(&self) -> &[u8] {
+        if self.user.picture.is_empty() { PROFILE_IMAGE } else { &self.user.picture }
+    }
+}
+
 impl Service for Profile {
     fn name(&self) -> &str {
         "acc IProfile"
@@ -408,9 +417,10 @@ impl Service for Profile {
             // GetImageSize / LoadImage (into the out buffer): every console
             // user has a 256x256 JPEG; games decode it (Animal Crossing's
             // libjpeg gave up on an empty one and longjmp'd out).
-            10 => Reply::ok().u32(PROFILE_IMAGE.len() as u32),
+            10 => Reply::ok().u32(self.picture().len() as u32),
             11 => {
-                let n = write_out(ctx, req, 0, PROFILE_IMAGE).unwrap_or(0);
+                let picture = self.user.picture.clone();
+                let n = write_out(ctx, req, 0, if picture.is_empty() { PROFILE_IMAGE } else { &picture }).unwrap_or(0);
                 Reply::ok().u32(n as u32)
             }
             c => unknown(ctx, "acc IProfile", c),

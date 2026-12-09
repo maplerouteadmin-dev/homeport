@@ -42,11 +42,12 @@ pub fn module_file_name(stem: &str) -> String {
 
 /// The generated sources in `dir` that make up a module.
 pub fn module_sources(dir: &Path) -> Result<Vec<String>> {
+    let late: std::collections::HashSet<String> = late_sources(dir).unwrap_or_default().into_iter().collect();
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir)? {
         let name = e?.file_name().to_string_lossy().into_owned();
         let generated = (name.starts_with("swrc_funcs_") && name.ends_with(".c")) || name == "swrc_table.c" || name == "swrc_glue.c";
-        if generated {
+        if generated && (!late.contains(&name) || name == "swrc_glue.c") {
             out.push(name);
         }
     }
@@ -57,7 +58,28 @@ pub fn module_sources(dir: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// The generated sources of the second module (game_late: the code of the
+/// modules the program loads itself), when the recompile made one.
+pub fn late_sources(dir: &Path) -> Option<Vec<String>> {
+    let list = std::fs::read_to_string(dir.join(crate::emit::LATE_SOURCES)).ok()?;
+    let mut out: Vec<String> = list.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+    out.push("swrc_table_late.c".into());
+    out.push("swrc_glue.c".into());
+    out.sort();
+    Some(out)
+}
+
 /// Compiles `sources` (paths relative to `dir`) into `out`.
+/// The file naming the flags a module's objects were built with: the main
+/// module's keeps its old name; others (game_late) have their own, so
+/// building one at another level leaves the other's objects alone.
+fn stamp_name(out: &Path) -> String {
+    match out.file_stem().map(|s| s.to_string_lossy().to_string()) {
+        Some(s) if s != "game" => format!("swrc_build_opt_{s}.txt"),
+        _ => "swrc_build_opt.txt".to_string(),
+    }
+}
+
 pub fn build(dir: &Path, sources: &[String], out: &Path, kind: Kind, opt_level: u32) -> Result<()> {
     build_with(dir, sources, out, kind, opt_level, &mut |_, _, _| {})
 }
@@ -66,6 +88,20 @@ pub fn build(dir: &Path, sources: &[String], out: &Path, kind: Kind, opt_level: 
 /// written) and then "link". Object files are watched as the compiler writes
 /// them (MSVC writes one per source beside it).
 pub fn build_with(dir: &Path, sources: &[String], out: &Path, kind: Kind, opt_level: u32, progress: crate::Progress) -> Result<()> {
+    build_with_flags(dir, sources, out, kind, opt_level, &[], progress)
+}
+
+/// [`build_with`] with more flags for gcc and clang (`gcc_flags`; MSVC
+/// takes none of them).
+pub fn build_with_flags(
+    dir: &Path,
+    sources: &[String],
+    out: &Path,
+    kind: Kind,
+    opt_level: u32,
+    gcc_flags: &[&str],
+    progress: crate::Progress,
+) -> Result<()> {
     let target = host_target();
     let mut build = cc::Build::new();
     if let Some(clang) = preferred_clang_cl() {
@@ -93,7 +129,7 @@ pub fn build_with(dir: &Path, sources: &[String], out: &Path, kind: Kind, opt_le
         };
         // Incremental: sources whose object file is older (or built at another
         // optimisation level) are compiled; then everything is linked.
-        let stamp = dir.join("swrc_build_opt.txt");
+        let stamp = dir.join(stamp_name(&out));
         // The instruction helpers every file includes: a change rebuilds all.
         let runtime_h = std::fs::metadata(dir.join("swrc_runtime.h")).and_then(|m| m.modified()).ok();
         // clang-cl (CC=clang-cl) takes the MSVC flags but not /MP: files are
@@ -144,7 +180,9 @@ pub fn build_with(dir: &Path, sources: &[String], out: &Path, kind: Kind, opt_le
         }
         progress("compile", 1, 1);
         cmd.args(["/nologo"]);
-        cmd.args(sources.iter().map(|s| Path::new(s).with_extension("obj")));
+        // The objects go in a response file: a game with its NROs has ~1,800,
+        // past Windows' 32K command line.
+        cmd.arg(response_file(dir, sources, "obj")?);
         if kind == Kind::SharedLibrary {
             cmd.arg("/LD");
         }
@@ -170,10 +208,12 @@ pub fn build_with(dir: &Path, sources: &[String], out: &Path, kind: Kind, opt_le
         // linked. Incremental as above, the stamp naming compiler and flags.
         let o = format!("-O{}", opt_level.min(3));
         let pic = kind == Kind::SharedLibrary;
-        let extra: Vec<String> = std::env::var("SWRC_CFLAGS")
-            .map(|v| v.split_whitespace().map(String::from).collect())
-            .unwrap_or_default();
-        let stamp = dir.join("swrc_build_opt.txt");
+        let extra: Vec<String> = gcc_flags
+            .iter()
+            .map(|f| f.to_string())
+            .chain(std::env::var("SWRC_CFLAGS").map(|v| v.split_whitespace().map(String::from).collect::<Vec<_>>()).unwrap_or_default())
+            .collect();
+        let stamp = dir.join(stamp_name(&out));
         let stamp_text = format!("{o} {} {}{}", tool.path().display(), if pic { "pic " } else { "" }, extra.join(" "));
         let same = std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == stamp_text.trim());
         if !same {
@@ -202,10 +242,7 @@ pub fn build_with(dir: &Path, sources: &[String], out: &Path, kind: Kind, opt_le
         if pic {
             cmd.arg("-shared");
         }
-        cmd.arg("-o")
-            .arg(&out)
-            .args(sources.iter().map(|s| Path::new(s).with_extension("o")))
-            .arg("-lm");
+        cmd.arg("-o").arg(&out).arg(response_file(dir, sources, "o")?).arg("-lm");
         progress("link", 0, 0);
         let res = cmd.output()?;
         progress("link", 1, 1);
@@ -219,6 +256,18 @@ pub fn build_with(dir: &Path, sources: &[String], out: &Path, kind: Kind, opt_le
         }
         Ok(())
     }
+}
+
+/// Writes the object file names of `sources` to `swrc_link.rsp` in `dir`
+/// and returns the "@file" argument naming it.
+fn response_file(dir: &Path, sources: &[String], ext: &str) -> Result<String> {
+    let mut text = String::new();
+    for s in sources {
+        let obj = Path::new(s).with_extension(ext);
+        text += &format!("\"{}\"\n", obj.display().to_string().replace('\\', "/"));
+    }
+    std::fs::write(dir.join("swrc_link.rsp"), text)?;
+    Ok("@swrc_link.rsp".into())
 }
 
 /// clang-cl, when installed and no compiler is chosen (CC or SWRC_CC; set
@@ -281,26 +330,76 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
         .collect();
     jobs.sort_by_key(|j| std::cmp::Reverse(j.1));
     let total: u64 = jobs.iter().map(|j| j.1).sum();
-    let next = AtomicUsize::new(0);
+    // Biggest first from the front; with a linked PC helping, this
+    // machine's own compilers take the smallest from the back, so the PC
+    // gets the long files.
+    let queue = Mutex::new(jobs.iter().cloned().collect::<std::collections::VecDeque<_>>());
     let done = AtomicU64::new(0);
     let files_done = AtomicUsize::new(0);
     let errors = Mutex::new(String::new());
     let retry_alone: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
-    let threads = std::env::var("SWRC_BUILD_JOBS")
+    let mut threads = std::env::var("SWRC_BUILD_JOBS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    // A linked PC that compiles for this machine (Homeport's "Prepare on my
+    // PC"): one connection per file it compiles at once. Only for gcc-style
+    // compilers (a Linux build); a helper that doesn't answer is skipped.
+    let mut remotes: Vec<crate::remote::Conn> = Vec::new();
+    if let Some(h) = crate::remote::Helper::from_env().filter(|_| !flags.contains(&"/c") && tool.is_like_clang()) {
+        match h.connect() {
+            Ok((c, slots)) => {
+                remotes.push(c);
+                while remotes.len() < slots.min(jobs.len()) {
+                    match h.connect() {
+                        Ok((c, _)) => remotes.push(c),
+                        Err(_) => break,
+                    }
+                }
+                eprintln!(
+                    "Compiling on {} ({} files at once), this machine helping with the small files",
+                    h.addr,
+                    remotes.len()
+                );
+                // This machine also preprocesses and packs every file the
+                // helper compiles: fewer compilers of its own.
+                threads = std::env::var("SWRC_HELPER_LOCAL_JOBS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or((threads / 2).max(1));
+            }
+            Err(e) => eprintln!("The PC at {} can't compile for this machine ({e}): compiling here", h.addr),
+        }
+    }
+    let tool_args: Vec<String> = tool.args().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let remote_count = remotes.len();
     let slow = slow_limit();
     let light = light_flags(flags);
     progress("compile", 0, total);
     progress("compile.files", 0, jobs.len() as u64);
     std::thread::scope(|sc| {
-        for _ in 0..threads.max(1) {
-            sc.spawn(|| {
+        let workers: Vec<Option<crate::remote::Conn>> = remotes.into_iter().map(Some).chain((0..threads.max(1)).map(|_| None)).collect();
+        for mut remote in workers {
+            let (queue, done, files_done, errors, retry_alone, light, tool_args) = (&queue, &done, &files_done, &errors, &retry_alone, &light, &tool_args);
+            sc.spawn(move || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((src, size)) = jobs.get(i) else { break };
-                    let run = |flags: &[&str], limit: Option<std::time::Duration>| {
+                    let job = {
+                        let mut q = queue.lock().unwrap();
+                        if remote.is_some() || remote_count == 0 { q.pop_front() } else { q.pop_back() }
+                    };
+                    let Some((src, size)) = job else { break };
+                    let (src, size) = (&src, &size);
+                    let mut preprocessed: Option<Vec<u8>> = None;
+                    let mut run = |flags: &[&str], limit: Option<std::time::Duration>| {
+                        if let Some(c) = remote.as_mut() {
+                            match remote_compile(c, tool, dir, src, flags, tool_args, limit, &mut preprocessed) {
+                                Ok(r) => return Ok(r),
+                                Err(e) => {
+                                    eprintln!("{src}: the PC stopped answering ({e}): compiling here instead");
+                                    remote = None;
+                                }
+                            }
+                        }
                         let mut c = quiet(tool.to_command());
                         c.current_dir(dir).args(flags).arg(src);
                         run_limited(c, limit)
@@ -380,14 +479,14 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
             });
         }
         // Progress from this thread (the callback is not Send).
-        let mut workers = threads.max(1);
-        while workers > 0 {
+        loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
             let d = done.load(Ordering::Relaxed);
+            let f = files_done.load(Ordering::Relaxed);
             progress("compile", d, total);
-            progress("compile.files", files_done.load(Ordering::Relaxed) as u64, jobs.len() as u64);
-            if d >= total && next.load(Ordering::Relaxed) >= jobs.len() {
-                workers = 0;
+            progress("compile.files", f as u64, jobs.len() as u64);
+            if f >= jobs.len() {
+                break;
             }
         }
     });
@@ -429,6 +528,55 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
     if e.is_empty() { Ok(()) } else { Err(Error::Compile(e)) }
 }
 
+/// Compiles `src` on the helper behind `c`: preprocessed here (once per
+/// file, kept in `pre` for a retry with other flags), the object file
+/// written where the compiler here would have put it.
+#[allow(clippy::too_many_arguments)]
+fn remote_compile(
+    c: &mut crate::remote::Conn,
+    tool: &cc::Tool,
+    dir: &Path,
+    src: &str,
+    flags: &[&str],
+    tool_args: &[String],
+    limit: Option<std::time::Duration>,
+    pre: &mut Option<Vec<u8>>,
+) -> std::io::Result<Option<(bool, String)>> {
+    if pre.is_none() {
+        // Named relative to `dir`, where the compiler runs.
+        let name = Path::new(src).with_extension("swrc_pre.i");
+        let tmp = dir.join(&name);
+        let mut cmd = quiet(tool.to_command());
+        cmd.current_dir(dir)
+            .args(flags.iter().filter(|f| **f != "-c"))
+            .arg("-E")
+            .arg("-o")
+            .arg(&name)
+            .arg(src);
+        match run_limited(cmd, None)? {
+            Some((true, _)) => {}
+            Some((false, out)) => return Ok(Some((false, out))),
+            None => return Ok(None),
+        }
+        let data = std::fs::read(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        *pre = Some(data?);
+    }
+    let all: Vec<String> = tool_args.iter().cloned().chain(flags.iter().map(|f| f.to_string())).collect();
+    match crate::remote::compile(c, &all, pre.as_deref().unwrap_or_default(), limit)? {
+        None => Ok(None),
+        Some((ok, out, obj)) => {
+            if ok {
+                let path = dir.join(Path::new(src).with_extension("o").file_name().unwrap_or_default());
+                let tmp = path.with_extension("o.part");
+                std::fs::write(&tmp, &obj)?;
+                std::fs::rename(&tmp, &path)?;
+            }
+            Ok(Some((ok, out)))
+        }
+    }
+}
+
 /// Starts over with other flags: removes the objects built with the old
 /// ones and records the new flags.
 fn restamp(dir: &Path, sources: &[String], ext: &str, stamp: &Path, text: &str) -> Result<()> {
@@ -468,7 +616,7 @@ fn light_flags(flags: &[&str]) -> Option<Vec<String>> {
 
 /// Runs `cmd`, collecting its output; None when it was still running after
 /// `limit` (it is stopped). Some((succeeded, stdout + stderr)) otherwise.
-fn run_limited(mut cmd: Command, limit: Option<std::time::Duration>) -> std::io::Result<Option<(bool, String)>> {
+pub(crate) fn run_limited(mut cmd: Command, limit: Option<std::time::Duration>) -> std::io::Result<Option<(bool, String)>> {
     use std::io::Read;
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn()?;
@@ -607,7 +755,7 @@ fn run_compiler(mut cmd: Command, dir: &Path, sources: &[String], ext: &str, pro
 /// the default console, every compiler process otherwise flashed a terminal
 /// window while Homeport prepared a game.
 #[cfg(windows)]
-fn quiet(mut c: Command) -> Command {
+pub(crate) fn quiet(mut c: Command) -> Command {
     use std::os::windows::process::CommandExt;
     stop_children_with_us();
     c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -615,7 +763,7 @@ fn quiet(mut c: Command) -> Command {
 }
 
 #[cfg(not(windows))]
-fn quiet(mut c: Command) -> Command {
+pub(crate) fn quiet(mut c: Command) -> Command {
     // The compiler is stopped when this process ends (a cancelled Prepare
     // game): an orphan keeps the generated files open, and the next
     // prepare can't write them.

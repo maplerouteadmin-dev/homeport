@@ -1,0 +1,96 @@
+# Super Mario Odyssey: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). In SUPPORTED since 6 December
+# 2026. Headless on the PC it boots,
+# plays the opening and reaches the Cap Kingdom at 60 fps.
+
+title_id = "0100000000010000"
+name = "Super Mario Odyssey"
+# Versions on hand: the base game (1.0.0) and the update whose file says
+# 1.3.0 (v262144). Main build IDs: 1.0.0 3CA12DFAAF9C82DA..., the update
+# B424BE150A8E7D78... (other projects call that build 1.4.1).
+versions = ["1.0.0", "1.3.0"]
+tested_version = "1.3.0"
+# 1.0.0 boots and plays the opening too (its audio renderer is REV3).
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "Boot: the controller screen, then Start / Start in Assist Mode"
+status = "pass"
+# No button needed; the mode choice shows from about frame 700.
+
+[[checkpoint]]
+name = "New game: the opening on Bowser's airship, whole"
+status = "pass"
+# A on Start; the opening runs about 100 seconds and isn't skipped by A.
+script = "A:900-901/1"
+
+[[checkpoint]]
+name = "Cap Kingdom: Mario wakes, Cappy, the first controls"
+status = "pass"
+# The "Look Around" guide ends when the camera is raised to the horizon
+# (hold the right stick up); then a press stands Mario up. The play
+# guide's picture (an H.264 MP4 through nn::movie) is a black box.
+script = "A:700-1500/120;RUP:2200-2700/1;A:2800-3100/50;UP:3500-4400/1"
+
+[[checkpoint]]
+name = "A fall and the restart"
+status = "pass"
+# Was: the ground blown out to white (sampler settings read late; fixed 5
+# December, quirks.rs).
+script = "A:900-20000/240"
+
+[[checkpoint]]
+name = "Play guide movies (MovieData/*.mp4, H.264)"
+status = "pass"
+# H.264 goes to the system's decoder (movie.rs + h264.rs: Media Foundation
+# on Windows, libavcodec loaded at run time on Linux; black pictures
+# without one). The codec data comes as an "avcc" record. Checked on
+# Windows (the "Look Around" clip, run mv4); not yet on a Steam Deck.
+
+[[checkpoint]]
+name = "Bonneton to the first Power Moon; the Odyssey; Cascade Kingdom"
+status = "open"
+
+[[checkpoint]]
+name = "Save and reload (straight back into the Cap Kingdom)"
+status = "pass"
+
+[[checkpoint]]
+name = "Steam Deck: 60 fps (handheld)"
+status = "open"
+
+[[checkpoint]]
+name = "Two-hour soak: memory flat, no crash"
+status = "open"
+
+[[checkpoint]]
+name = "Cap Kingdom fog: Mario not lost in it"
+status = "open"
+# The game reads the fog's textures on the CPU; the read-back (smo.rs) is
+# on and helps (Mario visible in about half the runs at the route's
+# low-camera point, against one in four without), but it varies.
+
+[quirks]
+# crates/swrc-runtime/src/quirks.rs: draws wait for their shaders and
+# pipelines (the colour grading table and the cube maps are drawn once
+# per scene; skipped, the scene stays black). SWRC_SMO_ASYNC=1: off.
+draws_wait = true
+# crates/swrc-recomp/src/hooks.rs + swrc-runtime/src/smo.rs: sead heaps
+# always take their lock (Super Odyssey PC Recomp's fix, by build ID: 1.0.0
+# and the update). SWRC_SMO_HEAP_LOCK=0: off.
+heap_lock = ["3CA12DFAAF9C82DA064D1698DF79CDA100000000", "B424BE150A8E7D78701CBE7A439D9EBF00000000"]
+# Emulated core scheduling (sched.rs): a load from the title crashed one
+# time in eight without it. SWRC_NO_CORES=1: off.
+cores = true
+# Shader cache keys leave out what follows the 0x848-byte control section
+# (vk/shader.rs set_trim_control; `swrc shaders` does the same).
+trim_control = true
+# smo.rs: the fog's textures copied back for the CPU's reads, a frame old,
+# from the GPU thread (Super Odyssey PC Recomp's finding). SWRC_SMO_FOG_READ=0: off.
+fog_read = true
+
+[[checkpoint]]
+name = "Two-Player Mode: Resume 2P, Cappy on player 2"
+status = "pass"
+# SWRC_PLAYERS=2. Player 2's Y throws Cappy, their stick steers him.

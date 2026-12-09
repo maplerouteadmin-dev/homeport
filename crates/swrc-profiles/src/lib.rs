@@ -1,12 +1,15 @@
 //! Player profiles, Homeport-wide, as on a Switch: each has an account id
-//! that never changes (the user id the game sees), a name and a colour.
+//! that never changes (the user id the game sees), a name, a colour and a
+//! picture (avatar.rs).
 //! They're kept in profiles.json beside Homeport's settings, synced between
-//! linked machines (merged by id: the newer name and colour win) and shared
+//! linked machines (merged by id: the newer name, colour and picture win) and shared
 //! by every game. A save slot (saves.json in the game's folder) records the
 //! profiles that have played it in "players".
 //!
 //! Used by the game launcher (`swrc run`: Who's playing?, then that
 //! profile's saves) and by Homeport (the Profiles window, save sync).
+
+pub mod avatar;
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -27,7 +30,10 @@ pub struct Profile {
     pub name: String,
     /// 0RGB.
     pub colour: u32,
-    /// When the name or colour last changed (the newer one wins in sync).
+    /// The picture (avatar::NAMES).
+    pub avatar: u8,
+    /// When the name, colour or picture last changed (the newer one wins in
+    /// sync).
     pub modified: u64,
     /// Removed here: hidden, never deleted (sync doesn't carry removals,
     /// and saves keep pointing at the id).
@@ -145,10 +151,18 @@ fn profile_from_json(v: &Value) -> Option<Profile> {
     let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default();
     let num = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
     let name = clean_name(text("name"));
+    let colour = u32::from_str_radix(text("colour").trim_start_matches('#'), 16).unwrap_or(COLOURS[0]) & 0xff_ffff;
+    // Profiles from before pictures: one picked by their colour.
+    let avatar = v
+        .get("avatar")
+        .and_then(|x| x.as_u64())
+        .map(|a| a as u8 % avatar::COUNT)
+        .unwrap_or_else(|| COLOURS.iter().position(|c| *c == colour).unwrap_or(0) as u8 % avatar::COUNT);
     Some(Profile {
         id: parse(text("id"))?,
         name: if name.is_empty() { "Player".into() } else { name },
-        colour: u32::from_str_radix(text("colour").trim_start_matches('#'), 16).unwrap_or(COLOURS[0]) & 0xff_ffff,
+        colour,
+        avatar,
         modified: num("modified"),
         hidden: v.get("hidden").and_then(|x| x.as_bool()).unwrap_or(false),
         last_game: text("last_game").chars().take(80).collect(),
@@ -161,6 +175,7 @@ fn profile_to_json(p: &Profile, with_hidden: bool) -> Value {
         "id": hex(&p.id),
         "name": p.name,
         "colour": format!("#{:06x}", p.colour),
+        "avatar": p.avatar,
         "modified": p.modified,
         "last_game": p.last_game,
         "last_played": p.last_played,
@@ -274,6 +289,13 @@ impl Store {
             .unwrap_or(COLOURS[self.profiles.len() % COLOURS.len()])
     }
 
+    fn free_avatar(&self) -> u8 {
+        let used: Vec<u8> = self.visible().iter().map(|p| p.avatar).collect();
+        (0..avatar::COUNT)
+            .find(|a| !used.contains(a))
+            .unwrap_or(self.profiles.len() as u8 % avatar::COUNT)
+    }
+
     /// Adds a profile with this id (or shows it again, if it was removed
     /// here). Its id.
     pub fn add_with_id(&mut self, id: Uid, name: &str) -> Uid {
@@ -282,11 +304,13 @@ impl Store {
             return id;
         }
         let colour = self.free_colour();
+        let avatar = self.free_avatar();
         let name = clean_name(name);
         self.profiles.push(Profile {
             id,
             name: if name.is_empty() { "Player".into() } else { name },
             colour,
+            avatar,
             modified: now_secs(),
             hidden: false,
             last_game: String::new(),
@@ -363,6 +387,16 @@ impl Store {
         }
     }
 
+    pub fn set_avatar(&mut self, id: &Uid, avatar: u8) {
+        let avatar = avatar % avatar::COUNT;
+        if let Some(p) = self.get_mut(id)
+            && p.avatar != avatar
+        {
+            p.avatar = avatar;
+            p.modified = now_secs();
+        }
+    }
+
     /// Removes a profile here: hidden, never deleted (its saves stay, and
     /// another machine keeps it).
     pub fn hide(&mut self, id: &Uid) {
@@ -387,7 +421,7 @@ impl Store {
     }
 
     /// Takes in another machine's profiles: new ones are added, the same
-    /// id takes the newer name and colour and the latest game played. One
+    /// id takes the newer name, colour and picture and the latest game played. One
     /// removed here stays removed here. Whether anything changed.
     pub fn merge(&mut self, theirs: &[Profile]) -> bool {
         let mut changed = false;
@@ -395,7 +429,7 @@ impl Store {
             match self.get_mut(&t.id) {
                 Some(p) => {
                     if t.modified > p.modified {
-                        (p.name, p.colour, p.modified) = (t.name.clone(), t.colour, t.modified);
+                        (p.name, p.colour, p.avatar, p.modified) = (t.name.clone(), t.colour, t.avatar, t.modified);
                         changed = true;
                     }
                     if t.last_played > p.last_played {

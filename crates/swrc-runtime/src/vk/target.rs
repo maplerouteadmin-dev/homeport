@@ -569,6 +569,10 @@ pub struct Image {
     /// The title initialised a texture here since the last check: the next
     /// check compares every slice, not one.
     pub verify: bool,
+    /// Per slice compared (one when compared whole): the written-page
+    /// state when it was last hashed, for `TexWatch::unwritten` (empty:
+    /// unknown, hash).
+    pub watch: Vec<super::backend::Watched>,
     /// Resolution scale: the GPU image is this many times the guest size.
     pub scale: f32,
     /// For a scaled image: a copy at the guest size, for transfers to and
@@ -784,6 +788,7 @@ impl Image {
             checked: u64::MAX,
             stable: 0,
             verify: false,
+            watch: Vec::new(),
             stale: false,
             scale,
             shadow: None,

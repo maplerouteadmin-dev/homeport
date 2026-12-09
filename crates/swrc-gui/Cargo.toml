@@ -8,6 +8,8 @@ eframe.workspace = true
 rfd.workspace = true
 serde_json.workspace = true
 swrc-profiles = { path = "../swrc-profiles" }
+# Compiling for a linked Steam Deck (swrc_recomp::remote).
+swrc-recomp = { path = "../swrc-recomp" }
 sha2.workspace = true
 # Steam library artwork from the game's icon (JPEG in, PNG out).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp"] }

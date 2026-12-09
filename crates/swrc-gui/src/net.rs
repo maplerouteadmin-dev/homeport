@@ -393,6 +393,11 @@ fn handle(mut s: TcpStream) -> std::io::Result<()> {
     match hello.get("kind").and_then(|k| k.as_str()) {
         Some("pair") => handle_pair(s, &hello),
         Some("sync") => handle_sync(s, &hello),
+        Some("compile") => {
+            let id = hello.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+            let peer = peers().into_iter().find(|p| p.id == id);
+            swrc_recomp::remote::serve(s, peer.as_ref().map(|p| &p.secret[..]))
+        }
         _ => Ok(()),
     }
 }
@@ -572,6 +577,33 @@ fn connect(ip: IpAddr) -> std::io::Result<TcpStream> {
     let s = TcpStream::connect_timeout(&SocketAddr::new(ip, TCP_PORT), Duration::from_secs(3))?;
     s.set_read_timeout(Some(Duration::from_secs(60)))?;
     Ok(s)
+}
+
+/// The environment for `swrc build` to compile on `peer` (a linked PC):
+/// where it is, this machine's id and the link's secret
+/// (swrc_recomp::remote). None when it isn't on the network now.
+pub fn compile_helper_env(peer_id: &str) -> Result<Vec<(String, String)>, String> {
+    let peer = peers().into_iter().find(|p| p.id == peer_id).ok_or("That PC isn't linked any more.")?;
+    let ip = peer
+        .addr
+        .parse::<IpAddr>()
+        .ok()
+        .filter(|ip| connect(*ip).is_ok())
+        .or_else(|| discover(Duration::from_secs(2)).into_iter().find(|d| d.0 == peer.id).map(|d| d.2))
+        .ok_or_else(|| {
+            format!(
+                "{} isn't answering: start Homeport on it (or its save sync helper), on the same network.",
+                peer.name
+            )
+        })?;
+    let (my_id, _) = me();
+    let h = swrc_recomp::remote::Helper::new(&ip.to_string(), &my_id, &hex(&peer.secret)).ok_or("bad link")?;
+    h.connect().map_err(|e| format!("{} can't compile for this machine: {e}", peer.name))?;
+    Ok(vec![
+        ("SWRC_HELPER".into(), ip.to_string()),
+        ("SWRC_HELPER_ID".into(), my_id),
+        ("SWRC_HELPER_SECRET".into(), hex(&peer.secret)),
+    ])
 }
 
 /// Links with the machine showing `code`. Returns its name.

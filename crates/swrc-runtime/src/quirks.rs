@@ -14,6 +14,9 @@ const SWORD: u64 = 0x0100_ABF0_0896_8000;
 const SHIELD: u64 = 0x0100_8DB0_08C2_C000;
 /// The Legend of Zelda: Link's Awakening.
 const LINKS_AWAKENING: u64 = 0x0100_6BB0_0C6F_0000;
+/// Super Mario Odyssey.
+pub const ODYSSEY: u64 = 0x0100_0000_0001_0000;
+pub const SMASH: u64 = 0x0100_6A80_0016_E000;
 
 /// Whether continuing a save presses A past the title by itself (input.rs,
 /// AUTO_CONTINUE_AT: frames measured on Shield's opening). Other games'
@@ -65,6 +68,84 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // never resolved).
         crate::input::quiet_style_events();
         k.log_line("[quirks] Pokémon Sword/Shield: npad style-set update events off".to_string());
+    }
+    if k.program_id == SMASH {
+        // It asks for each npad's vibration devices with the npad's style
+        // set, which nn::hid asserts holds one style: a controller shows
+        // up as a Pro Controller only (not also a Joy-Con pair), as on
+        // the console.
+        crate::input::single_style();
+        k.log_line("[quirks] Super Smash Bros. Ultimate: one npad style per controller".to_string());
+        // Its skinning runs in compute shaders writing storage buffers its
+        // vertex shaders then read. Where guest memory is copied to the GPU
+        // (AMD on Linux: a Steam Deck), those writes went to the copy and
+        // were lost: stages drawn black, or as huge flat shapes. The pools
+        // the GPU writes are imported there (vk/mod.rs).
+        crate::vk::set_import_written(true);
+    }
+    if k.program_id == ODYSSEY && !crate::env_flag!("SWRC_SMO_ASYNC") {
+        // It renders its colour grading table (8x8x8, one draw into eight
+        // layers) and its environment cube maps once, when a scene loads.
+        // A draw skipped while its shader or pipeline is still being made
+        // in the background leaves the table empty, and every frame after
+        // it black: its draws wait instead. SWRC_SMO_ASYNC=1: as other
+        // titles (to see it, or to measure the hitches the wait costs).
+        crate::vk::pipeline::set_draws_wait(true);
+        k.log_line("[quirks] Super Mario Odyssey: draws wait for their shaders and pipelines (SWRC_SMO_ASYNC=1: off)".to_string());
+    }
+    if k.program_id == ODYSSEY {
+        // Its shaders' cache keys match the ones `swrc shaders` prepares
+        // (which sets this for the title too).
+        crate::vk::shader::set_trim_control(true);
+    }
+    if k.program_id == ODYSSEY && !crate::env_flag!("SWRC_SMO_LATE_SAMPLERS") {
+        // It registers a sampler again, with other settings, for each use
+        // of it: the six samplers its blur passes bind are set to clamp to
+        // the edge for the pass and to clamp to the border (or to repeat)
+        // by their next user, a frame later. A console's GPU has drawn the
+        // pass by then; our GPU thread, when it is behind (a scene just
+        // loaded), read the later settings. The Cap Kingdom's ground fog
+        // takes its height from a top-down depth picture blurred once when
+        // the scene starts: blurred with a white border, the fog rose over
+        // the hills around the start (a white ground after a fall, two
+        // restarts in three). Sampler settings are read when a texture is
+        // bound instead. SWRC_SMO_LATE_SAMPLERS=1: as other titles.
+        crate::nvn::set_sampler_snapshot(true);
+        k.log_line("[quirks] Super Mario Odyssey: samplers read when bound (SWRC_SMO_LATE_SAMPLERS=1: off)".to_string());
+    }
+    if k.program_id == ODYSSEY && crate::envs::var("SWRC_SMO_OCCLUSION").is_none_or(|v| v != "0") {
+        // It tests each object's bounding box for visible samples and draws
+        // the object under a render condition on the result: in the Cap
+        // Kingdom's town about 490 of 1,250 draws a frame. Recording those
+        // draws is what held the GPU thread at 15 ms a frame; occlusion
+        // queries read back a frame late skip the hidden ones
+        // (vk/occlusion.rs). SWRC_SMO_OCCLUSION=0: all drawn.
+        crate::nvn::set_occlusion(true);
+        k.log_line("[quirks] Super Mario Odyssey: occlusion tests skip hidden objects' draws (SWRC_SMO_OCCLUSION=0: off)".to_string());
+    }
+    if k.program_id == ODYSSEY && crate::graphics::is_steam_deck() && !crate::env_flag!("SWRC_SMO_DECK_FULL") {
+        // On a Steam Deck the GPU thread holds it at 53-58 fps in the Cap
+        // Kingdom (~1,080 draws: 4.5 ms waiting on the GPU and 5 ms
+        // recording a frame), handheld at 1x or docked. Docked at 0.75x
+        // (its 1600x900 picture drawn at 1200x675, about the Deck's
+        // screen) holds 60; 0.85x does not (54-59). Handheld at 0.75x
+        // (960x540) breaks its picture: the ground goes dark and speckled.
+        // So it is told it is docked. A cap at 30 is no way out: its logic
+        // runs per frame, so it would play at half speed.
+        // SWRC_SMO_DECK_FULL=1: the settings as they are.
+        crate::graphics::force_docked();
+        crate::graphics::set_game_scale(0.75);
+        k.log_line("[quirks] Super Mario Odyssey on a Steam Deck: docked, 0.75x the chosen resolution, for 60 fps (SWRC_SMO_DECK_FULL=1: off)".to_string());
+    }
+    if k.program_id == ODYSSEY && crate::sched::enable() {
+        // It leans on a core running one thread at a time: a helper thread
+        // of the main thread's core, at a lower priority, deletes a scene
+        // while the main thread updates the audio (the reason Super Odyssey
+        // PC Recomp gates its cores, runtime/kernel.c; MIT). Free-running,
+        // one load in eight from the title into the game read a null
+        // pointer in that update (guest 0x858b530 in the update's build);
+        // with emulated cores 14 loads in a row ran clean.
+        k.log_line("[quirks] Super Mario Odyssey: emulated core scheduling (SWRC_NO_CORES=1: off)".to_string());
     }
     if k.program_id == LINKS_AWAKENING && crate::sched::enable() {
         // Its job workers (0x93c62b0) reset a job (vtable slot 0x10) while

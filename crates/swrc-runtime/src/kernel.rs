@@ -16,6 +16,10 @@ pub mod layout {
     pub const HEAP_SIZE: u64 = 0x1_8000_0000;
     pub const ALIAS_BASE: u64 = 0x3_0000_0000;
     pub const ALIAS_SIZE: u64 = 0x1_0000_0000;
+    /// The alias region of a process with a system resource size (VAMM):
+    /// 8 GB, above everything else.
+    pub const VAMM_ALIAS_BASE: u64 = 0x8_0000_0000;
+    pub const VAMM_ALIAS_SIZE: u64 = 0x2_0000_0000;
     pub const STACK_BASE: u64 = 0x4_0000_0000;
     pub const STACK_SIZE: u64 = 0x1_0000_0000;
     /// Runtime-owned pages (main stack, TLS, loader config) inside the stack region.
@@ -211,6 +215,16 @@ pub struct Kernel {
     pub mappings: BTreeMap<u64, (u64, u64)>,
     pub rng: u64,
     pub program_id: u64,
+    /// The NPDM's system resource size (GetInfo 16): nonzero turns on the
+    /// SDK's virtual address memory (nn::os VAMM, Super Smash Bros.
+    /// Ultimate), which maps physical memory into the alias region.
+    pub system_resource_size: u64,
+    /// Bytes mapped with svcMapPhysicalMemory (nn::os VAMM's pages): part
+    /// of the process's memory, as the heap is.
+    pub phys_mapped: u64,
+    /// The alias region (GetInfo 2, 3): bigger for a process with a system
+    /// resource size, whose VAMM reserves its address regions there.
+    pub alias: (u64, u64),
     pub hos_version: u32,
     pub main_thread: u32,
     /// Guest threads by id (the id is also stored in `Cpu::user`).
@@ -271,6 +285,9 @@ impl Kernel {
                 .map_or(seed, |s| s.wrapping_mul(0x9E37_79B9_7F4A_7C15))
                 | 1,
             program_id: 0x0100_0000_0000_1000,
+            system_resource_size: 0,
+            phys_mapped: 0,
+            alias: (layout::ALIAS_BASE, layout::ALIAS_SIZE),
             hos_version: (15 << 16) | 1,
             main_thread: 0,
             threads: BTreeMap::new(),

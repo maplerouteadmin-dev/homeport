@@ -10,6 +10,7 @@ pub mod hooks;
 pub mod image;
 pub mod jumptable;
 pub mod lift;
+pub mod remote;
 
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -70,6 +71,8 @@ pub struct Layout {
 pub struct Output {
     pub report: Report,
     pub files: Vec<emit::OutFile>,
+    /// Generated files already written (Config::stream_dir): name, size.
+    pub streamed: Vec<(String, u64)>,
 }
 
 /// Recompiles an executable image in memory, returning generated files and a report.
@@ -86,7 +89,12 @@ pub fn recompile_set(inputs: &[(String, &[u8])], cfg: &Config) -> Result<Output>
 /// [`recompile_set`] reporting progress.
 pub fn recompile_set_with(inputs: &[(String, &[u8])], cfg: &Config, progress: Progress) -> Result<Output> {
     progress("load", 0, inputs.len() as u64);
-    let img = image::load_set(inputs, cfg.load_base())?;
+    let mut img = image::load_set(inputs, cfg.load_base())?;
+    // Game-specific instruction patches (hooks.rs), before analysis.
+    let patched = hooks::patch(inputs, &mut img);
+    if patched > 0 {
+        eprintln!("swrc-recomp: applied {patched} instruction patches for this build");
+    }
     progress("load", inputs.len() as u64, inputs.len() as u64);
     let mut prog = analyze::analyze_with(&img, cfg, progress);
     // Game-specific hook sites (hooks.rs).
@@ -95,7 +103,10 @@ pub fn recompile_set_with(inputs: &[(String, &[u8])], cfg: &Config, progress: Pr
         eprintln!("swrc-recomp: hook site 0x{a:x} holds 0x{w:08x}, not the instruction expected; this build gets no hooks");
     }
     prog.hooks = hook_sites.iter().filter(|(_, n)| !n.starts_with("data:")).map(|(a, _)| *a).collect();
-    let mut files = emit::generate_with(&prog, &img, cfg.file_insn_budget.unwrap_or(20_000), progress);
+    if let Some(d) = &cfg.stream_dir {
+        std::fs::create_dir_all(d)?;
+    }
+    let (mut files, streamed) = emit::generate_streamed(&prog, &img, cfg.file_insn_budget.unwrap_or(20_000), progress, cfg.stream_dir.as_deref())?;
     let nro = inputs.len() == 1 && inputs[0].1.get(0x10..0x14) == Some(b"NRO0");
     // Homebrew reads its embedded assets (icon, NACP, RomFS) from its own NRO.
     if nro {
@@ -181,7 +192,7 @@ pub fn recompile_set_with(inputs: &[(String, &[u8])], cfg: &Config, progress: Pr
         modules: img.modules.clone(),
         files: files.iter().map(|f| f.path.clone()).collect(),
     };
-    Ok(Output { report, files })
+    Ok(Output { report, files, streamed })
 }
 
 /// Module names of an ExeFS in Horizon's load order.
@@ -223,10 +234,7 @@ pub fn write_output_with(out: &Output, dir: &Path, progress: Progress) -> Result
     let mut done = 0;
     for f in &out.files {
         let path = dir.join(&f.path);
-        let same = std::fs::metadata(&path).is_ok_and(|m| m.len() == f.contents.len() as u64) && std::fs::read(&path).is_ok_and(|old| old == f.contents);
-        if !same {
-            std::fs::write(&path, &f.contents)?;
-        }
+        emit::write_if_changed(&path, &f.contents)?;
         done += f.contents.len() as u64;
         progress("write", done, total);
     }
@@ -234,7 +242,11 @@ pub fn write_output_with(out: &Output, dir: &Path, progress: Progress) -> Result
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with("swrc_funcs_") && name.ends_with(".c") && !out.files.iter().any(|f| f.path == name) {
+            if name.starts_with("swrc_funcs_")
+                && name.ends_with(".c")
+                && !out.files.iter().any(|f| f.path == name)
+                && !out.streamed.iter().any(|(p, _)| *p == name)
+            {
                 let _ = std::fs::remove_file(e.path());
                 let _ = std::fs::remove_file(e.path().with_extension("obj"));
                 let _ = std::fs::remove_file(e.path().with_extension("o"));

@@ -10,7 +10,9 @@ pub mod bsd;
 pub mod fs;
 pub mod hid;
 pub mod hwopus;
+pub mod ro;
 pub mod ldn;
+pub mod mii;
 pub mod nvdrv;
 pub mod sdk;
 pub mod set;
@@ -339,6 +341,10 @@ impl Registry {
         let sys = r.system.clone();
         r.register("audren:u", move || Box::new(audren::AudRenU { sys: sys.clone() }));
         r.register("hwopus", || Box::new(hwopus::HwOpus));
+        r.register("mii:e", || Box::new(mii::MiiStatic("mii:e")));
+        r.register("mii:u", || Box::new(mii::MiiStatic("mii:u")));
+        r.register("ldr:ro", || Box::new(ro::Ro::new("ldr:ro")));
+        r.register("ro:1", || Box::new(ro::Ro::new("ro:1")));
         sdk::register(&mut r, cfg.shared_fonts.clone(), dlc);
         r
     }

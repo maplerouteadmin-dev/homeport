@@ -20,6 +20,12 @@
 //! output (format 1) is interleaved s16. Vorbis headers come as Android's
 //! csd-0 (identification) and csd-1 (setup) buffers in the track format.
 //! SWRC_MOVIE_TRACE=1 logs every call.
+//!
+//! H.264 (AVC: Super Mario Odyssey's play-guide clips) goes to the host's
+//! own decoder (h264.rs: Media Foundation on Windows, the system's
+//! libavcodec loaded at run time on Linux); without one the pictures are
+//! black and the clip still runs its course. SWRC_MOVIE_AVC=0 leaves AVC
+//! to the SDK's decoder as before (no pictures at all).
 
 use crate::hle::{GuestCall, Hle};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -44,6 +50,7 @@ const VIDEO_OUTPUTS: usize = 4;
 const AUDIO_OUTPUTS: usize = 8;
 const INPUT_CAPACITY: u64 = 4 << 20;
 
+const AVC: u32 = 1;
 const VP8: u32 = 2;
 const VP9: u32 = 3;
 const VORBIS: u32 = 5;
@@ -120,6 +127,46 @@ struct Worker {
 struct Jobs {
     queue: VecDeque<Job>,
     quit: bool,
+}
+
+/// What decodes a video track on its thread.
+enum VideoDec {
+    Vpx(swrc_vpx::Decoder),
+    Avc(crate::h264::H264),
+    /// No decoder: black pictures of the track's size.
+    Black(i32, i32),
+}
+
+impl VideoDec {
+    /// The pictures (width, height, NV12) in one compressed frame.
+    fn decode(&mut self, data: &[u8], pts: i64) -> Vec<(i32, i32, Vec<u8>)> {
+        match self {
+            VideoDec::Vpx(v) => decode_video(v, data, pts),
+            VideoDec::Avc(a) => a.decode(data, pts),
+            VideoDec::Black(w, h) => {
+                if data.is_empty() || *w <= 0 || *h <= 0 {
+                    return Vec::new();
+                }
+                let (w, h) = (*w as usize, *h as usize);
+                let mut nv12 = vec![16u8; w * h * 3 / 2];
+                nv12[w * h..].fill(128);
+                vec![(w as i32, h as i32, nv12)]
+            }
+        }
+    }
+    /// Pictures still inside the decoder (the end of the stream).
+    fn drain(&mut self) -> Vec<(i32, i32, Vec<u8>)> {
+        match self {
+            VideoDec::Avc(a) => a.drain(),
+            _ => Vec::new(),
+        }
+    }
+    /// A Flush: pictures of the old position dropped.
+    fn flush(&mut self) {
+        if let VideoDec::Avc(a) = self {
+            a.flush();
+        }
+    }
 }
 
 struct Job {
@@ -199,8 +246,9 @@ impl Dec {
     }
 }
 
-/// Starts the thread that decodes video for `d` with `vpx`.
-fn spawn_worker(d: &Shared, mut vpx: swrc_vpx::Decoder) -> Option<Arc<Worker>> {
+/// Starts the thread that decodes video for `d`, with the decoder `make`
+/// builds there (a Media Foundation decoder lives on the thread that made it).
+fn spawn_worker(d: &Shared, make: Box<dyn FnOnce() -> VideoDec + Send>) -> Option<Arc<Worker>> {
     let w = Arc::new(Worker {
         jobs: Mutex::new(Jobs::default()),
         wake: Condvar::new(),
@@ -208,6 +256,16 @@ fn spawn_worker(d: &Shared, mut vpx: swrc_vpx::Decoder) -> Option<Arc<Worker>> {
     let weak = Arc::downgrade(d);
     let worker = w.clone();
     let spawned = std::thread::Builder::new().name("movie-decode".into()).spawn(move || {
+        // Linux: below the game's and the GPU threads. On a Steam Deck
+        // libavcodec decoding Odyssey's guide clips (480x544, software)
+        // took ~40% of a core beside the GPU thread, and the game fell to
+        // 44-58 fps while one played; a clip frame late is the lesser harm.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10);
+        }
+        let mut dec = make();
+        let mut generation = 0;
         loop {
             let job = {
                 let mut j = worker.jobs.lock().unwrap();
@@ -221,7 +279,14 @@ fn spawn_worker(d: &Shared, mut vpx: swrc_vpx::Decoder) -> Option<Arc<Worker>> {
                     j = worker.wake.wait(j).unwrap();
                 }
             };
-            let pictures = decode_video(&mut vpx, &job.data, job.pts);
+            if job.generation != generation {
+                generation = job.generation;
+                dec.flush();
+            }
+            let mut pictures = dec.decode(&job.data, job.pts);
+            if job.flags & FLAG_EOS != 0 {
+                pictures.extend(dec.drain());
+            }
             let Some(d) = weak.upgrade() else { return };
             let mut g = d.lock().unwrap();
             if g.generation != job.generation {
@@ -515,13 +580,48 @@ fn configure(c: &mut GuestCall) {
         }
     };
     let (w, h) = (int(c, "width"), int(c, "height"));
+    if d.lock().unwrap().kind == AVC {
+        // Android's csd-0/csd-1 (SPS, PPS), or (Super Mario Odyssey's
+        // MP4 extractor) the whole avcC record under "avcc".
+        let mut csd: Vec<Vec<u8>> = ["csd-0", "csd-1"].iter().map(|k| find_buffer(c, md, scratch, k)).collect();
+        if csd.iter().all(Vec::is_empty) {
+            csd = vec![find_buffer(c, md, scratch, "avcc")];
+        }
+        if trace() {
+            for (k, b) in csd.iter().enumerate() {
+                eprintln!("[movie] csd-{k}: {} bytes {:02x?}", b.len(), &b[..b.len().min(32)]);
+            }
+        }
+        let mut g = d.lock().unwrap();
+        (g.width, g.height) = (w & !1, h & !1);
+        g.quit_worker();
+        g.drop_pending();
+        let (bw, bh) = (g.width, g.height);
+        g.worker = spawn_worker(
+            &d,
+            Box::new(move || {
+                let parts: Vec<&[u8]> = csd.iter().map(Vec::as_slice).collect();
+                match crate::h264::H264::new(&parts) {
+                    Some(a) => {
+                        eprintln!("[movie] configure {w}x{h}: H.264 with {}", a.backend());
+                        VideoDec::Avc(a)
+                    }
+                    None => {
+                        eprintln!("[movie] configure {w}x{h}: no H.264 decoder on this system: black pictures");
+                        VideoDec::Black(bw, bh)
+                    }
+                }
+            }),
+        );
+        return c.ret(OK);
+    }
     let mut g = d.lock().unwrap();
     (g.width, g.height) = (w & !1, h & !1);
     let codec = if g.kind == VP8 { swrc_vpx::Codec::Vp8 } else { swrc_vpx::Codec::Vp9 };
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8)) as u32;
     g.quit_worker();
     g.drop_pending();
-    g.worker = swrc_vpx::Decoder::new(codec, threads).and_then(|vpx| spawn_worker(&d, vpx));
+    g.worker = swrc_vpx::Decoder::new(codec, threads).and_then(|vpx| spawn_worker(&d, Box::new(move || VideoDec::Vpx(vpx))));
     eprintln!(
         "[movie] configure {w}x{h}, output format {}: {codec:?} decoder {} (libvpx {}, {threads} threads)",
         g.out_format,
@@ -560,7 +660,11 @@ fn output_format(c: &mut GuestCall, d: &Shared, md: u64) {
         set(c, "sample-rate", rate);
         return;
     }
-    let (km, kv) = (key(c, "mime"), key(c, if kind == VP8 { "video/x-vnd.on2.vp8" } else { "video/x-vnd.on2.vp9" }));
+    let (km, kv) = (key(c, "mime"), key(c, match kind {
+        VP8 => "video/x-vnd.on2.vp8",
+        AVC => "video/avc",
+        _ => "video/x-vnd.on2.vp9",
+    }));
     c.call(setstr, &[md, km, kv]);
     set(c, "width", w);
     set(c, "height", h);
@@ -715,6 +819,10 @@ fn send_input_buffer_for_decode(c: &mut GuestCall) {
     }
     let at = d.lock().unwrap().inputs[i as usize];
     let data = c.read(at + offset as u64, size as usize);
+    if trace() {
+        let n = data.len().min(24);
+        eprintln!("[movie] input {i}: {size} bytes at {pts} us, flags {flags:#x}: {:02x?}", &data[..n]);
+    }
     let (format_changed, output, input_back, events) = {
         let mut g = d.lock().unwrap();
         if !g.started {
@@ -1168,7 +1276,8 @@ fn vtable(c: &mut GuestCall) -> u64 {
 /// Decoder(DecoderType, DecoderOutputFormat, DecoderMode, int priority).
 fn construct(c: &mut GuestCall) {
     let (me, kind, format) = (c.arg(0), c.arg(1) as u32, c.arg(2) as u32);
-    if !matches!(kind, VP8 | VP9 | VORBIS) {
+    let avc = kind == AVC && !crate::envs::var("SWRC_MOVIE_AVC").is_some_and(|v| v == "0");
+    if !matches!(kind, VP8 | VP9 | VORBIS) && !avc {
         eprintln!("[movie] decoder type {kind}: the SDK's own");
         return c.decline();
     }

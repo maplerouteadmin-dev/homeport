@@ -79,6 +79,25 @@ pub trait GuestEnv {
     /// Runs the guest function at `addr` on `cpu` until it returns; the
     /// halt code (0: returned normally).
     fn run(&self, cpu: &mut Cpu, addr: u64) -> u32;
+    /// The same, as a value that outlives this call (fiber.rs: a guest
+    /// fiber starts on a host stack of its own).
+    fn raw_runner(&self) -> RawRunner;
+}
+
+/// The loaded module's run entry and guest memory: runs guest code anywhere.
+#[derive(Clone, Copy)]
+pub struct RawRunner {
+    pub run_fn: unsafe extern "C" fn(*mut Cpu, *mut u8, u64) -> u32,
+    pub mem: usize,
+}
+
+impl RawRunner {
+    pub fn run(&self, cpu: &mut Cpu, addr: u64) -> u32 {
+        crate::host::enter_guest();
+        let code = unsafe { (self.run_fn)(cpu, self.mem as *mut u8, addr) };
+        crate::host::leave_guest();
+        code
+    }
 }
 
 /// One call into a guest handler.
@@ -306,11 +325,15 @@ impl Hle {
         crate::movie::install(&mut h);
         crate::fontpatch::install(&mut h);
         crate::la_jobs::install(&mut h);
+        crate::acnh_miles::install(&mut h);
+        crate::smo::install(&mut h);
+        crate::fiber::install(&mut h);
         h
     }
 
     /// The replaced functions of the loaded program (address -> name).
     pub fn set_symbols(&mut self, symbols: HashMap<u64, String>) {
+        crate::acnh_miles::hooks_loaded(symbols.values());
         self.symbols = symbols;
     }
 

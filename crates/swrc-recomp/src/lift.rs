@@ -763,8 +763,9 @@ fn exclusive(w: u32) -> Option<Lifted> {
     match (o2, o1) {
         (false, false) => next(if l {
             format!(
-                "{{ uint64_t a = {a}; uint64_t v = swrc_ld{bits}(m, a); c->excl_addr = a; c->excl_val = v; c->excl_valid = 1; {} }}",
-                set(to64, rt, false, "v")
+                "{{ uint64_t a = {a}; uint64_t v = swrc_ld{bits}(m, a); c->excl_addr = a; c->excl_val = v; c->excl_valid = 1; {}{} }}",
+                set(to64, rt, false, "v"),
+                if bit(w, 15) { " SWRC_CBARRIER();" } else { "" }
             )
         } else {
             format!("{{ uint32_t st = swrc_stx{bits}(c, m, {a}, {}); {} }}", x(rt), set(false, rs, false, "st"))
@@ -810,7 +811,17 @@ fn exclusive(w: u32) -> Option<Lifted> {
                 signed: false,
                 to64,
             };
-            next(format!("{{ {}{} }}", if l { "" } else { "SWRC_FENCE(); " }, access(acc, !l, rt, &a)))
+            // LDAR: x86 loads are acquire already; the compiler must not
+            // move later accesses above it. STLR: x86 stores are release,
+            // but ARMv8's STLR then LDAR may not be reordered (C++ seq_cst
+            // atomics are exactly that pair): a fence after the store, as
+            // x86 seq_cst stores have. Without it a work-stealing job queue
+            // could take a job twice or early, rarely (Smash, under load).
+            next(if l {
+                format!("{{ {} SWRC_CBARRIER(); }}", access(acc, false, rt, &a))
+            } else {
+                format!("{{ SWRC_CBARRIER(); {} SWRC_FENCE(); }}", access(acc, true, rt, &a))
+            })
         }
         (true, true) => None,
     }
@@ -1035,6 +1046,18 @@ fn fp(w: u32) -> Option<Lifted> {
         };
         let e = format!("swrc_dn3_{s}({}({na}{a}, {b}, {nt}{acc}), {nt}{acc}, {na}{a}, {b})", fl("fma"));
         return next(fset(ft, rd, &e));
+    }
+    // FCVT to and from half precision (FPCR.AHP = 0): Hd from Sn or Dn,
+    // Sd or Dd from Hn. Smash converts single to half in 3 places.
+    if w & 0xFF20_7C00 == 0x1E20_4000 {
+        let to_h = |src: String| format!("{{ SwrcVReg r; memset(&r, 0, sizeof r); r.h[0] = swrc_f32_to_f16({src}); c->q[{rd}] = r; }}");
+        match (ft, f(w, 15, 6)) {
+            (0, 7) => return next(to_h(fr(0, rn))),
+            (1, 7) => return next(to_h(format!("(float){}", fr(1, rn)))),
+            (3, 4) => return next(fset(0, rd, &format!("swrc_f16_to_f32(c->q[{rn}].h[0])"))),
+            (3, 5) => return next(fset(1, rd, &format!("(double)swrc_f16_to_f32(c->q[{rn}].h[0])"))),
+            _ => {}
+        }
     }
     if w & 0xFF20_0000 != 0x1E20_0000 || ft > 1 {
         return None;

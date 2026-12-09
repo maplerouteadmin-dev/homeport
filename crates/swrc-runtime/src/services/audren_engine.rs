@@ -184,6 +184,11 @@ impl Voice {
                     self.offset = 0.0;
                     self.dec = None;
                 } else {
+                    // The last queued buffer ran out and wasn't the
+                    // stream's end: the title was late with the next one.
+                    if !b.end_of_stream && !self.valid[(self.current + 1) % 4] {
+                        gaps::DRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     self.finish_current();
                 }
             }
@@ -955,7 +960,10 @@ impl Engine {
                                 *x = *y as f32 / 32767.0;
                             }
                         }
-                        None => out.fill(0.0),
+                        None => {
+                            gaps::AUX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            out.fill(0.0)
+                        }
                     }
                 }
             }
@@ -1024,9 +1032,41 @@ impl Engine {
         if let Some(out) = &self.output {
             // Keep at most ~60 ms queued (the clock and the device drift).
             let _ = out.take_released(usize::MAX);
-            if out.queued() < 12 {
+            let queued = out.queued();
+            if queued < 12 {
                 out.append(0, frame);
+            } else {
+                gaps::DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            if queued == 0 {
+                gaps::EMPTY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        gaps::report();
+    }
+}
+
+/// What a listener hears as skips, counted and logged every ten seconds in
+/// which there were any (`[audren] gaps`): Aux effects whose return buffer
+/// had no whole frame (their outputs are silent for that frame: the title's
+/// audio thread was late), voices whose last buffer ran out before the
+/// next came, mixed frames dropped because the output had 60 ms queued,
+/// and frames mixed with the output's queue empty.
+mod gaps {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    pub static AUX: AtomicU64 = AtomicU64::new(0);
+    pub static DRY: AtomicU64 = AtomicU64::new(0);
+    pub static DROPPED: AtomicU64 = AtomicU64::new(0);
+    pub static EMPTY: AtomicU64 = AtomicU64::new(0);
+    static TICKS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn report() {
+        if TICKS.fetch_add(1, Ordering::Relaxed) % 2000 != 1999 {
+            return;
+        }
+        let (aux, dry, dropped, empty) = (AUX.swap(0, Ordering::Relaxed), DRY.swap(0, Ordering::Relaxed), DROPPED.swap(0, Ordering::Relaxed), EMPTY.swap(0, Ordering::Relaxed));
+        if aux + dry + dropped + empty > 0 {
+            eprintln!("[audren] gaps in 2000 audio frames: aux effects without return data {aux}, voices run dry {dry}, frames dropped (output full) {dropped}, output queue empty {empty}");
         }
     }
 }

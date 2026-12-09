@@ -17,6 +17,8 @@ use swrc_formats::{
     ticket,
 };
 
+mod nros;
+
 #[derive(Parser)]
 #[command(name = "swrc", version, about = "Inspect, extract and recompile user-supplied Nintendo Switch software")]
 struct Cli {
@@ -41,6 +43,21 @@ enum Command {
     /// Translate the shaders found in the game's files ahead of play (into
     /// the game's shader cache), so they don't hitch the first time
     Shaders(Shaders),
+    /// Extract the NRO modules registered by the game's NRR files
+    Nros(nros::Nros),
+    /// Compile for a linked machine (a Steam Deck's `swrc build` with
+    /// SWRC_HELPER=<this machine>:<port>): Homeport does this by itself;
+    /// this is for a PC without it, or testing
+    CompileHelper(CompileHelper),
+}
+#[derive(Args)]
+struct CompileHelper {
+    #[arg(long, default_value_t = 47831)]
+    port: u16,
+    /// The secret both sides know (64 hex digits; the other side's
+    /// SWRC_HELPER_SECRET)
+    #[arg(long)]
+    secret: String,
 }
 #[derive(Args)]
 struct Shaders {
@@ -180,6 +197,10 @@ struct Recomp {
     /// Optional TOML config (load base, extra functions, jump tables)
     #[arg(long)]
     config: Option<PathBuf>,
+    /// NROs the program loads itself through nn::ro (from `swrc nros`),
+    /// recompiled with it (default: the `nro` folder beside an ExeFS input)
+    #[arg(long)]
+    nros: Option<PathBuf>,
 }
 #[derive(Args)]
 struct Common {
@@ -668,21 +689,184 @@ fn bnsh_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
     out
 }
 
-/// `swrc shaders`: every program in the RomFS's .bnsh* files, translated
-/// into the shader cache (skipping those already there).
-fn shaders(s: &Shaders) -> Result<()> {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                walk(&p, out);
-            } else if p.extension().is_some_and(|x| x.to_string_lossy().to_ascii_lowercase().starts_with("bnsh")) {
-                out.push(p);
+/// A Yaz0 stream ("Yaz0", the size big-endian, then groups of eight
+/// chunks under a flag byte: a literal byte, or a copy of 3 to 273 bytes
+/// from up to 4096 back), decompressed. None if it isn't one or is cut short.
+fn yaz0(b: &[u8]) -> Option<Vec<u8>> {
+    if b.get(0..4) != Some(b"Yaz0") {
+        return None;
+    }
+    let size = u32::from_be_bytes(b.get(4..8)?.try_into().ok()?) as usize;
+    let mut out = Vec::with_capacity(size);
+    let mut i = 16;
+    while out.len() < size {
+        let flags = *b.get(i)?;
+        i += 1;
+        for bit in (0..8).rev() {
+            if out.len() >= size {
+                break;
+            }
+            if flags >> bit & 1 != 0 {
+                out.push(*b.get(i)?);
+                i += 1;
+                continue;
+            }
+            let (b0, b1) = (*b.get(i)? as usize, *b.get(i + 1)? as usize);
+            i += 2;
+            let back = ((b0 & 0xf) << 8 | b1) + 1;
+            let n = if b0 >> 4 == 0 {
+                i += 1;
+                *b.get(i - 1)? as usize + 0x12
+            } else {
+                (b0 >> 4) + 2
+            };
+            let from = out.len().checked_sub(back)?;
+            for k in 0..n {
+                out.push(out[from + k]);
             }
         }
     }
-    let mut files = Vec::new();
-    walk(&s.romfs, &mut files);
+    Some(out)
+}
+
+/// The files in a SARC archive (header: its data's offset at 0xC; then
+/// "SFAT" with a node count at +6 and 16-byte nodes whose last two words
+/// are each file's start and end within the data). Little-endian only.
+fn sarc_files(b: &[u8]) -> Vec<&[u8]> {
+    let u32at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
+    let u16at = |o: usize| b.get(o..o + 2).map(|x| u16::from_le_bytes(x.try_into().unwrap()) as usize);
+    if b.get(0..4) != Some(b"SARC") || b.get(6..8) != Some(&[0xff, 0xfe]) {
+        return Vec::new();
+    }
+    let (Some(header), Some(data)) = (u16at(4), u32at(0xc)) else {
+        return Vec::new();
+    };
+    if b.get(header..header + 4) != Some(b"SFAT") {
+        return Vec::new();
+    }
+    let count = u16at(header + 6).unwrap_or(0);
+    let mut out = Vec::new();
+    for n in 0..count {
+        let node = header + 12 + n * 16;
+        if let (Some(start), Some(end)) = (u32at(node + 8), u32at(node + 12))
+            && let Some(f) = b.get(data + start..data + end)
+        {
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// The programs of every BNSH in `b` (a shader file of its own, or held in
+/// another: a .bfsha shader archive, an effect file). A BNSH's offsets are
+/// from its own start, and its size is at +0x1C.
+fn embedded_bnsh_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(i) = b[at..].windows(8).position(|w| w == b"BNSH\0\0\0\0") {
+        let start = at + i;
+        let size = b.get(start + 0x1c..start + 0x20).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
+        let end = size.map(|n| start + n).filter(|&e| e > start + 0x20 && e <= b.len()).unwrap_or(b.len());
+        out.extend(bnsh_programs(&b[start..end]));
+        at = start + 8;
+    }
+    out
+}
+
+/// The NVN programs in a SHAB shader archive ("BAHS", version 9: Super Mario
+/// Odyssey's al*Shader.szs). The file is a region of records and control
+/// sections (its size is the word at 0x1C), then the code. Each stage of
+/// each program variation has a record:
+///   +0x00 the record's size, +0x04 the stage (0 vertex, 1 fragment,
+///   2 geometry, 3 compute), +0x08 0, +0x0C the size less 0x10,
+///   +0x10 the code's offset in the code region, +0x14 0, +0x18 0x7D1,
+///   +0x1C where the control section is, from +0x10 (0x60 when it follows
+///   the record; negative when the variation shares an earlier one).
+/// The code's length is in the control section (0x704), as in a BNSH.
+/// Worked out from the files and the shaders a run asked for (their code
+/// and control sections kept by SWRC_KEEP_SHADER_CODE).
+fn bahs_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
+    use swrc_runtime::vk::shader::{CONTROL_SIZE, Program, Stage};
+    let u32at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
+    let mut out = Vec::new();
+    if b.get(0..4) != Some(b"BAHS") || u32at(4) != Some(9) {
+        return out;
+    }
+    let Some(base) = u32at(0x1c).filter(|&n| n <= b.len()) else {
+        return out;
+    };
+    let mut seen = std::collections::HashSet::new();
+    for r in (0..base.saturating_sub(0x20)).step_by(4) {
+        if u32at(r + 0x18) != Some(0x7d1) || u32at(r + 8) != Some(0) || u32at(r + 0x14) != Some(0) {
+            continue;
+        }
+        let (Some(size), Some(stage), Some(less), Some(code), Some(rel)) = (u32at(r), u32at(r + 4), u32at(r + 0xc), u32at(r + 0x10), u32at(r + 0x1c)) else {
+            continue;
+        };
+        if stage > 3 || size < 0x10 || less != size - 0x10 || code % 0x100 != 0 {
+            continue;
+        }
+        let ctl = r as i64 + 0x10 + rel as u32 as i32 as i64;
+        if ctl < 0 || ctl as usize >= base {
+            continue;
+        }
+        let ctl = ctl as usize;
+        if b.get(ctl..ctl + 4) != Some(&[0x34, 0x12, 0x76, 0x98]) {
+            continue;
+        }
+        let Some(length) = u32at(ctl + 0x704) else {
+            continue;
+        };
+        let start = base + code;
+        if length < 0x40 || start + length > b.len() || !seen.insert((ctl, code)) {
+            continue;
+        }
+        // A control section near the region's end is read short of
+        // CONTROL_SIZE: the rest is zero (the key leaves it out anyway).
+        let mut control = b[ctl..(ctl + CONTROL_SIZE).min(base)].to_vec();
+        control.resize(CONTROL_SIZE, 0);
+        let known = (stage == 3).then_some(Stage::Compute);
+        if let Ok(prog) = Program::parse_as(&control, &b[start..start + length], known) {
+            out.push(prog);
+        }
+    }
+    out
+}
+
+fn no_shab() -> bool {
+    std::env::var("SWRC_NO_SHAB").is_ok_and(|v| v == "1")
+}
+
+/// `swrc shaders`: every program in the RomFS's .bnsh* files, and in the
+/// shader files inside its .szs archives (Yaz0 over SARC: Super Mario
+/// Odyssey keeps all of its shaders that way), translated into the shader
+/// cache (skipping those already there).
+fn shaders(s: &Shaders) -> Result<()> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, archives: &mut Vec<PathBuf>) {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            let ext = p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            if p.is_dir() {
+                walk(&p, out, archives);
+            } else if ext.starts_with("bnsh") {
+                out.push(p);
+            } else if ext == "szs" {
+                archives.push(p);
+            }
+        }
+    }
+    // Super Mario Odyssey's keys leave out what follows a control section
+    // (as the runtime does for it: quirks.rs); the title is in meta.json
+    // beside the RomFS folder.
+    let meta = s.romfs.parent().map(|d| d.join("meta.json")).and_then(|f| fs::read(f).ok());
+    let title = meta
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| u64::from_str_radix(v["title_id"].as_str()?, 16).ok());
+    if title == Some(swrc_runtime::quirks::ODYSSEY) {
+        swrc_runtime::vk::shader::set_trim_control(true);
+    }
+    let (mut files, mut archives) = (Vec::new(), Vec::new());
+    walk(&s.romfs, &mut files, &mut archives);
     let mut programs = Vec::new();
     let mut keys = std::collections::HashSet::new();
     for f in &files {
@@ -690,6 +874,26 @@ fn shaders(s: &Shaders) -> Result<()> {
             if keys.insert(p.key()) {
                 programs.push(p);
             }
+        }
+    }
+    let mut report = reporter();
+    for (i, f) in archives.iter().enumerate() {
+        report("shader archives", i as u64, archives.len() as u64);
+        let Some(sarc) = yaz0(&fs::read(f)?) else {
+            continue;
+        };
+        let before = programs.len();
+        for inner in sarc_files(&sarc) {
+            // SWRC_NO_SHAB=1: BNSH files only (as before SHAB was read).
+            let shab = if no_shab() { Vec::new() } else { bahs_programs(inner) };
+            for p in embedded_bnsh_programs(inner).into_iter().chain(shab) {
+                if keys.insert(p.key()) {
+                    programs.push(p);
+                }
+            }
+        }
+        if programs.len() > before {
+            files.push(f.clone());
         }
     }
     let cached = |k: &str| s.out.join(format!("{k}.spv")).is_file();
@@ -703,7 +907,6 @@ fn shaders(s: &Shaders) -> Result<()> {
     fs::create_dir_all(&s.out)?;
     let mut t = swrc_runtime::vk::shader::Translator::new(&s.out);
     let todo: Vec<_> = programs.iter().filter(|p| !cached(&p.key())).collect();
-    let mut report = reporter();
     let (mut ok, mut failed) = (0, 0);
     for (i, p) in todo.iter().enumerate() {
         report("shaders", i as u64, todo.len() as u64);
@@ -765,6 +968,8 @@ fn run() -> Result<()> {
         Command::Run(r) => std::process::exit(run_module(&r)?),
         Command::Fonts(f) => fonts(&f)?,
         Command::Shaders(s) => shaders(&s)?,
+        Command::Nros(n) => nros::run(&n)?,
+        Command::CompileHelper(h) => swrc_recomp::remote::listen(h.port, &h.secret)?,
     }
     Ok(())
 }
@@ -995,6 +1200,27 @@ fn build(b: &Build) -> Result<()> {
     compile::build_with(&b.recomp, &sources, &out, compile::Kind::SharedLibrary, b.opt, &mut report)?;
     let size = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
     println!("Built {} ({}) in {:.0}s.", out.display(), megabytes(size), started.elapsed().as_secs_f64());
+    // The code of the modules the program loads itself, in a module of its
+    // own beside it (game_late), which the runtime loads too.
+    if let Some(late) = compile::late_sources(&b.recomp) {
+        let out = out.with_file_name(compile::module_file_name("game_late"));
+        let started = std::time::Instant::now();
+        println!("Compiling {} C files of the modules the game loads itself...", thousands(late.len() as u64));
+        // Built for size past 4 GB of C: a Windows module can't pass 2 GB
+        // (Smash's fighter scripts and their landing pads: 2.2 GB at /O2).
+        let late_bytes: u64 = late.iter().filter_map(|s| fs::metadata(b.recomp.join(s)).ok()).map(|m| m.len()).sum();
+        let opt = match std::env::var("SWRC_LATE_OPT").ok().and_then(|v| v.parse().ok()) {
+            Some(o) => o,
+            None if late_bytes > 4 << 30 => b.opt.min(1),
+            None => b.opt,
+        };
+        // No unwind tables on Linux: a module's code and data must fit in
+        // 2 GB there too, and the tables were 15% of it (Smash's came to
+        // just over; nothing unwinds through the generated code).
+        compile::build_with_flags(&b.recomp, &late, &out, compile::Kind::SharedLibrary, opt, &["-fno-asynchronous-unwind-tables"], &mut report)?;
+        let size = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+        println!("Built {} ({}) in {:.0}s.", out.display(), megabytes(size), started.elapsed().as_secs_f64());
+    }
     Ok(())
 }
 
@@ -1324,7 +1550,7 @@ fn choose_profile(store: &mut swrc_profiles::Store, title: &str, ask: bool, mult
                     } else {
                         format!("Last played {}: {}", p.last_game, swrc_runtime::saveinfo::date_text(p.last_played))
                     }],
-                    thumb: Some((16, 9, vec![p.colour; 16 * 9])),
+                    thumb: Some((160, 90, swrc_profiles::avatar::render(p.avatar, p.colour, 160, 90))),
                     last: p.id == current,
                 })
                 .collect();
@@ -1423,6 +1649,7 @@ fn set_console_users(store: &swrc_profiles::Store, who: &swrc_profiles::Uid) {
             .map(|p| User {
                 uid: p.id,
                 name: p.name.clone(),
+                picture: std::sync::Arc::new(swrc_profiles::avatar::jpeg(p.avatar, p.colour)),
             })
             .collect(),
         index,
@@ -1550,6 +1777,15 @@ fn run_module(r: &Run) -> Result<i32> {
         .and_then(|m| m.get("title_id").and_then(|t| t.as_str()).and_then(|t| u64::from_str_radix(t, 16).ok()))
         .unwrap_or(0);
     let multi = swrc_runtime::quirks::multi_user(program);
+    // Started again by Switch profile in the game menu: Who's playing? is
+    // shown even with one profile (Add a profile is there too).
+    if std::env::var_os("SWRC_ASK_PROFILE").is_some() {
+        eprintln!("swrc: started again by Switch profile");
+        ASK_ALWAYS.store(true, std::sync::atomic::Ordering::Relaxed);
+    } else if std::env::var_os("SWRC_SWITCH_TEST").is_some() {
+        // Testing: the run's exit becomes a Switch profile restart.
+        swrc_runtime::host::request_restart();
+    }
     let game_name = r.title.clone().unwrap_or_else(|| "Game".into());
     // Homeport's profiles (the players of earlier versions, kept in each
     // save's users.json, become profiles with the same ids).
@@ -1575,7 +1811,7 @@ fn run_module(r: &Run) -> Result<i32> {
             ASK_ALWAYS.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     } else {
-        let ask = !r.headless && multi;
+        let ask = !r.headless && (multi || ask_always());
         if ask {
             early_window = Some(open_window(&system));
         }
@@ -1768,13 +2004,33 @@ fn run_module(r: &Run) -> Result<i32> {
     exit.exit(code as i32)
 }
 
+/// Recompile settings a game needs (games/<title id>.recomp.toml), used
+/// when none are given: switches the analysis misses, library functions
+/// the runtime takes over.
+const BUILTIN_CONFIGS: &[(&str, &str)] = &[("01006a800016e000", include_str!("../../../games/01006a800016e000.recomp.toml"))];
+
+/// The built-in settings for the game whose ExeFS is `input` (its title id
+/// from meta.json beside it, as `extract` writes it).
+fn builtin_config(input: &Path) -> Option<(&'static str, &'static str)> {
+    let meta = fs::read_to_string(input.parent()?.join("meta.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&meta).ok()?;
+    let tid = v.get("title_id")?.as_str()?.to_ascii_lowercase();
+    BUILTIN_CONFIGS.iter().find(|(t, _)| *t == tid).copied()
+}
+
 fn recomp(r: &Recomp) -> Result<()> {
     let cfg = match &r.config {
         Some(p) => {
             let text = fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
             swrc_recomp::Config::parse(&text).with_context(|| format!("parsing {}", p.display()))?
         }
-        None => swrc_recomp::Config::default(),
+        None => match builtin_config(&r.input) {
+            Some((tid, text)) => {
+                println!("Using the recompile settings for {tid}.");
+                swrc_recomp::Config::parse(text).with_context(|| format!("parsing the settings for {tid}"))?
+            }
+            None => swrc_recomp::Config::default(),
+        },
     };
     // Addresses the game jumped to with no function there (recorded by the
     // runtime in an earlier run): function entries from now on.
@@ -1797,12 +2053,39 @@ fn recomp(r: &Recomp) -> Result<()> {
             fs::read(&r.input).with_context(|| format!("reading {}", r.input.display()))?,
         )]
     };
+    let mut inputs = inputs;
+    // NROs loaded at run time (Super Smash Bros. Ultimate's fighters): after
+    // the NSOs, in name order, so their addresses stay the same run to run.
+    let nro_dir = r
+        .nros
+        .clone()
+        .or_else(|| r.input.is_dir().then(|| r.input.parent().map(|p| p.join("nro"))).flatten());
+    let mut late = 0;
+    if let Some(dir) = nro_dir.filter(|d| d.is_dir()) {
+        let mut files: Vec<PathBuf> = fs::read_dir(&dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("nro")))
+            .collect();
+        files.sort();
+        for f in files {
+            let name = format!("nro:{}", f.file_stem().unwrap_or_default().to_string_lossy());
+            inputs.push((name, fs::read(&f).with_context(|| format!("reading {}", f.display()))?));
+            late += 1;
+        }
+    }
     let refs: Vec<(String, &[u8])> = inputs.iter().map(|(n, b)| (n.clone(), b.as_slice())).collect();
-    let names: Vec<&str> = inputs.iter().map(|(n, _)| n.as_str()).collect();
+    let names: Vec<&str> = inputs.iter().filter(|(n, _)| !n.starts_with("nro:")).map(|(n, _)| n.as_str()).collect();
+    if late > 0 {
+        println!("With {late} NROs the program loads itself (nn::ro).");
+    }
     let code: u64 = inputs.iter().map(|(_, b)| b.len() as u64).sum();
     println!("Recompiling {} ({} of compressed code)...", names.join(", "), megabytes(code));
     let started = std::time::Instant::now();
     let mut report = reporter();
+    // The C is written as it is generated (Smash's is 7 GB).
+    let mut cfg = cfg;
+    cfg.stream_dir = Some(r.out.clone());
     let out = swrc_recomp::recompile_set_with(&refs, &cfg, &mut report).with_context(|| format!("recompiling {}", r.input.display()))?;
     println!(
         "Found {} functions and translated {} ARM64 instructions to C in {:.0}s.",
@@ -1810,8 +2093,14 @@ fn recomp(r: &Recomp) -> Result<()> {
         thousands(out.report.instructions as u64),
         started.elapsed().as_secs_f64()
     );
-    let c_files = out.files.iter().filter(|f| f.path.ends_with(".c")).count();
-    let c_bytes: u64 = out.files.iter().filter(|f| f.path.ends_with(".c")).map(|f| f.contents.len() as u64).sum();
+    let c_files = out.files.iter().filter(|f| f.path.ends_with(".c")).count() + out.streamed.len();
+    let c_bytes: u64 = out
+        .files
+        .iter()
+        .filter(|f| f.path.ends_with(".c"))
+        .map(|f| f.contents.len() as u64)
+        .sum::<u64>()
+        + out.streamed.iter().map(|(_, n)| n).sum::<u64>();
     println!("Writing {} C files ({})...", thousands(c_files as u64), megabytes(c_bytes));
     swrc_recomp::write_output_with(&out, &r.out, &mut report)?;
     // The process description (main thread stack and priority, title ID).
@@ -1851,6 +2140,10 @@ fn recomp(r: &Recomp) -> Result<()> {
     }
     Ok(())
 }
+/// Counts the Rust heap for SWRC_MEMLOG (memlog.rs).
+#[global_allocator]
+static ALLOC: swrc_runtime::memlog::Counting = swrc_runtime::memlog::Counting;
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("error: {e:#}");
@@ -1879,10 +2172,14 @@ mod tests {
             serde_json::json!({ "id": "4", "last_played": 1, "players": [ha, hb] }),
         ];
         let ids = |v: Vec<&serde_json::Value>| v.iter().map(|s| s["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
-        assert_eq!(ids(slots_for(&slots, &a, false)), ["3", "1", "4"]);
-        assert_eq!(ids(slots_for(&slots, &b, false)), ["2", "3", "4"]);
+        let mut store = swrc_profiles::Store::default();
+        store.add_with_id(a, "A");
+        store.add_with_id(b, "B");
+        let (mine, others) = slots_for(&slots, &a, &store);
+        assert_eq!(ids(mine), ["3", "1", "4"]);
         // Several people on one console: the others' islands after.
-        assert_eq!(ids(slots_for(&slots, &a, true)), ["3", "1", "4", "2"]);
+        assert_eq!(ids(others), ["2"]);
+        assert_eq!(ids(slots_for(&slots, &b, &store).0), ["2", "3", "4"]);
     }
 
     #[test]

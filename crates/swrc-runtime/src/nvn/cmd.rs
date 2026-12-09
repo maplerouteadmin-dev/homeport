@@ -150,6 +150,8 @@ struct State {
     depth: Option<u64>,
     /// Inside SetRenderEnableConditional .. SetRenderEnable.
     conditional: bool,
+    /// The condition's occlusion test passed no samples: draws skipped.
+    hidden: bool,
     /// Conditional clears applied: target -> frame.
     cleared_in: crate::fasthash::FastMap<ClearKey, u64>,
     next_handle: u64,
@@ -266,10 +268,36 @@ fn start_completion_watcher(t: Arc<crate::vk::backend::Timeline>) {
         .expect("spawning the GPU completion thread");
 }
 
+/// Writes the rendered image whose storage is at `addr` back to guest
+/// memory, if it changed since the last time (a title reading on the CPU
+/// what it drew: smo.rs). Nothing if there is no such image.
+pub fn download_image(k: &mut crate::kernel::Kernel, addr: u64) {
+    if let Some(mut g) = gpu() {
+        let _ = g.download(&mut k.mem, addr);
+    }
+}
+
+/// `download_image` without waiting: the image is copied after each
+/// submission that draws to it, and the newest finished copy is written to
+/// guest memory (vk::backend::take_late). The first call waits, so a picture
+/// drawn once (and never again) is there from its first read.
+pub fn download_image_late(k: &mut crate::kernel::Kernel, addr: u64) {
+    if crate::vk::backend::watch_readback(addr) {
+        return download_image(k, addr);
+    }
+    if let Err(e) = crate::vk::backend::take_late(&mut k.mem, addr) {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("[nvn] read-back of 0x{addr:x}: {e}");
+        }
+    }
+}
+
+static BACKEND: OnceLock<Option<Mutex<Backend>>> = OnceLock::new();
+
 fn gpu() -> Option<MutexGuard<'static, Backend>> {
-    static B: OnceLock<Option<Mutex<Backend>>> = OnceLock::new();
     let mut report = None;
-    let b = B.get_or_init(|| {
+    let b = BACKEND.get_or_init(|| {
         if crate::envs::var("SWRC_GPU").is_some_and(|v| v == "cpu") {
             report = Some("[nvn] rendering on the CPU (SWRC_GPU=cpu)".to_string());
             return None;
@@ -886,6 +914,18 @@ fn execute(c: &mut Exec, ops: &[Op]) {
     execute_at(c, ops, 0)
 }
 
+static OCCLUSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Occlusion tests read back to skip the draws of hidden objects (Super
+/// Mario Odyssey; quirks.rs).
+pub fn set_occlusion(on: bool) {
+    OCCLUSION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn occlusion_on() -> bool {
+    OCCLUSION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// SWRC_OPPROF: time per op name, printed with the [perf] lines.
 /// Op name -> (nanoseconds, count).
 type OpTimes = HashMap<Arc<str>, (u64, u64)>;
@@ -896,6 +936,9 @@ struct OpTimer(Arc<str>, std::time::Instant);
 impl Drop for OpTimer {
     fn drop(&mut self) {
         let us = self.1.elapsed().as_nanos() as u64;
+        if us >= 50_000_000 {
+            eprintln!("[slowop] f{} {} {} ms", PRESENTS.load(std::sync::atomic::Ordering::Relaxed), self.0, us / 1_000_000);
+        }
         let mut t = OP_TIMES.lock().unwrap();
         let e = t.get_or_insert_with(HashMap::new).entry(self.0.clone()).or_default();
         e.0 += us;
@@ -911,7 +954,7 @@ pub fn op_profile() -> Option<String> {
     v.sort_by_key(|(_, (ns, _))| std::cmp::Reverse(*ns));
     Some(
         v.iter()
-            .take(8)
+            .take(crate::envs::var("SWRC_OPPROF_TOP").and_then(|n| n.parse().ok()).unwrap_or(8))
             .map(|(n, (ns, c))| format!("{} {:.1}ms/{}", n.trim_start_matches("nvnCommandBuffer"), *ns as f64 / 1e6, c))
             .collect::<Vec<_>>()
             .join(", "),
@@ -940,7 +983,8 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
         if oplog.is_some_and(|n| PRESENTS.load(std::sync::atomic::Ordering::Relaxed) >= n) {
             eprintln!("[op] f{} {} {:x?}", PRESENTS.load(std::sync::atomic::Ordering::Relaxed), op.name, &op.x[1..6]);
         }
-        let _prof = prof.then(|| OpTimer(op.name.clone(), std::time::Instant::now()));
+        // Calls are left out: their time is the ops inside, counted already.
+        let _prof = (prof && !matches!(op.kind, K::CallCommands | K::CopyCommands)).then(|| OpTimer(op.name.clone(), std::time::Instant::now()));
         match op.kind {
             K::SetRenderTargets => {
                 let n = (op.x[1] as usize).min(8);
@@ -1045,7 +1089,16 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
             // (Animal Crossing's clear-on-bind; Project Dodo measured the
             // same). Inside the condition, clears apply once per target per
             // frame, the frame counted in replay order; draws are unaffected.
-            K::SetRenderEnableConditional => state().lock().unwrap().conditional = true,
+            // SetRenderEnableConditional(cmd, mode, counter): mode 1 renders
+            // when the counter is not zero. With occlusion tests on, a
+            // condition on a box whose last test passed no samples skips
+            // its draws (vk/occlusion.rs).
+            K::SetRenderEnableConditional => {
+                let hidden = op.x[1] == 1 && occlusion_on() && gpu().is_some_and(|mut g| g.occlusion_hidden(op.x[2]));
+                let mut s = state().lock().unwrap();
+                s.conditional = true;
+                s.hidden = hidden;
+            }
             // UpdateUniformBuffer: a write into the buffer in GPU order (a
             // CPU write now would give every draw of the frame the last
             // value: Animal Crossing updates its constants many times a frame).
@@ -1079,7 +1132,11 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     }
                 }
             }
-            K::SetRenderEnable => state().lock().unwrap().conditional = false,
+            K::SetRenderEnable => {
+                let mut s = state().lock().unwrap();
+                s.conditional = false;
+                s.hidden = false;
+            }
             K::ClearColor | K::ClearColori | K::ClearColorui | K::ClearDepthStencil if conditional_repeat(op) => {}
             K::ClearColor | K::ClearColori | K::ClearColorui => {
                 let index = op.x[1] as usize;
@@ -1273,6 +1330,12 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
             // (1 for samples passed: everything is visible). A top timestamp of
             // 0 makes GPU time (bottom - top) look like the whole uptime.
             K::ReportCounter => {
+                if op.x[1] == 1
+                    && occlusion_on()
+                    && let Some(mut g) = gpu()
+                {
+                    g.occlusion_report(op.x[2]);
+                }
                 if c.k.hle.first_report(&format!("counter:{}", op.x[1])) {
                     c.k.log_line(format!("[nvn] counter type {} reported", op.x[1]));
                 }
@@ -1292,6 +1355,16 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
             }
             // Synchronisation: every submission completes before the next.
             K::Barrier => {}
+            K::DrawArrays | K::DrawArraysInstanced | K::DrawElements | K::DrawElementsBaseVertex | K::DrawElementsInstanced
+                if state().lock().unwrap().hidden => {}
+            // Samples-passed counter (type 1) resets and reports bracket an
+            // occlusion test's box (vk/occlusion.rs).
+            K::ResetCounter if op.x[1] == 1 && occlusion_on() => {
+                if let Some(mut g) = gpu() {
+                    g.enable_occlusion();
+                    g.occlusion_reset();
+                }
+            }
             _ if {
                 let mut g = gpu();
                 super::draw::execute(c, op, g.as_deref_mut())
@@ -1926,7 +1999,7 @@ fn present(c: &mut Exec, window: u64, index: u32) {
     memory_tools(c, n);
     delta_scan(c, n);
     if crate::env_flag!("SWRC_MEMLOG")
-        && n.is_multiple_of(300)
+        && n.is_multiple_of(60)
         && let Some(g) = gpu()
     {
         eprintln!("[mem] frame {n}: guest mapped {} MB; {}", c.k.mem.mapped_bytes() >> 20, g.mem_report());
@@ -2076,7 +2149,24 @@ fn present(c: &mut Exec, window: u64, index: u32) {
                 per(pres, t.4)
             ));
             *t = (std::time::Instant::now(), wait, draw, sub, pres);
-            if let Some(g) = gpu() {
+            // Two GPU threads: the second thread's share (the passes'
+            // Vulkan calls), and how long submissions waited for it.
+            if gpu().is_some_and(|g| g.rec.is_some()) {
+                use crate::vk::record::{RECORD_NS, SYNC_WAIT_NS};
+                static LAST: Mutex<(u64, u64)> = Mutex::new((0, 0));
+                let mut l = LAST.lock().unwrap();
+                let now = (
+                    RECORD_NS.load(std::sync::atomic::Ordering::Relaxed),
+                    SYNC_WAIT_NS.load(std::sync::atomic::Ordering::Relaxed),
+                );
+                c.k.log_line(format!(
+                    "[perf] recording thread: {:.1} ms/frame (submits waited {:.1} ms for it)",
+                    (now.0 - l.0) as f64 / 120e6,
+                    (now.1 - l.1) as f64 / 120e6
+                ));
+                *l = now;
+            }
+            if let Some(mut g) = gpu() {
                 static LAST: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
                 let mut l = LAST.lock().unwrap();
                 let (p, b, d) = (g.stats.passes, g.stats.barriers, g.res.draws);
@@ -2087,6 +2177,43 @@ fn present(c: &mut Exec, window: u64, index: u32) {
                     (b - l.1) as f64 / 120.0
                 ));
                 *l = (p, b, d);
+                if let Some((tested, skipped, missed)) = g.occlusion_stats() {
+                    c.k.log_line(format!(
+                        "[perf] occlusion: {:.0} conditions a frame, {:.0} skipped as hidden ({missed} of them visible by then)",
+                        tested as f64 / 120.0,
+                        skipped as f64 / 120.0
+                    ));
+                }
+            }
+            if let Some(g) = gpu()
+                && crate::env_flag!("SWRC_OPPROF")
+            {
+                static LAST: Mutex<(u64, u64, u64, u64, u64)> = Mutex::new((0, 0, 0, 0, 0));
+                let mut l = LAST.lock().unwrap();
+                let st = &g.stats;
+                let now = (st.tex_checks, st.tex_check_bytes, st.tex_checks_dynamic, st.tex_changes, st.tex_unwritten);
+                c.k.log_line(format!(
+                    "[perf] texture checks per frame: {:.1} ({:.1} skipped, no page written; {:.2} MB hashed), {:.1} of changing textures, {:.2} changed",
+                    (now.0 - l.0) as f64 / 120.0,
+                    (now.4 - l.4) as f64 / 120.0,
+                    (now.1 - l.1) as f64 / 120.0 / 1048576.0,
+                    (now.2 - l.2) as f64 / 120.0,
+                    (now.3 - l.3) as f64 / 120.0
+                ));
+                *l = now;
+                let w: Vec<u64> = crate::vk::backend::WHY
+                    .iter()
+                    .map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed))
+                    .collect();
+                c.k.log_line(format!(
+                    "[perf] texture hashes not skipped (120 frames): unknown {}, decommit {}, horizon {}, cpu {}, gpu {}; scans {:.2} ms/frame",
+                    w[0],
+                    w[1],
+                    w[2],
+                    w[3],
+                    w[4],
+                    crate::vk::backend::WATCH_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 120e6
+                ));
             }
             if let Some(p) = op_profile() {
                 c.k.log_line(format!("[perf] ops over 120 frames: {p}"));
@@ -2364,27 +2491,22 @@ fn show_on(system: &crate::services::System, n: u64, frame: crate::display::Fram
     crate::calltrace::frame(n);
     crate::input::note_presented(n);
     if let Some(held) = crate::input::scripted(n) {
-        // Directions also push the left stick (games move with the stick).
+        // Directions also push the left stick (games move with the stick);
+        // RUP, RDOWN, RLEFT and RRIGHT push the right one (the camera).
         use crate::input::{STICK_MAX, button as b};
-        let stick = |buttons: u64| {
-            let x = if buttons & b::STICK_L_RIGHT != 0 {
+        let axis = |buttons: u64, plus: u64, minus: u64| {
+            if buttons & plus != 0 {
                 STICK_MAX
-            } else if buttons & b::STICK_L_LEFT != 0 {
+            } else if buttons & minus != 0 {
                 -STICK_MAX
             } else {
                 0
-            };
-            let y = if buttons & b::STICK_L_UP != 0 {
-                STICK_MAX
-            } else if buttons & b::STICK_L_DOWN != 0 {
-                -STICK_MAX
-            } else {
-                0
-            };
-            (x, y)
+            }
         };
+        let left = |k: u64| (axis(k, b::STICK_L_RIGHT, b::STICK_L_LEFT), axis(k, b::STICK_L_UP, b::STICK_L_DOWN));
+        let right = |k: u64| (axis(k, b::STICK_R_RIGHT, b::STICK_R_LEFT), axis(k, b::STICK_R_UP, b::STICK_R_DOWN));
         for (p, buttons) in held.iter().enumerate().take(crate::input::scripted_players()) {
-            system.input.set_player(p, Some((*buttons, stick(*buttons), (0, 0))));
+            system.input.set_player(p, Some((*buttons, left(*buttons), right(*buttons))));
         }
     }
     // Live scripted runs keep the newest frame in live.bmp (every 15th).

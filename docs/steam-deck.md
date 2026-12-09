@@ -48,6 +48,54 @@ automatically also looks in `~/Emulation/roms/switch` (EmuDeck), on SD
 cards and drives (`/run/media`), and in the Linux and Flatpak folders of
 Ryujinx and the yuzu family (keys, game folders and saves).
 
+### Preparing takes hours on a Deck: do it overnight
+
+Preparing compiles the whole game, and the Deck's processor is much slower
+than a desktop's, so big games take most of a night: Super Smash Bros. Ultimate took about 5½ hours for its main part on
+a Deck, then several more for the rest. You only do this once per game
+(and again after a game update or a new Homeport release that asks for it).
+
+- **Keep the Deck plugged in.** A long compile drains the battery.
+- **Stop the Deck from sleeping.** If it sleeps, the compile pauses until
+  it wakes. Either:
+  - start Homeport through `systemd-inhibit`, which keeps the Deck awake
+    only while it's open. In Konsole, outside the container:
+
+    ```sh
+    systemd-inhibit --what=sleep:idle --why="Preparing a game" \
+      distrobox enter homeport -- ./dist/homeport-linux/swrc-gui
+    ```
+
+  - or turn sleep off while plugged in. In Desktop Mode: System Settings >
+    Power Management (Energy Saving), the **On AC Power** profile, untick
+    suspending the session. Put it back afterwards if you like. (Game
+    Mode's own sleep settings don't apply while you're in Desktop Mode.)
+- The screen turning off is fine; only sleep stops the compile.
+- **Leave room on the drive.** A big game's working folder can take
+  tens of GB while preparing. Pick a working folder on the SD card if the
+  internal drive is short of space.
+- If preparing stops part way (sleep, power, closing the window), press
+  **Prepare game** again: files already compiled are kept, so it carries
+  on rather than starting over.
+
+### Let your PC do the compiling
+
+Have a Windows or Linux PC? It can compile for the Deck many times faster.
+On the PC: install Homeport and LLVM (`winget install LLVM.LLVM` on
+Windows), and link the two once (**Link another computer**, under save
+sync). Then on the Deck, under **Prepare, then play**, set **Compile on**
+to **My PC** before pressing **Prepare game**.
+
+The Deck still converts the game and links the result, but every C file
+goes to the PC to be compiled, and comes back over your network (the
+same Wi-Fi; Homeport, or its save sync helper, must be running on the
+PC). Only the two linked machines can use this: each message is checked
+against the secret they made when you linked them. If the PC can't be
+reached, the Deck compiles by itself, as it would anyway.
+
+You can also prepare the game on a Linux PC and copy the working folder to
+the Deck.
+
 ## 3. Add to Steam and play in Game Mode
 
 Press **Add to Steam** next to Play (or run `swrc-gui --add-to-steam`,

@@ -430,6 +430,26 @@ pub fn handler(name: &str) -> Option<Handler> {
             c.ret(1);
         }),
         "nvnSamplerFinalize" | "nvnSamplerSetDebugLabel" => h(|_| {}),
+        // nvnSamplerCompare(a, b) / nvnTextureCompare(a, b): whether two objects
+        // are the same in everything they were made with. Super Mario Odyssey's
+        // engine keeps a table of the samplers in use and shares one id among
+        // equal ones (agl::driver::NVNMgr::isEqual, by its 1.0.0 symbols); with
+        // "never equal" every sampler took a row of its own, the table ran full
+        // some scenes in, and textures were then bound with no sampler at all
+        // (the ground lit white after Cappy's scene: the ambient occlusion pass
+        // read its noise texture unrepeated).
+        "nvnSamplerCompare" => h(|c| {
+            let (a, b) = (c.arg(0), c.arg(1));
+            let n = (smp::MAGIC - smp::MIN) as usize;
+            let same = a == b || c.k.mem.read_vec(a + smp::MIN, n).ok() == c.k.mem.read_vec(b + smp::MIN, n).ok();
+            c.ret(same as u64);
+        }),
+        "nvnTextureCompare" => h(|c| {
+            let (a, b) = (c.arg(0), c.arg(1));
+            let n = (tex::LAYERS + 4) as usize;
+            let same = a == b || c.k.mem.read_vec(a, n).ok() == c.k.mem.read_vec(b, n).ok();
+            c.ret(same as u64);
+        }),
         // What a sampler (or builder: the same fields) was made with. Games
         // read these to make a variant of a sampler: Animal Crossing builds
         // its anisotropic samplers from the plain ones' filters and wrap
@@ -521,6 +541,15 @@ pub fn handler(name: &str) -> Option<Handler> {
             };
             let min = c.r32(at) & 0xFF;
             c.w32(at, min | aniso << 8 | border << 16);
+            // SWRC_SAMPLERLOG=1: each sampler id the first time it is registered,
+            // with the running count (cheap: a title that runs its pool full).
+            if crate::env_flag!("SWRC_SAMPLERLOG") {
+                static SEEN: std::sync::Mutex<std::collections::BTreeSet<u64>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+                let mut seen = SEEN.lock().unwrap();
+                if seen.insert(c.arg(1)) {
+                    eprintln!("[samplerlog] new id {} ({} so far, pool of {})", c.arg(1), seen.len(), c.r64(c.arg(0) + dpool::COUNT));
+                }
+            }
             if crate::env_flag!("SWRC_VIEWLOG") {
                 let w: Vec<u32> = (0..24).map(|i| c.r32(src + 4 * i)).collect();
                 eprintln!("[sampler] pool {:x} id {} at {at:x} src {src:x}: {w:x?}", c.arg(0), c.arg(1));
@@ -619,6 +648,7 @@ pub fn handler(name: &str) -> Option<Handler> {
             c.w64(t + tex::LAYER_SIZE, l.layer_size);
             c.w32(t + tex::LINEAR_STRIDE, if l.linear { l.stride } else { 0 });
             c.w32(t + tex::LAYERS, l.layers);
+            layout::note_texture(addr, &d, &l);
             // Packaged texture data is already in the hardware layout.
             if pkg != 0 && addr != 0 && pkg != addr {
                 c.copy(addr, pkg, l.size as usize);
@@ -728,7 +758,14 @@ pub fn handler(name: &str) -> Option<Handler> {
                 let (p, n, list) = (c.arg(0), c.arg(1).min(6), c.arg(2));
                 c.w32(p + prog::COUNT, n as u32);
                 for i in 0..n {
-                    let (data, control) = (c.r64(list + stride * i), c.r64(list + stride * i + 8));
+                    let (data, mut control) = (c.r64(list + stride * i), c.r64(list + stride * i + 8));
+                    // NVN reads the control section now; the title may free it.
+                    let size = crate::vk::shader::CONTROL_SIZE;
+                    if control != 0
+                        && let Ok(bytes) = c.k.mem.read_vec(control, size)
+                    {
+                        control = super::draw::keep_control(bytes);
+                    }
                     c.w64(p + prog::STAGES + 16 * i, data);
                     c.w64(p + prog::STAGES + 16 * i + 8, control);
                 }

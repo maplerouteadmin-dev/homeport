@@ -58,6 +58,18 @@ impl Stage {
     }
 }
 
+static TRIM_CONTROL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For titles on an older NVN whose control sections are shorter than
+/// CONTROL_SIZE (Super Mario Odyssey: 0x848, the word at 0x20): the bytes
+/// read past a section's end are zeroed. They are the shader file's next
+/// record, which holds addresses once the file is loaded, so a shader's
+/// cache key differed from the one `swrc shaders` prepared. Not for every
+/// title: it changes the keys of caches in use.
+pub fn set_trim_control(on: bool) {
+    TRIM_CONTROL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// One stage of an NVN program, read from guest memory.
 #[derive(Clone, Debug)]
 pub struct Program {
@@ -102,9 +114,16 @@ impl Program {
         if start >= length {
             return Err("empty program".into());
         }
+        let mut control = control[..CONTROL_SIZE].to_vec();
+        // The section's own size, when it says less than we read (see
+        // `set_trim_control`): what follows belongs to something else.
+        let own = rd(0x20);
+        if TRIM_CONTROL.load(std::sync::atomic::Ordering::Relaxed) && (0x760..CONTROL_SIZE).contains(&own) {
+            control[own..].fill(0);
+        }
         Ok(Program {
             stage,
-            control: control[..CONTROL_SIZE].to_vec(),
+            control,
             code: code[start..length].to_vec(),
             c1: code[c1_off..length].into(),
         })
@@ -391,7 +410,7 @@ impl Translator {
         }
         // Still translating in the background: answered before any file
         // check (draws ask again every time).
-        if self.background && IN_FLIGHT.lock().unwrap().as_ref().is_some_and(|f| f.contains(&key)) {
+        if self.background && !super::pipeline::draws_wait() && IN_FLIGHT.lock().unwrap().as_ref().is_some_and(|f| f.contains(&key)) {
             return Err(PENDING.to_string());
         }
         crate::stats::span("shader load/translate", || self.translate_new(p, extra, key))
@@ -407,13 +426,16 @@ impl Translator {
             if let Some(e) = FAILED.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()) {
                 return Err(e);
             }
-            if self.background && self.tool.is_some() {
+            if self.background && !super::pipeline::draws_wait() && self.tool.is_some() {
                 translate_in_background(&self.dir, (key, p.clone(), extra.clone()));
                 return Err(PENDING.to_string());
             }
             std::fs::create_dir_all(&self.dir).map_err(|e| format!("shader cache: {e}"))?;
             let code = self.dir.join(format!("{key}.bin"));
             std::fs::write(&code, &p.code).map_err(|e| format!("shader cache: {e}"))?;
+            if crate::env_flag!("SWRC_KEEP_SHADER_CODE") {
+                let _ = std::fs::write(self.dir.join(format!("{key}.ctl")), &p.control);
+            }
             let mut job = serde_json::json!({
                 "key": key, "stage": p.stage.name(), "code": code.to_string_lossy(),
                 "c1": p.c1.iter().map(|b| format!("{b:02x}")).collect::<String>(), "debug": false,

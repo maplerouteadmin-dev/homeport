@@ -16,6 +16,8 @@
 //! calls).
 
 mod cmd;
+pub use cmd::{download_image, download_image_late, occlusion_on, set_occlusion};
+pub use draw::set_sampler_snapshot;
 pub use cmd::{after_unlock, last_job, texture_info, write_texture_rows};
 mod draw;
 pub mod layout;

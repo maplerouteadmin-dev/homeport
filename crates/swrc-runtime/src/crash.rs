@@ -57,6 +57,12 @@ pub fn profile_this_thread() {
     }
 }
 
+/// The CPU state the calling thread runs guest code on now (a fiber switch:
+/// a crash on a fiber reports that fiber's frames, not the thread's).
+pub fn set_current(cpu: *const crate::cpu::Cpu) {
+    CURRENT.with(|c| c.set(cpu as usize));
+}
+
 /// Records the CPU state the calling thread is about to run guest code on.
 pub fn enter(cpu: *const crate::cpu::Cpu) {
     CURRENT.with(|c| c.set(cpu as usize));
@@ -490,6 +496,45 @@ pub fn all_backtraces_text() -> String {
 
 /// Return addresses from the guest frame-pointer chain of the current
 /// thread, reading guest memory directly (stack addresses only).
+/// For SWRC_CRASH_REGS=n,m (registers holding guest object pointers;
+/// default x24): whether each is in GPU-imported memory, and its first 0x300
+/// bytes.
+fn guest_objects(mem_base: usize) {
+    let cpu = CURRENT.with(|c| c.get()) as *const crate::cpu::Cpu;
+    if cpu.is_null() {
+        return;
+    }
+    let x = unsafe { std::ptr::addr_of!((*cpu).x).read() };
+    let list = std::env::var("SWRC_CRASH_REGS").unwrap_or_else(|_| "24".into());
+    for r in list.split(',').filter_map(|r| r.trim().parse::<usize>().ok()).filter(|r| *r < 31) {
+        let a = x[r];
+        if a < 0x1000 || a >= 1 << 39 {
+            continue;
+        }
+        eprintln!("swrc: x{r} {a:x}: GPU-imported ranges holding it: {:x?}", crate::memory::pinned_at(a));
+        let mut line = String::new();
+        for i in 0..0x60u64 {
+            let v = unsafe { std::ptr::read_unaligned((mem_base + (a + i * 8) as usize) as *const u64) };
+            line += &format!(" {v:x}");
+            if i % 8 == 7 {
+                eprintln!("swrc:   +{:03x}:{line}", (i - 7) * 8);
+                line.clear();
+            }
+        }
+    }
+}
+
+/// The current guest Cpu's x0-x30 and sp, as last written to it (recompiled
+/// code may hold newer values in host registers).
+fn guest_registers() -> String {
+    let cpu = CURRENT.with(|c| c.get()) as *const crate::cpu::Cpu;
+    if cpu.is_null() {
+        return "no current Cpu".into();
+    }
+    let x = unsafe { std::ptr::addr_of!((*cpu).x).read() };
+    x.iter().enumerate().map(|(i, v)| if i == 31 { format!("sp {v:x}") } else { format!("x{i} {v:x}") }).collect::<Vec<_>>().join(" ")
+}
+
 fn guest_backtrace(mem_base: usize) -> Vec<u64> {
     backtrace_of(CURRENT.with(|c| c.get()) as *const crate::cpu::Cpu, mem_base)
 }
@@ -502,7 +547,10 @@ fn backtrace_of(cpu: *const crate::cpu::Cpu, mem_base: usize) -> Vec<u64> {
     let mut out = vec![lr];
     let stack = crate::kernel::layout::STACK_BASE..crate::kernel::layout::STACK_BASE + crate::kernel::layout::STACK_SIZE;
     for _ in 0..24 {
-        if !stack.contains(&fp) || !fp.is_multiple_of(8) {
+        // Fiber stacks are the title's own allocations, outside the thread
+        // stack area: on Windows (reads that cannot fault) any guest address
+        // is followed.
+        if !(stack.contains(&fp) || (cfg!(windows) && fp >= 0x1000 && fp < 1 << 39)) || !fp.is_multiple_of(8) {
             break;
         }
         // Read so that an unmapped page gives up instead of faulting (stack
@@ -662,6 +710,8 @@ mod linux {
                 },
             };
             eprintln!("swrc: host crash in {place}: {what}");
+            eprintln!("swrc: guest registers (as last stored): {}", super::guest_registers());
+            super::guest_objects(info.mem_base);
             let trace: Vec<String> = guest_backtrace(info.mem_base).iter().map(|a| format!("0x{a:x}")).collect();
             if !trace.is_empty() {
                 eprintln!("swrc: guest backtrace: {}", trace.join(" <- "));
@@ -772,6 +822,8 @@ unsafe extern "system" fn handler(ep: *mut windows_sys::Win32::System::Diagnosti
     let func = function_at(&info.map, rva as u64).unwrap_or_else(|| format!("game module +0x{rva:x}"));
     let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
     eprintln!("swrc: host crash in recompiled code: {what}, in {func}, on thread {thread}");
+    eprintln!("swrc: guest registers (as last stored): {}", guest_registers());
+    guest_objects(info.mem_base);
     crate::calltrace::flush("host crash");
     let trace: Vec<String> = guest_backtrace(info.mem_base).iter().map(|a| format!("0x{a:x}")).collect();
     if !trace.is_empty() {

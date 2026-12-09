@@ -6,6 +6,64 @@ docs/releasing.md for how a release is made.
 
 ## Unreleased
 
+- Super Smash Bros. Ultimate joins the games list: tested with update
+  13.0.5 on Windows (matches, four players, saving, a two-hour run of
+  matches) and a Steam Deck (menus and matches; stages that drew black
+  or as huge flat shapes there now draw right).
+- Steam Deck: **Compile on: My PC**. A PC linked for save sync (with
+  Homeport and LLVM on it) can do the compiling when the Deck prepares a
+  game, many times faster: the Deck sends each file and links what comes
+  back. The Deck guide also says how to prepare on the Deck alone
+  (overnight, plugged in, kept awake).
+- **Switch profile** on the game's F1 page starts the game again and asks
+  which profile to play as. **Quit** on a Steam Deck now closes the game
+  instead of ending in an error.
+- Fixes found with Smash that help every game: the console's Mii data
+  is in the right places (games that check it no longer skip what
+  depends on it), acquire and release memory ordering is kept between
+  threads, and saving the pipeline cache no longer stalls a frame.
+
+- Super Mario Odyssey joins the games list (in progress): tested with
+  update 1.3.0 on Windows and a Steam Deck, through the opening and the
+  Cap Kingdom.
+- Steam Deck: after a frame's first 300 draws, the graphics commands
+  are handed to the GPU in longer pieces (1,000 draws instead of 300),
+  which takes about 3 ms a frame off the busiest thread on Animal
+  Crossing's island. `SWRC_CHUNK=300` submits as before.
+- Steam Deck: textures the game writes are checked for changes with the
+  kernel's help, so the unchanged ones are no longer read through every
+  time (12 MB a frame on Animal Crossing's island). `SWRC_NO_TEXTURE_WATCH=1`
+  checks as before.
+- The Vulkan commands of each render pass are now recorded on a second
+  thread, beside the one that translates the game's graphics commands.
+  On a Steam Deck this takes about 1 ms a frame off the busiest thread on
+  Animal Crossing's island. `SWRC_GPU_THREADS=1` keeps the single thread.
+- Animal Crossing 3.0.3: free Nook Miles Tickets, an option in **F1 >
+  Game** (off unless turned on, kept between plays). With it on, the
+  Nook Stop gives a ticket without taking the 2,000 Nook Miles; other
+  things there cost miles as usual. The game has to be prepared again
+  for the option to show. F1 > Game can now list options like this one
+  that a game's own fixes offer.
+- Profile pictures, as on a Switch: each profile has one of eight
+  animal faces (cat, dog, bear, rabbit, frog, penguin, owl, fox) on its
+  colour. Click the picture in **Profiles** for the next one. It shows
+  in Homeport, in the game window's **Who's playing?**, and in games
+  that show the console user's picture. It syncs with the name and
+  colour.
+- Super Mario Odyssey (1.0.0 and its update) is being brought up: not
+  supported yet, but it boots, plays its whole opening, and Mario gets up
+  and runs about the Cap Kingdom at 60 fps on a PC; it saves and loads.
+  After a fall the scene comes back too bright (open). It runs with
+  emulated core scheduling (a load crashed now and then without), and
+  `swrc shaders` now finds the shaders inside its .szs archives. For this game draws
+  wait for their shaders and pipelines (it draws its colour grading table
+  once per scene, and a skipped draw left the scene black), and its sead
+  heaps always take their lock (Super Odyssey PC Recomp's finding). For
+  every game: a controller's sample history starts again when a game
+  changes its controller styles (an older SDK's reader waited forever on
+  samples that weren't there), and games on the audio renderer's
+  revisions before 5 get an answer in their own layout. `SWRC_PRESS` can
+  move the right stick (RUP, RDOWN, RLEFT, RRIGHT).
 - Animal Crossing with its 3.0.3 update has sound again. Newer games
   send the audio renderer voices in a longer layout (its two filters
   take floats), and every voice update was being dropped. The sound

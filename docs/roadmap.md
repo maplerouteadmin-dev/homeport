@@ -29,3 +29,5 @@ measurements, is `docs/worklog.md`.
   commit 7bfc3f3.
 - Smooth 60 (interpolated frames), parked in `docs/smooth60`.
 - Signing the Windows build.
+- Steam Deck: Homeport could keep the Deck awake while it prepares
+  (a sleep inhibitor), and say how long is left.

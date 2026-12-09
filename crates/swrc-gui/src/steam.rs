@@ -182,9 +182,15 @@ fn steam_dirs() -> Vec<PathBuf> {
         v.push(h.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"));
     }
     if cfg!(windows) {
-        if let Ok(out) = std::process::Command::new("reg")
-            .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
-            .output()
+        let mut reg = std::process::Command::new("reg");
+        reg.args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"]);
+        // No console window flashing up (Homeport is a windowed program).
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            reg.creation_flags(0x0800_0000);
+        }
+        if let Ok(out) = reg.output()
         {
             let text = String::from_utf8_lossy(&out.stdout);
             if let Some(p) = text.lines().find_map(|l| l.split_once("REG_SZ").map(|(_, v)| v.trim().to_string())) {

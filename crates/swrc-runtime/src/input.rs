@@ -87,6 +87,10 @@ fn parse_script(text: &str, base: u64) -> Vec<Press> {
                 "DOWN" => button::DOWN | button::STICK_L_DOWN,
                 "LEFT" => button::LEFT | button::STICK_L_LEFT,
                 "RIGHT" => button::RIGHT | button::STICK_L_RIGHT,
+                "RUP" => button::STICK_R_UP,
+                "RDOWN" => button::STICK_R_DOWN,
+                "RLEFT" => button::STICK_R_LEFT,
+                "RRIGHT" => button::STICK_R_RIGHT,
                 _ => return None,
             };
             let (from, to): (u64, u64) = (from.trim().parse().ok()?, to.trim().parse().ok()?);
@@ -388,6 +392,13 @@ pub const NPAD_ENTRIES: usize = 10;
 /// never resolved and stopped at start-up.
 static STYLE_EVENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// A controller reports one style (Full Key when the game supports it), not
+/// Full Key and Joy-Con pair together (quirks.rs).
+static SINGLE_STYLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn single_style() {
+    SINGLE_STYLE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn quiet_style_events() {
     STYLE_EVENTS.store(false, std::sync::atomic::Ordering::Relaxed);
 }
@@ -446,7 +457,10 @@ fn player_style(cfg: &NpadConfig, player: usize) -> Option<(u32, u32, u32, &'sta
     {
         return None;
     }
-    let both = styles & (STYLE_FULL_KEY | STYLE_JOY_DUAL);
+    let mut both = styles & (STYLE_FULL_KEY | STYLE_JOY_DUAL);
+    if both == STYLE_FULL_KEY | STYLE_JOY_DUAL && SINGLE_STYLE.load(std::sync::atomic::Ordering::Relaxed) {
+        both = STYLE_FULL_KEY;
+    }
     if both == STYLE_FULL_KEY | STYLE_JOY_DUAL {
         // Read as a Joy-Con pair, a sample keeps only the buttons of the
         // halves it says are attached: without IsLeftConnected and
@@ -665,6 +679,13 @@ fn write_npad(
         }
         cur.connected = true;
         cur.style = style;
+        // The lifos written may differ from before (a style change adds the
+        // two-Joy-Con lifo): each starts again with the samples it really
+        // holds. Carrying the count over told readers of a new lifo that 16
+        // samples were there when one was, and NintendoSDK 7's reader
+        // (Super Mario Odyssey) retries until every sample it was promised
+        // follows the one before: it spun before the first frame.
+        cur.count = 0;
     }
     cur.sampling += 1;
     let idx = if cur.count == 0 { 0 } else { (cur.tail + 1) % LIFO_ENTRIES };

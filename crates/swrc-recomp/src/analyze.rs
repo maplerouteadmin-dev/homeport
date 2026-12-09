@@ -44,7 +44,11 @@ fn is_tail_call(img: &Image, strong: &BTreeSet<u64>, start: u64, t: u64) -> bool
 
 /// SDK functions the runtime replaces in every program, by symbol name: the
 /// graphics API's entry points (the runtime implements NVN natively).
-pub const HLE_DEFAULT: &[&str] = &["nvnBootstrapLoader"];
+pub const HLE_DEFAULT: &[&str] = &[
+    "nvnBootstrapLoader",
+    // nn::os fibers switch stacks (fiber.rs in the runtime).
+    "_ZN2nn2os6detail20DispatchFiberContextEPPNS1_22FiberContextForHorizonES4_",
+];
 
 /// SDK functions the runtime may take over call by call (`hle_try`): the
 /// body stays, behind a check. nn::movie's decoder constructor: the runtime
@@ -126,12 +130,37 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
     // C++ exception landing pads: the unwinder resumes there, so each one is
     // entered as a function of its own. They stay weak starts so the function
     // holding them is still lifted in one piece.
-    seeds.extend(img.landing_pads.iter().copied().filter(|a| img.in_text(*a)));
+    // In NROs the program loads itself (late modules), Super Smash Bros.
+    // Ultimate's fighter scripts have a landing pad every few instructions
+    // (2.8 million in 98 NROs), each a branch into shared cleanup: lifted as
+    // weak starts, the cleanup was lifted again for every one (23 GB of C).
+    // They can't be left out: its fighter scripts (lua2cpp) end a script by
+    // throwing L2CExceptionShutdown through it, so any fighter's pads may be
+    // reached. So late modules' pads are strong starts: a pad
+    // branching into the next scope's cleanup (another pad) tail-calls it
+    // instead of lifting the chain again, so each instruction is lifted
+    // about once. SWRC_LATE_PADS=0: skipped, as before.
+    let late: Vec<(u64, u64)> = img.modules.iter().filter(|m| m.late).map(|m| (m.base, m.base + m.size)).collect();
+    let in_late = |a: &u64| late.iter().any(|(lo, hi)| (*lo..*hi).contains(a));
+    let late_pads = std::env::var("SWRC_LATE_PADS").map_or(true, |v| v != "0");
+    let mut stops: BTreeSet<u64> = BTreeSet::new();
+    for &a in &img.landing_pads {
+        if !img.in_text(a) {
+            continue;
+        }
+        if !in_late(&a) {
+            seeds.insert(a);
+        } else if late_pads {
+            seeds.insert(a);
+            strong.insert(a);
+            stops.insert(a);
+        }
+    }
     // Code addresses built in registers (adrp + add, or adr), e.g. a resolver
     // or callback stored at run time: kept when they look like functions.
     if cfg.pointer_scan.unwrap_or(true) {
         for t in computed_code_addresses(img) {
-            if !seeds.contains(&t) && plausible_function(img, t) {
+            if !seeds.contains(&t) && plausible_function_with(img, t, !in_late(&t)) {
                 seeds.insert(t);
             }
         }
@@ -154,7 +183,13 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
             if prog.functions.contains_key(&start) || !img.in_text(start) {
                 continue;
             }
-            let (func, new_funcs) = walk(img, &strong, &tables, start, skip.contains(&start));
+            let block = stops.contains(&start);
+            let (func, new_funcs, new_blocks) = walk(img, &strong, &stops, &tables, start, skip.contains(&start), block);
+            for t in new_blocks {
+                if img.in_text(t) && !prog.functions.contains_key(&t) {
+                    stops.insert(t);
+                }
+            }
             for t in new_funcs {
                 if img.in_text(t) && queued.insert(t) {
                     queue.push(t);
@@ -215,7 +250,17 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
 /// Lifts the function at `start`: its instructions, in-function labels and
 /// jump tables (`tables` first, then detection), and the functions it calls
 /// or tail-calls (returned).
-fn walk(img: &Image, strong: &BTreeSet<u64>, tables: &BTreeMap<u64, Vec<u64>>, start: u64, skipped: bool) -> (Function, Vec<u64>) {
+/// `stops`: addresses no function runs on into (late modules' landing pads):
+/// code falling through into one tail-calls it.
+fn walk(
+    img: &Image,
+    strong: &BTreeSet<u64>,
+    stops: &BTreeSet<u64>,
+    tables: &BTreeMap<u64, Vec<u64>>,
+    start: u64,
+    skipped: bool,
+    block: bool,
+) -> (Function, Vec<u64>, Vec<u64>) {
     let mut func = Function {
         start,
         name: img.symbols.get(&start).cloned(),
@@ -227,12 +272,21 @@ fn walk(img: &Image, strong: &BTreeSet<u64>, tables: &BTreeMap<u64, Vec<u64>>, s
         resume: BTreeSet::new(),
     };
     let mut new_funcs = Vec::new();
+    // Block mode (late landing pads and the code they reach): a forward
+    // branch starts a function of its own, also in block mode, so the many
+    // pads of one fighter script share their continuation instead of each
+    // copying the rest of the script (18 GB of C).
+    let mut new_blocks = Vec::new();
     if func.skipped {
-        return (func, new_funcs);
+        return (func, new_funcs, new_blocks);
     }
     let mut todo = vec![start];
     while let Some(a) = todo.pop() {
         if func.insns.contains_key(&a) || !img.in_text(a) {
+            continue;
+        }
+        if a != start && stops.contains(&a) {
+            new_funcs.push(a);
             continue;
         }
         let Some(word) = img.read_u32(a) else { continue };
@@ -246,6 +300,9 @@ fn walk(img: &Image, strong: &BTreeSet<u64>, tables: &BTreeMap<u64, Vec<u64>>, s
             Flow::Branch(t) => {
                 if is_tail_call(img, strong, start, *t) {
                     new_funcs.push(*t);
+                } else if block && *t > a {
+                    new_funcs.push(*t);
+                    new_blocks.push(*t);
                 } else {
                     func.labels.insert(*t);
                     todo.push(*t);
@@ -254,6 +311,9 @@ fn walk(img: &Image, strong: &BTreeSet<u64>, tables: &BTreeMap<u64, Vec<u64>>, s
             Flow::CondBranch { target, .. } => {
                 if is_tail_call(img, strong, start, *target) {
                     new_funcs.push(*target);
+                } else if block && *target > a {
+                    new_funcs.push(*target);
+                    new_blocks.push(*target);
                 } else {
                     func.labels.insert(*target);
                     todo.push(*target);
@@ -272,16 +332,21 @@ fn walk(img: &Image, strong: &BTreeSet<u64>, tables: &BTreeMap<u64, Vec<u64>>, s
             }
             Flow::Return | Flow::Stop => {}
         }
+        // The C is made again when the function is written (emit.rs):
+        // kept for every instruction it was most of the memory (Smash with
+        // its NROs, 89 million instructions, ran out of 32 GB).
+        let mut l = l;
+        l.code = String::new();
         func.insns.insert(a, l);
     }
     // Code addresses materialised in code (adr, adrp+add) are callbacks:
     // bsearch/qsort comparators, thread entries, vtable-less dispatch.
     new_funcs.extend(code_pointers(img, &func));
-    (func, new_funcs)
+    (func, new_funcs, new_blocks)
 }
 
 /// setjmp's names (C library and SDK spellings).
-const SETJMP: &[&str] = &["setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp"];
+const SETJMP: &[&str] = &["setjmp", "_setjmp", "__setjmp", "sigsetjmp", "__sigsetjmp"];
 
 /// Marks the return address of every call to setjmp (by symbol, or through a
 /// PLT stub whose slot holds it) as a place its function can be resumed: a
@@ -429,6 +494,15 @@ fn computed_code_addresses(img: &Image) -> BTreeSet<u64> {
 }
 
 fn plausible_function(img: &Image, start: u64) -> bool {
+    plausible_function_with(img, start, false)
+}
+
+/// `lenient`: past the first 16 instructions, a path that meets an
+/// instruction we don't lift (or leaves text) only ends there: data fails
+/// early, while a real function can tail-call into code with an
+/// unsupported instruction (Super Smash Bros. Ultimate's match callbacks,
+/// registered with adrp+add, were dropped so).
+fn plausible_function_with(img: &Image, start: u64, lenient: bool) -> bool {
     let mut seen = BTreeSet::new();
     let mut todo = vec![start];
     let mut real = 0;
@@ -439,12 +513,19 @@ fn plausible_function(img: &Image, start: u64) -> bool {
         if seen.len() > 4096 {
             return true;
         }
+        let deep = lenient && real >= 16;
         if !img.in_text(a) {
+            if deep {
+                continue;
+            }
             return false;
         }
         let Some(w) = img.read_u32(a) else { return false };
         let l = lift(w, a);
         if l.unimpl.is_some() {
+            if deep {
+                continue;
+            }
             return false;
         }
         match l.flow {
@@ -497,6 +578,8 @@ mod setjmp_tests {
                 text,
                 rodata: (0, 0),
                 data: (0, 0),
+                late: false,
+                module_id: None,
             }],
             exports: BTreeMap::new(),
             raw: mem.clone(),

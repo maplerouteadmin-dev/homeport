@@ -62,6 +62,9 @@ typedef struct SwrcHost {
     void (*stub)(void *ctx, SwrcCpu *c, uint8_t *m, uint64_t addr);
     /* hle_try: nonzero when the runtime handled the call itself. */
     uint32_t (*hle_try)(void *ctx, SwrcCpu *c, uint8_t *m, uint64_t addr);
+    /* lookup: the function at `addr` in any loaded module (game_late beside
+     * game), or 0. A return into another module's code finds it here. */
+    void *(*lookup)(void *ctx, uint64_t addr);
 } SwrcHost;
 
 typedef struct SwrcModuleInfo {
@@ -115,8 +118,10 @@ void swrc_return_to(SwrcCpu *c, uint8_t *m, uint64_t addr);
 
 #ifdef SWRC_MSVC
 #define SWRC_FENCE() _mm_mfence()
+#define SWRC_CBARRIER() _ReadWriteBarrier()
 #else
 #define SWRC_FENCE() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#define SWRC_CBARRIER() __atomic_signal_fence(__ATOMIC_SEQ_CST)
 #endif
 
 /* ---- Memory ---- */

@@ -95,6 +95,24 @@ two, removing a save only removes it on that computer, and the picker
 says when each save last synced. Without linking, saves can also go
 through any shared folder (Syncthing, OneDrive, Dropbox).
 
+### Let your PC prepare games for your Steam Deck
+
+Preparing a game compiles it, and a Steam Deck is slow at that: a big game
+takes hours there (Smash most of a night). With the two linked, the PC
+can do the compiling instead:
+
+1. On the PC, install LLVM (`winget install LLVM.LLVM`) and keep Homeport,
+   or its save sync helper, running.
+2. On the Deck, under **Prepare, then play**, set **Compile on** to
+   **My PC**, then **Prepare game**.
+
+The Deck converts the game, sends the code to the PC to compile, and
+links what comes back; Super Mario Odyssey's took under three minutes
+this way. If the PC isn't reachable, the Deck compiles by itself. Only
+your two linked computers take part. Preparing on the Deck alone works
+too: leave it plugged in overnight and stop it from sleeping (see
+[docs/steam-deck.md](docs/steam-deck.md)).
+
 ## Compatible games
 
 Homeport converts each game's own code, so every game needs testing. This
@@ -105,6 +123,8 @@ list is kept up to date as games are tried.
 | Pokémon Shield | `01008DB008C2C000` | 1.0.0 (base) | ✅ Playable | Steady 30 fps on Windows and a Steam Deck; tested through Postwick, the Slumbering Weald, wild and trainer battles, menus, saving; a two-hour soak test passes. Resolution up to 6K. |
 | Animal Crossing: New Horizons | `01006F8002326000` | 1.0.0 (base), 3.0.3 | ✅ Playable | Steady 30 fps on Windows and a Steam Deck (handheld, 1x resolution); tested from the opening and the character creator through the first day on the island: the tent, Resident Services, the phone, the campfire, saving. With the 3.0.3 update: the opening, the island and its sound. |
 | The Legend of Zelda: Link's Awakening | `01006BB00C6F0000` | 1.1.0 (and the base game) | 🟡 In progress | Runs at 60 fps on Windows and a Steam Deck; the opening movie, the title (press L+R), file select, name entry and Marin's house. The long-session crash has LAS Recomp's fix (a 40,000-frame run passes); longer runs and the rest of the island are still being tested. |
+| Super Mario Odyssey | `0100000000010000` | 1.3.0 (and the base game) | 🟡 In progress | 60 fps on Windows and a Steam Deck (on the Deck it runs docked at 0.75x resolution; a few seconds after arriving in a kingdom run slower). Tested: the opening on Bowser's airship, the Cap Kingdom, Cappy and the first controls, the guide videos, Two-Player Mode (PC). The rest of the game is still being tested. |
+| Super Smash Bros. Ultimate | `01006A800016E000` | 13.0.5 | ✅ Playable | 60 fps on Windows: the opening, menus, matches against the CPU on every stage tried, four players with four controllers, saving; a two-hour run of matches back to back passes. On a Steam Deck: menus at 60 fps, matches mostly 52-60. Preparing it on a Deck alone takes most of a night; a linked PC can do the compiling (see [docs/steam-deck.md](docs/steam-deck.md)). |
 | Pokémon Sword | `0100ABF008968000` | 1.0.0 (base) | ❔ Untested | The same engine and code as Shield, so expected to behave the same. |
 
 ✅ Playable: through what was tested without crashes or blocking glitches.
@@ -156,5 +176,8 @@ pipeline), [docs/process.md](docs/process.md) (bringing up a new game),
 Homeport is MIT licensed ([LICENSE](LICENSE)).
 
 Thanks to [LAS Recomp](https://github.com/peiikai/LASRecomp) (MIT), whose
-work on Link's Awakening's frame jobs is ported in `la_jobs.rs`, and to
-Ryujinx (MIT), whose audio renderer layouts the audio code follows.
+work on Link's Awakening's frame jobs is ported in `la_jobs.rs`, to
+[Super Odyssey PC Recomp](https://github.com/Simon3Sarkis/super-odyssey-pc-recomp)
+and Power Moon Recomp (MIT), whose finding about Super Mario Odyssey's
+heap locks is used in `smo.rs`, and to Ryujinx (MIT), whose audio renderer
+layouts the audio code follows.

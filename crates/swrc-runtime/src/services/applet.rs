@@ -325,6 +325,8 @@ const APPLET_CONTROLLER: u32 = 0x0C;
 const APPLET_ERROR: u32 = 0x0E;
 const APPLET_PLAYER_SELECT: u32 = 0x10;
 const APPLET_SWKBD: u32 = 0x11;
+/// The web pages: web, shop, offline (HTML in the game), login, wifi.
+const APPLET_WEB: [u32; 5] = [0x13, 0x14, 0x17, 0x18, 0x1A];
 
 /// What the software keyboard answers by default: the name a title asks for.
 pub const DEFAULT_KEYBOARD_TEXT: &str = "Player";
@@ -536,6 +538,11 @@ impl LibraryApplet {
                 out
             }
             APPLET_ERROR => Vec::new(),
+            // A web page closed at once: WebCommonReturnValue (exit reason
+            // 0, the end button; last URL 0x1000 bytes; its size), as
+            // nn::web's JoinAndFinishLibraryApplet expects (Super Smash
+            // Bros. Ultimate shows an offline page at its first menu).
+            id if APPLET_WEB.contains(&id) => vec![0u8; 0x1010],
             // Without a window to ask in: the controllers connected are the
             // players (as many as the game takes).
             APPLET_CONTROLLER => {

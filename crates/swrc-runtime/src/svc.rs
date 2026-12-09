@@ -66,20 +66,29 @@ fn in_region(addr: u64, size: u64, base: u64, len: u64) -> bool {
 }
 
 fn get_info(k: &mut Kernel, id0: u32, handle: u32, id1: u64) -> KResult<u64> {
-    let used = k.heap_size + 0x10_0000;
+    let used = k.heap_size + k.phys_mapped + 0x10_0000;
     let _ = handle;
     Ok(match id0 {
         0 => 0xF,
         1 => u64::MAX,
-        2 => layout::ALIAS_BASE,
-        3 => layout::ALIAS_SIZE,
+        2 => k.alias.0,
+        3 => k.alias.1,
         4 => layout::HEAP_BASE,
         5 => layout::HEAP_SIZE,
         6 | 21 => layout::TOTAL_MEMORY,
         7 | 22 => used,
-        8 | 9 | 10 | 16 | 17 | 20 => 0,
+        // SystemResourceSizeTotal / Used (the NPDM's; used: a page table's
+        // worth, nothing is really spent).
+        16 | 20 => k.system_resource_size,
+        17 => k.system_resource_size.min(0x10_0000),
+        8 | 9 | 10 => 0,
         11 if id1 < 4 => k.random(),
         12 => layout::ASLR_BASE,
+        // With the VAMM alias region (32 GB up) the ASLR region ends below
+        // it: the game picks where shared memory goes inside the ASLR
+        // region, and the time service's landed in VAMM's pages, which the
+        // game then handed out (its clock read garbage and aborted).
+        13 if k.alias.0 == layout::VAMM_ALIAS_BASE => layout::VAMM_ALIAS_BASE - layout::ASLR_BASE,
         13 => layout::ASLR_SIZE,
         14 => layout::STACK_BASE,
         15 => layout::GUEST_STACK_SIZE,
@@ -302,6 +311,8 @@ pub fn dispatch(k: &mut Kernel, cpu: &mut Cpu, imm: u32) {
             set_out(cpu, Ok(v));
         }
         0x29 => set_out(cpu, get_info(k, w(1), w(2), x[3])),
+        0x2C => cpu.x[0] = map_physical(k, x[0], x[1]).err().unwrap_or(0) as u64,
+        0x2D => cpu.x[0] = unmap_physical(k, x[0], x[1]).err().unwrap_or(0) as u64,
         _ => {
             k.log_line(format!("[swrc] unimplemented svc 0x{imm:x}"));
             cpu.x[0] = result::NOT_IMPLEMENTED as u64;
@@ -309,8 +320,70 @@ pub fn dispatch(k: &mut Kernel, cpu: &mut Cpu, imm: u32) {
     }
 }
 
+/// The mapped (or, with `want_mapped` false, unmapped) page runs in
+/// `[addr, addr + size)`.
+fn runs(k: &Kernel, addr: u64, size: u64, want_mapped: bool) -> Vec<(u64, u64)> {
+    let (end, mut a, mut out) = (addr + size, addr, Vec::new());
+    while a < end {
+        let q = k.mem.query(a);
+        let stop = (q.addr + q.size).min(end).max(a + crate::memory::PAGE);
+        // Mapped means mapped by svcMapPhysicalMemory (state Normal): other
+        // mappings in the range stay. The game's address allocator put the
+        // time service's shared memory inside the alias region, and an
+        // unmap of the range around it took it away.
+        let take = if want_mapped { q.state == state::NORMAL } else { q.state == state::UNMAPPED };
+        if take {
+            out.push((a, stop - a));
+        }
+        a = stop;
+    }
+    out
+}
+
+/// svcMapPhysicalMemory(addr, size): memory for the pages of the range not
+/// mapped yet, inside the alias region (nn::os VAMM's pages).
+fn map_physical(k: &mut Kernel, addr: u64, size: u64) -> KResult<()> {
+    if addr % crate::memory::PAGE != 0 || size % crate::memory::PAGE != 0 || size == 0 {
+        return Err(result::INVALID_SIZE);
+    }
+    if !in_region(addr, size, k.alias.0, k.alias.1) {
+        return Err(result::INVALID_MEMORY_REGION);
+    }
+    // As on the console, the pages come out of the process's memory: past
+    // it the call fails (Smash's resource cache grows until it does, then
+    // evicts; it took 21 GB of the PC's here).
+    let todo = runs(k, addr, size, false);
+    let more: u64 = todo.iter().map(|r| r.1).sum();
+    if k.heap_size + k.phys_mapped + more + 0x10_0000 > layout::TOTAL_MEMORY {
+        return Err(result::LIMIT_REACHED);
+    }
+    for (a, n) in todo {
+        k.mem.map(a, n, state::NORMAL, perm::RW)?;
+        k.phys_mapped += n;
+    }
+    if crate::env_flag!("SWRC_PHYSLOG") || (k.phys_mapped - more) >> 28 != k.phys_mapped >> 28 {
+        eprintln!("[vamm] {} MB mapped (+{} KB), heap {} MB", k.phys_mapped >> 20, more >> 10, k.heap_size >> 20);
+    }
+    Ok(())
+}
+
+/// svcUnmapPhysicalMemory(addr, size): the mapped pages of the range go.
+fn unmap_physical(k: &mut Kernel, addr: u64, size: u64) -> KResult<()> {
+    if addr % crate::memory::PAGE != 0 || size % crate::memory::PAGE != 0 || size == 0 {
+        return Err(result::INVALID_SIZE);
+    }
+    if !in_region(addr, size, k.alias.0, k.alias.1) {
+        return Err(result::INVALID_MEMORY_REGION);
+    }
+    for (a, n) in runs(k, addr, size, true) {
+        k.mem.unmap(a, n)?;
+        k.phys_mapped = k.phys_mapped.saturating_sub(n);
+    }
+    Ok(())
+}
+
 fn map_memory(k: &mut Kernel, dst: u64, src: u64, size: u64) -> KResult<()> {
-    let ok_dst = in_region(dst, size, layout::STACK_BASE, layout::GUEST_STACK_SIZE) || in_region(dst, size, layout::ALIAS_BASE, layout::ALIAS_SIZE);
+    let ok_dst = in_region(dst, size, layout::STACK_BASE, layout::GUEST_STACK_SIZE) || in_region(dst, size, k.alias.0, k.alias.1);
     if !ok_dst {
         return Err(result::INVALID_MEMORY_REGION);
     }

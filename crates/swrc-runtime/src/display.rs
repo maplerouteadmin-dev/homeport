@@ -461,7 +461,7 @@ fn quit(sys: &Arc<crate::services::System>) {
             let _ = f.write_bmp(&path);
         }
         eprintln!("swrc: the game didn't exit by itself; stopping it");
-        std::process::exit(0);
+        crate::host::exit_process(0);
     });
 }
 

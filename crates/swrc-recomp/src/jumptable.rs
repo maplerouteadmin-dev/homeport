@@ -430,6 +430,19 @@ pub fn looks_like_table(img: &Image, br_pc: u64) -> bool {
     false
 }
 
+/// Whether `w` writes a SIMD/FP register (not a general one) with its Rd/Rt
+/// field: FP and Advanced SIMD data processing, or a load/store with V set.
+/// Moves from a vector to a general register (fmov, umov, fcvtzs and the
+/// like) are data processing too but write an X register: those still count.
+fn writes_vector(w: u32) -> bool {
+    let to_general = (w & 0x5F20_FC00 == 0x1E20_0000 && matches!(bits(w, 16, 5), 0b00000 | 0b00001 | 0b00100 | 0b00101 | 0b00110 | 0b01000 | 0b01001 | 0b01110 | 0b10000 | 0b10001 | 0b11000 | 0b11001 | 0b11110))
+        || (w & 0xBFE0_FC00 == 0x0E00_3C00) // umov
+        || (w & 0xBFE0_FC00 == 0x0E00_2C00); // smov
+    let dp = bits(w, 25, 3) == 0b111;
+    let ldst_v = bits(w, 25, 1) == 0 && bits(w, 27, 1) == 1 && bits(w, 26, 1) == 1;
+    (dp && !to_general) || ldst_v
+}
+
 /// Returns the in-function targets of the `br` at `br_pc`, if it is a recognised table jump.
 pub fn detect(img: &Image, func_start: u64, br_pc: u64) -> Option<Vec<u64>> {
     let br = img.read_u32(br_pc)?;
@@ -450,6 +463,12 @@ pub fn detect(img: &Image, func_start: u64, br_pc: u64) -> Option<Vec<u64>> {
             break;
         }
         let w = img.read_u32(p)?;
+        // FP/SIMD instructions name a V register there, not an X one
+        // (Super Smash Bros. Ultimate's 0x83db950: `fmul v8.4s` between
+        // the add into x8 and the br, among 15 vector instructions).
+        if writes_vector(w) {
+            continue;
+        }
         // The nearest instruction naming the target register decides.
         if bits(w, 0, 5) == target_reg {
             if w & 0xFF00_0000 == 0x8B00_0000 {

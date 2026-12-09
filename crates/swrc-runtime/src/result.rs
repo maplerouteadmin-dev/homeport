@@ -25,6 +25,7 @@ pub const INVALID_ENUM_VALUE: u32 = kernel(120);
 pub const NOT_FOUND: u32 = kernel(121);
 pub const SESSION_CLOSED: u32 = kernel(123);
 pub const INVALID_STATE: u32 = kernel(125);
+pub const LIMIT_REACHED: u32 = kernel(132);
 
 const fn sm(desc: u32) -> u32 {
     21 | (desc << 9)

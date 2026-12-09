@@ -329,3 +329,84 @@ mod tests {
         assert_eq!(block_linear_offset(16, 0, 64, 4, 1), 1024);
     }
 }
+
+/// Block-linear 3D textures with a block depth (GOBs stacked in Z inside a
+/// block), by address: the runtime reads 3D textures slice by slice, each
+/// slice a 2D block-linear surface, so their bytes are put in that order
+/// first (`slices_of_3d`). Super Smash Bros. Ultimate's colour grading
+/// cubes (16x16x16 and 32x32x32 RGBA8, data from its files): read as
+/// separate slices they mixed slices, and every match was tinted neon.
+static TEX3D: std::sync::Mutex<Option<std::collections::HashMap<u64, (Desc, Layout)>>> = std::sync::Mutex::new(None);
+
+/// Records the texture at `addr` (any texture: only 3D ones with a block
+/// depth are kept, others are forgotten).
+pub fn note_texture(addr: u64, d: &Desc, l: &Layout) {
+    let mut g = TEX3D.lock().unwrap();
+    let m = g.get_or_insert_with(Default::default);
+    let (dims, ..) = shape(d);
+    if dims == 3 && !l.linear && l.tile_d > 0 && d.levels <= 1 {
+        m.insert(addr, (*d, *l));
+    } else {
+        m.remove(&addr);
+    }
+}
+
+/// `guest` (the 3D texture at `addr`, as the title laid it out) with its
+/// GOBs in slice order; None when it needs no reordering.
+pub fn slices_of_3d(addr: u64, guest: &[u8]) -> Option<Vec<u8>> {
+    let (d, l) = *TEX3D.lock().unwrap().as_ref()?.get(&addr)?;
+    reorder_3d(&d, &l, guest)
+}
+
+fn reorder_3d(d: &Desc, l: &Layout, guest: &[u8]) -> Option<Vec<u8>> {
+    let (_, _, w, h, z) = shape(d);
+    let f = format_info(d.format);
+    let (lw, lh) = (blocks(w, f.bw), blocks(h, f.bh));
+    let th = adj_tile(l.tile_h, 8, lh);
+    let td = adj_tile(l.tile_d, 1, z);
+    if td == 0 {
+        return None;
+    }
+    let (bh, bd) = (1usize << th, 1usize << td);
+    let wg = ((lw * f.bpb) as usize).div_ceil(64);
+    let hg = (lh as usize).div_ceil(8);
+    let by_n = hg.div_ceil(bh);
+    let bz_n = (z as usize).div_ceil(bd);
+    const GOB: usize = 512;
+    let src_size = wg * by_n * bz_n * bh * bd * GOB;
+    let slice = wg * by_n * bh * GOB;
+    if guest.len() < src_size || slice * z as usize > guest.len() {
+        return None;
+    }
+    let mut out = guest.to_vec();
+    for zz in 0..z as usize {
+        for gy in 0..hg {
+            for gx in 0..wg {
+                let src = (((zz / bd) * by_n + gy / bh) * wg + gx) * (bh * bd * GOB) + ((zz % bd) * bh + gy % bh) * GOB;
+                let dst = zz * slice + ((gy / bh) * wg + gx) * (bh * GOB) + (gy % bh) * GOB;
+                out[dst..dst + GOB].copy_from_slice(&guest[src..src + GOB]);
+            }
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tex3d_tests {
+    use super::*;
+
+    #[test]
+    fn reorders_gobs_of_a_16_cube_into_slices() {
+        // 16x16x16 RGBA8, block height 1 GOB, block depth 16: GOB n is
+        // slice n's rows 0-7 for n < 16, then slice n-16's rows 8-15.
+        let d = Desc { target: 2, format: 0x25, width: 16, height: 16, depth: 16, levels: 1, ..Default::default() };
+        let l = Layout { tile_h: 0, tile_d: 4, ..Default::default() };
+        let guest: Vec<u8> = (0..32 * 512).map(|i| (i / 512) as u8).collect();
+        let out = reorder_3d(&d, &l, &guest).unwrap();
+        // Slice 1: its first GOB is source GOB 1, its second source GOB 17.
+        assert_eq!(out[1024], 1);
+        assert_eq!(out[1024 + 512], 17);
+        assert_eq!(out[0], 0);
+        assert_eq!(out[512], 16);
+    }
+}

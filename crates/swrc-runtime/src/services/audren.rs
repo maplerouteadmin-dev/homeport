@@ -149,6 +149,10 @@ pub fn update(p: &Params, input: &[u8], frames: u64, eng: &mut Engine) -> Result
         return Err(INVALID_UPDATE);
     }
     let effect_out = if revision_number(revision) >= 10 { EFFECT_OUT_V2 } else { EFFECT_OUT };
+    // The elapsed frame count (the render info) came with REV5; an older
+    // SDK's reader aborts on output it doesn't know (Super Mario Odyssey
+    // 1.0.0, REV3).
+    let render_info = if revision_number(revision) >= 5 { RENDER_INFO_OUT } else { 0 };
     let sizes = [
         pools * POOL_OUT,
         p.voices as usize * VOICE_OUT,
@@ -156,7 +160,7 @@ pub fn update(p: &Params, input: &[u8], frames: u64, eng: &mut Engine) -> Result
         p.sinks as usize * SINK_OUT,
         PERF_OUT,
         ERROR_INFO_OUT,
-        RENDER_INFO_OUT,
+        render_info,
     ];
     let total = HEADER + sizes.iter().sum::<usize>();
     let mut out = vec![0u8; total];
@@ -168,7 +172,7 @@ pub fn update(p: &Params, input: &[u8], frames: u64, eng: &mut Engine) -> Result
     put(&mut out, 0x14, sizes[2] as u32);
     put(&mut out, 0x1C, sizes[3] as u32);
     put(&mut out, 0x20, PERF_OUT as u32);
-    put(&mut out, 0x28, RENDER_INFO_OUT as u32);
+    put(&mut out, 0x28, render_info as u32);
     put(&mut out, 0x3C, total as u32);
     // Memory pools: requested attaches and detaches complete at once.
     let pools_in = HEADER + behaviour;
@@ -255,8 +259,10 @@ pub fn update(p: &Params, input: &[u8], frames: u64, eng: &mut Engine) -> Result
     }
     // Sinks, performance and error info stay zero (no errors). Render info:
     // frames rendered so far.
-    let render_info = total - RENDER_INFO_OUT;
-    out[render_info..render_info + 8].copy_from_slice(&frames.to_le_bytes());
+    if render_info != 0 {
+        let at = total - render_info;
+        out[at..at + 8].copy_from_slice(&frames.to_le_bytes());
+    }
     Ok(out)
 }
 

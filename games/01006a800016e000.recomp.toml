@@ -1,0 +1,17 @@
+# __cxa_throw tried first: SWRC_THROWLOG logs each throw (fiber.rs).
+hle_try = ["__cxa_throw"]
+
+# Super Smash Bros. Ultimate 13.0.5: switches the analysis misses (table
+# base set far from the branch), from the recompile report's suspects.
+[[jump_tables]]
+branch = 0x8606910
+targets = [0x8606914, 0x8606934, 0x8606914, 0x8606924, 0x860693c, 0x860691c, 0x860691c]
+
+[[jump_tables]]
+branch = 0x88b4f64
+targets = [0x88b4f68, 0x88b4f88, 0x88b4f68, 0x88b4f78, 0x88b4f90, 0x88b4f70, 0x88b4f70]
+
+[[jump_tables]]
+branch = 0xfc21da8
+targets = [0xfc21dac, 0xfc21e08, 0xfc21e7c, 0xfc21ef0, 0xfc21f64, 0xfc21fd8]
+

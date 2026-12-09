@@ -156,6 +156,102 @@ pub struct Readback {
 // The buffer is only touched by the backend's owner.
 unsafe impl Send for Readback {}
 
+/// Images the CPU reads texels of every frame (Super Mario Odyssey's fog
+/// heights: smo.rs). After each submission that drew one, a copy of it goes
+/// to the GPU with that submission (`copy_watched`, on the GPU thread); the
+/// game's thread takes the newest finished copy into guest memory
+/// (`take_late`) without waiting for the GPU or for the backend. Super
+/// Odyssey PC Recomp reads its fog the same way: a copy a frame or so old.
+static WATCHED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+/// Copies in flight or finished, and staging buffers free for reuse.
+static LATE: std::sync::Mutex<(Vec<LateCopy>, Vec<(u64, Staging)>)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+/// The backend's timeline (when a copy is done).
+static LATE_TIMELINE: OnceLock<Arc<Timeline>> = OnceLock::new();
+
+struct LateCopy {
+    addr: u64,
+    surface: Surface,
+    bpp: u32,
+    size: u64,
+    staging: Staging,
+    /// The timeline value of the submission carrying the copy.
+    value: u64,
+    /// The presented frame it was made in.
+    frame: u64,
+}
+
+// The staging memory is written by the GPU and read under LATE's lock.
+unsafe impl Send for LateCopy {}
+unsafe impl Send for Staging {}
+
+/// Copies taken, and the frames they were old in all (SWRC_SMO_FOG_STATS).
+pub static LATE_LANDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LATE_AGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Starts copying image `addr` after each submission that draws to it
+/// (see WATCHED). True the first time (the caller reads it now, waiting).
+pub fn watch_readback(addr: u64) -> bool {
+    let mut w = WATCHED.lock().unwrap();
+    if w.contains(&addr) {
+        return false;
+    }
+    w.push(addr);
+    true
+}
+
+/// Writes the newest finished copy of image `addr` to guest memory, if one
+/// has finished since the last call; older finished copies are dropped.
+pub fn take_late(mem: &mut GuestMemory, addr: u64) -> Result<(), String> {
+    let Some(t) = LATE_TIMELINE.get() else { return Ok(()) };
+    // The newest copy asked for is waited for (up to 4 ms), not the queue:
+    // the GPU is usually done with it or nearly. A copy two frames old let
+    // the fog cover Mario again in some runs (m_late6).
+    let newest = LATE.lock().unwrap().0.iter().filter(|c| c.addr == addr).map(|c| c.value).max();
+    if let Some(v) = newest
+        && !crate::env_flag!("SWRC_SMO_FOG_NOWAIT")
+    {
+        let (sems, values) = ([t.semaphore], [v]);
+        let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values);
+        let _ = unsafe { t.device.wait_semaphores(&info, 4_000_000) };
+    }
+    let done = unsafe { t.device.get_semaphore_counter_value(t.semaphore) }.map_err(|e| format!("{e}"))?;
+    let mut g = LATE.lock().unwrap();
+    let (copies, free) = &mut *g;
+    let mut newest: Option<LateCopy> = None;
+    let mut i = 0;
+    while i < copies.len() {
+        if copies[i].addr == addr && copies[i].value <= done {
+            let c = copies.swap_remove(i);
+            match newest.take() {
+                Some(n) if n.value > c.value => {
+                    free.push((c.size, c.staging));
+                    newest = Some(n);
+                }
+                Some(n) => {
+                    free.push((n.size, n.staging));
+                    newest = Some(c);
+                }
+                None => newest = Some(c),
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let Some(l) = newest else { return Ok(()) };
+    LATE_LANDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    LATE_AGE.fetch_add(crate::input::presented().saturating_sub(l.frame), std::sync::atomic::Ordering::Relaxed);
+    let rows = unsafe { std::slice::from_raw_parts(l.staging.ptr, l.size as usize) };
+    let r = mem
+        .read_vec(l.surface.addr, l.surface.guest_size(l.bpp) as usize)
+        .map_err(|e| format!("0x{e:x}"))
+        .and_then(|mut guest| {
+            l.surface.pack(l.bpp, rows, &mut guest);
+            mem.write(l.surface.addr, &guest).map_err(|e| format!("writing texture at 0x{:x}: 0x{e:x}", l.surface.addr))
+        });
+    free.push((l.size, l.staging));
+    r
+}
+
 /// A colour or depth-stencil clear value.
 #[derive(Clone, Copy)]
 pub enum Clear {
@@ -277,9 +373,14 @@ pub struct Backend {
     pub(crate) descriptor_scratch: super::draw::DescriptorScratch,
     /// Draws recorded since the last submission (see draw()).
     pub chunk_draws: u32,
+    /// The frame (presents so far) and the draw-count submissions made in
+    /// it, for the larger later pieces on Linux (see draw()).
+    pub chunk_frame: (u64, u32),
     /// SWRC_GPUPROF: GPU time per render pass, and the draw count when the
     /// current pass began.
     gpuprof: Option<super::gpuprof::GpuProf>,
+    /// Occlusion tests read back for render conditions (enable_occlusion).
+    occlusion: Option<super::occlusion::Occlusion>,
     pass_draws: u32,
     /// Readback buffers for reuse, by size.
     readbacks: Vec<(u64, Staging)>,
@@ -332,6 +433,23 @@ pub struct Backend {
     pub res: super::draw::Resources,
     /// Guest page writes are tracked (MEM_WRITE_WATCH).
     write_tracking: bool,
+    /// The second GPU thread, which records the render passes (see
+    /// vk::record). None: everything is recorded here, into `cbs`.
+    pub(crate) rec: Option<super::record::Recorder>,
+    /// Written-page checks before CPU texture comparisons (Linux).
+    watch: TexWatch,
+    /// With `rec`: the descriptors of the draw being resolved.
+    pub(crate) rec_descriptors: Option<super::draw::RecDescriptors>,
+    /// With `rec`: this submission's command buffers in order. Some: one
+    /// recorded here (the commands between two passes); None: a pass, in
+    /// the recording thread's next command buffer.
+    segs: Vec<Option<vk::CommandBuffer>>,
+    /// The command buffer being recorded here, if one is open.
+    seg: Option<vk::CommandBuffer>,
+    /// Each slot's command buffers after `cbs[slot]`, and how many this
+    /// submission has taken (counting `cbs[slot]`).
+    extra: [Vec<vk::CommandBuffer>; SLOTS],
+    segs_used: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -356,6 +474,140 @@ pub struct Stats {
     /// Render passes begun and full barriers recorded.
     pub passes: u64,
     pub barriers: u64,
+    /// CPU-texture change checks (no write tracking): checks, bytes
+    /// hashed, the checks of textures seen changing before, and changes.
+    pub tex_checks: u64,
+    pub tex_check_bytes: u64,
+    pub tex_checks_dynamic: u64,
+    pub tex_changes: u64,
+    /// Texture checks skipped because no page of the slice was written.
+    pub tex_unwritten: u64,
+}
+
+/// A texture slice's written-page state when it was last hashed: the
+/// `TexWatch` count, `memory::DECOMMITS` and the submission count then.
+#[derive(Clone, Copy, Default)]
+pub struct Watched {
+    count: u64,
+    decommits: u64,
+    submit: u64,
+}
+
+/// Linux without full write tracking: a CPU texture's periodic content
+/// check first asks the kernel whether any page of what it would hash was
+/// written (GuestMemory::texture_pages_written, which watches only the
+/// pages asked about), and skips the hash when none was. Pages written are
+/// remembered here by number (slots shared modulo the table: a shared slot
+/// only costs a needless hash), so a scan for one texture doesn't lose a
+/// write for a neighbour sharing a page. Writes the kernel can't see make
+/// the hash run as before: GPU writes into guest memory (until their
+/// submission has surely completed) and decommitted (zeroed) memory.
+/// SWRC_NO_TEXTURE_WATCH=1: off (hash every time, as before).
+pub struct TexWatch {
+    count: u64,
+    /// memory::DECOMMITS read before the last scan.
+    decommits: u64,
+    /// The count when each page was last seen written.
+    cpu: Box<[u64]>,
+    /// Guest ranges the GPU writes (storage buffers, copies into guest
+    /// memory) and the last submission that wrote each, kept for
+    /// `GPU_HORIZON` submissions.
+    gpu: std::collections::HashMap<(u64, u64), u64>,
+}
+
+/// Submissions a GPU write is remembered for: a slice last hashed longer
+/// ago than this is hashed again rather than trusted.
+const GPU_HORIZON: u64 = 1024;
+
+const WATCH_SLOTS: usize = 1 << 16;
+
+/// Nanoseconds in written-page scans (debug).
+pub static WATCH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Why hashes were not skipped (debug): unknown, decommit, horizon, CPU write, GPU write.
+pub static WHY: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+impl TexWatch {
+    fn new() -> TexWatch {
+        TexWatch {
+            count: 1,
+            decommits: 0,
+            cpu: vec![0; WATCH_SLOTS].into_boxed_slice(),
+            gpu: std::collections::HashMap::new(),
+        }
+    }
+
+    fn pages(addr: u64, len: u64) -> impl Iterator<Item = usize> {
+        let page = crate::memory::PAGE;
+        let (first, last) = (addr / page, (addr + len.max(1) - 1) / page);
+        let n = (last - first + 1).min(WATCH_SLOTS as u64);
+        (first..first + n).map(|p| p as usize % WATCH_SLOTS)
+    }
+
+    /// The GPU writes [addr, addr + len) in submission `submit`.
+    fn gpu_wrote(&mut self, addr: u64, len: u64, submit: u64) {
+        if self.gpu.len() >= 4096 {
+            self.gpu.retain(|_, s| *s + GPU_HORIZON > submit);
+        }
+        self.gpu.insert((addr, len), submit);
+    }
+
+    /// Scans [addr, addr + len) for written pages, then: whether it is
+    /// surely unchanged since `w` (a slice's state at its last hash).
+    fn unwritten(&mut self, mem: &GuestMemory, addr: u64, len: u64, w: Option<Watched>, submit: u64) -> bool {
+        // Read first: a decommit after it shows at the next check.
+        self.decommits = crate::memory::DECOMMITS.load(std::sync::atomic::Ordering::Acquire);
+        let t = std::time::Instant::now();
+        let pages = mem.texture_pages_written(addr, len);
+        WATCH_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let Some(pages) = pages else {
+            return false;
+        };
+        self.count += 1;
+        for p in pages {
+            for i in Self::pages(p, 1) {
+                self.cpu[i] = self.count;
+            }
+        }
+        let r = &WHY;
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(w) = w.filter(|w| w.count != 0) else {
+            r[0].fetch_add(1, Relaxed);
+            return false;
+        };
+        if self.decommits != w.decommits {
+            r[1].fetch_add(1, Relaxed);
+            return false;
+        }
+        if submit.saturating_sub(w.submit) >= GPU_HORIZON / 2 {
+            r[2].fetch_add(1, Relaxed);
+            return false;
+        }
+        if !Self::pages(addr, len).all(|i| self.cpu[i] <= w.count) {
+            r[3].fetch_add(1, Relaxed);
+            return false;
+        }
+        // GPU writes: only once their submission completed before the hash
+        // (a slot is waited for before it is reused, SLOTS submissions on).
+        let end = addr + len;
+        let ok = self
+            .gpu
+            .iter()
+            .all(|(&(a, n), &s)| a + n <= addr || a >= end || s + SLOTS as u64 + 1 <= w.submit);
+        if !ok {
+            r[4].fetch_add(1, Relaxed);
+        }
+        ok
+    }
+
+    /// The state to keep for a slice hashed now (after `unwritten`).
+    fn now(&self, submit: u64) -> Watched {
+        Watched {
+            count: self.count,
+            decommits: self.decommits,
+            submit,
+        }
+    }
 }
 
 // The handles are plain values; all use happens under the owner's lock.
@@ -396,8 +648,21 @@ impl Backend {
             });
         let res = super::draw::Resources::new(&dev)?;
         let gpuprof = super::gpuprof::GpuProf::new(d, SLOTS, dev.limits.timestamp_period);
+        // The pass timings of SWRC_GPUPROF are taken in one command buffer.
+        let rec = if super::record::threaded() && gpuprof.is_none() {
+            match super::record::Recorder::new(&dev, SLOTS) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    eprintln!("[vk] one GPU thread ({e})");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(Backend {
             gpuprof,
+            occlusion: None,
             pass_draws: 0,
             write_tracking: false,
             res,
@@ -421,6 +686,7 @@ impl Backend {
             dyn_cache: Default::default(),
             descriptor_scratch: Default::default(),
             chunk_draws: 0,
+            chunk_frame: (0, 0),
             mirrors: Default::default(),
             gpu_written: Vec::new(),
             ranges: Default::default(),
@@ -440,6 +706,13 @@ impl Backend {
             sampled: Default::default(),
             rendering: false,
             stats: Stats::default(),
+            rec,
+            watch: TexWatch::new(),
+            rec_descriptors: None,
+            segs: Vec::new(),
+            seg: None,
+            extra: Default::default(),
+            segs_used: 0,
         })
     }
 
@@ -449,6 +722,9 @@ impl Backend {
 
     /// The command buffer, recording.
     pub fn cmd(&mut self) -> vk::CommandBuffer {
+        if self.rec.is_some() {
+            return self.cmd_between_passes();
+        }
         let cb = self.cbs[self.slot];
         if !self.recording {
             unsafe {
@@ -464,8 +740,63 @@ impl Backend {
             if let Some(p) = self.gpuprof.as_mut() {
                 p.begin(&self.dev.device, cb, self.slot);
             }
+            if let Some(o) = self.occlusion.as_mut() {
+                o.begin(&self.dev.device, cb, self.slot);
+            }
         }
         cb
+    }
+
+    /// With two GPU threads: the command buffer for commands outside a
+    /// render pass, opened if none is. A pass closes it (`close_segment`),
+    /// so what is recorded after the pass lands in a new one, after it.
+    fn cmd_between_passes(&mut self) -> vk::CommandBuffer {
+        if let Some(cb) = self.seg {
+            return cb;
+        }
+        if self.rendering {
+            // Nothing records here while a pass is open (its commands go
+            // to the other thread); a command recorded now would run after
+            // the pass instead of inside it.
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("[vk] a command was recorded outside its render pass (two GPU threads)"));
+        }
+        let s = self.slot;
+        let cb = if self.segs_used == 0 {
+            self.cbs[s]
+        } else {
+            if self.extra[s].len() < self.segs_used {
+                let cb = unsafe {
+                    self.d()
+                        .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1))
+                }
+                .expect("vkAllocateCommandBuffers");
+                self.extra[s].push(cb[0]);
+            }
+            self.extra[s][self.segs_used - 1]
+        };
+        self.segs_used += 1;
+        unsafe {
+            self.d()
+                .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
+                .expect("vkResetCommandBuffer");
+            self.d()
+                .begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                .expect("vkBeginCommandBuffer");
+        }
+        self.recording = true;
+        self.dyn_cache = Default::default();
+        self.seg = Some(cb);
+        self.segs.push(Some(cb));
+        cb
+    }
+
+    /// Ends the command buffer being recorded here (a pass or the
+    /// submission follows).
+    fn close_segment(&mut self) {
+        if let Some(cb) = self.seg.take() {
+            unsafe { self.d().end_command_buffer(cb).expect("vkEndCommandBuffer") };
+        }
     }
 
     /// A full memory barrier.
@@ -490,6 +821,8 @@ impl Backend {
         if !self.recording {
             return;
         }
+        self.copy_watched();
+        self.end_rendering();
         // Texture data the workers are still unpacking for this submission.
         crate::stats::span("submit: unpack wait", unpack_pool::wait);
         self.recording = false;
@@ -498,32 +831,54 @@ impl Backend {
         if let Some(p) = self.gpuprof.as_mut() {
             p.mark(&self.dev.device, self.cbs[s], s, "end".into());
         }
-        let d = &self.dev.device;
         let t_submit = crate::env_flag!("SWRC_SLOWFRAMES").then(std::time::Instant::now);
+        // Two GPU threads: the passes' command buffers, once the other
+        // thread has recorded them all, between the ones recorded here.
+        let mut list: Vec<vk::CommandBuffer> = Vec::new();
+        if self.rec.is_some() {
+            self.close_segment();
+            let passes = self.rec.as_mut().unwrap().sync();
+            let mut passes = passes.into_iter();
+            for seg in self.segs.drain(..) {
+                match seg {
+                    Some(cb) => list.push(cb),
+                    None => list.extend(passes.next()),
+                }
+            }
+            self.segs_used = 0;
+        }
+        let d = &self.dev.device;
         unsafe {
-            d.end_command_buffer(self.cbs[s]).expect("vkEndCommandBuffer");
+            if self.rec.is_none() {
+                d.end_command_buffer(self.cbs[s]).expect("vkEndCommandBuffer");
+                list.push(self.cbs[s]);
+            }
             if let Some(t) = t_submit {
                 crate::stats::span_add("submit: vkEndCommandBuffer", t.elapsed().as_nanos() as u64);
             }
-            let cbs = [self.cbs[s]];
+            let cbs = &list[..];
             match &self.timeline {
                 Some(t) => {
                     self.timeline_value += 1;
                     let values = [self.timeline_value];
                     let sems = [t.semaphore];
                     let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
-                    let info = vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&sems).push_next(&mut ts);
+                    let info = vk::SubmitInfo::default().command_buffers(cbs).signal_semaphores(&sems).push_next(&mut ts);
                     d.queue_submit(self.dev.queue, &[info], self.fences[s]).expect("vkQueueSubmit");
                     t.pending.lock().unwrap().push_back((self.timeline_value, self.tag));
                     t.cv.notify_all();
                 }
                 None => d
-                    .queue_submit(self.dev.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], self.fences[s])
+                    .queue_submit(self.dev.queue, &[vk::SubmitInfo::default().command_buffers(cbs)], self.fences[s])
                     .expect("vkQueueSubmit"),
             }
         }
         if let Some(t) = t_submit {
             crate::stats::span_add("submit: end + vkQueueSubmit (total)", t.elapsed().as_nanos() as u64);
+        }
+        if let Some(o) = self.occlusion.as_mut() {
+            o.submitted(s, self.timeline.as_ref().map(|_| self.timeline_value));
+            o.poll(&self.dev.device, self.timeline.as_ref().map(|t| t.semaphore));
         }
         self.in_flight[s] = true;
         self.tags[s] = self.tag;
@@ -549,6 +904,9 @@ impl Backend {
         }
         if let Some(p) = self.gpuprof.as_mut() {
             p.collect(d, s);
+        }
+        if let Some(o) = self.occlusion.as_mut() {
+            o.collect(d, s);
         }
         self.in_flight[s] = false;
         self.completed_tag = self.completed_tag.max(self.tags[s]);
@@ -655,18 +1013,52 @@ impl Backend {
                     if mem.is_mapped(s.addr, size as u64) {
                         // Mapped guest memory, read in place.
                         let bytes = unsafe { std::slice::from_raw_parts(mem.host_base().add(s.addr as usize), size) };
-                        if img.chunk_fps.is_empty() {
-                            let fp = super::target::fingerprint(bytes);
-                            changed = fp != img.fingerprint;
-                        } else if img.verify {
-                            // Reinitialised: every slice at once.
-                            changed = super::target::chunk_fingerprints(bytes) != img.chunk_fps;
-                        } else {
-                            // Large: one slice per check, in turn.
-                            let i = img.chunk_next % img.chunk_fps.len();
-                            img.chunk_next = i + 1;
-                            changed = super::target::chunk_fingerprint(bytes, i) != img.chunk_fps[i];
+                        self.stats.tex_checks += 1;
+                        self.stats.tex_checks_dynamic += img.dynamic as u64;
+                        let full = super::target::full_compare_bytes();
+                        // The slices hashed: one (whole, or the next slice in
+                        // turn) or, reinitialised, every one.
+                        let slices = img.chunk_fps.len().max(1);
+                        if img.watch.len() != slices {
+                            img.watch = vec![Watched::default(); slices];
                         }
+                        let (first, n) = if img.chunk_fps.is_empty() || img.verify {
+                            (0, slices)
+                        } else {
+                            (img.chunk_next % slices, 1)
+                        };
+                        let at = (first * full).min(size);
+                        let len = if n == slices { size - at } else { full.min(size - at) };
+                        let skip = !img.verify && self.watch.unwritten(mem, s.addr + at as u64, len as u64, Some(img.watch[first]), submit);
+                        if skip {
+                            // Unchanged up to now, as if hashed now.
+                            img.watch[first] = self.watch.now(submit);
+                            self.stats.tex_unwritten += 1;
+                            if !img.chunk_fps.is_empty() {
+                                img.chunk_next = first + 1;
+                            }
+                        } else {
+                            if img.verify {
+                                // (The scan above was skipped.)
+                                let _ = self.watch.unwritten(mem, s.addr, size as u64, None, submit);
+                            }
+                            self.stats.tex_check_bytes += len as u64;
+                            let w = self.watch.now(submit);
+                            img.watch[first..first + n].fill(w);
+                            if img.chunk_fps.is_empty() {
+                                let fp = super::target::fingerprint(bytes);
+                                changed = fp != img.fingerprint;
+                            } else if img.verify {
+                                // Reinitialised: every slice at once.
+                                changed = super::target::chunk_fingerprints(bytes) != img.chunk_fps;
+                            } else {
+                                // Large: one slice per check, in turn.
+                                let i = first;
+                                img.chunk_next = i + 1;
+                                changed = super::target::chunk_fingerprint(bytes, i) != img.chunk_fps[i];
+                            }
+                        }
+                        self.stats.tex_changes += changed as u64;
                         img.stable = if changed { 0 } else { img.stable.saturating_add(1) };
                         // A new texture in reinitialised memory is not one
                         // that keeps changing.
@@ -1028,6 +1420,7 @@ impl Backend {
         if let Some(img) = self.images.get_mut(&addr) {
             img.fingerprint = fp;
             img.chunk_fps = chunks;
+            img.watch.clear();
             img.checked = submit;
             img.verify = false;
         }
@@ -1039,6 +1432,18 @@ impl Backend {
                 swapped = bytes;
                 guest_owned = Some(());
                 &swapped
+            }
+            None => guest,
+        };
+        // A 3D texture with GOBs stacked in Z: put in slice order.
+        let sliced;
+        let guest: &[u8] = match (s.kind == super::target::Kind::Tex3D)
+            .then(|| crate::nvn::layout::slices_of_3d(s.addr, guest))
+            .flatten()
+        {
+            Some(bytes) => {
+                sliced = bytes;
+                &sliced
             }
             None => guest,
         };
@@ -1337,6 +1742,68 @@ impl Backend {
         Ok(())
     }
 
+    /// The watched images drawn to since their last copy (WATCHED), copied
+    /// toward host memory with this submission.
+    fn copy_watched(&mut self) {
+        let todo: Vec<u64> = {
+            let w = WATCHED.lock().unwrap();
+            if w.is_empty() {
+                return;
+            }
+            w.iter()
+                .copied()
+                .filter(|a| self.images.get(a).is_some_and(|i| i.dirty && !i.depth && !i.astc && i.scale == 1.0))
+                .collect()
+        };
+        if todo.is_empty() || self.timeline.is_none() {
+            return;
+        }
+        if let Some(t) = &self.timeline {
+            let _ = LATE_TIMELINE.set(t.clone());
+        }
+        self.barrier();
+        for addr in todo {
+            let (s, bpp) = {
+                let i = &self.images[&addr];
+                (i.surface, i.bpp)
+            };
+            let size = s.packed_size(bpp);
+            let reuse = {
+                let mut g = LATE.lock().unwrap();
+                // A reader that stopped reading: its old copies go.
+                if g.0.len() > 16 {
+                    let old: Vec<LateCopy> = g.0.drain(..8).collect();
+                    g.1.extend(old.into_iter().map(|c| (c.size, c.staging)));
+                }
+                let free = &mut g.1;
+                free.iter().position(|(n, _)| *n == size).map(|i| free.swap_remove(i).1)
+            };
+            let staging = match reuse {
+                Some(st) => st,
+                None => match self.staging(size, true) {
+                    Ok(st) => st,
+                    Err(_) => continue,
+                },
+            };
+            let cb = self.cmd();
+            let img = &self.images[&addr];
+            let region = [buffer_image_copy(img, s.width, s.height)];
+            unsafe { self.d().cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, staging.buffer, &region) };
+            // Drawn to again after this: dirty again, copied again.
+            self.images.get_mut(&addr).unwrap().dirty = false;
+            self.stats.downloads += 1;
+            LATE.lock().unwrap().0.push(LateCopy {
+                addr,
+                surface: s,
+                bpp,
+                size,
+                staging,
+                value: self.timeline_value + 1,
+                frame: crate::input::presented(),
+            });
+        }
+    }
+
     /// The image at `addr` as its bytes would be in guest memory (its
     /// layout), read from the GPU into host memory: guest memory is not
     /// touched (dumps; the memory may hold other data by now).
@@ -1515,6 +1982,7 @@ impl Backend {
         };
         self.end_rendering();
         self.barrier();
+        self.watch.gpu_wrote(addr, n as u64, self.stats.submits);
         let cb = self.cmd();
         unsafe { self.d().cmd_update_buffer(cb, buf, off, &data[..n]) };
         self.barrier();
@@ -1524,6 +1992,7 @@ impl Backend {
     /// The GPU writes guest range [addr, addr + size) (storage buffers,
     /// copies): geometry there is read from guest memory from now on.
     pub fn gpu_writes(&mut self, addr: u64, size: u64) {
+        self.watch.gpu_wrote(addr, size, self.stats.submits);
         let mut found = false;
         for m in self.mirrors.values_mut().flatten() {
             found |= Self::mark_direct(m, addr, size);
@@ -2031,6 +2500,48 @@ impl Backend {
         if let Some(s) = stencil.as_ref() {
             info = info.stencil_attachment(s);
         }
+        if self.rec.is_some() {
+            // Two GPU threads: the pass is recorded by the other, in a
+            // command buffer that follows the one recorded here so far.
+            // The occlusion queries' pool is reset here, before the
+            // submission's first pass (a reset may not be in a pass).
+            if self.occlusion.as_ref().is_some_and(|o| o.needs_reset) {
+                let cb = self.cmd_between_passes();
+                let slot = self.slot;
+                let d = self.dev.device.clone();
+                if let Some(o) = self.occlusion.as_mut() {
+                    o.begin(&d, cb, slot);
+                }
+            }
+            self.close_segment();
+            self.segs.push(None);
+            self.recording = true;
+            let slot = self.slot;
+            let rec = self.rec.as_mut().unwrap();
+            let v0 = rec.batch.views.len() as u32;
+            rec.batch.views.extend(views[..n].iter().map(|v| v.unwrap_or(vk::ImageView::null())));
+            let has_stencil = stencil.is_some();
+            rec.push(super::record::Cmd::Begin {
+                slot,
+                extent,
+                views: (v0, v0 + n as u32),
+                depth: views[n].unwrap_or(vk::ImageView::null()),
+                stencil: if has_stencil {
+                    views[n].unwrap_or(vk::ImageView::null())
+                } else {
+                    vk::ImageView::null()
+                },
+            });
+            self.stats.passes += 1;
+            self.rendering = true;
+            for a in self.colors.clone().into_iter().flatten().chain(self.depth) {
+                if let Some(img) = self.images.get_mut(&a) {
+                    img.dirty = true;
+                    img.rendered = true;
+                }
+            }
+            return Some(extent);
+        }
         let cb = self.cmd();
         if self.gpuprof.is_some() {
             let label = self.pass_label(extent);
@@ -2070,6 +2581,62 @@ impl Backend {
         }
     }
 
+    /// Turns on occlusion tests read back for render conditions (see
+    /// occlusion.rs).
+    pub fn enable_occlusion(&mut self) {
+        if self.occlusion.is_none() {
+            // Its first queries wait for a pool reset: the next submission's
+            // first command buffer (one GPU thread) or the next pass (two).
+            self.occlusion = super::occlusion::Occlusion::new(&self.dev.device, SLOTS);
+        }
+    }
+
+    /// The samples-passed counter was reset: the next draw is tested.
+    pub fn occlusion_reset(&mut self) {
+        if let Some(o) = self.occlusion.as_mut() {
+            o.reset();
+        }
+    }
+
+    /// The samples-passed counter was reported to `addr`.
+    pub fn occlusion_report(&mut self, addr: u64) {
+        let slot = self.slot;
+        if let Some(q) = self.occlusion.as_mut().and_then(|o| o.report(slot, addr)) {
+            self.record_query(q);
+        }
+    }
+
+    /// Records an occlusion query command in the open pass, on whichever
+    /// thread records it.
+    fn record_query(&mut self, q: super::occlusion::QueryCmd) {
+        match self.rec.as_mut() {
+            Some(rec) => rec.push(super::record::Cmd::Query(q)),
+            None => q.record(&self.dev.device, self.cbs[self.slot]),
+        }
+    }
+
+    /// Before a draw in a render pass (the armed test begins).
+    pub fn occlusion_before_draw(&mut self) {
+        let slot = self.slot;
+        if self.rendering
+            && let Some(q) = self.occlusion.as_mut().and_then(|o| o.before_draw(slot))
+        {
+            self.record_query(q);
+        }
+    }
+
+    /// Whether the last test reported to `addr` passed no samples.
+    pub fn occlusion_hidden(&mut self, addr: u64) -> bool {
+        let sem = self.timeline.as_ref().map(|t| t.semaphore);
+        self.occlusion.as_mut().is_some_and(|o| o.hidden(&self.dev.device, sem, addr))
+    }
+
+    /// (conditions tested, skipped, skipped yet visible) since the last call.
+    pub fn occlusion_stats(&mut self) -> Option<(u64, u64, u64)> {
+        let o = self.occlusion.as_mut()?;
+        Some((std::mem::take(&mut o.tested), std::mem::take(&mut o.skipped), std::mem::take(&mut o.missed)))
+    }
+
     /// Ends the render pass and makes everything rendered visible (for
     /// copies, readbacks and other transfers).
     pub fn end_rendering(&mut self) {
@@ -2083,7 +2650,14 @@ impl Backend {
     /// until something uses them (`sync_images`).
     fn end_pass(&mut self) {
         if self.rendering {
-            unsafe { self.dev.device.cmd_end_rendering(self.cbs[self.slot]) };
+            let slot = self.slot;
+            if let Some(q) = self.occlusion.as_mut().and_then(|o| o.end_pass(slot)) {
+                self.record_query(q);
+            }
+            match self.rec.as_mut() {
+                Some(rec) => rec.push(super::record::Cmd::End),
+                None => unsafe { self.dev.device.cmd_end_rendering(self.cbs[self.slot]) },
+            }
             self.rendering = false;
             if self.gpuprof.is_some() {
                 let draws = self.chunk_draws.saturating_sub(self.pass_draws);
@@ -2155,7 +2729,10 @@ impl Backend {
             base_array_layer: 0,
             layer_count: 1,
         }];
-        unsafe { self.d().cmd_clear_attachments(self.cbs[self.slot], &[att], &rects) };
+        match self.rec.as_mut() {
+            Some(rec) => rec.push(super::record::Cmd::Clear(att, rects[0])),
+            None => unsafe { self.d().cmd_clear_attachments(self.cbs[self.slot], &[att], &rects) },
+        }
         self.stats.clears += 1;
     }
 
@@ -2281,8 +2858,13 @@ fn buffer_image_copy(img: &Image, w: u32, h: u32) -> vk::BufferImageCopy {
 impl Drop for Backend {
     fn drop(&mut self) {
         self.wait_idle();
+        // Stops the recording thread (its command pool goes with it).
+        self.rec = None;
         if let Some(mut p) = self.gpuprof.take() {
             p.destroy(&self.dev.device);
+        }
+        if let Some(mut o) = self.occlusion.take() {
+            o.destroy(&self.dev.device);
         }
         if let Some(Ok(f)) = self.fsr.take() {
             f.destroy(&self.dev.device);

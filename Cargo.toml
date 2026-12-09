@@ -15,6 +15,7 @@ serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 rfd = "0.15"
+ruzstd = "0.9"
 xts-mode = "0.5"
 
 
