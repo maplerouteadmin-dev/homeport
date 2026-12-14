@@ -338,9 +338,15 @@ pub fn set_keyboard_text(text: &str) {
     *KEYBOARD_TEXT.lock().unwrap() = Some(text.to_string());
 }
 
-/// What the software keyboard answers.
+/// What the software keyboard answers (scripted runs can set it with
+/// `SWRC_KEYBOARD_TEXT`, e.g. an arena ID to type).
 pub fn keyboard_text() -> String {
-    KEYBOARD_TEXT.lock().unwrap().clone().unwrap_or_else(|| DEFAULT_KEYBOARD_TEXT.to_string())
+    KEYBOARD_TEXT
+        .lock()
+        .unwrap()
+        .clone()
+        .or_else(|| crate::envs::var("SWRC_KEYBOARD_TEXT").map(str::to_string))
+        .unwrap_or_else(|| DEFAULT_KEYBOARD_TEXT.to_string())
 }
 
 /// Storages the game created recently, so the keyboard can read its
@@ -574,6 +580,13 @@ impl Service for LibraryApplet {
             // state-changed event meanwhile); the others finish at once.
             10 => {
                 self.started = true;
+                // The error viewer (0xE): log what it was asked to show.
+                if self.id == 0xE
+                    && let Some(d) = RECENT_STORAGES.lock().unwrap_or_else(|e| e.into_inner()).back()
+                {
+                    let d = d.lock().unwrap_or_else(|e| e.into_inner());
+                    ctx.log.push(format!("[swrc] applet: error viewer asked to show {:02x?}", &d[..d.len().min(0x30)]));
+                }
                 if self.id == APPLET_SWKBD
                     && let Some(config) = keyboard_config()
                 {

@@ -165,15 +165,48 @@ SWRC_STX(8, uint8_t)
 SWRC_STX(16, uint16_t)
 SWRC_STX(32, uint32_t)
 SWRC_STX(64, uint64_t)
-/* 128-bit pair: not atomic against other host threads (TODO: CAS128). */
+/* 128-bit pair (STXP of two X registers): a 16-byte host compare-and-swap.
+ * Done as two plain stores, two threads could both take a lock made of a
+ * pair (Pokemon Scarlet/Violet's start-up job queue: both went on, then
+ * the main thread waited for ever). The guest needs the pair 16-byte
+ * aligned; a misaligned one keeps the old, non-atomic path. */
+#if defined(SWRC_MSVC)
+SWRC_INLINE int swrc_cas128(uint8_t *p, uint64_t e0, uint64_t e1, uint64_t v0, uint64_t v1) {
+    __int64 cmp[2] = {(__int64)e0, (__int64)e1};
+    return _InterlockedCompareExchange128((volatile __int64 *)p, (__int64)v1, (__int64)v0, cmp) != 0;
+}
+#elif defined(__x86_64__)
+/* cmpxchg16b by hand: clang-cl without -mcx16 makes the builtins a call to
+ * a libatomic function Windows does not have. */
+SWRC_INLINE int swrc_cas128(uint8_t *p, uint64_t e0, uint64_t e1, uint64_t v0, uint64_t v1) {
+    unsigned char ok;
+    __asm__ __volatile__("lock cmpxchg16b %1\n\tsete %0"
+                         : "=q"(ok), "+m"(*(volatile uint64_t(*)[2])p), "+a"(e0), "+d"(e1)
+                         : "b"(v0), "c"(v1)
+                         : "memory", "cc");
+    return ok;
+}
+#else
+SWRC_INLINE int swrc_cas128(uint8_t *p, uint64_t e0, uint64_t e1, uint64_t v0, uint64_t v1) {
+    unsigned __int128 e = ((unsigned __int128)e1 << 64) | e0, v = ((unsigned __int128)v1 << 64) | v0;
+    return __atomic_compare_exchange_n((unsigned __int128 *)p, &e, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+#endif
 SWRC_INLINE uint32_t swrc_stxp64(SwrcCpu *c, uint8_t *m, uint64_t a, uint64_t v0, uint64_t v1) {
-    int ok = c->excl_valid && c->excl_addr == a && swrc_ld64(m, a) == c->excl_val &&
-             swrc_ld64(m, a + 8) == c->excl_val2;
+    int ok;
+    if (!c->excl_valid || c->excl_addr != a) {
+        ok = 0;
+    } else if (((uintptr_t)(m + a) & 15) == 0) {
+        ok = swrc_cas128(m + a, c->excl_val, c->excl_val2, v0, v1);
+    } else {
+        ok = swrc_ld64(m, a) == c->excl_val && swrc_ld64(m, a + 8) == c->excl_val2;
+        if (ok) {
+            swrc_st64(m, a, v0);
+            swrc_st64(m, a + 8, v1);
+        }
+    }
     c->excl_valid = 0;
-    if (!ok) return 1u;
-    swrc_st64(m, a, v0);
-    swrc_st64(m, a + 8, v1);
-    return 0u;
+    return ok ? 0u : 1u;
 }
 
 /* ---- Flags ---- */
@@ -925,7 +958,7 @@ SWRC_INLINE void swrc_vext(SwrcCpu *c, int d, int n, int mm, int pos, int q) {
     c->q[d] = r;
 }
 /* op: 0 CMEQ#0 1 CMGE#0 2 CMGT#0 3 CMLE#0 4 CMLT#0 5 NOT 6 NEG 7 ABS 8 CNT
- *     9 SQABS 10 SQNEG 11 SADDLP 12 UADDLP 13 SADALP 14 UADALP;
+ *     9 SQABS 10 SQNEG 11 SADDLP 12 UADDLP 13 SADALP 14 UADALP 15 CLS 16 CLZ;
  * op + 32: scalar form (lane 0 only, the rest cleared). */
 SWRC_INLINE void swrc_vmisc(SwrcCpu *c, int d, int n, int op, int size, int q) {
     SwrcVReg r;
@@ -961,6 +994,13 @@ SWRC_INLINE void swrc_vmisc(SwrcCpu *c, int d, int n, int op, int size, int q) {
         case 7: v = sa < 0 ? (uint64_t)0 - a : a; break;
         case 9: v = sa == -smax - 1 ? (uint64_t)smax : sa < 0 ? (uint64_t)0 - a : a; break; /* SQABS */
         case 10: v = sa == -smax - 1 ? (uint64_t)smax : (uint64_t)0 - a; break; /* SQNEG */
+        case 15: case 16: { /* CLS: leading bits equal to the sign, not counting it; CLZ: leading zeros */
+            uint64_t t = op == 15 ? ((sa < 0 ? ~a : a) & mask) : a;
+            int k = bits;
+            while (t) { t >>= 1; k--; }
+            v = (uint64_t)(op == 15 ? k - 1 : k);
+            break;
+        }
         default: { uint64_t t = a; v = 0; while (t) { v += t & 1; t >>= 1; } break; }
         }
         swrc_lane_set(&r, size, i, v & mask);
@@ -1077,7 +1117,14 @@ SWRC_INLINE void swrc_velem(SwrcCpu *c, int d, int n, int m, int idx, int op, in
  * op: 0 SCVTF 1 UCVTF 2 FCVTZS 3 FCVTZU 4 FRECPE 5 FRSQRTE 6 FSQRT
  *     7 FCMGT #0 8 FCMGE #0 9 FCMEQ #0 10 FCMLE #0 11 FCMLT #0
  *     12 FRINTN 13 FRINTM 14 FRINTP 15 FRINTZ 16 FRINTA 17 FRINTX 18 FRINTI
+ *     19 FCVTNS 20 FCVTNU 21 FCVTMS 22 FCVTMU 23 FCVTPS 24 FCVTPU 25 FCVTAS 26 FCVTAU
  * The estimates are computed exactly; programs refine them with FRECPS/FRSQRTS. */
+/* swrc_vfmisc's FCVT{N,M,P,A}{S,U} ops (19-26) -> swrc_round_mode's mode:
+ * nearest even, towards minus, towards plus, nearest away from zero. */
+SWRC_INLINE int swrc_fcvt_vmode(int op) {
+    static const int m[4] = {0, 2, 1, 4};
+    return m[(op - 19) >> 1];
+}
 SWRC_INLINE void swrc_vfmisc(SwrcCpu *c, int d, int n, int op, int sz, int lanes) {
     SwrcVReg r, a = c->q[n];
     memset(&r, 0, sizeof r);
@@ -1094,6 +1141,8 @@ SWRC_INLINE void swrc_vfmisc(SwrcCpu *c, int d, int n, int op, int sz, int lanes
             case 5: r.df[i] = swrc_frsqrte_d(x); break;
             case 6: r.df[i] = swrc_dn1_d(sqrt(x), x); break;
             case 12: case 13: case 14: case 15: case 16: case 17: case 18: r.df[i] = swrc_frint_d(x, op - 12); break;
+            case 19: case 21: case 23: case 25: r.d[i] = swrc_fcvt_i64(x, swrc_fcvt_vmode(op)); break;
+            case 20: case 22: case 24: case 26: r.d[i] = swrc_fcvt_u64(x, swrc_fcvt_vmode(op)); break;
             default: {
                 int res = op == 7 ? x > 0 : op == 8 ? x >= 0 : op == 9 ? x == 0 : op == 10 ? x <= 0 : x < 0;
                 r.d[i] = res ? ~0ull : 0;
@@ -1111,6 +1160,8 @@ SWRC_INLINE void swrc_vfmisc(SwrcCpu *c, int d, int n, int op, int sz, int lanes
             case 5: r.f[i] = swrc_frsqrte_s(x); break;
             case 6: r.f[i] = swrc_dn1_s(sqrtf(x), x); break;
             case 12: case 13: case 14: case 15: case 16: case 17: case 18: r.f[i] = swrc_frint_s(x, op - 12); break;
+            case 19: case 21: case 23: case 25: r.s[i] = swrc_fcvt_i32(x, swrc_fcvt_vmode(op)); break;
+            case 20: case 22: case 24: case 26: r.s[i] = swrc_fcvt_u32(x, swrc_fcvt_vmode(op)); break;
             default: {
                 int res = op == 7 ? x > 0 : op == 8 ? x >= 0 : op == 9 ? x == 0 : op == 10 ? x <= 0 : x < 0;
                 r.s[i] = res ? ~0u : 0;

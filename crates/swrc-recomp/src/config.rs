@@ -9,6 +9,8 @@
 //! hle_try = ["name"]           # the runtime is asked first; the body stays
 //!                              # (see HLE_TRY_DEFAULT)
 //! pointer_scan = true          # seed functions from code pointers in data
+//! inline = [[0x8002000, 0x8003000]] # code only entered through its own
+//!                              # function's branches: no weak starts there
 //!
 //! [[jump_tables]]
 //! branch = 0x8002000           # address of the `br` instruction
@@ -31,6 +33,13 @@ pub struct Config {
     pub hle_try: Vec<String>,
     pub pointer_scan: Option<bool>,
     pub jump_tables: Vec<JumpTable>,
+    /// Address ranges `[start, end)` of code entered only through the
+    /// branches of the function holding it (an interpreter's computed-goto
+    /// handlers). Code pointers in data or formed by `adr` that land there
+    /// (the handler table, compact switch bases) don't start functions of
+    /// their own: each such start was a whole copy of the interpreter.
+    /// Strong starts (symbols, `bl` targets, `functions`) still do.
+    pub inline: Vec<[u64; 2]>,
     /// Approximate number of instructions per generated .c file.
     pub file_insn_budget: Option<usize>,
     /// Where the generated C goes, when it is written as it is generated
@@ -65,5 +74,7 @@ mod tests {
         assert_eq!(c.functions, vec![0x10010]);
         assert_eq!(c.jump_tables[0].targets, vec![0x10030]);
         assert!(Config::parse("bogus = 1").is_err());
+        let c = Config::parse("inline = [[0x100, 0x200]]\n").unwrap();
+        assert_eq!(c.inline, vec![[0x100, 0x200]]);
     }
 }

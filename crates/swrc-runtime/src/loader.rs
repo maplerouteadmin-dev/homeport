@@ -176,7 +176,8 @@ fn setup_process(k: &mut Kernel, info: &ModuleInfo, image: &[u8], layout: &Layou
         k.program_id = n.program_id;
         k.system_resource_size = n.system_resource_size as u64;
         if n.system_resource_size > 0 {
-            k.alias = (layout::VAMM_ALIAS_BASE, layout::VAMM_ALIAS_SIZE);
+            k.alias = (layout::VAMM_ALIAS_BASE, crate::quirks::vamm_alias_size(n.program_id));
+        k.total_memory = crate::quirks::total_memory(n.program_id);
         }
     }
     crate::quirks::apply(k, layout);

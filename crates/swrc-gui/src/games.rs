@@ -676,7 +676,7 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     args.extend(["--log".into(), folder.join("last_run.log").into()]);
     let started = std::time::Instant::now();
     let mut cmd = Command::new(crate::cli_path()?);
-    cmd.args(args).current_dir(&folder);
+    cmd.args(args).current_dir(&folder).envs(crate::online::game_env());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

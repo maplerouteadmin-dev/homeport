@@ -1,0 +1,9 @@
+homeport/vpx_subpixel_8t_stubs_ssse3.c
+vp9/common/x86/vp9_idct_intrin_sse2.c
+vpx_dsp/x86/inv_txfm_avx2.c
+vpx_dsp/x86/inv_txfm_sse2.c
+vpx_dsp/x86/inv_txfm_ssse3.c
+vpx_dsp/x86/loopfilter_avx2.c
+vpx_dsp/x86/loopfilter_sse2.c
+vpx_dsp/x86/vpx_subpixel_8t_intrin_avx2.c
+vpx_dsp/x86/vpx_subpixel_8t_intrin_ssse3.c

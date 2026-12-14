@@ -93,7 +93,8 @@ impl Bsd {
         match req.cmd {
             // Socket / SocketExempt(domain, type, protocol)
             2 | 3 => {
-                if net.lan().is_none() {
+                // Sockets work during local play, and online.
+                if net.lan().is_none() && !super::sdk::online() {
                     return ret(Err(errno::ENETDOWN));
                 }
                 ret(s.socket(req.arg_u32(0), req.arg_u32(4), req.arg_u32(8)))

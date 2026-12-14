@@ -20,9 +20,9 @@ New-Item -ItemType Directory $out | Out-Null
 
 if ($Feed) { $env:HOMEPORT_UPDATE_FEED = $Feed }
 if ($Report) { $env:HOMEPORT_REPORT_URL = $Report }
-cargo build --release -p swrc-cli -p swrc-gui
+cargo build --release -p swrc-cli -p swrc-gui -p swrc-server
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
-Copy-Item target\release\swrc.exe, target\release\swrc-gui.exe $out
+Copy-Item target\release\swrc.exe, target\release\swrc-gui.exe, target\release\swrc-server.exe $out
 
 # The shader translator as one self-contained file beside swrc.exe (players
 # needn't install .NET).

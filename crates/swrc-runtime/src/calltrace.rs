@@ -32,6 +32,8 @@ fn write_out(file: &str, n: u64) {
 
 pub fn set_flag_ptr(p: *mut i32) {
     FLAG.store(p, Ordering::Relaxed);
+    crate::diff::start_now();
+    refresh_flag();
     // SWRC_CALLTRACE=0-N: from the start, before the first frame (start-up
     // crashes).
     if crate::envs::var("SWRC_CALLTRACE").is_some_and(|s| s.starts_with("0-")) {
@@ -80,6 +82,13 @@ pub fn refresh_flag() {
     if !p.is_null() {
         let on = ON.load(Ordering::Relaxed) || crate::sched::pending() || crate::diff::active();
         unsafe { std::ptr::write_volatile(p, on as i32) };
+    }
+}
+
+/// A marker line in the trace (SWRC_POLL's changes): `fffe addr old new`.
+pub fn mark(addr: u64, old: u64, new: u64) {
+    if ON.load(Ordering::Relaxed) {
+        LOG.lock().unwrap().push((0xFFFE, addr, old, new));
     }
 }
 
@@ -141,8 +150,27 @@ pub fn frame(n: u64) {
     }
 }
 
+/// SWRC_PEEK_AT=<hex function>:<len>: while tracing, each call of that
+/// function appends `len` bytes at its x0 and at its x1 to peekat.txt
+/// (debugging: what a compare function was given).
+fn peek_at() -> Option<(u64, u64)> {
+    static AT: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| {
+        let v = crate::envs::var("SWRC_PEEK_AT")?;
+        let (f, n) = v.split_once(':')?;
+        Some((u64::from_str_radix(f.trim_start_matches("0x"), 16).ok()?, n.parse().ok()?))
+    })
+}
+
 pub fn record(thread: u64, addr: u64, x0: u64, x1: u64) {
     if ON.load(Ordering::Relaxed) {
+        if let Some((f, n)) = peek_at()
+            && f == addr
+        {
+            let len = n.to_string();
+            crate::input::peek(Some(&format!("{x0:x}")), Some(&len), "peekat.txt");
+            crate::input::peek(Some(&format!("{x1:x}")), Some(&len), "peekat.txt");
+        }
         let mut l = LOG.lock().unwrap();
         if l.len() < 50_000_000 {
             l.push((thread, addr, x0, x1));

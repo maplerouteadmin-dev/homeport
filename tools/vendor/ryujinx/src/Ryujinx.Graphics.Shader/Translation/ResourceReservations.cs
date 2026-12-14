@@ -45,7 +45,9 @@ namespace Ryujinx.Graphics.Shader.Translation
             if (isTransformFeedbackEmulated)
             {
                 // Transform feedback emulation currently always uses 4 storage buffers.
-                _tfeBufferSbBaseBinding = ReservedStorageBuffers;
+                // swrc: every resource is in set 0, numbered by the accessor from 1 (the support buffer is 0); the
+                // accessor starts after these four.
+                _tfeBufferSbBaseBinding = 1;
                 ReservedStorageBuffers = TfeBuffersCount;
             }
 

@@ -35,6 +35,57 @@ fn import_written_wanted() -> bool {
     IMPORT_WRITTEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static LAYERED_TARGETS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Layered render targets: a 3D or array texture bound as a render target
+/// without a layer chosen renders every layer, a draw's gl_Layer picking
+/// the one it writes (Pokémon Scarlet/Violet draw their 32x32x32 colour
+/// grading table in one 32-instance draw). Off, a pass renders layer 0
+/// only and other layers' writes are lost. Per game for now (quirks.rs);
+/// SWRC_LAYERED=1 turns it on for any game, SWRC_NO_LAYERED=1 off.
+pub fn set_layered_targets(on: bool) {
+    LAYERED_TARGETS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn layered_targets() -> bool {
+    (LAYERED_TARGETS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_LAYERED")) && !crate::env_flag!("SWRC_NO_LAYERED")
+}
+
+static STORAGE_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Storage images: textures bound with nvnCommandBufferBindImage(s) are
+/// bound to the shaders that load, store and do atomics on them, and the
+/// colour images that can be (format permitting) are made with storage
+/// usage. Off, draws and dispatches using images are skipped (or their
+/// writes lost). Per game for now (quirks.rs): storage usage can cost
+/// colour compression on some GPUs. SWRC_STORAGE_IMAGES=1 turns it on for
+/// any game, SWRC_NO_STORAGE_IMAGES=1 off.
+pub fn set_storage_images(on: bool) {
+    STORAGE_IMAGES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn storage_images() -> bool {
+    (STORAGE_IMAGES.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_STORAGE_IMAGES")) && !crate::env_flag!("SWRC_NO_STORAGE_IMAGES")
+}
+
+static STENCIL_VIEWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stencil sampling: a depth/stencil texture whose view (or builder) asks
+/// for NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL is sampled through a
+/// stencil-aspect view (the stencil value in .x, as the console's texture
+/// unit gives it) instead of the depth. Pokémon Scarlet/Violet's deferred
+/// lighting reads a stencil bit per pixel to skip pixels; read from the
+/// depth's mantissa it cut the lighting into moiré bands. Per game for now
+/// (quirks.rs); SWRC_STENCIL_VIEWS=1 turns it on for any game,
+/// SWRC_NO_STENCIL_VIEWS=1 off.
+pub fn set_stencil_views(on: bool) {
+    STENCIL_VIEWS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn stencil_views() -> bool {
+    (STENCIL_VIEWS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_STENCIL_VIEWS")) && !crate::env_flag!("SWRC_NO_STENCIL_VIEWS")
+}
+
 /// A Vulkan device and its graphics queue.
 pub struct Device {
     pub entry: ash::Entry,

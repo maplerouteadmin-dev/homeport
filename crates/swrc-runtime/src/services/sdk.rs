@@ -51,6 +51,39 @@ pub fn error_code(result: u32) -> String {
     format!("2{:03}-{:04}", result & 0x1FF, (result >> 9) & 0x1FFF)
 }
 
+// ---------------------------------------------------------------- btm:u
+
+/// Bluetooth LE for applications (`btm:u`), with no device ever found:
+/// Pokémon Scarlet and Violet open it at start for the Poké Ball Plus and
+/// GO Plus +, and nn::btm aborts when GetCore hands back no IBtmUserCore,
+/// or when an Acquire*Event command says it failed (its bool is 0). Command
+/// numbers from libnx (btmu.c); the abort from PokeV-Recomp's history (MIT).
+struct Btm {
+    name: &'static str,
+}
+
+impl Service for Btm {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match (self.name, req.cmd) {
+            // GetCore -> IBtmUserCore
+            ("btm:u", 0) => Reply::ok().move_service(Box::new(Btm { name: "IBtmUserCore" })),
+            // AcquireBle{Scan,Connection,Pairing,ServiceDiscovery,MtuConfig}Event
+            // -> (bool success, event)
+            ("IBtmUserCore", 0 | 17 | 21 | 26 | 33) => {
+                let mut r = Reply::ok().u32(1);
+                r.copy.push(event());
+                r
+            }
+            // Scans start and stop, lists are empty, nothing is paired.
+            ("IBtmUserCore", _) => ok_zero(),
+            (n, c) => unknown(ctx, n, c),
+        }
+    }
+}
+
 // ---------------------------------------------------------------- lm
 
 pub struct Lm;
@@ -377,13 +410,87 @@ impl Service for Acc {
             // InitializeApplicationInfoV0 / InitializeApplicationInfo / ...Restricted
             100 | 140 | 160 => Reply::ok(),
             // GetBaasAccountManagerForApplication(uid)
-            101 => Reply::ok().move_service(Box::new(Acknowledge {
-                name: "acc IManagerForApplication",
-                events: &[],
-            })),
+            101 => Reply::ok().move_service(Box::new(NetworkAccount)),
             // StoreSaveDataThumbnail / ClearSaveDataThumbnail
             110 | 111 => Reply::ok(),
             c => unknown(ctx, self.name, c),
+        }
+    }
+}
+
+/// The network service account (BAAS) of the current user. Online play's
+/// bring-up: the account ID and ID token are placeholders until the
+/// Homeport server issues real ones.
+struct NetworkAccount;
+
+impl NetworkAccount {
+    /// A stable 64-bit account ID for the current user (FNV-1a of its uid).
+    fn account_id() -> u64 {
+        current_user().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+    }
+
+    /// The ID token handed to the game (a JWT in the console's format).
+    fn id_token() -> Vec<u8> {
+        format!("homeport.{:016x}.placeholder", Self::account_id()).into_bytes()
+    }
+}
+
+impl Service for NetworkAccount {
+    fn name(&self) -> &str {
+        "acc IManagerForApplication"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // CheckAvailability: the account may use the network.
+            0 => Reply::ok(),
+            // GetAccountId
+            1 => Reply::ok().u64(Self::account_id()),
+            // EnsureIdTokenCacheAsync -> IAsyncContext (done at once)
+            2 => Reply::ok().move_service(Box::new(AsyncDone)),
+            // LoadIdTokenCache(out buffer) -> size (4 on newer firmware)
+            3 | 4 => {
+                let token = Self::id_token();
+                match write_out(ctx, req, 0, &token) {
+                    Ok(n) => Reply::ok().u32(n as u32),
+                    Err(e) => Reply::err(e),
+                }
+            }
+            // GetNintendoAccountUserResourceCacheForApplication and the
+            // like: acknowledged with zeros.
+            _ => ok_zero(),
+        }
+    }
+}
+
+/// The current user's network account ID.
+pub fn network_account_id() -> u64 {
+    NetworkAccount::account_id()
+}
+
+/// An `IAsyncContext` whose work is already finished, successfully.
+struct AsyncDone;
+
+impl Service for AsyncDone {
+    fn name(&self) -> &str {
+        "acc IAsyncContext"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // GetSystemEvent: already signalled.
+            0 => {
+                let e = Arc::new(Event::default());
+                e.signal();
+                let mut r = Reply::ok();
+                r.copy.push(Object::Event(e));
+                r
+            }
+            // Cancel
+            1 => Reply::ok(),
+            // HasDone
+            2 => Reply::ok().u32(1),
+            // GetResult
+            3 => Reply::ok(),
+            c => unknown(ctx, "acc IAsyncContext", c),
         }
     }
 }
@@ -464,6 +571,32 @@ impl Service for NifmGeneral {
             }
             // CreateRequest(requirement preset) -> IRequest
             4 => Reply::ok().move_service(Box::new(NifmRequest::default())),
+            // Online (work in progress, SWRC_NIFM_ONLINE=1): connected by
+            // wire, with this machine's address.
+            // GetCurrentIpAddress
+            12 if online() => Reply::ok().u32(u32::from_ne_bytes(local_ipv4().octets())),
+            // GetCurrentNetworkProfile: a wired profile (all defaults).
+            5 if online() => {
+                let profile = [0u8; 0x117];
+                match write_out(ctx, req, 0, &profile) {
+                    Ok(_) => Reply::ok(),
+                    Err(e) => Reply::err(e),
+                }
+            }
+            // GetCurrentIpConfigInfo: automatic address and DNS.
+            15 if online() => {
+                let ip = local_ipv4().octets();
+                let mut d = vec![1u8];
+                d.extend_from_slice(&ip);
+                d.extend_from_slice(&[255, 255, 255, 0]);
+                d.extend_from_slice(&[ip[0], ip[1], ip[2], 1]);
+                d.push(1);
+                d.extend_from_slice(&[1, 1, 1, 1, 8, 8, 8, 8]);
+                Reply::ok().with_data(&d)
+            }
+            // GetInternetConnectionStatus: wired, full strength, connected.
+            18 if online() => Reply::ok().with_data(&[2, 3, 4, 0]),
+            20..=23 if online() => Reply::ok().u32(1),
             // GetCurrentNetworkProfile / GetCurrentIpAddress / GetCurrentIpConfigInfo / GetInternetConnectionStatus
             5 | 12 | 15 | 18 => Reply::err(NOT_CONNECTED),
             // IsWirelessCommunicationEnabled / IsEthernetCommunicationEnabled / IsAnyInternetRequestAccepted / IsAnyForegroundRequestAccepted
@@ -472,6 +605,43 @@ impl Service for NifmGeneral {
             _ => ok_zero(),
         }
     }
+}
+
+/// Online play's bring-up: the network reads as connected
+/// (`SWRC_NIFM_ONLINE=1`). Off by default: games see no network.
+pub fn online() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWRC_NIFM_ONLINE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// This machine's address on its network: the one its sockets use when one
+/// is set (`SWRC_LDN_IP` or the network settings file, so the addresses the
+/// game hands out are ones it can be reached on), else the route out (no
+/// packet sent).
+fn local_ipv4() -> std::net::Ipv4Addr {
+    static SET: std::sync::OnceLock<Option<std::net::Ipv4Addr>> = std::sync::OnceLock::new();
+    if let Some(ip) = *SET.get_or_init(|| crate::net::NetSettings::from_env().ip) {
+        return ip;
+    }
+    // Online play: the address towards the server (over a VPN such as
+    // Tailscale, that network's); else the default route's.
+    let towards = std::env::var("SWRC_ONLINE_SERVER")
+        .ok()
+        .and_then(|v| v.trim().parse::<std::net::Ipv4Addr>().ok())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .map(|ip| std::net::SocketAddr::from((ip, 9)))
+        .unwrap_or_else(|| "192.0.2.1:9".parse().unwrap());
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect(towards)?;
+            s.local_addr()
+        })
+        .ok()
+        .and_then(|a| match a.ip() {
+            std::net::IpAddr::V4(v4) => Some(v4),
+            _ => None,
+        })
+        .unwrap_or(std::net::Ipv4Addr::LOCALHOST)
 }
 
 /// A network request on a console with no usable network: it is never
@@ -489,9 +659,10 @@ impl Service for NifmRequest {
     }
     fn call(&mut self, _ctx: &mut Ctx, req: &Request) -> Reply {
         match req.cmd {
-            // GetRequestState -> Free (not accepted)
-            0 => Reply::ok().u32(1),
+            // GetRequestState: Accepted when online, else Free.
+            0 => Reply::ok().u32(if online() { 3 } else { 1 }),
             // GetResult
+            1 if online() => Reply::ok(),
             1 => Reply::err(NOT_CONNECTED),
             // GetSystemEventReadableHandles -> two events
             2 => {
@@ -670,10 +841,7 @@ impl Service for Friend {
     fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
         match req.cmd {
             // CreateFriendService
-            0 => Reply::ok().move_service(Box::new(Acknowledge {
-                name: "friend IFriendService",
-                events: &[0],
-            })),
+            0 => Reply::ok().move_service(Box::new(FriendService::default())),
             // CreateNotificationService(uid)
             1 => Reply::ok().move_service(Box::new(Acknowledge {
                 name: "friend INotificationService",
@@ -685,6 +853,49 @@ impl Service for Friend {
                 events: &[],
             })),
             c => unknown(ctx, self.name, c),
+        }
+    }
+}
+
+/// IFriendService: everything succeeds with zero output, except the play
+/// history key, which online sessions (Pia) trade between players before
+/// they record each other as "players you've met".
+#[derive(Default)]
+pub struct FriendService {
+    seen: std::collections::HashSet<u32>,
+}
+
+impl Service for FriendService {
+    fn name(&self) -> &str {
+        "friend IFriendService"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        if self.seen.insert(req.cmd) {
+            ctx.log.push(format!("[swrc] friend IFriendService: command {}", req.cmd));
+        }
+        match req.cmd {
+            // GetPlayHistoryRegistrationKey(bool local, uid) and the variant
+            // with a network account id -> 0x40-byte key: u8 type 1, u8 key
+            // index, padding, the account id, then bytes the console's
+            // friends service would sign (never checked by the game).
+            10700 | 10701 => {
+                let mut key = [0u8; 0x40];
+                key[0] = 1;
+                let user = current_user();
+                key[8..16].copy_from_slice(&user[..8]);
+                key[16..32].copy_from_slice(&user);
+                for (i, b) in key[32..].iter_mut().enumerate() {
+                    *b = user[i % 16] ^ (0x5a + i as u8);
+                }
+                let _ = write_out(ctx, req, 0, &key);
+                Reply::ok()
+            }
+            0 => {
+                let mut r = ok_zero();
+                r.copy.push(event());
+                r
+            }
+            _ => ok_zero(),
         }
     }
 }
@@ -845,8 +1056,30 @@ impl Service for Bcat {
             ("IDeliveryCacheFileService", 1..=3) => Reply::err(BCAT_NOT_FOUND),
             ("IDeliveryCacheDirectoryService", 1) => Reply::err(BCAT_NOT_FOUND),
             ("IDeliveryCacheDirectoryService", 2) => Reply::ok().u32(0),
-            // IBcatService: sync requests and the like are accepted (no network).
+            // RequestSyncDeliveryCache / ...WithDirectoryName ->
+            // IDeliveryCacheProgressService, finished at once with nothing new.
+            ("IBcatService", 10100 | 10101) => Reply::ok().move_service(Box::new(Bcat {
+                name: "IDeliveryCacheProgressService",
+            })),
+            // IBcatService: other requests are accepted (no network).
             ("IBcatService", _) => Reply::ok(),
+            // GetEvent: already signalled (the sync is done).
+            ("IDeliveryCacheProgressService", 0) => {
+                let e = Arc::new(Event::default());
+                e.signal();
+                let mut r = Reply::ok();
+                r.copy.push(Object::Event(e));
+                r
+            }
+            // GetImpl: status Done (9), result success, nothing downloaded.
+            ("IDeliveryCacheProgressService", 1) => {
+                let mut progress = [0u8; 0x200];
+                progress[0..4].copy_from_slice(&9u32.to_le_bytes());
+                match write_out(ctx, req, 0, &progress) {
+                    Ok(_) => Reply::ok(),
+                    Err(e) => Reply::err(e),
+                }
+            }
             (n, c) => unknown(ctx, n, c),
         }
     }
@@ -889,7 +1122,21 @@ pub fn register(r: &mut super::Registry, shared_fonts: Option<PathBuf>, dlc: Vec
     for name in ["nfp:user", "nfc:user"] {
         r.register(name, move || Box::new(NfpUser { name }));
     }
-    r.register("ssl", || Box::new(Ssl));
+    // "ssl:s" on newer firmware (SDK 20).
+    // Online play's name services (bring-up: only when online).
+    if online() {
+        for name in ["nsd:u", "nsd:a"] {
+            r.register(name, move || Box::new(super::online::Nsd { name }));
+        }
+        r.register("sfdnsres", || Box::new(super::online::Sfdnsres));
+        r.register("npns:u", || Box::new(super::online::Npns::new()));
+    }
+    for name in ["ssl", "ssl:s"] {
+        let net = r.system.net.clone();
+        r.register(name, move || Box::new(super::ssl::Ssl { name, net: net.clone() }));
+    }
+    r.register("btm:u", || Box::new(Btm { name: "btm:u" }));
+    r.register("bt", || Box::new(Acknowledge { name: "bt", events: &[9] }));
     for name in ["bsd:u", "bsd:s"] {
         let net = r.system.net.clone();
         r.register(name, move || {
@@ -974,31 +1221,9 @@ impl Service for NfpIUser {
 /// TLS (`ssl`, ISslService) on a console with no network. The setup calls
 /// `nn::ssl::Initialize` makes succeed; creating a context (the first step
 /// of any connection) fails, so callers give up on TLS.
-pub struct Ssl;
-
 /// ResultNoConnection (module 123 is ssl).
 pub const SSL_NO_CONNECTION: u32 = 123 | (208 << 9);
 
-impl Service for Ssl {
-    fn name(&self) -> &str {
-        "ssl"
-    }
-    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
-        match req.cmd {
-            // CreateContext(SslVersion, pid) -> ISslContext
-            0 => Reply::err(SSL_NO_CONNECTION),
-            // GetContextCount
-            1 => Reply::ok().u32(0),
-            // GetCertificates / GetCertificateBufSize: no certificate store
-            2 | 3 => Reply::err(SSL_NO_CONNECTION),
-            // SetInterfaceVersion(u32) / SetDebugOption / ClearTls12FallbackFlag
-            5 | 7 | 9 => Reply::ok(),
-            // FlushSessionCache -> number of entries flushed
-            6 => Reply::ok().u32(0),
-            c => unknown(ctx, "ssl", c),
-        }
-    }
-}
 
 #[cfg(test)]
 mod user_tests {

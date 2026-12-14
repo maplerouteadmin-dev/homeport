@@ -2007,7 +2007,13 @@ fn run_module(r: &Run) -> Result<i32> {
 /// Recompile settings a game needs (games/<title id>.recomp.toml), used
 /// when none are given: switches the analysis misses, library functions
 /// the runtime takes over.
-const BUILTIN_CONFIGS: &[(&str, &str)] = &[("01006a800016e000", include_str!("../../../games/01006a800016e000.recomp.toml"))];
+const BUILTIN_CONFIGS: &[(&str, &str)] = &[
+    ("01006a800016e000", include_str!("../../../games/01006a800016e000.recomp.toml")),
+    ("01008f6008c5e000", include_str!("../../../games/01008f6008c5e000.recomp.toml")),
+    // Scarlet 4.0.0's code is Violet 4.0.0's at the same addresses (one
+    // version flag and the build ID differ): Violet's settings.
+    ("0100a3d008c5c000", include_str!("../../../games/01008f6008c5e000.recomp.toml")),
+];
 
 /// The built-in settings for the game whose ExeFS is `input` (its title id
 /// from meta.json beside it, as `extract` writes it).

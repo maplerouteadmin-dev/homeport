@@ -1,0 +1,37 @@
+# Pokémon Violet: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 10 December 2026:
+# bring-up started; not in SUPPORTED.
+
+title_id = "01008F6008C5E000"
+name = "Pokémon Violet"
+# Versions on hand: the base game (1.0.0, a cartridge dump) and the update
+# 4.0.0 (v786432, main build ID 709BFD66115298640155FCC4979DBA151C7CC79A).
+# Prior work (PokeV-Recomp, KarPur, Tera-recomp) targets 4.0.0; nxnative 1.0.0.
+versions = ["1.0.0", "4.0.0"]
+tested_version = "4.0.0"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "Boot: the opening logos and the title screen"
+status = "open"
+
+[[checkpoint]]
+name = "New game: language, the player's look and name (keyboard applet)"
+status = "open"
+
+[[checkpoint]]
+name = "The opening: the academy introduction and the bedroom"
+status = "open"
+
+[[checkpoint]]
+name = "Walking outdoors, the main menu, a save and reloading it"
+status = "open"
+
+[[checkpoint]]
+name = "A battle"
+status = "open"
+
+[[checkpoint]]
+name = "Soak: two hours unattended"
+status = "open"

@@ -17,12 +17,52 @@ const LINKS_AWAKENING: u64 = 0x0100_6BB0_0C6F_0000;
 /// Super Mario Odyssey.
 pub const ODYSSEY: u64 = 0x0100_0000_0001_0000;
 pub const SMASH: u64 = 0x0100_6A80_0016_E000;
+/// Pokémon Scarlet and Violet.
+pub const SCARLET: u64 = 0x0100_A3D0_08C5_C000;
+pub const VIOLET: u64 = 0x0100_8F60_08C5_E000;
 
 /// Whether continuing a save presses A past the title by itself (input.rs,
 /// AUTO_CONTINUE_AT: frames measured on Shield's opening). Other games'
 /// openings differ, so it is off for them.
 pub fn auto_continue(program_id: u64) -> bool {
     matches!(program_id, SWORD | SHIELD)
+}
+
+/// The alias region's size for a process with a system resource size
+/// (VAMM). Scarlet and Violet's nninitStartup sets up a StandardAllocator
+/// over a 12 GB reservation (nn::os::AllocateAddressRegion, which the
+/// SDK aligns to 1 GB for regions that big) and aborts if it doesn't fit:
+/// the console's 64 GB alias region holds it, our 8 GB one didn't. They get
+/// 16 GB (32 to 48 GB, still inside the reservation); the application pool
+/// bounds what is committed (svcMapPhysicalMemory). Found by nxnative
+/// (github.com/seedds/nxnative, dm/games/0100A3D008C5C000; MIT), which
+/// caps the request instead.
+pub fn vamm_alias_size(program_id: u64) -> u64 {
+    if let Some(v) = crate::envs::var("SWRC_ALIAS_SIZE").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+        return v;
+    }
+    if matches!(program_id, SCARLET | VIOLET) {
+        0x4_0000_0000
+    } else {
+        crate::kernel::layout::VAMM_ALIAS_SIZE
+    }
+}
+
+/// The memory the process may use. Scarlet and Violet's start-up maps
+/// all it can get, frees most of it and keeps the rest as cached pages,
+/// which the SDK lets go of only when a map fails at the application
+/// pool's real limit (nxnative's `app_pool 0xCD500000` with
+/// `mem_map_limit on`, dm/games/0100A3D008C5C000; MIT).
+/// SWRC_TOTAL_MEMORY=<hex> overrides it, for testing.
+pub fn total_memory(program_id: u64) -> u64 {
+    if let Some(v) = crate::envs::var("SWRC_TOTAL_MEMORY").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+        return v;
+    }
+    if matches!(program_id, SCARLET | VIOLET) {
+        0xCD50_0000
+    } else {
+        crate::kernel::layout::TOTAL_MEMORY
+    }
 }
 
 /// Whether several people take turns on one console in this game (each a
@@ -82,6 +122,65 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // were lost: stages drawn black, or as huge flat shapes. The pools
         // the GPU writes are imported there (vk/mod.rs).
         crate::vk::set_import_written(true);
+    }
+    if matches!(k.program_id, SCARLET | VIOLET) {
+        // They pass GetNpadStyleSet's result straight to
+        // GetVibrationDeviceHandles, which aborts unless it is one style.
+        crate::input::single_style();
+        k.log_line("[quirks] Pokémon Scarlet/Violet: one npad style per controller".to_string());
+        // The player walks with the Handheld npad's stick only: docked, with
+        // it unplugged, menus took the controller but the player stood
+        // still (up alone moved a step).
+        crate::input::handheld_when_docked();
+        k.log_line("[quirks] Pokémon Scarlet/Violet: handheld controls connected when docked".to_string());
+        // Reversed depth: the second pass over a depth pre-pass (EQUAL,
+        // loosened) tests GREATER_OR_EQUAL; LESS_OR_EQUAL left characters
+        // and props see-through outdoors.
+        crate::nvn::follow_depth_direction();
+        k.log_line("[quirks] Pokémon Scarlet/Violet: depth-equal passes follow reversed depth".to_string());
+    }
+    if matches!(k.program_id, SCARLET | VIOLET) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
+        // They skin characters on the GPU with transform feedback: a
+        // vertex-only draw under rasterizer discard captures the skinned
+        // vertices into buffers the character draws then read. Captures are
+        // emulated: the vertex shader stores its outputs (vk/shader.rs).
+        // SWRC_SV_NO_FEEDBACK=1: not captured.
+        crate::vk::shader::set_feedback(true);
+        k.log_line("[quirks] Pokémon Scarlet/Violet: transform feedback captured (SWRC_SV_NO_FEEDBACK=1: off)".to_string());
+    }
+    if matches!(k.program_id, SCARLET | VIOLET) {
+        // Their characters (the player, Mom) were invisible on the Deck:
+        // where guest memory is copied (AMD on Linux), the storage buffers
+        // the GPU writes for them were copies and the writes were lost.
+        crate::vk::set_import_written(true);
+        k.log_line("[quirks] Pokémon Scarlet/Violet: pools the GPU writes imported where memory is copied".to_string());
+    }
+    if matches!(k.program_id, SCARLET | VIOLET) {
+        // Their colour grading table (32x32x32, a 3D texture bound whole)
+        // is one 32-instance draw whose vertex shader picks the slice with
+        // gl_Layer. Rendered as one layer, the table stayed empty and the
+        // tone-mapped world black (the HDR scene before it was right).
+        crate::vk::set_layered_targets(true);
+        k.log_line("[quirks] Pokémon Scarlet/Violet: layered render targets (SWRC_NO_LAYERED=1: off)".to_string());
+        // Their deferred lighting discards the pixels whose stencil has bit
+        // 6 set, read through a stencil view of the depth buffer. Read as
+        // depth, the bit came from the depth's mantissa: moiré stripes over
+        // every lit surface.
+        crate::vk::set_stencil_views(true);
+        // Their screen-space reflections clear an R32 image and fill it with
+        // imageAtomicMax from a pixel shader before resolving.
+        crate::vk::set_storage_images(true);
+        k.log_line("[quirks] Pokémon Scarlet/Violet: storage images (SWRC_NO_STORAGE_IMAGES=1: off)".to_string());
+        k.log_line("[quirks] Pokémon Scarlet/Violet: stencil texture views (SWRC_NO_STENCIL_VIEWS=1: off)".to_string());
+    }
+    if k.program_id == LINKS_AWAKENING {
+        // Some of its models are written by compute shaders into storage
+        // buffers that later draws read. Where guest memory is copied to
+        // the GPU (AMD on Linux: a Steam Deck), those writes were lost:
+        // BowWow drew only his chain. The pools the GPU writes are imported
+        // there, as for Smash (vk/mod.rs).
+        crate::vk::set_import_written(true);
+        k.log_line("[quirks] Link's Awakening: pools the GPU writes imported where memory is copied".to_string());
     }
     if k.program_id == ODYSSEY && !crate::env_flag!("SWRC_SMO_ASYNC") {
         // It renders its colour grading table (8x8x8, one draw into eight

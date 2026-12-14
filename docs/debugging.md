@@ -84,6 +84,12 @@ repeatable runs, and `--saves <copy>` so a test never touches a real save.
 | `SWRC_SCAN="what@frame"`, `SWRC_SCAN_KEEP` | Scan writable memory for a value at a frame; keep the candidates that hold it. |
 | `SWRC_DELTA_SCAN=N` (+ `SWRC_DELTA_MOVE=1`) | Snapshot at frame N, then list words that advance by a constant each frame: clocks (seconds) or, with DELTA_MOVE, positions moving at a steady speed. |
 | `SWRC_WATCH=addr[,len]` + `SWRC_WATCH_FRAME=N` (+ `SWRC_WATCH_READS=1`) | A data watchpoint from frame N: every writer (or reader) is logged with a guest backtrace (Windows). Both numbers are hex; `addr` may be `hid+off`, an offset into the hid shared memory (its address differs per run; `SWRC_HIDLOG=1` prints it). `SWRC_WATCH_GUEST=1` ignores the runtime's own accesses; `SWRC_WATCH_MAX=N` logs more than the first 64. |
+| `SWRC_WATCH_MAPPED=addr[,len]` | The same write watchpoint, armed as soon as svcMapPhysicalMemory first maps the address (start-up, before any frame: heap metadata a title corrupts early). Raise `SWRC_WATCH_MAX` for busy words. |
+| `SWRC_POLL=addr` | A host thread polls the guest u64 there (from when its page is first mapped) and logs every change; with `SWRC_CALLTRACE` the changes are marked in the trace (`fffe addr old new`), and with `SWRC_NVNCALLS` an NVN call that changed it is named. Catches what the page-protection watchpoint misses. |
+| `SWRC_DIFF_START=1` | With `SWRC_DIFF`: differential testing from the start instead of from a `DIFF` line (start-up crashes). |
+| `SWRC_PHYSLOG=1` | Every svcMapPhysicalMemory (address and size) and svcUnmapPhysicalMemory. |
+| `SWRC_ALIAS_SIZE=<hex>`, `SWRC_TOTAL_MEMORY=<hex>` | Override the VAMM alias region's size and the process's memory limit (quirks.rs per-game values). |
+| `SWRC_POLL_STOP=1` | With `SWRC_POLL`: on each change, suspends every guest thread and prints where each is (host function, guest backtrace, registers). The writer has usually moved on a little, but its call stack names it. |
 | `SWRC_CALLTRACE=<spec>` | Trace calls between recompiled functions for some frames into a file (`tools/calltrace_diff.py` compares two). |
 | `SWRC_MATHTEST=<spec>` | Run a math self-test at start (FP conformance). |
 
@@ -97,6 +103,8 @@ repeatable runs, and `--saves <copy>` so a test never touches a real save.
 | `SWRC_FLIP_Y=1`, `SWRC_FLIPFRONT=1` | Flip the frame or the front-face winding (upside-down or inside-out rendering). |
 | `SWRC_SCALE_ALL=1` | Render every render target at the resolution scale, as before only screen-like ones were (simulation grids, shadow maps and blur pyramids stay at the game's size now). |
 | `SWRC_NO_INVARIANT=1` | Leave vertex shaders' Position output without the Invariant decoration (as before it was added: tells whether geometry missing from a depth-EQUAL colour pass is an invariance problem). |
+| `SWRC_STORAGE_IMAGES=1`, `SWRC_NO_STORAGE_IMAGES=1` | Bind images (nvnCommandBufferBindImage(s)) to the shaders that store to them or do atomics on them, colour images being made with storage usage where their format allows (on for Scarlet/Violet), or not (such draws skipped, as before). `SWRC_BINDLOG=1` logs the image binds (and uniform buffer binds). |
+| `SWRC_STENCIL_VIEWS=1`, `SWRC_NO_STENCIL_VIEWS=1` | Sample a depth/stencil texture whose view asks for its stencil through a stencil view (on for Scarlet/Violet), or not (the depth, as before). |
 | `SWRC_DEPTH32=1` | Use 32-bit depth as AMD GPUs do (reproduce Steam Deck rendering on NVIDIA). |
 | `SWRC_NO_WRITE_WATCH=1`, `SWRC_NO_MIRROR=1`, `SWRC_WRITE_TRACKING=1`, `SWRC_FP_FULL=<bytes>` | Behave as Linux does (no page write tracking); read geometry in place; opt into Linux userfaultfd tracking; compare textures whole up to this size. |
 | `SWRC_GPU_THREADS=1` | One GPU thread: render passes recorded on the queue thread too (the second thread is vk/record.rs). |

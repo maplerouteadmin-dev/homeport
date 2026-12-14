@@ -120,11 +120,14 @@ void vp8_sixtap_predict8x8_c(unsigned char *src_ptr, int src_pixels_per_line, in
 
 void vp8_rtcd(void);
 
-#include "vpx_config.h"
-
 #ifdef RTCD_C
+#include "vpx_ports/x86.h"
 static void setup_rtcd_internal(void)
 {
+    int flags = x86_simd_caps();
+
+    (void)flags;
+
 }
 #endif
 

@@ -90,6 +90,8 @@ pub enum Cmd {
     Begin {
         slot: usize,
         extent: vk::Extent2D,
+        /// Layers rendered (layered targets bound whole: more than 1).
+        layers: u32,
         views: (u32, u32),
         depth: vk::ImageView,
         stencil: vk::ImageView,
@@ -324,6 +326,7 @@ impl Worker {
             Cmd::Begin {
                 slot,
                 extent,
+                layers,
                 views,
                 depth,
                 stencil,
@@ -366,7 +369,7 @@ impl Worker {
                         offset: vk::Offset2D::default(),
                         extent: *extent,
                     })
-                    .layer_count(1)
+                    .layer_count((*layers).max(1))
                     .color_attachments(&colors);
                 if let Some(d) = depth.as_ref() {
                     info = info.depth_attachment(d);

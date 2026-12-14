@@ -1,8 +1,8 @@
 # Local play over your network
 
-Status: experimental, off by default. Tested between two copies on one
-PC: Animal Crossing hosts and finds a network through it; a whole visit
-has not been played yet (see "Known" below).
+Status: on, always (as on a console). Animal Crossing 3.0.3: a whole
+visit played between a PC and a Steam Deck, either one hosting
+(December 2026; see "Known" below).
 
 On a Switch, "local play" (Animal Crossing's airport, Pokémon's Y-Comm,
 link trades and battles) uses `nn::ldn`: a wireless network the consoles
@@ -15,17 +15,19 @@ same protocol, so it plays with:
 
 on the same network. Nintendo's servers are never contacted.
 
-## Turning it on
+## Settings
 
-- `swrc run --local-play`, or in the settings file (`input.toml` in
-  `%APPDATA%\swrc` on Windows, `~/.config/swrc` elsewhere):
+Nothing to turn on: every game can use local play. Optional, in the
+settings file (`input.toml` in `%APPDATA%\swrc` on Windows,
+`~/.config/swrc` elsewhere):
 
-  ```toml
-  [network]
-  local_play = true
-  # address = "192.168.1.5"     # optional: this machine's address
-  # peers = ["192.168.1.20"]    # optional: a friend's address to search
-  ```
+```toml
+[network]
+# address = "192.168.1.5"     # optional: this machine's address
+# peers = ["192.168.1.20"]    # optional: a friend's address to search
+```
+
+`SWRC_LDN=0` turns it off (for tests).
 
 - Both sides need **the same game and the same update**. A Homeport game
   on another update is left out of the search (the log says which update

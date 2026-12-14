@@ -65,11 +65,14 @@ void vpx_yv12_copy_y_c(const struct yv12_buffer_config *src_ybc, struct yv12_buf
 
 void vpx_scale_rtcd(void);
 
-#include "vpx_config.h"
-
 #ifdef RTCD_C
+#include "vpx_ports/x86.h"
 static void setup_rtcd_internal(void)
 {
+    int flags = x86_simd_caps();
+
+    (void)flags;
+
 }
 #endif
 

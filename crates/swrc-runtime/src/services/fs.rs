@@ -122,8 +122,36 @@ impl FspSrv {
 
 /// IStorage over a host file (a program's RomFS image), read-only.
 struct Storage {
-    file: File,
+    file: std::sync::Arc<File>,
     size: u64,
+}
+
+/// Reads at or above this size run with the kernel lock released: a large
+/// read of the game's data (a cutscene's assets) held every other thread's
+/// system calls for its whole length, and the thread feeding the music was
+/// late with its next buffer (Scarlet/Violet's music cut out in busy
+/// scenes). On a Switch the file system is another process, so the game's
+/// other threads keep running while one reads.
+const UNLOCKED_READ: usize = 64 * 1024;
+
+/// Reads `buf.len()` bytes at `offset` without moving a shared position, so
+/// reads on several threads don't race.
+fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        let mut done = 0;
+        while done < buf.len() {
+            match std::os::windows::fs::FileExt::seek_read(file, &mut buf[done..], offset + done as u64)? {
+                0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                n => done += n,
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Service for Storage {
@@ -139,14 +167,23 @@ impl Service for Storage {
                     return Reply::err(crate::result::INVALID_POINTER);
                 };
                 let n = size.min(b.size).min(self.size.saturating_sub(offset)) as usize;
-                let mut data = vec![0u8; n];
-                if let Err(e) = self.file.seek(SeekFrom::Start(offset)).and_then(|_| self.file.read_exact(&mut data)) {
-                    return Reply::err(io_err(&e));
+                let addr = b.addr;
+                let read = move |file: &File| {
+                    let mut data = vec![0u8; n];
+                    read_exact_at(file, offset, &mut data).map(|()| data)
+                };
+                let done = move |ctx: &mut Ctx, r: std::io::Result<Vec<u8>>| match r {
+                    Ok(data) => match ctx.mem.write(addr, &data) {
+                        Ok(()) => Reply::ok(),
+                        Err(e) => Reply::err(e),
+                    },
+                    Err(e) => Reply::err(io_err(&e)),
+                };
+                if n < UNLOCKED_READ {
+                    return done(ctx, read(&self.file));
                 }
-                match ctx.mem.write(b.addr, &data) {
-                    Ok(()) => Reply::ok(),
-                    Err(e) => Reply::err(e),
-                }
+                let file = self.file.clone();
+                Reply::block(move |_exit| read(&file), move |ctx, r, _req| done(ctx, r))
             }
             // Write / SetSize: read-only
             1 | 3 => Reply::err(UNSUPPORTED),
@@ -200,7 +237,7 @@ impl Service for FspSrv {
                     return Reply::err(PATH_NOT_FOUND);
                 };
                 match File::open(path).and_then(|f| Ok((f.metadata()?.len(), f))) {
-                    Ok((size, file)) => Reply::ok().move_service(Box::new(Storage { file, size })),
+                    Ok((size, file)) => Reply::ok().move_service(Box::new(Storage { file: std::sync::Arc::new(file), size })),
                     Err(e) => {
                         ctx.log.push(format!("[swrc] fsp-srv: cannot open RomFS {}: {e}", path.display()));
                         Reply::err(io_err(&e))
@@ -217,7 +254,7 @@ impl Service for FspSrv {
                     match File::open(path).and_then(|f| Ok((f.metadata()?.len(), f))) {
                         Ok((size, file)) => {
                             ctx.log.push(format!("[swrc] fsp-srv: DLC {id:016x} from {}", path.display()));
-                            return Reply::ok().move_service(Box::new(Storage { file, size }));
+                            return Reply::ok().move_service(Box::new(Storage { file: std::sync::Arc::new(file), size }));
                         }
                         Err(e) => return Reply::err(io_err(&e)),
                     }
@@ -226,7 +263,7 @@ impl Service for FspSrv {
                 if let Some(Ok(file)) = path.as_ref().map(File::open)
                     && let Ok(size) = file.metadata().map(|m| m.len())
                 {
-                    return Reply::ok().move_service(Box::new(Storage { file, size }));
+                    return Reply::ok().move_service(Box::new(Storage { file: std::sync::Arc::new(file), size }));
                 }
                 ctx.log.push(format!(
                     "[swrc] fsp-srv: data {id:016x} is not here (system data comes from the console firmware with `swrc fonts`; DLC with Prepare game)"

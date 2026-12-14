@@ -225,6 +225,9 @@ pub struct Kernel {
     /// The alias region (GetInfo 2, 3): bigger for a process with a system
     /// resource size, whose VAMM reserves its address regions there.
     pub alias: (u64, u64),
+    /// The memory the process may use (heap plus physical maps), as
+    /// GetInfo reports it and svcMapPhysicalMemory enforces it.
+    pub total_memory: u64,
     pub hos_version: u32,
     pub main_thread: u32,
     /// Guest threads by id (the id is also stored in `Cpu::user`).
@@ -233,6 +236,9 @@ pub struct Kernel {
     next_tls: u64,
     /// TLS slots of finished threads, for reuse.
     free_tls: Vec<u64>,
+    /// The process's user exception context (GetInfo 20): a thread-local
+    /// slot of its own, made at first ask.
+    pub exception_context: u64,
     /// Bytes of HOST_ALLOC_BASE handed out (`alloc_host`).
     host_alloc_used: u64,
     /// Set when the process is exiting: blocked threads wake and stop.
@@ -288,12 +294,14 @@ impl Kernel {
             system_resource_size: 0,
             phys_mapped: 0,
             alias: (layout::ALIAS_BASE, layout::ALIAS_SIZE),
+            total_memory: layout::TOTAL_MEMORY,
             hos_version: (15 << 16) | 1,
             main_thread: 0,
             threads: BTreeMap::new(),
             next_thread_id: crate::svc::MAIN_THREAD_ID + 1,
             next_tls: layout::TLS_BASE,
             free_tls: Vec::new(),
+            exception_context: 0,
             host_alloc_used: 0,
             exiting: false,
             exit_flag: Arc::new(AtomicBool::new(false)),

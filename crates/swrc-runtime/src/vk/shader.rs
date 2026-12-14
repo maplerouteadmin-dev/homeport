@@ -70,6 +70,22 @@ pub fn set_trim_control(on: bool) {
     TRIM_CONTROL.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static FEEDBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Titles that capture vertex outputs with transform feedback (Pokémon
+/// Scarlet and Violet skin their characters so): vertex programs with a
+/// feedback layout in their control section are translated to store those
+/// outputs (`Program::tfb_layout`). Off for the others, whose control
+/// sections were never read there.
+pub fn set_feedback(on: bool) {
+    FEEDBACK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether transform feedback is emulated (per game, quirks.rs).
+pub fn feedback() -> bool {
+    FEEDBACK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One stage of an NVN program, read from guest memory.
 #[derive(Clone, Debug)]
 pub struct Program {
@@ -150,9 +166,57 @@ impl Program {
         (1..=0xC000).contains(&bytes).then_some(bytes)
     }
 
+    /// A vertex program's transform feedback layout, from its control
+    /// section: each buffer's stride and the output words it captures, in
+    /// Maxwell's form (the attribute word of each 32-bit word of a record,
+    /// 0x20 + 4 k + c for generic output k's component c; 0xff: none). The
+    /// fields as KarPur read them on Violet 4.0.0 (github.com/Grunttanamo/KarPur,
+    /// docs/progress-archive-de.md, 1 November; MIT) and nxnative did
+    /// (dm/tools/dmsh_build.py `tf_layout`; MIT): u16 strides at +0x6dc, a
+    /// flag per buffer at +0x6e8, the buffer count at +0x6ec, and per buffer
+    /// b, output j: its generic output (0x20 + k) at +0xdc + 0x80 b + j, its
+    /// first component at +0x2dc + 0x80 b + j and its component count at
+    /// +0x4dc + 0x80 b + j (outputs end at a count of 0).
+    pub fn tfb_layout(&self) -> Option<([u32; 4], [[u8; 128]; 4])> {
+        if self.stage != Stage::Vertex || !FEEDBACK.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let c = &self.control;
+        let buffers = (c[0x6ec] as usize).min(4);
+        if buffers == 0 {
+            return None;
+        }
+        let mut strides = [0u32; 4];
+        let mut locs = [[0xffu8; 128]; 4];
+        for b in 0..buffers {
+            strides[b] = u16::from_le_bytes([c[0x6dc + 2 * b], c[0x6dd + 2 * b]]) as u32;
+            let mut word = 0usize;
+            for j in 0..0x80 {
+                let (attr, first, n) = (c[0xdc + 0x80 * b + j], c[0x2dc + 0x80 * b + j], c[0x4dc + 0x80 * b + j]);
+                if n == 0 || !(0x20..0x40).contains(&attr) || first + n > 4 {
+                    break;
+                }
+                for k in 0..n {
+                    if word < 128 {
+                        locs[b][word] = 0x20 + 4 * (attr - 0x20) + first + k;
+                    }
+                    word += 1;
+                }
+            }
+        }
+        strides.iter().any(|s| *s > 0).then_some((strides, locs))
+    }
+
     /// The translation job's fields that come from the program itself.
     fn job_fields(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut job = serde_json::Map::new();
+        if let Some((strides, locs)) = self.tfb_layout() {
+            let hex = |l: &[u8; 128]| l.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            job.insert(
+                "tfb".into(),
+                serde_json::json!({ "strides": strides.to_vec(), "locs": locs.iter().map(hex).collect::<Vec<_>>() }),
+            );
+        }
         if self.early_fragment_tests() {
             job.insert("early_fragment_tests".into(), true.into());
         }
@@ -173,6 +237,10 @@ impl Program {
         // (they declare 48 KB) are not reused.
         if self.stage == Stage::Compute {
             "shared memory sized".hash(&mut h);
+        }
+        // Translations that store captured outputs are kept apart.
+        if self.tfb_layout().is_some() {
+            "transform feedback".hash(&mut h);
         }
         self.control.hash(&mut h);
         self.code.hash(&mut h);
@@ -205,6 +273,9 @@ pub struct Translated {
     pub textures: Vec<Binding>,
     pub images: Vec<Binding>,
     pub notes: Vec<String>,
+    /// Transform feedback, emulated (a vertex shader with captured outputs):
+    /// feedback buffer i is storage binding `tfe_base + i`; -1: none.
+    pub tfe_base: i32,
 }
 
 fn parse_res(json: &[u8]) -> Result<Translated, String> {
@@ -240,6 +311,7 @@ fn parse_res(json: &[u8]) -> Result<Translated, String> {
             .as_array()
             .map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect())
             .unwrap_or_default(),
+        tfe_base: v["tfe_base"].as_i64().unwrap_or(-1) as i32,
     })
 }
 

@@ -223,6 +223,11 @@ struct Table {
 
 impl Table {
     fn log_first(&mut self, ip: Ipv4Addr, dir: u8) -> bool {
+        // `SWRC_VSOCK_TRACE=1`: every packet (for debugging online play).
+        static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ALL.get_or_init(|| std::env::var_os("SWRC_VSOCK_TRACE").is_some()) {
+            return true;
+        }
         if self.seen.len() > 64 {
             return false;
         }
@@ -388,7 +393,15 @@ impl Sockets {
         let nonblock = s.nonblock;
         let net2 = net.clone();
         std::thread::spawn(move || {
-            let r = TcpStream::connect_timeout(&addr.into(), Duration::from_secs(5));
+            // SWRC_ONLINE_HTTPS_PORT=N: the game's port-443 connections go to
+            // port N (a test server on a machine where 443 needs root).
+            let mut to = addr;
+            if to.port() == 443 {
+                if let Some(p) = std::env::var("SWRC_ONLINE_HTTPS_PORT").ok().and_then(|v| v.trim().parse::<u16>().ok()) {
+                    to.set_port(p);
+                }
+            }
+            let r = TcpStream::connect_timeout(&to.into(), Duration::from_secs(5));
             net2.socks.connected(&net2, fd, r);
         });
         if nonblock { Err(EINPROGRESS) } else { Ok(None) }
@@ -450,7 +463,7 @@ impl Sockets {
             drop(t);
             return (&*c).write_all(data).map(|_| data.len() as i32).map_err(|e| host_errno(&e));
         }
-        let dest = to.or(s.peer).ok_or(EDESTADDRREQ)?;
+        let dest = nat_out(to.or(s.peer).ok_or(EDESTADDRREQ)?);
         if data.len() > 0xFFE0 {
             return Err(EMSGSIZE);
         }
@@ -469,7 +482,10 @@ impl Sockets {
         let (u, from_port) = (u.clone(), s.bound.map(|b| b.port()).unwrap_or(0));
         let ip = u32::from(*dest.ip());
         let broadcast = ip == u32::MAX || (own != 0 && mask != 0 && ip == (own & mask) | !mask);
-        let own_addr = own != 0 && ip == own;
+        // To this machine's own address: the game's own sockets on that port
+        // get it; with none, another program here (the Homeport server on
+        // this machine's address) gets it through the network.
+        let own_addr = own != 0 && ip == own && t.socks.values().any(|v| !v.stream && v.bound.is_some_and(|b| b.port() == dest.port()));
         let targets: Vec<Ipv4Addr> = if broadcast {
             peers.clone()
         } else if own_addr {
@@ -496,7 +512,13 @@ impl Sockets {
                 Ok(_) => sent.push(ip.to_string()),
                 Err(e) => {
                     sent.push(format!("{ip} (error {e})"));
-                    if !broadcast {
+                    // An address this machine has no route to: on a real
+                    // network the packet would just be lost (games try
+                    // several addresses for a player and expect some to
+                    // fail), so it is dropped rather than failing the send.
+                    let unreachable = matches!(e.raw_os_error(), Some(10051 | 10065 | 101 | 113))
+                        || matches!(e.kind(), ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable);
+                    if !broadcast && !unreachable {
                         result = Err(host_errno(&e));
                     }
                 }
@@ -504,7 +526,7 @@ impl Sockets {
         }
         if log_it {
             log(format!(
-                "vsock: fd {fd} sent {} bytes to {dest}{}: {}",
+                "vsock: fd {fd} sent {} bytes to {dest}{}: {}{}",
                 data.len(),
                 if broadcast {
                     " (broadcast: by unicast to each node)"
@@ -513,7 +535,8 @@ impl Sockets {
                 } else {
                     ""
                 },
-                if sent.is_empty() { "no other node yet".to_string() } else { sent.join(", ") }
+                if sent.is_empty() { "no other node yet".to_string() } else { sent.join(", ") },
+                dump(data)
             ));
         }
         result
@@ -704,7 +727,7 @@ fn shut(s: &VSock) {
 /// is set (two copies on one PC), else what the guest asked.
 fn host_bind_ip(net: &Net, guest: Ipv4Addr) -> Ipv4Addr {
     match net.settings.ip {
-        Some(ip) => ip,
+        Some(ip) => alias_real(ip),
         None => {
             let own = net.lan().map(|l| Ipv4Addr::from(l.ipv4().0));
             if guest.is_unspecified() || Some(guest) == own {
@@ -718,7 +741,9 @@ fn host_bind_ip(net: &Net, guest: Ipv4Addr) -> Ipv4Addr {
 
 /// Whether game traffic may go to `ip`: a local address.
 fn is_allowed_target(_net: &Net, ip: Ipv4Addr) -> bool {
-    is_local_address(ip)
+    // Online, the game reaches the Homeport server and other players
+    // (addresses it got from the server), as a console reaches the internet.
+    is_local_address(ip) || crate::services::sdk::online()
 }
 
 /// Opens the host UDP socket behind `fd` and its reader.
@@ -756,13 +781,84 @@ fn open_udp(net: &Arc<Net>, fd: i32, want: SocketAddrV4) -> Result<(), i32> {
     Ok(())
 }
 
+/// `SWRC_VSOCK_TRACE=2`: a datagram's bytes, for the log.
+fn dump(data: &[u8]) -> String {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("SWRC_VSOCK_TRACE").is_ok_and(|v| v.trim() == "2")) {
+        return String::new();
+    }
+    let hex: String = data.iter().take(1600).map(|b| format!("{b:02x}")).collect();
+    format!(" [{hex}]")
+}
+
+/// `SWRC_ADDR_ALIAS=game=real,...` (testing several copies on one PC): the
+/// game sees `game` addresses while its sockets use `real` ones. Copies on
+/// one PC otherwise share loopback addresses, which Nintendo's network
+/// library treats as this console itself; the server needs the same table
+/// (`SWRC_NEX_ALIAS`, real=game) so the addresses it reports match.
+fn aliases() -> &'static [(Ipv4Addr, Ipv4Addr)] {
+    static A: std::sync::OnceLock<Vec<(Ipv4Addr, Ipv4Addr)>> = std::sync::OnceLock::new();
+    A.get_or_init(|| {
+        let v = std::env::var("SWRC_ADDR_ALIAS").unwrap_or_default();
+        v.split(',')
+            .filter_map(|e| {
+                let (g, r) = e.trim().split_once('=')?;
+                Some((g.trim().parse().ok()?, r.trim().parse().ok()?))
+            })
+            .collect()
+    })
+}
+
+/// The real address behind a game address.
+fn alias_real(ip: Ipv4Addr) -> Ipv4Addr {
+    aliases().iter().find(|(g, _)| *g == ip).map_or(ip, |(_, r)| *r)
+}
+
+/// The game address of a real one.
+fn alias_game(ip: Ipv4Addr) -> Ipv4Addr {
+    aliases().iter().find(|(_, r)| *r == ip).map_or(ip, |(g, _)| *g)
+}
+
+/// The NAT check's ports (primary and secondary, both pairs).
+const NAT_PORTS: [u16; 4] = [10025, 10125, 33334, 33335];
+
+/// The virtual NAT check addresses (`online::NAT1_VIRTUAL`/`NAT2_VIRTUAL`,
+/// a LAN server): (server address, second address's port offset).
+fn nat_virtual() -> Option<(Ipv4Addr, u16)> {
+    crate::services::online::nat_virtual_offset().map(|off| (crate::services::online::server(), off))
+}
+
+/// A packet to a virtual NAT check address goes to the server's NAT check
+/// port (the second address's at the offset).
+fn nat_out(to: SocketAddrV4) -> SocketAddrV4 {
+    use crate::services::online::{NAT1_VIRTUAL, NAT2_VIRTUAL};
+    match nat_virtual() {
+        Some((server, _)) if NAT_PORTS.contains(&to.port()) && *to.ip() == NAT1_VIRTUAL => SocketAddrV4::new(server, to.port()),
+        Some((server, off)) if NAT_PORTS.contains(&to.port()) && *to.ip() == NAT2_VIRTUAL => SocketAddrV4::new(server, to.port() + off),
+        _ => SocketAddrV4::new(alias_real(*to.ip()), to.port()),
+    }
+}
+
+/// A packet from the server's NAT check ports comes from the virtual
+/// addresses.
+fn nat_in(from: SocketAddrV4) -> SocketAddrV4 {
+    use crate::services::online::{NAT1_VIRTUAL, NAT2_VIRTUAL};
+    match nat_virtual() {
+        Some((server, _)) if *from.ip() == server && NAT_PORTS.contains(&from.port()) => SocketAddrV4::new(NAT1_VIRTUAL, from.port()),
+        Some((server, off)) if *from.ip() == server && NAT_PORTS.iter().any(|p| p + off == from.port()) => {
+            SocketAddrV4::new(NAT2_VIRTUAL, from.port() - off)
+        }
+        _ => SocketAddrV4::new(alias_game(*from.ip()), from.port()),
+    }
+}
+
 fn udp_reader(net: &Arc<Net>, fd: i32, epoch: u64, u: &UdpSocket) {
     let mut buf = vec![0u8; 0x10000];
     loop {
         let r = u.recv_from(&mut buf);
         let alive = |t: &Table| t.socks.get(&fd).is_some_and(|s| s.epoch == epoch);
         let (n, from) = match r {
-            Ok((n, SocketAddr::V4(a))) => (n, a),
+            Ok((n, SocketAddr::V4(a))) => (n, nat_in(a)),
             Ok(_) => continue,
             Err(_) => {
                 // A timeout, or Windows' report of an earlier datagram nobody took.
@@ -780,7 +876,7 @@ fn udp_reader(net: &Arc<Net>, fd: i32, epoch: u64, u: &UdpSocket) {
                 let own = Ipv4Addr::from(l.ipv4().0);
                 *from.ip() == own || l.peer_addresses().contains(from.ip())
             }
-            _ => is_local_address(*from.ip()),
+            _ => is_local_address(*from.ip()) || crate::services::sdk::online(),
         };
         let mut t = net.socks.lock();
         if !alive(&t) {
@@ -804,7 +900,7 @@ fn udp_reader(net: &Arc<Net>, fd: i32, epoch: u64, u: &UdpSocket) {
             s.queue.push_back((from, buf[..n].to_vec()));
         }
         if first {
-            log(format!("vsock: fd {fd} got {n} bytes from {from}"));
+            log(format!("vsock: fd {fd} got {n} bytes from {from}{}", dump(&buf[..n])));
         }
         net.socks.cv.notify_all();
     }
@@ -938,7 +1034,7 @@ fn take(t: &mut Table, fd: i32, max: usize, flags: u32) -> Result<Option<Receive
     let (from, mut data) = d;
     data.truncate(max);
     if !peek && t.log_first(*from.ip(), 2) {
-        log(format!("vsock: fd {fd}: the game read {} bytes from {from}", data.len()));
+        log(format!("vsock: fd {fd}: the game read {} bytes from {from}{}", data.len(), if dump(&[]).is_empty() { String::new() } else { format!(" (from {})", crate::crash::backtrace_text()) }));
     }
     Ok(Some((data, from)))
 }

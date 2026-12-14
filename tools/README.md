@@ -22,3 +22,17 @@ Sources and licences:
   `vendor/ryujinx`; its TotK-specific patches are not included.
 - `xlate/Program.cs`: adapted from totk-pc-recomp's `tools/xlate` (MIT,
   `xlate/LICENSE.totk-pc-recomp`).
+
+## Old vs new runtime (`compare_builds.py`)
+
+Before merging a shared runtime change, boot every prepared game on the
+old and the new `swrc` and look at the results side by side:
+
+```powershell
+python tools/compare_builds.py --old <old swrc.exe> --new <new swrc.exe> --games-root "<Homeport Games folder>"
+```
+
+It prints exit code, frame rate and any fatal/crash/stall line per game and
+build, and writes `compare_builds/sheet.png` with the frames saved every
+`--every` frames (default 600 of 2400) in old | new pairs. Movies caught at
+another moment differ; the sheet is for looking.

@@ -54,6 +54,16 @@ fn nvn_stage(s: ShaderStage) -> usize {
     }
 }
 
+/// Image binding slots per stage. A shader finds an image's handle in the
+/// driver bank after the 32 texture handles (byte 0x120 + 8 * slot), so
+/// the translator's slot for it (`texture_slot`) is 32 + slot.
+pub const IMAGE_SLOTS: usize = 16;
+
+/// The image slot of a translator slot (`Kind::Image`), if it is one.
+fn image_slot(slot: u32) -> Option<usize> {
+    (slot as usize).checked_sub(32).filter(|s| *s < IMAGE_SLOTS)
+}
+
 #[derive(Clone)]
 pub struct DrawState {
     /// Graphics stages.
@@ -65,6 +75,8 @@ pub struct DrawState {
     pub ssbos: [[(u64, u64); 16]; NVN_STAGES],
     /// Per NVN stage: texture handles by slot.
     pub textures: [[u64; 32]; NVN_STAGES],
+    /// Per NVN stage: image handles (texture pool ids) by slot.
+    pub images: [[u64; IMAGE_SLOTS]; NVN_STAGES],
     /// Per NVN stage and slot: the bound handle's sampler descriptor as it
     /// was when the bind was recorded (`set_sampler_snapshot`; None: off).
     pub samplers: Option<Box<[[[u8; 32]; 32]; NVN_STAGES]>>,
@@ -95,6 +107,13 @@ pub struct DrawState {
     pub rasterizer_discard: bool,
     pub depth_clamp: bool,
     pub patch_size: u32,
+    /// Transform feedback buffers bound (address, size).
+    pub tfb_buffers: [(u64, u64); 4],
+    /// While a capture is active (Begin or Resume to End or Pause): the bytes
+    /// written into each buffer so far.
+    pub tfb: Option<[u64; 4]>,
+    /// The strides of the last capture's vertex program.
+    pub tfb_strides: [u32; 4],
 }
 
 impl Default for DrawState {
@@ -105,6 +124,7 @@ impl Default for DrawState {
             ubos: [[(0, 0); 16]; NVN_STAGES],
             ssbos: [[(0, 0); 16]; NVN_STAGES],
             textures: [[0; 32]; NVN_STAGES],
+            images: [[0; IMAGE_SLOTS]; NVN_STAGES],
             samplers: None,
             texture_pool: (0, 0),
             sampler_pool: (0, 0),
@@ -129,6 +149,9 @@ impl Default for DrawState {
             rasterizer_discard: false,
             depth_clamp: false,
             patch_size: 3,
+            tfb_buffers: [(0, 0); 4],
+            tfb: None,
+            tfb_strides: [0; 4],
         }
     }
 }
@@ -378,6 +401,7 @@ pub fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Option<Vec<u8>> {
         "nvnCommandBufferBindVertexAttribState" => read(c.arg(2), 4 * n(1)),
         "nvnCommandBufferBindVertexStreamState" => read(c.arg(2), 8 * n(1)),
         "nvnCommandBufferBindVertexBuffers" => read(c.arg(3), 16 * n(2)),
+        "nvnCommandBufferBindTransformFeedbackBuffers" => read(c.arg(3), 16 * n(2)),
         "nvnCommandBufferBindUniformBuffers" | "nvnCommandBufferBindStorageBuffers" => read(c.arg(4), 16 * n(3)),
         "nvnCommandBufferBindTexture" if sampler_snapshot() => sampler_now(c, c.arg(3)).to_vec(),
         "nvnCommandBufferBindTextures" if sampler_snapshot() => {
@@ -411,7 +435,7 @@ pub fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Option<Vec<u8>> {
 }
 
 /// Executes a draw-state op or a draw; false when `op` is not one.
-pub fn execute(c: &mut Exec, op: &Op, g: Option<&mut Backend>) -> bool {
+pub fn execute(c: &mut Exec, op: &Op, mut g: Option<&mut Backend>) -> bool {
     if crate::env_flag!("SWRC_NODRAW") {
         return false;
     }
@@ -507,6 +531,26 @@ pub fn execute(c: &mut Exec, op: &Op, g: Option<&mut Backend>) -> bool {
                 }
             }
         }
+        // BindImage(cmd, stage, index, handle) / BindImages(cmd, stage,
+        // first, count, handles): image handles are texture pool ids.
+        K::BindImage => {
+            if crate::env_flag!("SWRC_BINDLOG") {
+                eprintln!("[bind] image stage {} slot {} handle {:x}", x[1], x[2], x[3]);
+            }
+            if let Some(i) = s.images.get_mut(x[1] as usize).and_then(|l| l.get_mut(x[2] as usize)) {
+                *i = x[3];
+            }
+        }
+        K::BindImages => {
+            for (i, h) in d.as_chunks::<8>().0.iter().enumerate() {
+                if crate::env_flag!("SWRC_BINDLOG") {
+                    eprintln!("[bind] image stage {} slot {} handle {:x}", x[1], x[2] as usize + i, u64::from_le_bytes(*h));
+                }
+                if let Some(t) = s.images.get_mut(x[1] as usize).and_then(|l| l.get_mut(x[2] as usize + i)) {
+                    *t = u64::from_le_bytes(*h);
+                }
+            }
+        }
         // BindTexture(cmd, stage, index, handle)
         K::BindTexture => {
             if let Some(t) = s.textures.get_mut(x[1] as usize).and_then(|l| l.get_mut(x[2] as usize)) {
@@ -586,7 +630,14 @@ pub fn execute(c: &mut Exec, op: &Op, g: Option<&mut Backend>) -> bool {
         K::SetPatchSize => s.patch_size = x[1] as u32,
         // Accepted, not modelled yet.
         K::BindMultisampleState => s.alpha_to_coverage = d.get(2).is_some_and(|b| *b != 0),
-        K::SetLineWidth | K::SetPointSize | K::SetSampleMask | K::SetConservativeRasterEnable | K::SetShaderScratchMemory => {}
+        // Conservative rasterisation (enable and dilation) is not done: a
+        // draw covers the pixels whose centres it covers.
+        K::SetLineWidth
+        | K::SetPointSize
+        | K::SetSampleMask
+        | K::SetConservativeRasterEnable
+        | K::SetConservativeRasterDilate
+        | K::SetShaderScratchMemory => {}
         // SetAlphaRef(cmd, float reference)
         K::SetAlphaRef => s.alpha_ref = op.f[0],
         // DispatchCompute(cmd, groups x, y, z)
@@ -594,7 +645,7 @@ pub fn execute(c: &mut Exec, op: &Op, g: Option<&mut Backend>) -> bool {
             // GPU execution runs on one thread: the state is borrowed, not copied.
             let st = &*s;
             let groups = [x[1] as u32, x[2] as u32, x[3] as u32];
-            if let Some(g) = g
+            if let Some(g) = g.as_deref_mut()
                 && groups.iter().all(|n| *n > 0)
                 && !crate::env_flag!("SWRC_NOCOMPUTE")
                 && let Err(e) = dispatch(c, g, st, groups)
@@ -606,20 +657,23 @@ pub fn execute(c: &mut Exec, op: &Op, g: Option<&mut Backend>) -> bool {
         K::DrawArrays => {
             // GPU execution runs on one thread: the state is borrowed, not copied.
             let st = &*s;
-            draw(c, g, st, x[1] as u32, None, x[3] as u32, x[2] as u32, 0, 1, 0);
+            draw(c, g.as_deref_mut(), st, x[1] as u32, None, x[3] as u32, x[2] as u32, 0, 1, 0);
+            after_draw(&mut s, op, g);
         }
         // DrawArraysInstanced(cmd, mode, first, count, base instance, instances)
         K::DrawArraysInstanced => {
             // GPU execution runs on one thread: the state is borrowed, not copied.
             let st = &*s;
-            draw(c, g, st, x[1] as u32, None, x[3] as u32, x[2] as u32, 0, x[5] as u32, x[4] as u32);
+            draw(c, g.as_deref_mut(), st, x[1] as u32, None, x[3] as u32, x[2] as u32, 0, x[5] as u32, x[4] as u32);
+            after_draw(&mut s, op, g);
         }
         // DrawElements(cmd, mode, type, count, address) / ...BaseVertex(..., base vertex)
         K::DrawElements | K::DrawElementsBaseVertex => {
             let base = if op.name.ends_with("BaseVertex") { x[5] as i32 } else { 0 };
             // GPU execution runs on one thread: the state is borrowed, not copied.
             let st = &*s;
-            draw(c, g, st, x[1] as u32, Some((x[4], x[2] as u32)), x[3] as u32, 0, base, 1, 0);
+            draw(c, g.as_deref_mut(), st, x[1] as u32, Some((x[4], x[2] as u32)), x[3] as u32, 0, base, 1, 0);
+            after_draw(&mut s, op, g);
         }
         // DrawElementsInstanced(cmd, mode, type, count, address, base vertex, base instance, instances)
         K::DrawElementsInstanced => {
@@ -627,7 +681,7 @@ pub fn execute(c: &mut Exec, op: &Op, g: Option<&mut Backend>) -> bool {
             let st = &*s;
             draw(
                 c,
-                g,
+                g.as_deref_mut(),
                 st,
                 x[1] as u32,
                 Some((x[4], x[2] as u32)),
@@ -637,10 +691,153 @@ pub fn execute(c: &mut Exec, op: &Op, g: Option<&mut Backend>) -> bool {
                 x[7] as u32,
                 x[6] as u32,
             );
+            after_draw(&mut s, op, g);
+        }
+        // DrawElementsIndirect(cmd, mode, index type, index buffer, indirect
+        // buffer): {count, instances, first index, base vertex, base
+        // instance} read from the indirect buffer now (Pokemon Violet's
+        // world). A compute shader writing them in the same submission is
+        // seen a frame late.
+        K::DrawElementsIndirect => {
+            let a = c.k.mem.read_vec(x[4], 20).unwrap_or_default();
+            let (count, instances, first, base, base_instance) = (u32_at(&a, 0), u32_at(&a, 4), u32_at(&a, 8), u32_at(&a, 12) as i32, u32_at(&a, 16));
+            let size = match x[2] {
+                0 => 1,
+                1 => 2,
+                _ => 4,
+            };
+            if crate::env_flag!("SWRC_INDIRECTLOG") {
+                eprintln!("[indirect] mode {} type {} count {count} instances {instances} first {first} base {base} base instance {base_instance}", x[1], x[2]);
+            }
+            if count > 0 && instances > 0 {
+                let st = &*s;
+                draw(
+                    c,
+                    g.as_deref_mut(),
+                    st,
+                    x[1] as u32,
+                    Some((x[3] + first as u64 * size, x[2] as u32)),
+                    count,
+                    0,
+                    base,
+                    instances,
+                    base_instance,
+                );
+            }
+        }
+        // Transform feedback is emulated only for the games that turn it on
+        // (quirks.rs); for the others these stay recorded but not executed.
+        K::BindTransformFeedbackBuffer
+        | K::BindTransformFeedbackBuffers
+        | K::BeginTransformFeedback
+        | K::EndTransformFeedback
+        | K::PauseTransformFeedback
+        | K::ResumeTransformFeedback
+        | K::DrawTransformFeedback
+            if !crate::vk::shader::feedback() =>
+        {
+            return false;
+        }
+        // BindTransformFeedbackBuffer(cmd, index, address, size)
+        K::BindTransformFeedbackBuffer => {
+            if let Some(b) = s.tfb_buffers.get_mut(x[1] as usize) {
+                *b = (x[2], x[3]);
+            }
+        }
+        // BindTransformFeedbackBuffers(cmd, first, count, const NVNbufferRange *)
+        K::BindTransformFeedbackBuffers => {
+            for i in 0..x[2] as usize {
+                if let Some(b) = s.tfb_buffers.get_mut(x[1] as usize + i) {
+                    *b = (u64_at(d, 16 * i), u64_at(d, 16 * i + 8));
+                }
+            }
+        }
+        // BeginTransformFeedback(cmd, control buffer address)
+        K::BeginTransformFeedback => s.tfb = Some([0; 4]),
+        // {End,Pause}TransformFeedback(cmd, control buffer): what was written
+        // is kept in the title's (opaque, 32-byte) control buffer, in our own
+        // form: four u32 byte counts, then four u32 strides.
+        K::EndTransformFeedback | K::PauseTransformFeedback => {
+            if let Some(o) = s.tfb.take()
+                && x[1] != 0
+            {
+                let mut b = Vec::with_capacity(32);
+                o.iter().for_each(|v| b.extend((*v as u32).to_le_bytes()));
+                s.tfb_strides.iter().for_each(|v| b.extend(v.to_le_bytes()));
+                let _ = c.k.mem.write(x[1], &b);
+            }
+        }
+        // ResumeTransformFeedback(cmd, control buffer)
+        K::ResumeTransformFeedback => {
+            let b = if x[1] != 0 { c.k.mem.read_vec(x[1], 16).unwrap_or_default() } else { Vec::new() };
+            s.tfb = Some(std::array::from_fn(|i| u32_at(&b, 4 * i) as u64));
+        }
+        // DrawTransformFeedback(cmd, mode, control buffer): the vertices the
+        // capture saved there.
+        K::DrawTransformFeedback => {
+            let b = if x[2] != 0 { c.k.mem.read_vec(x[2], 32).unwrap_or_default() } else { Vec::new() };
+            let (bytes, stride) = (u32_at(&b, 0), u32_at(&b, 16));
+            let count = if stride > 0 { bytes / stride } else { 0 };
+            let st = &*s;
+            draw(c, g.as_deref_mut(), st, x[1] as u32, None, count, 0, 0, 1, 0);
         }
         _ => return false,
     }
     true
+}
+
+/// After a draw: a capture's vertices advance its buffers' offsets, and
+/// draws after it may read them (as vertex streams) in the same submission.
+fn after_draw(s: &mut DrawState, op: &Op, g: Option<&mut Backend>) {
+    let x = op.x;
+    if s.tfb.is_none() {
+        return;
+    }
+    let Some(strides) = capture_strides(s) else { return };
+    let (count, instances) = match op.kind {
+        K::DrawArraysInstanced => (x[3], x[5]),
+        K::DrawElementsInstanced => (x[3], x[7]),
+        _ => (x[3], 1),
+    };
+    s.tfb_strides = strides;
+    if let Some(o) = s.tfb.as_mut() {
+        for i in 0..4 {
+            o[i] += count * instances * strides[i] as u64;
+        }
+    }
+    if let Some(g) = g {
+        g.end_rendering();
+        g.barrier();
+    }
+}
+
+/// The transform feedback strides of the bound vertex program, when its
+/// translation captures outputs.
+fn capture_strides(st: &DrawState) -> Option<[u32; 4]> {
+    let v = st.stages.iter().find(|s| s.program.stage == ShaderStage::Vertex)?;
+    if v.spirv.tfe_base < 0 {
+        return None;
+    }
+    v.program.tfb_layout().map(|l| l.0)
+}
+
+/// Ryujinx's support buffer fields for emulated transform feedback: each
+/// buffer's write position in words (TfeOffset, +0x550) and the vertices per
+/// instance (TfeVertexCount, +0x560). With no capture active the positions
+/// lie past any buffer, so the shader's stores are dropped (robust buffer
+/// access) instead of landing in whatever is bound.
+fn feedback_support(support: &[u8], st: &DrawState, count: u32) -> Arc<[u8]> {
+    let mut b = support.to_vec();
+    b.resize(b.len().max(0x570), 0);
+    for i in 0..4 {
+        let words = match st.tfb {
+            Some(o) if st.tfb_buffers[i].0 != 0 => (o[i] / 4) as u32,
+            _ => 0x4000_0000,
+        };
+        b[0x550 + 4 * i..0x554 + 4 * i].copy_from_slice(&words.to_le_bytes());
+        b[0x560 + 4 * i..0x564 + 4 * i].copy_from_slice(&count.to_le_bytes());
+    }
+    b.into()
 }
 
 /// The Vulkan vertex format of an NVN vertex format, and whether the
@@ -723,12 +920,30 @@ fn bits(v: u64, lo: u32, w: u32) -> u32 {
     ((v >> lo) & ((1 << w) - 1)) as u32
 }
 
+/// Whether the last depth-writing draw tested GREATER or GREATER_OR_EQUAL
+/// (reversed depth): where a depth-EQUAL pass is loosened (draw()).
+static REVERSED_DEPTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Loosened depth-EQUAL follows REVERSED_DEPTH (quirks.rs: Scarlet/Violet);
+/// otherwise it is always LESS_OR_EQUAL, as the games that worked had it.
+static FOLLOW_DEPTH_DIRECTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn follow_depth_direction() {
+    FOLLOW_DEPTH_DIRECTION.store(true, Ordering::Relaxed);
+}
+
 fn compare(f: u32) -> vk::CompareOp {
     vk::CompareOp::from_raw(f.clamp(1, 8) as i32 - 1)
 }
 
 fn stencil_op(o: u32) -> vk::StencilOp {
     vk::StencilOp::from_raw(o.clamp(1, 8) as i32 - 1)
+}
+
+/// The image a bound image handle (a texture pool id) selects.
+fn image_res(c: &Exec, st: &DrawState, handle: Option<u64>) -> Res {
+    match handle.filter(|h| *h != 0).and_then(|h| texture(c, st, h & 0xF_FFFF, None)) {
+        Some((surface, ..)) => Res::Image { surface },
+        None => Res::Null,
+    }
 }
 
 /// The surface and sampler a texture handle selects.
@@ -748,7 +963,8 @@ fn texture(c: &Exec, st: &DrawState, handle: u64, snapshot: Option<[u8; 32]>) ->
     let format = u32::from(u16::from_le_bytes([d[tdesc::FORMAT as usize], d[tdesc::FORMAT as usize + 1]]));
     let flags = u16::from_le_bytes([d[tdesc::LINEAR as usize], d[tdesc::LINEAR as usize + 1]]);
     let linear = flags & 1 != 0;
-    let swizzle = flags >> 4;
+    // The swizzle's 12 bits, and bit 15 for a stencil view (target.rs view_as).
+    let swizzle = flags >> 4 | (flags & 2) << 14;
     // STRIDE: the linear pitch, or the layer size / 512 (block linear).
     let stride_field = u32_at(&d, tdesc::STRIDE as usize);
     let surface = Surface::texture(
@@ -1477,14 +1693,24 @@ fn draw_on(
                 }));
                 continue;
             }
+            Kind::Image { slot, buffer: false, .. } => image_res(c, st, st.images[ns].get(image_slot(slot).unwrap_or(IMAGE_SLOTS)).copied()),
             Kind::Image { .. } => Res::Null,
+            // A transform feedback buffer, whole: the shader writes at the
+            // offsets in its support buffer.
+            Kind::Feedback(i) => match st.tfb_buffers[i as usize] {
+                (addr, size) if addr != 0 && size != 0 && st.tfb.is_some() => Res::Guest { addr, size },
+                _ => Res::Null,
+            },
         };
         push_binding(&mut resources, b.count, r);
     }
     let mut offset = 0;
     for b in &p.bindings {
         if matches!(b.kind, Kind::Support) {
-            let support = stage_support(g, p, b.stage, &resources, scale, w, h);
+            let mut support = stage_support(g, p, b.stage, &resources, scale, w, h);
+            if b.stage == ShaderStage::Vertex && p.bindings.iter().any(|x| matches!(x.kind, Kind::Feedback(_))) {
+                support = feedback_support(&support, st, count);
+            }
             resources[offset] = Res::Bytes(support);
         }
         offset += b.count as usize;
@@ -1605,9 +1831,28 @@ fn draw_on(
         // layer under it showed (Animal Crossing's ground: snow over the
         // grass; Project Dodo's nvn_pipeline.cpp does the same).
         // SWRC_EXACT_EQUAL=1 keeps EQUAL (comparing).
+        // The loosening goes the way depth-writing draws test: reversed
+        // depth (Scarlet/Violet's GREATER) gets GREATER_OR_EQUAL, or the
+        // second pass of what a depth pre-pass laid down failed on about
+        // half its pixels (see-through characters outdoors).
         depth_op: match compare(bits(ds, 2, 4)) {
-            vk::CompareOp::EQUAL if bits(ds, 1, 1) == 0 && !crate::env_flag!("SWRC_EXACT_EQUAL") => vk::CompareOp::LESS_OR_EQUAL,
-            op => op,
+            vk::CompareOp::EQUAL if bits(ds, 1, 1) == 0 && !crate::env_flag!("SWRC_EXACT_EQUAL") => {
+                if FOLLOW_DEPTH_DIRECTION.load(Ordering::Relaxed) && REVERSED_DEPTH.load(Ordering::Relaxed) {
+                    vk::CompareOp::GREATER_OR_EQUAL
+                } else {
+                    vk::CompareOp::LESS_OR_EQUAL
+                }
+            }
+            op => {
+                if bits(ds, 0, 1) != 0 && bits(ds, 1, 1) != 0 {
+                    match op {
+                        vk::CompareOp::GREATER | vk::CompareOp::GREATER_OR_EQUAL => REVERSED_DEPTH.store(true, Ordering::Relaxed),
+                        vk::CompareOp::LESS | vk::CompareOp::LESS_OR_EQUAL => REVERSED_DEPTH.store(false, Ordering::Relaxed),
+                        _ => {}
+                    }
+                }
+                op
+            }
         },
         depth_bounds: st.depth_bounds,
         stencil_test: bits(ds, 6, 1) != 0,
@@ -1760,7 +2005,7 @@ fn draw_on(
                 .collect::<Vec<_>>()
         });
         eprintln!(
-            "[draw] poly {:x} tex {texlog:?} {} mode {mode} n {count} inst {instances} idx {:?} vp {:?} sc {:?} colors {:?} depth {:?} attribs {:?} streams {:?} rawstreams {:?} vb {:?} vb0 {:?} ubos {:?} c3[0..16] {:?} ds 0x{:x} po {:?} blendc {:?} blend {:x?} color {:x} cmask {:x} aref {} a2c {} ssbo {:x?}",
+            "[draw] poly {:x} tex {texlog:?} {} mode {mode} n {count} inst {instances} idx {:?} vp {:?} sc {:?} colors {:?} depth {:?} attribs {:?} streams {:?} rawstreams {:?} vb {:?} vb0 {:?} ubos {:?} c3[0..16] {:?} ds 0x{:x} po {:?} blendc {:?} blend {:x?} color {:x} cmask {:x} aref {} a2c {} ssbo {:x?} stencil {:x?}",
             st.polygon,
             key.stages.join("+"),
             index.as_ref().map(|i| matches!(i, Index::Generated(_))),
@@ -1786,7 +2031,8 @@ fn draw_on(
             st.channel_mask,
             st.alpha_ref,
             st.alpha_to_coverage,
-            st.ssbos.iter().map(|l| &l[..2]).collect::<Vec<_>>()
+            st.ssbos.iter().map(|l| &l[..2]).collect::<Vec<_>>(),
+            st.stencil
         );
         // SWRC_DRAWLOG_VUBO=<block>:<floats>,...: also the first floats of
         // these vertex uniform blocks (6:48 is c6's first 48: where a model
@@ -1894,12 +2140,21 @@ pub fn draw_phases() -> Option<String> {
 
 /// NVN's driver constants (c0) for compute: {address, size} descriptors of
 /// the uniform buffers at 0x210 + 16 * index and of the storage buffers at
-/// 0x310 + 16 * index (compute reaches buffers through these).
+/// 0x310 + 16 * index (compute reaches buffers through these), and the
+/// dispatch's workgroup counts x, y, z at 0x200 (gl_NumWorkGroups).
 const COMPUTE_UBO_DESCS: usize = 0x210;
 const COMPUTE_SSBO_DESCS: usize = 0x310;
+const COMPUTE_NUM_GROUPS: usize = 0x200;
 
-fn compute_c0(st: &DrawState) -> Vec<u8> {
+fn compute_c0(st: &DrawState, groups: [u32; 3]) -> Vec<u8> {
     let mut c0 = vec![0u8; 0x800];
+    // Link's Awakening's tiled lighting indexes its per-tile light lists by
+    // row * groups.x + column; with 0 here every row landed on row 0, and
+    // only the bottom 64 pixels of the screen were lit right (the rest dim).
+    for (i, n) in groups.iter().enumerate() {
+        let o = COMPUTE_NUM_GROUPS + 4 * i;
+        c0[o..o + 4].copy_from_slice(&n.to_le_bytes());
+    }
     let ns = nvn_stage(ShaderStage::Compute);
     for (base, list) in [(COMPUTE_UBO_DESCS, &st.ubos[ns]), (COMPUTE_SSBO_DESCS, &st.ssbos[ns])] {
         for (i, (addr, size)) in list.iter().enumerate() {
@@ -1983,7 +2238,7 @@ fn compute_buffer(st: &DrawState, cb: i32, slot: u32) -> (u64, u64) {
 
 fn dispatch(c: &mut Exec, g: &mut Backend, st: &DrawState, groups: [u32; 3]) -> Result<(), String> {
     let s = st.compute.as_ref().ok_or("no compute program bound")?;
-    if !s.spirv.images.is_empty() {
+    if !s.spirv.images.is_empty() && !crate::vk::storage_images() {
         let key = s.key.clone();
         report(c, &format!("compute-image:{key}"), || format!("[nvn] compute {key} writes images (not bound yet): its output is lost"));
     }
@@ -2001,7 +2256,7 @@ fn dispatch(c: &mut Exec, g: &mut Backend, st: &DrawState, groups: [u32; 3]) -> 
     for b in &p.bindings {
         let r = match b.kind {
             Kind::Support => Res::Null,
-            Kind::Uniform(0) => Res::Bytes(compute_c0(st).into()),
+            Kind::Uniform(0) => Res::Bytes(compute_c0(st, groups).into()),
             Kind::Uniform(1) => Res::Bytes(s.program.c1.clone()),
             Kind::Uniform(2) => {
                 let mut c2 = vec![0u8; 0x800];
@@ -2030,7 +2285,8 @@ fn dispatch(c: &mut Exec, g: &mut Backend, st: &DrawState, groups: [u32; 3]) -> 
                 }));
                 continue;
             }
-            Kind::Image { .. } => Res::Null,
+            Kind::Image { slot, buffer: false, .. } => image_res(c, st, st.images[ns].get(image_slot(slot).unwrap_or(IMAGE_SLOTS)).copied()),
+            Kind::Image { .. } | Kind::Feedback(_) => Res::Null,
         };
         push_binding(&mut resources, b.count, r);
     }

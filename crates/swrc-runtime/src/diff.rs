@@ -113,6 +113,14 @@ pub fn write_info(host_base: u64) {
     }
 }
 
+/// SWRC_DIFF_START=1: testing on from the start, before any frame
+/// (start-up crashes); it stays on until frames arm and run out.
+pub fn start_now() {
+    if enabled() && crate::envs::var("SWRC_DIFF_START").is_some() && !ON.swap(true, Ordering::SeqCst) {
+        eprintln!("swrc: diff testing on from the start");
+    }
+}
+
 /// Arms the next `frames` presented frames (live script `DIFF`).
 pub fn arm(frames: u64) {
     if enabled() {

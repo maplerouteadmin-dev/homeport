@@ -281,6 +281,9 @@ pub struct Resources {
     descriptor_pools: Vec<vk::DescriptorPool>,
     pool_index: usize,
     dummy_buffer: Option<(vk::Buffer, vk::DeviceMemory)>,
+    /// Where unbound storage buffers go: shaders may write them, so not
+    /// `dummy_buffer`, which unbound uniform buffers read as zeros.
+    dummy_storage: Option<(vk::Buffer, vk::DeviceMemory)>,
     dummy_images: HashMap<vk::ImageViewType, (vk::Image, vk::DeviceMemory, vk::ImageView)>,
     dummy_sampler: vk::Sampler,
     /// Shared byte blocks uploaded in the active slot, by address (each kept
@@ -331,6 +334,8 @@ pub enum Res {
     Bytes(std::sync::Arc<[u8]>),
     /// A texture and its sampler descriptor (pool format).
     Texture { surface: Surface, sampler: [u8; 32], swizzle: u16 },
+    /// An image a shader reads and writes (a storage image).
+    Image { surface: Surface },
     /// Nothing bound: zeros / a transparent black texture.
     Null,
 }
@@ -431,6 +436,7 @@ impl Resources {
             descriptor_pools: Vec::new(),
             pool_index: 0,
             dummy_buffer: None,
+            dummy_storage: None,
             dummy_images: HashMap::new(),
             dummy_sampler: sampler,
             shared: Default::default(),
@@ -855,6 +861,19 @@ impl Resources {
         Ok(self.dummy_buffer.unwrap().0)
     }
 
+    /// The sink for unbound storage buffers (see `dummy_storage`). Pokemon
+    /// Violet's shaders write through unbound ones; sharing the zero buffer,
+    /// its full-screen passes then read a vertex id offset (driver constant
+    /// c0[0x640], unbound) of garbage and drew half the screen in streaks.
+    fn dummy_storage(&mut self, dev: &Device) -> Result<vk::Buffer, String> {
+        if self.dummy_storage.is_none() {
+            let (b, m, ptr) = Self::host_buffer(dev, 0x10000, Self::USAGE)?;
+            unsafe { std::ptr::write_bytes(ptr, 0, 0x10000) };
+            self.dummy_storage = Some((b, m));
+        }
+        Ok(self.dummy_storage.unwrap().0)
+    }
+
     /// A 1x1 (x6 for cubes) transparent black image of the given view type.
     pub fn dummy_image(&mut self, dev: &Device, cb: vk::CommandBuffer, ty: vk::ImageViewType) -> Result<vk::ImageView, String> {
         if let Some((_, _, v)) = self.dummy_images.get(&ty) {
@@ -1078,7 +1097,7 @@ impl Resources {
             for p in self.descriptor_pools.drain(..) {
                 d.destroy_descriptor_pool(p, None);
             }
-            if let Some((b, m)) = self.dummy_buffer.take() {
+            for (b, m) in [self.dummy_buffer.take(), self.dummy_storage.take()].into_iter().flatten() {
                 d.destroy_buffer(b, None);
                 d.free_memory(m, None);
             }
@@ -1398,11 +1417,34 @@ impl Backend {
     fn texture_views(&mut self, mem: &GuestMemory, p: &Pipeline, resources: &[Res]) -> Result<Views, String> {
         let mut views = Views::default();
         let mut used: Vec<u64> = Vec::new();
+        // Storage images: written by this draw or dispatch.
+        let mut stored: Vec<u64> = Vec::new();
         let mut offset = 0;
         for (i, b) in p.bindings.iter().enumerate() {
             let n = b.count as usize;
             let rs = resources.get(offset..offset + n).unwrap_or_default();
             offset += n;
+            if let Kind::Image { ty, buffer: false, .. } = b.kind {
+                if !super::storage_images() {
+                    return Err(format!("{:?} bindings are not supported yet", b.kind));
+                }
+                for (j, r) in rs.iter().enumerate() {
+                    let Res::Image { surface } = r else {
+                        return Err(format!("image binding {i}.{j}: no image bound"));
+                    };
+                    let k = self.image(mem, *surface)?;
+                    let view = self
+                        .storage_view(k, view_type(ty))
+                        .ok_or_else(|| format!("image binding {i}.{j}: NVN format 0x{:x} at 0x{:x} can't be a storage image", surface.format, surface.addr))?;
+                    if crate::env_flag!("SWRC_TEXLOG") {
+                        let (a, w, h, f) = (surface.addr, surface.width, surface.height, surface.format);
+                        eprintln!("[vk] binding {i}.{j}: storage image 0x{a:x} {w}x{h} format 0x{f:x} as {:?}", view_type(ty));
+                    }
+                    stored.push(k);
+                    views.insert((i, j), (view, vk::Sampler::null()));
+                }
+                continue;
+            }
             let Kind::Texture { ty, buffer: false, .. } = b.kind else { continue };
             for (j, r) in rs.iter().enumerate() {
                 let want = view_type(ty);
@@ -1455,8 +1497,15 @@ impl Backend {
             }
         }
         // Sampling what an earlier pass rendered: make it visible.
+        used.extend_from_slice(&stored);
         self.sync_images(&used);
         self.note_sampled(&used);
+        // What a storage image gets written here is the GPU's (not reloaded
+        // from guest memory, read back when asked) and is made visible
+        // before its next use.
+        if !stored.is_empty() {
+            self.storage_written(&stored);
+        }
         Ok(views)
     }
 
@@ -1533,6 +1582,7 @@ impl Backend {
                                 let (buf, off) = self.res.shared_upload(&self.dev, bytes)?;
                                 (buf, off, (bytes.len() as u64).max(16))
                             }
+                            _ if ty == vk::DescriptorType::STORAGE_BUFFER => (self.res.dummy_storage(&self.dev)?, 0, 0x10000),
                             _ => (self.res.dummy_buffer(&self.dev)?, 0, 0x10000),
                         };
                         buffer_infos.push(vk::DescriptorBufferInfo {
@@ -1558,7 +1608,21 @@ impl Backend {
                     }
                     spans.push((false, start, n));
                 }
-                // Storage images and texel buffers are not bound yet.
+                vk::DescriptorType::STORAGE_IMAGE => {
+                    let start = image_infos.len();
+                    for j in 0..n {
+                        let Some((view, _)) = views.get(&(i, j)) else {
+                            return Err("image binding without a view".into());
+                        };
+                        image_infos.push(vk::DescriptorImageInfo {
+                            sampler: vk::Sampler::null(),
+                            image_view: *view,
+                            image_layout: vk::ImageLayout::GENERAL,
+                        });
+                    }
+                    spans.push((false, start, n));
+                }
+                // Texel buffers (storage or sampled) are not bound yet.
                 _ => return Err(format!("{:?} bindings are not supported yet", b.kind)),
             }
         }

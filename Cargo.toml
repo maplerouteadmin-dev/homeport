@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/swrc-formats", "crates/swrc-recomp", "crates/swrc-runtime", "crates/swrc-cli", "crates/swrc-gui", "crates/swrc-vpx", "crates/swrc-profiles"]
+members = ["crates/swrc-formats", "crates/swrc-recomp", "crates/swrc-runtime", "crates/swrc-cli", "crates/swrc-gui", "crates/swrc-vpx", "crates/swrc-profiles", "crates/swrc-server"]
 resolver = "2"
 
 [workspace.dependencies]

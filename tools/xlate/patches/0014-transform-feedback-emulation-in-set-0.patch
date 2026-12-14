@@ -1,0 +1,28 @@
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/ResourceReservations.cs b/src/Ryujinx.Graphics.Shader/Translation/ResourceReservations.cs
+index c89c4d0..c5d2417 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/ResourceReservations.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/ResourceReservations.cs
+@@ -45,7 +45,9 @@ namespace Ryujinx.Graphics.Shader.Translation
+             if (isTransformFeedbackEmulated)
+             {
+                 // Transform feedback emulation currently always uses 4 storage buffers.
+-                _tfeBufferSbBaseBinding = ReservedStorageBuffers;
++                // swrc: every resource is in set 0, numbered by the accessor from 1 (the support buffer is 0); the
++                // accessor starts after these four.
++                _tfeBufferSbBaseBinding = 1;
+                 ReservedStorageBuffers = TfeBuffersCount;
+             }
+ 
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs b/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
+index c7c5629..3743d56 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
+@@ -392,7 +392,7 @@ namespace Ryujinx.Graphics.Shader.Translation
+                 for (int i = 0; i < ResourceReservations.TfeBuffersCount; i++)
+                 {
+                     int binding = resourceManager.Reservations.GetTfeBufferStorageBufferBinding(i);
+-                    BufferDefinition tfeDataBuffer = new(BufferLayout.Std430, 1, binding, $"tfe_data{i}", tfeDataStruct);
++                    BufferDefinition tfeDataBuffer = new(BufferLayout.Std430, 0, binding, $"tfe_data{i}", tfeDataStruct);
+                     resourceManager.Properties.AddOrUpdateStorageBuffer(tfeDataBuffer);
+                 }
+             }

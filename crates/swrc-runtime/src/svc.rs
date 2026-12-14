@@ -75,11 +75,20 @@ fn get_info(k: &mut Kernel, id0: u32, handle: u32, id1: u64) -> KResult<u64> {
         3 => k.alias.1,
         4 => layout::HEAP_BASE,
         5 => layout::HEAP_SIZE,
-        6 | 21 => layout::TOTAL_MEMORY,
+        6 | 21 => k.total_memory,
         7 | 22 => used,
         // SystemResourceSizeTotal / Used (the NPDM's; used: a page table's
         // worth, nothing is really spent).
-        16 | 20 => k.system_resource_size,
+        16 => k.system_resource_size,
+        // UserExceptionContextAddress: 0x200 bytes in the TLS area.
+        // nn::os::SetDyingMessageRegion (Pokemon Scarlet/Violet at start)
+        // writes its region's address and size at +0x1c0.
+        20 => {
+            if k.exception_context == 0 {
+                k.exception_context = k.alloc_tls()?;
+            }
+            k.exception_context
+        }
         17 => k.system_resource_size.min(0x10_0000),
         8 | 9 | 10 => 0,
         11 if id1 < 4 => k.random(),
@@ -299,7 +308,7 @@ pub fn dispatch(k: &mut Kernel, cpu: &mut Cpu, imm: u32) {
         0x30 | 0x31 => {
             let limit = imm == 0x30;
             let v = match (w(2), limit) {
-                (0, true) => layout::TOTAL_MEMORY,
+                (0, true) => k.total_memory,
                 (0, false) => k.heap_size + 0x10_0000,
                 (1, true) => 256,  // threads
                 (2, true) => 1024, // events
@@ -354,15 +363,32 @@ fn map_physical(k: &mut Kernel, addr: u64, size: u64) -> KResult<()> {
     // evicts; it took 21 GB of the PC's here).
     let todo = runs(k, addr, size, false);
     let more: u64 = todo.iter().map(|r| r.1).sum();
-    if k.heap_size + k.phys_mapped + more + 0x10_0000 > layout::TOTAL_MEMORY {
+    if k.heap_size + k.phys_mapped + more + 0x10_0000 > k.total_memory {
         return Err(result::LIMIT_REACHED);
     }
     for (a, n) in todo {
         k.mem.map(a, n, state::NORMAL, perm::RW)?;
         k.phys_mapped += n;
+        // SWRC_WATCH_MAPPED=addr[,len] (hex): a write watchpoint armed when
+        // the page is first mapped here (start-up, before any frame).
+        if let Some(w) = crate::envs::var("SWRC_WATCH_MAPPED") {
+            let mut it = w.split(',').map(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+            if let Some(Some(w)) = it.next()
+                && w >= a
+                && w < a + n
+            {
+                crate::crash::arm_watch(w, it.next().flatten().unwrap_or(8));
+            }
+        }
+        if let Some(w) = crate::envs::var("SWRC_POLL").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            && w >= a
+            && w < a + n
+        {
+            crate::crash::poll(w);
+        }
     }
     if crate::env_flag!("SWRC_PHYSLOG") || (k.phys_mapped - more) >> 28 != k.phys_mapped >> 28 {
-        eprintln!("[vamm] {} MB mapped (+{} KB), heap {} MB", k.phys_mapped >> 20, more >> 10, k.heap_size >> 20);
+        eprintln!("[vamm] {} MB mapped (+{} KB at {addr:#x}+{size:#x}), heap {} MB", k.phys_mapped >> 20, more >> 10, k.heap_size >> 20);
     }
     Ok(())
 }
@@ -374,6 +400,9 @@ fn unmap_physical(k: &mut Kernel, addr: u64, size: u64) -> KResult<()> {
     }
     if !in_region(addr, size, k.alias.0, k.alias.1) {
         return Err(result::INVALID_MEMORY_REGION);
+    }
+    if crate::env_flag!("SWRC_PHYSLOG") {
+        eprintln!("[vamm] unmap {addr:#x}+{size:#x}");
     }
     for (a, n) in runs(k, addr, size, true) {
         k.mem.unmap(a, n)?;

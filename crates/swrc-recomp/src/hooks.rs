@@ -110,8 +110,32 @@ const SSBU_13_0_5_PATCHES: &[Patch] = &[
     (0x37caf68, 0xb26113e9, 0xd2c00029), // region end bound
 ];
 
+/// Pokémon Violet 4.0.0: Trinity's per-frame rendezvous. Its completer
+/// (main+0x2d0010c) sets the release flag with a plain `strb` and then reads
+/// the main thread's state word with `ldar`; a load-acquire doesn't order an
+/// earlier plain store (nor does x86: a store may pass a later load), so the
+/// flag can land after main has read it, reset its state and parked, and
+/// nothing wakes it: the picture stops while sound goes on. A `dmb ish`
+/// between the two, in the word of `mov x29, sp` (nothing in the function
+/// reads x29; backtraces skip its frame). The finding and the fix are
+/// nxnative's (github.com/seedds/nxnative, docs/reference/threads.md,
+/// issue #1250; MIT License), which gives Scarlet 4.0.0's completer at the
+/// same offset; checked against our dump.
+const VIOLET_4_0_0_PATCHES: &[Patch] = &[
+    (0x2d00114, 0x910003fd, 0xf940f408), // mov x29, sp -> ldr x8, [x0, #0x1e8]
+    (0x2d00118, 0xf940f408, 0x52800029), // -> mov w9, #1
+    (0x2d0011c, 0x52800029, 0x39083109), // -> strb w9, [x8, #0x20c] (the release flag)
+    (0x2d00120, 0x39083109, 0xd5033bbf), // -> dmb ish, before ldrb / ldar of the state word
+];
+
 /// (main module build ID, patches): applied whole or not at all.
-const PATCH_TABLES: &[(&str, &[Patch])] = &[("21450C647B8C5940ED5B68218EA128FD3C5D597D", SSBU_13_0_5_PATCHES)];
+const PATCH_TABLES: &[(&str, &[Patch])] = &[
+    ("21450C647B8C5940ED5B68218EA128FD3C5D597D", SSBU_13_0_5_PATCHES),
+    ("709BFD66115298640155FCC4979DBA151C7CC79A", VIOLET_4_0_0_PATCHES),
+    // Scarlet 4.0.0: the same code as Violet 4.0.0 but for one version
+    // flag (main+0x149c9c8) and the build ID; the same patch.
+    ("421C5411B487EB4D049DD065FEC9547773E8E598", VIOLET_4_0_0_PATCHES),
+];
 
 /// Applies this program's instruction patches to the image (both the
 /// analysed and the loaded bytes) before anything is lifted. Returns how

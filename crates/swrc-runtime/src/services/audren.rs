@@ -322,6 +322,13 @@ impl Renderer {
                 if next > now {
                     std::thread::sleep(next - now);
                 } else if now - next > period * 4 {
+                    // Logged at the 1st, 8th, 64th... stall (each one skips
+                    // that much sound).
+                    static LATE: AtomicU64 = AtomicU64::new(0);
+                    let n = LATE.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() && n.trailing_zeros() % 3 == 0 {
+                        eprintln!("[audren] clock {:.0} ms late, starting over ({n} times)", (now - next).as_secs_f64() * 1e3);
+                    }
                     next = now;
                 }
                 if started.load(Ordering::Relaxed) {

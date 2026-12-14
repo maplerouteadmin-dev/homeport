@@ -1,0 +1,14 @@
+[package]
+name = "swrc-server"
+version = "0.1.0"
+edition = "2024"
+description = "Homeport's online play server: a self-hosted stand-in for the game servers."
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+ring = "0.17"
+rmpv = "1"
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true

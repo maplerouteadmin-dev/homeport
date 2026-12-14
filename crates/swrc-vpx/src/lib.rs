@@ -23,6 +23,8 @@ unsafe extern "C" {
     fn swrc_vpx_error(d: *mut RawDecoder) -> *const c_char;
     fn swrc_vpx_version() -> *const c_char;
     fn swrc_vpx_close(d: *mut RawDecoder);
+    fn swrc_vpx_simd_level() -> *const c_char;
+    fn swrc_vpx_simd_check(checks: *mut c_uint, msg: *mut c_char, cap: usize) -> c_uint;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +123,27 @@ pub fn version() -> String {
     unsafe { CStr::from_ptr(swrc_vpx_version()) }.to_string_lossy().into_owned()
 }
 
+/// The x86 SIMD level libvpx's decoders use on this CPU: "avx2", "ssse3" or
+/// "sse2" (chosen at run time; `VPX_SIMD_CAPS=0` in the environment forces
+/// the plain C functions).
+pub fn simd_level() -> &'static str {
+    unsafe { CStr::from_ptr(swrc_vpx_simd_level()) }.to_str().unwrap_or("?")
+}
+
+/// Compares libvpx's SIMD decode functions with its C reference on random
+/// input (src/simd_check.c): the number of comparisons made, or the first
+/// mismatch.
+pub fn simd_check() -> Result<u32, String> {
+    let mut checks: c_uint = 0;
+    let mut msg = [0 as c_char; 256];
+    let bad = unsafe { swrc_vpx_simd_check(&mut checks, msg.as_mut_ptr(), msg.len()) };
+    if bad == 0 {
+        return Ok(checks);
+    }
+    let first = unsafe { CStr::from_ptr(msg.as_ptr()) }.to_string_lossy();
+    Err(format!("{bad} of {checks} comparisons differ from the C reference; first: {first}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +167,16 @@ mod tests {
             strides: [8, 4, 4],
         };
         assert_eq!(f.to_nv12(), [1, 2, 3, 4, 5, 6, 7, 8, 10, 20, 11, 21]);
+    }
+
+    /// Every SIMD function the decoders dispatch to gives the C reference's
+    /// bytes: the convolutions (with Homeport's stand-in kernels), inverse
+    /// transforms and loop filters, on random input.
+    #[test]
+    fn simd_matches_c_reference() {
+        let checks = simd_check().unwrap();
+        println!("simd level {}: {checks} comparisons", simd_level());
+        assert!(checks > 100_000, "{checks} comparisons: the checks did not run");
     }
 
     #[test]

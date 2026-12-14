@@ -380,6 +380,9 @@ impl Exec {
 enum Job {
     Submit(Exec, Vec<Arc<Vec<Op>>>),
     Present(Exec, u64, u32),
+    /// A movie frame for the texture at the address, as tightly packed
+    /// rows (`write_texture_rows`), loaded in order with the work before it.
+    Rows(crate::memory::GuestMemory, u64, Vec<u8>),
 }
 
 struct Queue {
@@ -451,6 +454,20 @@ fn queue() -> &'static Queue {
                                 None => completed(executed),
                             }
                         }
+                        Job::Rows(mem, texture, rows) => match gpu() {
+                            Some(mut g) => {
+                                if g.get(texture).is_some()
+                                    && let Err(e) = g.upload_rows(&mem, texture, &rows)
+                                {
+                                    eprintln!("[nvn] movie frame for texture 0x{texture:x}: {e}");
+                                }
+                                g.tag = executed;
+                                g.submit();
+                                completed(g.completed_tag);
+                                finish_presents(&mut g);
+                            }
+                            None => completed(executed),
+                        },
                         Job::Present(mut x, window, index) => {
                             present(&mut x, window, index);
                             // A frame read back from the GPU is shown once
@@ -1030,6 +1047,24 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     }
                 }
                 let subs: Vec<(u32, u32)> = (0..=n).map(sub).collect();
+                // Layered targets bound whole (no layer chosen by the view):
+                // the pass renders all their layers (the fewest of them).
+                let layers = if crate::vk::layered_targets() {
+                    let whole = |i: usize, t: &Target| {
+                        let v = op.data.get(i * ENTRY + TEXTURE_CAPTURE..(i + 1) * ENTRY).unwrap_or(&[]);
+                        let w = u32::from_le_bytes(v.get(0..4).and_then(|b| b.try_into().ok()).unwrap_or([0; 4]));
+                        (w & 2 == 0 && t.depth > 1).then_some(t.depth)
+                    };
+                    let all: Vec<Option<u32>> = colors
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, t)| t.as_ref().map(|t| whole(i, t)))
+                        .chain(depth.as_ref().map(|t| whole(n, t)))
+                        .collect();
+                    if !all.is_empty() && all.iter().all(|l| l.is_some()) { all.iter().flatten().copied().min().unwrap_or(1) } else { 1 }
+                } else {
+                    1
+                };
                 // SWRC_RTLOG=1: each render target set (address, size, levels, view layer/level, raw view words).
                 if crate::env_flag!("SWRC_RTLOG") {
                     for (i, t) in colors.iter().enumerate() {
@@ -1068,7 +1103,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     };
                     let keys: Vec<Option<u64>> = colors.iter().map(|t| key(*t, c)).collect();
                     let dk = key(depth, c);
-                    g.set_targets_at(keys, dk, subs);
+                    g.set_targets_layered(keys, dk, subs, layers);
                 }
             }
             K::SetScissors => {
@@ -1254,6 +1289,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     match g.image(&c.k.mem, t.surface()) {
                         Ok(k) => {
                             let (colors, depth, subs) = g.bound();
+                            let layers = g.layers();
                             let sub = (r.z.max(0) as u32 + vlayer, vlevel);
                             g.set_targets_at(vec![Some(k)], None, vec![sub, (0, 0)]);
                             let rect = Rect {
@@ -1263,7 +1299,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                                 h: r.h.max(0) as u32,
                             };
                             g.clear(Clear::Color { index: 0, value }, rect);
-                            g.set_targets_at(colors, depth, subs);
+                            g.set_targets_layered(colors, depth, subs, layers);
                         }
                         Err(e) => gpu_error(c, "texture clear", e),
                     }
@@ -1355,7 +1391,12 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
             }
             // Synchronisation: every submission completes before the next.
             K::Barrier => {}
-            K::DrawArrays | K::DrawArraysInstanced | K::DrawElements | K::DrawElementsBaseVertex | K::DrawElementsInstanced
+            K::DrawArrays
+            | K::DrawArraysInstanced
+            | K::DrawElements
+            | K::DrawElementsBaseVertex
+            | K::DrawElementsInstanced
+            | K::DrawElementsIndirect
                 if state().lock().unwrap().hidden => {}
             // Samples-passed counter (type 1) resets and reports bracket an
             // occlusion test's box (vk/occlusion.rs).
@@ -1365,6 +1406,9 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     g.occlusion_reset();
                 }
             }
+            // Other counters are not counted (they report 0, or the clock
+            // for timestamps): nothing to reset.
+            K::ResetCounter => {}
             _ if {
                 let mut g = gpu();
                 super::draw::execute(c, op, g.as_deref_mut())
@@ -1520,8 +1564,6 @@ pub fn write_texture_rows(k: &mut crate::kernel::Kernel, texture: u64, rows: &[u
         .and_then(Target::from_bytes)
         .ok_or("not a texture")?;
     let (_, bpp) = crate::vk::target::vk_format(t.format).ok_or_else(|| format!("format 0x{:x} is not supported yet", t.format))?;
-    // In order with the queued GPU work.
-    drain();
     let s = t.surface();
     let mut guest = k
         .mem
@@ -1529,10 +1571,11 @@ pub fn write_texture_rows(k: &mut crate::kernel::Kernel, texture: u64, rows: &[u
         .map_err(|e| format!("texture at 0x{:x}: 0x{e:x}", s.addr))?;
     s.pack(bpp, rows, &mut guest);
     k.mem.write(s.addr, &guest).map_err(|e| format!("texture at 0x{:x}: 0x{e:x}", s.addr))?;
-    if let Some(mut g) = gpu()
-        && g.get(t.addr).is_some()
-    {
-        g.upload(&k.mem, t.addr)?;
+    // Loaded by the GPU queue in order with the work queued before it,
+    // rather than waiting here for all of it to finish (Link's Awakening's
+    // intro on the Deck waited ~6 ms a movie frame).
+    if BACKEND.get().is_some_and(|b| b.is_some()) {
+        enqueue(Job::Rows(k.mem.view(), t.addr, rows.to_vec()));
     }
     Ok(())
 }
@@ -1903,7 +1946,12 @@ pub(super) static CMDSTATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sy
 fn is_draw(k: K) -> bool {
     matches!(
         k,
-        K::DrawArrays | K::DrawElements | K::DrawElementsBaseVertex | K::DrawArraysInstanced | K::DrawElementsInstanced
+        K::DrawArrays
+            | K::DrawElements
+            | K::DrawElementsBaseVertex
+            | K::DrawArraysInstanced
+            | K::DrawElementsInstanced
+            | K::DrawElementsIndirect
     )
 }
 
@@ -2240,13 +2288,32 @@ fn present(c: &mut Exec, window: u64, index: u32) {
     // Shield draws 1280x720 into the corner of its 1920x1080 textures.
     let crop = {
         let r = |i: u64| c.r32(window + win::CROP + 4 * i);
-        let (x, y, w, h) = (r(0), r(1), r(2), r(3));
+        let (x, y, mut w, mut h) = (r(0), r(1), r(2), r(3));
+        // No crop set: the window shows the layer's size, 1280x720 in
+        // handheld mode (what the console reports as its display). Link's
+        // Awakening draws 1280x720 into the corner of 1920x1080 textures
+        // without nvnWindowSetCrop (Shield and ACNH set it); on a Steam Deck
+        // its picture was two thirds of the screen, in the corner.
+        if w == 0 && h == 0 && crate::graphics::handheld() && t.width > 1280 && t.height > 720 {
+            (w, h) = (1280, 720);
+        }
         let whole = x == 0 && y == 0 && w == t.width && h == t.height;
         (w > 0 && h > 0 && !whole && x + w <= t.width && y + h <= t.height && t.width > 0 && t.height > 0).then(|| {
             let (tw, th) = (t.width as f32, t.height as f32);
             [x as f32 / tw, y as f32 / th, w as f32 / tw, h as f32 / th]
         })
     };
+    {
+        // Logged when the window texture's size or crop changes.
+        static LAST: std::sync::Mutex<(u32, u32, [u32; 4])> = std::sync::Mutex::new((0, 0, [0; 4]));
+        let r = |i: u64| c.r32(window + win::CROP + 4 * i);
+        let now = (t.width, t.height, [r(0), r(1), r(2), r(3)]);
+        let mut last = LAST.lock().unwrap();
+        if *last != now {
+            *last = now;
+            eprintln!("[nvn] window texture {}x{}, crop {:?} (handheld {})", t.width, t.height, now.2, crate::graphics::handheld());
+        }
+    }
     if let Some(mut g) = gpu() {
         // SWRC_DUMP_TEXTURES=N: textures sampled for frame N + 1 (armed
         // from present N to present N + 1).

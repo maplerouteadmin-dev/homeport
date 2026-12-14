@@ -110,8 +110,11 @@ pub enum Kind {
     /// A combined texture: its NVN texture slot, whether it is a texel
     /// buffer, and its Ryujinx SamplerType (dimension, array, shadow bits).
     Texture { slot: u32, buffer: bool, ty: u32 },
-    /// A storage image slot.
-    Image { slot: u32, buffer: bool },
+    /// A storage image slot (the translator's texture slot: 32 + the NVN
+    /// image slot), whether it is a texel buffer, and its SamplerType.
+    Image { slot: u32, buffer: bool, ty: u32 },
+    /// Transform feedback buffer n, written by an emulating vertex shader.
+    Feedback(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -126,7 +129,7 @@ impl Binding {
     pub fn descriptor_type(&self) -> vk::DescriptorType {
         match self.kind {
             Kind::Support | Kind::Uniform(_) => vk::DescriptorType::UNIFORM_BUFFER,
-            Kind::Storage { .. } => vk::DescriptorType::STORAGE_BUFFER,
+            Kind::Storage { .. } | Kind::Feedback(_) => vk::DescriptorType::STORAGE_BUFFER,
             Kind::Texture { buffer: false, .. } => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
             Kind::Texture { buffer: true, .. } => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
             Kind::Image { buffer: false, .. } => vk::DescriptorType::STORAGE_IMAGE,
@@ -170,6 +173,14 @@ pub fn bindings(stage: Stage, t: &Translated) -> Vec<Binding> {
             count: 1,
         });
     }
+    if t.tfe_base >= 0 {
+        out.extend((0..4).map(|i| Binding {
+            binding: base + t.tfe_base as u32 + i,
+            stage,
+            kind: Kind::Feedback(i),
+            count: 1,
+        }));
+    }
     for b in &t.textures {
         let buffer = b.kind & 0xFF == SAMPLER_BUFFER;
         out.push(Binding {
@@ -191,6 +202,7 @@ pub fn bindings(stage: Stage, t: &Translated) -> Vec<Binding> {
             kind: Kind::Image {
                 slot: texture_slot(b.slot),
                 buffer,
+                ty: b.kind,
             },
             count: b.count.max(1),
         });

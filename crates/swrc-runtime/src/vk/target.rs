@@ -592,6 +592,9 @@ pub struct Image {
     /// An ASTC texture the GPU cannot sample: an RGBA8 image, decoded on
     /// the CPU when loaded (`super::astc`).
     pub astc: bool,
+    /// Made with storage usage (`super::storage_images`): shaders may load,
+    /// store and do atomics on it.
+    pub storage: bool,
 }
 
 /// Whether a render target of this shape may be rendered at the resolution
@@ -666,7 +669,17 @@ impl Image {
         } else {
             vk::ImageUsageFlags::COLOR_ATTACHMENT
         };
-        let usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED | attach;
+        let mut usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED | attach;
+        // Colour images whose format allows it may be bound as storage
+        // images (super::storage_images; per game).
+        let storage = attach == vk::ImageUsageFlags::COLOR_ATTACHMENT
+            && super::storage_images()
+            && unsafe { dev.instance.get_physical_device_format_properties(dev.physical, format) }
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::STORAGE_IMAGE);
+        if storage {
+            usage |= vk::ImageUsageFlags::STORAGE;
+        }
         let three_d = surface.kind == Kind::Tex3D;
         let (image_type, base_flags) = if three_d {
             (vk::ImageType::TYPE_3D, vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE)
@@ -793,6 +806,7 @@ impl Image {
             scale,
             shadow: None,
             astc,
+            storage,
         })
     }
 
@@ -858,8 +872,74 @@ impl Image {
         }
     }
 
+    /// A 2D array view of layers 0..`count` at mip `level`, to render a
+    /// layered pass into (a 3D image's slices as layers). Cached with the
+    /// single-layer views under layer `LAYERED | count`.
+    pub fn layered_view(&mut self, d: &ash::Device, level: u32, count: u32) -> vk::ImageView {
+        const LAYERED: u32 = 0x8000_0000;
+        let level = level.min(self.levels.saturating_sub(1));
+        let count = count.min(self.surface.layer_count()).max(1);
+        if let Some((_, v)) = self.attach_views.iter().find(|(k, _)| *k == (LAYERED | count, level)) {
+            return *v;
+        }
+        let info = vk::ImageViewCreateInfo::default()
+            .image(self.image)
+            .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+            .format(self.format)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(self.aspect())
+                    .base_mip_level(level)
+                    .level_count(1)
+                    .base_array_layer(0)
+                    .layer_count(count),
+            );
+        match unsafe { d.create_image_view(&info, None) } {
+            Ok(v) => {
+                self.attach_views.push(((LAYERED | count, level), v));
+                v
+            }
+            Err(_) => self.attachment_view(d, 0, level),
+        }
+    }
+
     /// A sampling view as `want` with swizzle `swizzle` (made once, then cached).
+    /// A view for binding as a storage image: identity swizzle, the first
+    /// level (None: the image was not made with storage usage).
+    pub fn storage_view(&mut self, d: &ash::Device, want: vk::ImageViewType) -> Option<vk::ImageView> {
+        if !self.storage {
+            return None;
+        }
+        // (Kept among the extra views under a swizzle no sampling view has.)
+        const STORAGE_KEY: u16 = 0x4000;
+        if let Some((_, _, v)) = self.extra_views.iter().find(|(t, s, _)| *t == want && *s == STORAGE_KEY) {
+            return Some(*v);
+        }
+        let layer_count = match want {
+            vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_3D => 1,
+            _ => self.surface.layer_count(),
+        };
+        let view = unsafe {
+            d.create_image_view(
+                &vk::ImageViewCreateInfo::default().image(self.image).view_type(want).format(self.format).subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(1)
+                        .layer_count(layer_count),
+                ),
+                None,
+            )
+        }
+        .ok()?;
+        self.extra_views.push((want, STORAGE_KEY, view));
+        Some(view)
+    }
+
+    /// `swizzle`: NVN's component swizzle (12 bits, 0: identity) and bit 15
+    /// for the stencil of a depth/stencil image (nvn::draw::texture).
     pub fn view_as(&mut self, d: &ash::Device, want: vk::ImageViewType, swizzle: u16) -> Option<vk::ImageView> {
+        let stencil = swizzle & 0x8000 != 0 && self.aspect().contains(vk::ImageAspectFlags::STENCIL);
+        let swizzle = swizzle & 0x0FFF;
         let swizzle = if swizzle == 0 { SWIZZLE_IDENTITY } else { swizzle };
         let layers = self.surface.layer_count();
         // Which views this image can give.
@@ -871,7 +951,7 @@ impl Image {
         if !ok {
             return None;
         }
-        if swizzle == SWIZZLE_IDENTITY {
+        if swizzle == SWIZZLE_IDENTITY && !stencil {
             if want == self.kind.view_type() {
                 return Some(self.sample_view);
             }
@@ -879,10 +959,14 @@ impl Image {
                 return Some(self.array_view);
             }
         }
-        if let Some((_, _, v)) = self.extra_views.iter().find(|(t, s, _)| *t == want && *s == swizzle) {
+        // (Stencil views are kept with bit 15 set in their swizzle.)
+        let key = swizzle | (stencil as u16) << 15;
+        if let Some((_, _, v)) = self.extra_views.iter().find(|(t, s, _)| *t == want && *s == key) {
             return Some(*v);
         }
-        let aspect = if self.depth && self.aspect().contains(vk::ImageAspectFlags::DEPTH) {
+        let aspect = if stencil {
+            vk::ImageAspectFlags::STENCIL
+        } else if self.depth && self.aspect().contains(vk::ImageAspectFlags::DEPTH) {
             vk::ImageAspectFlags::DEPTH
         } else {
             self.aspect()
@@ -927,7 +1011,7 @@ impl Image {
             )
         }
         .ok()?;
-        self.extra_views.push((want, swizzle, view));
+        self.extra_views.push((want, key, view));
         Some(view)
     }
 

@@ -89,6 +89,7 @@ mod games;
 mod icon;
 mod library;
 mod net;
+mod online;
 mod report;
 mod steam;
 mod sync;
@@ -359,6 +360,13 @@ struct SwrcApp {
     move_note: String,
     /// The Link another computer window is open.
     link_open: bool,
+    /// The Play online with friends window, and its servers found on this
+    /// network (None: still looking), the address typed, and a note.
+    online_open: bool,
+    online_found: std::sync::Arc<std::sync::Mutex<Option<Vec<online::Found>>>>,
+    online_addr: String,
+    online_note: String,
+    online_mode: online::Mode,
     /// Homeport's profiles (players), as last read; the Profiles window is
     /// open; the profile being renamed and the name typed.
     profiles: swrc_profiles::Store,
@@ -436,6 +444,11 @@ impl Default for SwrcApp {
             sync_open: false,
             sync_note: String::new(),
             link_open: false,
+            online_open: false,
+            online_found: Default::default(),
+            online_addr: String::new(),
+            online_note: String::new(),
+            online_mode: online::load(),
             profiles: swrc_profiles::Store::default(),
             profiles_open: false,
             profile_edit: None,
@@ -1486,6 +1499,7 @@ impl SwrcApp {
                 // build (the earlier steps can take a while). If it can't
                 // be reached, this machine compiles, as it would anyway.
                 let env = match (&helper, name.as_str()) {
+                    _ if play => online::game_env(),
                     (Some(id), "build") => match net::compile_helper_env(id) {
                         Ok(env) => env,
                         Err(e) => {
@@ -1557,6 +1571,10 @@ impl SwrcApp {
                         self.problem = Some(self.crash_report());
                     }
                     if self.action == Some(Action::Play) {
+                        // Back in front when the game closes, so the
+                        // controller (and keyboard) drive Homeport again
+                        // without a click.
+                        context.send_viewport_cmd(egui::ViewportCommand::Focus);
                         net::set_playing(&self.play_target, false);
                         // The save chosen in the game window.
                         self.play_slot = games::Slots::load(&self.play_target).current;
@@ -2249,6 +2267,199 @@ impl SwrcApp {
         if !open {
             self.profiles_open = false;
             self.profile_edit = None;
+        }
+    }
+
+    /// Online play in the side panel: what it's set to, or the way in.
+    fn online_box(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new("ONLINE PLAY").size(13.0).strong().color(brand::MUTED));
+        ui.add_space(4.0);
+        match self.online_mode.clone() {
+            online::Mode::Off => {
+                ui.label(
+                    egui::RichText::new("Visit each other's islands and play together, with Homeport's own server.")
+                        .size(12.0)
+                        .color(brand::MUTED),
+                );
+                ui.add_space(4.0);
+                if ui
+                    .add(Self::big("🌐  Play online", brand::TEAL).min_size(egui::vec2(ui.available_width(), 38.0)))
+                    .clicked()
+                {
+                    self.open_online();
+                }
+            }
+            online::Mode::Host => {
+                ui.label(egui::RichText::new("🌐 Hosting online play").strong().color(brand::TEAL));
+                let at = online::lan_ip().map(|ip| ip.to_string()).unwrap_or_else(|| "not on a network".into());
+                ui.label(egui::RichText::new(format!("Friends on your Wi-Fi find this computer by itself (address {at}).")).size(12.0).color(brand::MUTED));
+                ui.horizontal(|ui| {
+                    if ui.small_button("Change").clicked() {
+                        self.open_online();
+                    }
+                    if ui.small_button("Turn off").clicked() {
+                        self.set_online(online::Mode::Off);
+                    }
+                });
+            }
+            online::Mode::Join { name, addr, .. } => {
+                let who = if name.is_empty() { addr.clone() } else { name };
+                ui.label(egui::RichText::new(format!("🌐 Online with {who}")).strong().color(brand::TEAL));
+                ui.label(egui::RichText::new("Games start with online play on.").size(12.0).color(brand::MUTED));
+                ui.horizontal(|ui| {
+                    if ui.small_button("Change").clicked() {
+                        self.open_online();
+                    }
+                    if ui.small_button("Turn off").clicked() {
+                        self.set_online(online::Mode::Off);
+                    }
+                });
+            }
+        }
+        if !self.online_note.is_empty() && !self.online_open {
+            ui.label(egui::RichText::new(&self.online_note).size(12.0).color(brand::SAND));
+        }
+    }
+
+    /// Opens Play online with friends and starts looking for servers.
+    fn open_online(&mut self) {
+        self.online_open = true;
+        self.online_note.clear();
+        self.look_for_servers();
+    }
+
+    fn look_for_servers(&mut self) {
+        let found = self.online_found.clone();
+        *found.lock().unwrap() = None;
+        thread::spawn(move || {
+            let list = online::discover(Duration::from_millis(2500));
+            *found.lock().unwrap() = Some(list);
+        });
+    }
+
+    /// Keeps a new online play choice (hosting: the server starts now).
+    fn set_online(&mut self, mode: online::Mode) {
+        self.online_note.clear();
+        if self.online_mode == online::Mode::Host && mode != online::Mode::Host {
+            online::stop_server();
+        }
+        if mode == online::Mode::Host
+            && let Err(e) = online::ensure_server()
+        {
+            self.online_note = e;
+            return;
+        }
+        online::store(&mode);
+        self.online_mode = mode;
+        self.online_open = false;
+    }
+
+    /// Play online with friends: host, or join a server found on this
+    /// network (or at an address a friend sent).
+    fn online_window(&mut self, ctx: &egui::Context) {
+        if !self.online_open {
+            return;
+        }
+        let mut open = true;
+        let mut choice: Option<online::Mode> = None;
+        let mut again = false;
+        let found = self.online_found.lock().unwrap().clone();
+        let mut addr = self.online_addr.clone();
+        let note = self.online_note.clone();
+        let me = online::lan_ip();
+        egui::Window::new(egui::RichText::new("Play online with friends").size(18.0).strong())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(18)))
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.label(
+                    egui::RichText::new("One computer hosts; everyone else joins it. Then just play: visit with a Dodo Code as usual.")
+                        .color(brand::TEXT),
+                );
+                ui.add_space(10.0);
+                // Join: servers on this network, as big buttons.
+                ui.label(egui::RichText::new("JOIN A FRIEND").size(13.0).strong().color(brand::MUTED));
+                match &found {
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(egui::RichText::new("Looking on your Wi-Fi…").color(brand::MUTED));
+                        });
+                    }
+                    Some(list) => {
+                        let others: Vec<_> = list.iter().filter(|f| me.is_none_or(|ip| !f.addr.starts_with(&format!("{ip}:")))).collect();
+                        if others.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No one is hosting on your Wi-Fi yet. On the computer that hosts, pick Host for friends first.")
+                                    .size(12.0)
+                                    .color(brand::MUTED),
+                            );
+                        }
+                        for f in others {
+                            let name = if f.name.is_empty() { f.addr.clone() } else { f.name.clone() };
+                            if ui
+                                .add(Self::big(&format!("Join {name}"), brand::TEAL).min_size(egui::vec2(ui.available_width(), 40.0)))
+                                .clicked()
+                            {
+                                choice = Some(online::Mode::Join { name: f.name.clone(), addr: f.addr.clone(), pin: f.pin.clone() });
+                            }
+                        }
+                        if ui.small_button("Look again").clicked() {
+                            again = true;
+                        }
+                    }
+                }
+                ui.add_space(4.0);
+                ui.collapsing(egui::RichText::new("Friend not on your Wi-Fi? Type the address they sent").size(12.0).color(brand::MUTED), |ui| {
+                    ui.horizontal(|ui| {
+                        let r = ui.add(egui::TextEdit::singleline(&mut addr).hint_text("address").desired_width(260.0));
+                        text_menu(&r, &mut addr);
+                        if ui.add_enabled(!addr.trim().is_empty(), egui::Button::new("Join")).clicked() {
+                            choice = Some(online::Mode::Join { name: String::new(), addr: addr.trim().to_owned(), pin: String::new() });
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+                // Host: one button.
+                ui.label(egui::RichText::new("OR HOST").size(13.0).strong().color(brand::MUTED));
+                ui.label(
+                    egui::RichText::new("Pick this on one computer only. It runs the server while it's on, even with Homeport closed.")
+                        .size(12.0)
+                        .color(brand::MUTED),
+                );
+                if ui.add(Self::big("Host for friends", brand::SAND).min_size(egui::vec2(ui.available_width(), 40.0))).clicked() {
+                    choice = Some(online::Mode::Host);
+                }
+                if cfg!(windows) {
+                    ui.label(
+                        egui::RichText::new("If Windows asks whether Homeport may use the network, click Allow.")
+                            .size(12.0)
+                            .color(brand::MUTED),
+                    );
+                }
+                if !note.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(&note).color(brand::SAND));
+                }
+            });
+        self.online_addr = addr;
+        if again {
+            self.look_for_servers();
+        }
+        if let Some(mode) = choice {
+            self.set_online(mode);
+        }
+        if !open {
+            self.online_open = false;
+        }
+        if self.online_open {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 
@@ -2992,6 +3203,7 @@ impl eframe::App for SwrcApp {
                     .show_inside(ui, |ui| {
                         self.profiles_box(ui);
                         self.sync_box(ui);
+                        self.online_box(ui);
                     });
                 egui::ScrollArea::vertical()
                     .id_salt("library")
@@ -2999,6 +3211,7 @@ impl eframe::App for SwrcApp {
                     .show(ui, |ui| self.library(ui));
             });
         self.link_window(context);
+        self.online_window(context);
         self.profiles_window(context);
         self.delete_build_window(context);
         self.properties_window(context);
@@ -4016,6 +4229,11 @@ fn main() -> eframe::Result {
                 std::process::exit(1);
             }
         }
+    }
+    // `swrc-gui --online host|off|status|join ADDR`: online play, no window
+    // (for scripts, over SSH, or a computer without a screen hosting).
+    if args.get(1).map(String::as_str) == Some("--online") {
+        std::process::exit(online::command(&args[2..]));
     }
     // `swrc-gui --sync-helper`: keeps saves in sync in the background.
     if args.get(1).map(String::as_str) == Some("--sync-helper") {

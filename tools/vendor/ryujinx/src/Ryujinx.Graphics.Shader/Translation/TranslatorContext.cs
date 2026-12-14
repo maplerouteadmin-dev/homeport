@@ -392,7 +392,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                 for (int i = 0; i < ResourceReservations.TfeBuffersCount; i++)
                 {
                     int binding = resourceManager.Reservations.GetTfeBufferStorageBufferBinding(i);
-                    BufferDefinition tfeDataBuffer = new(BufferLayout.Std430, 1, binding, $"tfe_data{i}", tfeDataStruct);
+                    BufferDefinition tfeDataBuffer = new(BufferLayout.Std430, 0, binding, $"tfe_data{i}", tfeDataStruct);
                     resourceManager.Properties.AddOrUpdateStorageBuffer(tfeDataBuffer);
                 }
             }

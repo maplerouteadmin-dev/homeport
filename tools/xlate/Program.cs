@@ -1,4 +1,4 @@
-// swrc_xlate: Maxwell shader code -> SPIR-V (Vulkan) with Ryujinx's shader translator.
+﻿// swrc_xlate: Maxwell shader code -> SPIR-V (Vulkan) with Ryujinx's shader translator.
 //
 // Adapted from totk-pc-recomp's tools/xlate/Program.cs (MIT, Copyright (c) 2026 jhaizhou; see LICENSE.totk-pc-recomp),
 // itself from MacNativeGames' totk_xlate and D2R Mobile's dmsh_xlate. Changes here: the TotK-specific hooks (motion
@@ -12,7 +12,8 @@
 //          instructions), "c1": hex (the program's constant bank, for indirect branch tables),
 //          "tex": {slot: type}, "img": {slot: {type, fmt}}, "attr": {loc: float|sint|uint}, "fout": {idx: ...},
 //          "local": [x, y, z], "shared": bytes, "debug": bool, "reduced": bool, "softfloat64": bool,
-//          "early_fragment_tests": bool, "sbuf_align": int, "subgroup": int, "gather_bias": int }
+//          "early_fragment_tests": bool, "sbuf_align": int, "subgroup": int, "gather_bias": int,
+//          "tfb": {"strides": [4 ints], "locs": [4 hex strings: 128 output word indices each, 0xff unused]} }
 //   Output: <out>/<key>.spv and <out>/<key>.res.json (resource bindings, queried slots, notes).
 //
 // NVN conventions: user uniform buffers are banks c3 and up; the driver bank c2 holds separate texture handles
@@ -46,7 +47,24 @@ static class SwrcXlate
             _code = code;
             _job = job;
             _c1 = job["c1"] is JsonNode h ? Convert.FromHexString((string)h) : Array.Empty<byte>();
+            // Transform feedback, emulated: the vertex shader stores its captured outputs into four storage buffers,
+            // bindings 1-4 (ResourceReservations), at the offsets and vertex count in the support buffer.
+            if (job["tfb"] is JsonObject tfb)
+            {
+                _tfbStrides = tfb["strides"].AsArray().Select(n => (int)n).ToArray();
+                _tfbLocs = tfb["locs"].AsArray().Select(n => Convert.FromHexString((string)n)).ToArray();
+                _binding = 1 + 4;
+            }
         }
+
+        readonly int[] _tfbStrides;
+        readonly byte[][] _tfbLocs;
+        public bool QueryTransformFeedbackEnabled() => _tfbStrides != null;
+        public bool QueryHostSupportsTransformFeedback() => false;
+        public ReadOnlySpan<byte> QueryTransformFeedbackVaryingLocations(int bufferIndex) =>
+            _tfbLocs != null && bufferIndex < _tfbLocs.Length ? _tfbLocs[bufferIndex] : ReadOnlySpan<byte>.Empty;
+        public int QueryTransformFeedbackStride(int bufferIndex) =>
+            _tfbStrides != null && bufferIndex < _tfbStrides.Length ? _tfbStrides[bufferIndex] : 0;
 
         // Indirect branch (BRX) tables are read from c1 with LDC.
         public uint ConstantBuffer1Read(int offset)
@@ -185,6 +203,8 @@ static class SwrcXlate
                 ["frag_out_map"] = p.Info.FragmentOutputMap,
                 ["tex_queried"] = new JsonArray(acc.TexQueried.Select(x => (JsonNode)x).ToArray()),
                 ["img_queried"] = new JsonArray(acc.ImgQueried.Select(x => (JsonNode)x).ToArray()),
+                // Transform feedback buffer i is storage binding tfe_base + i.
+                ["tfe_base"] = acc.QueryTransformFeedbackEnabled() && (string)job["stage"] == "vs" ? 1 : -1,
             };
             foreach (var b in p.Info.CBuffers) res["cbufs"].AsArray().Add((JsonNode)new JsonObject { ["binding"] = b.Binding, ["slot"] = b.Slot });
             foreach (var b in p.Info.SBuffers)

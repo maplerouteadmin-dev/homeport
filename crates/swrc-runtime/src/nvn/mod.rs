@@ -18,6 +18,7 @@
 mod cmd;
 pub use cmd::{download_image, download_image_late, occlusion_on, set_occlusion};
 pub use draw::set_sampler_snapshot;
+pub use draw::follow_depth_direction;
 pub use cmd::{after_unlock, last_job, texture_info, write_texture_rows};
 mod draw;
 pub mod layout;
@@ -228,7 +229,16 @@ pub fn proc_address(hle: &mut Hle, name: &str) -> u64 {
             let name = name.to_string();
             return Arc::new(move |c: &mut Call| {
                 eprintln!("[nvncall] {name}({:x}, {:x}, {:x}, {:x})", c.arg(0), c.arg(1), c.arg(2), c.arg(3));
-                inner(c)
+                let poll = crate::envs::var("SWRC_POLL").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+                let before = poll.and_then(|a| c.k.mem.read_u64(a).ok());
+                let r = inner(c);
+                if let Some(a) = poll
+                    && let after = c.k.mem.read_u64(a).ok()
+                    && after != before
+                {
+                    eprintln!("[nvncall] {name} changed 0x{a:x}: {before:x?} -> {after:x?}");
+                }
+                r
             });
         }
         implemented(name).unwrap_or_else(|| {

@@ -60,8 +60,10 @@ mod smp {
     pub const BORDER: u64 = 0x30; // 4 x 32 bits
     // A builder is 0x40 bytes (SDK 20; Animal Crossing 3.0.x keeps one on
     // the stack right under its saved frame pointer, which a border colour
-    // at 0x38..0x48 overwrote), and a sampler stays within 0x50: the same
-    // engine keeps its own counters straight after one.
+    // at 0x38..0x48 overwrote), and so is a sampler: Pokemon Scarlet/Violet
+    // allocate exactly 0x40 for one from the SDK heap, and a word written at
+    // 0x40 broke the heap's free list in the block after it. Nothing may be
+    // written at or past this offset.
     pub const MAGIC: u64 = 0x40;
     pub const DESC_LEN: usize = 32;
 }
@@ -124,8 +126,10 @@ pub mod tdesc {
     pub const TILE_H: u64 = 0x17; // u8
     pub const LEVELS: u64 = 0x18; // u8
     pub const BASE_LEVEL: u64 = 0x19; // u8
-    /// u16: bit 0 linear, bits 4-15 the component swizzle (3 bits per
-    /// component, NVN_TEXTURE_SWIZZLE values: 0 zero, 1 one, 2 R ... 5 A).
+    /// u16: bit 0 linear, bit 1 stencil (a depth/stencil texture sampled
+    /// for its stencil: vk::stencil_views), bits 4-15 the component swizzle
+    /// (3 bits per component, NVN_TEXTURE_SWIZZLE values: 0 zero, 1 one,
+    /// 2 R ... 5 A).
     pub const LINEAR: u64 = 0x1A;
     pub const STRIDE: u64 = 0x1C; // u32 (linear) or layer size / 512 (block linear)
 }
@@ -254,7 +258,15 @@ fn write_texture_desc(c: &mut Call, at: u64, texture: u64, view_ptr: u64) {
     d[tdesc::LEVELS as usize] = levels as u8;
     d[tdesc::BASE_LEVEL as usize] = base as u8;
     let stride = c.r32(texture + tex::LINEAR_STRIDE);
-    let flags = (stride != 0) as u16 | swizzle << 4;
+    // NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL (1), from the view or else the
+    // texture's builder.
+    let ds_mode = if view_ptr != 0 && c.r32(view_ptr + view::SET) & 32 != 0 {
+        c.r32(view_ptr + view::FORMAT) >> 24
+    } else {
+        c.r32(texture + tb::DS_MODE)
+    };
+    let stencil = ds_mode == 1 && crate::vk::stencil_views();
+    let flags = (stride != 0) as u16 | (stencil as u16) << 1 | swizzle << 4;
     d[tdesc::LINEAR as usize..tdesc::LINEAR as usize + 2].copy_from_slice(&flags.to_le_bytes());
     let s = if stride != 0 {
         stride
@@ -426,7 +438,6 @@ pub fn handler(name: &str) -> Option<Handler> {
         "nvnSamplerInitialize" => h(|c| {
             let (s, b) = (c.arg(0), c.arg(1));
             c.copy(s, b, smp::MAGIC as usize);
-            c.w32(s + smp::MAGIC, 1);
             c.ret(1);
         }),
         "nvnSamplerFinalize" | "nvnSamplerSetDebugLabel" => h(|_| {}),

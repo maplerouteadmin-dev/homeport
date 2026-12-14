@@ -1578,10 +1578,9 @@ impl Devices {
             Panel::Game(_) if keys.contains(&Key::Tab) => Some(Panel::List(0)),
             Panel::Game(_) if keys.contains(&Key::Escape) => None,
             Panel::Game(sel) => {
-                // Resume, Report, Local play, the game's options, Switch
-                // profile, Quit.
+                // Resume, Report, the game's options, Switch profile, Quit.
                 let options = crate::options::offered();
-                let switch = 3 + options.len();
+                let switch = 2 + options.len();
                 let quit = switch + 1;
                 let mut sel = sel.min(quit);
                 for k in keys {
@@ -1589,15 +1588,9 @@ impl Devices {
                         Key::Up => sel = sel.saturating_sub(1),
                         Key::Down => sel = (sel + 1).min(quit),
                         Key::Enter if sel == 0 => return None,
-                        // Local wireless play on or off (saved; read when a
-                        // game starts).
-                        Key::Enter | Key::Left | Key::Right if sel == 2 => {
-                            self.settings.network.local_play = !self.settings.network.local_play;
-                            self.save();
-                        }
                         // A game's option: at once, and saved.
-                        Key::Enter | Key::Left | Key::Right if (3..switch).contains(&sel) => {
-                            let o = options[sel - 3];
+                        Key::Enter | Key::Left | Key::Right if (2..switch).contains(&sel) => {
+                            let o = options[sel - 2];
                             o.set(!o.on());
                             self.settings.game_options.insert(o.key.to_string(), o.on());
                             self.save();
@@ -1998,23 +1991,16 @@ impl Devices {
                 lines.push((String::new(), false));
                 lines.push(("Resume".to_string(), sel == 0));
                 lines.push(("Report a problem here".to_string(), sel == 1));
-                let lp = if self.settings.network.local_play { "On" } else { "Off" };
-                lines.push((format!("Local wireless play     < {lp} >"), sel == 2));
                 let options = crate::options::offered();
                 for (i, o) in options.iter().enumerate() {
                     let v = if o.on() { "On" } else { "Off" };
-                    lines.push((format!("{}     < {v} >", o.label), sel == 3 + i));
+                    lines.push((format!("{}     < {v} >", o.label), sel == 2 + i));
                 }
-                lines.push(("Switch profile".to_string(), sel == 3 + options.len()));
-                lines.push(("Quit game".to_string(), sel == 4 + options.len()));
+                lines.push(("Switch profile".to_string(), sel == 2 + options.len()));
+                lines.push(("Quit game".to_string(), sel == 3 + options.len()));
                 lines.push((String::new(), false));
                 lines.push((
                     "Report a problem here (or F9 while playing) keeps this moment for a report you send from Homeport later, and returns to the game."
-                        .to_string(),
-                    false,
-                ));
-                lines.push((
-                    "Local wireless play lets games find each other on your home network (Animal Crossing's airport, Pokémon's Y-Comm). It takes effect the next time the game starts."
                         .to_string(),
                     false,
                 ));

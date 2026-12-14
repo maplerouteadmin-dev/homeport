@@ -179,8 +179,12 @@ impl AudioOut {
             }
             if written < out.len() && prime > 0 {
                 self.primed.store(false, Ordering::Relaxed);
-                if crate::env_flag!("SWRC_AUDIOLOG") {
-                    eprintln!("audio: ran dry ({} of {} frames)", written / 2, out.len() / 2);
+                // Logged at the 1st, 10th, 100th... time (the sound skips
+                // each time: a late renderer thread or a starved host).
+                static DRY: AtomicU64 = AtomicU64::new(0);
+                let n = DRY.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() && n.trailing_zeros() % 3 == 0 || crate::env_flag!("SWRC_AUDIOLOG") {
+                    eprintln!("audio: ran dry ({} of {} frames), {n} times", written / 2, out.len() / 2);
                 }
             }
         }
@@ -313,21 +317,53 @@ fn play_device(weak: &std::sync::Weak<AudioOut>, stop: &AtomicBool) -> Result<()
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or("no default output device")?;
-    let config = device.default_output_config().map_err(|e| e.to_string())?;
-    let rate = config.sample_rate().0;
-    let channels = config.channels() as usize;
-    let mut scratch: Vec<i16> = Vec::new();
-    let mut resampler = Resampler::new(rate);
+    let default = device.default_output_config().map_err(|e| e.to_string())?;
+    if default.sample_format() != cpal::SampleFormat::F32 {
+        return Err(format!("the device wants {:?} samples", default.sample_format()));
+    }
+    // The device's own settings, after the ones asked for first: on Linux
+    // (PipeWire's ALSA plug-in) the default was 44.1 kHz in periods of 43 ms,
+    // which took two of a title's 20 ms buffers at once; Link's Awakening's
+    // movie sound, fed one buffer per release, ran dry between periods on a
+    // Steam Deck. 48 kHz (the console's rate: nothing to resample) in 10 ms
+    // periods, as on Windows.
+    #[allow(unused_mut)]
+    let mut configs = vec![default.config()];
+    #[cfg(target_os = "linux")]
+    {
+        let fits = |c: &cpal::SupportedStreamConfigRange| {
+            c.channels() == default.channels() && c.sample_format() == cpal::SampleFormat::F32 && (c.min_sample_rate().0..=c.max_sample_rate().0).contains(&SAMPLE_RATE)
+        };
+        let rate = device
+            .supported_output_configs()
+            .ok()
+            .and_then(|mut it| it.any(|c| fits(&c)).then_some(SAMPLE_RATE))
+            .unwrap_or(default.sample_rate().0);
+        configs.insert(
+            0,
+            cpal::StreamConfig {
+                channels: default.channels(),
+                sample_rate: cpal::SampleRate(rate),
+                buffer_size: cpal::BufferSize::Fixed(rate / 100),
+            },
+        );
+    }
     let lost = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
     // Milliseconds since `started` of the last callback.
     let last = Arc::new(AtomicU64::new(0));
-    let cb_weak = weak.clone();
-    let cb_last = last.clone();
-    let err_lost = lost.clone();
-    let stream = device
-        .build_output_stream(
-            &config.config(),
+    let mut opened = None;
+    let mut error = String::new();
+    for config in &configs {
+        let rate = config.sample_rate.0;
+        let channels = config.channels as usize;
+        let mut scratch: Vec<i16> = Vec::new();
+        let mut resampler = Resampler::new(rate);
+        let cb_weak = weak.clone();
+        let cb_last = last.clone();
+        let err_lost = lost.clone();
+        let stream = device.build_output_stream(
+            config,
             move |data: &mut [f32], _| {
                 cb_last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
                 let frames = data.len() / channels;
@@ -344,11 +380,22 @@ fn play_device(weak: &std::sync::Weak<AudioOut>, stop: &AtomicBool) -> Result<()
                 err_lost.store(true, Ordering::Relaxed);
             },
             None,
-        )
-        .map_err(|e| e.to_string())?;
-    stream.play().map_err(|e| e.to_string())?;
+        );
+        match stream.map_err(|e| e.to_string()).and_then(|s| s.play().map(|_| s).map_err(|e| e.to_string())) {
+            Ok(s) => {
+                opened = Some((s, rate, channels, config.buffer_size));
+                break;
+            }
+            Err(e) => error = e,
+        }
+    }
+    let Some((_stream, rate, channels, buffer)) = opened else { return Err(error) };
     let name = device.name().unwrap_or_default();
-    eprintln!("swrc: audio output: {name} ({rate} Hz, {channels} channels)");
+    let period = match buffer {
+        cpal::BufferSize::Fixed(n) => format!(", {n}-frame periods"),
+        cpal::BufferSize::Default => String::new(),
+    };
+    eprintln!("swrc: audio output: {name} ({rate} Hz, {channels} channels{period})");
     while !stop.load(Ordering::Relaxed) && weak.strong_count() > 0 {
         std::thread::sleep(Duration::from_millis(50));
         let now = started.elapsed().as_millis() as u64;

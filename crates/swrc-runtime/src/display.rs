@@ -330,6 +330,34 @@ fn apply_icon(win: &minifb::Window) {
 #[cfg(not(windows))]
 fn apply_icon(_win: &minifb::Window) {}
 
+/// Brings the game's window to the front with the keyboard focus, so a
+/// controller works at once (Windows hands controller input only to the
+/// window in front). Started from Homeport the window can open behind it;
+/// Windows lets a program take the front only right after input, so this
+/// sends a lone Alt press first, the way winit's focus_window does.
+#[cfg(windows)]
+fn bring_to_front(win: &minifb::Window) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_MENU};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, SetForegroundWindow};
+    let hwnd = win.get_window_handle() as windows_sys::Win32::Foundation::HWND;
+    unsafe {
+        if GetForegroundWindow() == hwnd {
+            return;
+        }
+        let key = |flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_MENU, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+        };
+        let inputs = [key(0), key(KEYEVENTF_KEYUP)];
+        SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+        SetForegroundWindow(hwnd);
+        BringWindowToTop(hwnd);
+    }
+}
+
+#[cfg(not(windows))]
+fn bring_to_front(_win: &minifb::Window) {}
+
 /// Full screen as a borderless window over the whole monitor (Windows), or
 /// the window manager's full screen (Linux, X11). A Steam Deck's Game
 /// Mode shows games full screen already.
@@ -483,6 +511,17 @@ fn run_window(
         }
     };
     apply_icon(&win);
+    bring_to_front(&win);
+    // Linux: frames presented with Vulkan (see present.rs); drawn with X11
+    // when that is not available.
+    #[cfg(target_os = "linux")]
+    let mut presenter = match crate::present::Presenter::new(&win) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            eprintln!("[window] Vulkan presentation unavailable ({e}); drawing with X11");
+            None
+        }
+    };
     let mut full: Option<fullscreen::Saved> = (cfg!(windows) && crate::graphics::fullscreen()).then_some(fullscreen::Saved);
     // The title shows the figures (Performance > Stats: Title bar).
     let mut titled = false;
@@ -644,6 +683,7 @@ fn run_window(
             match fullscreen::make(title, on, Some(&win)) {
                 Ok(mut w) => {
                     apply_icon(&w);
+                    bring_to_front(&w);
                     devices.attach(&mut w);
                     win = w;
                     full = on.then_some(fullscreen::Saved);
@@ -750,7 +790,29 @@ fn run_window(
         if (ww, wh) == (w, h) {
             crate::graphics::set_shown_size(w, h);
         }
-        let r = if (ww, wh) != (w, h) && ww > 0 && wh > 0 {
+        #[cfg(target_os = "linux")]
+        let presented = match presenter.as_mut() {
+            Some(p) => match p.present(&buf, w, h, crate::graphics::stretch()) {
+                Ok(shown) => {
+                    if let Some((fw, fh)) = shown {
+                        crate::graphics::set_shown_size(fw, fh);
+                    }
+                    win.update();
+                    true
+                }
+                Err(e) => {
+                    eprintln!("[window] Vulkan presentation failed ({e}); drawing with X11");
+                    presenter = None;
+                    false
+                }
+            },
+            None => false,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let presented = false;
+        let r = if presented {
+            Ok(())
+        } else if (ww, wh) != (w, h) && ww > 0 && wh > 0 {
             let (fx, fy, fw, fh) = if crate::graphics::stretch() {
                 (0, 0, ww, wh)
             } else {

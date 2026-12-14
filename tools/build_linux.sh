@@ -19,14 +19,14 @@ out=dist/homeport-linux
 rm -rf "$out"
 mkdir -p "$out"
 
-cargo build --release -p swrc-cli -p swrc-gui
-cp target/release/swrc target/release/swrc-gui "$out/"
+cargo build --release -p swrc-cli -p swrc-gui -p swrc-server
+cp target/release/swrc target/release/swrc-gui target/release/swrc-server "$out/"
 
 # One self-contained file beside swrc (where the runtime looks for it).
 "$DOTNET" publish tools/xlate/swrc_xlate.csproj -c Release -r linux-x64 --self-contained \
     -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o dist/xlate-linux
 cp dist/xlate-linux/swrc_xlate "$out/"
-chmod +x "$out/swrc" "$out/swrc-gui" "$out/swrc_xlate"
+chmod +x "$out/swrc" "$out/swrc-gui" "$out/swrc-server" "$out/swrc_xlate"
 
 cp README.md docs/steam-deck.md "$out/" 2>/dev/null || true
 tar -C dist -czf dist/homeport-linux.tar.gz homeport-linux

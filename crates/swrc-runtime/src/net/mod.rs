@@ -44,14 +44,12 @@ pub struct NetSettings {
 ///
 /// ```toml
 /// [network]
-/// local_play = true
 /// address = "192.168.1.5"      # optional: this machine's address
 /// peers = ["192.168.1.20"]     # optional: friends' addresses to search
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct NetworkFile {
-    pub local_play: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub address: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -71,7 +69,9 @@ impl NetSettings {
     /// `file` overridden by the variables `var` gives.
     pub fn from(file: &NetworkFile, var: impl Fn(&str) -> Option<String>) -> Self {
         let var = |n: &str| var(n).filter(|v| !v.trim().is_empty());
-        let enabled = var("SWRC_LDN").map(|v| v.trim() != "0").unwrap_or(file.local_play);
+        // Always on, as on a console (SWRC_LDN=0 turns it off for tests).
+        // An old `local_play = false` in the file is ignored.
+        let enabled = var("SWRC_LDN").map(|v| v.trim() != "0").unwrap_or(true);
         let port = var("SWRC_LDN_PORT").and_then(|v| v.trim().parse().ok()).unwrap_or(lan_proto::PORT);
         let ip = var("SWRC_LDN_IP").or_else(|| Some(file.address.clone())).and_then(|v| v.trim().parse().ok());
         let peers = parse_peers(&var("SWRC_LDN_PEERS").unwrap_or_else(|| file.peers.join(",")), port);
@@ -141,10 +141,15 @@ pub fn local_ipv4(settings: &NetSettings) -> Ipv4Addr {
             _ => None,
         }
     };
-    settings
-        .peers
-        .iter()
-        .find_map(|p| route(*p))
+    // Online play: the address towards the server (a player reached over
+    // a VPN such as Tailscale hands out that network's address).
+    let online = std::env::var("SWRC_ONLINE_SERVER")
+        .ok()
+        .and_then(|v| v.trim().parse::<Ipv4Addr>().ok())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
+    online
+        .and_then(|ip| route(SocketAddrV4::new(ip, 9)))
+        .or_else(|| settings.peers.iter().find_map(|p| route(*p)))
         .or_else(|| route(SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 1), 9)))
         .or_else(|| route(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 9)))
         .filter(|ip| is_local_address(*ip))
@@ -341,7 +346,11 @@ peers = [\"192.168.1.20\"]
         });
         assert!(!s.enabled);
         assert_eq!(s.ip, Some(Ipv4Addr::new(127, 0, 0, 2)));
-        assert!(!NetSettings::from(&NetworkFile::default(), |_| None).enabled);
+        assert!(NetSettings::from(&NetworkFile::default(), |_| None).enabled);
+        let old: crate::devices::InputSettings = toml::from_str("[network]
+local_play = false
+").unwrap();
+        assert!(NetSettings::from(&old.network, |_| None).enabled);
     }
 
     #[test]

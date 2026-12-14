@@ -87,6 +87,11 @@ fn parse_script(text: &str, base: u64) -> Vec<Press> {
                 "DOWN" => button::DOWN | button::STICK_L_DOWN,
                 "LEFT" => button::LEFT | button::STICK_L_LEFT,
                 "RIGHT" => button::RIGHT | button::STICK_L_RIGHT,
+                // The left stick alone (no D-pad: games that use it for tools).
+                "SUP" => button::STICK_L_UP,
+                "SDOWN" => button::STICK_L_DOWN,
+                "SLEFT" => button::STICK_L_LEFT,
+                "SRIGHT" => button::STICK_L_RIGHT,
                 "RUP" => button::STICK_R_UP,
                 "RDOWN" => button::STICK_R_DOWN,
                 "RLEFT" => button::STICK_R_LEFT,
@@ -164,6 +169,20 @@ pub fn scripted(frame: u64) -> Option<Held> {
                     let frames = w.next().and_then(|v| v.parse().ok()).unwrap_or(3);
                     let file = w.next().unwrap_or("calltrace.txt").to_string();
                     crate::calltrace::arm(frames, file);
+                }
+                // "PEEK <hex address> <length> <file>": append those guest
+                // bytes to a file, as hex (debugging).
+                let mut w = l.split_whitespace();
+                if w.next() == Some("PEEK") {
+                    peek(w.next(), w.next(), w.next().unwrap_or("peek.txt"));
+                }
+                // "WATCH <hex address> [length]": log guest writes there
+                // (as SWRC_WATCH, armed while running; debugging).
+                let mut w = l.split_whitespace();
+                if w.next() == Some("WATCH")
+                    && let Some(a) = w.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok())
+                {
+                    crate::crash::arm_watch(a, w.next().and_then(|n| n.parse().ok()).unwrap_or(8));
                 }
             }
             // A line "DRAWLOG": the next frame's draws are logged (as
@@ -399,6 +418,13 @@ pub fn single_style() {
     SINGLE_STYLE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The console's own controls (the Handheld npad) stay connected when
+/// docked too, with player 1's input (quirks.rs).
+static HANDHELD_DOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn handheld_when_docked() {
+    HANDHELD_DOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn quiet_style_events() {
     STYLE_EVENTS.store(false, std::sync::atomic::Ordering::Relaxed);
 }
@@ -544,8 +570,8 @@ impl HidWriter {
         // the Handheld npad stays disconnected, as on a console. (Link's
         // Awakening takes input on it as "the player picked up the console"
         // and switches to handheld assignment, over and over.)
-        let handheld_ok =
-            crate::graphics::handheld() && cfg.style_set.is_none_or(|s| s & STYLE_HANDHELD != 0) && cfg.ids.as_ref().is_none_or(|ids| ids.contains(&0x20));
+        let handheld_ok = (crate::graphics::handheld() || HANDHELD_DOCKED.load(std::sync::atomic::Ordering::Relaxed))
+            && cfg.style_set.is_none_or(|s| s & STYLE_HANDHELD != 0) && cfg.ids.as_ref().is_none_or(|ids| ids.contains(&0x20));
         // `player` is the npad entry here; the controller driving it is
         // the host player assigned to it (swaps exchange them).
         for player in 0..MAX_PLAYERS {
@@ -791,5 +817,26 @@ mod tests {
         assert!(events[0].signaled.load(Ordering::SeqCst));
         assert!(events[1].signaled.load(Ordering::SeqCst));
         assert!(!events[2].signaled.load(Ordering::SeqCst));
+    }
+}
+
+/// The live script's PEEK: `len` guest bytes at `addr` (hex), appended to
+/// `file` as one line of hex, or a note when they are not mapped.
+pub(crate) fn peek(addr: Option<&str>, len: Option<&str>, file: &str) {
+    use std::io::Write;
+    let addr = addr.and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
+    let len = len.and_then(|l| l.parse::<u64>().ok()).unwrap_or(16).min(1 << 20);
+    let base = crate::memory::HOST_BASE.load(std::sync::atomic::Ordering::Relaxed);
+    let line = match addr {
+        Some(a) if base != 0 && crate::memory::mapped_now(a, len) => {
+            // SAFETY: the range is mapped guest memory (checked above).
+            let bytes = unsafe { std::slice::from_raw_parts((base + a as usize) as *const u8, len as usize) };
+            format!("{a:x} {}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+        }
+        Some(a) => format!("{a:x} not mapped"),
+        None => "PEEK needs a hex address".to_string(),
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+        let _ = writeln!(f, "{line}");
     }
 }

@@ -1738,3 +1738,375 @@ nice2): 60.0 +-0.5 in every window from frame 1920 to 3600, both runs.
 Left: the first ~6 s after arriving in the kingdom (the autosave and the
 scene starting) run 42-51 with submits at 11.7 ms: the game's own work,
 not the GPU thread. Not looked into.
+
+# Pokémon Violet (01008F6008C5E000)
+
+Bring-up on the cartridge's 1.0.0 with the 4.0.0 update (v786432, 5.2 GB),
+started 10 December 2026, following docs/process.md.
+
+## Leaned on
+
+- nxnative (github.com/seedds/nxnative, dm/games/01008F6008C5E000 and
+  Scarlet's 0100A3D008C5C000; MIT): a static recompilation of 1.0.0 for
+  Apple devices, playable to the bedroom. Its notes on memory (the 12 GB
+  StandardAllocator, the SDK's 1 GB alignment, maps failing past the
+  application pool) and on Trinity's rendezvous race are the main source.
+- PokeV-Recomp (github.com/didslima/PokeV-Recomp; MIT) and KarPur
+  (github.com/Grunttanamo/KarPur; MIT, discontinued): Windows
+  recompilations of 4.0.0. Their histories list btm:u / BLE, bcat, the
+  16-byte NVNtextureView and a jump table in a split function.
+- Pokémon Shield (this project's first game) for the SDK services.
+
+## Triage
+
+- Dump: XCI 1.0.0 (7.1 GB) plus the 4.0.0 update NSP. Modules rtld, main
+  (34 MB compressed, 52 MB of code), subsdk0 (the movie module), sdk;
+  NintendoSDK 13.3. Main's build ID 709BFD66115298640155FCC4979DBA151C7CC79A
+  (PokeV-Recomp's Violet 4.0.0).
+- 236,060 functions, 26.9 M instructions, 99.99% translated (2 SIMD scalar
+  and 18 SIMD vector gaps; 1,218 unallocated encodings: data in text),
+  32,528 unresolved `br`, no suspect jump tables. Recomp 56 s, 495 C files,
+  2.2 GB, peak about 4.6 GB.
+- Memory: nninitStartup sets up a StandardAllocator over a 12 GB address
+  region (AllocateAddressRegion, aligned by the SDK to 1 GB), which the
+  console's 64 GB alias region holds. The NPDM asks for a 16 MB system
+  resource (VAMM), whose alias region was 8 GB here: Scarlet and Violet get
+  16 GB (quirks::vamm_alias_size). The application pool still bounds what
+  is committed.
+- Trinity's per-frame rendezvous (nxnative issue #1250): the completer at
+  main+0x2d0010c stores the release flag with a plain `strb`, then reads the
+  main thread's state with `ldar`. x86 lets that store pass the load, as
+  Apple cores did (a frozen picture with sound going on). An instruction
+  patch (hooks.rs, by build ID) puts a `dmb ish` between them.
+- Services the start-up asks for that Shield doesn't: `btm:u` (GetCore,
+  then IBtmUserCore's BLE events and their "acquired" bools; command ids
+  from libnx btmu.c) and `bt`. Added in services/sdk.rs.
+- Transform feedback: SV skins its characters on the GPU with it (KarPur,
+  nxnative), and the runtime had none. Added as Ryujinx does it without host
+  support: the translator (vendored Ryujinx, `QueryHostSupportsTransformFeedback`
+  false) has the vertex shader store its captured outputs into four storage
+  buffers at the support buffer's TfeOffset; nvn/draw.rs binds the title's
+  feedback buffers there, keeps the write positions between draws and writes
+  the counts into the control buffer at End/Pause (our own layout, read
+  back by Resume and DrawTransformFeedback). The layout comes from the
+  program's control section, as KarPur decoded it on Violet 4.0.0: u16
+  strides at +0x6dc, the buffer count at +0x6ec, per buffer b and output j
+  the generic output at +0xdc + 0x80 b + j, the first component at
+  +0x2dc + ... and the component count at +0x4dc + .... Only Scarlet and
+  Violet turn it on (quirks.rs, SWRC_SV_NO_FEEDBACK=1 off); other games keep
+  the ops recorded but not executed. Built, not yet seen working: no frame
+  has been drawn yet.
+
+## First boots: the SDK heap breaks during start-up
+
+The module builds (570 MB) and runs through nninitStartup, the C++ static
+constructors and into nnMain's graphics set-up (NVN device, the three
+memory pools, the texture and sampler pools), then stops before the first
+frame, in the SDK heap:
+
+- usually an access violation in `TlsHeapCache::AllocFuncAlgnMode0`
+  (sdk, guest 0xd18def0) popping a free-list link that decodes to an
+  unmapped address, sometimes `nnmem_nlib_debug_break` (the heap detecting
+  corruption) or a null read in main (0x8c5ddc4); always on the main thread.
+- The heap XORs its free-list links with a random key per cache. With
+  `SWRC_ONE_CORE=1 SWRC_SEED=1` the run is deterministic (same crash, same
+  addresses); other seeds give other crash variants.
+- What goes wrong (seed 1): the class-4 list head of the main thread's
+  cache (cache 0xb17624000, head at +0x80) gets its low 32 bits replaced by
+  1 (0xced48f50d35220b3 -> 0xced48f5000000001) during the graphics
+  set-up: the poll sees it after 0x9082e18 (sampler set-up) is
+  entered and before it calls 0x9083060, i.e. in its first lines or the
+  NVN builder calls they make (the poll thread may lag a little). The next
+  allocation of that class decodes it to a wild address.
+- The write is not seen by the page-protection watchpoint, no NVN call
+  changes the word (checked around each call), and the Unicorn
+  differential test of the 4,410 functions the main thread calls at
+  start-up (first call each) shows no mismatch that explains it (the six it
+  reports are timer reads, host pointers and lazily-built tables). Not
+  caused by the alias size (32 GB: same), the memory limit (the
+  application pool's 0xCD500000, as nxnative: same), fast HLE copies,
+  emulated cores or transform feedback.
+- Next: find the writer. SWRC_POLL marks the change inside the call trace;
+  narrowing 0x9082e18's own code (and whatever it calls that the trace
+  doesn't show: host functions, svcs) to the instruction is the next step,
+  e.g. by single-stepping it in Unicorn against the native run, or a poll
+  that stops the main thread at the change and prints its host context.
+
+## First frames: the language screen and the opening (10 December)
+
+- The heap corruption was ours: `nvnSamplerInitialize` wrote a word at
+  sampler+0x40. NVNsampler is 0x40 bytes and Violet allocates exactly that
+  from the SDK heap, so the word landed on the next free block's encoded
+  link (the free-list head then took it on the next pop). Found with
+  `SWRC_POLL_STOP` (who is running when the head changes: the allocator,
+  a legitimate pop) and a watch on the popped block (written by host code
+  called from guest 0x8c0bf40: nvnSamplerInitialize). The write is gone.
+- svcGetInfo 20 is UserExceptionContextAddress (it returned the system
+  resource size): nn::os::SetDyingMessageRegion writes at +0x1c0. Now a
+  0x200-byte TLS slot.
+- The guest main thread runs on the process's main thread: swrc.exe now
+  reserves 64 MB of stack (1 MB overflowed).
+- Multi-core stall at start-up with no frame: a lock made of a 16-byte
+  pair (`ldaxp/stxp`, main 0x8c1e7a0) was taken by two threads, since STXP
+  of a pair was two plain stores. It is a cmpxchg16b now (shared
+  recompiler runtime: other games get it at their next module build).
+- `nn::hid::GetVibrationDeviceHandles` aborted: the game passes
+  GetNpadStyleSet's result, which must be one style (the single-style
+  quirk, as Smash).
+- Lua 5.4: luaV_execute ends each opcode handler with its own computed
+  goto through the 83-entry opcode table at main+0x4383398. Unresolved,
+  every Lua instruction became a nested host call and the host stack
+  overflowed. `games/01008f6008c5e000.recomp.toml` gives all 79 dispatch
+  sites the table (four have an instruction scheduled between the `ldr`
+  and the `br`; the first try missed them and still overflowed, through
+  split copies of the handlers). The stack-overflow report (host frames
+  by recompiled function, outermost frames) found both.
+- With that: the language screen at 30 fps. Past it, a use after free in
+  the texture unpack jobs (a 3D texture's re-sliced copy was borrowed by
+  the async jobs), and the final picture was one triangle of streaks:
+  unbound storage buffers shared the zero buffer that unbound uniform
+  buffers read, the game's shaders write through unbound ones, and the
+  full-screen pass adds the driver constant c0[0x640] (unbound) to the
+  vertex id. Storage has its own sink now; the opening (the Uva Academy
+  classroom) draws right.
+- The Lua file (swrc_funcs_2.c) builds without optimisation (over 20
+  minutes at /O2): the interpreter is slow until that is split or tuned.
+
+## The world was black: a table drawn into 32 layers (10 December)
+
+After the opening's classroom the game draws its world (the flyover of
+Paldea, then the field) and the picture went black, the Adventure Guide's
+menus drawn over it. Indexed indirect draws (DrawElementsIndirect) and
+single transform feedback buffer binds were recorded but not executed;
+they run now, but the picture stayed black. A render target dump showed
+the world lit and right in its HDR target; tone mapping wrote black. Its
+output is a lookup in a 32x32x32 colour grading table (a 3D texture)
+which the game draws in one draw of 32 instances, the vertex shader
+writing gl_Layer. Passes rendered one layer, so every slice but the first
+was lost and the lookup read zero. A 3D or array texture bound as a
+render target without a layer chosen (the view's layer flag clear) now
+renders as a layered pass (2D array attachment view, RenderingInfo
+layerCount; clears cover every layer). Scoped to Scarlet/Violet for now
+(quirks.rs, `vk::set_layered_targets`; SWRC_LAYERED=1 for any game,
+SWRC_NO_LAYERED=1 off): Odyssey draws its 8x8x8 table "in one draw into
+eight layers" too and may want it, after a boot test. With it the
+opening plays lit and coloured to the field.
+Open: some character and floor textures show a fine moiré pattern.
+
+## Moiré stripes: a stencil bit read from the depth (11 December)
+
+Fine stripes over every lit surface (horizontal on the floor, diagonal on
+the walls, mazes on characters and Pokémon); albedo and normals clean.
+Skipping the shadow pass (SWRC_SKIP) left them, so not shadows. The
+deferred lighting pass (ps_ddb49774) starts with
+`texelFetch(stencil).x`, `floatBitsToUint`, bit 6: discard. Its texture
+is the depth buffer (D24S8) through a view set to
+NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL, which the runtime ignored: it was
+sampled as depth, and bit 6 of the depth's float bits flips along depth
+contours, so lighting was dropped in bands. The descriptor now carries
+the view's (or builder's) depth/stencil mode and such a texture is
+sampled through a stencil-aspect view (the stencil in .x, as the console
+returns it). Per game for now (quirks.rs; SWRC_STENCIL_VIEWS=1 for any
+game, SWRC_NO_STENCIL_VIEWS=1 off). Before and after:
+docs/games/violet/bedroom_stencil_before.jpg, bedroom_stencil_after.jpg.
+
+## The Lua interpreter, 253 times over (11 December)
+
+swrc_funcs_2.c was 151 MB and built without optimisation (over 20 minutes
+at /O2). It held 253 functions of ~5,000 lines each: whole copies of
+luaV_execute. Every handler address in the opcode table (a code pointer in
+rodata) and every compact-switch base inside the handlers (`adr`) was taken
+as a function start, and through the computed gotos each such function
+reached the whole interpreter. One more copy came from luaV_finishOp,
+whose byte-table switch was read past its 60 entries into luaV_execute.
+A new recompile setting, `inline = [[start, end]]` (config.rs), names
+code entered only through its own function's branches: weak starts
+there (data pointers, `adr` targets) are dropped, strong ones (symbols,
+`bl` targets, landing pads) kept. Violet's file sets it for luaV_execute
+(0x8045154-0x8049728) and gives luaV_finishOp's switch its six real
+targets. Other games' recompiles are unchanged (no `inline` in theirs).
+- 235,973 functions (-403), 1.04 M fewer instructions; swrc_funcs_2.c
+  6.1 MB, built at /O2 in seconds; game.dll 569 MB (was 659).
+- Same bedroom run (1,210 frames from the lg4 save) under SWRC_PROFILE:
+  the main game thread's samples in luaV_execute 3,952 self / 8,777
+  inclusive before, 555 / 1,676 after; its busy samples 10,586 -> 3,349.
+- Note: the test game folder had no meta.json, so `swrc recomp` needs
+  `--config games/01008f6008c5e000.recomp.toml` there (without it the
+  Lua tables are missing and the start-up overflows the stack).
+
+## Images written by draws; the last two "not executed" commands (11 December)
+
+Two draws a frame were skipped ("Image { slot: 33 } bindings are not
+supported yet"): the screen-space reflections' hash pass. A pixel shader
+clears an R32_UINT 480x270 image with imageStore, a second fills it with
+imageAtomicMax (each pixel above the reflection plane writes its packed
+position at its mirrored one), and the resolve samples it. Images were
+neither tracked nor bound. Now:
+- nvnCommandBufferBindImage(s) are kept per stage (16 slots; the shader
+  finds image slot n at driver-bank byte 0x120 + 8n, translator slot
+  32 + n: Violet binds slot 1).
+- Draws and dispatches bind them as storage images (a view of the first
+  level, identity swizzle, GENERAL layout); a written image is the GPU's
+  from then on (rendered, read back when asked) and gets a barrier before
+  its next use.
+- Colour images are made with storage usage where the format allows.
+  Storage usage can cost colour compression on some GPUs (AMD's DCC), so
+  all of this is per game: Scarlet/Violet (quirks.rs;
+  SWRC_STORAGE_IMAGES=1 for any game, SWRC_NO_STORAGE_IMAGES=1 off).
+- Checked by filling the image with 0x1234 before the clear pass
+  (a temporary probe): the pass's imageStore leaves 0 everywhere, and with
+  the clear skipped the fill survives. In the bedroom and the house
+  cutscene the atomic pass writes nothing (every pixel is under the
+  plane, or no plane is set), so no reflection was seen yet: to look at
+  near water.
+- nvnCommandBufferSetConservativeRasterDilate is accepted as a no-op
+  (conservative rasterisation is not done; the enable already was), and
+  nvnCommandBufferResetCounter of counters other than samples passed is a
+  no-op (they are not counted). Both only stop the log line for any game.
+Bedroom at 30 fps as before (submits 3.4 ms); a new game to frame 9,000
+with and without the images looks the same.
+
+## Character creation is there (11 December)
+
+It is a preset picker, "Choose a look for yourself" (eight looks), right
+after the language. A pressed every 3 s takes the default look before a
+screenshot catches it, which is why earlier runs went straight to the
+enrolment form. Scripted input drives it like a pad: with
+`SWRC_PRESS=A:620-622/1;LEFT:900-1000/30;UP:1050-1060/30;A:1150-1152/1;A:1400-1402/1`
+the cursor moves to another look, "Are you ready to start the game with
+these settings?" (Ready / Change hairstyle / Change look) comes up, and
+Ready leads to the enrolment form at 30 fps (docs/games/violet/new_game_*.jpg).
+No live-style input needed.
+
+Bedroom at frame 1,200 with storage images off and on:
+docs/games/violet/bedroom_images_off.jpg, bedroom_images_on.jpg (mean
+difference 0.3/255: the SSR hash pass runs but finds nothing to reflect
+there).
+
+## Out of the house and into the open world (13 December)
+- Docked, menus took the controller but the player stood still (up
+  alone moved a step): Scarlet/Violet walk with the Handheld npad's stick.
+  Handheld mode worked because it fills that npad too. A quirk keeps the
+  Handheld npad connected with player 1's input when docked
+  (input::handheld_when_docked). Filling the Joy-Con pair's lifo did nothing.
+- Two instruction gaps stopped the story: `fcvtas v.4s` at the foot of
+  the stairs (0xb3052a4) and `clz v.2s` walking out of the front door
+  (0x8bb9ea4). The lifter now has vector and scalar FCVT{N,M,P,A}{S,U}
+  and vector CLZ/CLS; the module's other "unimplemented" words are data.
+- Outdoors, characters and props were see-through, with the ground's
+  colours on them. The surface (G-buffer) pass draws them a second time
+  over a depth pre-pass with depth EQUAL and writes off; the runtime
+  loosens that to LESS_OR_EQUAL (Animal Crossing's ground), which is the
+  wrong way for reversed depth (these games test GREATER). With the
+  quirk, a loosened EQUAL follows the direction of the last depth-writing
+  draw (GREATER_OR_EQUAL here). Other games keep LESS_OR_EQUAL.
+- Debugging aid: the target dump (live DUMP) also writes each
+  depth/stencil image's stencil (stencil_*.u8 and a picture of the low
+  three bits), and the draw log prints the stencil reference and masks.
+- Story reached, docked, at 30 fps: downstairs, Mom in the kitchen,
+  Director Clavell's visit, bag and hat, the three starters outside, the
+  open world (docs/games/violet/ready-for-school.jpg, open-world-path.jpg).
+
+## Link's Awakening on the Deck: BowWow and the lighting (13 December)
+
+- BowWow drew only his chain on the Deck. Where guest memory is copied
+  (AMD on Linux), the compute shader that skins him wrote into a copy the
+  draw never read. Link's Awakening now imports the pools the GPU writes,
+  as Smash does (quirks.rs; `SWRC_NO_HOST_IMPORT=1` reproduces it on a PC).
+- Dim scene with a pale band along the bottom 64 pixels, on PC and Deck
+  alike. The game lights the screen in 64-pixel tiles: a compute shader
+  (cs_7f28daf6a81f8e000aad9313, 30x17 groups) writes each tile's light
+  list at row * groups.x + column, reading groups.x from NVN's compute
+  driver constants at 0x200 (gl_NumWorkGroups x, y, z). We left it 0, so
+  every row of tiles wrote row 0 and only the bottom row (lower-left
+  origin) found its lights. compute_c0 now fills 0x200. Skipping the
+  shadow pass brightened the scene but kept the band, which ruled
+  shadows out. Before/after: the beach is sunlit with shadows under the
+  palms.
+- Survey of the other driver constants (SPIR-V access chains on c0 in
+  every prepared game's cache): compute shaders read only 0x200 and the
+  buffer descriptors at 0x210/0x310, all filled. Graphics stages get no
+  c0; what they read is descriptor addresses (consistent at 0, the
+  translator binds the buffers) and, in Violet/ACNH/Odyssey vertex
+  shaders, a base vertex/instance at 0x610/0x640 added to
+  gl_VertexIndex, which already includes it in Vulkan, so 0 is right.
+- tools/compare_builds.py boots every prepared game on two runtimes and
+  writes old | new frames side by side. With it: Shield, ACNH 3.0.3,
+  Smash, Odyssey and Violet the same before and after (movies caught at
+  other moments aside).
+- Deck-mode profile of the beach on the PC (SWRC_NO_HOST_IMPORT=1): 421
+  draws, 44 passes a frame; the command replay thread is busy ~40%,
+  nearly all of it inside the Vulkan driver, so speeding it up for the
+  Deck needs a profile there (perf on RADV), not on the PC.
+
+## Steam Deck: Violet, movies, profiling (13 December, evening)
+
+- Violet prepared for the Deck with the C compiled on the PC (`swrc
+  compile-helper` on the PC, SWRC_HELPER/_ID/_SECRET on the Deck): the
+  Deck recompiled in 98 s, the PC compiled 495 files, the Deck linked
+  game.so (606 MB); about 15 minutes in all instead of 6-8 hours.
+- Violet's characters were invisible on the Deck (copied guest memory:
+  the GPU's writes to their storage buffers were lost). Scarlet/Violet
+  import the pools the GPU writes, as LA and Smash do.
+- Music cut-outs reported in Violet on the PC (busier scenes,
+  cutscenes): `voices run dry` 1-2 per 10 s. Not reproduced headless.
+  Large IStorage reads now run with the kernel lock released (they held
+  every other thread's system calls). Note: ACNH counts ~210 dry voices
+  per 10 s all the time outside its movie, so the counter alone is not
+  proof of an audible gap.
+- ACNH's flight movie on the Deck: 30 fps for its whole 64 s with libvpx
+  SIMD, no audio gaps in it (the old "slow, hitches" report is fixed).
+- Link's Awakening's intro on the Deck ran ~40 fps: `perf record -e
+  cpu-clock:u -g -p <swrc pid>` (plain cycles gave no samples) showed
+  each movie frame waiting for the whole GPU queue (drain, ~6 ms) and
+  the upload unpacking the guest bytes just packed (four unpack
+  threads). Movie frames now go to the GPU queue as a job, from their
+  rows: 60 fps.
+- Violet's open world on the Deck: 27 fps docked (GPU-bound, ~12 ms GPU
+  waits a frame, CPU threads not saturated), 30 fps (full) in handheld
+  mode, which is how the Deck plays it. The Vulkan recording worker
+  spins on try_recv (~5% of samples), a small CPU saving left to take.
+- Deck: long jobs started over ssh die with the session (logind); run
+  them with `systemd-run --user --unit=... --collect`.
+
+## Pokémon Scarlet (14 December, night)
+
+- Scarlet 4.0.0 (update v786432 + the New Uniform Set DLC) extracted from
+  the cartridge dump. Its main is Violet 4.0.0's but for 25 bytes: one
+  instruction at main+0x149c9c8 (a version flag, `mov w1, #0` against
+  `#1`) and the build ID (421C5411...). Violet's recompile settings (Lua
+  jump tables, the luaV_execute inline range) and its rendezvous patch
+  now apply to Scarlet's build ID too; the runtime quirks already took
+  both title ids.
+- Built from a copy of Violet's compiled folder: `swrc recomp` rewrote
+  one of 495 C files and `swrc build` relinked in 12 s (Deck: 37 s).
+  The generated swrc_runtime.h differed only in line endings (a Windows
+  checkout embeds CRLF), which alone would have made every object stale;
+  Violet's copy was put back.
+- Checked on the PC: the language screen, the look picker, the opening
+  (Naranja Academy, the bedroom, walking); Violet's open-world save
+  loads in Scarlet (copied under Scarlet's title id) and 30 minutes of
+  walking there ran at 30 fps without a crash. The DLC is found. On the
+  Deck (handheld): a new game and the open world at 30 fps; added to
+  its Steam library.
+
+## Smash Ultimate online (14 December)
+
+- Quickplay and Battle Arenas work between two copies through swrc-server
+  (branch smash-online, merged). Quickplay: AutoMatchmakeWithParam_Postpone
+  (109.40) joins an open session of the same game mode with room, else
+  opens one; the data store calls the game makes around a match get the
+  answers it expects (fighter records for GSP, now kept in the server's
+  store.json so they survive a restart). Full matches, results, GSP and
+  prizes checked.
+- Battle Arenas needed no server change: a player carries their token into
+  the ring, then the host starts. "Could not begin the battle" is the
+  game's own idle rule (a player let the fighter-confirm timer run out and
+  was moved to the waiting area). The host leaving shuts the arena down.
+- The game's penalty for leaving matches (kept in the save, timed by the
+  game clock) clears with SWRC_DAYS=n.
+- New stages reached code the recompile had missed (two functions, from a
+  Quickplay stage and the title's demo battle); learned_functions.txt and
+  an incremental rebuild added them (10 C files, relinked in about two
+  minutes, the generated swrc_runtime.h kept as before so the other 1,790
+  objects stayed valid).

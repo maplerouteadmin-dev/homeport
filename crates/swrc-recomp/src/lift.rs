@@ -1214,6 +1214,14 @@ fn fp_misc_id(opcode: u32, u: u32, a: u32) -> Option<u32> {
         (0x18, 1, 0) => 16, // FRINTA
         (0x19, 1, 0) => 17, // FRINTX
         (0x19, 1, 1) => 18, // FRINTI
+        (0x1A, 0, 0) => 19, // FCVTNS
+        (0x1A, 1, 0) => 20, // FCVTNU
+        (0x1B, 0, 0) => 21, // FCVTMS
+        (0x1B, 1, 0) => 22, // FCVTMU
+        (0x1A, 0, 1) => 23, // FCVTPS
+        (0x1A, 1, 1) => 24, // FCVTPU
+        (0x1C, 0, 0) => 25, // FCVTAS
+        (0x1C, 1, 0) => 26, // FCVTAU
         _ => return None,
     })
 }
@@ -1751,6 +1759,8 @@ fn simd(w: u32) -> Option<Lifted> {
             (0x05, 0) if size == 0 => 8, // CNT
             (0x07, 0) => 9,              // SQABS
             (0x07, 1) => 10,             // SQNEG
+            (0x04, 0) if size < 3 => 15, // CLS
+            (0x04, 1) if size < 3 => 16, // CLZ
             _ => return None,
         };
         if size == 3 && !q {
@@ -1949,6 +1959,15 @@ mod tests {
             (0x4F31_E400, "scvtf v0.4s, v0.4s, #15"),
             (0x2F3F_E400, "ucvtf v0.2s, v0.2s, #1"),
             (0x5F3C_FC20, "fcvtzs s0, s1, #4"),
+            (0x4E21_CBFD, "fcvtas v29.4s, v31.4s"),
+            (0x2EA0_4800, "clz v0.2s, v0.2s"),
+            (0x6E20_4820, "clz v0.16b, v1.16b"),
+            (0x4E60_4820, "cls v0.8h, v1.8h"),
+            (0x4E21_A820, "fcvtns v0.4s, v1.4s"),
+            (0x4E21_B820, "fcvtms v0.4s, v1.4s"),
+            (0x4EA1_A820, "fcvtps v0.4s, v1.4s"),
+            (0x6E61_C820, "fcvtau v0.2d, v1.2d"),
+            (0x5E21_A820, "fcvtns s0, s1"),
             (0x5F78_E420, "scvtf d0, d1, #8"),
             (0x2E62_1020, "uaddw v0.4s, v1.4s, v2.4h"),
             (0x6E62_1020, "uaddw2 v0.4s, v1.4s, v2.8h"),

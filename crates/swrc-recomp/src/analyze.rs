@@ -165,6 +165,16 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
             }
         }
     }
+    // Code entered only through its own function's branches (config
+    // `inline`): weak starts there are dropped, strong ones (and landing
+    // pads, which the unwinder enters) kept.
+    let pads: BTreeSet<u64> = if cfg.inline.is_empty() {
+        BTreeSet::new()
+    } else {
+        img.landing_pads.iter().copied().collect()
+    };
+    let inline = |a: u64| !strong.contains(&a) && !pads.contains(&a) && cfg.inline.iter().any(|[lo, hi]| (*lo..*hi).contains(&a));
+    seeds.retain(|a| !inline(*a));
     let tables: BTreeMap<u64, Vec<u64>> = cfg.jump_tables.iter().map(|t| (t.branch, t.targets.clone())).collect();
     let mut skip: BTreeSet<u64> = cfg.skip.iter().copied().collect();
     skip.extend(hle_addresses(img, cfg).into_iter().map(|(a, _)| a));
@@ -191,7 +201,7 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
                 }
             }
             for t in new_funcs {
-                if img.in_text(t) && queued.insert(t) {
+                if img.in_text(t) && !inline(t) && queued.insert(t) {
                     queue.push(t);
                 }
             }

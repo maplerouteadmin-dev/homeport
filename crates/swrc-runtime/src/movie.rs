@@ -61,7 +61,13 @@ struct Frame {
     data: Vec<u8>,
     pts: i64,
     flags: u32,
+    /// Video: the picture as the title's texture rows, converted on the
+    /// decode thread once the texture is known (see `Dec::blit`).
+    rgba: Option<(Blit, Arc<Vec<u8>>)>,
 }
+
+/// The texture a movie is blitted into: width, height, BGRA order.
+type Blit = (usize, usize, bool);
 
 struct Vorbis {
     ident: lewton::header::IdentHeader,
@@ -116,6 +122,12 @@ struct Dec {
     /// Bumped by Flush: the worker drops pictures of an older generation.
     generation: u64,
     vorbis: Option<Vorbis>,
+    /// Video, output format 3: the texture the pictures go into, once the
+    /// title has asked for the first one. The decode thread then converts
+    /// each picture to its rows: on a Steam Deck the conversion of a 1080p
+    /// picture took 15 ms in the title's frame (Link's Awakening's intro
+    /// ran at 37 fps, its sound in bursts).
+    blit: Option<Blit>,
 }
 
 struct Worker {
@@ -212,6 +224,7 @@ impl Dec {
                 data: f.data.clone(),
                 pts: f.pts,
                 flags: f.flags,
+                rgba: f.rgba.clone(),
             };
         }
         self.decoded.push_back(f);
@@ -223,6 +236,7 @@ impl Dec {
                 data: Vec::new(),
                 pts,
                 flags: FLAG_EOS,
+                rgba: None,
             });
             if !self.audio() {
                 eprintln!("[movie] end of stream after {} frames", self.frames);
@@ -288,12 +302,21 @@ fn spawn_worker(d: &Shared, make: Box<dyn FnOnce() -> VideoDec + Send>) -> Optio
                 pictures.extend(dec.drain());
             }
             let Some(d) = weak.upgrade() else { return };
+            // Converted here, off the title's thread, once the texture is known.
+            let blit = d.lock().unwrap().blit;
+            let pictures: Vec<_> = pictures
+                .into_iter()
+                .map(|(w, h, nv12)| {
+                    let rgba = blit.map(|b| (b, Arc::new(nv12_to_rgba(&nv12, w as usize, h as usize, b.0, b.1, b.2))));
+                    (w, h, nv12, rgba)
+                })
+                .collect();
             let mut g = d.lock().unwrap();
             if g.generation != job.generation {
                 continue;
             }
             g.pending = g.pending.saturating_sub(1);
-            for (w, h, nv12) in pictures {
+            for (w, h, nv12, rgba) in pictures {
                 if g.width == 0 {
                     (g.width, g.height) = (w, h);
                 }
@@ -301,6 +324,7 @@ fn spawn_worker(d: &Shared, make: Box<dyn FnOnce() -> VideoDec + Send>) -> Optio
                     data: nv12,
                     pts: job.pts,
                     flags: 0,
+                    rgba,
                 });
                 g.frames += 1;
             }
@@ -324,6 +348,7 @@ fn decode_video(vpx: &mut swrc_vpx::Decoder, data: &[u8], pts: i64) -> Vec<(i32,
     if data.is_empty() {
         return pictures;
     }
+    dump_frame(data);
     if let Err(e) = vpx.decode(data) {
         static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
@@ -334,6 +359,20 @@ fn decode_video(vpx: &mut swrc_vpx::Decoder, data: &[u8], pts: i64) -> Vec<(i32,
         pictures.push((f.width as i32 & !1, f.height as i32 & !1, f.to_nv12()));
     }
     pictures
+}
+
+/// `SWRC_MOVIE_DUMP=<file>`: every compressed video frame handed to the
+/// decoder, appended as a little-endian u32 size and its bytes, for timing
+/// the decoder on a title's movie (swrc-vpx's decode_bench example reads it).
+fn dump_frame(data: &[u8]) {
+    static FILE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let Some(f) = FILE.get_or_init(|| std::env::var_os("SWRC_MOVIE_DUMP").and_then(|p| std::fs::File::create(p).ok()).map(Mutex::new))
+    else {
+        return;
+    };
+    use std::io::Write;
+    let mut f = f.lock().unwrap();
+    let _ = f.write_all(&(data.len() as u32).to_le_bytes()).and_then(|_| f.write_all(data));
 }
 
 type Shared = Arc<Mutex<Dec>>;
@@ -425,7 +464,7 @@ fn decode(d: &mut Dec, data: &[u8], pts: i64, flags: u32) {
                         out.extend_from_slice(&ch.get(i).copied().unwrap_or(0).to_le_bytes());
                     }
                 }
-                push(d, Frame { data: out, pts, flags: 0 });
+                push(d, Frame { data: out, pts, flags: 0, rgba: None });
                 d.frames += 1;
             }
         }
@@ -434,7 +473,7 @@ fn decode(d: &mut Dec, data: &[u8], pts: i64, flags: u32) {
         let (w, h) = (d.width as usize, d.height as usize);
         let mut nv12 = vec![16u8; w * h * 3 / 2];
         nv12[w * h..].fill(128);
-        push(d, Frame { data: nv12, pts, flags: 0 });
+        push(d, Frame { data: nv12, pts, flags: 0, rgba: None });
         d.frames += 1;
     }
     if flags & FLAG_EOS != 0 {
@@ -623,10 +662,11 @@ fn configure(c: &mut GuestCall) {
     g.drop_pending();
     g.worker = swrc_vpx::Decoder::new(codec, threads).and_then(|vpx| spawn_worker(&d, Box::new(move || VideoDec::Vpx(vpx))));
     eprintln!(
-        "[movie] configure {w}x{h}, output format {}: {codec:?} decoder {} (libvpx {}, {threads} threads)",
+        "[movie] configure {w}x{h}, output format {}: {codec:?} decoder {} (libvpx {} {}, {threads} threads)",
         g.out_format,
         if g.worker.is_some() { "ready" } else { "failed" },
-        swrc_vpx::version()
+        swrc_vpx::version(),
+        swrc_vpx::simd_level()
     );
     c.ret(OK);
 }
@@ -969,6 +1009,7 @@ fn acquire_output_buffer_index(c: &mut GuestCall) {
                 data: Vec::new(),
                 pts,
                 flags: 0,
+                rgba: None,
             },
         );
     }
@@ -1011,23 +1052,56 @@ fn nv12_to_rgba(nv12: &[u8], pw: usize, ph: usize, tw: usize, th: usize, bgra: b
     if nv12.len() < uv0 + (pw / 2) * (ph / 2) * 2 {
         return out;
     }
-    for y in 0..ph.min(th) {
-        let luma = &nv12[y * pw..y * pw + pw];
-        let chroma = &nv12[uv0 + (y / 2) * pw..uv0 + (y / 2) * pw + pw];
-        let row = &mut out[y * tw * 4..(y * tw + pw.min(tw)) * 4];
-        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let yy = 298 * (luma[x] as i32 - 16);
-            let (u, v) = (chroma[x & !1] as i32 - 128, chroma[x | 1] as i32 - 128);
-            let r = ((yy + 409 * v + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((yy - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((yy + 516 * u + 128) >> 8).clamp(0, 255) as u8;
-            px.copy_from_slice(&if bgra { [b, g, r, 255] } else { [r, g, b, 255] });
+    let (rows, cols) = (ph.min(th), pw.min(tw));
+    let convert = |y0: usize, band: &mut [u8]| {
+        for (dy, row) in band.chunks_exact_mut(tw * 4).enumerate() {
+            let y = y0 + dy;
+            if y >= rows {
+                break;
+            }
+            let luma = &nv12[y * pw..y * pw + cols];
+            let chroma = &nv12[uv0 + (y / 2) * pw..uv0 + (y / 2) * pw + cols];
+            if bgra {
+                convert_row::<true>(luma, chroma, &mut row[..cols * 4]);
+            } else {
+                convert_row::<false>(luma, chroma, &mut row[..cols * 4]);
+            }
+            for px in row[cols * 4..].as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
         }
-        for px in out[(y * tw + pw.min(tw)) * 4..(y + 1) * tw * 4].as_chunks_mut::<4>().0 {
-            px[3] = 255;
-        }
+    };
+    // A big picture in row bands, a thread each: a 1080p picture took 15 ms
+    // on one Steam Deck core.
+    let threads = if rows * cols >= 1 << 19 { std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) } else { 1 };
+    let band = (rows.div_ceil(threads) + 1) & !1;
+    if threads == 1 || band >= rows {
+        convert(0, &mut out[..rows * tw * 4]);
+    } else {
+        let convert = &convert;
+        std::thread::scope(|s| {
+            for (i, b) in out[..rows * tw * 4].chunks_mut(band * tw * 4).enumerate() {
+                s.spawn(move || convert(i * band, b));
+            }
+        });
     }
     out
+}
+
+/// One row of NV12 to RGBA8 (or BGRA8), BT.601 limited range; the two
+/// pixels of a chroma sample share its terms.
+fn convert_row<const BGRA: bool>(luma: &[u8], chroma: &[u8], out: &mut [u8]) {
+    for ((l, c), o) in luma.chunks(2).zip(chroma.chunks(2)).zip(out.chunks_mut(8)) {
+        let (u, v) = (c[0] as i32 - 128, c.get(1).map_or(0, |&v| v as i32 - 128));
+        let (ru, gu, bu) = (409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
+        for (&y, px) in l.iter().zip(o.chunks_exact_mut(4)) {
+            let yy = 298 * (y as i32 - 16);
+            let r = ((yy + ru) >> 8).clamp(0, 255) as u8;
+            let g = ((yy + gu) >> 8).clamp(0, 255) as u8;
+            let b = ((yy + bu) >> 8).clamp(0, 255) as u8;
+            px.copy_from_slice(&if BGRA { [b, g, r, 255] } else { [r, g, b, 255] });
+        }
+    }
 }
 
 fn get_output_buffer(c: &mut GuestCall) {
@@ -1042,6 +1116,7 @@ fn get_output_buffer(c: &mut GuestCall) {
     let dst = c.call(base, &[buf]);
     let cap = c.call(capacity, &[buf]) as usize;
     let mut input_back = None;
+    let mut rgba = None;
     let bytes = {
         let mut g = d.lock().unwrap();
         if !g.active.contains_key(&i) {
@@ -1071,21 +1146,29 @@ fn get_output_buffer(c: &mut GuestCall) {
             if g.return_inputs() && g.started && !g.eos {
                 input_back = Some(g.events);
             }
-            g.current.data.clone()
+            // The converted picture (texture rows) when the decode thread
+            // made one; the NV12 picture is not copied then.
+            if cap == 8 && g.current.rgba.is_some() {
+                rgba = g.current.rgba.clone();
+                Vec::new()
+            } else {
+                g.current.data.clone()
+            }
         };
         // Output format 3 (Link's Awakening): the title's Buffer wraps an
         // NVNtexture (8 bytes: its address); the decoder blits the picture
         // into that texture. Format 4 (Animal Crossing): the picture is
         // copied into the title's buffer.
-        let to_texture = !g.audio() && cap == 8 && data.len() > 8;
+        let len = if g.audio() { data.len() } else { g.current.data.len() };
+        let to_texture = !g.audio() && cap == 8 && len > 8;
         let (pw, ph) = (g.width.max(0) as usize, g.height.max(0) as usize);
-        let n = if to_texture || cap == 0 { data.len() } else { data.len().min(cap) };
+        let n = if to_texture || cap == 0 { len } else { len.min(cap) };
         if g.copied.is_multiple_of(300) {
             eprintln!(
                 "[movie] {} frame {} -> buffer {dst:x} (capacity {cap}, {n} of {} bytes); {} sent, {} decoded, {} acquired, {} released",
                 if g.audio() { "audio" } else { "video" },
                 g.copied,
-                data.len(),
+                len,
                 g.sent,
                 g.frames,
                 g.acquired,
@@ -1112,7 +1195,22 @@ fn get_output_buffer(c: &mut GuestCall) {
             return c.ret(OK);
         };
         let bgra = matches!(format, 0x99..=0x9C);
-        let rows = nv12_to_rgba(&bytes, pw, ph, tw as usize, th as usize, bgra);
+        let blit: Blit = (tw as usize, th as usize, bgra);
+        let rows = match rgba {
+            Some((b, rows)) if b == blit => rows,
+            _ => {
+                // The first picture (or a new texture): converted here, the
+                // next ones on the decode thread.
+                let nv12 = if bytes.is_empty() { d.lock().unwrap().current.data.clone() } else { bytes };
+                Arc::new(nv12_to_rgba(&nv12, pw, ph, blit.0, blit.1, blit.2))
+            }
+        };
+        {
+            let mut g = d.lock().unwrap();
+            if g.blit != Some(blit) {
+                g.blit = Some(blit);
+            }
+        }
         let mut r = Ok(());
         c.env.with_kernel(&mut |k| r = crate::nvn::write_texture_rows(k, dst, &rows));
         if let Err(e) = r {

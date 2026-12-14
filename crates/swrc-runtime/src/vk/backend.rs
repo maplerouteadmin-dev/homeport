@@ -417,6 +417,9 @@ pub struct Backend {
     depth: Option<u64>,
     /// (layer, level) rendered for each colour target, then depth.
     subs: Vec<(u32, u32)>,
+    /// Layers a pass renders (gl_Layer picks one): 1, or every layer of
+    /// layered targets bound whole (`set_targets_layered`).
+    layers: u32,
     /// Inside vkCmdBeginRendering for the bound targets.
     rendering: bool,
     /// Images render passes wrote since the last barrier: a later pass that
@@ -702,6 +705,7 @@ impl Backend {
             colors: Vec::new(),
             depth: None,
             subs: Vec::new(),
+            layers: 1,
             unsynced: Default::default(),
             sampled: Default::default(),
             rendering: false,
@@ -1022,40 +1026,66 @@ impl Backend {
                         if img.watch.len() != slices {
                             img.watch = vec![Watched::default(); slices];
                         }
+                        // A large texture that changes (a font atlas gaining
+                        // glyphs): every slice each check, each hashed only
+                        // when written (else a new glyph in a slice not in
+                        // turn was missing from the draw that first used it;
+                        // letters went missing on Linux).
+                        let every = !img.chunk_fps.is_empty() && !img.verify && img.dynamic;
                         let (first, n) = if img.chunk_fps.is_empty() || img.verify {
                             (0, slices)
+                        } else if every {
+                            (0, 0)
                         } else {
                             (img.chunk_next % slices, 1)
                         };
-                        let at = (first * full).min(size);
-                        let len = if n == slices { size - at } else { full.min(size - at) };
-                        let skip = !img.verify && self.watch.unwritten(mem, s.addr + at as u64, len as u64, Some(img.watch[first]), submit);
-                        if skip {
-                            // Unchanged up to now, as if hashed now.
-                            img.watch[first] = self.watch.now(submit);
-                            self.stats.tex_unwritten += 1;
-                            if !img.chunk_fps.is_empty() {
-                                img.chunk_next = first + 1;
+                        if every {
+                            for i in 0..slices {
+                                let at = (i * full).min(size);
+                                let len = full.min(size - at);
+                                if self.watch.unwritten(mem, s.addr + at as u64, len as u64, Some(img.watch[i]), submit) {
+                                    img.watch[i] = self.watch.now(submit);
+                                    self.stats.tex_unwritten += 1;
+                                    continue;
+                                }
+                                self.stats.tex_check_bytes += len as u64;
+                                img.watch[i] = self.watch.now(submit);
+                                if super::target::chunk_fingerprint(bytes, i) != img.chunk_fps[i] {
+                                    changed = true;
+                                    break;
+                                }
                             }
                         } else {
-                            if img.verify {
-                                // (The scan above was skipped.)
-                                let _ = self.watch.unwritten(mem, s.addr, size as u64, None, submit);
-                            }
-                            self.stats.tex_check_bytes += len as u64;
-                            let w = self.watch.now(submit);
-                            img.watch[first..first + n].fill(w);
-                            if img.chunk_fps.is_empty() {
-                                let fp = super::target::fingerprint(bytes);
-                                changed = fp != img.fingerprint;
-                            } else if img.verify {
-                                // Reinitialised: every slice at once.
-                                changed = super::target::chunk_fingerprints(bytes) != img.chunk_fps;
+                            let at = (first * full).min(size);
+                            let len = if n == slices { size - at } else { full.min(size - at) };
+                            let skip = !img.verify && self.watch.unwritten(mem, s.addr + at as u64, len as u64, Some(img.watch[first]), submit);
+                            if skip {
+                                // Unchanged up to now, as if hashed now.
+                                img.watch[first] = self.watch.now(submit);
+                                self.stats.tex_unwritten += 1;
+                                if !img.chunk_fps.is_empty() {
+                                    img.chunk_next = first + 1;
+                                }
                             } else {
-                                // Large: one slice per check, in turn.
-                                let i = first;
-                                img.chunk_next = i + 1;
-                                changed = super::target::chunk_fingerprint(bytes, i) != img.chunk_fps[i];
+                                if img.verify {
+                                    // (The scan above was skipped.)
+                                    let _ = self.watch.unwritten(mem, s.addr, size as u64, None, submit);
+                                }
+                                self.stats.tex_check_bytes += len as u64;
+                                let w = self.watch.now(submit);
+                                img.watch[first..first + n].fill(w);
+                                if img.chunk_fps.is_empty() {
+                                    let fp = super::target::fingerprint(bytes);
+                                    changed = fp != img.fingerprint;
+                                } else if img.verify {
+                                    // Reinitialised: every slice at once.
+                                    changed = super::target::chunk_fingerprints(bytes) != img.chunk_fps;
+                                } else {
+                                    // Large: one slice per check, in turn.
+                                    let i = first;
+                                    img.chunk_next = i + 1;
+                                    changed = super::target::chunk_fingerprint(bytes, i) != img.chunk_fps[i];
+                                }
                             }
                         }
                         self.stats.tex_changes += changed as u64;
@@ -1064,6 +1094,44 @@ impl Backend {
                         // that keeps changing.
                         img.dynamic |= changed && !img.verify;
                         img.verify = false;
+                    }
+                }
+                // SWRC_TEXMISS=1 (debug): every CPU texture hashed in full once
+                // per submission; a change the checks above missed is logged.
+                if crate::env_flag!("SWRC_TEXMISS") && !img.rendered && !img.depth {
+                    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<u64, (u64, u64)>>> = std::sync::Mutex::new(None);
+                    let size = s.total_size(img.bpp) as usize;
+                    if mem.is_mapped(s.addr, size as u64) {
+                        let mut g = SEEN.lock().unwrap();
+                        let m = g.get_or_insert_with(Default::default);
+                        let e = m.entry(s.addr).or_insert((u64::MAX, 0));
+                        if e.0 != submit {
+                            let bytes = unsafe { std::slice::from_raw_parts(mem.host_base().add(s.addr as usize), size) };
+                            // Every byte (fingerprint samples a large texture).
+                            let fp = super::target::chunk_fingerprints(bytes).iter().fold(0u64, |h, c| h.rotate_left(7) ^ c);
+                            if !changed && e.0 != u64::MAX && fp != e.1 {
+                                eprintln!(
+                                    "[vk] texmiss 0x{:x} {}x{} {:?} ({size} bytes): changed unseen (tracked {tracked}, stable {}, dynamic {}, slices {}, checked {} at submit {submit})",
+                                    s.addr, s.width, s.height, img.format, img.stable, img.dynamic, img.chunk_fps.len(), img.checked
+                                );
+                            }
+                            if changed && size >= 1 << 20 {
+                                eprintln!("[vk] texreload 0x{:x} {}x{} at submit {submit}", s.addr, s.width, s.height);
+                            }
+                            *e = (submit, fp);
+                        }
+                    }
+                }
+                // SWRC_RELOAD_ADDR=hex[,hex]: those CPU textures re-uploaded each submission (debug).
+                static RELOAD_ADDRS: std::sync::LazyLock<Vec<u64>> = std::sync::LazyLock::new(|| {
+                    crate::envs::var("SWRC_RELOAD_ADDR")
+                        .map(|v| v.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect())
+                        .unwrap_or_default()
+                });
+                if !changed && !img.rendered && !img.depth && RELOAD_ADDRS.contains(&s.addr) {
+                    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+                    if LAST.swap(submit, std::sync::atomic::Ordering::Relaxed) != submit {
+                        changed = true;
                     }
                 }
                 // SWRC_RELOAD_ALL=1: every CPU texture re-uploaded each submission (comparing).
@@ -1123,6 +1191,25 @@ impl Backend {
 
     /// A view of image `key` as `want` (the shader's sampler type) with the
     /// NVN component swizzle `swizzle` (3 bits per component), if possible.
+    /// A storage view of image `key` (None: it was not made for storage).
+    pub fn storage_view(&mut self, key: u64, want: vk::ImageViewType) -> Option<vk::ImageView> {
+        let dev = &self.dev.device;
+        let img = self.images.get_mut(&key)?;
+        img.storage_view(dev, want)
+    }
+
+    /// Images a draw or dispatch writes as storage images: the GPU's from
+    /// now on (like render targets), and synchronised before their next use.
+    pub fn storage_written(&mut self, keys: &[u64]) {
+        for k in keys {
+            if let Some(img) = self.images.get_mut(k) {
+                img.dirty = true;
+                img.rendered = true;
+            }
+        }
+        self.unsynced.extend(keys.iter().copied());
+    }
+
     pub fn sample_view(&mut self, key: u64, want: vk::ImageViewType, swizzle: u16) -> Option<vk::ImageView> {
         let dev = &self.dev.device;
         let img = self.images.get_mut(&key)?;
@@ -1355,6 +1442,49 @@ impl Backend {
                 if f.write_bmp(&dir.join(name)).is_ok() {
                     n += 1;
                 }
+                // The stencil too (one byte a pixel; the picture shows the low
+                // three bits as colours), with the raw bytes.
+                if matches!(format, vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT) {
+                    let size = s.width as u64 * s.height as u64;
+                    let Ok(st) = self.staging(size, true) else { continue };
+                    let cb = self.cmd();
+                    let region = [vk::BufferImageCopy::default()
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::STENCIL)
+                                .base_array_layer(base)
+                                .layer_count(1),
+                        )
+                        .image_offset(vk::Offset3D { x: 0, y: 0, z })
+                        .image_extent(vk::Extent3D {
+                            width: s.width,
+                            height: s.height,
+                            depth: 1,
+                        })];
+                    unsafe { self.d().cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::GENERAL, st.buffer, &region) };
+                    self.wait_idle();
+                    let raw = unsafe { std::slice::from_raw_parts(st.ptr, size as usize) }.to_vec();
+                    unsafe {
+                        self.d().destroy_buffer(st.buffer, None);
+                        self.d().free_memory(st.memory, None);
+                    }
+                    let _ = std::fs::write(dir.join(format!("stencil_{:x}_{}x{}_l{layer}.u8", s.addr, s.width, s.height)), &raw);
+                    let rgba: Vec<u8> = raw
+                        .iter()
+                        .flat_map(|&v| [if v & 1 != 0 { 255 } else { 0 }, if v & 2 != 0 { 255 } else { 0 }, if v & 4 != 0 { 255 } else { 0 }, 255])
+                        .collect();
+                    let rgba = if crate::nvn::origin_upper_left() {
+                        rgba
+                    } else {
+                        rgba.chunks_exact(s.width as usize * 4).rev().flatten().copied().collect()
+                    };
+                    let f = crate::display::Frame {
+                        width: s.width,
+                        height: s.height,
+                        rgba,
+                    };
+                    let _ = f.write_bmp(&dir.join(format!("stencil_{:x}_{}x{}_l{layer}.bmp", s.addr, s.width, s.height)));
+                }
             }
         }
         n
@@ -1367,7 +1497,19 @@ impl Backend {
     /// Reloads an image from guest memory.
     pub fn upload(&mut self, mem: &GuestMemory, addr: u64) -> Result<(), String> {
         let t = std::time::Instant::now();
-        let r = self.upload_inner(mem, addr);
+        let r = self.upload_inner(mem, addr, None);
+        self.stats.upload_us += t.elapsed().as_micros() as u64;
+        r
+    }
+
+    /// As `upload`, when the caller already has level 0 as tightly packed
+    /// rows (a movie frame it just packed into guest memory): a texture of
+    /// one level and layer takes the rows as they are instead of unpacking
+    /// the guest bytes again (Link's Awakening's intro on the Deck spent a
+    /// core on that each frame). Otherwise as `upload`.
+    pub fn upload_rows(&mut self, mem: &GuestMemory, addr: u64, rows: &[u8]) -> Result<(), String> {
+        let t = std::time::Instant::now();
+        let r = self.upload_inner(mem, addr, Some(rows));
         self.stats.upload_us += t.elapsed().as_micros() as u64;
         r
     }
@@ -1394,7 +1536,7 @@ impl Backend {
         Some(out)
     }
 
-    fn upload_inner(&mut self, mem: &GuestMemory, addr: u64) -> Result<(), String> {
+    fn upload_inner(&mut self, mem: &GuestMemory, addr: u64, direct: Option<&[u8]>) -> Result<(), String> {
         self.end_rendering();
         let (s, bpp) = {
             let img = self.images.get(&addr).ok_or("no such image")?;
@@ -1443,6 +1585,10 @@ impl Backend {
         {
             Some(bytes) => {
                 sliced = bytes;
+                // A copy of our own: the unpack jobs below outlive this
+                // function, so they must not borrow it (Pokemon Violet's
+                // first 3D textures: the jobs read freed memory).
+                guest_owned = Some(());
                 &sliced
             }
             None => guest,
@@ -1493,6 +1639,23 @@ impl Backend {
         }
         let st = self.upload_staging(size as u64)?;
         let staging = unsafe { std::slice::from_raw_parts_mut(st.ptr, size) };
+        // The caller's rows are level 0 already laid out for the copy.
+        if let Some(rows) = direct
+            && jobs.len() == 1
+            && !astc
+            && guest_owned.is_none()
+            && rows.len() == size
+        {
+            staging.copy_from_slice(rows);
+            let target = self.guest_sized(addr, false)?;
+            let cb = self.cmd();
+            unsafe { self.d().cmd_copy_buffer_to_image(cb, st.buffer, target, vk::ImageLayout::GENERAL, &regions) };
+            self.transient[self.slot].push(st);
+            self.barrier();
+            self.from_guest_sized(addr);
+            self.stats.uploads += 1;
+            return Ok(());
+        }
         // Bands of rows across threads for big textures (level loads were
         // a hundred milliseconds when an area streamed in).
         let mut bands: Vec<(super::target::Surface, usize, u32, u32, &mut [u8])> = Vec::new();
@@ -2254,7 +2417,15 @@ impl Backend {
     /// Binds render targets, each at a (layer, level): `subs` has one per
     /// colour target, then the depth target's.
     pub fn set_targets_at(&mut self, colors: Vec<Option<u64>>, depth: Option<u64>, subs: Vec<(u32, u32)>) {
-        if colors != self.colors || depth != self.depth || subs != self.subs {
+        self.set_targets_layered(colors, depth, subs, 1);
+    }
+
+    /// As `set_targets_at`, rendering `layers` layers of each target from
+    /// its layer 0 (more than 1: layered targets bound whole, a draw's
+    /// gl_Layer picking the layer it writes).
+    pub fn set_targets_layered(&mut self, colors: Vec<Option<u64>>, depth: Option<u64>, subs: Vec<(u32, u32)>, layers: u32) {
+        let layers = layers.max(1);
+        if colors != self.colors || depth != self.depth || subs != self.subs || layers != self.layers {
             if crate::env_flag!("SWRC_RTLOG") {
                 let desc = |k: &Option<u64>| {
                     k.and_then(|k| {
@@ -2281,6 +2452,7 @@ impl Backend {
             self.colors = colors;
             self.depth = depth;
             self.subs = subs;
+            self.layers = layers;
             // One scale for the whole pass: the resolution scale when every
             // target may be scaled, else 1 (attachments of different sizes
             // would render into a corner of the larger).
@@ -2405,6 +2577,11 @@ impl Backend {
     }
 
     /// The bound targets with their layers and levels (to restore later).
+    /// Layers the bound targets render (see `set_targets_layered`).
+    pub fn layers(&self) -> u32 {
+        self.layers
+    }
+
     pub fn bound(&self) -> Bound {
         (self.colors.clone(), self.depth, self.subs.clone())
     }
@@ -2472,7 +2649,14 @@ impl Backend {
             let key = if i < n { self.colors[i] } else { self.depth };
             let (layer, level) = self.sub(i);
             let d = self.dev.device.clone();
-            views.push(key.and_then(|k| self.images.get_mut(&k)).map(|img| img.attachment_view(&d, layer, level)));
+            let layers = self.layers;
+            views.push(key.and_then(|k| self.images.get_mut(&k)).map(|img| {
+                if layers > 1 {
+                    img.layered_view(&d, level, layers)
+                } else {
+                    img.attachment_view(&d, layer, level)
+                }
+            }));
         }
         let colors: Vec<vk::RenderingAttachmentInfo> = views[..n]
             .iter()
@@ -2492,7 +2676,7 @@ impl Backend {
                 offset: vk::Offset2D::default(),
                 extent,
             })
-            .layer_count(1)
+            .layer_count(self.layers)
             .color_attachments(&colors);
         if let Some(d) = depth.as_ref() {
             info = info.depth_attachment(d);
@@ -2524,6 +2708,7 @@ impl Backend {
             rec.push(super::record::Cmd::Begin {
                 slot,
                 extent,
+                layers: self.layers,
                 views: (v0, v0 + n as u32),
                 depth: views[n].unwrap_or(vk::ImageView::null()),
                 stencil: if has_stencil {
@@ -2727,7 +2912,8 @@ impl Backend {
         let rects = [vk::ClearRect {
             rect: r,
             base_array_layer: 0,
-            layer_count: 1,
+            // A layered pass clears every layer, as NVN clears the whole binding.
+            layer_count: self.layers,
         }];
         match self.rec.as_mut() {
             Some(rec) => rec.push(super::record::Cmd::Clear(att, rects[0])),
