@@ -595,6 +595,9 @@ pub struct Image {
     /// Made with storage usage (`super::storage_images`): shaders may load,
     /// store and do atomics on it.
     pub storage: bool,
+    /// A colour image the GPU can sample but not render to (NVIDIA:
+    /// B5G6R5, which is NVN's RGB565).
+    pub sampled_only: bool,
 }
 
 /// Whether a render target of this shape may be rendered at the resolution
@@ -653,6 +656,20 @@ fn component(v: u16) -> vk::ComponentSwizzle {
 }
 
 impl Image {
+    /// Whether the GPU can have `format` images as storage images.
+    pub fn storable(dev: &Device, format: vk::Format) -> bool {
+        unsafe { dev.instance.get_physical_device_format_properties(dev.physical, format) }
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+    }
+
+    /// Whether the GPU renders to colour images of this format.
+    fn renderable(dev: &Device, format: vk::Format) -> bool {
+        unsafe { dev.instance.get_physical_device_format_properties(dev.physical, format) }
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+    }
+
     pub fn new(dev: &Device, surface: Surface) -> Result<Image, String> {
         Self::new_scaled(dev, surface, 1.0)
     }
@@ -662,7 +679,10 @@ impl Image {
     pub fn new_scaled(dev: &Device, surface: Surface, scale: f32) -> Result<Image, String> {
         let (format, bpp) = vk_format(surface.format).ok_or_else(|| format!("NVN format 0x{:x} has no Vulkan format yet", surface.format))?;
         let depth = is_depth(surface.format);
-        let attach = if is_compressed(surface.format) {
+        // Asking for render usage where there is none failed the whole image:
+        // Echoes of Wisdom's hearts (an RGB565 mask) were not drawn.
+        let sampled_only = !depth && !is_compressed(surface.format) && !Self::renderable(dev, format);
+        let attach = if is_compressed(surface.format) || sampled_only {
             vk::ImageUsageFlags::empty()
         } else if depth {
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
@@ -674,9 +694,8 @@ impl Image {
         // images (super::storage_images; per game).
         let storage = attach == vk::ImageUsageFlags::COLOR_ATTACHMENT
             && super::storage_images()
-            && unsafe { dev.instance.get_physical_device_format_properties(dev.physical, format) }
-                .optimal_tiling_features
-                .contains(vk::FormatFeatureFlags::STORAGE_IMAGE);
+            && super::storage_wanted(surface.addr, surface.kind == Kind::Tex3D)
+            && Self::storable(dev, format);
         if storage {
             usage |= vk::ImageUsageFlags::STORAGE;
         }
@@ -807,6 +826,7 @@ impl Image {
             shadow: None,
             astc,
             storage,
+            sampled_only,
         })
     }
 
@@ -1168,6 +1188,28 @@ fn aspect_of(format: vk::Format, depth: bool) -> vk::ImageAspectFlags {
 /// `v` guest pixels at `scale` (at least one).
 pub fn scaled(v: u32, scale: f32) -> u32 {
     if scale == 1.0 { v.max(1) } else { ((v as f32 * scale).round() as u32).max(1) }
+}
+
+/// Copies every level and layer of `src` into `dst` (the same surface at the
+/// same scale).
+pub fn copy_all(d: &ash::Device, cb: vk::CommandBuffer, src: &Image, dst: &Image) {
+    let three_d = src.surface.kind == Kind::Tex3D;
+    let layers = src.surface.layer_count();
+    let regions: Vec<vk::ImageCopy> = (0..src.levels.min(dst.levels))
+        .map(|l| {
+            let (width, height) = src.dims(l);
+            let sub = vk::ImageSubresourceLayers::default()
+                .aspect_mask(src.aspect())
+                .mip_level(l)
+                .layer_count(if three_d { 1 } else { layers });
+            vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D {
+                width,
+                height,
+                depth: if three_d { (layers >> l).max(1) } else { 1 },
+            })
+        })
+        .collect();
+    unsafe { d.cmd_copy_image(cb, src.image, vk::ImageLayout::GENERAL, dst.image, vk::ImageLayout::GENERAL, &regions) };
 }
 
 /// Blits every level and layer of `src` into `dst` (images of one surface

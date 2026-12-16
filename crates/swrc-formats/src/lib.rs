@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bktr;
+pub mod compressed;
 pub mod arc;
 pub mod elf;
 pub mod keys;

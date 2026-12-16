@@ -70,6 +70,10 @@ pub struct Voice {
     pub played_samples: u64,
     pub consumed: u32,
     pub dropped: bool,
+    /// When the voice's last buffer ran out before the title queued the
+    /// next (us, gaps::now_us); cleared when one comes. A voice that is
+    /// stopped or freed instead simply ended (not a gap).
+    pub dry_since: Option<u64>,
     /// ADPCM decoder history (two previous samples) per voice.
     pub history: [i16; 2],
     /// The sequential decoder: the buffer and sample (from the buffer's
@@ -186,8 +190,8 @@ impl Voice {
                 } else {
                     // The last queued buffer ran out and wasn't the
                     // stream's end: the title was late with the next one.
-                    if !b.end_of_stream && !self.valid[(self.current + 1) % 4] {
-                        gaps::DRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if !b.end_of_stream && !self.valid[(self.current + 1) % 4] && self.dry_since.is_none() {
+                        self.dry_since = Some(gaps::now_us());
                     }
                     self.finish_current();
                 }
@@ -196,6 +200,11 @@ impl Voice {
                 break;
             }
             let b = self.buffers[self.current];
+            if self.offset == 0.0 && self.channels == 2 && crate::env_flag!("SWRC_BUFLOG") {
+                let n = self.length(self.current);
+                let peak = (0..n).step_by(16).map(|j| self.sample(mem, self.current, b.start + j, 0).abs()).fold(0.0f32, f32::max);
+                eprintln!("[buflog] {:.3} s: voice {:p} slot {} starts, {n} samples, peak {peak:.3}, queued {:?}", gaps::now_us() as f64 / 1e6, self as *const _, self.current, self.valid);
+            }
             let k = b.start + self.offset as u32;
             // ADPCM is one channel per voice; PCM16 interleaves them.
             let channels = if self.format == PCM16 { taps.len() } else { 1 };
@@ -709,6 +718,12 @@ impl Engine {
             if state == STOPPED && v.play_state != STOPPED {
                 v.flush_all();
             }
+            if state != STARTED {
+                v.dry_since = None;
+            }
+            if state != v.play_state && crate::env_flag!("SWRC_VOICELOG") {
+                eprintln!("[audren] {:.3} s: voice #{i} state {} -> {state} (buffers {:?})", gaps::now_us() as f64 / 1e6, v.play_state, v.valid);
+            }
             v.play_state = state;
             v.format = r8(p, 0x0B);
             v.sample_rate = r32(p, 0x0C);
@@ -742,6 +757,10 @@ impl Engine {
                 let w = &p[WAVE_BUFFERS_AT + s * WAVE_BUFFER..WAVE_BUFFERS_AT + (s + 1) * WAVE_BUFFER];
                 let sent = r8(w, 0x1A) != 0;
                 if !sent {
+                    // A buffer for a voice that ran dry: the sound had a gap.
+                    if let Some(t) = v.dry_since.take() {
+                        gaps::note_dry(gaps::now_us().saturating_sub(t));
+                    }
                     v.buffers[s] = WaveBuffer {
                         addr: r64(w, 0x00),
                         size: r64(w, 0x08),
@@ -1050,23 +1069,44 @@ impl Engine {
 /// which there were any (`[audren] gaps`): Aux effects whose return buffer
 /// had no whole frame (their outputs are silent for that frame: the title's
 /// audio thread was late), voices whose last buffer ran out before the
-/// next came, mixed frames dropped because the output had 60 ms queued,
+/// next came (counted when it comes: a voice that runs out and is then
+/// stopped or freed simply ended, as every cutscene's sound stream does),
+/// mixed frames dropped because the output had 60 ms queued,
 /// and frames mixed with the output's queue empty.
+/// The clock the audio debugging logs use (microseconds since its first use).
+pub fn clock_us() -> u64 {
+    gaps::now_us()
+}
+
 mod gaps {
     use std::sync::atomic::{AtomicU64, Ordering};
     pub static AUX: AtomicU64 = AtomicU64::new(0);
     pub static DRY: AtomicU64 = AtomicU64::new(0);
+    pub static DRY_LONGEST: AtomicU64 = AtomicU64::new(0);
     pub static DROPPED: AtomicU64 = AtomicU64::new(0);
     pub static EMPTY: AtomicU64 = AtomicU64::new(0);
     static TICKS: AtomicU64 = AtomicU64::new(0);
+
+    /// Microseconds since the first call (for dry-voice gap lengths).
+    pub fn now_us() -> u64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+    }
+
+    /// A voice that ran dry got its next buffer `us` later.
+    pub fn note_dry(us: u64) {
+        DRY.fetch_add(1, Ordering::Relaxed);
+        DRY_LONGEST.fetch_max(us, Ordering::Relaxed);
+    }
 
     pub fn report() {
         if TICKS.fetch_add(1, Ordering::Relaxed) % 2000 != 1999 {
             return;
         }
         let (aux, dry, dropped, empty) = (AUX.swap(0, Ordering::Relaxed), DRY.swap(0, Ordering::Relaxed), DROPPED.swap(0, Ordering::Relaxed), EMPTY.swap(0, Ordering::Relaxed));
+        let longest = DRY_LONGEST.swap(0, Ordering::Relaxed) / 1000;
         if aux + dry + dropped + empty > 0 {
-            eprintln!("[audren] gaps in 2000 audio frames: aux effects without return data {aux}, voices run dry {dry}, frames dropped (output full) {dropped}, output queue empty {empty}");
+            eprintln!("[audren] gaps in 2000 audio frames: aux effects without return data {aux}, voices run dry mid-stream {dry} (longest {longest} ms), frames dropped (output full) {dropped}, output queue empty {empty}");
         }
     }
 }
@@ -1141,6 +1181,50 @@ mod tests {
         e.tick(240, 48000);
         e.voice_status(&mut out);
         assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 960);
+    }
+
+    #[test]
+    fn a_voice_that_runs_dry_is_a_gap_only_if_it_goes_on() {
+        use crate::memory::{perm, state};
+        let mut m = GuestMemory::new().unwrap();
+        m.map(0x10_0000, 0x4000, state::HEAP, perm::RW).unwrap();
+        let start = |end_of_stream: bool| {
+            let mut v = Voice {
+                in_use: true,
+                play_state: STARTED,
+                format: PCM16,
+                sample_rate: 48000,
+                channels: 1,
+                pitch: 1.0,
+                volume: 1.0,
+                ..Default::default()
+            };
+            v.buffers[0] = WaveBuffer { addr: 0x10_0000, size: 0x200, end: 240, end_of_stream, ..Default::default() };
+            v.valid[0] = true;
+            v
+        };
+        let mut out = vec![0.0f32; 480];
+        let taps = vec![vec![(0usize, 1.0f32)]];
+        // Its only buffer plays out (240 samples) halfway through a 480-sample frame.
+        let mut v = start(false);
+        v.render(&m, &mut out, 480, 48000, &taps);
+        assert!(v.dry_since.is_some());
+        // The end of the stream is not a gap.
+        let mut v = start(true);
+        v.render(&m, &mut out, 480, 48000, &taps);
+        assert!(v.dry_since.is_none());
+        // Stopped after running dry: it ended, no gap pending.
+        let mut e = Engine::new(1);
+        e.voices[0] = start(false);
+        e.voices[0].render(&m, &mut out, 480, 48000, &taps);
+        e.update_voices(&voice_in(false, STOPPED, 48000, &[(480, true)]));
+        assert!(e.voices[0].dry_since.is_none());
+        // Given its next buffer: counted, and cleared.
+        e.voices[0] = start(false);
+        e.voices[0].render(&m, &mut out, 480, 48000, &taps);
+        e.update_voices(&voice_in(false, STARTED, 48000, &[(240, true), (480, false)]));
+        assert!(e.voices[0].dry_since.is_none());
+        assert!(gaps::DRY.load(std::sync::atomic::Ordering::Relaxed) >= 1);
     }
 
     #[test]

@@ -47,6 +47,14 @@ mod crop_tests {
     }
 }
 
+/// Handheld with no window crop, the whole window texture is shown, not its
+/// 1280x720 corner (quirks.rs).
+static WHOLE_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_whole_window(on: bool) {
+    WHOLE_WINDOW.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A texture as captured at record time.
 #[derive(Clone, Copy, Debug, Default)]
 struct Target {
@@ -383,6 +391,9 @@ enum Job {
     /// A movie frame for the texture at the address, as tightly packed
     /// rows (`write_texture_rows`), loaded in order with the work before it.
     Rows(crate::memory::GuestMemory, u64, Vec<u8>),
+    /// The texture at the address, from guest memory, after a CPU write
+    /// (nvnTextureWriteTexels), loaded in order with the work before it.
+    Upload(crate::memory::GuestMemory, u64),
 }
 
 struct Queue {
@@ -454,12 +465,15 @@ fn queue() -> &'static Queue {
                                 None => completed(executed),
                             }
                         }
-                        Job::Rows(mem, texture, rows) => match gpu() {
+                        Job::Rows(..) | Job::Upload(..) => match gpu() {
                             Some(mut g) => {
-                                if g.get(texture).is_some()
-                                    && let Err(e) = g.upload_rows(&mem, texture, &rows)
-                                {
-                                    eprintln!("[nvn] movie frame for texture 0x{texture:x}: {e}");
+                                let (texture, r) = match &job {
+                                    Job::Rows(mem, texture, rows) => (*texture, g.get(*texture).is_some().then(|| g.upload_rows(mem, *texture, rows))),
+                                    Job::Upload(mem, texture) => (*texture, g.get(*texture).is_some().then(|| g.upload(mem, *texture))),
+                                    _ => unreachable!(),
+                                };
+                                if let Some(Err(e)) = r {
+                                    eprintln!("[nvn] CPU write to texture 0x{texture:x}: {e}");
                                 }
                                 g.tag = executed;
                                 g.submit();
@@ -1046,6 +1060,9 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                         ));
                     }
                 }
+                // Draws into a small table wait for their shaders.
+                let table = |t: &Target| (t.target == 2 || t.depth > 1) && t.width <= 256 && t.height <= 256;
+                crate::vk::pipeline::set_table_bound(colors.iter().flatten().any(table));
                 let subs: Vec<(u32, u32)> = (0..=n).map(sub).collect();
                 // Layered targets bound whole (no layer chosen by the view):
                 // the pass renders all their layers (the fewest of them).
@@ -1537,10 +1554,19 @@ fn texels(c: &mut Call, write: bool) {
     // In order with the queued GPU work.
     drain();
     let mut x = Exec::from_call(c);
-    if let Err(e) = copy_texels_strided(&mut x, t, r, 0, data, write, 0, 0)
+    // A write's upload goes on the GPU queue, in order after the work before
+    // it: getting the backend here holds the kernel lock while it waits,
+    // and the first one creates the Vulkan device (Scarlet/Violet write a
+    // colour table before drawing anything: ~200 ms in which no other
+    // thread's system call ran, and the boot jingle cut out for 0.8 s
+    // while its stream's file read waited).
+    if let Err(e) = copy_texels_into(&mut x, t, r, 0, data, write, 0, 0, !write)
         && c.k.hle.first_report(&format!("texels:{e}"))
     {
         c.k.log_line(format!("[nvn] texel access: {e}"));
+    }
+    if write {
+        enqueue(Job::Upload(c.k.mem.view(), t.addr));
     }
 }
 
@@ -1591,6 +1617,12 @@ fn copy_texels(c: &mut Exec, t: Target, r: Region, level: u32, data: u64, write:
 /// bytes apart in linear memory; 0: packed) at mip `level`.
 #[allow(clippy::too_many_arguments)]
 fn copy_texels_strided(c: &mut Exec, t: Target, r: Region, level: u32, data: u64, write: bool, row_stride: u64, image_stride: u64) -> Result<(), String> {
+    copy_texels_into(c, t, r, level, data, write, row_stride, image_stride, true)
+}
+
+/// As `copy_texels_strided`; a write uploads the texture only if `upload`.
+#[allow(clippy::too_many_arguments)]
+fn copy_texels_into(c: &mut Exec, t: Target, r: Region, level: u32, data: u64, write: bool, row_stride: u64, image_stride: u64, upload: bool) -> Result<(), String> {
     let s = t.surface();
     let (_, bpp) = crate::vk::target::vk_format(t.format).ok_or_else(|| format!("format 0x{:x} is not supported yet", t.format))?;
     if !write && let Some(mut g) = gpu() {
@@ -1649,6 +1681,7 @@ fn copy_texels_strided(c: &mut Exec, t: Target, r: Region, level: u32, data: u64
         }
     }
     if write
+        && upload
         && let Some(mut g) = gpu()
         && g.get(t.addr).is_some()
     {
@@ -2294,7 +2327,9 @@ fn present(c: &mut Exec, window: u64, index: u32) {
         // Awakening draws 1280x720 into the corner of 1920x1080 textures
         // without nvnWindowSetCrop (Shield and ACNH set it); on a Steam Deck
         // its picture was two thirds of the screen, in the corner.
-        if w == 0 && h == 0 && crate::graphics::handheld() && t.width > 1280 && t.height > 720 {
+        // Super Mario 3D World fills them handheld too (WHOLE_WINDOW).
+        let whole_window = WHOLE_WINDOW.load(std::sync::atomic::Ordering::Relaxed);
+        if w == 0 && h == 0 && crate::graphics::handheld() && !whole_window && t.width > 1280 && t.height > 720 {
             (w, h) = (1280, 720);
         }
         let whole = x == 0 && y == 0 && w == t.width && h == t.height;

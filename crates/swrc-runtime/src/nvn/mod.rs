@@ -16,11 +16,12 @@
 //! calls).
 
 mod cmd;
-pub use cmd::{download_image, download_image_late, occlusion_on, set_occlusion};
+pub use cmd::{download_image, download_image_late, occlusion_on, set_occlusion, set_whole_window};
 pub use draw::set_sampler_snapshot;
-pub use draw::follow_depth_direction;
+pub use draw::{exact_depth_equal, follow_depth_direction};
 pub use cmd::{after_unlock, last_job, texture_info, write_texture_rows};
 mod draw;
+pub use draw::set_missing_input_w_one;
 pub mod layout;
 pub mod objects;
 mod opkind;

@@ -104,8 +104,19 @@ pub fn start_profiler() {
         let mut phase_samples: HashMap<usize, u64> = HashMap::new();
         let mut samples: HashMap<usize, u64> = HashMap::new();
         let mut last = std::time::Instant::now();
+        // SWRC_PROFILE_FROM=<frame>: samples only from that presented frame on.
+        let from: u64 = crate::envs::var("SWRC_PROFILE_FROM").and_then(|v| v.parse().ok()).unwrap_or(0);
+        // SWRC_PROFILE_TIMELINE=<file>: also writes every sample as
+        // "us frame thread state fn" (state G = guest code, H = runtime,
+        // W = outside the executable, i.e. waiting or in the OS).
+        let mut timeline = crate::envs::var("SWRC_PROFILE_TIMELINE")
+            .and_then(|p| std::fs::File::create(p).ok())
+            .map(std::io::BufWriter::new);
         loop {
             std::thread::sleep(std::time::Duration::from_millis(1));
+            if crate::nvn::presents() < from {
+                continue;
+            }
             let threads = THREADS.lock().unwrap_or_else(|e| e.into_inner()).clone();
             for (t, (h, _)) in threads.into_iter().enumerate() {
                 let h = h as windows_sys::Win32::Foundation::HANDLE;
@@ -140,6 +151,18 @@ pub fn start_profiler() {
                 }
                 unsafe { ResumeThread(h) };
                 let frames = &buf[..n];
+                if let Some(w) = timeline.as_mut() {
+                    use std::io::Write;
+                    let leaf = frames.first().copied().unwrap_or(0);
+                    let fns = GUEST_FNS.get();
+                    let host = fns.map(|v| { let i = v.partition_point(|(h, _)| *h <= leaf); if i > 0 { v[i - 1].0 } else { 0 } }).unwrap_or(0);
+                    let (st, f) = match guest_fn_at(leaf) {
+                        Some(f) => ('G', (f << 24) | (leaf - host).min(0xff_ffff)),
+                        None if leaf.checked_sub(exe).is_some_and(|r| r < image_size) => ('H', leaf - exe),
+                        None => ('W', frames.iter().find_map(|pc| guest_fn_at(*pc)).unwrap_or(0)),
+                    };
+                    let _ = writeln!(w, "{} {} {t} {st} {f:x}", crate::services::audren_engine::clock_us(), crate::nvn::presents());
+                }
                 let guest: Vec<u64> = frames.iter().filter_map(|pc| guest_fn_at(*pc)).collect();
                 // With SWRC_PROFILE_PHASE: per frame phase (n % 30), keyed
                 // as thread * 32 + phase.
@@ -176,6 +199,10 @@ pub fn start_profiler() {
             }
             if last.elapsed().as_secs() >= 5 {
                 last = std::time::Instant::now();
+                if let Some(w) = timeline.as_mut() {
+                    use std::io::Write;
+                    let _ = w.flush();
+                }
                 let mut v: Vec<_> = counts.iter().collect();
                 v.sort_by_key(|(_, (_, inc))| std::cmp::Reverse(*inc));
                 let mut out = String::new();

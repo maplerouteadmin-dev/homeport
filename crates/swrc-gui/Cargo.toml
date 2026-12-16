@@ -19,3 +19,8 @@ arboard = { version = "3", default-features = false }
 [[bin]]
 name = "swrc-gui"
 path = "src/main.rs"
+
+# Windows draws Homeport's window with DirectX 12: NVIDIA's OpenGL driver
+# showed frames half drawn (the window flashed black as the mouse moved).
+[target.'cfg(windows)'.dependencies]
+eframe = { workspace = true, features = ["wgpu"] }

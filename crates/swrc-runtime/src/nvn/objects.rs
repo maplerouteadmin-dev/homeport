@@ -670,6 +670,14 @@ pub fn handler(name: &str) -> Option<Handler> {
         }),
         "nvnTextureFinalize" | "nvnTextureSetDebugLabel" => h(|c| c.w32(c.arg(0) + tex::MAGIC, 0)),
         "nvnTextureGetStorageSize" => h(|c| c.ret(c.r64(c.arg(0) + tex::SIZE))),
+        // Room for a saved ZCull region (nvnCommandBufferSaveZCullData), which
+        // is never written here: one word per 16x16 pixels, in whole 4 KB.
+        // Not 0: Echoes of Wisdom allocates it from its pools, and the SDK's
+        // allocator runs off its tables when asked for nothing.
+        "nvnTextureBuilderGetZCullStorageSize" | "nvnTextureGetZCullStorageSize" => h(|c| {
+            let (w, hgt) = (c.r32(c.arg(0) + tb::WIDTH) as u64, c.r32(c.arg(0) + tb::HEIGHT) as u64);
+            c.ret((w.div_ceil(16) * hgt.div_ceil(16) * 4).max(1).next_multiple_of(0x1000))
+        }),
         "nvnTextureGetTextureAddress" => h(|c| c.ret(c.r64(c.arg(0) + tex::ADDR))),
         // ---- Texture views (16 bytes)
         "nvnTextureViewSetDefaults" => h(|c| c.zero(c.arg(0), 16)),

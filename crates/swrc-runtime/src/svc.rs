@@ -524,7 +524,7 @@ pub fn send_sync_request(k: &mut Kernel, handle: u32, msg_addr: u64, size: u64) 
         }
     };
     let tipc = req.is_tipc();
-    let trace_name = if k.trace_ipc || crate::input::live_trace() {
+    let trace_name = if k.trace_ipc || crate::input::live_trace() || crate::env_flag!("SWRC_IPCTIME") {
         match &session {
             Session::Single(s) => s.name().to_string(),
             Session::Domain(d) => {
@@ -706,6 +706,9 @@ fn write_back(
     tipc: bool,
     trace_name: &str,
 ) -> u32 {
+    if crate::env_flag!("SWRC_IPCTIME") && !trace_name.contains("hid") {
+        eprintln!("[ipct] {:.3} s: {trace_name} cmd {} (ty {}) on {:?}", crate::services::audren_engine::clock_us() as f64 / 1e6, req.cmd, req.ty, std::thread::current().name());
+    }
     if k.trace_ipc || crate::input::live_trace() {
         let what = match req.ty {
             ty::CLOSE | 15 => "close".to_string(),

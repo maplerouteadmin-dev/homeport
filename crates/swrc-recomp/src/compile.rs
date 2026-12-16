@@ -389,7 +389,7 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
                     };
                     let Some((src, size)) = job else { break };
                     let (src, size) = (&src, &size);
-                    let mut preprocessed: Option<Vec<u8>> = None;
+                    let mut preprocessed: Option<(Vec<String>, Vec<u8>)> = None;
                     let mut run = |flags: &[&str], limit: Option<std::time::Duration>| {
                         if let Some(c) = remote.as_mut() {
                             match remote_compile(c, tool, dir, src, flags, tool_args, limit, &mut preprocessed) {
@@ -528,9 +528,10 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
     if e.is_empty() { Ok(()) } else { Err(Error::Compile(e)) }
 }
 
-/// Compiles `src` on the helper behind `c`: preprocessed here (once per
-/// file, kept in `pre` for a retry with other flags), the object file
-/// written where the compiler here would have put it.
+/// Compiles `src` on the helper behind `c`: preprocessed here (kept in `pre`
+/// with its flags; again for other flags, which the runtime header looks at:
+/// see SWRC_INLINE), the object file written where the compiler here would
+/// have put it.
 #[allow(clippy::too_many_arguments)]
 fn remote_compile(
     c: &mut crate::remote::Conn,
@@ -540,9 +541,9 @@ fn remote_compile(
     flags: &[&str],
     tool_args: &[String],
     limit: Option<std::time::Duration>,
-    pre: &mut Option<Vec<u8>>,
+    pre: &mut Option<(Vec<String>, Vec<u8>)>,
 ) -> std::io::Result<Option<(bool, String)>> {
-    if pre.is_none() {
+    if pre.as_ref().is_none_or(|(with, _)| with.iter().ne(flags.iter())) {
         // Named relative to `dir`, where the compiler runs.
         let name = Path::new(src).with_extension("swrc_pre.i");
         let tmp = dir.join(&name);
@@ -560,10 +561,16 @@ fn remote_compile(
         }
         let data = std::fs::read(&tmp);
         let _ = std::fs::remove_file(&tmp);
-        *pre = Some(data?);
+        *pre = Some((flags.iter().map(|f| f.to_string()).collect(), data?));
     }
-    let all: Vec<String> = tool_args.iter().cloned().chain(flags.iter().map(|f| f.to_string())).collect();
-    match crate::remote::compile(c, &all, pre.as_deref().unwrap_or_default(), limit)? {
+    // Macros are already applied: the helper takes no -D.
+    let all: Vec<String> = tool_args
+        .iter()
+        .cloned()
+        .chain(flags.iter().filter(|f| !f.starts_with("-D")).map(|f| f.to_string()))
+        .collect();
+    let source = pre.as_ref().map_or(&[][..], |(_, data)| data);
+    match crate::remote::compile(c, &all, source, limit)? {
         None => Ok(None),
         Some((ok, out, obj)) => {
             if ok {
@@ -610,8 +617,14 @@ fn light_flags(flags: &[&str]) -> Option<Vec<String>> {
             }
             f => f.to_string(),
         })
-        .collect();
-    changed.then_some(out)
+        .collect::<Vec<String>>();
+    // ... and the runtime's helpers no longer forced inline (see SWRC_INLINE).
+    let msvc_style = flags.contains(&"/c");
+    changed.then(|| {
+        let mut out = out;
+        out.push(if msvc_style { "/DSWRC_NO_FORCE_INLINE" } else { "-DSWRC_NO_FORCE_INLINE" }.to_string());
+        out
+    })
 }
 
 /// Runs `cmd`, collecting its output; None when it was still running after
@@ -814,8 +827,8 @@ mod slow_tests {
 
     #[test]
     fn lighter_optimisation_flags() {
-        assert_eq!(light_flags(&["/nologo", "/O2", "/c"]).unwrap(), ["/nologo", "/O1", "/c"]);
-        assert_eq!(light_flags(&["-std=c11", "-O3", "-c"]).unwrap(), ["-std=c11", "-O1", "-c"]);
+        assert_eq!(light_flags(&["/nologo", "/O2", "/c"]).unwrap(), ["/nologo", "/O1", "/c", "/DSWRC_NO_FORCE_INLINE"]);
+        assert_eq!(light_flags(&["-std=c11", "-O3", "-c"]).unwrap(), ["-std=c11", "-O1", "-c", "-DSWRC_NO_FORCE_INLINE"]);
         assert!(light_flags(&["/O1", "/c"]).is_none());
         assert!(light_flags(&["-O0"]).is_none());
     }

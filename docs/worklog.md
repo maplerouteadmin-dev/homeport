@@ -2110,3 +2110,155 @@ there).
   an incremental rebuild added them (10 C files, relinked in about two
   minutes, the generated swrc_runtime.h kept as before so the other 1,790
   objects stayed valid).
+
+# Violet's movie sound, faster vector code, missed switches (14 December)
+
+- Violet's opening movie (Bink 2, decoded by the game on the CPU) lost its
+  sound for 0.75 s at a time: clang kept the big generic vector helpers
+  (swrc_vint3 and others) out of line, so each NEON integer instruction
+  ran a switch and a loop over lanes, and heavy frames took 40-100 ms.
+  SWRC_INLINE now forces them inline at full optimisation. PC: 3-6 cuts
+  per movie to none, decode threads from 55-70% busy to under 20%. Steam
+  Deck, handheld: 38 cuts to none, 30 fps. Docked on the Deck the GPU
+  limits the movie to 14 fps and the sound still cuts.
+- The profiler names the nearest listed function: a static helper left out
+  of line is blamed on its neighbour. Check the offset against game.map.
+- Games get this when they are recompiled (swrc build alone keeps the
+  folder's old swrc_runtime.h).
+- Smash: nine switches had no table, or another path's, because clang
+  moves table addresses between registers in very large functions. All are
+  found now. A map of the text against the generated C shows no missed
+  switch code left in the main program.
+- Smash rebuilt in full with the fixed tables and helpers (15 December): a
+  four-player match at 60 fps, the title demo all the way round, and an
+  online match against the old build, which agreed on the result.
+- Game tests beside a Smash build ran the PC out of memory: compilers
+  crashed and their files were rebuilt without optimisation. Look for
+  "compiler crashed" and "lighter optimisation" in a build's output,
+  delete those object files and build again with SWRC_BUILD_JOBS=8 and
+  SWRC_COMPILE_SLOW_SECS=900 (one file of 1,799 still needed /O1).
+
+# Kirby and the Forgotten Land (01004D300C5AE000)
+
+- Base game 1.0.0. Four modules, 6.6 million instructions, 99.98%
+  supported, no suspect switches.
+- Compile about 17 minutes (the PC); the Deck builds its own game.so.
+- Three quirks got it from black to right (quirks.rs): one controller style
+  at a time (GetVibrationDeviceHandles aborts on a set of several), storage
+  images (two 80x45 fog volumes written by compute; without them every 3D
+  scene is black), and vertex inputs with no attribute reading 0, 0, 0, 1:
+  its materials multiply by the vertex colour's w also for meshes without
+  one, so the world map's trees were black. (Animal Crossing got all zeros
+  for the same case in 69c39d2, and keeps them.)
+- Steam Deck only: garbage 4x4 and 8x8 tiles around bright and moving
+  things. Clean with RADV_DEBUG=nodcc. The tone mapping (and the lighting)
+  samples the target it draws into, undefined without a copy: AMD reads
+  half-compressed tiles, NVIDIA happens to read the picture.
+  vk::set_self_reads: such draws sample a copy made just before them.
+  Storage usage on every target was suspected first and is not the cause
+  (tested: tiles remain without it); kept to the images that need it.
+- Speed: 60 fps movies and 30 fps play on both, the Deck handheld and
+  docked (docked GPU wait 11.5 of 33 ms on the world map).
+- Each run ends with "the game did not exit when asked; stopping it": not
+  looked into.
+- Two-hour soak on the Deck (216,000 frames of random input, mostly Waddle
+  Dee Town and the world map): clean exit, 1 of 1,801 readings under 29 fps
+  (28.1). With this runtime Shield and Animal Crossing boot on the PC and
+  the Deck, Violet on the Deck, all at 30 fps.
+
+# Pokémon Sword, and two old Shield faults (15 December)
+
+- Sword 1.3.2 with both expansions booted first time with Shield's quirks:
+  313 C files, 14 minutes to compile on the PC (swrc_funcs_4.c and _11.c
+  each past five minutes, then built with lighter optimisation). A Shield
+  save copied under Sword's title id loads, which skips the opening.
+- Docked, Sword and Shield pressed buttons by themselves (the map opened,
+  pages turned, the game saved) and ignored the controller: since 4
+  December the Handheld npad was disconnected when docked, and these games
+  take input from it, reading a state the SDK never filled. It stays
+  connected for them now (handheld_when_docked, as Scarlet/Violet). Every
+  Shield boot check since had shown the map; only its frame rate was read.
+  Look at the pictures.
+- Grass and leaves were drawn as solid cards: the depth pre-pass cuts the
+  shape and the colour pass, depth EQUAL, relies on it. EQUAL loosened to
+  LESS_OR_EQUAL (3 December, for Animal Crossing's ground) drew the whole
+  card wherever something lay behind it. Sword/Shield keep EQUAL exact.
+- On the Deck Sword compiles in 41 minutes; docked and handheld both hold
+  30 fps, with the grass right in Sword and Shield. Animal Crossing and
+  Shield boot checks passed on both machines, pictures read. Half an hour
+  of mixed input on Windows ran clean (two windows of 450 under 29 fps),
+  from the Weald to Postwick. The opening plays in English; four minutes
+  of its sound had no holes.
+
+# Super Mario 3D World + Bowser's Fury (15 December)
+
+- 1.2.2 booted first time: 126 C files, 157 seconds to compile on the PC,
+  568 on the Deck. 60 fps on both, docked and handheld, in both modes.
+- Bowser's Fury's world was black behind the score: its colour grading
+  table (8x8x8) is drawn once, as the world loads, and that draw was
+  skipped while its pipeline was made in the background. Its draws wait
+  now (set_draws_wait, as Super Mario Odyssey). SWRC_DUMP_TARGETS showed
+  it: lit picture right, final composite black.
+- Handheld showed the corner of the picture: no window crop is set, but
+  the game scales its 1280x720 picture to the whole 1920x1080 window
+  texture (Link's Awakening draws into the corner). set_whole_window.
+- One player joins with L+R at the character select.
+- Shield moved from 1.0.0 to 1.3.2 with both expansions, on the PC and the
+  Deck. A 1.0.0 save loads, and is converted at the first save in the game.
+- Two multi-gigabyte files each had one wrong byte, the same bit, after
+  extraction from a network copy. The dumps themselves were right, and
+  extracting again from a local copy gave the right file: compare the
+  checksum of a romfs.bin after it is made or copied.
+- Saving could hang for good on a busy CPU ("Saving...", or a dead menu):
+  the save thread finishes the job before the main thread clears its done
+  flag (guest 0x88d1550). 2 hangs in 9 saves held to two logical CPUs, none in 40
+  with emulated cores, which it uses now.
+- The same skipped-table fault in Animal Crossing: with an empty shader
+  cache the new-game opening was black behind the text, on the PC and the
+  Deck, since at least 9 December. Boot checks with a save or a warm cache
+  never showed it. Draws into 3D, layered and cube targets up to 256x256
+  wait for their shaders in every title now (pipeline::set_table_bound),
+  also when the program was bound before the targets.
+
+# The Legend of Zelda: Echoes of Wisdom (01008CF01BAAC000)
+
+- Update 1.1.0 on the base game. 326,516 functions, 22.6 million
+  instructions, 99.99% supported, no suspect switches; 542 C files, 18
+  minutes to compile with 8 jobs.
+- Its RomFS is stored compressed inside the NCA (LZ4 blocks behind a bucket
+  tree, fs header 0x178): 5.7 GB stored, 8.0 GB expanded. The extractor
+  failed with "failed to fill whole buffer" although every block matched its
+  hash; formats/compressed.rs expands such sections now.
+- Crash on frame 2 in nn::mem's allocator: nvnTextureGetZCullStorageSize
+  returned 0 and the game allocates what it says. Any size above 0 will do;
+  saving and restoring the data are no-ops.
+- Storage images (compute writes the light grids), stencil views (the rifts).
+- Link's hearts were missing, everything else right: their mask is RGB565,
+  which NVIDIA samples but does not render to (B5G6R5). Every colour image
+  was asked for with render usage, so the whole texture failed and the draw
+  with it. Such formats are made for sampling only now, in every game.
+- Objects are black (a crate) or absent for a moment the first time they are
+  seen, while their shader is translated. `swrc shaders` does not read the
+  standalone .bfsha files this game keeps its shaders in.
+- Speed: cut scenes 60 fps, play 30: the game chooses that by itself (a
+  frame over 1/60 s switches it to every second refresh). Submits take 2 to
+  5 ms, so 60 may be possible; its speed follows its frame rate, so that
+  needs a patch to the game's own limit.
+- Played from a new game to the first echo, pictures read throughout. Link's
+  health was held up in memory for the Ganon fight by the test rig.
+
+On the Deck: compiled there in an hour; Hyrule Castle Town (handheld and
+docked), the cell after the first echo and a new game all hold 30 fps in
+play and 60 in menus, with right pictures.
+
+# Homeport's window flashed black on Windows (15 December)
+
+NVIDIA's OpenGL driver showed frames before they were drawn: about one
+black frame a second, more with the mouse moving (egui redraws on every
+move). Captures of the idle window miss it; capture while it redraws.
+Windows now draws the window with DirectX 12 (eframe's wgpu renderer;
+WGPU_BACKEND picks another): no flashes in 18 s.
+
+Sword and Shield, and Scarlet and Violet, share a block in the list
+(games::PAIRS). The list read every game's folder on each redraw; now
+once a second.

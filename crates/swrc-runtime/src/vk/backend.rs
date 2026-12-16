@@ -422,6 +422,9 @@ pub struct Backend {
     layers: u32,
     /// Inside vkCmdBeginRendering for the bound targets.
     rendering: bool,
+    /// Copies of colour targets for the draws that sample what they render
+    /// into (`super::self_reads`), by image.
+    self_copies: std::collections::HashMap<u64, Image>,
     /// Images render passes wrote since the last barrier: a later pass that
     /// renders to or samples one needs a barrier first (others do not).
     unsynced: std::collections::HashSet<u64>,
@@ -706,6 +709,7 @@ impl Backend {
             depth: None,
             subs: Vec::new(),
             layers: 1,
+            self_copies: Default::default(),
             unsynced: Default::default(),
             sampled: Default::default(),
             rendering: false,
@@ -1214,6 +1218,37 @@ impl Backend {
         let dev = &self.dev.device;
         let img = self.images.get_mut(&key)?;
         img.view_as(dev, want, swizzle)
+    }
+
+    /// Whether `key` is one of the bound colour targets.
+    pub fn renders_to(&self, key: u64) -> bool {
+        self.colors.contains(&Some(key))
+    }
+
+    /// Copies colour target `key` as it is now, for a draw into it that also
+    /// samples it (`self_copy_view`).
+    pub fn self_copy(&mut self, key: u64) -> Result<(), String> {
+        let img = self.images.get(&key).ok_or("no such image")?;
+        let (surface, scale) = (img.surface, img.scale);
+        self.end_pass();
+        if !self.self_copies.get(&key).is_some_and(|c| c.surface == surface && c.scale == scale) {
+            let mut new = Image::new_scaled(&self.dev, surface, scale)?;
+            let cb = self.cmd();
+            new.transition(&self.dev.device, cb, vk::ImageLayout::GENERAL);
+            if let Some(old) = self.self_copies.insert(key, new) {
+                self.retired[self.slot].push(old);
+            }
+        }
+        self.barrier();
+        let cb = self.cmd();
+        super::target::copy_all(&self.dev.device, cb, &self.images[&key], &self.self_copies[&key]);
+        self.barrier();
+        Ok(())
+    }
+
+    /// `sample_view` of the copy `self_copy` made.
+    pub fn self_copy_view(&mut self, key: u64, want: vk::ImageViewType, swizzle: u16) -> Option<vk::ImageView> {
+        self.self_copies.get_mut(&key)?.view_as(&self.dev.device, want, swizzle)
     }
 
     /// Marks the CPU-written images whose guest pages were written since the
@@ -2425,6 +2460,12 @@ impl Backend {
     /// gl_Layer picking the layer it writes).
     pub fn set_targets_layered(&mut self, colors: Vec<Option<u64>>, depth: Option<u64>, subs: Vec<(u32, u32)>, layers: u32) {
         let layers = layers.max(1);
+        let mut colors = colors;
+        for c in &mut colors {
+            if c.is_some_and(|k| self.images.get(&k).is_some_and(|i| i.sampled_only)) {
+                *c = None;
+            }
+        }
         if colors != self.colors || depth != self.depth || subs != self.subs || layers != self.layers {
             if crate::env_flag!("SWRC_RTLOG") {
                 let desc = |k: &Option<u64>| {
@@ -2472,6 +2513,23 @@ impl Backend {
         if (img.scale - want).abs() < 1e-3 {
             return;
         }
+        self.remake(key, want);
+    }
+
+    /// Remakes image `key` with storage usage if it was made without
+    /// (`set_storage_on_demand`), before its first use as a storage image.
+    pub fn storage_ready(&mut self, key: u64) {
+        let Some(img) = self.images.get(&key).filter(|i| !i.storage && !i.depth) else { return };
+        let (addr, scale, format) = (img.surface.addr, img.scale, img.format);
+        if !super::target::is_compressed(img.surface.format) && Image::storable(&self.dev, format) && super::want_storage(addr) {
+            self.end_pass();
+            self.remake(key, scale);
+        }
+    }
+
+    /// A new image for `key` at scale `want`, with the old one's contents.
+    fn remake(&mut self, key: u64, want: f32) {
+        let Some(img) = self.images.get(&key) else { return };
         let Ok(mut new) = Image::new_scaled(&self.dev, img.surface, want) else {
             return;
         };

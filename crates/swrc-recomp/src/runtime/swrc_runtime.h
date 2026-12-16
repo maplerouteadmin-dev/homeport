@@ -17,7 +17,22 @@
 #define SWRC_MSVC 1
 #endif
 
+/* Helpers are always inlined: the generated code passes their operation,
+ * element size and register numbers as constants, which then fold away
+ * (the out-of-line generic vector helpers made Bink video decode several
+ * times slower). */
+/* Not when building a file without full optimisation (the fallback for
+ * files that compile too slowly): there clang would still inline every
+ * helper, unoptimised, and one of Violet's files grew to 1.5 GB. */
+#if defined(SWRC_NO_FORCE_INLINE)
 #define SWRC_INLINE static inline
+#elif defined(SWRC_MSVC)
+#define SWRC_INLINE static __forceinline
+#elif defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__)
+#define SWRC_INLINE static inline __attribute__((always_inline))
+#else
+#define SWRC_INLINE static inline
+#endif
 
 typedef union SwrcVReg {
     uint8_t b[16];

@@ -1,0 +1,29 @@
+# Super Mario 3D World + Bowser's Fury: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 15 December 2026:
+# both modes play at 60 fps on Windows and a Steam Deck; not in SUPPORTED.
+
+title_id = "010028600EBDA000"
+name = "Super Mario 3D World + Bowser's Fury"
+# Versions on hand: the base game (1.0.0) and the update 1.2.2 (v262144).
+versions = ["1.0.0", "1.2.2"]
+tested_version = "1.2.2"
+
+[[checkpoint]]
+name = "Boot: the title, character select, the opening, the World 1 map"
+status = "pass"
+
+[[checkpoint]]
+name = "World 1-1: play, losing lives, game over, continuing"
+status = "pass"
+
+[[checkpoint]]
+name = "Bowser's Fury: the opening, Lake Lapcat"
+status = "pass"
+
+[[checkpoint]]
+name = "Two or more players, and online play"
+status = "open"
+
+[[checkpoint]]
+name = "Soak: two hours unattended"
+status = "open"

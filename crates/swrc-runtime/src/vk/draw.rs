@@ -1414,11 +1414,13 @@ impl Backend {
 
     /// Image views and samplers for a pipeline's texture bindings (loading
     /// a texture ends the render pass, so this runs before rendering).
-    fn texture_views(&mut self, mem: &GuestMemory, p: &Pipeline, resources: &[Res]) -> Result<Views, String> {
+    fn texture_views(&mut self, mem: &GuestMemory, p: &Pipeline, resources: &[Res], draw: bool) -> Result<Views, String> {
         let mut views = Views::default();
         let mut used: Vec<u64> = Vec::new();
         // Storage images: written by this draw or dispatch.
         let mut stored: Vec<u64> = Vec::new();
+        // Targets of this draw it samples too: copied once each.
+        let mut copied: Vec<u64> = Vec::new();
         let mut offset = 0;
         for (i, b) in p.bindings.iter().enumerate() {
             let n = b.count as usize;
@@ -1433,6 +1435,7 @@ impl Backend {
                         return Err(format!("image binding {i}.{j}: no image bound"));
                     };
                     let k = self.image(mem, *surface)?;
+                    self.storage_ready(k);
                     let view = self
                         .storage_view(k, view_type(ty))
                         .ok_or_else(|| format!("image binding {i}.{j}: NVN format 0x{:x} at 0x{:x} can't be a storage image", surface.format, surface.addr))?;
@@ -1456,9 +1459,15 @@ impl Backend {
                             if super::dump::DUMP_TEXTURES.load(std::sync::atomic::Ordering::Relaxed) {
                                 self.dump_texture(mem, k);
                             }
-                            used.push(k);
+                            let own = draw && super::self_reads() && self.renders_to(k);
+                            if !own {
+                                used.push(k);
+                            } else if !copied.contains(&k) {
+                                self.self_copy(k)?;
+                                copied.push(k);
+                            }
                             // The view the shader's sampler type needs, with the texture's swizzle.
-                            let view = self.sample_view(k, want, *swizzle);
+                            let view = if own { self.self_copy_view(k, want, *swizzle) } else { self.sample_view(k, want, *swizzle) };
                             let s = self.res.sampler(&self.dev, sampler, shadow)?;
                             view.map(|v| (v, s))
                         }
@@ -1683,7 +1692,7 @@ impl Backend {
     pub fn dispatch(&mut self, mem: &GuestMemory, p: &Pipeline, resources: &[Res], groups: [u32; 3]) -> Result<(), String> {
         let t = std::time::Instant::now();
         self.end_rendering();
-        let views = self.texture_views(mem, p, resources)?;
+        let views = self.texture_views(mem, p, resources, false)?;
         self.descriptors(mem, p, resources, &views, vk::PipelineBindPoint::COMPUTE)?;
         let cb = self.cmd();
         unsafe {
@@ -1698,7 +1707,7 @@ impl Backend {
 
     fn draw_inner(&mut self, mem: &GuestMemory, d: &Draw) -> Result<(), String> {
         let p = d.pipeline.clone();
-        let views = crate::stats::span("texture views", || self.texture_views(mem, &p, &d.resources))?;
+        let views = crate::stats::span("texture views", || self.texture_views(mem, &p, &d.resources, true))?;
         // Geometry, from the pools' GPU copies where current.
         let mut vbs = Vec::new();
         for (stream, addr, size, stride) in &d.vertex {

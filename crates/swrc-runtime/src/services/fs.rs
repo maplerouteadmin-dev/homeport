@@ -168,15 +168,31 @@ impl Service for Storage {
                 };
                 let n = size.min(b.size).min(self.size.saturating_sub(offset)) as usize;
                 let addr = b.addr;
+                let asked = std::time::Instant::now();
                 let read = move |file: &File| {
                     let mut data = vec![0u8; n];
-                    read_exact_at(file, offset, &mut data).map(|()| data)
+                    let t = std::time::Instant::now();
+                    read_exact_at(file, offset, &mut data).map(|()| (data, t.elapsed()))
                 };
-                let done = move |ctx: &mut Ctx, r: std::io::Result<Vec<u8>>| match r {
-                    Ok(data) => match ctx.mem.write(addr, &data) {
-                        Ok(()) => Reply::ok(),
-                        Err(e) => Reply::err(e),
-                    },
+                let done = move |ctx: &mut Ctx, r: std::io::Result<(Vec<u8>, std::time::Duration)>| match r {
+                    Ok((data, took)) => {
+                        // SWRC_SLOW_READS: reads that took over 20 ms, asked to answered.
+                        let all = asked.elapsed();
+                        if crate::env_flag!("SWRC_IPCTIME") {
+                            eprintln!("[fsread] {:.3} s: {n} bytes at 0x{offset:x}, {:.1} ms asked to answered ({:.1} ms reading)", crate::services::audren_engine::clock_us() as f64 / 1e6, all.as_secs_f64() * 1e3, took.as_secs_f64() * 1e3);
+                        }
+                        if all.as_millis() >= 20 && crate::env_flag!("SWRC_SLOW_READS") {
+                            ctx.log.push(format!(
+                                "[fs] slow read: {n} bytes at 0x{offset:x}, {} ms ({} ms reading)",
+                                all.as_millis(),
+                                took.as_millis()
+                            ));
+                        }
+                        match ctx.mem.write(addr, &data) {
+                            Ok(()) => Reply::ok(),
+                            Err(e) => Reply::err(e),
+                        }
+                    }
                     Err(e) => Reply::err(io_err(&e)),
                 };
                 if n < UNLOCKED_READ {

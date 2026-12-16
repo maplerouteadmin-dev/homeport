@@ -129,6 +129,9 @@ pub static SLEEP_RELOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub static LOCKED: std::sync::Mutex<(u64, String, u64)> = std::sync::Mutex::new((0, String::new(), 0));
 
 pub fn note_locked(us: u64, what: String) {
+    if us >= 50_000 && crate::env_flag!("SWRC_SLOW_READS") {
+        eprintln!("[kernel] held {} ms by {what}", us / 1000);
+    }
     let mut l = LOCKED.lock().unwrap();
     l.2 += us;
     if us > l.0 {

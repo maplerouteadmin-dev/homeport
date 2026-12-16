@@ -485,6 +485,8 @@ pub fn dispatch(k: &mut Kernel, cpu: &mut Cpu, addr: u64) -> bool {
     // SWRC_LOCKPROF: time spent in each host function (the kernel lock is held).
     let started = crate::env_flag!("SWRC_LOCKPROF").then(std::time::Instant::now);
     let _prof = started.map(|t| LockProf(name.clone(), t));
+    let slow = crate::env_flag!("SWRC_SLOW_READS").then(|| (std::time::Instant::now(), name.clone()));
+    let _slow = SlowCall(slow);
     match handler {
         Some(h) => h(&mut Call { k, cpu, name: &name }),
         None => {
@@ -515,5 +517,17 @@ mod tests {
     fn parses_the_symbol_list() {
         let m = Hle::parse_symbols(br#"{"0xbbd3460": "nvnBootstrapLoader"}"#).unwrap();
         assert_eq!(m.get(&0xbbd3460).map(String::as_str), Some("nvnBootstrapLoader"));
+    }
+}
+
+/// SWRC_SLOW_READS: a host function that held the kernel lock 50 ms or more.
+struct SlowCall(Option<(std::time::Instant, String)>);
+impl Drop for SlowCall {
+    fn drop(&mut self) {
+        if let Some((t, name)) = &self.0
+            && t.elapsed().as_millis() >= 50
+        {
+            eprintln!("[hle] {name} held the kernel lock {} ms", t.elapsed().as_millis());
+        }
     }
 }

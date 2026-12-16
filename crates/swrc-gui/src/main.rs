@@ -320,6 +320,12 @@ struct SwrcApp {
     action: Option<Action>,
     /// Game icons for the list, by folder: (bright, grey); None: no icon.
     icons: std::collections::HashMap<PathBuf, Option<(egui::TextureHandle, egui::TextureHandle)>>,
+    /// The list's blocks, the title ids in it, and when and for which
+    /// games they were read (refresh_blocks).
+    blocks: Vec<Vec<games::Entry>>,
+    have: Vec<String>,
+    blocks_of: Vec<String>,
+    blocks_at: Option<Instant>,
     /// Where each game gets its own folder.
     games_root: String,
     /// The game file and extras last seen, to notice a new choice.
@@ -430,6 +436,10 @@ impl Default for SwrcApp {
             play_target: PathBuf::new(),
             action: None,
             icons: Default::default(),
+            blocks: Vec::new(),
+            have: Vec::new(),
+            blocks_of: Vec::new(),
+            blocks_at: None,
             anchor: None,
             games_root: default_games_root().display().to_string(),
             seen_nsp: String::new(),
@@ -2581,13 +2591,19 @@ impl SwrcApp {
         }
     }
 
-    /// The list on the left: every game Homeport supports (grey until it's
-    /// set up and prepared here); click a ready one to play it.
-    fn library(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("GAMES").size(13.0).strong().color(brand::MUTED));
-        ui.add_space(8.0);
-        // Supported games not set up here yet.
-        let have: Vec<String> = self
+    /// Reads the games' folders for the list, at most once a second: the
+    /// window redraws at the screen's rate while the mouse moves.
+    fn refresh_blocks(&mut self, ctx: &egui::Context) {
+        const EVERY: Duration = Duration::from_secs(1);
+        if self.blocks_of == self.games
+            && let Some(left) = self.blocks_at.and_then(|t| EVERY.checked_sub(t.elapsed())).filter(|d| !d.is_zero())
+        {
+            // What changed since shows without waiting for the mouse.
+            ctx.request_repaint_after(left);
+            return;
+        }
+        self.blocks = games::blocks(&self.games);
+        self.have = self
             .games
             .iter()
             .filter_map(|g| {
@@ -2599,10 +2615,26 @@ impl SwrcApp {
                 })
             })
             .collect();
+        self.blocks_of = self.games.clone();
+        self.blocks_at = Some(Instant::now());
+    }
+
+    /// The list on the left: every game Homeport supports (grey until it's
+    /// set up and prepared here); click a ready one to play it.
+    fn library(&mut self, ui: &mut egui::Ui) {
+        // The cards' text is part of a button, not text to select.
+        ui.style_mut().interaction.selectable_labels = false;
+        ui.label(egui::RichText::new("GAMES").size(13.0).strong().color(brand::MUTED));
+        ui.add_space(8.0);
+        self.refresh_blocks(ui.ctx());
+        let blocks = self.blocks.clone();
+        // Supported games not set up here yet.
         for (tid, title) in games::SUPPORTED {
-            if have.iter().any(|h| h == tid) {
+            let pair = games::pair_of(tid);
+            if self.have.iter().any(|h| h == tid || pair.is_some_and(|(ids, _)| ids.contains(&h.as_str()))) {
                 continue;
             }
+            let title = &pair.map_or(*title, |(_, name)| *name);
             let tex = self.anchor_texture(ui.ctx());
             let card = egui::Frame::new()
                 .fill(brand::CARD)
@@ -2641,13 +2673,18 @@ impl SwrcApp {
         let mut shortcut = None;
         let mut setup = None;
         let mut explain = None;
-        // One entry per game: its newest version plays on a click, older
-        // ones are in the right-click menu.
-        for (g, older) in games::by_title(&self.games) {
-            let folder = PathBuf::from(&g);
-            let ready = games::is_prepared(&folder);
-            let tex = self.icon_for(ui.ctx(), &folder, ready);
-            let name = games::name(&folder);
+        // One block per game: its newest version plays on a click, older ones
+        // are in the right-click menu. Both versions of a pair (Pokémon Sword
+        // and Shield) share a block: a click plays the one last played.
+        for block in &blocks {
+            let first = &block[0];
+            let ready = first.ready;
+            let pair = block.len() > 1;
+            // Always in the same order, whichever was played last.
+            let mut entries: Vec<&games::Entry> = block.iter().collect();
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            let icons: Vec<egui::TextureHandle> = entries.iter().take(2).map(|e| self.icon_for(ui.ctx(), &e.folder, e.ready)).collect();
+            let name = first.title_id.as_deref().filter(|_| pair).and_then(games::pair_of).map_or(first.name.clone(), |p| p.1.trim_start_matches("Pokémon ").to_string());
             let card = egui::Frame::new()
                 .fill(brand::CARD)
                 .corner_radius(egui::CornerRadius::same(8))
@@ -2655,15 +2692,29 @@ impl SwrcApp {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        let image = egui::Image::new(&tex).fit_to_exact_size(egui::vec2(44.0, 44.0)).corner_radius(6);
-                        ui.add(if ready { image } else { image.tint(egui::Color32::from_gray(170)) });
+                        let tint = if ready { egui::Color32::WHITE } else { egui::Color32::from_gray(170) };
+                        if let [a, b] = &icons[..] {
+                            // The middle of each game's picture, side by side.
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
+                            let middle = egui::Rect::from_min_max(egui::pos2(0.25, 0.0), egui::pos2(0.75, 1.0));
+                            let (left, right) = rect.split_left_right_at_fraction(0.5);
+                            let r = 6;
+                            for (tex, at, corners) in [
+                                (a, left, egui::CornerRadius { nw: r, sw: r, ne: 0, se: 0 }),
+                                (b, right, egui::CornerRadius { nw: 0, sw: 0, ne: r, se: r }),
+                            ] {
+                                egui::Image::new(tex).uv(middle).corner_radius(corners).tint(tint).paint_at(ui, at);
+                            }
+                        } else {
+                            ui.add(egui::Image::new(&icons[0]).fit_to_exact_size(egui::vec2(44.0, 44.0)).corner_radius(6).tint(tint));
+                        }
                         ui.vertical(|ui| {
                             let color = if ready { brand::TEXT } else { brand::MUTED };
                             ui.add(egui::Label::new(egui::RichText::new(&name).strong().color(color)).truncate());
-                            let (text, color) = if ready {
-                                ("▶  Click to play", brand::TEAL)
-                            } else {
-                                ("Not ready yet", brand::MUTED)
+                            let (text, color) = match (ready, pair) {
+                                (true, true) => (format!("▶  Play {}", first.name.trim_start_matches("Pokémon ")), brand::TEAL),
+                                (true, false) => ("▶  Click to play".to_string(), brand::TEAL),
+                                (false, _) => ("Not ready yet".to_string(), brand::MUTED),
                             };
                             ui.label(egui::RichText::new(text).size(12.0).color(color));
                         });
@@ -2671,7 +2722,10 @@ impl SwrcApp {
                 })
                 .response
                 .interact(egui::Sense::click());
-            let card = card.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let mut card = card.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if pair {
+                card = card.on_hover_text(format!("Click to play {}. Right-click to choose {}.", first.name, block[1].name));
+            }
             if card.hovered() {
                 ui.painter().rect_stroke(
                     card.rect,
@@ -2681,34 +2735,20 @@ impl SwrcApp {
                 );
             }
             if card.clicked() && ready && !self.running {
-                play = Some(folder.clone());
+                play = Some(first.folder.clone());
             } else if card.clicked() && !ready {
-                setup = Some(folder.clone());
-                explain = Some(folder.clone());
+                setup = Some(first.folder.clone());
+                explain = Some(first.folder.clone());
             }
-            card.context_menu(|ui| {
-                if ui
-                    .add_enabled(ready, egui::Button::new(format!("Play (version {})", games::version_name(&folder))))
-                    .clicked()
-                {
-                    play = Some(folder.clone());
-                    ui.close();
-                }
-                for o in &older {
-                    let o = PathBuf::from(o);
-                    if ui
-                        .add_enabled(games::is_prepared(&o), egui::Button::new(format!("Play version {}", games::version_name(&o))))
-                        .clicked()
-                    {
-                        play = Some(o.clone());
-                        ui.close();
-                    }
-                }
+            let steam_found = self.steam_found;
+            // Everything but Play, for one game.
+            let mut more = |ui: &mut egui::Ui, e: &games::Entry| {
+                let (folder, ready) = (&e.folder, e.ready);
                 if ui.button("Saves…").clicked() {
                     saves = Some(folder.clone());
                     ui.close();
                 }
-                if self.steam_found && ui.add_enabled(ready, egui::Button::new("Add to Steam")).clicked() {
+                if steam_found && ui.add_enabled(ready, egui::Button::new("Add to Steam")).clicked() {
                     steam = Some(folder.clone());
                     ui.close();
                 }
@@ -2717,7 +2757,7 @@ impl SwrcApp {
                     ui.close();
                 }
                 if ui.button("Open its folder").clicked() {
-                    let _ = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(&folder).spawn();
+                    let _ = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(folder).spawn();
                     ui.close();
                 }
                 if ui.button("Properties").clicked() {
@@ -2735,6 +2775,30 @@ impl SwrcApp {
                 {
                     delete = Some(folder.clone());
                     ui.close();
+                }
+            };
+            card.context_menu(|ui| {
+                // A pair's entries say which game.
+                for e in &entries {
+                    let what = if pair { format!("Play {}", e.name) } else { "Play".to_string() };
+                    if ui.add_enabled(e.ready, egui::Button::new(format!("{what} (version {})", e.version))).clicked() {
+                        play = Some(e.folder.clone());
+                        ui.close();
+                    }
+                    for (o, version, ready) in &e.older {
+                        if ui.add_enabled(*ready, egui::Button::new(format!("{what} version {version}"))).clicked() {
+                            play = Some(o.clone());
+                            ui.close();
+                        }
+                    }
+                }
+                if pair {
+                    ui.separator();
+                    for e in &entries {
+                        ui.menu_button(&e.name, |ui| more(ui, e));
+                    }
+                } else {
+                    more(ui, first);
                 }
             });
             ui.add_space(6.0);
@@ -4368,6 +4432,10 @@ fn main() -> eframe::Result {
             .with_icon(std::sync::Arc::new(homeport_icon()))
             .with_inner_size([1080.0, 880.0])
             .with_min_inner_size([760.0, 560.0]),
+        #[cfg(windows)]
+        renderer: eframe::Renderer::Wgpu,
+        #[cfg(windows)]
+        wgpu_options: directx(),
         ..Default::default()
     };
     eframe::run_native(
@@ -4392,9 +4460,91 @@ fn main() -> eframe::Result {
     )
 }
 
+/// DirectX 12 for the window (Cargo.toml says why). WGPU_BACKEND picks
+/// another one, such as vulkan.
+#[cfg(windows)]
+fn directx() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::{egui_wgpu, wgpu};
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::default();
+    setup.instance_descriptor.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12);
+    egui_wgpu::WgpuConfiguration {
+        wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Right-clicking a pair's block offers both games to play, and each
+    /// game's own menu.
+    #[test]
+    fn pair_block_menu() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect().center())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let root = std::env::temp_dir().join(format!("hp_menu_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = SwrcApp::default();
+        for (name, tid) in [("Scarlet game", "0100a3d008c5c000"), ("Violet game", "01008f6008c5e000")] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(dir.join("recomp")).unwrap();
+            std::fs::write(dir.join("meta.json"), format!(r#"{{"title_id": "{tid}"}}"#)).unwrap();
+            for m in ["game.dll", "game.so"] {
+                std::fs::write(dir.join("recomp").join(m), b"x").unwrap();
+            }
+            app.games.push(dir.display().to_string());
+        }
+        assert!(games::is_prepared(&root.join("Violet game")));
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |app: &mut SwrcApp, events: Vec<egui::Event>| {
+            time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 1200.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                egui::SidePanel::left("games").default_width(220.0).show(ctx, |ui| app.library(ui));
+            });
+            let mut all = Vec::new();
+            out.shapes.iter().for_each(|s| texts(&s.shape, &mut all));
+            all
+        };
+        let press = |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+        frame(&mut app, vec![]);
+        let shown = frame(&mut app, vec![]);
+        let find = |shown: &[(String, egui::Pos2)], t: &str| shown.iter().find(|(s, _)| s == t).map(|(_, p)| *p);
+        let at = find(&shown, "Scarlet / Violet").expect("one block for both");
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut app, vec![press(at, egui::PointerButton::Secondary, true)]);
+        frame(&mut app, vec![press(at, egui::PointerButton::Secondary, false)]);
+        frame(&mut app, vec![]);
+        let menu = frame(&mut app, vec![]);
+        for t in ["Play Scarlet game (version 1.0)", "Play Violet game (version 1.0)", "Scarlet game", "Violet game"] {
+            assert!(find(&menu, t).is_some(), "{t} not in {menu:?}");
+        }
+        // One game's own menu.
+        let at = find(&menu, "Violet game").unwrap();
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut app, vec![press(at, egui::PointerButton::Primary, true)]);
+        frame(&mut app, vec![press(at, egui::PointerButton::Primary, false)]);
+        frame(&mut app, vec![]);
+        let sub = frame(&mut app, vec![]);
+        let at = find(&sub, "Properties").expect("the game's own menu");
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut app, vec![press(at, egui::PointerButton::Primary, true)]);
+        frame(&mut app, vec![press(at, egui::PointerButton::Primary, false)]);
+        assert_eq!(app.properties, Some(root.join("Violet game")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// Run by hand: what Find automatically sees on this machine.
     #[test]

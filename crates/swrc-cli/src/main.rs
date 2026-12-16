@@ -479,6 +479,27 @@ fn hashes_match(check: swrc_formats::nca::BlockCheck, what: &str) -> Result<()> 
     }
 }
 
+/// Replaces a RomFS just copied (and checked) with its expanded image when
+/// its section says it is stored compressed. Returns whether it was.
+fn expand_romfs(path: &Path, section: &swrc_formats::nca::Section) -> Result<bool> {
+    let Some(table) = section.compression else {
+        return Ok(false);
+    };
+    let packed = path.with_extension("packed");
+    fs::rename(path, &packed)?;
+    println!("Expanding the RomFS (the game stores it compressed)...");
+    let mut report = reporter();
+    let mut src = std::io::BufReader::with_capacity(1 << 20, File::open(&packed)?);
+    let mut dst = std::io::BufWriter::with_capacity(8 << 20, File::create(path)?);
+    let size = swrc_formats::compressed::expand(&mut src, table, &mut dst, |done, size| report("romfs-expand", done, size))
+        .context("expanding the RomFS")?;
+    dst.flush().context("writing the expanded RomFS")?;
+    drop(src);
+    fs::remove_file(&packed)?;
+    println!("Expanded to {}.", megabytes(size));
+    Ok(true)
+}
+
 fn safe_name(name: &str) -> Result<&str> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
         bail!("unsafe ExeFS name `{name}`");
@@ -566,6 +587,7 @@ fn extract(mut loaded: Loaded, out: &Path) -> Result<Metadata> {
         dst.flush()?;
         drop(dst);
         hashes_match(check, "the updated game's files")?;
+        expand_romfs(&out.join("romfs.bin"), &u.1.sections[ui])?;
         let mut img = File::open(out.join("romfs.bin"))?;
         let rom = RomFs::parse(&mut img).context("the updated RomFS")?;
         println!("Unpacking RomFS files into romfs\\ so you can browse them...");
@@ -602,8 +624,10 @@ fn extract(mut loaded: Loaded, out: &Path) -> Result<Metadata> {
             dst.flush()?;
             hashes_match(check, "the game's files")?;
         }
-        let sr = program.1.section_reader(&mut loaded.file, ri)?;
-        let mut sub = SubReader::new(sr, off, size)?;
+        expand_romfs(&out.join("romfs.bin"), &program.1.sections[ri])?;
+        // Read back from the (checked) image: the section's own bytes may
+        // be compressed.
+        let mut sub = File::open(out.join("romfs.bin"))?;
         let rom = RomFs::parse(&mut sub)?;
         println!("Unpacking RomFS files into romfs\\ so you can browse them...");
         let mut report = reporter();
@@ -655,6 +679,8 @@ fn extract(mut loaded: Loaded, out: &Path) -> Result<Metadata> {
                 check.update(&buf[..got]);
             }
             hashes_match(check, &format!("DLC {:016x}", n.program_id))?;
+            drop(out);
+            expand_romfs(&dst, &n.sections[ri])?;
         }
     }
     let json = serde_json::to_vec_pretty(&loaded.meta)?;

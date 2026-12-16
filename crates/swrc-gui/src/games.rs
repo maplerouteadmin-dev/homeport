@@ -15,6 +15,18 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("01006a800016e000", "Super Smash Bros. Ultimate"),
 ];
 
+/// Games sold as two versions: they share one block in the list (title ids,
+/// the block's name).
+pub const PAIRS: &[([&str; 2], &str)] = &[
+    (["0100abf008968000", "01008db008c2c000"], "Pokémon Sword / Shield"),
+    (["0100a3d008c5c000", "01008f6008c5e000"], "Pokémon Scarlet / Violet"),
+];
+
+/// The pair `title_id` belongs to.
+pub fn pair_of(title_id: &str) -> Option<&'static ([&'static str; 2], &'static str)> {
+    PAIRS.iter().find(|(ids, _)| ids.contains(&title_id))
+}
+
 /// Games that load code modules (NROs) from their files as they play:
 /// Prepare extracts them (`swrc nros`) and converts them with the game.
 pub const LOADS_NROS: &[u64] = &[0x01006a800016e000];
@@ -268,6 +280,58 @@ pub fn by_title(games: &[String]) -> Vec<(String, Vec<String>)> {
             (first, list)
         })
         .collect()
+}
+
+/// One game in the list, read from its folder.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub folder: PathBuf,
+    pub title_id: Option<String>,
+    pub name: String,
+    pub version: String,
+    /// Prepared: it can be played.
+    pub ready: bool,
+    pub last_played: u64,
+    /// Older versions of it: folder, version, ready.
+    pub older: Vec<(PathBuf, String, bool)>,
+}
+
+/// The list's blocks: one game each, or both versions of a pair, the one to
+/// play on a click first (ready, then last played). A block stands where its
+/// first game does.
+pub fn blocks(games: &[String]) -> Vec<Vec<Entry>> {
+    let entries = by_title(games).into_iter().map(|(g, older)| {
+        let folder = PathBuf::from(g);
+        Entry {
+            title_id: title_id(&folder),
+            name: name(&folder),
+            version: version_name(&folder),
+            ready: is_prepared(&folder),
+            last_played: Slots::load(&folder).slots.iter().map(|s| s.last_played).max().unwrap_or(0),
+            older: older
+                .into_iter()
+                .map(|o| {
+                    let o = PathBuf::from(o);
+                    let (version, ready) = (version_name(&o), is_prepared(&o));
+                    (o, version, ready)
+                })
+                .collect(),
+            folder,
+        }
+    });
+    let pair = |e: &Entry| e.title_id.as_deref().and_then(pair_of).map(|p| p.1);
+    let mut out: Vec<Vec<Entry>> = Vec::new();
+    for e in entries {
+        let p = pair(&e);
+        match out.iter_mut().find(|b| p.is_some() && pair(&b[0]) == p) {
+            Some(b) => b.push(e),
+            None => out.push(vec![e]),
+        }
+    }
+    for b in &mut out {
+        b.sort_by_key(|e| std::cmp::Reverse((e.ready, e.last_played)));
+    }
+    out
 }
 
 /// The game's title id (from meta.json, written when it was prepared).
@@ -852,6 +916,38 @@ fn shortcut(name: &str, exe: &Path, folder: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Scarlet and Violet share a block, the one last played first; a game
+    /// without its other version has a block to itself.
+    #[test]
+    fn pairs_share_a_block() {
+        let root = std::env::temp_dir().join(format!("hp_pairs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let make = |name: &str, tid: &str, played: u64| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("meta.json"), format!(r#"{{"title_id": "{tid}"}}"#)).unwrap();
+            let module = module_path(&dir);
+            std::fs::create_dir_all(module.parent().unwrap()).unwrap();
+            std::fs::write(module, b"x").unwrap();
+            let mut slots = Slots::load(&dir);
+            slots.slots[0].last_played = played;
+            slots.store(&dir);
+            dir.display().to_string()
+        };
+        let violet = make("Violet", "01008F6008C5E000", 5);
+        let shield = make("Shield", "01008DB008C2C000", 1);
+        let scarlet = make("Scarlet", "0100A3D008C5C000", 9);
+        let names = |games: &[String]| -> Vec<Vec<String>> {
+            blocks(games).iter().map(|b| b.iter().map(|e| e.folder.display().to_string()).collect()).collect()
+        };
+        assert_eq!(
+            names(&[violet.clone(), shield.clone(), scarlet.clone()]),
+            vec![vec![scarlet, violet.clone()], vec![shield.clone()]]
+        );
+        assert_eq!(names(&[violet.clone(), shield.clone()]), vec![vec![violet], vec![shield]]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn save_slots() {

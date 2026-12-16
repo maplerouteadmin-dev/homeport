@@ -68,6 +68,50 @@ pub fn storage_images() -> bool {
     (STORAGE_IMAGES.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_STORAGE_IMAGES")) && !crate::env_flag!("SWRC_NO_STORAGE_IMAGES")
 }
 
+static SELF_READS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Draws that sample a colour target they render into read a copy of it
+/// made just before the draw. Read in place, the result is undefined: the
+/// Steam Deck (a compressed target) shows garbage 4x4 and 8x8 tiles, NVIDIA
+/// the picture. Per game (quirks.rs); SWRC_SELF_READS=1 turns it on for any
+/// game, SWRC_NO_SELF_READS=1 off.
+pub fn set_self_reads(on: bool) {
+    SELF_READS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn self_reads() -> bool {
+    (SELF_READS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_SELF_READS")) && !crate::env_flag!("SWRC_NO_SELF_READS")
+}
+
+static STORAGE_ON_DEMAND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Addresses of the 2D images bound as storage images so far (on demand).
+static STORAGE_WANTED: std::sync::Mutex<std::collections::BTreeSet<u64>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// With storage images: only 3D images, and those the game has bound as
+/// storage images, are made with storage usage (a 2D one is remade at its
+/// first such use). Storage usage can cost a target its colour compression.
+/// Per game (quirks.rs); SWRC_STORAGE_ALL=1: all, as before.
+pub fn set_storage_on_demand(on: bool) {
+    STORAGE_ON_DEMAND.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn storage_wanted(addr: u64, three_d: bool) -> bool {
+    !STORAGE_ON_DEMAND.load(std::sync::atomic::Ordering::Relaxed)
+        || three_d
+        || crate::env_flag!("SWRC_STORAGE_ALL")
+        || STORAGE_WANTED.lock().unwrap().contains(&addr)
+}
+
+/// Notes that the image at `addr` is bound as a storage image: false when
+/// images aren't made on demand (remaking it would change nothing).
+fn want_storage(addr: u64) -> bool {
+    let on = STORAGE_ON_DEMAND.load(std::sync::atomic::Ordering::Relaxed);
+    if on {
+        STORAGE_WANTED.lock().unwrap().insert(addr);
+    }
+    on
+}
+
 static STENCIL_VIEWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Stencil sampling: a depth/stencil texture whose view (or builder) asks

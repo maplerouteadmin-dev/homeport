@@ -1,0 +1,30 @@
+# Pokémon Sword: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 15 December 2026:
+# plays at 30 fps on Windows and a Steam Deck; not in SUPPORTED. Shield's engine and quirks.
+
+title_id = "0100ABF008968000"
+name = "Pokémon Sword"
+# Versions on hand: the base game (1.0.0) and the update 1.3.2 (v458752),
+# with The Isle of Armor and The Crown Tundra.
+versions = ["1.0.0", "1.3.2"]
+tested_version = "1.3.2"
+
+[[checkpoint]]
+name = "Boot: the opening and a new game, to the first town's house"
+status = "pass"
+
+[[checkpoint]]
+name = "Walking, the main menu, a save and reloading it"
+status = "pass"
+
+[[checkpoint]]
+name = "Wild battles, and the Slumbering Weald's story battle"
+status = "pass"
+
+[[checkpoint]]
+name = "The Wild Area, the Isle of Armor and the Crown Tundra"
+status = "open"
+
+[[checkpoint]]
+name = "Soak: two hours unattended"
+status = "open"

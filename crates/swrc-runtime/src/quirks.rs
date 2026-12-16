@@ -14,9 +14,14 @@ const SWORD: u64 = 0x0100_ABF0_0896_8000;
 const SHIELD: u64 = 0x0100_8DB0_08C2_C000;
 /// The Legend of Zelda: Link's Awakening.
 const LINKS_AWAKENING: u64 = 0x0100_6BB0_0C6F_0000;
+/// The Legend of Zelda: Echoes of Wisdom.
+const ECHOES: u64 = 0x0100_8CF0_1BAA_C000;
 /// Super Mario Odyssey.
 pub const ODYSSEY: u64 = 0x0100_0000_0001_0000;
+/// Super Mario 3D World + Bowser's Fury.
+const WORLD_3D: u64 = 0x0100_2860_0EBD_A000;
 pub const SMASH: u64 = 0x0100_6A80_0016_E000;
+const KIRBY_FORGOTTEN_LAND: u64 = 0x0100_4d30_0c5a_e000;
 /// Pokémon Scarlet and Violet.
 pub const SCARLET: u64 = 0x0100_A3D0_08C5_C000;
 pub const VIOLET: u64 = 0x0100_8F60_08C5_E000;
@@ -108,6 +113,17 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // never resolved).
         crate::input::quiet_style_events();
         k.log_line("[quirks] Pokémon Sword/Shield: npad style-set update events off".to_string());
+        // They take input from the console's own controls, docked too. With
+        // those disconnected the SDK left the state unfilled: what was on
+        // the stack played as random buttons (opening the map, saving) and
+        // the controller's didn't count.
+        crate::input::handheld_when_docked();
+        k.log_line("[quirks] Pokémon Sword/Shield: the handheld controls stay connected when docked".to_string());
+        // Their depth pre-pass cuts grass and leaves to shape; the colour
+        // pass (depth EQUAL) draws the whole card and relies on the test.
+        // Loosened, every plant was drawn as solid cards.
+        crate::nvn::exact_depth_equal();
+        k.log_line("[quirks] Pokémon Sword/Shield: depth EQUAL kept exact".to_string());
     }
     if k.program_id == SMASH {
         // It asks for each npad's vibration devices with the npad's style
@@ -122,6 +138,26 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // were lost: stages drawn black, or as huge flat shapes. The pools
         // the GPU writes are imported there (vk/mod.rs).
         crate::vk::set_import_written(true);
+    }
+    if k.program_id == KIRBY_FORGOTTEN_LAND {
+        // It too passes GetNpadStyleSet's result to
+        // GetVibrationDeviceHandles, which aborts unless it is one style.
+        crate::input::single_style();
+        k.log_line("[quirks] Kirby and the Forgotten Land: one npad style per controller".to_string());
+        // Compute shaders write its 3D scenes' images: without them every
+        // scene after the opening movie was black.
+        crate::vk::set_storage_images(true);
+        k.log_line("[quirks] Kirby and the Forgotten Land: storage images (SWRC_NO_STORAGE_IMAGES=1: off)".to_string());
+        // (Only the two fog volumes are ever bound so.)
+        crate::vk::set_storage_on_demand(true);
+        // Its tone mapping reads the picture it draws over: garbage tiles
+        // on the Steam Deck.
+        crate::vk::set_self_reads(true);
+        k.log_line("[quirks] Kirby and the Forgotten Land: draws read copies of their own targets (SWRC_NO_SELF_READS=1: off)".to_string());
+        // Its materials multiply by the vertex colour's fourth component
+        // also for meshes without one: the world map's trees were black.
+        crate::nvn::set_missing_input_w_one(true);
+        k.log_line("[quirks] Kirby and the Forgotten Land: missing vertex inputs read 0, 0, 0, 1".to_string());
     }
     if matches!(k.program_id, SCARLET | VIOLET) {
         // They pass GetNpadStyleSet's result straight to
@@ -181,6 +217,41 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // there, as for Smash (vk/mod.rs).
         crate::vk::set_import_written(true);
         k.log_line("[quirks] Link's Awakening: pools the GPU writes imported where memory is copied".to_string());
+    }
+    if k.program_id == WORLD_3D {
+        // Bowser's Fury draws its colour grading table (8x8x8) once, as its
+        // world loads. Skipped while its pipeline was being made, the table
+        // stayed empty and the whole world black behind the score.
+        crate::vk::pipeline::set_draws_wait(true);
+        k.log_line("[quirks] Super Mario 3D World: draws wait for their shaders and pipelines".to_string());
+        // Handheld it draws at 1280x720, then scales that to its whole
+        // 1920x1080 window textures, with no window crop set.
+        crate::nvn::set_whole_window(true);
+        k.log_line("[quirks] Super Mario 3D World: the whole window texture is shown handheld".to_string());
+        // Saving (guest 0x88d1550) posts the job to the save thread, then
+        // clears the job's done flag. On the console that thread shares the
+        // main thread's core and runs after it. Free-running on a busy PC
+        // it finished first, the flag was cleared after that, and the game
+        // waited at "Saving..." for good (within 3 and 6 saves on two CPUs;
+        // none in 40 with emulated cores).
+        if crate::sched::enable() {
+            k.log_line("[quirks] Super Mario 3D World: emulated core scheduling (SWRC_NO_CORES=1: off)".to_string());
+        }
+    }
+    if k.program_id == ECHOES {
+        // Compute shaders write images its scenes are lit with; without
+        // them the dispatches were skipped.
+        crate::vk::set_storage_images(true);
+        crate::vk::set_storage_on_demand(true);
+        k.log_line("[quirks] Echoes of Wisdom: storage images (SWRC_NO_STORAGE_IMAGES=1: off)".to_string());
+        // The rifts' edges are cut out with the scene's stencil, read
+        // through a stencil view of the depth buffer.
+        crate::vk::set_stencil_views(true);
+        k.log_line("[quirks] Echoes of Wisdom: stencil texture views (SWRC_NO_STENCIL_VIEWS=1: off)".to_string());
+        // Compute shaders also write buffers later draws read (the engine is
+        // Link's Awakening's): imported where memory is copied (AMD on Linux).
+        crate::vk::set_import_written(true);
+        k.log_line("[quirks] Echoes of Wisdom: pools the GPU writes imported where memory is copied".to_string());
     }
     if k.program_id == ODYSSEY && !crate::env_flag!("SWRC_SMO_ASYNC") {
         // It renders its colour grading table (8x8x8, one draw into eight

@@ -41,7 +41,7 @@ pub struct Subsection {
 }
 
 /// Reads a bucket tree's entries (each `entry` bytes) and its end offset.
-fn bucket_tree(table: &[u8], entry: usize) -> Result<(Vec<&[u8]>, u64)> {
+pub(crate) fn bucket_tree(table: &[u8], entry: usize) -> Result<(Vec<&[u8]>, u64)> {
     if table.len() < NODE {
         return Err(invalid("BKTR", "table is smaller than one node"));
     }

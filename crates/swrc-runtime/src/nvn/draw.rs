@@ -68,6 +68,9 @@ fn image_slot(slot: u32) -> Option<usize> {
 pub struct DrawState {
     /// Graphics stages.
     pub stages: Vec<Stage>,
+    /// Bound graphics stages (code, control, stage bits of the bind) with no
+    /// translation yet.
+    waiting: Vec<(u64, u64, u32)>,
     /// The bound compute program.
     pub compute: Option<Stage>,
     /// Per NVN stage: uniform buffers (address, size) and storage buffers.
@@ -120,6 +123,7 @@ impl Default for DrawState {
     fn default() -> Self {
         DrawState {
             stages: Vec::new(),
+            waiting: Vec::new(),
             compute: None,
             ubos: [[(0, 0); 16]; NVN_STAGES],
             ssbos: [[(0, 0); 16]; NVN_STAGES],
@@ -434,6 +438,13 @@ pub fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Option<Vec<u8>> {
     })
 }
 
+/// A float vertex input the game gave no attribute reads (0, 0, 0, 1), the
+/// value the GPU gives one, and not all zeros (quirks.rs).
+static MISSING_INPUT_W_ONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_missing_input_w_one(on: bool) {
+    MISSING_INPUT_W_ONE.store(on, Ordering::Relaxed);
+}
+
 /// Executes a draw-state op or a draw; false when `op` is not one.
 pub fn execute(c: &mut Exec, op: &Op, mut g: Option<&mut Backend>) -> bool {
     if crate::env_flag!("SWRC_NODRAW") {
@@ -442,6 +453,23 @@ pub fn execute(c: &mut Exec, op: &Op, mut g: Option<&mut Backend>) -> bool {
     let d = &op.data;
     let x = op.x;
     let mut s = state().lock().unwrap();
+    // A draw into a table waits for its program too (bound before the
+    // targets, it was left to the background translators).
+    if matches!(
+        op.kind,
+        K::DrawArrays | K::DrawArraysInstanced | K::DrawElements | K::DrawElementsBaseVertex | K::DrawElementsInstanced
+    ) && !s.waiting.is_empty()
+        && pipeline::table_bound()
+    {
+        let waiting = std::mem::take(&mut s.waiting);
+        drop(s);
+        let got: Vec<Stage> = waiting.iter().filter_map(|w| stage(c, w.0, w.1, false)).collect();
+        s = state().lock().unwrap();
+        for g in got.into_iter().filter(|g| g.program.stage != ShaderStage::Compute) {
+            s.stages.retain(|o| o.program.stage != g.program.stage);
+            s.stages.push(g);
+        }
+    }
     match op.kind {
         // BindProgram(cmd, program, stage bits)
         K::BindProgram => {
@@ -454,14 +482,17 @@ pub fn execute(c: &mut Exec, op: &Op, mut g: Option<&mut Backend>) -> bool {
                 eprintln!("[program] count {n} stage bits {:x} entries {entries:x?}", x[2]);
             }
             let mut stages = Vec::new();
+            let mut waiting = Vec::new();
             for i in 0..n {
                 let o = prog::STAGES as usize + 16 * i;
                 let (code, control) = (u64_at(d, o), u64_at(d, o + 8));
                 if code != 0
                     && control != 0
-                    && let Some(st) = stage(c, code, control, x[2] as u32 == 1 << nvn_stage(ShaderStage::Compute))
                 {
-                    stages.push(st);
+                    match stage(c, code, control, x[2] as u32 == 1 << nvn_stage(ShaderStage::Compute)) {
+                        Some(st) => stages.push(st),
+                        None => waiting.push((code, control, x[2] as u32)),
+                    }
                 }
             }
             if stages.is_empty() {
@@ -489,6 +520,12 @@ pub fn execute(c: &mut Exec, op: &Op, mut g: Option<&mut Backend>) -> bool {
                 st.compute = stages.iter().find(|s| s.program.stage == ShaderStage::Compute).cloned();
             }
             st.stages.retain(|s| bits & bit(s.program.stage) == 0);
+            // What an earlier bind still waits for stays, unless this one
+            // replaces its stages.
+            st.waiting.retain(|w| w.2 & bits == 0);
+            if bits != bit(ShaderStage::Compute) {
+                st.waiting.extend(waiting);
+            }
             st.stages.extend(
                 stages
                     .into_iter()
@@ -637,6 +674,8 @@ pub fn execute(c: &mut Exec, op: &Op, mut g: Option<&mut Backend>) -> bool {
         | K::SetSampleMask
         | K::SetConservativeRasterEnable
         | K::SetConservativeRasterDilate
+        | K::SaveZCullData
+        | K::RestoreZCullData
         | K::SetShaderScratchMemory => {}
         // SetAlphaRef(cmd, float reference)
         K::SetAlphaRef => s.alpha_ref = op.f[0],
@@ -928,6 +967,12 @@ static REVERSED_DEPTH: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 static FOLLOW_DEPTH_DIRECTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn follow_depth_direction() {
     FOLLOW_DEPTH_DIRECTION.store(true, Ordering::Relaxed);
+}
+
+/// Depth EQUAL stays EQUAL (quirks.rs: Sword/Shield).
+static EXACT_EQUAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn exact_depth_equal() {
+    EXACT_EQUAL.store(true, Ordering::Relaxed);
 }
 
 fn compare(f: u32) -> vk::CompareOp {
@@ -1377,6 +1422,8 @@ fn prepare(
             let format = match kind {
                 'i' => vk::Format::R32G32B32A32_SINT,
                 'u' => vk::Format::R32G32B32A32_UINT,
+                // One component read: the rest are the usual 0, 0, 1.
+                _ if MISSING_INPUT_W_ONE.load(Ordering::Relaxed) => vk::Format::R32_SFLOAT,
                 _ => vk::Format::R32G32B32A32_SFLOAT,
             };
             attribs.push(Attrib {
@@ -1830,13 +1877,15 @@ fn draw_on(
         // bits on PC GPUs, so EQUAL dropped most of the later pass and the
         // layer under it showed (Animal Crossing's ground: snow over the
         // grass; Project Dodo's nvn_pipeline.cpp does the same).
-        // SWRC_EXACT_EQUAL=1 keeps EQUAL (comparing).
+        // SWRC_EXACT_EQUAL=1 keeps EQUAL (comparing), as does a quirk.
         // The loosening goes the way depth-writing draws test: reversed
         // depth (Scarlet/Violet's GREATER) gets GREATER_OR_EQUAL, or the
         // second pass of what a depth pre-pass laid down failed on about
         // half its pixels (see-through characters outdoors).
         depth_op: match compare(bits(ds, 2, 4)) {
-            vk::CompareOp::EQUAL if bits(ds, 1, 1) == 0 && !crate::env_flag!("SWRC_EXACT_EQUAL") => {
+            vk::CompareOp::EQUAL
+                if bits(ds, 1, 1) == 0 && !EXACT_EQUAL.load(Ordering::Relaxed) && !crate::env_flag!("SWRC_EXACT_EQUAL") =>
+            {
                 if FOLLOW_DEPTH_DIRECTION.load(Ordering::Relaxed) && REVERSED_DEPTH.load(Ordering::Relaxed) {
                     vk::CompareOp::GREATER_OR_EQUAL
                 } else {

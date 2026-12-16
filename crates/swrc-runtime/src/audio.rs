@@ -190,7 +190,14 @@ impl AudioOut {
         }
         self.played_frames.fetch_add((written / CHANNELS as usize) as u64, Ordering::Relaxed);
         if self.sink == Sink::Capture {
-            self.captured.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&out[..written]);
+            // SWRC_CAPTURE_GAPS: the whole period, silence where the queue ran
+            // out (to find dropouts), once something has played.
+            let mut c = self.captured.lock().unwrap_or_else(|e| e.into_inner());
+            if crate::env_flag!("SWRC_CAPTURE_GAPS") && !c.is_empty() {
+                c.extend_from_slice(out);
+            } else {
+                c.extend_from_slice(&out[..written]);
+            }
         }
         if !finished.is_empty() {
             self.released.lock().unwrap_or_else(|e| e.into_inner()).extend(finished);

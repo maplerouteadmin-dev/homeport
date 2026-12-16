@@ -31,6 +31,10 @@ pub struct Section {
     /// Update (BKTR) table info: fs header 0x100..0x140.
     pub patch_info: [u8; 0x40],
     pub section_ctr: [u8; 8],
+    /// The (offset, size) of the compression table in the RomFS layer (fs
+    /// header 0x178..0x1a0), when the image is stored compressed
+    /// (`crate::compressed`).
+    pub compression: Option<(u64, u64)>,
 }
 #[derive(Clone, Debug)]
 pub struct Nca {
@@ -133,6 +137,7 @@ impl Nca {
                 hash_data: h[f + 8..f + 0x100].try_into().unwrap(),
                 patch_info: h[f + 0x100..f + 0x140].try_into().unwrap(),
                 section_ctr: h[f + 0x140..f + 0x148].try_into().unwrap(),
+                compression: crate::compressed::table_region(h[f + 0x178..f + 0x1a0].try_into().unwrap()),
             });
         }
         Ok(Self {

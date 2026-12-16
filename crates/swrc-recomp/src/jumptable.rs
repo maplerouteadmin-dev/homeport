@@ -445,6 +445,113 @@ fn writes_vector(w: u32) -> bool {
 
 /// Returns the in-function targets of the `br` at `br_pc`, if it is a recognised table jump.
 pub fn detect(img: &Image, func_start: u64, br_pc: u64) -> Option<Vec<u64>> {
+    let found = trace(img, func_start, br_pc);
+    // The instruction after the br is reached only by a jump, normally from
+    // this very table: when it is missing, the table may be the wrong one.
+    if found.as_ref().is_some_and(|t| t.contains(&(br_pc + 4))) {
+        return found;
+    }
+    let mut more = nearby_tables(img, func_start, br_pc, found.is_none());
+    match found {
+        // Both: an extra case label is harmless, a missing one stops the game.
+        Some(mut t) => {
+            more.retain(|a| !t.contains(a));
+            t.extend(more);
+            Some(t)
+        }
+        None => (!more.is_empty()).then_some(more),
+    }
+}
+
+/// The targets of `ldrsw xE, [xT, xI, lsl #2]; add xE, xE, xT; br xE` when
+/// following xT back doesn't lead to its table: in a large function the
+/// compiler moves table addresses between registers around its loops (Super
+/// Smash Bros. Ultimate's 0x8606910: `mov x28, x6; mov x6, x2` and back),
+/// and the nearest set-up above may be another path's. Tries every address
+/// an adrp + add or adr nearby forms: a table is this one's if each entry up
+/// to the bounds check is code close by and one is the instruction after the
+/// br. With `any` and none like that, one will do whose cases all
+/// lie between the function's start and a little past the br, if it is long
+/// or its gaps go to the switch's own default case (the check's b.hi/b.hs).
+fn nearby_tables(img: &Image, func_start: u64, br_pc: u64, any: bool) -> Vec<u64> {
+    const BACK: u64 = 0x2_0000;
+    const AHEAD: u64 = 0x1_0000;
+    const NEAR: u64 = 0x4000;
+    let shape = || {
+        let reg = bits(img.read_u32(br_pc)?, 5, 5);
+        let at = |from: u64, n: u64| (1..=n).map(move |i| from.wrapping_sub(4 * i)).filter(move |p| *p >= func_start);
+        let (add_pc, add) = at(br_pc, 32).find_map(|p| {
+            let w = img.read_u32(p)?;
+            (bits(w, 0, 5) == reg && !writes_vector(w)).then_some((p, w))
+        })?;
+        if add & 0xFFE0_FC00 != 0x8B00_0000 {
+            return None;
+        }
+        let (rn, rm) = (bits(add, 5, 5), bits(add, 16, 5));
+        // ldrsw xE, [xT, xI, lsl #2] (or a W index extended), the add's
+        // operands being xE and xT.
+        let (load_pc, load) = at(add_pc, 16).find_map(|p| {
+            let w = img.read_u32(p)?;
+            let (e, t) = (bits(w, 0, 5), bits(w, 5, 5));
+            (w & 0xFFE0_1C00 == 0xB8A0_1800 && ((e, t) == (rn, rm) || (e, t) == (rm, rn))).then_some((p, w))
+        })?;
+        match bound(img, func_start, load_pc, bits(load, 16, 5))? {
+            Bound::Exact(n) if (2..=MAX_ENTRIES).contains(&n) => Some(n),
+            _ => None,
+        }
+    };
+    let Some(count) = shape() else { return Vec::new() };
+    let mut tables: Vec<u64> = Vec::new();
+    let mut pc = br_pc.saturating_sub(BACK).max(img.base);
+    while pc < br_pc + AHEAD {
+        if let Some(w) = img.read_u32(pc) {
+            if let Some((_, a)) = adr_target(w, pc) {
+                tables.push(a);
+            } else if let Some((rd, page)) = adrp_target(w, pc) {
+                // The add may come a few instructions later.
+                let add = (1..=8u64).find_map(|i| {
+                    let n = img.read_u32(pc + 4 * i)?;
+                    (n & 0xFFC0_0000 == 0x9100_0000 && bits(n, 5, 5) == rd).then_some(bits(n, 10, 12) as u64)
+                });
+                tables.extend(add.map(|off| page + off));
+            }
+        }
+        pc += 4;
+    }
+    tables.sort_unstable();
+    tables.dedup();
+    let default = (1..=24u64).find_map(|i| {
+        let p = br_pc.wrapping_sub(4 * i);
+        let b = img.read_u32(p)?;
+        (b & 0xFF00_0010 == 0x5400_0000 && matches!(bits(b, 0, 4), 2 | 8)).then(|| p.wrapping_add((sext(bits(b, 5, 19) as u64, 19) * 4) as u64))
+    });
+    let (mut sure, mut maybe) = (Vec::new(), Vec::new());
+    for t in tables.into_iter().filter(|t| t % 4 == 0 && !img.in_text(*t)) {
+        let entries: Option<Vec<u64>> = (0..count)
+            .map(|i| {
+                let a = t.wrapping_add(sext(img.read_u32(t + 4 * i)? as u64, 32) as u64);
+                (img.in_text(a) && a.is_multiple_of(4) && a.abs_diff(br_pc) < BACK).then_some(a)
+            })
+            .collect();
+        let Some(entries) = entries else { continue };
+        let into = if entries.contains(&(br_pc + 4)) {
+            &mut sure
+        } else if (count >= 16 || default.is_some_and(|d| entries.contains(&d))) && entries.iter().all(|a| *a >= func_start && *a < br_pc + NEAR) {
+            &mut maybe
+        } else {
+            continue;
+        };
+        for a in entries {
+            if !into.contains(&a) {
+                into.push(a);
+            }
+        }
+    }
+    if sure.is_empty() && any { maybe } else { sure }
+}
+
+/// The table jump at `br_pc` by following its registers back.
+fn trace(img: &Image, func_start: u64, br_pc: u64) -> Option<Vec<u64>> {
     let br = img.read_u32(br_pc)?;
     if br & 0xFFFF_FC1F != 0xD61F_0000 {
         return None;
@@ -1012,5 +1119,50 @@ mod tests {
         };
         let img = crate::image::from_module(&nso, base).unwrap();
         assert_eq!(detect(&img, base, base + 0x2c), Some(cases));
+    }
+
+    #[test]
+    fn table_register_changed_on_another_path() {
+        // The nearest write of the table's register above the load belongs to
+        // another path (Super Smash Bros. Ultimate's 0x8606910).
+        let code: [u32; 10] = [
+            0xB000_0006, // adrp x6, 0x11000
+            0x9100_80C6, // add x6, x6, #0x20
+            0x1400_0002, // b 0x10
+            0xAA02_03E6, // mov x6, x2
+            0x5100_0508, // sub w8, w8, #1
+            0x7100_151F, // cmp w8, #5
+            0x5400_0248, // b.hi 0x60
+            0xB8A8_78C8, // ldrsw x8, [x6, x8, lsl #2]
+            0x8B06_0108, // add x8, x8, x6
+            0xD61F_0100, // br x8
+        ];
+        let base = 0x10000u64;
+        let mut text = vec![0u8; 0x100];
+        for (i, w) in code.iter().enumerate() {
+            text[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut ro = vec![0u8; 0x100];
+        let cases: Vec<u64> = (0..6).map(|i| base + 0x28 + 4 * i).collect();
+        for (i, t) in cases.iter().enumerate() {
+            let off = (*t as i64 - (base + 0x1020) as i64) as i32;
+            ro[0x20 + i * 4..0x24 + i * 4].copy_from_slice(&off.to_le_bytes());
+        }
+        let nso = Nso {
+            text: Segment { memory_offset: 0, bytes: text },
+            rodata: Segment {
+                memory_offset: 0x1000,
+                bytes: ro,
+            },
+            data: Segment {
+                memory_offset: 0x2000,
+                bytes: vec![0; 0x10],
+            },
+            bss_size: 0,
+            module_id: [0; 32],
+        };
+        let img = crate::image::from_module(&nso, base).unwrap();
+        assert_eq!(trace(&img, base, base + 0x24), None);
+        assert_eq!(detect(&img, base, base + 0x24), Some(cases));
     }
 }

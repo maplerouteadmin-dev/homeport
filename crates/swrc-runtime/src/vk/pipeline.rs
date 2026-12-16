@@ -532,7 +532,22 @@ pub fn set_draws_wait(on: bool) {
 /// waiting (SWRC_SYNC_SHADERS and SWRC_SYNC_PIPELINES do the same for one
 /// run of any title).
 pub fn draws_wait() -> bool {
-    DRAWS_WAIT.load(std::sync::atomic::Ordering::Relaxed)
+    DRAWS_WAIT.load(std::sync::atomic::Ordering::Relaxed) || table_bound()
+}
+
+/// Whether the targets bound now are a small 3D, layered or cube texture: a
+/// table (colour grading, lighting probes) that games often draw once, at a
+/// scene's load. Draws into it wait in every title; skipped, the table stays
+/// empty and the scene black (Animal Crossing's opening, with no shaders
+/// cached yet).
+static TABLE_BOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_table_bound(on: bool) {
+    TABLE_BOUND.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn table_bound() -> bool {
+    TABLE_BOUND.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Pipelines finished by the workers, for `Cache::collect`.

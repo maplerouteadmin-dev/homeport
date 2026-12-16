@@ -1,0 +1,42 @@
+# The Legend of Zelda: Echoes of Wisdom: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 15 December 2026:
+# plays from a new game to Zelda's first echo on the PC; not in SUPPORTED.
+
+title_id = "01008CF01BAAC000"
+name = "The Legend of Zelda: Echoes of Wisdom"
+versions = ["1.1.0"]
+tested_version = "1.1.0"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "New game: the opening and Link in Suthorn Ruins"
+status = "pass"
+
+[[checkpoint]]
+name = "Ganon, the rift, and Zelda's escape to the cliff (movie, logo)"
+status = "pass"
+
+[[checkpoint]]
+name = "Hyrule Castle Town, the castle and the throne room"
+status = "pass"
+
+[[checkpoint]]
+name = "The cell: the Tri Rod, learning and summoning an echo"
+status = "pass"
+
+[[checkpoint]]
+name = "A save reloaded in a fresh start; Game Over and retry"
+status = "pass"
+
+[[checkpoint]]
+name = "The open overworld: grass, trees, shadows, inside a rift"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"
+
+[[checkpoint]]
+name = "Soak: two hours unattended"
+status = "open"
