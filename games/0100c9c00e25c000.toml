@@ -1,0 +1,30 @@
+# Mario Golf: Super Rush: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 16 December 2026:
+# Standard Golf plays on the PC and a Steam Deck; not in SUPPORTED.
+
+title_id = "0100C9C00E25C000"
+name = "Mario Golf: Super Rush"
+versions = ["4.0.0"]
+tested_version = "4.0.0"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "The title, the menus and character choice"
+status = "pass"
+
+[[checkpoint]]
+name = "Standard Golf, Rookie Course: a whole hole against the computer"
+status = "pass"
+
+[[checkpoint]]
+name = "Steam Deck: a whole hole, handheld, with an empty shader cache"
+status = "pass"
+
+[[checkpoint]]
+name = "Golf Adventure; Speed Golf; Battle Golf; the other courses"
+status = "open"
+
+[[checkpoint]]
+name = "Soak: two hours unattended"
+status = "open"

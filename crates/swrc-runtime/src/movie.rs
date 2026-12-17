@@ -32,9 +32,38 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const CTORS: [&str; 2] = [
+const CTORS: [&str; 4] = [
     "_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi",
     "_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi",
+    // SDK 4 (Mario Tennis Aces): no priority.
+    "_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeE",
+    "_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeE",
+];
+
+/// movie::Decoder's functions by name, for a title that derives its own
+/// class from it (Mario Tennis Aces): that class's vtable replaces ours and
+/// leads to the SDK's functions. Its recompile settings list them under
+/// `hle_try`; an object we did not make declines.
+const METHODS: [Slot; 19] = [
+    ("_ZN5movie7DecoderD1Ev", destroy),
+    ("_ZN5movie7DecoderD2Ev", destroy),
+    ("_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE", configure),
+    ("_ZN5movie7Decoder20RegisterClientEventsEPNS_13DecoderEventsE", register_client_events),
+    ("_ZN5movie7Decoder15GetOutputFormatEPNS_9MediaDataE", get_output_format),
+    ("_ZN5movie7Decoder5StartEv", start),
+    ("_ZN5movie7Decoder4StopEv", stop),
+    ("_ZN5movie7Decoder5ResetEv", flush),
+    ("_ZN5movie7Decoder5FlushEv", flush),
+    ("_ZN5movie7Decoder23AcquireInputBufferIndexEPiS1_", acquire_input_buffer_index),
+    ("_ZN5movie7Decoder14GetInputBufferEiPNS_6BufferE", get_input_buffer),
+    ("_ZN5movie7Decoder24SendInputBufferForDecodeEiiilj", send_input_buffer_for_decode),
+    ("_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_", acquire_output_buffer_index),
+    ("_ZN5movie7Decoder15GetOutputBufferEiPNS_6BufferE", get_output_buffer),
+    ("_ZN5movie7Decoder19GetOutputBufferSizeEPiS1_", get_output_buffer_size),
+    ("_ZN5movie7Decoder24ReleaseOutputBufferIndexEi", release_output_buffer_index),
+    ("_ZN5movie7Decoder12GetLastErrorEv", get_last_error),
+    ("_ZN5movie7Decoder15GetOutputBufferEiPNS_6BufferEPNS_9MediaDataE", get_output_buffer_with_format),
+    ("_ZN5movie7Decoder21GetOutputBufferFormatEiPNS_9MediaDataE", get_output_buffer_format),
 ];
 
 const OK: u64 = 0;
@@ -1434,6 +1463,20 @@ fn observe(c: &mut GuestCall) {
 pub fn install(h: &mut Hle) {
     for name in CTORS {
         h.register_guest(name, construct);
+    }
+    for (name, f) in METHODS {
+        h.register_guest(name, move |c: &mut GuestCall| {
+            if of(c).is_none() {
+                return c.decline();
+            }
+            if trace() {
+                eprintln!("[movie] {}({:x}, {:x}, {:x}) from {:x}", c.name, c.arg(0), c.arg(1), c.arg(2), c.cpu.x[30]);
+            }
+            f(c);
+            if trace() {
+                eprintln!("[movie]   -> {:x}", c.cpu.x[0]);
+            }
+        });
     }
     if let Some(list) = crate::envs::var("SWRC_OBSERVE") {
         for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {

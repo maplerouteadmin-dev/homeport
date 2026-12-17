@@ -85,15 +85,23 @@ impl PhaseState {
 }
 
 /// Friendly name and a few rotating remarks per phase reported by `swrc`.
+mod couch;
 mod games;
 mod icon;
 mod library;
+mod look;
 mod net;
 mod online;
+mod pad;
+#[cfg(all(test, windows))]
+mod pictures;
 mod report;
 mod steam;
 mod sync;
 mod updater;
+mod window;
+
+use window::Page;
 
 /// What the drive picker is choosing.
 #[derive(Clone, PartialEq)]
@@ -393,6 +401,20 @@ struct SwrcApp {
     firmware_found: Option<PathBuf>,
     firmware_checked: Instant,
     anchor: Option<egui::TextureHandle>,
+    /// The games' pictures and colours, and what is behind the page.
+    arts: look::Arts,
+    scene: couch::Scene,
+    /// What the window's right side shows: the steps, or a game (None: the
+    /// last one played).
+    page: Page,
+    shown: Option<PathBuf>,
+    /// A supported game clicked before it was set up here.
+    want: Option<String>,
+    /// The last thing said to the player, and when.
+    said: Option<(String, Instant)>,
+    /// Full screen, and whether Homeport opens in it.
+    couch: couch::Couch,
+    full: bool,
 }
 
 impl Default for SwrcApp {
@@ -441,6 +463,14 @@ impl Default for SwrcApp {
             blocks_of: Vec::new(),
             blocks_at: None,
             anchor: None,
+            arts: Default::default(),
+            scene: Default::default(),
+            page: Page::Game,
+            shown: None,
+            want: None,
+            said: None,
+            couch: Default::default(),
+            full: false,
             games_root: default_games_root().display().to_string(),
             seen_nsp: String::new(),
             seen_extras: Vec::new(),
@@ -778,7 +808,7 @@ impl SwrcApp {
         steps.push("Scroll down and click the big \"Prepare game\" button. It takes 10 to 30 minutes. A bar shows how far along it is.".to_owned());
         let list: Vec<String> = steps.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1)).collect();
         format!(
-            "{name} isn't ready to play yet.\n\n{}\n\nWhen it's done, {name}'s picture on the left lights up. Click it to play.",
+            "{name} isn't ready to play yet.\n\n{}\n\nWhen it's done, {name}'s picture lights up. Choose it to play.",
             list.join("\n")
         )
     }
@@ -1025,7 +1055,7 @@ impl SwrcApp {
         let synced_at = links.iter().map(|p| p.last_sync).max().unwrap_or(0);
         let mut rename_text = renaming.as_ref().map(|r| r.1.clone()).unwrap_or_default();
         let profiles = self.profiles.clone();
-        egui::Window::new(egui::RichText::new(format!("Saves: {name}")).size(18.0).strong())
+        egui::Window::new(look::strong(format!("Saves: {name}"), 19.0))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -1086,7 +1116,7 @@ impl SwrcApp {
                                                 }
                                             });
                                         } else {
-                                            ui.label(egui::RichText::new(&s.name).size(18.0).strong().color(brand::TEXT));
+                                            ui.label(look::strong(&s.name, 18.0).color(brand::TEXT));
                                         }
                                         let on = if s.device.is_empty() { String::new() } else { format!(" on {}", s.device) };
                                         let when = if s.last_played == 0 {
@@ -1539,7 +1569,9 @@ impl SwrcApp {
         if !self.running {
             return;
         }
-        context.request_repaint_after(Duration::from_millis(250));
+        // Nothing moves here while a game plays: its time is the game's.
+        let playing = self.action == Some(Action::Play);
+        context.request_repaint_after(Duration::from_millis(if playing { 1000 } else { 250 }));
         let Some(receiver) = &self.receiver else {
             return;
         };
@@ -1600,7 +1632,8 @@ impl SwrcApp {
                         self.remember_game(PathBuf::from(self.output.trim()));
                         self.icons.remove(&PathBuf::from(self.output.trim()));
                         self.guide = None;
-                        self.log.push_str("\nThe game is ready: click it in the list on the left, or press Play.\n");
+                        self.prepared(PathBuf::from(self.output.trim()));
+                        self.log.push_str("\nThe game is ready: press Play.\n");
                     }
                     let took = duration_text(self.job_started.elapsed());
                     self.log.push_str(&if success {
@@ -1686,7 +1719,7 @@ impl SwrcApp {
             "shared_fonts": self.shared_fonts, "update_feed": self.update_feed,
             "firmware": self.firmware, "games": self.games, "games_root": self.games_root,
             "sync_folder": self.sync_folder, "library_chosen": self.library_chosen,
-            "compile_on": self.compile_on,
+            "compile_on": self.compile_on, "full_screen": self.full,
         })
         .to_string()
     }
@@ -1714,6 +1747,7 @@ impl SwrcApp {
         if let Some(f) = get("update_feed").filter(|f| !f.is_empty()) {
             self.update_feed = f;
         }
+        self.full = v.get("full_screen").and_then(|x| x.as_bool()).unwrap_or(false);
         self.library_chosen = v.get("library_chosen").and_then(|x| x.as_bool()).unwrap_or(false);
         if let Some(list) = v.get("games").and_then(|g| g.as_array()) {
             self.games = list.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect();
@@ -1928,7 +1962,7 @@ impl SwrcApp {
         ui.label(label);
         // Leave room for the Browse button beside the text box.
         ui.horizontal(|ui| {
-            let button = 90.0;
+            let button = 104.0;
             let width = (ui.available_width() - button).max(120.0);
             let resp = ui.add(egui::TextEdit::singleline(value).desired_width(width));
             text_menu(&resp, value);
@@ -1951,15 +1985,18 @@ mod brand {
     pub const MUTED: Color32 = Color32::from_rgb(0x9a, 0xab, 0xc4);
     pub const STEAM: Color32 = Color32::from_rgb(0x8f, 0xb8, 0xe8);
     pub const WARN: Color32 = Color32::from_rgb(0xF0, 0x9A, 0x8A);
+    pub const EDGE: Color32 = Color32::from_rgb(0x2a, 0x40, 0x60);
+    pub const BUTTON: Color32 = Color32::from_rgb(0x2c, 0x44, 0x66);
+    pub const BUTTON_HOT: Color32 = Color32::from_rgb(0x38, 0x56, 0x80);
 }
 
 impl SwrcApp {
     /// A numbered step: a card with a title, a hint and its contents.
     fn step_card(ui: &mut egui::Ui, number: u32, title: &str, hint: &str, contents: impl FnOnce(&mut egui::Ui)) {
         egui::Frame::new()
-            .fill(brand::CARD)
-            .corner_radius(egui::CornerRadius::same(10))
-            .inner_margin(egui::Margin::same(14))
+            .fill(brand::CARD.gamma_multiply(0.95))
+            .corner_radius(egui::CornerRadius::same(18))
+            .inner_margin(egui::Margin::same(18))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -1969,11 +2006,11 @@ impl SwrcApp {
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
                         number.to_string(),
-                        egui::FontId::proportional(15.0),
+                        look::bold(15.0),
                         brand::NAVY,
                     );
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(title).size(17.0).strong().color(brand::TEXT));
+                    ui.label(look::strong(title, 18.0).color(brand::TEXT));
                 });
                 ui.label(egui::RichText::new(hint).color(brand::MUTED));
                 ui.add_space(6.0);
@@ -1984,9 +2021,9 @@ impl SwrcApp {
 
     /// The "Find automatically" button of a step.
     fn find_button(ui: &mut egui::Ui) -> bool {
-        let b = egui::Button::new(egui::RichText::new("🔍  Find automatically").color(brand::NAVY).strong())
+        let b = egui::Button::new(look::strong("🔍  Find automatically", 14.0).color(brand::NAVY))
             .fill(brand::TEAL)
-            .corner_radius(egui::CornerRadius::same(6));
+            .corner_radius(egui::CornerRadius::same(16));
         let r = ui.add(b);
         ui.add_space(4.0);
         r.clicked()
@@ -2001,9 +2038,9 @@ impl SwrcApp {
 
     /// A big filled button (add it with `ui.add_enabled` to grey it out).
     fn big(text: &str, fill: egui::Color32) -> egui::Button<'static> {
-        egui::Button::new(egui::RichText::new(text.to_owned()).size(17.0).strong().color(brand::NAVY))
+        egui::Button::new((egui::Atom::grow(), look::strong(text, 17.0).color(brand::NAVY), egui::Atom::grow()))
             .fill(fill)
-            .corner_radius(egui::CornerRadius::same(8))
+            .corner_radius(egui::CornerRadius::same(22))
             .min_size(egui::vec2(180.0, 44.0))
     }
 
@@ -2054,85 +2091,6 @@ impl SwrcApp {
         }
     }
 
-    /// The Save sync box under the game list: linked computers, when they
-    /// last synced, Sync now; or Link another computer.
-    fn sync_box(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("SAVE SYNC").size(13.0).strong().color(brand::MUTED));
-        ui.add_space(4.0);
-        let links = net::peers();
-        if links.is_empty() {
-            ui.label(
-                egui::RichText::new("Play on a Steam Deck or another PC too? Link it and your saves follow you, and a PC can compile games for a Deck.")
-                    .size(12.0)
-                    .color(brand::MUTED),
-            );
-            ui.add_space(4.0);
-            if ui
-                .add(Self::big("Link another computer", brand::TEAL).min_size(egui::vec2(ui.available_width(), 38.0)))
-                .clicked()
-            {
-                self.link_open = true;
-            }
-        } else {
-            for p in &links {
-                let when = if p.last_sync == 0 {
-                    "not synced yet".to_owned()
-                } else {
-                    format!("synced {}", ago_text(p.last_sync))
-                };
-                ui.label(egui::RichText::new(format!("🔄 {}", p.name)).strong().color(brand::TEAL));
-                ui.label(egui::RichText::new(when).size(12.0).color(brand::MUTED));
-            }
-            // A PC linked with a Steam Deck can compile for it (Compile on:
-            // My PC on the Deck), when it has clang.
-            if !steam_deck() && links.iter().any(|p| p.name == "Steam Deck") {
-                let note = if can_compile_for_deck() {
-                    "Your Steam Deck can have this PC compile its games (Compile on: My PC when preparing there), many times faster. Keep Homeport or its save sync helper running here while it does."
-                } else {
-                    "Install LLVM on this PC (winget install LLVM.LLVM) and your Steam Deck can have it compile its games, many times faster than the Deck alone."
-                };
-                ui.add_space(2.0);
-                ui.label(egui::RichText::new(note).size(12.0).color(brand::MUTED));
-            }
-            ui.add_space(4.0);
-            if self.net_busy.load(std::sync::atomic::Ordering::SeqCst) {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Syncing…");
-                });
-            } else if ui
-                .add(Self::big("Sync now", brand::TEAL).min_size(egui::vec2(ui.available_width(), 34.0)))
-                .clicked()
-            {
-                self.sync_note.clear();
-                self.kick_sync();
-            }
-            if ui.small_button("Link another computer").clicked() {
-                self.link_open = true;
-            }
-        }
-        if !self.sync_note.is_empty() && self.picker.is_none() {
-            ui.label(egui::RichText::new(&self.sync_note).size(12.0).color(brand::SAND));
-        }
-    }
-
-    /// The profiles in the side panel, and Edit profiles.
-    fn profiles_box(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("PROFILES").size(13.0).strong().color(brand::MUTED));
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            for p in self.profiles.visible() {
-                profile_pic(ui, p.avatar, p.colour, 9.0);
-                ui.label(egui::RichText::new(&p.name).size(12.0).color(brand::TEXT));
-            }
-        });
-        if ui.small_button("Edit profiles").clicked() {
-            self.profiles = swrc_profiles::Store::load_default();
-            self.profiles_open = true;
-        }
-        ui.add_space(10.0);
-    }
-
     /// Profiles: add, rename, picture, colour, remove (here only).
     fn profiles_window(&mut self, ctx: &egui::Context) {
         if !self.profiles_open {
@@ -2153,7 +2111,7 @@ impl SwrcApp {
         let mut start_edit = None;
         let mut stop_edit = false;
         let store = &self.profiles;
-        egui::Window::new(egui::RichText::new("Profiles").size(18.0).strong())
+        egui::Window::new(look::strong("Profiles", 19.0))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -2280,58 +2238,6 @@ impl SwrcApp {
         }
     }
 
-    /// Online play in the side panel: what it's set to, or the way in.
-    fn online_box(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new("ONLINE PLAY").size(13.0).strong().color(brand::MUTED));
-        ui.add_space(4.0);
-        match self.online_mode.clone() {
-            online::Mode::Off => {
-                ui.label(
-                    egui::RichText::new("Visit each other's islands and play together, with Homeport's own server.")
-                        .size(12.0)
-                        .color(brand::MUTED),
-                );
-                ui.add_space(4.0);
-                if ui
-                    .add(Self::big("🌐  Play online", brand::TEAL).min_size(egui::vec2(ui.available_width(), 38.0)))
-                    .clicked()
-                {
-                    self.open_online();
-                }
-            }
-            online::Mode::Host => {
-                ui.label(egui::RichText::new("🌐 Hosting online play").strong().color(brand::TEAL));
-                let at = online::lan_ip().map(|ip| ip.to_string()).unwrap_or_else(|| "not on a network".into());
-                ui.label(egui::RichText::new(format!("Friends on your Wi-Fi find this computer by itself (address {at}).")).size(12.0).color(brand::MUTED));
-                ui.horizontal(|ui| {
-                    if ui.small_button("Change").clicked() {
-                        self.open_online();
-                    }
-                    if ui.small_button("Turn off").clicked() {
-                        self.set_online(online::Mode::Off);
-                    }
-                });
-            }
-            online::Mode::Join { name, addr, .. } => {
-                let who = if name.is_empty() { addr.clone() } else { name };
-                ui.label(egui::RichText::new(format!("🌐 Online with {who}")).strong().color(brand::TEAL));
-                ui.label(egui::RichText::new("Games start with online play on.").size(12.0).color(brand::MUTED));
-                ui.horizontal(|ui| {
-                    if ui.small_button("Change").clicked() {
-                        self.open_online();
-                    }
-                    if ui.small_button("Turn off").clicked() {
-                        self.set_online(online::Mode::Off);
-                    }
-                });
-            }
-        }
-        if !self.online_note.is_empty() && !self.online_open {
-            ui.label(egui::RichText::new(&self.online_note).size(12.0).color(brand::SAND));
-        }
-    }
-
     /// Opens Play online with friends and starts looking for servers.
     fn open_online(&mut self) {
         self.online_open = true;
@@ -2378,7 +2284,7 @@ impl SwrcApp {
         let mut addr = self.online_addr.clone();
         let note = self.online_note.clone();
         let me = online::lan_ip();
-        egui::Window::new(egui::RichText::new("Play online with friends").size(18.0).strong())
+        egui::Window::new(look::strong("Play online with friends", 19.0))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -2396,7 +2302,8 @@ impl SwrcApp {
                 match &found {
                     None => {
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            // No spinner: it would draw all the time the window is open.
+                            ui.label("🔍");
                             ui.label(egui::RichText::new("Looking on your Wi-Fi…").color(brand::MUTED));
                         });
                     }
@@ -2483,7 +2390,7 @@ impl SwrcApp {
         let code = self.link_code.clone();
         let mut input = self.link_input.clone();
         let note = self.sync_note.clone();
-        egui::Window::new(egui::RichText::new("Link another computer").size(18.0).strong())
+        egui::Window::new(look::strong("Link another computer", 19.0))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -2599,7 +2506,9 @@ impl SwrcApp {
             && let Some(left) = self.blocks_at.and_then(|t| EVERY.checked_sub(t.elapsed())).filter(|d| !d.is_zero())
         {
             // What changed since shows without waiting for the mouse.
-            ctx.request_repaint_after(left);
+            // (A little later: egui takes a frame off, and the rest of the
+            // second would be drawn without a pause.)
+            ctx.request_repaint_after(left + Duration::from_millis(25));
             return;
         }
         self.blocks = games::blocks(&self.games);
@@ -2619,222 +2528,6 @@ impl SwrcApp {
         self.blocks_at = Some(Instant::now());
     }
 
-    /// The list on the left: every game Homeport supports (grey until it's
-    /// set up and prepared here); click a ready one to play it.
-    fn library(&mut self, ui: &mut egui::Ui) {
-        // The cards' text is part of a button, not text to select.
-        ui.style_mut().interaction.selectable_labels = false;
-        ui.label(egui::RichText::new("GAMES").size(13.0).strong().color(brand::MUTED));
-        ui.add_space(8.0);
-        self.refresh_blocks(ui.ctx());
-        let blocks = self.blocks.clone();
-        // Supported games not set up here yet.
-        for (tid, title) in games::SUPPORTED {
-            let pair = games::pair_of(tid);
-            if self.have.iter().any(|h| h == tid || pair.is_some_and(|(ids, _)| ids.contains(&h.as_str()))) {
-                continue;
-            }
-            let title = &pair.map_or(*title, |(_, name)| *name);
-            let tex = self.anchor_texture(ui.ctx());
-            let card = egui::Frame::new()
-                .fill(brand::CARD)
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::Image::new(&tex)
-                                .fit_to_exact_size(egui::vec2(44.0, 44.0))
-                                .tint(egui::Color32::from_gray(120)),
-                        );
-                        ui.vertical(|ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(*title).strong().color(brand::MUTED)).truncate());
-                            ui.label(egui::RichText::new("Not set up yet").size(12.0).color(brand::MUTED));
-                        });
-                    });
-                })
-                .response
-                .interact(egui::Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if card.clicked() {
-                self.guide = Some(format!(
-                    "To play {title}:\n\n1. Under \"1 Your keys\", click \"Find automatically\".\n2. Under \"2 Your game\", click \"Find automatically\" and click {title} (your own dump of it, an .nsp or .xci).\n3. Scroll down and click \"Prepare game\". It takes 10 to 30 minutes.\n\nThen its picture lights up here: click it to play."
-                ));
-            }
-            ui.add_space(6.0);
-        }
-        let mut play = None;
-        let mut delete = None;
-        let mut saves = None;
-        let mut properties = None;
-        let mut report = None;
-        let mut steam = None;
-        let mut shortcut = None;
-        let mut setup = None;
-        let mut explain = None;
-        // One block per game: its newest version plays on a click, older ones
-        // are in the right-click menu. Both versions of a pair (Pokémon Sword
-        // and Shield) share a block: a click plays the one last played.
-        for block in &blocks {
-            let first = &block[0];
-            let ready = first.ready;
-            let pair = block.len() > 1;
-            // Always in the same order, whichever was played last.
-            let mut entries: Vec<&games::Entry> = block.iter().collect();
-            entries.sort_by(|a, b| a.name.cmp(&b.name));
-            let icons: Vec<egui::TextureHandle> = entries.iter().take(2).map(|e| self.icon_for(ui.ctx(), &e.folder, e.ready)).collect();
-            let name = first.title_id.as_deref().filter(|_| pair).and_then(games::pair_of).map_or(first.name.clone(), |p| p.1.trim_start_matches("Pokémon ").to_string());
-            let card = egui::Frame::new()
-                .fill(brand::CARD)
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let tint = if ready { egui::Color32::WHITE } else { egui::Color32::from_gray(170) };
-                        if let [a, b] = &icons[..] {
-                            // The middle of each game's picture, side by side.
-                            let (rect, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
-                            let middle = egui::Rect::from_min_max(egui::pos2(0.25, 0.0), egui::pos2(0.75, 1.0));
-                            let (left, right) = rect.split_left_right_at_fraction(0.5);
-                            let r = 6;
-                            for (tex, at, corners) in [
-                                (a, left, egui::CornerRadius { nw: r, sw: r, ne: 0, se: 0 }),
-                                (b, right, egui::CornerRadius { nw: 0, sw: 0, ne: r, se: r }),
-                            ] {
-                                egui::Image::new(tex).uv(middle).corner_radius(corners).tint(tint).paint_at(ui, at);
-                            }
-                        } else {
-                            ui.add(egui::Image::new(&icons[0]).fit_to_exact_size(egui::vec2(44.0, 44.0)).corner_radius(6).tint(tint));
-                        }
-                        ui.vertical(|ui| {
-                            let color = if ready { brand::TEXT } else { brand::MUTED };
-                            ui.add(egui::Label::new(egui::RichText::new(&name).strong().color(color)).truncate());
-                            let (text, color) = match (ready, pair) {
-                                (true, true) => (format!("▶  Play {}", first.name.trim_start_matches("Pokémon ")), brand::TEAL),
-                                (true, false) => ("▶  Click to play".to_string(), brand::TEAL),
-                                (false, _) => ("Not ready yet".to_string(), brand::MUTED),
-                            };
-                            ui.label(egui::RichText::new(text).size(12.0).color(color));
-                        });
-                    });
-                })
-                .response
-                .interact(egui::Sense::click());
-            let mut card = card.on_hover_cursor(egui::CursorIcon::PointingHand);
-            if pair {
-                card = card.on_hover_text(format!("Click to play {}. Right-click to choose {}.", first.name, block[1].name));
-            }
-            if card.hovered() {
-                ui.painter().rect_stroke(
-                    card.rect,
-                    egui::CornerRadius::same(8),
-                    egui::Stroke::new(1.5_f32, brand::TEAL),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            if card.clicked() && ready && !self.running {
-                play = Some(first.folder.clone());
-            } else if card.clicked() && !ready {
-                setup = Some(first.folder.clone());
-                explain = Some(first.folder.clone());
-            }
-            let steam_found = self.steam_found;
-            // Everything but Play, for one game.
-            let mut more = |ui: &mut egui::Ui, e: &games::Entry| {
-                let (folder, ready) = (&e.folder, e.ready);
-                if ui.button("Saves…").clicked() {
-                    saves = Some(folder.clone());
-                    ui.close();
-                }
-                if steam_found && ui.add_enabled(ready, egui::Button::new("Add to Steam")).clicked() {
-                    steam = Some(folder.clone());
-                    ui.close();
-                }
-                if ui.add_enabled(ready, egui::Button::new("Desktop shortcut")).clicked() {
-                    shortcut = Some(folder.clone());
-                    ui.close();
-                }
-                if ui.button("Open its folder").clicked() {
-                    let _ = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(folder).spawn();
-                    ui.close();
-                }
-                if ui.button("Properties").clicked() {
-                    properties = Some(folder.clone());
-                    ui.close();
-                }
-                if ui.button("Report a problem…").clicked() {
-                    report = Some(folder.clone());
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(ready, egui::Button::new("Delete build"))
-                    .on_hover_text("Frees the space the converted game takes; your saves stay")
-                    .clicked()
-                {
-                    delete = Some(folder.clone());
-                    ui.close();
-                }
-            };
-            card.context_menu(|ui| {
-                // A pair's entries say which game.
-                for e in &entries {
-                    let what = if pair { format!("Play {}", e.name) } else { "Play".to_string() };
-                    if ui.add_enabled(e.ready, egui::Button::new(format!("{what} (version {})", e.version))).clicked() {
-                        play = Some(e.folder.clone());
-                        ui.close();
-                    }
-                    for (o, version, ready) in &e.older {
-                        if ui.add_enabled(*ready, egui::Button::new(format!("{what} version {version}"))).clicked() {
-                            play = Some(o.clone());
-                            ui.close();
-                        }
-                    }
-                }
-                if pair {
-                    ui.separator();
-                    for e in &entries {
-                        ui.menu_button(&e.name, |ui| more(ui, e));
-                    }
-                } else {
-                    more(ui, first);
-                }
-            });
-            ui.add_space(6.0);
-        }
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("Right-click a game for more.").size(11.0).color(brand::MUTED));
-        if let Some(f) = play.filter(|_| !self.running) {
-            self.play(f);
-        }
-        if let Some(f) = steam {
-            self.add_to_steam(&f);
-        }
-        if let Some(f) = shortcut {
-            self.desktop_shortcut(&f);
-        }
-        if let Some(f) = setup {
-            self.select_game(&f);
-        }
-        if let Some(f) = saves {
-            self.manage_saves(f);
-        }
-        if let Some(f) = properties {
-            self.select_game(&f);
-            self.properties = Some(f);
-        }
-        if let Some(f) = report {
-            self.open_report(f);
-        }
-        if let Some(f) = delete {
-            self.confirm_delete = Some(f);
-        }
-        if let Some(f) = explain {
-            self.guide = Some(self.what_to_do(&f));
-        }
-    }
-
     /// Delete build (asks first): the converted game goes (recomp/, the
     /// unpacked files); the saves, pictures and settings stay, and Prepare
     /// game makes it again.
@@ -2842,7 +2535,7 @@ impl SwrcApp {
         let Some(folder) = self.confirm_delete.clone() else { return };
         let name = games::name(&folder);
         let mut answer = None;
-        egui::Window::new(egui::RichText::new("Delete build").size(18.0).strong())
+        egui::Window::new(look::strong("Delete build", 19.0))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -2872,6 +2565,7 @@ impl SwrcApp {
                     Err(e) => format!("Could not delete the build: {e}"),
                 };
                 self.icons.remove(&folder);
+                self.say(self.log.clone());
                 self.confirm_delete = None;
             }
             Some(false) => self.confirm_delete = None,
@@ -2889,7 +2583,7 @@ impl SwrcApp {
     fn report_window(&mut self, ctx: &egui::Context) {
         let Some(folder) = self.reporting.clone() else { return };
         let mut open = true;
-        egui::Window::new(egui::RichText::new(format!("Report a problem: {}", games::name(&folder))).size(18.0).strong())
+        egui::Window::new(look::strong(format!("Report a problem: {}", games::name(&folder)), 19.0))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -2968,7 +2662,7 @@ impl SwrcApp {
         let Some(folder) = self.properties.clone() else { return };
         let mut open = true;
         let file = games::GameFile::read(&folder);
-        egui::Window::new(egui::RichText::new(format!("Properties: {}", games::name(&folder))).size(18.0).strong())
+        egui::Window::new(look::strong(format!("Properties: {}", games::name(&folder)), 19.0))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -3060,7 +2754,7 @@ impl SwrcApp {
                 ),
             ),
         };
-        egui::Window::new(egui::RichText::new(title).size(18.0).strong())
+        egui::Window::new(look::strong(title, 19.0))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -3211,26 +2905,32 @@ impl SwrcApp {
     }
 
     fn header(ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("⚓").size(40.0).color(brand::TEAL));
-            ui.vertical(|ui| {
-                ui.label(egui::RichText::new("HOMEPORT").size(30.0).strong().color(brand::TEXT));
-                ui.label(egui::RichText::new("At home on PC. On the go on Steam Deck.").size(15.0).color(brand::SAND));
-            });
-        });
-        ui.add_space(4.0);
+        ui.label(look::strong("Bring a game home", 32.0).color(egui::Color32::WHITE));
         ui.label(
             egui::RichText::new(
-                "Turns a game you dumped from your own Switch into a native PC program. Fill in the steps, press Prepare game once, then Play.",
+                "Homeport turns a game you dumped from your own Switch into a native PC program. Fill in the steps, press Prepare game once, then play: at home on PC, on the go on Steam Deck.",
             )
-            .color(brand::MUTED),
+            .size(15.0)
+            .color(egui::Color32::WHITE.gamma_multiply(0.85)),
         );
-        ui.add_space(12.0);
+        ui.add_space(14.0);
     }
 }
 
 impl eframe::App for SwrcApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame(context);
+    }
+
+    /// Full screen's controller drives the dialogs as a keyboard does.
+    fn raw_input_hook(&mut self, _context: &egui::Context, input: &mut egui::RawInput) {
+        input.events.append(&mut self.couch.keys);
+    }
+}
+
+impl SwrcApp {
+    /// One frame of the window.
+    fn frame(&mut self, context: &egui::Context) {
         self.poll(context);
         self.poll_updates();
         self.poll_sync(context);
@@ -3243,37 +2943,16 @@ impl eframe::App for SwrcApp {
         if matches!(self.update_state, UpdateState::Checking | UpdateState::Installing(..)) {
             context.request_repaint_after(Duration::from_millis(250));
         }
-        egui::TopBottomPanel::bottom("footer")
-            .frame(egui::Frame::new().fill(brand::NAVY).inner_margin(egui::Margin::symmetric(16, 8)))
-            .show(context, |ui| {
-                ui.label(
-                    egui::RichText::new(
-                        "Homeport uses only files from your own console. It contains no keys, firmware or game data, and never shows or stores your keys.",
-                    )
-                    .size(12.0)
-                    .color(brand::MUTED),
-                );
-            });
+        if context.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
+            let on = !self.couch.on;
+            self.full_screen(context, on);
+        }
+        if self.couch.on {
+            self.couch_frame(context);
+        } else {
+            self.window_frame(context);
+        }
         self.save_picker(context);
-        egui::SidePanel::left("games")
-            .resizable(true)
-            .default_width(220.0)
-            .width_range(170.0..=320.0)
-            .frame(egui::Frame::new().fill(brand::NAVY).inner_margin(egui::Margin::same(12)))
-            .show(context, |ui| {
-                // Save sync, always in view at the bottom of the list.
-                egui::TopBottomPanel::bottom("sync_box")
-                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 8)))
-                    .show_inside(ui, |ui| {
-                        self.profiles_box(ui);
-                        self.sync_box(ui);
-                        self.online_box(ui);
-                    });
-                egui::ScrollArea::vertical()
-                    .id_salt("library")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.library(ui));
-            });
         self.link_window(context);
         self.online_window(context);
         self.profiles_window(context);
@@ -3282,361 +2961,321 @@ impl eframe::App for SwrcApp {
         self.report_window(context);
         self.poll_move(context);
         self.library_pick_window(context);
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(brand::PANEL).inner_margin(egui::Margin::same(18))).show(context, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                // At most 880 points wide, centred: comfortable on big windows.
-                let avail = ui.available_width();
-                let width = avail.min(880.0);
-                ui.horizontal(|ui| {
-                ui.add_space(((avail - width) / 2.0).max(0.0));
-                ui.vertical(|ui| {
-                ui.set_width(width);
-                Self::header(ui);
-                self.update_banner(ui);
-                if let Some(text) = self.guide.clone() {
-                    egui::Frame::new().fill(brand::CARD).stroke(egui::Stroke::new(2.0_f32, brand::SAND)).corner_radius(egui::CornerRadius::same(10)).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(egui::RichText::new("What to do next").size(18.0).strong().color(brand::SAND));
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new(text).size(15.0).color(brand::TEXT));
-                        ui.add_space(6.0);
-                        if ui.add(Self::big("Got it", brand::SAND)).clicked() {
-                            self.guide = None;
-                        }
-                    });
-                    ui.add_space(10.0);
-                }
-                if let Some(problem) = self.problem.clone() {
-                    egui::Frame::new().fill(brand::CARD).stroke(egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(0xE0, 0x6C, 0x5B))).corner_radius(egui::CornerRadius::same(10)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(egui::RichText::new("The game stopped unexpectedly").strong().color(brand::TEXT));
-                        ui.label(egui::RichText::new(problem).monospace().size(11.0).color(brand::MUTED));
-                        ui.horizontal(|ui| {
-                            if ui.button("Report this problem…").clicked() {
-                                self.open_report(self.play_target.clone());
-                            }
-                            if ui.button("Dismiss").clicked() {
-                                self.problem = None;
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
-                }
-                ui.add_enabled_ui(!self.running, |ui| {
-                    Self::step_card(ui, 1, "Your keys", "prod.keys dumped from your console. Let Homeport look for it, or pick it yourself.", |ui| {
-                        if Self::find_button(ui) {
-                            match detect_keys() {
-                                Some(k) => {
-                                    self.keys_note = format!("Found prod.keys in {}", k.parent().map(|d| d.display().to_string()).unwrap_or_default());
-                                    self.keys = k.display().to_string();
-                                    if let Some(t) = detect_title_keys() {
-                                        self.title_keys = t.display().to_string();
-                                        self.keys_note.push_str(" (and title.keys beside it)");
-                                    }
-                                }
-                                None => self.keys_note = "No prod.keys in the usual places (emulator folders, ~/.switch). Use Browse to pick it.".to_owned(),
-                            }
-                        }
-                        Self::note(ui, &self.keys_note);
-                        Self::path_row(ui, "Console keys (prod.keys)", &mut self.keys, |value| {
-                            Self::browse_file(value, "prod.keys", &["keys"]);
-                        });
-                        ui.add_space(6.0);
-                        match self.fonts_status() {
-                            Ok(t) => ui.label(egui::RichText::new(format!("✔  {t}")).color(brand::TEAL)),
-                            Err(t) => ui.label(egui::RichText::new(format!("✘  {t}")).color(brand::WARN)),
-                        };
-                    });
-                    Self::step_card(ui, 2, "Your game", "The .xci you dumped from your own cartridge, or the .nsp from your account. Let Homeport look for it, or pick it yourself.", |ui| {
-                        if Self::find_button(ui) {
-                            let all = find_games();
-                            self.found_games = all.iter().filter(|p| dump_kind(p) == DumpKind::Game).cloned().collect();
-                            self.found_updates = all.iter().filter(|p| dump_kind(p) == DumpKind::Update).cloned().collect();
-                            self.found_dlc = all.iter().filter(|p| dump_kind(p) == DumpKind::Dlc).cloned().collect();
-                            let extras = match (self.found_updates.len(), self.found_dlc.len()) {
-                                (0, 0) => String::new(),
-                                (u, d) => format!(" (and {u} update{}, {d} DLC)", if u == 1 { "" } else { "s" }),
-                            };
-                            self.game_note = match self.found_games.len() {
-                                0 => "No .nsp or .xci files in your emulators' game folders, Downloads, Desktop, Documents or Games. Use Browse to pick it.".to_owned(),
-                                1 => format!("Found one game{extras}:"),
-                                n => format!("Found {n} games{extras}; click the one to use:"),
-                            };
-                            if self.found_games.len() == 1 {
-                                self.nsp = self.found_games[0].display().to_string();
-                            }
-                            self.match_extras();
-                        }
-                        Self::note(ui, &self.game_note);
-                        for g in self.found_games.clone() {
-                            let name = g.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                            let chosen = self.nsp == g.display().to_string();
-                            if ui.selectable_label(chosen, format!("{name}   ({})", g.parent().map(|d| d.display().to_string()).unwrap_or_default())).clicked() {
-                                self.nsp = g.display().to_string();
-                                self.extras.clear();
-                                self.match_extras();
-                            }
-                        }
-                        Self::path_row(ui, "Game dump (.nsp or .xci)", &mut self.nsp, |value| {
-                            Self::browse_file(value, "Game dump", &["nsp", "xci"]);
-                        });
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new("Updates and DLC (optional)").color(brand::TEXT));
-                        let mut remove = None;
-                        for (i, extra) in self.extras.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                let path = Path::new(extra);
-                                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| extra.clone());
-                                let kind = match dump_kind(path) {
-                                    DumpKind::Update => "Update",
-                                    DumpKind::Dlc => "DLC",
-                                    DumpKind::Game => "Game",
-                                };
-                                ui.label(egui::RichText::new(format!("{name}  —  {kind}")).color(brand::MUTED)).on_hover_text(extra);
-                                if ui.small_button("Remove").clicked() {
-                                    remove = Some(i);
-                                }
-                            });
-                        }
-                        if let Some(i) = remove {
-                            self.extras.remove(i);
-                        }
-                        if ui.button("Add…").clicked()
-                            && let Some(paths) = rfd::FileDialog::new().set_title("Updates and DLC").add_filter("NSP", &["nsp"]).pick_files()
-                        {
-                            for path in paths {
-                                let path = path.display().to_string();
-                                if !self.extras.contains(&path) {
-                                    self.extras.push(path);
-                                }
-                            }
-                        }
-                        if let Some((text, ok)) = self.tested_note() {
-                            ui.add_space(4.0);
-                            ui.label(egui::RichText::new(text).color(if ok { brand::MUTED } else { brand::WARN }));
-                        }
-                    });
-                    Self::step_card(ui, 3, "Where to keep your games", "Your games library: each game gets a folder here, with its saves (15 to 25 GB a game). Change it any time; games already prepared can move from their Properties.", |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let root = self.games_root.trim().to_owned();
-                            let free = library::free_at(Path::new(&root)).map(|f| format!("   {} free", library::size_text(f))).unwrap_or_default();
-                            ui.label(egui::RichText::new(&root).strong().color(brand::TEXT));
-                            ui.label(egui::RichText::new(free).color(brand::MUTED));
-                            if ui.button("Change…").clicked() {
-                                self.open_library_pick(PickFor::Library);
-                            }
-                        });
-                        if !self.output.trim().is_empty() {
-                            ui.label(egui::RichText::new(format!("This game's folder: {}", self.output.trim())).size(12.0).color(brand::MUTED));
-                        }
-                    });
+    }
 
-                    Self::step_card(ui, 4, "Your save (optional)", "Carry on from your Switch or an emulator. Your current Homeport save is backed up first.", |ui| {
-                        if Self::find_button(ui) {
-                            match game_title_id(&self.output) {
-                                None => {
-                                    self.found_saves.clear();
-                                    self.save_note = "Prepare the game first, so Homeport knows which game's save to look for.".to_owned();
-                                }
-                                Some(tid) => {
-                                    self.found_saves = find_saves(&tid);
-                                    self.save_note = match self.found_saves.len() {
-                                        0 => "No save for this game in Ryujinx or yuzu-family emulators. To use your Switch's save, export it with JKSV or Checkpoint and Browse to that folder.".to_owned(),
-                                        n => format!("Found {n}; click the one to import:"),
-                                    };
-                                    if let Some((_, f)) = self.found_saves.first() {
-                                        self.save_source = f.display().to_string();
-                                    }
-                                }
+    /// The steps that set a game up, the progress of what runs, and the log.
+    fn set_up_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(!self.running, |ui| {
+            Self::step_card(ui, 1, "Your keys", "prod.keys dumped from your console. Let Homeport look for it, or pick it yourself.", |ui| {
+                if Self::find_button(ui) {
+                    match detect_keys() {
+                        Some(k) => {
+                            self.keys_note = format!("Found prod.keys in {}", k.parent().map(|d| d.display().to_string()).unwrap_or_default());
+                            self.keys = k.display().to_string();
+                            if let Some(t) = detect_title_keys() {
+                                self.title_keys = t.display().to_string();
+                                self.keys_note.push_str(" (and title.keys beside it)");
                             }
                         }
-                        Self::note(ui, &self.save_note);
-                        for (label, f) in self.found_saves.clone() {
-                            let chosen = self.save_source == f.display().to_string();
-                            if ui.selectable_label(chosen, label).clicked() {
+                        None => self.keys_note = "No prod.keys in the usual places (emulator folders, ~/.switch). Use Browse to pick it.".to_owned(),
+                    }
+                }
+                Self::note(ui, &self.keys_note);
+                Self::path_row(ui, "Console keys (prod.keys)", &mut self.keys, |value| {
+                    Self::browse_file(value, "prod.keys", &["keys"]);
+                });
+                ui.add_space(6.0);
+                match self.fonts_status() {
+                    Ok(t) => ui.label(egui::RichText::new(format!("✔  {t}")).color(brand::TEAL)),
+                    Err(t) => ui.label(egui::RichText::new(format!("!  {t}")).color(brand::WARN)),
+                };
+            });
+            Self::step_card(ui, 2, "Your game", "The .xci you dumped from your own cartridge, or the .nsp from your account. Let Homeport look for it, or pick it yourself.", |ui| {
+                if Self::find_button(ui) {
+                    let all = find_games();
+                    self.found_games = all.iter().filter(|p| dump_kind(p) == DumpKind::Game).cloned().collect();
+                    self.found_updates = all.iter().filter(|p| dump_kind(p) == DumpKind::Update).cloned().collect();
+                    self.found_dlc = all.iter().filter(|p| dump_kind(p) == DumpKind::Dlc).cloned().collect();
+                    let extras = match (self.found_updates.len(), self.found_dlc.len()) {
+                        (0, 0) => String::new(),
+                        (u, d) => format!(" (and {u} update{}, {d} DLC)", if u == 1 { "" } else { "s" }),
+                    };
+                    self.game_note = match self.found_games.len() {
+                        0 => "No .nsp or .xci files in your emulators' game folders, Downloads, Desktop, Documents or Games. Use Browse to pick it.".to_owned(),
+                        1 => format!("Found one game{extras}:"),
+                        n => format!("Found {n} games{extras}; click the one to use:"),
+                    };
+                    if self.found_games.len() == 1 {
+                        self.nsp = self.found_games[0].display().to_string();
+                    }
+                    self.match_extras();
+                }
+                Self::note(ui, &self.game_note);
+                for g in self.found_games.clone() {
+                    let name = g.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let chosen = self.nsp == g.display().to_string();
+                    if ui.selectable_label(chosen, format!("{name}   ({})", g.parent().map(|d| d.display().to_string()).unwrap_or_default())).clicked() {
+                        self.nsp = g.display().to_string();
+                        self.extras.clear();
+                        self.match_extras();
+                    }
+                }
+                Self::path_row(ui, "Game dump (.nsp or .xci)", &mut self.nsp, |value| {
+                    Self::browse_file(value, "Game dump", &["nsp", "xci"]);
+                });
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Updates and DLC (optional)").color(brand::TEXT));
+                let mut remove = None;
+                for (i, extra) in self.extras.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let path = Path::new(extra);
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| extra.clone());
+                        let kind = match dump_kind(path) {
+                            DumpKind::Update => "Update",
+                            DumpKind::Dlc => "DLC",
+                            DumpKind::Game => "Game",
+                        };
+                        ui.label(egui::RichText::new(format!("{name}  —  {kind}")).color(brand::MUTED)).on_hover_text(extra);
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove {
+                    self.extras.remove(i);
+                }
+                if ui.button("Add…").clicked()
+                    && let Some(paths) = rfd::FileDialog::new().set_title("Updates and DLC").add_filter("NSP", &["nsp"]).pick_files()
+                {
+                    for path in paths {
+                        let path = path.display().to_string();
+                        if !self.extras.contains(&path) {
+                            self.extras.push(path);
+                        }
+                    }
+                }
+                if let Some((text, ok)) = self.tested_note() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(text).color(if ok { brand::MUTED } else { brand::WARN }));
+                }
+            });
+            Self::step_card(ui, 3, "Where to keep your games", "Your games library: each game gets a folder here, with its saves (15 to 25 GB a game). Change it any time; games already prepared can move from their Properties.", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let root = self.games_root.trim().to_owned();
+                    let free = library::free_at(Path::new(&root)).map(|f| format!("   {} free", library::size_text(f))).unwrap_or_default();
+                    ui.label(egui::RichText::new(&root).strong().color(brand::TEXT));
+                    ui.label(egui::RichText::new(free).color(brand::MUTED));
+                    if ui.button("Change…").clicked() {
+                        self.open_library_pick(PickFor::Library);
+                    }
+                });
+                if !self.output.trim().is_empty() {
+                    ui.label(egui::RichText::new(format!("This game's folder: {}", self.output.trim())).size(12.0).color(brand::MUTED));
+                }
+            });
+
+            Self::step_card(ui, 4, "Your save (optional)", "Carry on from your Switch or an emulator. Your current Homeport save is backed up first.", |ui| {
+                if Self::find_button(ui) {
+                    match game_title_id(&self.output) {
+                        None => {
+                            self.found_saves.clear();
+                            self.save_note = "Prepare the game first, so Homeport knows which game's save to look for.".to_owned();
+                        }
+                        Some(tid) => {
+                            self.found_saves = find_saves(&tid);
+                            self.save_note = match self.found_saves.len() {
+                                0 => "No save for this game in Ryujinx or yuzu-family emulators. To use your Switch's save, export it with JKSV or Checkpoint and Browse to that folder.".to_owned(),
+                                n => format!("Found {n}; click the one to import:"),
+                            };
+                            if let Some((_, f)) = self.found_saves.first() {
                                 self.save_source = f.display().to_string();
                             }
                         }
-                        Self::path_row(ui, "Save folder (the game's save files, as JKSV or Checkpoint exports them)", &mut self.save_source, Self::browse_folder);
-                        ui.add_space(4.0);
-                        if ui.button("Import this save").clicked() {
-                            self.save_note = match import_save(&self.output, Path::new(self.save_source.trim())) {
-                                Ok(msg) => msg,
-                                Err(e) => e,
-                            };
-                        }
-                    });
-
-                    let output = PathBuf::from(self.output.trim());
-                    let prepared = games::is_prepared(&output);
-                    let deck = steam_deck();
-                    let hint = if prepared {
-                            "Ready to play. Prepare again after choosing a different game or changing updates or DLC."
-                    } else if deck {
-                        "First press Prepare game: it converts the game for this Deck (once). On the Deck itself a big game takes hours: plugged in, overnight, or let your PC do the compiling. Then Play."
-                    } else {
-                        "First press Prepare game: it converts the game for your PC (once; 10 to 30 minutes). Then Play."
-                    };
-                    // Linux (a Steam Deck): a linked PC can do the compiling.
-                    let helpers: Vec<(String, String)> = if cfg!(windows) {
-                        Vec::new()
-                    } else {
-                        net::peers().into_iter().map(|p| (p.id, p.name)).collect()
-                    };
-                    let mut compile_on = self.compile_on.clone();
-                    let mut open_link = false;
-                    let running = self.running;
-                    let steam_found = self.steam_found;
-                    let blockers = self.prepare_blockers();
-                    let mut clicked = None;
-                    Self::step_card(ui, 5, "Prepare, then play", hint, |ui| {
-                        if !cfg!(windows) {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("Compile on:");
-                                let here = if deck { "This Deck" } else { "This computer" };
-                                let known = helpers.iter().any(|(id, _)| *id == compile_on);
-                                if ui
-                                    .add_enabled(!running, egui::RadioButton::new(!known, here))
-                                    .on_hover_text("Everything happens here. On a Steam Deck a big game takes hours: keep it plugged in and awake (overnight is best).")
-                                    .clicked()
-                                {
-                                    compile_on.clear();
-                                }
-                                for (id, name) in &helpers {
-                                    if ui
-                                        .add_enabled(!running, egui::RadioButton::new(compile_on == *id, format!("My PC ({name})")))
-                                        .on_hover_text("This machine converts the game and sends its code to that PC, which compiles it many times faster and sends it back. Homeport (or its save sync helper) must be running there, on the same network, with LLVM installed.")
-                                        .clicked()
-                                    {
-                                        compile_on = id.clone();
-                                    }
-                                }
-                                if helpers.is_empty()
-                                    && ui
-                                        .small_button("Use my PC…")
-                                        .on_hover_text("Have a PC with Homeport? Link it once and it can compile games for this machine many times faster.")
-                                        .clicked()
-                                {
-                                    open_link = true;
-                                }
-                            });
-                            ui.add_space(6.0);
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-                            let prepare = if prepared { "Prepare again" } else { "Prepare game" };
-                            if ui
-                                .add_enabled(blockers.is_empty(), Self::big(prepare, brand::TEAL))
-                                .on_hover_text("Extract, convert and build (the first time takes a while)")
-                                .on_disabled_hover_text(blockers.join("\n"))
-                                .clicked()
-                            {
-                                clicked = Some(0);
-                            }
-                            if ui.add_enabled(prepared, Self::big("▶  Play", brand::SAND)).on_disabled_hover_text("Prepare the game first").clicked() {
-                                clicked = Some(1);
-                            }
-                            if steam_found
-                                && ui
-                                    .add_enabled(prepared, Self::big("Add to Steam", brand::STEAM))
-                                    .on_hover_text("Adds the game to your Steam library as a non-Steam game, to play from Big Picture or a Steam Deck's Game Mode")
-                                    .on_disabled_hover_text("Prepare the game first")
-                                    .clicked()
-                            {
-                                clicked = Some(2);
-                            }
-                            if ui
-                                .add_enabled(prepared, Self::big("Desktop shortcut", brand::MUTED))
-                                .on_hover_text("A shortcut on your desktop that starts the game")
-                                .on_disabled_hover_text("Prepare the game first")
-                                .clicked()
-                            {
-                                clicked = Some(3);
-                            }
-                        });
-                        if !blockers.is_empty() {
-                            ui.add_space(6.0);
-                            ui.label(egui::RichText::new(format!("Before you can prepare the game:\n{}", blockers.join("\n"))).color(brand::WARN));
-                        }
-                    });
-                    self.compile_on = compile_on;
-                    if open_link {
-                        self.link_open = true;
                     }
-                    match clicked {
-                        Some(0) => self.start(Action::Prepare),
-                        Some(1) => self.play(output.clone()),
-                        Some(2) => self.add_to_steam(&output),
-                        Some(3) => self.desktop_shortcut(&output),
-                        _ => {}
-                    }
-
-                    egui::CollapsingHeader::new(egui::RichText::new("Troubleshooting tools").color(brand::MUTED)).show(ui, |ui| {
-                        Self::path_row(ui, "Optional title keys (title.keys)", &mut self.title_keys, |value| {
-                            Self::browse_file(value, "title.keys", &["keys"])
-                        });
-                        ui.add_space(6.0);
-                        Self::path_row(ui, "Console fonts folder (.bfttf files), if you have them already", &mut self.shared_fonts, Self::browse_folder);
-                        ui.add_space(6.0);
-                        Self::path_row(ui, "Console firmware folder, for the fonts (found by itself in Ryujinx and yuzu-family emulators)", &mut self.firmware, Self::browse_folder);
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(format!("Homeport {} ({})", updater::VERSION, updater::GIT));
-                            if ui.button("Check for updates").clicked() {
-                                self.check_for_updates();
-                            }
-                            let status = match &self.update_state {
-                                UpdateState::Off if self.update_feed.trim().is_empty() => "No update feed is set.".to_owned(),
-                                UpdateState::Off => String::new(),
-                                UpdateState::Checking => "Checking...".to_owned(),
-                                UpdateState::UpToDate => "Up to date.".to_owned(),
-                                UpdateState::Failed(e) => format!("Update check failed: {e}"),
-                                _ => String::new(),
-                            };
-                            ui.label(egui::RichText::new(status).color(brand::MUTED));
-                        });
-                        Self::path_row(ui, "Update feed (https address of Homeport's release feed)", &mut self.update_feed, |_| {});
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Single steps:");
-                            if ui.button("Inspect archive").clicked() {
-                                self.start(Action::Info);
-                            }
-                            if ui.button("Extract").clicked() {
-                                self.start(Action::Extract);
-                            }
-                            if ui.button("Convert").clicked() {
-                                self.start(Action::Recompile);
-                            }
-                            if ui.button("Build").clicked() {
-                                self.start(Action::Build);
-                            }
-                        });
-                    });
-                });
-
-                if self.running {
-                    ui.add_space(10.0);
-                    egui::Frame::new()
-                        .fill(brand::CARD)
-                        .corner_radius(egui::CornerRadius::same(10))
-                        .inner_margin(egui::Margin::same(14))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            self.progress_ui(ui);
-                        });
                 }
+                Self::note(ui, &self.save_note);
+                for (label, f) in self.found_saves.clone() {
+                    let chosen = self.save_source == f.display().to_string();
+                    if ui.selectable_label(chosen, label).clicked() {
+                        self.save_source = f.display().to_string();
+                    }
+                }
+                Self::path_row(ui, "Save folder (the game's save files, as JKSV or Checkpoint exports them)", &mut self.save_source, Self::browse_folder);
+                ui.add_space(4.0);
+                if ui.button("Import this save").clicked() {
+                    self.save_note = match import_save(&self.output, Path::new(self.save_source.trim())) {
+                        Ok(msg) => msg,
+                        Err(e) => e,
+                    };
+                }
+            });
 
-                ui.add_space(10.0);
-                egui::CollapsingHeader::new(egui::RichText::new("Show log").color(brand::MUTED)).default_open(false).show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt("log").max_height(260.0).stick_to_bottom(true).show(ui, |ui| {
-                        // Read-only (selectable for copying), cheap to draw.
-                        let resp = ui.add(egui::TextEdit::multiline(&mut self.log.as_str()).code_editor().desired_width(f32::INFINITY).desired_rows(12));
-                        read_only_menu(&resp, &self.log);
+            let output = PathBuf::from(self.output.trim());
+            let prepared = games::is_prepared(&output);
+            let deck = steam_deck();
+            let hint = if prepared {
+                    "Ready to play. Prepare again after choosing a different game or changing updates or DLC."
+            } else if deck {
+                "First press Prepare game: it converts the game for this Deck (once). On the Deck itself a big game takes hours: plugged in, overnight, or let your PC do the compiling. Then Play."
+            } else {
+                "First press Prepare game: it converts the game for your PC (once; 10 to 30 minutes). Then Play."
+            };
+            // Linux (a Steam Deck): a linked PC can do the compiling.
+            let helpers: Vec<(String, String)> = if cfg!(windows) {
+                Vec::new()
+            } else {
+                net::peers().into_iter().map(|p| (p.id, p.name)).collect()
+            };
+            let mut compile_on = self.compile_on.clone();
+            let mut open_link = false;
+            let running = self.running;
+            let steam_found = self.steam_found;
+            let blockers = self.prepare_blockers();
+            let mut clicked = None;
+            Self::step_card(ui, 5, "Prepare, then play", hint, |ui| {
+                if !cfg!(windows) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Compile on:");
+                        let here = if deck { "This Deck" } else { "This computer" };
+                        let known = helpers.iter().any(|(id, _)| *id == compile_on);
+                        if ui
+                            .add_enabled(!running, egui::RadioButton::new(!known, here))
+                            .on_hover_text("Everything happens here. On a Steam Deck a big game takes hours: keep it plugged in and awake (overnight is best).")
+                            .clicked()
+                        {
+                            compile_on.clear();
+                        }
+                        for (id, name) in &helpers {
+                            if ui
+                                .add_enabled(!running, egui::RadioButton::new(compile_on == *id, format!("My PC ({name})")))
+                                .on_hover_text("This machine converts the game and sends its code to that PC, which compiles it many times faster and sends it back. Homeport (or its save sync helper) must be running there, on the same network, with LLVM installed.")
+                                .clicked()
+                            {
+                                compile_on = id.clone();
+                            }
+                        }
+                        if helpers.is_empty()
+                            && ui
+                                .small_button("Use my PC…")
+                                .on_hover_text("Have a PC with Homeport? Link it once and it can compile games for this machine many times faster.")
+                                .clicked()
+                        {
+                            open_link = true;
+                        }
                     });
+                    ui.add_space(6.0);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                    let prepare = if prepared { "Prepare again" } else { "Prepare game" };
+                    if ui
+                        .add_enabled(blockers.is_empty(), Self::big(prepare, brand::TEAL))
+                        .on_hover_text("Extract, convert and build (the first time takes a while)")
+                        .on_disabled_hover_text(blockers.join("\n"))
+                        .clicked()
+                    {
+                        clicked = Some(0);
+                    }
+                    if ui.add_enabled(prepared, Self::big("▶  Play", brand::SAND)).on_disabled_hover_text("Prepare the game first").clicked() {
+                        clicked = Some(1);
+                    }
+                    if steam_found
+                        && ui
+                            .add_enabled(prepared, Self::big("Add to Steam", brand::STEAM))
+                            .on_hover_text("Adds the game to your Steam library as a non-Steam game, to play from Big Picture or a Steam Deck's Game Mode")
+                            .on_disabled_hover_text("Prepare the game first")
+                            .clicked()
+                    {
+                        clicked = Some(2);
+                    }
+                    if ui
+                        .add_enabled(prepared, Self::big("Desktop shortcut", brand::MUTED))
+                        .on_hover_text("A shortcut on your desktop that starts the game")
+                        .on_disabled_hover_text("Prepare the game first")
+                        .clicked()
+                    {
+                        clicked = Some(3);
+                    }
                 });
+                if !blockers.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(format!("Before you can prepare the game:\n{}", blockers.join("\n"))).color(brand::WARN));
+                }
+            });
+            self.compile_on = compile_on;
+            if open_link {
+                self.link_open = true;
+            }
+            match clicked {
+                Some(0) => self.start(Action::Prepare),
+                Some(1) => self.play(output.clone()),
+                Some(2) => self.add_to_steam(&output),
+                Some(3) => self.desktop_shortcut(&output),
+                _ => {}
+            }
+
+            egui::CollapsingHeader::new(egui::RichText::new("Troubleshooting tools").color(brand::MUTED)).show(ui, |ui| {
+                Self::path_row(ui, "Optional title keys (title.keys)", &mut self.title_keys, |value| {
+                    Self::browse_file(value, "title.keys", &["keys"])
                 });
+                ui.add_space(6.0);
+                Self::path_row(ui, "Console fonts folder (.bfttf files), if you have them already", &mut self.shared_fonts, Self::browse_folder);
+                ui.add_space(6.0);
+                Self::path_row(ui, "Console firmware folder, for the fonts (found by itself in Ryujinx and yuzu-family emulators)", &mut self.firmware, Self::browse_folder);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(format!("Homeport {} ({})", updater::VERSION, updater::GIT));
+                    if ui.button("Check for updates").clicked() {
+                        self.check_for_updates();
+                    }
+                    let status = match &self.update_state {
+                        UpdateState::Off if self.update_feed.trim().is_empty() => "No update feed is set.".to_owned(),
+                        UpdateState::Off => String::new(),
+                        UpdateState::Checking => "Checking...".to_owned(),
+                        UpdateState::UpToDate => "Up to date.".to_owned(),
+                        UpdateState::Failed(e) => format!("Update check failed: {e}"),
+                        _ => String::new(),
+                    };
+                    ui.label(egui::RichText::new(status).color(brand::MUTED));
                 });
+                Self::path_row(ui, "Update feed (https address of Homeport's release feed)", &mut self.update_feed, |_| {});
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Single steps:");
+                    if ui.button("Inspect archive").clicked() {
+                        self.start(Action::Info);
+                    }
+                    if ui.button("Extract").clicked() {
+                        self.start(Action::Extract);
+                    }
+                    if ui.button("Convert").clicked() {
+                        self.start(Action::Recompile);
+                    }
+                    if ui.button("Build").clicked() {
+                        self.start(Action::Build);
+                    }
+                });
+            });
+        });
+
+        if self.running {
+            ui.add_space(10.0);
+            egui::Frame::new()
+                .fill(brand::CARD)
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.progress_ui(ui);
+                });
+        }
+
+        ui.add_space(10.0);
+        egui::CollapsingHeader::new(egui::RichText::new("Show log").color(brand::MUTED)).default_open(false).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("log").max_height(260.0).stick_to_bottom(true).show(ui, |ui| {
+                // Read-only (selectable for copying), cheap to draw.
+                let resp = ui.add(egui::TextEdit::multiline(&mut self.log.as_str()).code_editor().desired_width(f32::INFINITY).desired_rows(12));
+                read_only_menu(&resp, &self.log);
             });
         });
     }
@@ -3715,19 +3354,6 @@ fn read_only_menu(resp: &egui::Response, text: &str) {
             ui.close();
         }
     });
-}
-
-/// Homeport's look on top of egui's dark theme.
-fn homeport_visuals() -> egui::Visuals {
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = brand::PANEL;
-    v.window_fill = brand::PANEL;
-    v.extreme_bg_color = brand::NAVY;
-    v.selection.bg_fill = brand::TEAL.gamma_multiply(0.6);
-    v.hyperlink_color = brand::TEAL;
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, brand::TEAL);
-    v.widgets.active.bg_fill = brand::TEAL.gamma_multiply(0.7);
-    v
 }
 
 /// The window icon: Homeport's anchor (icon.rs; the .exe has it too).
@@ -4260,6 +3886,12 @@ fn steam_deck() -> bool {
     cfg!(target_os = "linux") && read("board_vendor") == "Valve" && matches!(read("product_name").as_str(), "Jupiter" | "Galileo")
 }
 
+/// Steam's Game Mode (gamescope shows one program at a time, full screen).
+fn game_mode() -> bool {
+    let is = |k: &str, v: &str| std::env::var(k).is_ok_and(|x| x == v);
+    cfg!(target_os = "linux") && (is("SteamGamepadUI", "1") || is("XDG_CURRENT_DESKTOP", "gamescope"))
+}
+
 /// Where games get their folders by default: "games" beside Homeport.
 fn default_games_root() -> PathBuf {
     std::env::current_exe()
@@ -4424,6 +4056,8 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    // `swrc-gui --full-screen`: opens for a controller (couch.rs).
+    let full = args.iter().any(|a| a == "--full-screen");
     // Profiles: made from the players of earlier versions the first time.
     let profiles = swrc_profiles::Store::load_default();
     let options = eframe::NativeOptions {
@@ -4442,10 +4076,18 @@ fn main() -> eframe::Result {
         "Homeport",
         options,
         Box::new(move |context| {
-            context.egui_ctx.set_visuals(homeport_visuals());
+            look::install(&context.egui_ctx);
             let mut app = SwrcApp::default();
             app.load_settings();
             app.profiles = profiles;
+            // Full screen: asked for, as it was left, or in Steam's Game
+            // Mode, where a window has no place.
+            if full || app.full || game_mode() {
+                let chosen = app.full;
+                app.full_screen(&context.egui_ctx, true);
+                // Game Mode is not a choice: the desktop opens as it was left.
+                app.full = chosen || (full && !game_mode());
+            }
             // First run: where games go, as Steam asks.
             if !app.library_chosen {
                 app.open_library_pick(PickFor::Library);
@@ -4502,6 +4144,7 @@ mod tests {
         }
         assert!(games::is_prepared(&root.join("Violet game")));
         let ctx = egui::Context::default();
+        look::install(&ctx);
         let mut time = 0.0;
         let mut frame = |app: &mut SwrcApp, events: Vec<egui::Event>| {
             time += 0.1;
@@ -4528,11 +4171,11 @@ mod tests {
         frame(&mut app, vec![press(at, egui::PointerButton::Secondary, false)]);
         frame(&mut app, vec![]);
         let menu = frame(&mut app, vec![]);
-        for t in ["Play Scarlet game (version 1.0)", "Play Violet game (version 1.0)", "Scarlet game", "Violet game"] {
+        for t in ["Play Pokémon Scarlet (version 1.0)", "Play Pokémon Violet (version 1.0)", "Pokémon Scarlet", "Pokémon Violet"] {
             assert!(find(&menu, t).is_some(), "{t} not in {menu:?}");
         }
         // One game's own menu.
-        let at = find(&menu, "Violet game").unwrap();
+        let at = find(&menu, "Pokémon Violet").unwrap();
         frame(&mut app, vec![egui::Event::PointerMoved(at)]);
         frame(&mut app, vec![press(at, egui::PointerButton::Primary, true)]);
         frame(&mut app, vec![press(at, egui::PointerButton::Primary, false)]);
@@ -4544,6 +4187,129 @@ mod tests {
         frame(&mut app, vec![press(at, egui::PointerButton::Primary, false)]);
         assert_eq!(app.properties, Some(root.join("Violet game")));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Run by hand, with APPDATA on a test folder: pictures of every screen
+    /// (HOMEPORT_PICTURES=folder), and how often each wants drawing at rest.
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn pictures_of_every_screen() {
+        use couch::{Do, Screen};
+        use pad::{Kind, Nav};
+        let out = PathBuf::from(std::env::var_os("HOMEPORT_PICTURES").expect("HOMEPORT_PICTURES=folder"));
+        let only = std::env::var("HOMEPORT_ONLY").unwrap_or_default();
+        for (w, h) in [(1280u32, 800u32), (1920, 1080)] {
+            let mut stage = pictures::Stage::new((w, h), 1.0);
+            look::install(&stage.ctx);
+            let mut app = SwrcApp::default();
+            app.load_settings();
+            let fresh = |app: &mut SwrcApp| {
+                app.page = Page::Game;
+                app.couch.menus.clear();
+                app.couch.screen = Screen::Home;
+                (app.picker, app.properties, app.guide) = (None, None, None);
+                (app.link_open, app.online_open, app.profiles_open) = (false, false, false);
+            };
+            let shot = |stage: &mut pictures::Stage, app: &mut SwrcApp, name: &str| {
+                for _ in 0..200 {
+                    let keys = std::mem::take(&mut app.couch.keys);
+                    stage.frame(keys, false, &mut |ctx| app.frame(ctx));
+                }
+                // At rest: only the list's own look at the disk, once a second.
+                let mut soon = 0;
+                let mut why = std::collections::BTreeSet::new();
+                for _ in 0..60 {
+                    if stage.frame(vec![], false, &mut |ctx| app.frame(ctx)).0.is_zero() {
+                        soon += 1;
+                        why.extend(stage.ctx.repaint_causes().iter().map(|c| c.to_string()));
+                    }
+                }
+                println!("{name} {w}x{h}: {soon} of 60 frames at rest asked for another {why:?}");
+                if name.contains(&only) {
+                    let p = stage.frame(vec![], true, &mut |ctx| app.frame(ctx)).1.unwrap();
+                    p.save(out.join(format!("{name}_{w}x{h}.png"))).unwrap();
+                }
+            };
+            let ctx = stage.ctx.clone();
+            let find = |app: &SwrcApp, n: &str| app.games.iter().map(PathBuf::from).find(|g| g.ends_with(n)).unwrap();
+            app.shown = Some(find(&app, "Animal Crossing New Horizons 3.0.3"));
+            shot(&mut stage, &mut app, "window_game");
+            app.shown = Some(find(&app, "Pokemon Violet"));
+            app.say("Added to Steam. Restart Steam to see it.");
+            app.said.as_mut().unwrap().1 = Instant::now() + Duration::from_secs(20);
+            shot(&mut stage, &mut app, "window_pair");
+            app.said = None;
+            app.carry_out(&ctx, Do::AddGame);
+            shot(&mut stage, &mut app, "window_set_up");
+            fresh(&mut app);
+            app.manage_saves(find(&app, "Animal Crossing New Horizons 3.0.3"));
+            shot(&mut stage, &mut app, "window_saves");
+            fresh(&mut app);
+            app.full_screen(&ctx, true);
+            app.couch.kind = Some(Kind::Xbox);
+            app.shown = None;
+            shot(&mut stage, &mut app, "full_home");
+            let press = |stage: &mut pictures::Stage, app: &mut SwrcApp, keys: &[egui::Key]| {
+                for key in keys {
+                    let e = |pressed| egui::Event::Key { key: *key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+                    let mut events = std::mem::take(&mut app.couch.keys);
+                    events.extend([e(true), e(false)]);
+                    stage.frame(events, false, &mut |ctx| app.frame(ctx));
+                }
+                app.couch.kind = Some(Kind::PlayStation);
+            };
+            use egui::Key as K;
+            press(&mut stage, &mut app, &[K::ArrowLeft; 20]);
+            for i in 0..14 {
+                if i == 2 || i == 5 {
+                    press(&mut stage, &mut app, &[K::ArrowDown]);
+                }
+                shot(&mut stage, &mut app, &format!("full_home_{i:02}"));
+                press(&mut stage, &mut app, &[K::ArrowUp, K::ArrowRight]);
+            }
+            shot(&mut stage, &mut app, "full_add");
+            press(&mut stage, &mut app, &[K::ArrowLeft; 20]);
+            app.couch.kind = Some(Kind::Nintendo);
+            press(&mut stage, &mut app, &[K::Y, K::ArrowDown]);
+            shot(&mut stage, &mut app, "full_more");
+            press(&mut stage, &mut app, &[K::Escape, K::F1]);
+            shot(&mut stage, &mut app, "full_menu");
+            fresh(&mut app);
+            app.carry_out(&ctx, Do::Saves(find(&app, "Animal Crossing New Horizons 3.0.3")));
+            shot(&mut stage, &mut app, "full_saves");
+            fresh(&mut app);
+            app.carry_out(&ctx, Do::AddGame);
+            for _ in 0..3 {
+                app.press_in_dialog(&ctx, Nav::Next, false);
+                let keys = std::mem::take(&mut app.couch.keys);
+                stage.frame(keys, false, &mut |ctx| app.frame(ctx));
+            }
+            shot(&mut stage, &mut app, "full_set_up");
+            fresh(&mut app);
+            app.manage_saves(find(&app, "Animal Crossing New Horizons 3.0.3"));
+            for _ in 0..3 {
+                app.press_in_dialog(&ctx, Nav::Next, true);
+                let keys = std::mem::take(&mut app.couch.keys);
+                stage.frame(keys, false, &mut |ctx| app.frame(ctx));
+            }
+            shot(&mut stage, &mut app, "full_dialog");
+            fresh(&mut app);
+            app.profiles_open = true;
+            shot(&mut stage, &mut app, "full_profiles");
+            fresh(&mut app);
+            app.open_online();
+            shot(&mut stage, &mut app, "full_online");
+            fresh(&mut app);
+            (app.running, app.action) = (true, Some(Action::Prepare));
+            app.step = (1, 4, "Recompile".into());
+            app.phase = Some(PhaseState::new("compile".into(), 43, 100));
+            shot(&mut stage, &mut app, "full_preparing");
+            app.action = Some(Action::Play);
+            app.play_target = find(&app, "Mario Tennis Aces");
+            shot(&mut stage, &mut app, "full_playing");
+            (app.running, app.action) = (false, None);
+        }
     }
 
     /// Run by hand: what Find automatically sees on this machine.

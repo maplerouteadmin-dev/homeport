@@ -1,7 +1,7 @@
 # Kirby and the Forgotten Land: the game profile (docs/process.md).
 # Not read by the tools yet (see the roadmap). Status as of 15 December 2026:
 # boots and plays the opening, the first stage and into the second, on the PC
-# and the Steam Deck (30 fps, handheld and docked); not in SUPPORTED.
+# and the Steam Deck (30 fps, handheld and docked).
 
 title_id = "01004D300C5AE000"
 name = "Kirby and the Forgotten Land"

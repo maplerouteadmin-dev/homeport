@@ -13,6 +13,13 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("01006bb00c6f0000", "The Legend of Zelda: Link's Awakening"),
     ("0100000000010000", "Super Mario Odyssey"),
     ("01006a800016e000", "Super Smash Bros. Ultimate"),
+    ("0100abf008968000", "Pokémon Sword"),
+    ("0100a3d008c5c000", "Pokémon Scarlet"),
+    ("01008f6008c5e000", "Pokémon Violet"),
+    ("01004d300c5ae000", "Kirby and the Forgotten Land"),
+    ("010028600ebda000", "Super Mario 3D World + Bowser's Fury"),
+    ("01008cf01baac000", "The Legend of Zelda: Echoes of Wisdom"),
+    ("0100bde00862a000", "Mario Tennis Aces"),
 ];
 
 /// Games sold as two versions: they share one block in the list (title ids,
@@ -21,6 +28,13 @@ pub const PAIRS: &[([&str; 2], &str)] = &[
     (["0100abf008968000", "01008db008c2c000"], "Pokémon Sword / Shield"),
     (["0100a3d008c5c000", "01008f6008c5e000"], "Pokémon Scarlet / Violet"),
 ];
+
+/// Whether `title_id` shares its place in the list with a game before it in
+/// SUPPORTED (the second of a pair), so the list names the pair once.
+pub fn pair_listed_before(title_id: &str) -> bool {
+    let Some((ids, _)) = pair_of(title_id) else { return false };
+    SUPPORTED.iter().take_while(|(t, _)| *t != title_id).any(|(t, _)| ids.contains(t))
+}
 
 /// The pair `title_id` belongs to.
 pub fn pair_of(title_id: &str) -> Option<&'static ([&'static str; 2], &'static str)> {
@@ -33,10 +47,11 @@ pub const LOADS_NROS: &[u64] = &[0x01006a800016e000];
 
 /// What has been tested for a game beyond its base game: the update (its
 /// version number and the version players see) and DLC played with it.
-/// The base game on its own is always a tested setup; so is the update with
-/// every DLC listed here, together.
+/// The update with every DLC listed here, together, is a tested setup; so is
+/// the base game on its own where `base` says so.
 pub struct Tested {
     pub title_id: u64,
+    pub base: bool,
     pub update: Option<(u32, &'static str)>,
     pub dlc: &'static [(u64, &'static str)],
 }
@@ -44,11 +59,13 @@ pub struct Tested {
 pub const TESTED: &[Tested] = &[
     Tested {
         title_id: 0x01008db008c2c000,
+        base: true,
         update: Some((458752, "1.3.2")),
         dlc: &[(0x01008db008c2d001, "The Isle of Armor"), (0x01008db008c2d002, "The Crown Tundra")],
     },
     Tested {
         title_id: 0x01006f8002326000,
+        base: true,
         update: Some((2228224, "3.0.3")),
         dlc: &[
             (0x01006f80023273e8, "Happy Home Paradise"),
@@ -58,17 +75,62 @@ pub const TESTED: &[Tested] = &[
     },
     Tested {
         title_id: 0x01006bb00c6f0000,
+        base: true,
         update: Some((131072, "1.1.0")),
         dlc: &[],
     },
     Tested {
         title_id: 0x0100000000010000,
+        base: true,
         update: Some((262144, "1.3.0")),
         dlc: &[],
     },
     Tested {
         title_id: 0x01006a800016e000,
+        base: true,
         update: Some((2031616, "13.0.5")),
+        dlc: &[],
+    },
+    Tested {
+        title_id: 0x0100abf008968000,
+        base: false,
+        update: Some((458752, "1.3.2")),
+        dlc: &[(0x0100abf008969001, "The Isle of Armor"), (0x0100abf008969002, "The Crown Tundra")],
+    },
+    Tested {
+        title_id: 0x0100a3d008c5c000,
+        base: false,
+        update: Some((786432, "4.0.0")),
+        dlc: &[],
+    },
+    Tested {
+        title_id: 0x01008f6008c5e000,
+        base: false,
+        update: Some((786432, "4.0.0")),
+        dlc: &[],
+    },
+    Tested {
+        title_id: 0x01004d300c5ae000,
+        base: true,
+        update: None,
+        dlc: &[],
+    },
+    Tested {
+        title_id: 0x010028600ebda000,
+        base: false,
+        update: Some((262144, "1.2.2")),
+        dlc: &[],
+    },
+    Tested {
+        title_id: 0x01008cf01baac000,
+        base: false,
+        update: Some((196608, "1.1.0")),
+        dlc: &[],
+    },
+    Tested {
+        title_id: 0x0100bde00862a000,
+        base: false,
+        update: Some((786432, "3.1.0")),
         dlc: &[],
     },
 ];
@@ -90,6 +152,9 @@ pub fn tested_note(game: u64, update: Option<Option<u32>>, dlc: &[u64]) -> Optio
         }
     };
     if update.is_none() && dlc.is_empty() {
+        if !t.base {
+            return Some((format!("Tested with {}; the base game on its own hasn't been. Add those files with Add….", full(t)), false));
+        }
         return Some(if t.update.is_none() && t.dlc.is_empty() {
             ("Tested: the base game on its own. Its updates and DLC haven't been tested yet.".into(), true)
         } else {
@@ -994,6 +1059,15 @@ mod tests {
         assert!(tested_note(shield, Some(Some(65536)), &[d1, d2]).unwrap().0.contains("yours is older"));
         assert!(!tested_note(0x01006f8002326000, Some(None), &[]).unwrap().1);
         assert!(tested_note(0x0100000000000001, None, &[]).is_none());
+        let listed: Vec<_> = SUPPORTED.iter().filter(|(t, _)| !pair_listed_before(t)).map(|(t, n)| pair_of(t).map_or(*n, |(_, p)| *p)).collect();
+        for pair in ["Pokémon Sword / Shield", "Pokémon Scarlet / Violet"] {
+            assert_eq!(listed.iter().filter(|n| **n == pair).count(), 1, "{listed:?}");
+        }
+        let violet = 0x01008f6008c5e000;
+        let (text, ok) = tested_note(violet, None, &[]).unwrap();
+        assert!(!ok && text.contains("update 4.0.0"), "{text}");
+        assert!(tested_note(violet, Some(Some(786432)), &[]).unwrap().1);
+        assert!(tested_note(0x01004d300c5ae000, None, &[]).unwrap().1);
         assert_eq!(file_name_for("A: B/C?"), "A B C");
         assert_eq!(file_name_for("  "), "Game");
     }

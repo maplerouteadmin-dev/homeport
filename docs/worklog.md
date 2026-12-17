@@ -701,7 +701,7 @@ as its own NSP), started 4 December 2026, following docs/process.md.
   2 SIMD scalar gaps, 892 unallocated/reserved encodings (data in text),
   17,797 unresolved `br`, 3 suspect jump tables (0x9e42c80, 0x9fd3920,
   0xadf7da8). Recomp 69 s; 587 C files, 2.6 GB.
-- Build: `cargo build` of the recompiled module on A:\builds\swrc-la (the
+- Build: `cargo build` of the recompiled module in its own folder (the
   main target was held by the Animal Crossing soak). First boot, headless:
   30 fps from frame 1, 22 draws a frame, no unimplemented calls; the
   opening movie's audio played but the picture stayed black, and after
@@ -1502,7 +1502,7 @@ them until a match needs a fighter.
 
 A Solo Battle against a level 3 CPU plays. Seen: the countdown, the
 stage, both fighters, damage, a lost stock, the music track name, 60 fps.
-Headless runs use a press script from boot (A:/tmp/ssbu/run.sh). What it
+Headless runs use a press script from boot. What it
 took after the fighter select screen:
 
 1. **The late modules' code in a DLL of its own** (game_late, from the
@@ -2262,3 +2262,44 @@ WGPU_BACKEND picks another): no flashes in 18 s.
 Sword and Shield, and Scarlet and Violet, share a block in the list
 (games::PAIRS). The list read every game's folder on each redraw; now
 once a second.
+
+# Mario Tennis Aces (0100BDE00862A000)
+
+- 3.1.0: 75,721 functions, 5.5 million instructions. The first build was 756 MB
+  of C: container functions end in a throw that never returns, right before the
+  next function, and each was lifted with everything after it. A call followed
+  by a known function start ends the function now (end_at_starts, per title):
+  469 MB, and no file left unoptimised on the Deck.
+- The movies need the SDK 4 decoder's methods one by one (movie.rs, METHODS).
+- Courts and map were black: the finished picture is sRGB, the next pass reads
+  the same memory as plain RGBA8 (format aliases).
+- A grid pattern over the map: the shadow map is rendered as a 2D texture and
+  sampled as an array of one layer, which made a second, blank image. Both are
+  one surface now, in every title.
+- Old strips at the right and bottom of a match: dynamic resolution. The last
+  pass binds a full size depth buffer over the memory of the smaller scene
+  depth it samples, and lost it to that texture (restore_depth).
+- The map draws one tessellated effect. Its mode is kept as OpenGL enums (read
+  as isolines before), and its pipeline has to wait for both tessellation
+  stages: made with one while the other was still being translated, it crashed
+  the NVIDIA driver about once in eight first visits.
+- Played: the opening, the map, the first ruins' lessons, Free Play matches on
+  hard, clay and grass; a save reloaded; handheld with an empty shader cache.
+  On the Deck a handheld match holds 60 with short dips as shaders are made.
+
+# Mario Golf: Super Rush (0100C9C00E25C000)
+
+- 4.0.0, Mario Tennis Aces' engine. The game's own code is an NRO inside its
+  data archive: run once with SWRC_SAVE_NRO, then recompile with the `nro`
+  folder beside the ExeFS. 87,392 functions, 594 MB of C.
+- The ground is tessellated: the stages had to be named right, their outputs
+  written as memory and the modes read from OpenGL enums (tools/xlate,
+  shader.rs).
+- Everything followed a stale uniform: the game moves its uniform buffers
+  around a ring by writing the offset at +0x18 of the NVN buffer itself. The
+  address is worked out from it now, in every title.
+- The computer's players hit 80 yards and gave up: every place was out of
+  bounds. The game draws a map of a hole's surfaces into a linear image and
+  reads it on the CPU; such targets (small ones) are written back now.
+- The minimap was empty: 16 bytes of a 32-byte block are bound, the rest is
+  read all the same (set_storage_past_size).

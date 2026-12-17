@@ -1,0 +1,1299 @@
+//! Full screen: Homeport for a sofa or a handheld, with a controller. A
+//! shelf of big pictures, what can be done with the chosen one, and menus.
+//! Laid out on a screen 800 points high whatever its real size (a Steam
+//! Deck's own), so a television shows the same thing, larger.
+
+use eframe::egui::{self, Align2, Color32, Pos2, Rect, Vec2, pos2, vec2};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use crate::look::{self, Art, Pill, Spring, bold, mix, plain};
+use crate::pad::{Kind, Nav, Pads};
+use crate::{Action, SwrcApp, ago_text, brand, duration_text, games, net, profile_pic, steam_deck};
+
+/// Something chosen from a menu (or the window's right-click menu).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Do {
+    Play(PathBuf),
+    PlaySave(PathBuf, String),
+    Saves(PathBuf),
+    /// The window that renames saves and syncs them.
+    ManageSaves(PathBuf),
+    NewSave(PathBuf),
+    CopySave(PathBuf, String),
+    AskRemoveSave(PathBuf, String, String),
+    RemoveSave(PathBuf, String),
+    SetUp(PathBuf),
+    AddGame,
+    Steam(PathBuf),
+    Shortcut(PathBuf),
+    OpenFolder(PathBuf),
+    Properties(PathBuf),
+    Report(PathBuf),
+    AskDeleteBuild(PathBuf),
+    Profiles,
+    Online,
+    Link,
+    SyncNow,
+    CheckUpdates,
+    InstallUpdate,
+    ForgetProblem,
+    Leave,
+    Quit,
+    /// The More button: the chosen game's menu.
+    More,
+    /// Closes the menu.
+    Back,
+}
+
+#[derive(Clone)]
+pub struct MenuItem {
+    pub label: String,
+    pub hint: String,
+    pub on: bool,
+    pub what: Do,
+}
+
+impl MenuItem {
+    pub fn new(label: impl Into<String>, what: Do) -> MenuItem {
+        MenuItem { label: label.into(), hint: String::new(), on: true, what }
+    }
+
+    pub fn only_if(mut self, on: bool) -> MenuItem {
+        self.on = on;
+        self
+    }
+
+    pub fn hint(mut self, hint: impl Into<String>) -> MenuItem {
+        self.hint = hint.into();
+        self
+    }
+}
+
+/// A menu sliding in from the right.
+pub struct Menu {
+    pub title: String,
+    pub items: Vec<MenuItem>,
+    pub sel: usize,
+    slide: Spring,
+    bar: Spring,
+}
+
+impl Menu {
+    fn new(title: impl Into<String>, items: Vec<MenuItem>) -> Menu {
+        let mut slide = Spring::still(0.0);
+        slide.to = 1.0;
+        let sel = items.iter().position(|i| i.on).unwrap_or(0);
+        Menu { title: title.into(), items, sel, slide, bar: Spring::still(sel as f32) }
+    }
+
+    /// The next item that can be chosen, `step` further round.
+    fn go(&mut self, step: usize) {
+        let n = self.items.len();
+        let next = (1..=n).map(|k| (self.sel + k * step) % n).find(|i| self.items[*i].on);
+        self.sel = next.unwrap_or(self.sel);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Screen {
+    #[default]
+    Home,
+    Saves(PathBuf),
+    SetUp,
+}
+
+/// The background: the chosen game's, fading over the one before.
+pub struct Scene {
+    key: String,
+    now: Art,
+    old: Art,
+    fade: Spring,
+    swell: Spring,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Scene { key: String::new(), now: Art::plain(), old: Art::plain(), fade: Spring::still(1.0), swell: Spring::still(0.0) }
+    }
+}
+
+impl Scene {
+    /// Draws it behind everything in `rect`; true while it moves.
+    pub fn show(&mut self, p: &egui::Painter, rect: Rect, key: &str, art: &Art, dt: f32) -> bool {
+        if self.key != key {
+            // The first one is simply there.
+            self.fade = Spring::still(if self.key.is_empty() { 1.0 } else { 0.0 });
+            self.fade.to = 1.0;
+            self.key = key.to_owned();
+            self.old = std::mem::replace(&mut self.now, art.clone());
+            self.swell.to += 2.4;
+        }
+        let a = self.fade.step(dt, 12.0, 1.0);
+        let b = self.swell.step(dt, 3.4, 0.9);
+        if a {
+            look::harbour(p, rect, &self.old, 1.0, self.swell.at);
+        }
+        look::harbour(p, rect, &self.now, self.fade.at.clamp(0.0, 1.0), self.swell.at);
+        a || b
+    }
+}
+
+/// One tile of the shelf.
+#[derive(Clone)]
+pub struct Tile {
+    key: String,
+    name: String,
+    /// The game, or both of a pair (always in the same order).
+    entries: Vec<games::Entry>,
+    /// The one of them shown and played.
+    at: usize,
+    add: bool,
+}
+
+impl Tile {
+    fn entry(&self) -> Option<&games::Entry> {
+        self.entries.get(self.at)
+    }
+
+    fn ready(&self) -> bool {
+        self.entry().is_some_and(|e| e.ready)
+    }
+}
+
+impl Couch {
+    /// A game was just prepared: it is the one chosen on the shelf.
+    pub fn prepared(&mut self, folder: &std::path::Path) {
+        if let Some(id) = games::title_id(folder) {
+            self.key = games::pair_of(&id).map_or(id, |p| p.1.to_owned());
+        }
+        if self.screen == Screen::SetUp {
+            self.screen = Screen::Home;
+        }
+        self.order.clear();
+        self.grow.clear();
+    }
+}
+
+#[derive(Default)]
+pub struct Couch {
+    pub on: bool,
+    pub screen: Screen,
+    pub menus: Vec<Menu>,
+    /// The order the shelf is in: last played first, as it was when it
+    /// opened (tiles do not jump about while someone chooses).
+    order: Vec<String>,
+    key: String,
+    /// The pairs' chosen games.
+    side: HashMap<String, usize>,
+    /// On the buttons below the shelf, and which.
+    below: bool,
+    button: usize,
+    grow: Vec<Spring>,
+    scroll: Spring,
+    nudge: Spring,
+    scene: Scene,
+    save_at: usize,
+    save_scroll: Spring,
+    pads: Option<Pads>,
+    pub kind: Option<Kind>,
+    /// For the dialogs: key presses made of controller buttons.
+    pub keys: Vec<egui::Event>,
+    wheel: f32,
+    was_playing: bool,
+    /// The widget last scrolled to.
+    seen_focus: Option<egui::Id>,
+}
+
+const CLICK: egui::Sense = egui::Sense::CLICK;
+const WHITE: Color32 = Color32::WHITE;
+/// Saves side by side.
+const COLUMNS: usize = 3;
+
+/// Buttons whose signs are drawn (the fonts lack some of them).
+const DRAWN: [&str; 5] = ["✕", "○", "□", "△", "☰"];
+
+/// Words cut to fit `width`, with "…".
+pub fn fitted(p: &egui::Painter, s: &str, font: egui::FontId, c: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(s.to_owned(), font, c);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    p.layout_job(job)
+}
+
+fn cap_width(p: &egui::Painter, label: &str, h: f32) -> f32 {
+    if DRAWN.contains(&label) {
+        return h;
+    }
+    (p.layout_no_wrap(label.to_owned(), bold(h * 0.58), WHITE).size().x + h * 0.55).max(h)
+}
+
+/// A key or button drawn as a cap; `at` is the middle of its left side.
+fn cap(p: &egui::Painter, at: Pos2, label: &str, h: f32, c: Color32) {
+    let r = Rect::from_min_size(pos2(at.x, at.y - h / 2.0), vec2(cap_width(p, label, h), h));
+    p.rect_filled(r, h / 2.0, c);
+    let s = egui::Stroke::new(h * 0.095, brand::NAVY);
+    let (o, d) = (r.center(), h * 0.21);
+    match label {
+        "✕" => {
+            p.line_segment([o - vec2(d, d), o + vec2(d, d)], s);
+            p.line_segment([o + vec2(-d, d), o + vec2(d, -d)], s);
+        }
+        "○" => {
+            p.circle_stroke(o, d * 1.15, s);
+        }
+        "□" => {
+            p.rect_stroke(Rect::from_center_size(o, Vec2::splat(d * 2.0)), 0.5, s, egui::StrokeKind::Middle);
+        }
+        "△" => {
+            let top = o - vec2(0.0, d * 1.3);
+            p.add(egui::Shape::closed_line(vec![top, o + vec2(d * 1.2, d * 0.8), o + vec2(-d * 1.2, d * 0.8)], s));
+        }
+        "☰" => {
+            for y in [-1.0, 0.0, 1.0] {
+                p.line_segment([o + vec2(-d * 1.1, y * d), o + vec2(d * 1.1, y * d)], s);
+            }
+        }
+        _ => {
+            p.text(o, Align2::CENTER_CENTER, label, bold(h * 0.58), brand::NAVY);
+        }
+    }
+}
+
+/// A plus sign of two strokes.
+fn plus(p: &egui::Painter, at: Pos2, half: f32, s: egui::Stroke) {
+    p.line_segment([at - vec2(half, 0.0), at + vec2(half, 0.0)], s);
+    p.line_segment([at - vec2(0.0, half), at + vec2(0.0, half)], s);
+}
+
+impl SwrcApp {
+    /// Everything but Play, for one game (the right-click menu, the More
+    /// button and full screen's menu).
+    pub fn game_items(&self, e: &games::Entry) -> Vec<MenuItem> {
+        let f = &e.folder;
+        let mut v = vec![MenuItem::new("Saves…", Do::Saves(f.clone()))];
+        if self.steam_found {
+            v.push(MenuItem::new("Add to Steam", Do::Steam(f.clone())).only_if(e.ready));
+        }
+        v.push(MenuItem::new("Desktop shortcut", Do::Shortcut(f.clone())).only_if(e.ready));
+        let prepare = if e.ready { "Updates, DLC, prepare again" } else { "Set up and prepare" };
+        v.push(MenuItem::new(prepare, Do::SetUp(f.clone())).only_if(!self.running));
+        v.push(MenuItem::new("Open its folder", Do::OpenFolder(f.clone())));
+        v.push(MenuItem::new("Properties", Do::Properties(f.clone())));
+        v.push(MenuItem::new("Report a problem…", Do::Report(f.clone())));
+        v.push(
+            MenuItem::new("Delete build", Do::AskDeleteBuild(f.clone()))
+                .only_if(e.ready)
+                .hint("Frees the space the converted game takes; your saves stay"),
+        );
+        v
+    }
+
+    /// Every way to play a block: both of a pair, and older versions.
+    pub fn play_items(&self, entries: &[games::Entry]) -> Vec<MenuItem> {
+        let mut v = Vec::new();
+        for e in entries {
+            let what = if entries.len() > 1 { format!("Play {}", e.name) } else { "Play".to_string() };
+            let on = !self.running;
+            v.push(MenuItem::new(format!("{what} ({})", version_text(&e.version)), Do::Play(e.folder.clone())).only_if(on && e.ready));
+            for (o, version, ready) in &e.older {
+                v.push(MenuItem::new(format!("{what} {}", version_text(version)), Do::Play(o.clone())).only_if(on && *ready));
+            }
+        }
+        v
+    }
+
+    /// Does what was chosen, in the window or in full screen.
+    pub fn carry_out(&mut self, ctx: &egui::Context, what: Do) {
+        const BUSY: &str = "One thing at a time: Homeport is still busy.";
+        match what {
+            Do::Play(_) | Do::PlaySave(..) | Do::NewSave(_) if self.running => self.say(BUSY),
+            Do::Play(f) => self.play(f),
+            Do::PlaySave(f, id) => self.play_slot(f, id),
+            Do::NewSave(f) => {
+                let mut slots = games::Slots::load(&f);
+                let name = format!("Save {}", slots.slots.len() + 1);
+                let id = slots.add(&f, &name);
+                slots.store(&f);
+                self.play_slot(f, id);
+            }
+            Do::Saves(f) if self.couch.on => {
+                self.kick_sync();
+                self.couch.save_at = 0;
+                self.couch.save_scroll = Spring::still(0.0);
+                self.couch.screen = Screen::Saves(f);
+            }
+            Do::Saves(f) | Do::ManageSaves(f) => self.manage_saves(f),
+            Do::CopySave(f, id) => {
+                let mut slots = games::Slots::load(&f);
+                match slots.copy(&f, &id) {
+                    Ok(_) => {
+                        slots.store(&f);
+                        self.say("Copied. Try anything you like in the copy.");
+                    }
+                    Err(e) => self.say(e),
+                }
+            }
+            Do::AskRemoveSave(f, id, name) => self.couch.menus.push(Menu::new(
+                format!("Remove \"{name}\"?"),
+                vec![
+                    MenuItem::new("Keep it", Do::Back),
+                    MenuItem::new("Remove it", Do::RemoveSave(f, id)).hint("It goes to the save_backups folder, so it can be brought back."),
+                ],
+            )),
+            Do::RemoveSave(f, id) => {
+                let mut slots = games::Slots::load(&f);
+                match slots.remove(&f, &id) {
+                    Ok(()) => {
+                        slots.store(&f);
+                        self.say("Removed. A copy is in save_backups.");
+                    }
+                    Err(e) => self.say(e),
+                }
+            }
+            Do::SetUp(f) => {
+                self.select_game(&f);
+                self.guide = (!games::is_prepared(&f)).then(|| self.what_to_do(&f));
+                self.show_set_up();
+            }
+            Do::AddGame => {
+                self.guide = None;
+                self.start_fresh();
+                self.show_set_up();
+            }
+            Do::Steam(f) => {
+                self.add_to_steam(&f);
+                self.say(self.log.clone());
+            }
+            Do::Shortcut(f) => {
+                self.desktop_shortcut(&f);
+                self.say(self.log.clone());
+            }
+            Do::OpenFolder(f) => {
+                let _ = std::process::Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(f).spawn();
+            }
+            Do::Properties(f) => {
+                self.select_game(&f);
+                self.properties = Some(f);
+            }
+            Do::Report(f) => self.open_report(f),
+            Do::AskDeleteBuild(f) => self.confirm_delete = Some(f),
+            Do::Profiles => {
+                self.profiles = swrc_profiles::Store::load_default();
+                self.profiles_open = true;
+            }
+            Do::Online => self.open_online(),
+            Do::Link => self.link_open = true,
+            Do::SyncNow => {
+                self.sync_note.clear();
+                self.kick_sync();
+                self.say("Syncing your saves…");
+            }
+            Do::CheckUpdates => {
+                self.check_for_updates();
+                self.say("Looking for a new Homeport…");
+            }
+            Do::InstallUpdate => {
+                if let crate::UpdateState::Available(r) = &self.update_state {
+                    self.install_update(r.clone());
+                }
+            }
+            Do::ForgetProblem => self.problem = None,
+            Do::Leave => self.full_screen(ctx, false),
+            Do::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Do::More | Do::Back => {}
+        }
+    }
+
+    fn show_set_up(&mut self) {
+        self.page = crate::Page::SetUp;
+        if self.couch.on {
+            self.couch.screen = Screen::SetUp;
+        }
+    }
+
+    /// Into full screen, or back to the window.
+    pub fn full_screen(&mut self, ctx: &egui::Context, on: bool) {
+        if self.couch.on == on {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        self.full = on;
+        let (mut key, side) = (std::mem::take(&mut self.couch.key), std::mem::take(&mut self.couch.side));
+        if let Some(id) = self.shown.as_deref().filter(|_| on).and_then(games::title_id) {
+            key = games::pair_of(&id).map_or(id, |p| p.1.to_owned());
+        }
+        self.couch = Couch { on, key, side, ..Default::default() };
+        if on {
+            if !cfg!(test) {
+                self.couch.pads = Some(Pads::start(ctx));
+            }
+            if steam_deck() {
+                self.couch.kind = Some(Kind::Xbox);
+            }
+        } else {
+            ctx.set_zoom_factor(1.0);
+        }
+        ctx.all_styles_mut(|s| {
+            // Where the controller is has to show from across a room.
+            let ring = egui::Stroke::new(if on { 3.5_f32 } else { 2.0_f32 }, WHITE);
+            s.visuals.widgets.active.bg_stroke = ring;
+            s.visuals.selection.stroke = egui::Stroke::new(ring.width, brand::TEAL);
+        });
+        ctx.request_repaint();
+    }
+
+    fn dialog_open(&self) -> bool {
+        self.picker.is_some()
+            || self.link_open
+            || self.online_open
+            || self.profiles_open
+            || self.confirm_delete.is_some()
+            || self.properties.is_some()
+            || self.reporting.is_some()
+            || self.library_pick.is_some()
+    }
+
+    /// Back, in a dialog: the one on top closes.
+    fn close_dialog(&mut self) {
+        if let Some(p) = self.library_pick.take() {
+            // Asked once; Change… is there later.
+            self.library_chosen |= p.purpose == crate::PickFor::Library;
+        } else if self.confirm_delete.take().is_some() || self.reporting.take().is_some() || self.properties.take().is_some() {
+            // Closed.
+        } else if self.link_open {
+            net::stop_pairing();
+            self.link_code = None;
+            self.link_open = false;
+        } else if self.profiles_open {
+            self.profile_edit = None;
+            self.profiles_open = false;
+        } else if self.online_open {
+            self.online_open = false;
+        } else if self.renaming.take().is_none() && self.confirm_remove.take().is_none() {
+            self.picker = None;
+        }
+    }
+
+    /// The shelf's tiles, in order: the games here, the supported ones not
+    /// set up yet, and Add a game.
+    fn tiles(&mut self) -> Vec<Tile> {
+        let mut here: Vec<(u64, Tile)> = Vec::new();
+        for block in &self.blocks {
+            let first = &block[0];
+            let mut entries = block.clone();
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            let pair = first.title_id.as_deref().filter(|_| block.len() > 1).and_then(games::pair_of);
+            let key = pair.map(|p| p.1.to_owned()).or(first.title_id.clone()).unwrap_or_else(|| first.folder.display().to_string());
+            let side = self.couch.side.get(&key).copied().filter(|i| *i < entries.len());
+            let at = side.unwrap_or_else(|| entries.iter().position(|e| e.folder == first.folder).unwrap_or(0));
+            // The ready ones first, the last played before the others.
+            let played = block.iter().map(|e| e.last_played).max().unwrap_or(0);
+            let rank = if block.iter().any(|e| e.ready) { played + 1 } else { 0 };
+            here.push((rank, Tile { name: entries[at].name.clone(), key, entries, at, add: false }));
+        }
+        here.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+        let mut v: Vec<Tile> = here.into_iter().map(|t| t.1).collect();
+        if self.couch.order.is_empty() {
+            self.couch.order = v.iter().map(|t| t.key.clone()).collect();
+        }
+        let order = &self.couch.order;
+        v.sort_by_key(|t| order.iter().position(|k| *k == t.key).unwrap_or(usize::MAX));
+        for (tid, title) in games::SUPPORTED {
+            let pair = games::pair_of(tid);
+            if !games::pair_listed_before(tid) && !self.have.iter().any(|h| h == tid || pair.is_some_and(|(ids, _)| ids.contains(&h.as_str()))) {
+                let name = pair.map_or(*title, |p| p.1).to_owned();
+                v.push(Tile { key: (*tid).to_owned(), name, entries: Vec::new(), at: 0, add: false });
+            }
+        }
+        v.push(Tile { key: "add".into(), name: "Add a game".into(), entries: Vec::new(), at: 0, add: true });
+        v
+    }
+
+    fn tile_art(&mut self, ctx: &egui::Context, t: &Tile) -> Art {
+        t.entry().map_or_else(Art::plain, |e| self.arts.of(ctx, &e.folder))
+    }
+
+    /// The buttons under the shelf for a tile.
+    fn tile_buttons(&self, t: &Tile) -> Vec<(&'static str, bool, Do)> {
+        match t.entry() {
+            _ if t.add => vec![("Add a game", !self.running, Do::AddGame)],
+            Some(e) if e.ready => vec![
+                ("▶  Play", !self.running, Do::Play(e.folder.clone())),
+                ("Saves", true, Do::Saves(e.folder.clone())),
+                ("More", true, Do::More),
+            ],
+            Some(e) => vec![("Set it up", true, Do::SetUp(e.folder.clone())), ("More", true, Do::More)],
+            None => vec![("Set it up", !self.running, Do::AddGame)],
+        }
+    }
+
+    fn open_more(&mut self, t: &Tile) {
+        let Some(e) = t.entry() else { return };
+        let several = t.entries.len() > 1 || !e.older.is_empty();
+        let mut items = if several { self.play_items(&t.entries) } else { Vec::new() };
+        items.extend(self.game_items(e));
+        self.couch.menus.push(Menu::new(e.name.clone(), items));
+    }
+
+    fn open_main(&mut self) {
+        let mut v = Vec::new();
+        if self.problem.is_some() {
+            v.push(MenuItem::new("Report what went wrong…", Do::Report(self.play_target.clone())));
+            v.push(MenuItem::new("Never mind the problem", Do::ForgetProblem));
+        }
+        if let crate::UpdateState::Available(r) = &self.update_state {
+            v.push(MenuItem::new(format!("Update Homeport to {}", r.version), Do::InstallUpdate));
+        }
+        v.push(MenuItem::new("Add a game", Do::AddGame).only_if(!self.running));
+        v.push(MenuItem::new("Profiles", Do::Profiles).hint("Who plays: names, pictures and colours"));
+        v.push(MenuItem::new("Play online", Do::Online).hint("With friends, on Homeport's own server"));
+        if !net::peers().is_empty() {
+            v.push(MenuItem::new("Sync saves now", Do::SyncNow));
+        }
+        v.push(MenuItem::new("Link another computer", Do::Link).hint("Your saves follow you between a PC and a Steam Deck"));
+        v.push(MenuItem::new("Check for updates", Do::CheckUpdates));
+        v.push(MenuItem::new("Leave full screen", Do::Leave).hint("Back to the window (F11 on a keyboard)"));
+        v.push(MenuItem::new("Close Homeport", Do::Quit));
+        self.couch.menus.push(Menu::new("Homeport", v));
+    }
+
+    /// What was pressed since the last frame, from controllers and keys.
+    fn couch_presses(&mut self, ctx: &egui::Context, keys: bool) -> Vec<Nav> {
+        let mut v = Vec::new();
+        for (nav, kind) in self.couch.pads.as_ref().map(Pads::pressed).unwrap_or_default() {
+            v.push(nav);
+            self.couch.kind = Some(kind);
+        }
+        // While a game has the controller, it isn't for Homeport.
+        if !ctx.input(|i| i.focused) {
+            return Vec::new();
+        }
+        if keys {
+            use egui::Key as K;
+            let map = [
+                (K::ArrowLeft, Nav::Left),
+                (K::ArrowRight, Nav::Right),
+                (K::ArrowUp, Nav::Up),
+                (K::ArrowDown, Nav::Down),
+                (K::Enter, Nav::Ok),
+                (K::Space, Nav::Ok),
+                (K::Escape, Nav::Back),
+                (K::Backspace, Nav::Back),
+                (K::X, Nav::Saves),
+                (K::Y, Nav::More),
+                (K::Q, Nav::Prev),
+                (K::E, Nav::Next),
+                (K::F1, Nav::Menu),
+            ];
+            let n = v.len();
+            ctx.input_mut(|i| v.extend(map.iter().filter(|(k, _)| i.consume_key(egui::Modifiers::NONE, *k)).map(|m| m.1)));
+            if v.len() > n {
+                self.couch.kind = Some(Kind::Keyboard);
+            }
+        }
+        v
+    }
+
+    /// One frame of full screen.
+    pub fn couch_frame(&mut self, ctx: &egui::Context) {
+        let px = ctx.content_rect().size() * ctx.pixels_per_point();
+        let zoom = (px.x / 1280.0).min(px.y / 800.0).max(0.5) / ctx.native_pixels_per_point().unwrap_or(1.0);
+        if (ctx.zoom_factor() - zoom).abs() > 0.01 {
+            ctx.set_zoom_factor(zoom);
+            ctx.request_repaint();
+        }
+        self.refresh_blocks(ctx);
+        // The clock, and games that came or went.
+        ctx.request_repaint_after(std::time::Duration::from_secs(10));
+        let playing = self.running && self.action == Some(Action::Play);
+        if self.couch.was_playing && !playing {
+            // The game just played is the first on the shelf now.
+            self.couch.order.clear();
+            self.couch.grow.clear();
+            self.couch.screen = Screen::Home;
+            self.blocks_at = None;
+            self.refresh_blocks(ctx);
+        }
+        self.couch.was_playing = playing;
+        let tiles = self.tiles();
+        let mut sel = tiles.iter().position(|t| t.key == self.couch.key).unwrap_or(0);
+        let dialog = self.dialog_open();
+        let setting_up = self.couch.screen == Screen::SetUp && self.couch.menus.is_empty();
+        let presses = self.couch_presses(ctx, !dialog && !setting_up && !playing);
+        let mut chosen: Option<Do> = None;
+        for nav in presses.into_iter().filter(|_| !playing) {
+            let now = if dialog || setting_up {
+                self.press_in_dialog(ctx, nav, dialog);
+                None
+            } else if !self.couch.menus.is_empty() {
+                self.press_in_menu(nav)
+            } else if let Screen::Saves(f) = self.couch.screen.clone() {
+                self.press_in_saves(nav, f)
+            } else {
+                self.press_at_home(nav, &tiles, &mut sel)
+            };
+            chosen = chosen.or(now);
+        }
+        if (dialog || setting_up) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.press_in_dialog(ctx, Nav::Back, dialog);
+        }
+        let mut t = tiles[sel].clone();
+        // A press may have changed which of a pair is shown.
+        t.at = self.couch.side.get(&t.key).copied().filter(|i| *i < t.entries.len()).unwrap_or(t.at);
+        self.couch.key = t.key.clone();
+
+        egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| {
+            let rect = ui.max_rect();
+            let dt = ctx.input(|i| i.unstable_dt);
+            let (art, key) = if playing {
+                (self.arts.of(ctx, &self.play_target), self.play_target.display().to_string())
+            } else {
+                (self.tile_art(ctx, &t), t.entry().map_or(t.key.clone(), |e| e.folder.display().to_string()))
+            };
+            let mut moving = self.couch.scene.show(ui.painter(), rect, &key, &art, dt);
+            if playing {
+                self.couch_playing(ui, rect, &art);
+            } else {
+                let mut take = |(m, c): (bool, Option<Do>)| {
+                    moving |= m;
+                    chosen = chosen.take().or(c);
+                };
+                match self.couch.screen.clone() {
+                    Screen::Home => take(self.couch_home(ui, rect, &tiles, sel, &t, &art, dt)),
+                    Screen::Saves(f) => take(self.couch_saves(ui, rect, f, &art, dt)),
+                    Screen::SetUp => self.couch_set_up(ui, rect),
+                }
+                take(self.couch_menu(ui, rect, &art, dt));
+                take((false, self.couch_hints(ui, rect, &t, dialog)));
+            }
+            if moving {
+                ctx.request_repaint();
+            }
+        });
+        if let Some(what) = chosen {
+            match what {
+                Do::More => self.open_more(&t),
+                Do::Back => {
+                    self.couch.menus.pop();
+                }
+                what => {
+                    if !matches!(what, Do::AskRemoveSave(..)) {
+                        self.couch.menus.clear();
+                    }
+                    self.carry_out(ctx, what);
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    /// The controller in a dialog: moves are arrow keys, A is Enter.
+    pub fn press_in_dialog(&mut self, ctx: &egui::Context, nav: Nav, dialog: bool) {
+        use egui::Key as K;
+        let none = ctx.memory(|m| m.focused().is_none());
+        let key = match nav {
+            Nav::Up | Nav::Left | Nav::Down | Nav::Right | Nav::Ok if none => K::Tab,
+            Nav::Up => K::ArrowUp,
+            Nav::Down => K::ArrowDown,
+            Nav::Left => K::ArrowLeft,
+            Nav::Right => K::ArrowRight,
+            Nav::Ok => K::Enter,
+            // Every control in turn, where the arrows find no way.
+            Nav::Next | Nav::Prev => K::Tab,
+            Nav::Back => {
+                if dialog {
+                    self.close_dialog();
+                } else {
+                    self.couch.screen = Screen::Home;
+                }
+                if let Some(id) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(id));
+                }
+                ctx.request_repaint();
+                return;
+            }
+            Nav::Menu if !dialog => return self.open_main(),
+            _ => return,
+        };
+        let modifiers = if nav == Nav::Prev { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+        for pressed in [true, false] {
+            self.couch.keys.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+        }
+        ctx.request_repaint();
+    }
+
+    fn press_in_menu(&mut self, nav: Nav) -> Option<Do> {
+        let m = self.couch.menus.last_mut()?;
+        match nav {
+            Nav::Up => m.go(m.items.len() - 1),
+            Nav::Down => m.go(1),
+            Nav::Ok => return m.items.get(m.sel).filter(|i| i.on).map(|i| i.what.clone()),
+            Nav::Back | Nav::Menu => {
+                self.couch.menus.pop();
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn press_at_home(&mut self, nav: Nav, tiles: &[Tile], sel: &mut usize) -> Option<Do> {
+        let t = &tiles[*sel];
+        let buttons = self.tile_buttons(t);
+        let c = &mut self.couch;
+        match nav {
+            Nav::Left if c.below => c.button = c.button.saturating_sub(1),
+            Nav::Right if c.below => c.button = (c.button + 1).min(buttons.len() - 1),
+            Nav::Left if *sel > 0 => *sel -= 1,
+            Nav::Right if *sel + 1 < tiles.len() => *sel += 1,
+            // The end of the shelf gives a little.
+            Nav::Left => c.nudge.push(420.0),
+            Nav::Right => c.nudge.push(-420.0),
+            Nav::Down if c.below => {}
+            Nav::Down => (c.below, c.button) = (true, 0),
+            Nav::Up | Nav::Back => c.below = false,
+            Nav::Ok => return buttons.get(if c.below { c.button } else { 0 }).filter(|b| b.1).map(|b| b.2.clone()),
+            Nav::Saves => return t.entry().map(|e| Do::Saves(e.folder.clone())),
+            Nav::More => return t.entry().map(|_| Do::More),
+            Nav::Prev | Nav::Next if t.entries.len() > 1 => {
+                let n = t.entries.len();
+                let now = c.side.get(&t.key).copied().unwrap_or(t.at);
+                c.side.insert(t.key.clone(), if nav == Nav::Next { now + 1 } else { now + n - 1 } % n);
+            }
+            Nav::Prev | Nav::Next => {}
+            Nav::Menu => self.open_main(),
+        }
+        None
+    }
+
+    fn press_in_saves(&mut self, nav: Nav, f: PathBuf) -> Option<Do> {
+        let slots = games::Slots::load(&f);
+        let order = save_order(&slots);
+        let last = order.len();
+        let c = &mut self.couch;
+        c.save_at = c.save_at.min(last);
+        match nav {
+            Nav::Left => c.save_at = c.save_at.saturating_sub(1),
+            Nav::Right => c.save_at = (c.save_at + 1).min(last),
+            Nav::Up if c.save_at >= COLUMNS => c.save_at -= COLUMNS,
+            Nav::Down if c.save_at / COLUMNS < last / COLUMNS => c.save_at = (c.save_at + COLUMNS).min(last),
+            Nav::Ok => {
+                return Some(match order.get(c.save_at) {
+                    Some(i) => Do::PlaySave(f, slots.slots[*i].id.clone()),
+                    None => Do::NewSave(f),
+                });
+            }
+            Nav::Back => c.screen = Screen::Home,
+            Nav::More | Nav::Saves => {
+                if let Some(i) = order.get(c.save_at) {
+                    let s = &slots.slots[*i];
+                    c.menus.push(Menu::new(
+                        s.name.clone(),
+                        vec![
+                            MenuItem::new("Play", Do::PlaySave(f.clone(), s.id.clone())),
+                            MenuItem::new("Make a copy", Do::CopySave(f.clone(), s.id.clone())).hint("To try something without risking this save"),
+                            MenuItem::new("Rename, sync", Do::ManageSaves(f.clone())),
+                            MenuItem::new("Remove", Do::AskRemoveSave(f, s.id.clone(), s.name.clone())).only_if(slots.slots.len() > 1),
+                        ],
+                    ));
+                }
+            }
+            Nav::Menu => self.open_main(),
+            _ => {}
+        }
+        None
+    }
+
+    /// The top of the screen: Homeport, who plays, the time.
+    fn couch_top(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let p = ui.painter().clone();
+        let y = rect.top() + 46.0;
+        let anchor = self.anchor_texture(ui.ctx());
+        let mark = Rect::from_center_size(pos2(rect.left() + 70.0, y), Vec2::splat(46.0));
+        p.image(anchor.id(), mark, look::WHOLE, WHITE);
+        p.text(pos2(mark.right() + 14.0, y - 10.0), Align2::LEFT_CENTER, look::greeting(), bold(21.0), WHITE);
+        let line = if self.problem.is_some() {
+            "The last game stopped early. The menu can send a report."
+        } else if self.running {
+            "Something good is on its way."
+        } else {
+            "What are we playing?"
+        };
+        p.text(pos2(mark.right() + 14.0, y + 13.0), Align2::LEFT_CENTER, line, plain(15.0), WHITE.gamma_multiply(0.8));
+        let (h, m) = look::clock();
+        let mut x = p.text(pos2(rect.right() - 48.0, y), Align2::RIGHT_CENTER, format!("{h}:{m:02}"), bold(24.0), WHITE).left() - 22.0;
+        let peers = net::peers();
+        if !peers.is_empty() {
+            let last = peers.iter().map(|p| p.last_sync).max().unwrap_or(0);
+            let words = if self.net_busy.load(std::sync::atomic::Ordering::SeqCst) {
+                "Syncing…".to_owned()
+            } else if last == 0 {
+                "Saves not synced yet".to_owned()
+            } else {
+                format!("Saves synced {}", ago_text(last))
+            };
+            x = p.text(pos2(x, y), Align2::RIGHT_CENTER, words, plain(14.0), WHITE.gamma_multiply(0.8)).left() - 22.0;
+        }
+        let who: Vec<(u8, u32)> = self.profiles.visible().into_iter().map(|p| (p.avatar, p.colour)).take(5).collect();
+        for (avatar, colour) in who.into_iter().rev() {
+            let r = Rect::from_center_size(pos2(x - 18.0, y), Vec2::splat(36.0));
+            p.circle_filled(r.center(), 20.0, WHITE.gamma_multiply(0.9));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| profile_pic(ui, avatar, colour, 18.0));
+            x -= 46.0;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn couch_home(&mut self, ui: &mut egui::Ui, rect: Rect, tiles: &[Tile], sel: usize, t: &Tile, art: &Art, dt: f32) -> (bool, Option<Do>) {
+        const SMALL: f32 = 196.0;
+        const BIG: f32 = 292.0;
+        const GAP: f32 = 26.0;
+        const MARGIN: f32 = 64.0;
+        self.couch_top(ui, rect);
+        let mut chosen = None;
+        let mut moving = false;
+        let c = &mut self.couch;
+        if c.grow.len() != tiles.len() {
+            c.grow = (0..tiles.len()).map(|i| Spring::still(if i == sel { 1.0 } else { 0.0 })).collect();
+            c.scroll = Spring::still(f32::NAN);
+        }
+        for (i, g) in c.grow.iter_mut().enumerate() {
+            g.to = if i == sel { 1.0 } else { 0.0 };
+            moving |= g.step(dt, 20.0, 0.62);
+        }
+        // Where everything ends up: the shelf slides so the chosen one is in
+        // the middle, as far as its ends allow.
+        let total = MARGIN * 2.0 + (SMALL + GAP) * (tiles.len() - 1) as f32 + BIG;
+        let centre = MARGIN + (SMALL + GAP) * sel as f32 + BIG / 2.0;
+        let to = if total <= rect.width() { (total - rect.width()) / 2.0 } else { (centre - rect.width() / 2.0).clamp(0.0, total - rect.width()) };
+        if c.scroll.at.is_nan() {
+            c.scroll = Spring::still(to);
+        }
+        c.scroll.to = to;
+        moving |= c.scroll.step(dt, 16.0, 0.85);
+        moving |= c.nudge.step(dt, 22.0, 0.5);
+        let mut x = rect.left() + MARGIN - c.scroll.at + c.nudge.at;
+        let below = c.below;
+        // It slides with a finger or the wheel too, a tile at a time.
+        let mid = rect.top() + 268.0;
+        let shelf = Rect::from_center_size(pos2(rect.center().x, mid), vec2(rect.width(), BIG + 20.0));
+        let drag = ui.interact(shelf, ui.id().with("shelf"), egui::Sense::DRAG);
+        c.wheel += drag.drag_delta().x;
+        if drag.contains_pointer() {
+            let d = ui.input(|i| i.smooth_scroll_delta);
+            c.wheel += d.x + d.y;
+        }
+        let steps = (c.wheel / 120.0).trunc();
+        c.wheel -= steps * 120.0;
+        let mut pick = (steps != 0.0).then(|| (sel as isize - steps as isize).clamp(0, tiles.len() as isize - 1) as usize);
+        // The tiles, the chosen one last (on top).
+        let mut at = Vec::new();
+        for g in &c.grow {
+            let w = SMALL + (BIG - SMALL) * g.at;
+            at.push(Rect::from_center_size(pos2(x + w / 2.0, mid), Vec2::splat(w)));
+            x += w + GAP;
+        }
+        for i in (0..tiles.len()).filter(|i| *i != sel).chain([sel]) {
+            let r = at[i];
+            if r.right() < rect.left() - 60.0 || r.left() > rect.right() + 60.0 {
+                continue;
+            }
+            let tile = if i == sel { t } else { &tiles[i] };
+            let g = self.couch.grow[i].at.clamp(0.0, 1.0);
+            let resp = ui.interact(r, ui.id().with(("tile", &tile.key)), CLICK).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let r = if resp.is_pointer_button_down_on() {
+                r.shrink(4.0)
+            } else if resp.hovered() && i != sel {
+                r.expand(4.0)
+            } else {
+                r
+            };
+            let a = self.tile_art(ui.ctx(), tile);
+            if tile.add {
+                let p = ui.painter();
+                p.rect_filled(r, r.width() * 0.11, mix(brand::CARD, WHITE, 0.10 + 0.08 * g).gamma_multiply(0.85));
+                p.circle_filled(r.center(), r.width() * 0.17, brand::TEAL);
+                plus(p, r.center(), r.width() * 0.085, egui::Stroke::new(r.width() * 0.035, brand::NAVY));
+            } else {
+                look::cover(ui, r, &a, &tile.name, !tile.ready(), g);
+            }
+            // The other game of a pair, peeking out of the corner.
+            if tile.entries.len() > 1 {
+                let o = &tile.entries[(tile.at + 1) % tile.entries.len()];
+                let b = self.arts.of(ui.ctx(), &o.folder);
+                let w = r.width() * 0.30;
+                let small = Rect::from_center_size(r.right_bottom() - Vec2::splat(w * 0.42), Vec2::splat(w));
+                ui.painter().rect_filled(small.expand(3.5), w * 0.11 + 3.5, WHITE);
+                look::cover(ui, small, &b, "", !o.ready, 0.0);
+            }
+            if i == sel {
+                // The ring, dimmer while the buttons below have the controller.
+                let k = if below { 0.35 } else { 1.0 };
+                let ring = egui::Stroke::new(5.0_f32, mix(a.accent, WHITE, 0.25).gamma_multiply(k * g));
+                ui.painter().rect_stroke(r.expand(8.0), r.width() * 0.11 + 8.0, ring, egui::StrokeKind::Middle);
+            }
+            if resp.clicked() {
+                if i == sel {
+                    chosen = self.tile_buttons(t).into_iter().next().filter(|b| b.1).map(|b| b.2);
+                } else {
+                    pick = Some(i);
+                }
+            }
+        }
+        if let Some(i) = pick {
+            self.couch.key = tiles[i].key.clone();
+            self.couch.below = false;
+            moving = true;
+        }
+        // What it is.
+        let p = ui.painter().clone();
+        let cx = rect.center().x;
+        let g = fitted(&p, t.entry().map_or(&t.name, |e| &e.name), bold(38.0), WHITE, rect.width() - 160.0);
+        let y = rect.top() + 474.0;
+        p.galley(pos2(cx, y) - g.size() / 2.0, g, WHITE);
+        let line = match t.entry() {
+            _ if t.add => "From a cartridge or an account of your own".to_owned(),
+            Some(e) if e.ready && e.last_played > 0 => format!("Last played {}   ·   {}", ago_text(e.last_played), version_text(&e.version)),
+            Some(e) if e.ready => format!("Ready when you are   ·   {}", version_text(&e.version)),
+            Some(_) => "Almost there: it only has to be prepared".to_owned(),
+            None => "Dump your own copy, and Homeport does the rest".to_owned(),
+        };
+        p.text(pos2(cx, y + 38.0), Align2::CENTER_CENTER, line, plain(17.0), WHITE.gamma_multiply(0.82));
+        // Which of a pair.
+        let y = if t.entries.len() > 1 {
+            self.couch_pair(ui, pos2(cx, y + 86.0), t, art);
+            y + 146.0
+        } else {
+            y + 106.0
+        };
+        // The buttons.
+        let buttons = self.tile_buttons(t);
+        self.couch.button = self.couch.button.min(buttons.len() - 1);
+        let pills: Vec<Pill> = buttons
+            .iter()
+            .enumerate()
+            .map(|(i, (label, on, _))| Pill {
+                text: label,
+                fill: if i == 0 { art.accent } else { mix(brand::CARD, WHITE, 0.14) },
+                size: 20.0,
+                hot: below && i == self.couch.button,
+                on: *on,
+            })
+            .collect();
+        let widths: Vec<f32> = pills.iter().map(|b| b.width(ui).max(130.0)).collect();
+        let mut x = cx - (widths.iter().sum::<f32>() + 16.0 * (pills.len() - 1) as f32) / 2.0;
+        for (i, (pill, w)) in pills.iter().zip(&widths).enumerate() {
+            let r = Rect::from_min_size(pos2(x, y - 25.0), vec2(*w, 50.0));
+            let resp = ui.interact(r, ui.id().with(("pill", i)), CLICK).on_hover_cursor(egui::CursorIcon::PointingHand);
+            pill.paint(ui, r, &resp);
+            if resp.clicked() && pill.on {
+                chosen = Some(buttons[i].2.clone());
+            }
+            x += w + 16.0;
+        }
+        // Something being prepared.
+        if self.running {
+            let (words, done) = self.couch_progress();
+            let bar = Rect::from_center_size(pos2(cx, rect.bottom() - 84.0), vec2(460.0, 8.0));
+            p.text(pos2(cx, bar.top() - 14.0), Align2::CENTER_CENTER, words, plain(15.0), WHITE);
+            p.rect_filled(bar, 4.0, brand::NAVY.gamma_multiply(0.8));
+            p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * done.max(0.02), bar.height())), 4.0, brand::SAND);
+        }
+        (moving, chosen)
+    }
+
+    /// Both games of a pair, side by side; the shoulder buttons change over.
+    fn couch_pair(&mut self, ui: &mut egui::Ui, at: Pos2, t: &Tile, art: &Art) {
+        let p = ui.painter().clone();
+        let short = |e: &games::Entry| e.name.trim_start_matches("Pokémon ").to_owned();
+        let w = t.entries.iter().map(|e| p.layout_no_wrap(short(e), bold(17.0), WHITE).size().x).fold(0.0, f32::max) + 44.0;
+        let all = Rect::from_center_size(at, vec2(w * t.entries.len() as f32 + 8.0, 42.0));
+        p.rect_filled(all, 21.0, brand::NAVY.gamma_multiply(0.72));
+        let part = |i: f32| Rect::from_min_size(all.min + vec2(4.0 + w * i, 4.0), vec2(w, 34.0));
+        let slid = ui.ctx().animate_value_with_time(ui.id().with(("side", &t.key)), t.at as f32, 0.12);
+        p.rect_filled(part(slid), 17.0, art.accent);
+        for (i, e) in t.entries.iter().enumerate() {
+            let r = part(i as f32);
+            let resp = ui.interact(r, ui.id().with(("side", i)), CLICK).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let c = if i == t.at { look::ink(art.accent) } else { WHITE.gamma_multiply(0.85) };
+            p.text(r.center(), Align2::CENTER_CENTER, short(e), bold(17.0), c);
+            if resp.clicked() {
+                self.couch.side.insert(t.key.clone(), i);
+                ui.ctx().request_repaint();
+            }
+        }
+        let kind = self.couch.kind.unwrap_or(Kind::Keyboard);
+        let (a, b) = (kind.button(Nav::Prev), kind.button(Nav::Next));
+        cap(&p, pos2(all.left() - 12.0 - cap_width(&p, a, 24.0), at.y), a, 24.0, WHITE.gamma_multiply(0.85));
+        cap(&p, pos2(all.right() + 12.0, at.y), b, 24.0, WHITE.gamma_multiply(0.85));
+    }
+
+    /// What is being prepared, in a few words, and how far along (0 to 1).
+    fn couch_progress(&self) -> (String, f32) {
+        let (i, n, title) = &self.step;
+        let mut words = if *n > 1 { format!("Step {} of {n}: {title}", i + 1) } else { title.clone() };
+        let mut done = 0.0;
+        if let Some(p) = self.phase.as_ref().filter(|p| p.total > 0) {
+            done = (p.done as f32 / p.total as f32).clamp(0.0, 1.0);
+            words.push_str(&format!("   ·   {:.0}%", done * 100.0));
+        }
+        words.push_str(&format!("   ·   {}", duration_text(self.job_started.elapsed())));
+        (words, done)
+    }
+
+    fn couch_saves(&mut self, ui: &mut egui::Ui, rect: Rect, folder: PathBuf, art: &Art, dt: f32) -> (bool, Option<Do>) {
+        let ctx = ui.ctx().clone();
+        let slots = games::Slots::load(&folder);
+        let order = save_order(&slots);
+        self.couch.save_at = self.couch.save_at.min(order.len());
+        let mut chosen = None;
+        let top = rect.top() + 112.0;
+        let size = vec2(364.0, 292.0);
+        let gap = 26.0;
+        let left = rect.center().x - (size.x * COLUMNS as f32 + gap * (COLUMNS - 1) as f32) / 2.0;
+        let row = self.couch.save_at / COLUMNS;
+        self.couch.save_scroll.to = row.saturating_sub(1) as f32 * (size.y + gap) + if row > 0 { 12.0 } else { 0.0 };
+        let moving = self.couch.save_scroll.step(dt, 16.0, 0.9);
+        let clip = Rect::from_min_max(pos2(rect.left(), top - 18.0), pos2(rect.right(), rect.bottom() - 70.0));
+        let p = ui.painter_at(clip);
+        for i in 0..=order.len() {
+            let at = vec2((i % COLUMNS) as f32 * (size.x + gap), (i / COLUMNS) as f32 * (size.y + gap) - self.couch.save_scroll.at);
+            let card = Rect::from_min_size(pos2(left, top) + at, size);
+            if !card.intersects(clip) {
+                continue;
+            }
+            let hot = i == self.couch.save_at;
+            let k = ctx.animate_bool_with_time(ui.id().with(("save", i)), hot, 0.12);
+            let resp = ui.interact(card.intersect(clip), ui.id().with(("save card", i)), CLICK).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let card = card.expand(4.0 * k);
+            p.rect_filled(card, 20.0, mix(brand::CARD, WHITE, 0.03 + 0.06 * k).gamma_multiply(0.94));
+            if hot {
+                p.rect_stroke(card.expand(3.0), 23.0, egui::Stroke::new(4.0_f32, mix(art.accent, WHITE, 0.25)), egui::StrokeKind::Middle);
+            }
+            let pic = Rect::from_min_size(card.min + vec2(10.0, 10.0), vec2(card.width() - 20.0, (card.width() - 20.0) * 9.0 / 16.0));
+            let x = card.left() + 18.0;
+            let quiet = WHITE.gamma_multiply(0.78);
+            match order.get(i).map(|i| &slots.slots[*i]) {
+                Some(s) => {
+                    match self.thumb(&ctx, &games::thumb_path(&folder, &s.id)) {
+                        Some(tex) => {
+                            p.add(egui::epaint::RectShape::filled(pic, 12.0, WHITE).with_texture(tex.id(), look::WHOLE));
+                        }
+                        None => {
+                            p.rect_filled(pic, 12.0, mix(brand::NAVY, art.accent, 0.22));
+                            p.text(pic.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, "⚓", plain(52.0), art.accent.gamma_multiply(0.7));
+                            p.text(pic.center_bottom() - vec2(0.0, 26.0), Align2::CENTER_CENTER, "Its picture comes after you play", plain(13.0), quiet);
+                        }
+                    }
+                    let g = fitted(&p, &s.name, bold(20.0), WHITE, size.x - 36.0);
+                    p.galley(pos2(x, pic.bottom() + 10.0), g, WHITE);
+                    let when = if s.last_played == 0 {
+                        "Not played yet".to_owned()
+                    } else {
+                        format!("{}   ·   {}", ago_text(s.last_played), games::play_time_text(s.play_secs))
+                    };
+                    p.text(pos2(x, pic.bottom() + 48.0), Align2::LEFT_CENTER, when, plain(15.0), quiet);
+                    if s.id == slots.current && s.last_played > 0 {
+                        p.text(pos2(x, pic.bottom() + 69.0), Align2::LEFT_CENTER, "The one you played last", plain(14.0), mix(art.accent, WHITE, 0.3));
+                    }
+                }
+                None => {
+                    p.circle_filled(pic.center(), 34.0, art.accent);
+                    plus(&p, pic.center(), 15.0, egui::Stroke::new(6.0_f32, look::ink(art.accent)));
+                    p.text(pos2(x, pic.bottom() + 22.0), Align2::LEFT_CENTER, "New save", bold(20.0), WHITE);
+                    p.text(pos2(x, pic.bottom() + 48.0), Align2::LEFT_CENTER, "From the very beginning", plain(15.0), quiet);
+                }
+            }
+            if resp.clicked() {
+                if hot {
+                    chosen = Some(match order.get(i) {
+                        Some(i) => Do::PlaySave(folder.clone(), slots.slots[*i].id.clone()),
+                        None => Do::NewSave(folder.clone()),
+                    });
+                } else {
+                    self.couch.save_at = i;
+                    ctx.request_repaint();
+                }
+            }
+        }
+        let title = format!("Saves: {}", games::name(&folder));
+        ui.painter().text(pos2(left, rect.top() + 52.0), Align2::LEFT_CENTER, title, bold(30.0), WHITE);
+        (moving, chosen)
+    }
+
+    /// Setting a game up: the window's own steps on the harbour.
+    fn couch_set_up(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let r = Rect::from_min_max(pos2(rect.left(), rect.top() + 24.0), pos2(rect.right(), rect.bottom() - 70.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+            egui::ScrollArea::vertical().id_salt("couch set up").auto_shrink([false, false]).show(ui, |ui| {
+                self.column(ui, 940.0, |app, ui| {
+                    ui.label(look::strong("Set up a game", 30.0).color(WHITE));
+                    ui.add_space(8.0);
+                    app.notices(ui);
+                    app.set_up_page(ui);
+                });
+                self.couch.seen_focus = follow_focus(ui, self.couch.seen_focus);
+            });
+        });
+    }
+
+    fn couch_playing(&mut self, ui: &mut egui::Ui, rect: Rect, art: &Art) {
+        let r = Rect::from_center_size(rect.center() - vec2(0.0, 90.0), Vec2::splat(300.0));
+        look::cover(ui, r, art, "", false, 1.0);
+        let p = ui.painter();
+        let g = fitted(p, &games::name(&self.play_target), bold(36.0), WHITE, rect.width() - 160.0);
+        p.galley(pos2(rect.center().x - g.size().x / 2.0, r.bottom() + 40.0), g, WHITE);
+        let words = "Have fun! Homeport will be right here when you're done.";
+        p.text(pos2(rect.center().x, r.bottom() + 112.0), Align2::CENTER_CENTER, words, plain(18.0), WHITE.gamma_multiply(0.85));
+    }
+
+    /// The bottom of the screen: what the buttons do now (they can be
+    /// clicked or touched, too), and the last thing Homeport had to say.
+    fn couch_hints(&mut self, ui: &mut egui::Ui, rect: Rect, t: &Tile, dialog: bool) -> Option<Do> {
+        let kind = self.couch.kind.unwrap_or(Kind::Keyboard);
+        let menu = !self.couch.menus.is_empty();
+        let hints: Vec<(Nav, &str)> = match &self.couch.screen {
+            _ if dialog => vec![(Nav::Ok, "Choose"), (Nav::Next, "Next"), (Nav::Back, "Close")],
+            _ if menu => vec![(Nav::Ok, "Choose"), (Nav::Back, "Back")],
+            Screen::Home if t.add => vec![(Nav::Ok, "Add a game"), (Nav::Menu, "Menu")],
+            Screen::Home if t.entry().is_none() => vec![(Nav::Ok, "Set it up"), (Nav::Menu, "Menu")],
+            Screen::Home => {
+                let first = if t.ready() { "Play" } else { "Set it up" };
+                vec![(Nav::Ok, first), (Nav::Saves, "Saves"), (Nav::More, "More"), (Nav::Menu, "Menu")]
+            }
+            Screen::Saves(_) => vec![(Nav::Ok, "Play"), (Nav::More, "Copy, rename, remove"), (Nav::Back, "Back")],
+            Screen::SetUp => vec![(Nav::Ok, "Choose"), (Nav::Next, "Next"), (Nav::Back, "Back"), (Nav::Menu, "Menu")],
+        };
+        let p = ui.painter().clone();
+        let y = rect.bottom() - 34.0;
+        let mut pressed = None;
+        let mut x = rect.right() - 48.0;
+        for (i, (nav, what)) in hints.iter().enumerate().rev() {
+            let g = p.layout_no_wrap((*what).to_owned(), plain(17.0), WHITE);
+            let label = kind.button(*nav);
+            let w = cap_width(&p, label, 26.0);
+            let right = x;
+            x -= g.size().x;
+            let words = pos2(x, y - g.size().y / 2.0);
+            x -= 9.0 + w;
+            let r = Rect::from_min_max(pos2(x - 8.0, y - 22.0), pos2(right + 8.0, y + 22.0));
+            let resp = ui.interact(r, ui.id().with(("hint", i)), CLICK).on_hover_cursor(egui::CursorIcon::PointingHand);
+            p.galley(words, g, WHITE);
+            cap(&p, pos2(x, y), label, 26.0, if resp.hovered() { brand::SAND } else { WHITE });
+            x -= 28.0;
+            if resp.clicked() {
+                pressed = Some(*nav);
+            }
+        }
+        // The last message, for a while.
+        if let Some(words) = self.told(ui.ctx()) {
+            let g = p.layout(words, plain(16.0), brand::NAVY, 620.0_f32.min(x - rect.left() - 90.0));
+            let size = g.size() + vec2(36.0, 22.0);
+            let r = Rect::from_min_size(pos2(rect.left() + 48.0, rect.bottom() - 14.0 - size.y), size);
+            p.rect_filled(r, 18.0_f32.min(r.height() / 2.0), brand::SAND);
+            p.galley(r.min + vec2(18.0, 11.0), g, brand::NAVY);
+        }
+        let nav = pressed?;
+        ui.ctx().request_repaint();
+        if dialog || (self.couch.screen == Screen::SetUp && !menu) {
+            self.press_in_dialog(ui.ctx(), nav, dialog);
+            return None;
+        }
+        if menu {
+            return self.press_in_menu(nav);
+        }
+        if let Screen::Saves(f) = self.couch.screen.clone() {
+            return self.press_in_saves(nav, f);
+        }
+        match nav {
+            Nav::Ok => self.tile_buttons(t).into_iter().next().filter(|b| b.1).map(|b| b.2),
+            Nav::Saves => t.entry().map(|e| Do::Saves(e.folder.clone())),
+            Nav::More => Some(Do::More),
+            _ => {
+                self.open_main();
+                None
+            }
+        }
+    }
+
+    /// The menu on top, if any, at the right.
+    fn couch_menu(&mut self, ui: &mut egui::Ui, rect: Rect, art: &Art, dt: f32) -> (bool, Option<Do>) {
+        let Some(m) = self.couch.menus.last_mut() else { return (false, None) };
+        let mut moving = m.slide.step(dt, 22.0, 0.8);
+        m.bar.to = m.sel as f32;
+        moving |= m.bar.step(dt, 26.0, 0.75);
+        let mut chosen = None;
+        let k = m.slide.at;
+        // Anything beside the menu closes it.
+        let back = ui.interact(rect, ui.id().with("menu back"), CLICK);
+        let w = 470.0;
+        // Wider than it shows: the spring swings a little past.
+        let panel = Rect::from_min_size(pos2(rect.right() - w * k, rect.top()), vec2(w + 60.0, rect.height()));
+        let _ = ui.interact(panel, ui.id().with("menu panel"), CLICK);
+        let p = ui.painter().clone();
+        p.rect_filled(rect, 0.0, Color32::from_black_alpha((130.0 * k.clamp(0.0, 1.0)) as u8));
+        p.rect_filled(panel, egui::CornerRadius { nw: 30, sw: 30, ne: 0, se: 0 }, mix(brand::PANEL, art.accent, 0.07));
+        let x = panel.left() + 34.0;
+        let g = fitted(&p, &m.title, bold(26.0), WHITE, w - 68.0);
+        p.galley(pos2(x, rect.top() + 40.0), g, WHITE);
+        let n = m.items.len() as f32;
+        let h = ((rect.height() - 190.0) / n).min(56.0);
+        let top = rect.top() + 100.0;
+        let line = |i: f32| Rect::from_min_size(pos2(panel.left() + 18.0, top + i * h), vec2(w - 36.0, h - 4.0));
+        p.rect_filled(line(m.bar.at), 16.0, art.accent);
+        for (i, item) in m.items.iter().enumerate() {
+            let r = line(i as f32);
+            let resp = ui.interact(r, ui.id().with(("menu", i)), CLICK).on_hover_cursor(egui::CursorIcon::PointingHand);
+            // The pointer chooses when it moves, not when the menu slides
+            // in under it.
+            if resp.hovered() && item.on && m.sel != i && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                m.sel = i;
+                moving = true;
+            }
+            let c = if !item.on {
+                WHITE.gamma_multiply(0.35)
+            } else if (m.bar.at - i as f32).abs() < 0.5 {
+                look::ink(art.accent)
+            } else {
+                WHITE
+            };
+            let g = fitted(&p, &item.label, bold(19.0), c, r.width() - 40.0);
+            p.galley(pos2(r.left() + 20.0, r.center().y - g.size().y / 2.0), g, c);
+            if resp.clicked() && item.on {
+                chosen = Some(item.what.clone());
+            }
+        }
+        if let Some(i) = m.items.get(m.sel).filter(|i| !i.hint.is_empty()) {
+            let c = WHITE.gamma_multiply(0.75);
+            p.galley(pos2(x, top + n * h + 12.0), p.layout(i.hint.clone(), plain(15.0), c, w - 68.0), c);
+        }
+        if back.clicked() && chosen.is_none() {
+            self.couch.menus.pop();
+            moving = true;
+        }
+        (moving, chosen)
+    }
+}
+
+/// "version 1.2", or "update 12" where only its number is known.
+pub fn version_text(v: &str) -> String {
+    if v.starts_with("update") { v.to_owned() } else { format!("version {v}") }
+}
+
+/// Last played first.
+fn save_order(slots: &games::Slots) -> Vec<usize> {
+    let mut v: Vec<usize> = (0..slots.slots.len()).collect();
+    v.sort_by_key(|i| std::cmp::Reverse(slots.slots[*i].last_played));
+    v
+}
+
+/// Keeps the widget the controller is on in view; call inside the scroll
+/// area, after its contents. `seen` is what it returned last time.
+pub fn follow_focus(ui: &egui::Ui, seen: Option<egui::Id>) -> Option<egui::Id> {
+    let now = ui.memory(|m| m.focused());
+    if now != seen
+        && let Some(r) = now.and_then(|id| ui.ctx().read_response(id))
+    {
+        ui.scroll_to_rect(r.rect.expand(90.0), None);
+    }
+    now
+}

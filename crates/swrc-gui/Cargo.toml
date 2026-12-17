@@ -1,6 +1,6 @@
 [package]
 name = "swrc-gui"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
@@ -16,6 +16,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 # Paste in the right-click menu (already part of the window toolkit).
 arboard = { version = "3", default-features = false }
 
+gilrs = "0.11"
+
 [[bin]]
 name = "swrc-gui"
 path = "src/main.rs"
@@ -24,3 +26,7 @@ path = "src/main.rs"
 # showed frames half drawn (the window flashed black as the mouse moved).
 [target.'cfg(windows)'.dependencies]
 eframe = { workspace = true, features = ["wgpu"] }
+
+# Pictures of the screens without a window (pictures.rs).
+[dev-dependencies]
+pollster = "0.4"

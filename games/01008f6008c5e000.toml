@@ -1,6 +1,6 @@
 # Pokémon Violet: the game profile (docs/process.md).
-# Not read by the tools yet (see the roadmap). Status as of 10 December 2026:
-# bring-up started; not in SUPPORTED.
+# Not read by the tools yet (see the roadmap). Status as of 13 December 2026:
+# plays the opening and the open world.
 
 title_id = "01008F6008C5E000"
 name = "Pokémon Violet"

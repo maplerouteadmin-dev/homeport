@@ -120,10 +120,12 @@ impl Program {
         let sph = code.get(CODE_SKIP..CODE_SKIP + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
         let stage = known.unwrap_or(match sph.map(|w| (w & 0x1F, (w >> 10) & 0xF)) {
             Some((2, _)) => Stage::Fragment,
-            Some((1, 1 | 2)) => Stage::Vertex,
-            Some((1, 3)) => Stage::TessControl,
-            Some((1, 4)) => Stage::TessEval,
-            Some((1, 5)) => Stage::Geometry,
+            // (The header's shader type, as the translator reads it; the
+            // NVN stage number at control +0x714 agrees.)
+            Some((1, 1)) => Stage::Vertex,
+            Some((1, 2)) => Stage::TessControl,
+            Some((1, 3)) => Stage::TessEval,
+            Some((1, 4)) => Stage::Geometry,
             _ => Stage::Compute,
         });
         let start = if stage == Stage::Compute { 0 } else { CODE_SKIP };
@@ -207,6 +209,32 @@ impl Program {
         strides.iter().any(|s| *s > 0).then_some((strides, locs))
     }
 
+    /// A tessellation evaluation program's mode, from the control section's
+    /// OpenGL enums: the domain at +0x738 (QUADS, TRIANGLES, ISOLINES), the
+    /// spacing at +0x73c (EQUAL, FRACTIONAL_ODD, FRACTIONAL_EVEN) and the
+    /// winding at +0x744 (CW, CCW). For the translator: domain 0 lines,
+    /// 1 triangles, 2 quads; spacing 0 equal, 1 odd, 2 even; clockwise.
+    /// Mario Golf: Super Rush's ground is 7, 0x202, 0x900; an effect on
+    /// Mario Tennis Aces' map 7, 0x8e7c, 0x900 (with a triangle geometry
+    /// shader after them: read as lines, NVIDIA's driver crashed on it).
+    pub fn tess_mode(&self) -> Option<[u32; 3]> {
+        if self.stage != Stage::TessEval {
+            return None;
+        }
+        let rd = |o: usize| u32::from_le_bytes(self.control[o..o + 4].try_into().unwrap());
+        let domain = match rd(0x738) {
+            7 => 2,
+            0x8E7A => 0,
+            _ => 1,
+        };
+        let spacing = match rd(0x73c) {
+            0x8E7B => 1,
+            0x8E7C => 2,
+            _ => 0,
+        };
+        Some([domain, spacing, u32::from(rd(0x744) != 0x901)])
+    }
+
     /// The translation job's fields that come from the program itself.
     fn job_fields(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut job = serde_json::Map::new();
@@ -219,6 +247,9 @@ impl Program {
         }
         if self.early_fragment_tests() {
             job.insert("early_fragment_tests".into(), true.into());
+        }
+        if let Some(mode) = self.tess_mode() {
+            job.insert("tess".into(), mode.to_vec().into());
         }
         if self.stage == Stage::Compute {
             job.insert("local".into(), self.local_size().to_vec().into());
@@ -503,9 +534,15 @@ impl Translator {
                 return Err(PENDING.to_string());
             }
             std::fs::create_dir_all(&self.dir).map_err(|e| format!("shader cache: {e}"))?;
-            let code = self.dir.join(format!("{key}.bin"));
+            // A file of its own for each translator: a draw that waits can ask
+            // for what a background one is translating, and the first done
+            // deleted the other's code.
+            let keep = crate::env_flag!("SWRC_KEEP_SHADER_CODE");
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let code = self.dir.join(if keep { format!("{key}.bin") } else { format!("{key}.{n}.bin") });
             std::fs::write(&code, &p.code).map_err(|e| format!("shader cache: {e}"))?;
-            if crate::env_flag!("SWRC_KEEP_SHADER_CODE") {
+            if keep {
                 let _ = std::fs::write(self.dir.join(format!("{key}.ctl")), &p.control);
             }
             let mut job = serde_json::json!({
@@ -525,7 +562,7 @@ impl Translator {
             let mut line = String::new();
             svc.stdout.read_line(&mut line).map_err(|e| format!("swrc_xlate: {e}"))?;
             // SWRC_KEEP_SHADER_CODE=1 keeps the Maxwell code beside the SPIR-V.
-            if !crate::env_flag!("SWRC_KEEP_SHADER_CODE") {
+            if !keep {
                 let _ = std::fs::remove_file(&code);
             }
             if !line.starts_with("ok ") {
@@ -612,9 +649,16 @@ mod tests {
         assert_eq!(p.stage, Stage::Fragment);
         assert_eq!(p.code.len(), 0x200 - 0x30);
         assert_eq!(p.c1.len(), 0x80);
-        // SPH type 1, shader type 2 (vertex B).
-        let (control, code) = program(1 | 3 << 5 | 2 << 10, 0x100, 0x100);
-        assert_eq!(Program::parse(&control, &code).unwrap().stage, Stage::Vertex);
+        // SPH type 1: the shader type says which stage before the pixels.
+        for (kind, stage) in [(1, Stage::Vertex), (2, Stage::TessControl), (3, Stage::TessEval), (4, Stage::Geometry)] {
+            let (mut control, code) = program(1 | 3 << 5 | kind << 10, 0x100, 0x100);
+            control[0x738..0x73c].copy_from_slice(&7u32.to_le_bytes());
+            control[0x73c..0x740].copy_from_slice(&0x8e7cu32.to_le_bytes());
+            control[0x744..0x748].copy_from_slice(&0x900u32.to_le_bytes());
+            let p = Program::parse(&control, &code).unwrap();
+            assert_eq!(p.stage, stage);
+            assert_eq!(p.tess_mode(), (stage == Stage::TessEval).then_some([2, 2, 1]));
+        }
         // Length past the code: rejected.
         let (control, code) = program(1, 0x100, 0x100);
         assert!(Program::parse(&control, &code[..0x80]).is_err());

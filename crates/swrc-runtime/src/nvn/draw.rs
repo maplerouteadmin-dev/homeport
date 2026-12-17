@@ -1070,7 +1070,7 @@ fn stage_scales(g: &Backend, p: &crate::vk::pipeline::Pipeline, stage: ShaderSta
         let scale = match r.first() {
             Some(Res::Texture { surface, .. }) if b.count == 1 => g
                 .get(surface.addr)
-                .filter(|i| i.surface == *surface || i.surface.same_texels(surface))
+                .filter(|i| i.surface == *surface || i.surface.same_texels(surface) || i.surface.same_layer(surface))
                 .map_or(1.0, |i| i.scale),
             _ => 1.0,
         };
@@ -1476,6 +1476,13 @@ fn prepare(
     let depth_minus_one = !super::DEPTH_ZERO_TO_ONE.load(Ordering::Relaxed);
     let mut order = st.stages.clone();
     order.sort_by_key(|s| pipeline::stage_index(s.program.stage));
+    // Tessellation needs both its stages. With one still being translated the
+    // draw waits for it: a pipeline of the other alone crashes NVIDIA's driver
+    // now and then (Mario Tennis Aces' map, its shaders not yet cached).
+    let has = |k: ShaderStage| order.iter().any(|s| s.program.stage == k);
+    if has(ShaderStage::TessControl) != has(ShaderStage::TessEval) {
+        return Err(crate::vk::shader::PENDING.into());
+    }
     // Integer vertex inputs and integer colour targets change the shaders.
     let fout: serde_json::Map<String, serde_json::Value> = key_colors_int(&color_formats);
     // The alpha test (NVN's AlphaFunc in ColorState bits 12-15: 1 never ...
@@ -2093,7 +2100,9 @@ fn draw_on(
                 .unwrap_or_default()
         });
         for &(block, floats) in want {
-            let Some(&(addr, size)) = block.checked_sub(3).and_then(|i| st.ubos[0].get(i)) else {
+            // (103 and up: the fragment stage's block 3 and up.)
+            let stage = usize::from(block >= 100);
+            let Some(&(addr, size)) = (block % 100).checked_sub(3).and_then(|i| st.ubos[stage].get(i)) else {
                 continue;
             };
             if addr == 0 {

@@ -34,11 +34,14 @@ mod bb {
     pub const OFF: u64 = 0x10;
     pub const SIZE: u64 = 0x18;
 }
+// Buffer (0x30). Its address is the pool's memory plus the offset, worked out
+// when asked for, and the offset is at +0x18 as in NVN's own object: Mario
+// Golf: Super Rush moves its uniform buffers around a ring by writing there.
 pub(crate) mod buf {
     pub const POOL: u64 = 0x8;
-    pub const ADDR: u64 = 0x10;
-    pub const SIZE: u64 = 0x18;
-    pub const OFF: u64 = 0x20;
+    pub const BASE: u64 = 0x10;
+    pub const OFF: u64 = 0x18;
+    pub const SIZE: u64 = 0x20;
 }
 // Sampler builder / sampler (0x60). The 32 bytes from MIN are the sampler
 // descriptor written into sampler pools.
@@ -317,11 +320,17 @@ pub fn handler(name: &str) -> Option<Handler> {
             c.w32(p + mp::FLAGS, flags);
             c.w64(p + mp::MEM, mem);
             c.w64(p + mp::SIZE, size);
-            crate::vk::backend::register_pool(mem, size);
+            if mem != 0 {
+                crate::vk::backend::register_pool(mem, size);
+            }
             c.ret(1);
         }),
         "nvnMemoryPoolFinalize" => h(|c| {
-            crate::vk::backend::unregister_pool(c.r64(c.arg(0) + mp::MEM));
+            // A virtual pool's memory is the physical pool's.
+            const VIRTUAL: u32 = 0x200;
+            if c.r32(c.arg(0) + mp::FLAGS) & VIRTUAL == 0 {
+                crate::vk::backend::unregister_pool(c.r64(c.arg(0) + mp::MEM));
+            }
             c.w32(c.arg(0) + mp::MAGIC, 0)
         }),
         // nvnMemoryPoolMapVirtual(virtual pool, count, NVNmappingRequest*):
@@ -339,6 +348,20 @@ pub fn handler(name: &str) -> Option<Handler> {
                 let r = reqs + i * 0x20;
                 let (phys, poff, voff, size) = (c.r64(r), c.r64(r + 8), c.r64(r + 0x10), c.r64(r + 0x18) & 0xffff_ffff);
                 let whole = voff == 0 && size >= vsize && phys != 0;
+                // Mario Tennis Aces maps and unmaps each render target's part
+                // of a 609 MB pool by itself, always to the same offset of a
+                // physical pool as big: one memory seen through two pools.
+                let same = phys != 0 && poff == voff && c.r64(phys + mp::SIZE) >= vsize;
+                let mapped = c.r64(pool + mp::MEM);
+                if same && mapped == 0 {
+                    let mem = c.r64(phys + mp::MEM);
+                    c.w64(pool + mp::MEM, mem);
+                    c.k.log_line(format!("[nvn] virtual pool {pool:x} (size {vsize:x}) is physical pool {phys:x} at {mem:x}"));
+                }
+                // (phys 0: unmapped, its memory unused.)
+                if phys == 0 || (same && (mapped == 0 || mapped == c.r64(phys + mp::MEM))) {
+                    continue;
+                }
                 if whole {
                     let mem = c.r64(phys + mp::MEM) + poff;
                     c.w64(pool + mp::MEM, mem);
@@ -379,16 +402,16 @@ pub fn handler(name: &str) -> Option<Handler> {
         "nvnBufferInitialize" => h(|c| {
             let (o, b) = (c.arg(0), c.arg(1));
             let (pool, off, size) = (c.r64(b + bb::POOL), c.r64(b + bb::OFF), c.r64(b + bb::SIZE));
-            let addr = c.r64(pool + mp::MEM).wrapping_add(off);
+            let base = c.r64(pool + mp::MEM);
             c.zero(o, 0x30);
             c.w64(o + buf::POOL, pool);
-            c.w64(o + buf::ADDR, addr);
+            c.w64(o + buf::BASE, base);
             c.w64(o + buf::SIZE, size);
             c.w64(o + buf::OFF, off);
             c.ret(1);
         }),
         "nvnBufferFinalize" | "nvnBufferFlushMappedRange" | "nvnBufferInvalidateMappedRange" | "nvnBufferSetDebugLabel" => h(|_| {}),
-        "nvnBufferMap" | "nvnBufferGetAddress" => h(|c| c.ret(c.r64(c.arg(0) + buf::ADDR))),
+        "nvnBufferMap" | "nvnBufferGetAddress" => h(|c| c.ret(c.r64(c.arg(0) + buf::BASE).wrapping_add(c.r64(c.arg(0) + buf::OFF)))),
         "nvnBufferGetSize" => h(|c| c.ret(c.r64(c.arg(0) + buf::SIZE))),
         "nvnBufferGetMemoryPool" => h(|c| c.ret(c.r64(c.arg(0) + buf::POOL))),
         "nvnBufferGetMemoryOffset" => h(|c| c.ret(c.r64(c.arg(0) + buf::OFF))),

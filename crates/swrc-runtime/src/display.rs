@@ -527,6 +527,8 @@ fn run_window(
     let mut titled = false;
     // In-game saves seen, and when the last one's picture was taken.
     let mut saves_seen = crate::saveinfo::saves();
+    let mut recent: std::collections::VecDeque<Frame> = Default::default();
+    let mut recent_at = None;
     let mut last_save_shot: Option<Instant> = None;
     let mut buf = vec![0u32; (WIDTH * HEIGHT) as usize];
     let (mut w, mut h) = (WIDTH as usize, HEIGHT as usize);
@@ -641,19 +643,28 @@ fn run_window(
             }
             redraw = true;
         }
+        // A small picture a second, the last eight: games save on a black
+        // or "Saving..." screen, and the save should show the game.
+        if redraw && w > 0 && base.len() == w * h && recent_at.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(1)) {
+            recent_at = Some(Instant::now());
+            if recent.len() == 8 {
+                recent.pop_front();
+            }
+            recent.push_back(crate::saveinfo::small(&base, w, h));
+        }
         // The game saved: its picture and time go with the save (written
         // off this thread; saves a few seconds apart are one save).
         let saves_now = crate::saveinfo::saves();
         if saves_now != saves_seen && w > 0 && h > 0 && base.len() == w * h && last_save_shot.is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(5)) {
             saves_seen = saves_now;
             last_save_shot = Some(Instant::now());
-            let rgba: Vec<u8> = base.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
-            let frame = Frame {
-                width: w as u32,
-                height: h as u32,
-                rgba,
-            };
-            std::thread::spawn(move || crate::saveinfo::record(&frame));
+            recent.push_back(crate::saveinfo::small(&base, w, h));
+            let shots: Vec<Frame> = recent.drain(..).collect();
+            std::thread::spawn(move || {
+                if let Some(frame) = crate::saveinfo::liveliest(&shots) {
+                    crate::saveinfo::record(frame);
+                }
+            });
         } else if saves_now != saves_seen && last_save_shot.is_some_and(|t| t.elapsed() <= Duration::from_secs(5)) {
             saves_seen = saves_now;
         }

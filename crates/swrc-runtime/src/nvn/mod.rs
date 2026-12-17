@@ -16,7 +16,7 @@
 //! calls).
 
 mod cmd;
-pub use cmd::{download_image, download_image_late, occlusion_on, set_occlusion, set_whole_window};
+pub use cmd::{download_image, download_image_late, occlusion_on, set_count_small_blocks, set_linear_read_back, set_occlusion, set_whole_window};
 pub use draw::set_sampler_snapshot;
 pub use draw::{exact_depth_equal, follow_depth_direction};
 pub use cmd::{after_unlock, last_job, texture_info, write_texture_rows};
@@ -196,7 +196,7 @@ pub fn fast_handler(name: &str) -> Option<crate::hle::FastFn> {
     use crate::hle::guest::{r32, r64, w32, w64};
     use objects::buf;
     let f: fn(&mut crate::cpu::Cpu, *mut u8) = match name {
-        "nvnBufferMap" | "nvnBufferGetAddress" => |c, m| c.x[0] = r64(m, c.x[0] + buf::ADDR),
+        "nvnBufferMap" | "nvnBufferGetAddress" => |c, m| c.x[0] = r64(m, c.x[0] + buf::BASE).wrapping_add(r64(m, c.x[0] + buf::OFF)),
         "nvnBufferGetSize" => |c, m| c.x[0] = r64(m, c.x[0] + buf::SIZE),
         "nvnBufferGetMemoryPool" => |c, m| c.x[0] = r64(m, c.x[0] + buf::POOL),
         "nvnBufferGetMemoryOffset" => |c, m| c.x[0] = r64(m, c.x[0] + buf::OFF),

@@ -79,6 +79,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     src = EmitLoadSubgroupLaneId(context);
                     break;
 
+                case SReg.DirectCbeWriteAddressLow:
+                case SReg.DirectCbeWriteAddressHigh:
+                    // The address itself is of no use, the stores to it are outputs.
+                    context.DirectOutputStores = context.TranslatorContext.Definitions.Stage == ShaderStage.TessellationControl;
+                    src = Const(0);
+                    break;
+
                 case SReg.InvocationId:
                     src = context.Load(StorageKind.Input, IoVariable.InvocationId);
                     break;

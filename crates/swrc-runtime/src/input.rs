@@ -195,6 +195,11 @@ pub fn scripted(frame: u64) -> Option<Held> {
             if text.lines().any(|l| l.trim() == "DUMP") {
                 LIVE_DUMP.store(PRESENTED.load(std::sync::atomic::Ordering::Relaxed) + 2, std::sync::atomic::Ordering::Relaxed);
             }
+            // A line "THREADS" prints every guest thread's backtrace (a game
+            // that waits for something).
+            if text.lines().any(|l| l.trim() == "THREADS") {
+                eprint!("swrc: guest threads at frame {frame}:\n{}", crate::crash::all_backtraces_text());
+            }
             // A line "DIFF" arms differential testing (SWRC_DIFF) for a few frames.
             if text.lines().any(|l| l.trim() == "DIFF") {
                 crate::diff::arm(crate::envs::var("SWRC_DIFF_FRAMES").and_then(|v| v.parse().ok()).unwrap_or(4));

@@ -26,6 +26,16 @@ struct Chunk {
 
 const CHUNK: u64 = 16 << 20;
 
+/// Storage buffers bound with fewer bytes than this reach that far all the
+/// same. The console doesn't check a shader's reads against the bound size;
+/// Vulkan gives 0 past it. Mario Golf binds 16 bytes of a 32-byte block and
+/// reads the size of its map from the rest (quirks.rs). 0: off.
+static STORAGE_PAST_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_storage_past_size(bytes: u64) {
+    STORAGE_PAST_SIZE.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Pools imported ahead of first use by a background thread: importing a
 /// large pool takes tens of milliseconds, which used to land in the middle
 /// of a frame the first time the GPU read from it.
@@ -1568,6 +1578,13 @@ impl Backend {
                                 if ty == vk::DescriptorType::STORAGE_BUFFER {
                                     self.gpu_writes(*addr, size);
                                 }
+                                // (See STORAGE_PAST_SIZE.)
+                                let past = STORAGE_PAST_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+                                let size = if ty == vk::DescriptorType::STORAGE_BUFFER && size < past && self.res.pool_at(*addr, *addr + past).is_some() {
+                                    past
+                                } else {
+                                    size
+                                };
                                 let (buf, off) = crate::stats::span("uniform/storage buffers", || {
                                     if ty == vk::DescriptorType::UNIFORM_BUFFER {
                                         self.res.guest_uniform(&self.dev, mem, *addr, size)
@@ -1708,6 +1725,7 @@ impl Backend {
     fn draw_inner(&mut self, mem: &GuestMemory, d: &Draw) -> Result<(), String> {
         let p = d.pipeline.clone();
         let views = crate::stats::span("texture views", || self.texture_views(mem, &p, &d.resources, true))?;
+        self.restore_depth(mem)?;
         // Geometry, from the pools' GPU copies where current.
         let mut vbs = Vec::new();
         for (stream, addr, size, stride) in &d.vertex {

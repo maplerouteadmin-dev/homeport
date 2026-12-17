@@ -199,6 +199,22 @@ pub fn watch_readback(addr: u64) -> bool {
     true
 }
 
+/// Stops what `watch_readback` started (another image is there now).
+pub fn unwatch_readback(addr: u64) {
+    WATCHED.lock().unwrap().retain(|a| *a != addr);
+    let mut g = LATE.lock().unwrap();
+    let (copies, free) = &mut *g;
+    for i in (0..copies.len()).rev().filter(|i| copies[*i].addr == addr).collect::<Vec<_>>() {
+        let c = copies.swap_remove(i);
+        free.push((c.size, c.staging));
+    }
+}
+
+/// Whether a copy of image `addr` is on its way (`watch_readback`).
+pub fn late_pending(addr: u64) -> bool {
+    LATE.lock().unwrap().0.iter().any(|c| c.addr == addr)
+}
+
 /// Writes the newest finished copy of image `addr` to guest memory, if one
 /// has finished since the last call; older finished copies are dropped.
 pub fn take_late(mem: &mut GuestMemory, addr: u64) -> Result<(), String> {
@@ -415,6 +431,8 @@ pub struct Backend {
     /// Bound render targets.
     colors: Vec<Option<u64>>,
     depth: Option<u64>,
+    /// What the depth target was when it was bound (`restore_depth`).
+    depth_surface: Option<Surface>,
     /// (layer, level) rendered for each colour target, then depth.
     subs: Vec<(u32, u32)>,
     /// Layers a pass renders (gl_Layer picks one): 1, or every layer of
@@ -707,6 +725,7 @@ impl Backend {
             parked: Vec::new(),
             colors: Vec::new(),
             depth: None,
+            depth_surface: None,
             subs: Vec::new(),
             layers: 1,
             self_copies: Default::default(),
@@ -995,7 +1014,7 @@ impl Backend {
         let submit = self.stats.submits;
         let tracked = self.write_tracking;
         if let Some(img) = self.images.get_mut(&s.addr) {
-            if img.surface == s || (img.cube_compatible && img.surface.same_texels(&s)) {
+            if img.surface == s || (img.cube_compatible && img.surface.same_texels(&s)) || img.surface.same_layer(&s) {
                 // A texture the CPU writes (not the GPU): reload it when its
                 // memory changed. With page write tracking that is known
                 // exactly (poll_writes); otherwise contents are compared once
@@ -1151,6 +1170,9 @@ impl Backend {
             }
             if crate::env_flag!("SWRC_SAMPLE") {
                 eprintln!("[vk] surface 0x{:x} redefined (dirty {}): {:?} -> {:?}", s.addr, img.dirty, img.surface, s);
+            }
+            if img.rendered && img.surface.aliases(&s) && super::format_aliases() {
+                return self.reformat(s);
             }
             let old = self.images.remove(&s.addr).unwrap();
             self.end_rendering();
@@ -2492,6 +2514,7 @@ impl Backend {
             self.end_pass();
             self.colors = colors;
             self.depth = depth;
+            self.depth_surface = depth.and_then(|k| self.images.get(&k)).map(|i| i.surface);
             self.subs = subs;
             self.layers = layers;
             // One scale for the whole pass: the resolution scale when every
@@ -2504,6 +2527,43 @@ impl Backend {
                 self.promote_to(k, want);
             }
         }
+    }
+
+    /// Puts the bound depth target back when a texture of another size at
+    /// its address took its place (images are kept by address). Mario Tennis
+    /// Aces reads the scene's depth, at its dynamic resolution, in the pass
+    /// that binds a full size depth buffer over the same memory: the pass was
+    /// cut to the scene's size, older frames showing around it. The texture's
+    /// image stays alive, parked, with its views.
+    pub fn restore_depth(&mut self, mem: &GuestMemory) -> Result<(), String> {
+        let (Some(k), Some(s)) = (self.depth, self.depth_surface) else { return Ok(()) };
+        let size = |s: &Surface| (s.width, s.height);
+        if self.images.get(&k).is_some_and(|i| size(&i.surface) != size(&s)) {
+            self.image(mem, s)?;
+        }
+        Ok(())
+    }
+
+    /// The target at `s.addr` becomes `s`, the same texels in another format
+    /// (`Surface::aliases`). The old image is parked for the way back.
+    fn reformat(&mut self, s: Surface) -> Result<u64, String> {
+        self.end_pass();
+        let scale = self.images[&s.addr].scale;
+        let mut new = match self.parked.iter().position(|p| p.surface == s && p.scale == scale) {
+            Some(i) => self.parked.remove(i),
+            None => Image::new_scaled(&self.dev, s, scale)?,
+        };
+        let d = self.dev.device.clone();
+        self.barrier();
+        let cb = self.cmd();
+        new.transition(&d, cb, vk::ImageLayout::GENERAL);
+        let old = self.images.remove(&s.addr).unwrap();
+        super::target::copy_all(&d, cb, &old, &new);
+        (new.dirty, new.rendered) = (old.dirty, true);
+        self.images.insert(s.addr, new);
+        self.parked.push(old);
+        self.barrier();
+        Ok(s.addr)
     }
 
     /// Remakes image `key` at `want` (1 when it may not be scaled).

@@ -273,6 +273,22 @@ impl Surface {
         Surface { kind: o.kind, ..*self } == *o && arrayish(self.kind) && arrayish(o.kind)
     }
 
+    /// The same single layer, as a 2D texture and as an array of one: one
+    /// image, seen through views of either type (Mario Tennis Aces renders
+    /// its shadow map as the one and samples it as the other).
+    pub fn same_layer(&self, o: &Surface) -> bool {
+        let flat = |s: &Surface| matches!(s.kind, Kind::Tex2D | Kind::Array) && s.layers <= 1;
+        flat(self) && flat(o) && Surface { kind: o.kind, layers: o.layers, layer_size: o.layer_size, ..*self } == *o
+    }
+
+    /// The same memory and shape in another colour format of the same texel
+    /// size: the texels of one read as the other's.
+    pub fn aliases(&self, o: &Surface) -> bool {
+        let colour = |s: &Surface| !is_depth(s.format) && !is_compressed(s.format);
+        let bytes = |s: &Surface| vk_format(s.format).map(|(_, b)| b);
+        Surface { format: o.format, ..*self } == *o && self.format != o.format && colour(self) && colour(o) && bytes(self) == bytes(o)
+    }
+
     /// A texture as NVN describes it: `target` an NVNtextureTarget, `depth`
     /// its depth or layer count, `layer_size` bytes per layer. Every path
     /// that names a texture builds it here, so the same texture always gets

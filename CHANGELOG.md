@@ -4,6 +4,69 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.2.0 (16 December 2026)
+
+Eight more games, a full-screen home made for a controller, and online
+play with friends through your own server.
+
+**New games** (the README's table says what was tested in each, and with
+which update)
+
+- Pokémon Sword, with The Isle of Armor and The Crown Tundra
+- Pokémon Scarlet and Pokémon Violet
+- Kirby and the Forgotten Land, also with two players
+- Super Mario 3D World + Bowser's Fury
+- The Legend of Zelda: Echoes of Wisdom
+- Mario Tennis Aces
+- Mario Golf: Super Rush. Homeport can't prepare this one by itself yet:
+  its code is hidden in its data files and takes an extra step by hand.
+
+**Homeport**
+
+- A new look, and a full-screen home made for a controller: on a Steam
+  Deck, or on a PC with **full screen**, choose a game, play, and manage
+  saves without a mouse.
+- Versions sold in pairs (Sword and Shield, Scarlet and Violet) share one
+  place in the list.
+- A save's picture shows the game, not the black screen it saved on.
+- Windows: the window no longer flashes.
+- The note beside Updates and DLC says which update each game was tested
+  with.
+
+**Online with friends (experimental)**
+
+- **Play online with friends** starts a small server of your own on one of
+  your computers; the others on your home network find it and join.
+  Super Smash Bros. Ultimate's Quickplay and Battle Arenas work through it,
+  and so do visits by Dodo Code in Animal Crossing. It never connects to
+  Nintendo's servers.
+
+**Steam Deck**
+
+- Pictures go to the screen through Vulkan, and games that draw a smaller
+  picture in handheld mode fill the screen.
+- Movies: their pictures are converted on a thread of their own, and
+  decoding uses the processor's faster instructions, so they keep pace.
+- Sound runs at the Deck's own rate, with fewer gaps.
+
+**Fixes for every game**
+
+- Missing switch statements: more are found when a game is prepared, and
+  the movie sound gaps in Scarlet and Violet are gone. Prepare a game again
+  to get these.
+- Tessellation, storage images, layered and stencil textures, and draws
+  that read the picture they are drawing now work. Several new games need
+  them.
+- Grass and leaves in Pokémon Sword and Shield are cut to shape on every
+  graphics card, and their controls stay connected when docked.
+- Two shader translators no longer delete each other's files.
+
+**Known problems**
+
+- Kirby and the Forgotten Land asks "Would you like to connect online?" at
+  its first start. Choose the left button, whose label shows only once it is
+  selected; "Use" just asks again.
+
 ## 0.1.0 (9 December 2026)
 
 The first public release. Pokémon Shield, Animal Crossing: New Horizons

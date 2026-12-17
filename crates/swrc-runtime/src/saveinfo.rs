@@ -33,6 +33,35 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// A window picture (0xRRGGBB a pixel) made small, for a save's card.
+pub fn small(base: &[u32], w: usize, h: usize) -> crate::display::Frame {
+    let (sw, sh) = (w.min(480), (h * w.min(480) / w).max(1));
+    let mut rgba = Vec::with_capacity(sw * sh * 4);
+    for y in 0..sh {
+        for x in 0..sw {
+            // The mean of 2 x 2 points, so edges aren't jagged.
+            let at = |x2: usize, y2: usize| base[(y2 * h / (2 * sh)) * w + x2 * w / (2 * sw)];
+            let p = [at(2 * x, 2 * y), at(2 * x + 1, 2 * y), at(2 * x, 2 * y + 1), at(2 * x + 1, 2 * y + 1)];
+            rgba.extend([16, 8, 0].map(|s| (p.iter().map(|v| v >> s & 0xff).sum::<u32>() / 4) as u8));
+            rgba.push(255);
+        }
+    }
+    crate::display::Frame { width: sw as u32, height: sh as u32, rgba }
+}
+
+/// The picture with the most to see: the widest spread of brightness. A
+/// black screen with a "Saving..." box has little. Of equals the newest.
+pub fn liveliest(shots: &[crate::display::Frame]) -> Option<&crate::display::Frame> {
+    shots.iter().max_by_key(|f| {
+        let (mut n, mut sum, mut sq) = (0u64, 0u64, 0u64);
+        for p in f.rgba.as_chunks::<4>().0 {
+            let l = (p[0] as u64 * 3 + p[1] as u64 * 6 + p[2] as u64) / 10;
+            (n, sum, sq) = (n + 1, sum + l, sq + l * l);
+        }
+        (n * sq - sum * sum) / (n * n).max(1)
+    })
+}
+
 /// Records a save (called by the window with the picture on screen):
 /// `<id>_saved.bmp` and "saved_at" in saves.json.
 pub fn record(frame: &crate::display::Frame) {
@@ -115,6 +144,17 @@ pub fn date_text(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_save_shows_the_game_not_the_black_screen() {
+        use super::{liveliest, small};
+        let scene: Vec<u32> = (0..1280 * 720).map(|i| if i / 1280 / 90 % 2 == 0 { 0x40a040 } else { 0xe0e0ff }).collect();
+        let mut saving = vec![0u32; 1280 * 720];
+        saving[300 * 1280..300 * 1280 + 4000].fill(0xffffff);
+        let shots = [small(&scene, 1280, 720), small(&saving, 1280, 720), small(&[0; 64], 8, 8)];
+        assert_eq!((shots[0].width, shots[0].height, shots[0].rgba.len()), (480, 270, 480 * 270 * 4));
+        assert!(liveliest(&shots).unwrap().rgba == shots[0].rgba);
+    }
+
     #[test]
     fn dates_read_plainly() {
         let t = super::date_text(1_796_185_064);

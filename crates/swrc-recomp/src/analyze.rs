@@ -32,6 +32,8 @@ pub struct Program {
     pub unresolved_indirect_jumps: Vec<u64>,
     /// Instructions the runtime is asked about first (hooks.rs).
     pub hooks: BTreeSet<u64>,
+    /// Functions compiled for size (the config's `small`).
+    pub small: BTreeSet<u64>,
 }
 
 /// How a direct branch target is treated from inside function `start`.
@@ -144,13 +146,14 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
     let in_late = |a: &u64| late.iter().any(|(lo, hi)| (*lo..*hi).contains(a));
     let late_pads = std::env::var("SWRC_LATE_PADS").map_or(true, |v| v != "0");
     let mut stops: BTreeSet<u64> = BTreeSet::new();
+    let split = |a: u64| cfg.split_pads.iter().any(|[lo, hi]| (*lo..*hi).contains(&a));
     for &a in &img.landing_pads {
         if !img.in_text(a) {
             continue;
         }
-        if !in_late(&a) {
+        if !in_late(&a) && !split(a) {
             seeds.insert(a);
-        } else if late_pads {
+        } else if late_pads || split(a) {
             seeds.insert(a);
             strong.insert(a);
             stops.insert(a);
@@ -194,7 +197,7 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
                 continue;
             }
             let block = stops.contains(&start);
-            let (func, new_funcs, new_blocks) = walk(img, &strong, &stops, &tables, start, skip.contains(&start), block);
+            let (func, new_funcs, new_blocks) = walk(img, &strong, &stops, &tables, start, skip.contains(&start), block, cfg.end_at_starts);
             for t in new_blocks {
                 if img.in_text(t) && !prog.functions.contains_key(&t) {
                     stops.insert(t);
@@ -270,6 +273,7 @@ fn walk(
     start: u64,
     skipped: bool,
     block: bool,
+    end_at_starts: bool,
 ) -> (Function, Vec<u64>, Vec<u64>) {
     let mut func = Function {
         start,
@@ -291,11 +295,13 @@ fn walk(
         return (func, new_funcs, new_blocks);
     }
     let mut todo = vec![start];
+    // Addresses right after a call that another function starts at.
+    let mut ends: BTreeSet<u64> = BTreeSet::new();
     while let Some(a) = todo.pop() {
         if func.insns.contains_key(&a) || !img.in_text(a) {
             continue;
         }
-        if a != start && stops.contains(&a) {
+        if a != start && (stops.contains(&a) || ends.contains(&a)) {
             new_funcs.push(a);
             continue;
         }
@@ -305,6 +311,9 @@ fn walk(
             Flow::Next | Flow::IndirectCall(_) => todo.push(a + 4),
             Flow::Call(t) => {
                 new_funcs.push(*t);
+                if end_at_starts && strong.contains(&(a + 4)) {
+                    ends.insert(a + 4);
+                }
                 todo.push(a + 4);
             }
             Flow::Branch(t) => {

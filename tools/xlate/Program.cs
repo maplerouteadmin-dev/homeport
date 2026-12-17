@@ -13,6 +13,7 @@
 //          "tex": {slot: type}, "img": {slot: {type, fmt}}, "attr": {loc: float|sint|uint}, "fout": {idx: ...},
 //          "local": [x, y, z], "shared": bytes, "debug": bool, "reduced": bool, "softfloat64": bool,
 //          "early_fragment_tests": bool, "sbuf_align": int, "subgroup": int, "gather_bias": int,
+//          "tess": [domain 0 lines|1 triangles|2 quads, spacing 0 equal|1 odd|2 even, clockwise 0|1],
 //          "tfb": {"strides": [4 ints], "locs": [4 hex strings: 128 output word indices each, 0xff unused]} }
 //   Output: <out>/<key>.spv and <out>/<key>.res.json (resource bindings, queried slots, notes).
 //
@@ -151,12 +152,24 @@ static class SwrcXlate
                 alphaRef = (float)at[1];
             }
             // VK_EXT_depth_clip_control handles NVN's [-1, 1] depth, so the shader is never rewritten for it.
-            return new GpuGraphicsState(earlyZ, InputTopology.Triangles, false, TessPatchType.Triangles, TessSpacing.EqualSpacing,
+            // A tessellation evaluation shader's mode: [domain, spacing as Maxwell numbers it, clockwise].
+            TessPatchType patch = TessPatchType.Triangles;
+            TessSpacing spacing = TessSpacing.EqualSpacing;
+            bool tessCw = false;
+            if (_job["tess"] is JsonArray tm && tm.Count == 3)
+            {
+                patch = (TessPatchType)(int)tm[0];
+                spacing = (int)tm[1] switch { 1 => TessSpacing.FractionalOddSpacing, 2 => TessSpacing.FractionalEventSpacing, _ => TessSpacing.EqualSpacing };
+                tessCw = (int)tm[2] != 0;
+            }
+            return new GpuGraphicsState(earlyZ, InputTopology.Triangles, tessCw, patch, spacing,
                 false, false, false, false, false, 1f, alphaOp, alphaRef, attr, false, fout, false,
                 false /* no Y flip */, true /* origin upper-left */, false);
         }
 
         public bool QueryHostSupportsDepthClipControl() => true;
+        // NVIDIA's alone: a passthrough geometry shader becomes an ordinary one.
+        public bool QueryHostSupportsGeometryShaderPassthrough() => false;
         // Render targets whose format is an unsigned float: "uflt": [rt, ...].
         public bool QueryFlushUnsignedFloatOutput(int rtIndex) =>
             _job["uflt"] is JsonArray u && u.Any(n => (int)n == rtIndex);

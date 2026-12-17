@@ -1,0 +1,87 @@
+--- a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMemory.cs
++++ b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMemory.cs
+@@ -468,6 +468,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
+                 return;
+             }
+ 
++            if (context.DirectOutputStores)
++            {
++                EmitDirectOutputStore(context, rd);
++                return;
++            }
++
+             int count = GetVectorCount((LsSize)size);
+             StorageKind storageKind = GetStorageKind((LsSize)size);
+ 
+@@ -487,6 +493,42 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             }
+         }
+ 
++        // NVN's compiler has some tessellation control shaders write their per-vertex outputs
++        // not with AST but with plain stores into the stage's output buffer (its address comes
++        // from S2R DIRECTCBEWRITEADDRESS), one store per component, in the order of the
++        // header's output map. The stores after those fill in the buffer's vertex index lists,
++        // which the host makes itself.
++        private static void EmitDirectOutputStore(EmitterContext context, int rd)
++        {
++            // The output map of a vertex, tessellation or geometry header starts in the middle
++            // of word 12: one bit for each component, from attribute offset 0.
++            const int OmapStart = 12 * 32 + 16;
++            const int OmapBits = 160;
++
++            System.ReadOnlySpan<int> header = System.Runtime.InteropServices.MemoryMarshal.Cast<ulong, int>(
++                context.TranslatorContext.GpuAccessor.GetCode(context.TranslatorContext.Address, 0x50));
++
++            int remaining = context.DirectOutputStoreCount++;
++
++            for (int bit = 0; bit < OmapBits; bit++)
++            {
++                int position = OmapStart + bit;
++
++                if (((header[position >> 5] >> (position & 31)) & 1) != 0 && remaining-- == 0)
++                {
++                    int offset = bit * 4;
++
++                    if (offset >= AttributeConsts.UserAttributeBase && offset < AttributeConsts.UserAttributeEnd)
++                    {
++                        context.TranslatorContext.AttributeUsage.SetOutputUserAttribute((offset - AttributeConsts.UserAttributeBase) / 16);
++                    }
++
++                    AttributeMap.GenerateAttributeStore(context, offset, isPerPatch: false, Register(rd, RegisterType.Gpr));
++                    return;
++                }
++            }
++        }
++
+         private static StorageKind GetStorageKind(LsSize size)
+         {
+             return size switch
+--- a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMove.cs
++++ b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMove.cs
+@@ -79,6 +79,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
+                     src = EmitLoadSubgroupLaneId(context);
+                     break;
+ 
++                case SReg.DirectCbeWriteAddressLow:
++                case SReg.DirectCbeWriteAddressHigh:
++                    // The address itself is of no use, the stores to it are outputs.
++                    context.DirectOutputStores = context.TranslatorContext.Definitions.Stage == ShaderStage.TessellationControl;
++                    src = Const(0);
++                    break;
++
+                 case SReg.InvocationId:
+                     src = context.Load(StorageKind.Input, IoVariable.InvocationId);
+                     break;
+--- a/src/Ryujinx.Graphics.Shader/Translation/EmitterContext.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/EmitterContext.cs
+@@ -22,6 +22,10 @@ namespace Ryujinx.Graphics.Shader.Translation
+         public Block CurrBlock { get; set; }
+         public InstOp CurrOp { get; set; }
+ 
++        // Outputs written as memory (see InstEmit.EmitDirectOutputStore).
++        public bool DirectOutputStores { get; set; }
++        public int DirectOutputStoreCount { get; set; }
++
+         public int OperationsCount => _operations.Count;
+ 
+         private readonly struct BrxTarget

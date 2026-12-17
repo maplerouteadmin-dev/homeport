@@ -1,6 +1,6 @@
 # Pokémon Scarlet: the game profile (docs/process.md).
 # Not read by the tools yet (see the roadmap). Status as of 14 December 2026:
-# boots, plays the opening and the open world (via Violet); not in SUPPORTED.
+# boots, plays the opening and the open world (via Violet).
 
 title_id = "0100A3D008C5C000"
 name = "Pokémon Scarlet"

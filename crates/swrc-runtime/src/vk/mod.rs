@@ -83,6 +83,22 @@ pub fn self_reads() -> bool {
     (SELF_READS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_SELF_READS")) && !crate::env_flag!("SWRC_NO_SELF_READS")
 }
 
+static FORMAT_ALIASES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A target used again as a texture of the same shape but another colour
+/// format (Mario Tennis Aces renders the finished picture as sRGB and reads
+/// it as plain RGBA8, two NVN textures over one memory) keeps its texels.
+/// Otherwise the second is loaded from guest memory, where the GPU's
+/// picture never was: black. Per game (quirks.rs); SWRC_FORMAT_ALIASES=1
+/// turns it on for any game, SWRC_NO_FORMAT_ALIASES=1 off.
+pub fn set_format_aliases(on: bool) {
+    FORMAT_ALIASES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn format_aliases() -> bool {
+    (FORMAT_ALIASES.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_FORMAT_ALIASES")) && !crate::env_flag!("SWRC_NO_FORMAT_ALIASES")
+}
+
 static STORAGE_ON_DEMAND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Addresses of the 2D images bound as storage images so far (on demand).
 static STORAGE_WANTED: std::sync::Mutex<std::collections::BTreeSet<u64>> = std::sync::Mutex::new(std::collections::BTreeSet::new());

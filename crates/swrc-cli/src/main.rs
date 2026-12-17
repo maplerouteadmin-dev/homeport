@@ -1143,9 +1143,10 @@ const FONT_ARCHIVES: std::ops::RangeInclusive<u64> = 0x0100_0000_0000_0810..=0x0
 
 /// System data archives games open by data ID (OpenDataStorageByDataId),
 /// kept as RomFS images in `<fonts>/sysdata/<id>.romfs`: the bad-word lists
-/// (NgWord, NgWord2: Animal Crossing 1.0.0 opens NgWord2 at start) and the
+/// (NgWord, NgWord2: Animal Crossing 1.0.0 opens NgWord2 at start), the Mii
+/// models and textures (Mario Golf: Super Rush opens them after its movie) and the
 /// time zone database.
-const SYSTEM_DATA: [u64; 3] = [0x0100_0000_0000_0806, 0x0100_0000_0000_080E, 0x0100_0000_0000_0823];
+const SYSTEM_DATA: [u64; 4] = [0x0100_0000_0000_0802, 0x0100_0000_0000_0806, 0x0100_0000_0000_080E, 0x0100_0000_0000_0823];
 
 /// Copies the .bfttf files out of the firmware's font archives, and the
 /// system data archives in SYSTEM_DATA.
@@ -2036,6 +2037,8 @@ fn run_module(r: &Run) -> Result<i32> {
 const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     ("01006a800016e000", include_str!("../../../games/01006a800016e000.recomp.toml")),
     ("01008f6008c5e000", include_str!("../../../games/01008f6008c5e000.recomp.toml")),
+    ("0100c9c00e25c000", include_str!("../../../games/0100c9c00e25c000.recomp.toml")),
+    ("0100bde00862a000", include_str!("../../../games/0100bde00862a000.recomp.toml")),
     // Scarlet 4.0.0's code is Violet 4.0.0's at the same addresses (one
     // version flag and the build ID differ): Violet's settings.
     ("0100a3d008c5c000", include_str!("../../../games/01008f6008c5e000.recomp.toml")),

@@ -16,6 +16,8 @@ const SHIELD: u64 = 0x0100_8DB0_08C2_C000;
 const LINKS_AWAKENING: u64 = 0x0100_6BB0_0C6F_0000;
 /// The Legend of Zelda: Echoes of Wisdom.
 const ECHOES: u64 = 0x0100_8CF0_1BAA_C000;
+const TENNIS_ACES: u64 = 0x0100_bde0_0862_a000;
+const GOLF_SUPER_RUSH: u64 = 0x0100_c9c0_0e25_c000;
 /// Super Mario Odyssey.
 pub const ODYSSEY: u64 = 0x0100_0000_0001_0000;
 /// Super Mario 3D World + Bowser's Fury.
@@ -46,7 +48,8 @@ pub fn vamm_alias_size(program_id: u64) -> u64 {
     if let Some(v) = crate::envs::var("SWRC_ALIAS_SIZE").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
         return v;
     }
-    if matches!(program_id, SCARLET | VIOLET) {
+    // Mario Golf: Super Rush: nninitStartup sets up such an allocator too.
+    if matches!(program_id, SCARLET | VIOLET | GOLF_SUPER_RUSH) {
         0x4_0000_0000
     } else {
         crate::kernel::layout::VAMM_ALIAS_SIZE
@@ -252,6 +255,37 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // Link's Awakening's): imported where memory is copied (AMD on Linux).
         crate::vk::set_import_written(true);
         k.log_line("[quirks] Echoes of Wisdom: pools the GPU writes imported where memory is copied".to_string());
+    }
+    if k.program_id == GOLF_SUPER_RUSH {
+        // A hole's height map is drawn once, as the hole loads, into three
+        // 1024x1024 layers; with those draws skipped while their shaders
+        // compiled, the ground was missing for the whole hole.
+        crate::vk::pipeline::set_draws_wait(true);
+        // Its lists for single objects go into blocks of a few hundred bytes.
+        crate::nvn::set_count_small_blocks(true);
+        // The map of a hole's surfaces is drawn into a linear 320x480 image
+        // that the CPU reads, its size taken from past the end of a bound
+        // storage buffer: without either every place was out of bounds for
+        // the computer's players, who then hit 80 yards and gave up.
+        crate::nvn::set_linear_read_back(320 * 480);
+        crate::vk::draw::set_storage_past_size(0x20);
+        k.log_line("[quirks] Mario Golf: draws wait for their shaders and pipelines, small command memory is counted whole, linear targets are written back".to_string());
+    }
+    if matches!(k.program_id, TENNIS_ACES | GOLF_SUPER_RUSH) {
+        // (One engine: what goes for Tennis goes for Golf.)
+        // The finished 3D picture is rendered as sRGB and read back as plain
+        // RGBA8 by the anti-aliasing pass: without its texels every court
+        // and the adventure map were black behind the menus.
+        crate::vk::set_format_aliases(true);
+        k.log_line("[quirks] Mario Tennis/Golf: targets keep their texels across formats (SWRC_NO_FORMAT_ALIASES=1: off)".to_string());
+        // Compute shaders writing images.
+        crate::vk::set_storage_images(true);
+        crate::vk::set_storage_on_demand(true);
+        k.log_line("[quirks] Mario Tennis/Golf: storage images (SWRC_NO_STORAGE_IMAGES=1: off)".to_string());
+        // Buffers compute shaders write stay the title's own memory where
+        // memory is copied (AMD on Linux).
+        crate::vk::set_import_written(true);
+        k.log_line("[quirks] Mario Tennis/Golf: pools the GPU writes imported where memory is copied".to_string());
     }
     if k.program_id == ODYSSEY && !crate::env_flag!("SWRC_SMO_ASYNC") {
         // It renders its colour grading table (8x8x8, one draw into eight

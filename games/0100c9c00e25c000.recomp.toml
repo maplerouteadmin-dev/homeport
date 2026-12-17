@@ -1,0 +1,41 @@
+# Mario Golf: Super Rush 4.0.0: recompile settings, used by `swrc recomp` for
+# this title id.
+#
+# The game's own code is an NRO inside its data archive (format CRA): run once
+# with SWRC_SAVE_NRO=<game>/nro to save it, then recompile.
+
+# Functions end at a call that never returns, as in Mario Tennis Aces (the
+# same engine): 594 MB of C instead of 739.
+end_at_starts = true
+
+# A 6,000-instruction function of vector maths in that NRO: clang spent more
+# than seven minutes on it at /O2, 12 seconds for size.
+small = [0xa056010]
+
+# The game derives its movie player's decoder from the SDK's movie::Decoder:
+# the runtime takes over the decoder's functions one by one (movie.rs,
+# METHODS), as for Mario Tennis Aces. Without them the opening movie never
+# starts and the picture stays black.
+hle_try = [
+    "_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi",
+    "_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi",
+    "_ZN5movie7DecoderD1Ev",
+    "_ZN5movie7DecoderD2Ev",
+    "_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE",
+    "_ZN5movie7Decoder20RegisterClientEventsEPNS_13DecoderEventsE",
+    "_ZN5movie7Decoder15GetOutputFormatEPNS_9MediaDataE",
+    "_ZN5movie7Decoder5StartEv",
+    "_ZN5movie7Decoder4StopEv",
+    "_ZN5movie7Decoder5ResetEv",
+    "_ZN5movie7Decoder5FlushEv",
+    "_ZN5movie7Decoder23AcquireInputBufferIndexEPiS1_",
+    "_ZN5movie7Decoder14GetInputBufferEiPNS_6BufferE",
+    "_ZN5movie7Decoder24SendInputBufferForDecodeEiiilj",
+    "_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_",
+    "_ZN5movie7Decoder15GetOutputBufferEiPNS_6BufferE",
+    "_ZN5movie7Decoder19GetOutputBufferSizeEPiS1_",
+    "_ZN5movie7Decoder24ReleaseOutputBufferIndexEi",
+    "_ZN5movie7Decoder12GetLastErrorEv",
+    "_ZN5movie7Decoder15GetOutputBufferEiPNS_6BufferEPNS_9MediaDataE",
+    "_ZN5movie7Decoder21GetOutputBufferFormatEiPNS_9MediaDataE",
+]

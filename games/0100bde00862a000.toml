@@ -1,0 +1,47 @@
+# Mario Tennis Aces: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 16 December 2026:
+# plays from a new game into its first adventure match, and whole Free Play
+# matches, on the PC and a Steam Deck; not in SUPPORTED.
+
+title_id = "0100BDE00862A000"
+name = "Mario Tennis Aces"
+versions = ["3.1.0"]
+tested_version = "3.1.0"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "The opening movies, the first stadium scenes and dialogue"
+status = "pass"
+
+[[checkpoint]]
+name = "The adventure map: shadows, menu, walking between stops"
+status = "pass"
+
+[[checkpoint]]
+name = "Bask Ruins: the lessons and rallies against Dry Bones"
+status = "pass"
+
+[[checkpoint]]
+name = "A save reloaded in a fresh start"
+status = "pass"
+
+[[checkpoint]]
+name = "Handheld, with an empty shader cache: title, menu, map, match"
+status = "pass"
+
+[[checkpoint]]
+name = "A whole match in Free Play"
+status = "pass"
+
+[[checkpoint]]
+name = "A tournament"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck: the map and a match, handheld and docked, and the sound"
+status = "pass"
+
+[[checkpoint]]
+name = "Soak: two hours unattended"
+status = "open"

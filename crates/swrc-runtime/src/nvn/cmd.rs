@@ -198,9 +198,26 @@ const CONTROL_BYTES: u64 = 8;
 /// What a buffer reports before the title gives it memory.
 const DEFAULT_MEMORY: u64 = 0x10_0000;
 
+/// Small blocks (up to `SMALL_BLOCK` bytes) count every command recorded into
+/// them, past their size too. Mario Golf gives each object a block of about
+/// what it measured, records several lists into it and drops a list whose
+/// recording left the used amounts as they were: at the cap below, most of a
+/// hole's ground, trees and players (quirks.rs).
+static COUNT_SMALL_BLOCKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const SMALL_BLOCK: u64 = 0x1000;
+
+pub fn set_count_small_blocks(on: bool) {
+    COUNT_SMALL_BLOCKS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl MemUse {
     fn record(&mut self) {
-        let cap = |size: u64| if size == 0 { DEFAULT_MEMORY } else { size }.saturating_sub(0x100);
+        let exact = COUNT_SMALL_BLOCKS.load(std::sync::atomic::Ordering::Relaxed);
+        let cap = |size: u64| match size {
+            1..=SMALL_BLOCK if exact => u64::MAX,
+            0 => DEFAULT_MEMORY - 0x100,
+            _ => size.saturating_sub(0x100),
+        };
         self.command_used = (self.command_used + COMMAND_BYTES).min(cap(self.command_size));
         self.control_used = (self.control_used + CONTROL_BYTES).min(cap(self.control_size));
     }
@@ -215,6 +232,20 @@ impl MemUse {
 
 /// Records `op` into command buffer `cb`, counting its memory use.
 fn record_op(s: &mut State, cb: u64, op: Op) {
+    // CopyCommands takes the commands as they are now: Mario Tennis Aces
+    // records each object into a scratch buffer, measures it, copies it into
+    // memory of the object's own and reuses the scratch memory. (A handle we
+    // don't know stays a call, reported when it runs.)
+    if op.kind == K::CopyCommands {
+        let handles: Vec<u64> = op.data.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
+        if let Some(lists) = handles.iter().map(|h| s.lists.get(h).map(|e| e.0.clone())).collect::<Option<Vec<_>>>() {
+            for o in lists.iter().flat_map(|l| l.iter()) {
+                s.recording.entry(cb).or_default().push(o.clone());
+                s.memory.entry(cb).or_default().record();
+            }
+            return;
+        }
+    }
     s.recording.entry(cb).or_default().push(op);
     s.memory.entry(cb).or_default().record();
 }
@@ -225,7 +256,7 @@ fn memory_query(cb: u64, control: bool) -> (u64, u64, u64) {
     let s = state().lock().unwrap();
     let m = s.memory.get(&cb).copied().unwrap_or_default();
     let (size, used) = (m.size(control), m.used(control));
-    (size, used, size - used)
+    (size, used, size.saturating_sub(used))
 }
 
 fn state() -> &'static Mutex<State> {
@@ -297,6 +328,58 @@ pub fn download_image_late(k: &mut crate::kernel::Kernel, addr: u64) {
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             eprintln!("[nvn] read-back of 0x{addr:x}: {e}");
+        }
+    }
+}
+
+/// Linear colour targets are written back to guest memory: a title draws
+/// into one to read it on the CPU (block-linear targets it would copy to a
+/// buffer first, which writes them back anyway). Mario Golf draws a hole's
+/// map of surfaces that way and takes the playable area from it (quirks.rs).
+/// Only targets of up to this many pixels: each read-back waits for the GPU
+/// (Golf also draws a 1024x1024 linear one every frame, for the GPU only).
+static LINEAR_READ_BACK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The linear targets drawn to so far.
+static LINEAR_TARGETS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+pub fn set_linear_read_back(max_pixels: u32) {
+    LINEAR_READ_BACK.store(max_pixels, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A colour target was bound: a linear one is copied after each submission
+/// that draws to it, and `land_linear_targets` writes the copy to memory.
+fn note_linear_target(t: &Target) {
+    let max = LINEAR_READ_BACK.load(std::sync::atomic::Ordering::Relaxed);
+    if max == 0 {
+        return;
+    }
+    let mut l = LINEAR_TARGETS.lock().unwrap();
+    let known = l.iter().position(|a| *a == t.addr);
+    match (known, t.linear_stride != 0 && t.width * t.height <= max) {
+        (None, true) => {
+            l.push(t.addr);
+            crate::vk::backend::watch_readback(t.addr);
+        }
+        (Some(i), false) => {
+            l.swap_remove(i);
+            crate::vk::backend::unwatch_readback(t.addr);
+        }
+        _ => {}
+    }
+}
+
+/// Writes the linear targets the last submission drew to guest memory, before
+/// the title hears that the submission is done (it reads them then).
+fn land_linear_targets(g: &mut Backend, mem: &mut crate::memory::GuestMemory) {
+    let l = LINEAR_TARGETS.lock().unwrap();
+    let drawn: Vec<u64> = l.iter().copied().filter(|a| crate::vk::backend::late_pending(*a)).collect();
+    if drawn.is_empty() {
+        return;
+    }
+    g.wait_idle();
+    for a in drawn {
+        if let Err(e) = crate::vk::backend::take_late(mem, a) {
+            eprintln!("[nvn] read-back of 0x{a:x}: {e}");
         }
     }
 }
@@ -459,6 +542,7 @@ fn queue() -> &'static Queue {
                                     // Runs on the GPU while the next job records.
                                     g.tag = executed;
                                     g.submit();
+                                    land_linear_targets(&mut g, &mut x.k.mem);
                                     completed(g.completed_tag);
                                     finish_presents(&mut g);
                                 }
@@ -1113,6 +1197,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     s.depth = depth.map(|t| t.addr);
                     s.subs = subs.clone();
                 }
+                colors.iter().flatten().for_each(note_linear_target);
                 if let Some(mut g) = gpu() {
                     let mut key = |t: Option<Target>, c: &mut Exec| {
                         let t = t?;
@@ -1269,7 +1354,8 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                         Some(_) => gpu_error(c, "command calls", "nested more than 8 deep".into()),
                         None => {
                             if crate::env_flag!("SWRC_CMDSTATS") {
-                                eprintln!("[cmdlist] f{} unknown handle 0x{h:x}", PRESENTS.load(std::sync::atomic::Ordering::Relaxed));
+                                let why = DROPPED.lock().unwrap().get(&h).copied();
+                                eprintln!("[cmdlist] f{} unknown handle 0x{h:x}: dropped {why:x?}", PRESENTS.load(std::sync::atomic::Ordering::Relaxed));
                             }
                             gpu_error(c, "command calls", format!("unknown command handle 0x{h:x}"))
                         }
@@ -1974,6 +2060,10 @@ fn delta_scan(c: &mut Exec, n: u64) {
 /// KEEP_RECENT recordings go, least recently used first.
 /// SWRC_CMDSTATS: command lists recorded and submitted (and their draws),
 /// printed every 300 frames: draws recorded but never submitted show here.
+/// SWRC_CMDSTATS: how a list was dropped (its memory reused, or the count
+/// bounded), in which frame, with how many draws and from which memory.
+static DROPPED: Mutex<std::collections::BTreeMap<u64, (&'static str, u64, usize, (u64, u64))>> = Mutex::new(std::collections::BTreeMap::new());
+
 pub(super) static CMDSTATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 fn is_draw(k: K) -> bool {
@@ -2032,7 +2122,10 @@ fn end_recording(s: &mut State, cmdbuf: u64) -> u64 {
         old.sort_unstable();
         let excess = s.lists.len() - MAX_LISTS * 3 / 4;
         for (_, h) in old.into_iter().take(excess) {
-            s.lists.remove(&h);
+            let l = s.lists.remove(&h);
+            if crate::env_flag!("SWRC_CMDSTATS") {
+                DROPPED.lock().unwrap().insert(h, ("limit", now, l.map_or(0, |l| l.0.iter().filter(|o| is_draw(o.kind)).count()), (0, 0)));
+            }
         }
         let lists = &s.lists;
         let mut by_region = std::mem::take(&mut s.by_region);
@@ -2051,7 +2144,11 @@ fn add_command_memory(cb: u64, region: (u64, u64), size: u64) {
     let mut s = state().lock().unwrap();
     if let Some(old) = s.by_region.remove(&region) {
         for h in old {
-            s.lists.remove(&h);
+            let l = s.lists.remove(&h);
+            if crate::env_flag!("SWRC_CMDSTATS") {
+                let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+                DROPPED.lock().unwrap().insert(h, ("reused", now, l.map_or(0, |l| l.0.iter().filter(|o| is_draw(o.kind)).count()), region));
+            }
         }
     }
     let e = s.memory.entry(cb).or_default();

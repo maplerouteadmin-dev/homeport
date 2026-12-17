@@ -27,7 +27,7 @@ Copy-Item target\release\swrc.exe, target\release\swrc-gui.exe, target\release\s
 # The shader translator as one self-contained file beside swrc.exe (players
 # needn't install .NET).
 dotnet publish tools\xlate\swrc_xlate.csproj -c Release -r win-x64 --self-contained `
-    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o dist\xlate-windows
+    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true "-p:PathMap=$((Get-Location).Path)=/homeport" -o dist\xlate-windows
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
 Copy-Item dist\xlate-windows\swrc_xlate.exe $out
 

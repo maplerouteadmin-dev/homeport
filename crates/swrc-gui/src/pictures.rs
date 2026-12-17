@@ -1,0 +1,110 @@
+//! Pictures of Homeport's screens without a window (tests, run by hand):
+//! egui drawn into a texture. Screens and sizes to look at after a change to
+//! the look; also what the idle window asks to be drawn again.
+
+use eframe::{egui, egui_wgpu, wgpu};
+
+pub struct Stage {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    renderer: egui_wgpu::Renderer,
+    pub ctx: egui::Context,
+    pub time: f64,
+    /// Pixels, and pixels a point.
+    size: (u32, u32),
+    scale: f32,
+}
+
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+impl Stage {
+    pub fn new(size: (u32, u32), scale: f32) -> Stage {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("a GPU");
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("a device");
+        let renderer = egui_wgpu::Renderer::new(&device, FORMAT, Default::default());
+        Stage { device, queue, renderer, ctx: egui::Context::default(), time: 0.0, size, scale }
+    }
+
+    /// One frame: how long until the next one it asked for, and its pixels
+    /// when `keep`.
+    pub fn frame(&mut self, events: Vec<egui::Event>, keep: bool, ui: &mut dyn FnMut(&egui::Context)) -> (std::time::Duration, Option<image::RgbaImage>) {
+        self.time += 1.0 / 60.0;
+        let (w, h) = self.size;
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32) / self.scale / self.ctx.zoom_factor())),
+            time: Some(self.time),
+            predicted_dt: 1.0 / 60.0,
+            focused: true,
+            max_texture_side: Some(8192),
+            events,
+            ..Default::default()
+        };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(self.scale);
+        let out = self.ctx.run(input, |ctx| ui(ctx));
+        let delay = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(std::time::Duration::MAX);
+        for (id, d) in &out.textures_delta.set {
+            self.renderer.update_texture(&self.device, &self.queue, *id, d);
+        }
+        let picture = keep.then(|| self.draw(out.shapes, out.pixels_per_point));
+        for id in &out.textures_delta.free {
+            self.renderer.free_texture(id);
+        }
+        (delay, picture)
+    }
+
+    fn draw(&mut self, shapes: Vec<egui::epaint::ClippedShape>, ppp: f32) -> image::RgbaImage {
+        let (w, h) = self.size;
+        let jobs = self.ctx.tessellate(shapes, ppp);
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: ppp };
+        let extent = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let more = self.renderer.update_buffers(&self.device, &self.queue, &mut enc, &jobs, &screen);
+        {
+            let mut pass = enc
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    ..Default::default()
+                })
+                .forget_lifetime();
+            self.renderer.render(&mut pass, &jobs, &screen);
+        }
+        let row = (w * 4).next_multiple_of(256);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        enc.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+            },
+            extent,
+        );
+        self.queue.submit(more.into_iter().chain([enc.finish()]));
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        self.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let data = buffer.slice(..).get_mapped_range();
+        let pixels: Vec<u8> = data.chunks(row as usize).flat_map(|r| &r[..w as usize * 4]).copied().collect();
+        image::RgbaImage::from_raw(w, h, pixels).unwrap()
+    }
+}

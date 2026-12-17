@@ -1,0 +1,45 @@
+# Mario Tennis Aces 3.1.0: recompile settings, used by `swrc recomp` for this
+# title id.
+#
+# Its container functions end in a call that never returns, right before the
+# next one: each was lifted with all those after it (130 MB of C, two files
+# clang did not get through on a Steam Deck).
+end_at_starts = true
+
+# The game derives its movie player from the SDK's movie::Decoder (an SDK 4
+# one, without the priority argument): the runtime takes over the decoder's
+# functions one by one (movie.rs, METHODS).
+hle_try = [
+    "_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeE",
+    "_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeE",
+    "_ZN5movie7DecoderD1Ev",
+    "_ZN5movie7DecoderD2Ev",
+    "_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE",
+    "_ZN5movie7Decoder20RegisterClientEventsEPNS_13DecoderEventsE",
+    "_ZN5movie7Decoder15GetOutputFormatEPNS_9MediaDataE",
+    "_ZN5movie7Decoder5StartEv",
+    "_ZN5movie7Decoder4StopEv",
+    "_ZN5movie7Decoder5ResetEv",
+    "_ZN5movie7Decoder5FlushEv",
+    "_ZN5movie7Decoder23AcquireInputBufferIndexEPiS1_",
+    "_ZN5movie7Decoder14GetInputBufferEiPNS_6BufferE",
+    "_ZN5movie7Decoder24SendInputBufferForDecodeEiiilj",
+    "_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_",
+    "_ZN5movie7Decoder15GetOutputBufferEiPNS_6BufferE",
+    "_ZN5movie7Decoder19GetOutputBufferSizeEPiS1_",
+    "_ZN5movie7Decoder24ReleaseOutputBufferIndexEi",
+    "_ZN5movie7Decoder12GetLastErrorEv",
+    "_ZN5movie7Decoder15GetOutputBufferEiPNS_6BufferEPNS_9MediaDataE",
+    "_ZN5movie7Decoder21GetOutputBufferFormatEiPNS_9MediaDataE",
+]
+
+# The sdk's C++ name demangler (0xb734000, 27,000 instructions after
+# inlining) has about 150 landing pads: each was lifted as a copy of the rest
+# of it, 400 MB of C that the compiler could not finish.
+split_pads = [[0xb734000, 0xb74ff34]]
+
+# A 7-way switch in subsdk0's audio decoder; its range check sits two
+# branches before the `br`, where the detection doesn't look.
+[[jump_tables]]
+branch = 0xae45b90
+targets = [0xae45bdc, 0xae45d68, 0xae45c34, 0xae45b94, 0xae45b94, 0xae45b94, 0xae45cd8]

@@ -468,6 +468,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 return;
             }
 
+            if (context.DirectOutputStores)
+            {
+                EmitDirectOutputStore(context, rd);
+                return;
+            }
+
             int count = GetVectorCount((LsSize)size);
             StorageKind storageKind = GetStorageKind((LsSize)size);
 
@@ -484,6 +490,42 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 Operand addrLowOffset = context.IAdd(srcA, Const(offset + index * 4));
 
                 context.Store(storageKind, addrLowOffset, addrHigh, value);
+            }
+        }
+
+        // NVN's compiler has some tessellation control shaders write their per-vertex outputs
+        // not with AST but with plain stores into the stage's output buffer (its address comes
+        // from S2R DIRECTCBEWRITEADDRESS), one store per component, in the order of the
+        // header's output map. The stores after those fill in the buffer's vertex index lists,
+        // which the host makes itself.
+        private static void EmitDirectOutputStore(EmitterContext context, int rd)
+        {
+            // The output map of a vertex, tessellation or geometry header starts in the middle
+            // of word 12: one bit for each component, from attribute offset 0.
+            const int OmapStart = 12 * 32 + 16;
+            const int OmapBits = 160;
+
+            System.ReadOnlySpan<int> header = System.Runtime.InteropServices.MemoryMarshal.Cast<ulong, int>(
+                context.TranslatorContext.GpuAccessor.GetCode(context.TranslatorContext.Address, 0x50));
+
+            int remaining = context.DirectOutputStoreCount++;
+
+            for (int bit = 0; bit < OmapBits; bit++)
+            {
+                int position = OmapStart + bit;
+
+                if (((header[position >> 5] >> (position & 31)) & 1) != 0 && remaining-- == 0)
+                {
+                    int offset = bit * 4;
+
+                    if (offset >= AttributeConsts.UserAttributeBase && offset < AttributeConsts.UserAttributeEnd)
+                    {
+                        context.TranslatorContext.AttributeUsage.SetOutputUserAttribute((offset - AttributeConsts.UserAttributeBase) / 16);
+                    }
+
+                    AttributeMap.GenerateAttributeStore(context, offset, isPerPatch: false, Register(rd, RegisterType.Gpr));
+                    return;
+                }
             }
         }
 

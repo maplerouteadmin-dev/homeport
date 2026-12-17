@@ -7,6 +7,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 static FLAG: AtomicPtr<i32> = AtomicPtr::new(std::ptr::null_mut());
+/// The flag of the second module (game_late): set while tracing only.
+static LATE_FLAG: AtomicPtr<i32> = AtomicPtr::new(std::ptr::null_mut());
 static ON: AtomicBool = AtomicBool::new(false);
 static LOG: Mutex<Vec<(u64, u64, u64, u64)>> = Mutex::new(Vec::new());
 /// Live-script tracing ("CALLTRACE <frames> <file>"): frames left, output file.
@@ -28,6 +30,12 @@ fn write_out(file: &str, n: u64) {
     }
     let _ = std::fs::write(file, out);
     eprintln!("swrc: call trace off at frame {n}: {} entries written to {file}", log.len());
+}
+
+/// The second module's flag.
+pub fn set_late_flag_ptr(p: *mut i32) {
+    LATE_FLAG.store(p, Ordering::Relaxed);
+    refresh_flag();
 }
 
 pub fn set_flag_ptr(p: *mut i32) {
@@ -82,6 +90,10 @@ pub fn refresh_flag() {
     if !p.is_null() {
         let on = ON.load(Ordering::Relaxed) || crate::sched::pending() || crate::diff::active();
         unsafe { std::ptr::write_volatile(p, on as i32) };
+    }
+    let late = LATE_FLAG.load(Ordering::Relaxed);
+    if !late.is_null() {
+        unsafe { std::ptr::write_volatile(late, ON.load(Ordering::Relaxed) as i32) };
     }
 }
 

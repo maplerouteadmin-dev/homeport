@@ -162,6 +162,9 @@ fn emit_function(out: &mut String, prog: &Program, f: &Function) {
     if let Some(n) = &f.name {
         let _ = writeln!(out, "/* {} */", n.replace("*/", "* /"));
     }
+    if prog.small.contains(&f.start) {
+        out.push_str("#ifdef __clang__\n__attribute__((minsize))\n#endif\n");
+    }
     // Serialized: the function runs under one recursive host lock (taken and
     // released around the body, which keeps its own returns and unwinds).
     if serialized(f) && !f.skipped {
@@ -252,7 +255,12 @@ fn emit_function(out: &mut String, prog: &Program, f: &Function) {
                     let mut seen = std::collections::BTreeSet::new();
                     for t in ts {
                         if seen.insert(*t) {
-                            let _ = write!(s, " case 0x{t:x}ull: goto L_{t:x};");
+                            if local(*t) {
+                                let _ = write!(s, " case 0x{t:x}ull: goto L_{t:x};");
+                            } else {
+                                // Lifted on its own (analyze's `stops`).
+                                let _ = write!(s, " case 0x{t:x}ull: {SPILL}{} SWRC_RETURN();", call(prog, *t));
+                            }
                         }
                     }
                     let _ = write!(s, " default: {SPILL}swrc_ijump(c, m, t, 0x{a:x}ull, 0x{:x}ull); SWRC_RETURN(); }} }}", f.start);

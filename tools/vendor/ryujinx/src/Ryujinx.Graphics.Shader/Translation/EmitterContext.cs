@@ -22,6 +22,10 @@ namespace Ryujinx.Graphics.Shader.Translation
         public Block CurrBlock { get; set; }
         public InstOp CurrOp { get; set; }
 
+        // Outputs written as memory (see InstEmit.EmitDirectOutputStore).
+        public bool DirectOutputStores { get; set; }
+        public int DirectOutputStoreCount { get; set; }
+
         public int OperationsCount => _operations.Count;
 
         private readonly struct BrxTarget
