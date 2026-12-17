@@ -8,6 +8,9 @@ real PC code. It then runs like any other PC game, with higher resolutions,
 your own controller and settings, and steady frame pacing, on Windows and
 on a Steam Deck. Link the two and your saves follow you between them.
 
+Questions, or a game you'd like to see next?
+**[Join the Homeport Discord](https://discord.gg/J3yEhxJBUa)**.
+
 > Homeport contains no keys, firmware or game data, and it never downloads
 > any. Use only files dumped from your own console and your own cartridges
 > or account.
@@ -207,6 +210,7 @@ and the Homeport version.
 | Buttons feel swapped | Menu → Controllers → your pad → Layout. |
 | It's not smooth | Menu → Performance shows where time goes; lower Resolution if the GPU is busy (0.67x on a Steam Deck in busy areas). |
 | The game keeps running after I closed it | It shouldn't any more; if it does, the log in `crash_reports/` helps. |
+| Something else, or you're stuck | Ask in #help on [Discord](https://discord.gg/J3yEhxJBUa), or [report it](https://github.com/maplerouteadmin-dev/homeport/issues/new/choose). |
 
 ## For developers
 
