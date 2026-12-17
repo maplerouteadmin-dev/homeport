@@ -213,14 +213,7 @@ impl SwrcApp {
             }
         } else {
             let busy = self.net_busy.load(Ordering::SeqCst);
-            let last = links.iter().map(|p| p.last_sync).max().unwrap_or(0);
-            let quiet = if busy {
-                "Syncing…".to_owned()
-            } else if last == 0 {
-                "Not synced yet".to_owned()
-            } else {
-                format!("Synced {}", ago_text(last))
-            };
+            let quiet = if busy { "Syncing…".to_owned() } else { net::in_step().map(|s| s.0).unwrap_or_default() };
             let mut about: Vec<String> = links
                 .iter()
                 .map(|p| if p.last_sync == 0 { format!("{}: not synced yet", p.name) } else { format!("{}: synced {}", p.name, ago_text(p.last_sync)) })
@@ -256,8 +249,9 @@ impl SwrcApp {
         // Online play.
         let (words, quiet) = match &self.online_mode {
             online::Mode::Off => ("Play online".to_owned(), "With friends, on your own server".to_owned()),
-            online::Mode::Host => {
+            online::Mode::Host { address } => {
                 let at = online::lan_ip().map(|ip| ip.to_string()).unwrap_or_else(|| "not on a network".into());
+                let at = if address.is_empty() { &at } else { address };
                 ("Hosting online play".to_owned(), format!("Friends find this computer ({at})"))
             }
             online::Mode::Join { name, addr, .. } => (format!("Online with {}", if name.is_empty() { addr } else { name }), "Games start with it on".to_owned()),

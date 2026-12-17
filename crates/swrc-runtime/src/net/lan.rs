@@ -18,7 +18,7 @@
 use super::guard;
 use super::lan_proto::{self, Kind, Next, Stream};
 use super::ldn_types::*;
-use super::{GameVersion, is_local_address, log, mask_for};
+use super::{GameVersion, is_local_address, log, mask_for, ready};
 use crate::kernel::Event;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
@@ -48,7 +48,8 @@ const SCAN_TIME: Duration = Duration::from_millis(500);
 const HELLO_TIME: Duration = Duration::from_millis(300);
 const CONNECT_TIME: Duration = Duration::from_millis(1500);
 const HANDSHAKE_TIME: Duration = Duration::from_millis(3000);
-/// Socket read timeouts: how soon worker threads notice they should stop.
+/// How long a socket read waits at a time: how soon worker threads notice
+/// they should stop.
 const TICK: Duration = Duration::from_millis(50);
 
 /// What a session runs with.
@@ -150,7 +151,7 @@ impl Lan {
     pub fn open(cfg: LanConfig, event: Arc<Event>) -> std::io::Result<Lan> {
         let udp = UdpSocket::bind((cfg.bind, cfg.port))?;
         udp.set_broadcast(true)?;
-        udp.set_read_timeout(Some(TICK))?;
+        udp.set_read_timeout(Some(ready::FALLBACK))?;
         log(format!(
             "ldn: local play on, this machine {} (discovery port {} on {}{})",
             cfg.address,
@@ -563,7 +564,7 @@ impl Lan {
         };
         let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-        let _ = stream.set_read_timeout(Some(TICK));
+        let _ = stream.set_read_timeout(Some(ready::FALLBACK));
         let mut node = NodeInfo::default();
         node.set_ipv4(u32::from(me.address));
         node.set_mac(mac);
@@ -580,6 +581,9 @@ impl Lan {
         let joined = 'wait: loop {
             if Instant::now() > end || self.0.stop.load(Ordering::SeqCst) {
                 break None;
+            }
+            if !ready::readable(&stream, TICK) {
+                continue;
             }
             let mut buf = [0u8; 2048];
             match (&stream).read(&mut buf) {
@@ -687,9 +691,12 @@ fn udp_worker(sh: &Arc<Shared>) {
     let mut buf = vec![0u8; lan_proto::MAX_PACKET];
     let mut foreign_logged = 0;
     while !sh.stop.load(Ordering::SeqCst) {
+        if !ready::readable(&sh.udp, TICK) {
+            continue;
+        }
         let (n, from) = match sh.udp.recv_from(&mut buf) {
             Ok((n, SocketAddr::V4(a))) => (n, a),
-            // Timeouts, and Windows' report of an earlier datagram nobody took.
+            // Windows' report of an earlier datagram nobody took.
             Ok(_) | Err(_) => continue,
         };
         let p = &buf[..n];
@@ -775,7 +782,7 @@ fn host_accept(sh: &Arc<Shared>, epoch: u64, listener: TcpListener) {
 fn host_station(sh: &Arc<Shared>, epoch: u64, stream: TcpStream, peer: SocketAddrV4) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(TICK));
+    let _ = stream.set_read_timeout(Some(ready::FALLBACK));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     let mut rx = Stream::default();
     let mut buf = [0u8; 2048];
@@ -783,6 +790,9 @@ fn host_station(sh: &Arc<Shared>, epoch: u64, stream: TcpStream, peer: SocketAdd
     let node = 'hs: loop {
         if Instant::now() > end || sh.stop.load(Ordering::SeqCst) {
             break None;
+        }
+        if !ready::readable(&stream, TICK) {
+            continue;
         }
         match (&stream).read(&mut buf) {
             Ok(0) => break None,
@@ -859,15 +869,17 @@ fn host_station(sh: &Arc<Shared>, epoch: u64, stream: TcpStream, peer: SocketAdd
         if sh.stop.load(Ordering::SeqCst) {
             break;
         }
+        if !ready::readable(&stream, TICK) {
+            let st = sh.st.lock().unwrap_or_else(|e| e.into_inner());
+            if st.net_gen != epoch || !matches!(st.stations[slot], Some((i, _)) if i == id) {
+                return;
+            }
+            continue;
+        }
         match (&stream).read(&mut buf) {
             Ok(0) => break,
             Ok(_) => {}
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                let st = sh.st.lock().unwrap_or_else(|e| e.into_inner());
-                if st.net_gen != epoch || !matches!(st.stations[slot], Some((i, _)) if i == id) {
-                    return;
-                }
-            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(_) => break,
         }
     }
@@ -891,18 +903,19 @@ fn station_link(sh: &Arc<Shared>, epoch: u64, stream: TcpStream, mut rx: Stream)
         if sh.stop.load(Ordering::SeqCst) {
             return;
         }
+        if !ready::readable(&stream, TICK) {
+            if sh.st.lock().unwrap_or_else(|e| e.into_inner()).net_gen != epoch {
+                return;
+            }
+            continue;
+        }
         match (&stream).read(&mut buf) {
             Ok(0) => {
                 clean = true;
                 break;
             }
             Ok(n) => rx.push(&buf[..n]),
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                if sh.st.lock().unwrap_or_else(|e| e.into_inner()).net_gen != epoch {
-                    return;
-                }
-                continue;
-            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
             Err(_) => break,
         }
         loop {
@@ -952,8 +965,6 @@ fn station_link(sh: &Arc<Shared>, epoch: u64, stream: TcpStream, mut rx: Stream)
 mod tests {
     use super::*;
 
-    static PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(21452);
-
     fn game() -> GameVersion {
         GameVersion {
             title: 0x0100_6F80_0232_6000,
@@ -965,7 +976,7 @@ mod tests {
     /// Host on 127.0.0.1, station on 127.0.0.2 (scanning by unicast), on a
     /// port of their own.
     fn pair(host_game: GameVersion) -> (Lan, Lan, Arc<Event>, Arc<Event>) {
-        let port = PORT.fetch_add(1, Ordering::SeqCst);
+        let port = crate::net::tests::free_port();
         let cfg = |ip: [u8; 4], peers: Vec<SocketAddrV4>, game: GameVersion| LanConfig {
             address: Ipv4Addr::from(ip),
             bind: Ipv4Addr::from(ip),
@@ -1055,6 +1066,7 @@ mod tests {
         assert_eq!(host.take_changes()[1], change::DISCONNECT);
         // Join again, then the host closes: the station is back in Station.
         let found = sta.scan(&filter(ID, None), 8, &NO_EXIT);
+        assert_eq!(found.len(), 1, "the second scan");
         sta.connect(&found[0], b"Guest", 3).unwrap();
         wait_for("the host to see 2 nodes", || host.network_info().unwrap().node_count() == 2);
         host.destroy_network();

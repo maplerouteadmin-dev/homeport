@@ -275,7 +275,7 @@ pub fn update_part(p: &[u8]) -> Option<u32> {
     let gid = i.u32()?;
     let flag = i.u32()?;
     let n = i.u32()? as usize;
-    let mut attrs = Vec::with_capacity(n);
+    let mut attrs = Vec::new();
     for _ in 0..n {
         attrs.push(i.u32()?);
     }
@@ -379,7 +379,8 @@ pub fn participants(gid: u32) -> Option<Vec<u64>> {
     with(|m| m.get(&gid).map(|s| s.participants.clone()))
 }
 
-/// Each player's station URLs (local, public).
+/// Each player's station URLs: the local one (its address and port inside
+/// its home) and the public one (as other homes reach it).
 static STATIONS: Mutex<Option<HashMap<u64, Vec<String>>>> = Mutex::new(None);
 
 pub fn set_station(pid: u64, urls: Vec<String>) {
@@ -393,17 +394,25 @@ pub fn url_key<'a>(url: &'a str, key: &str) -> Option<&'a str> {
     rest.split(';').find_map(|kv| kv.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v))
 }
 
-/// ReplaceURL: the station with the old URL's address and port becomes the
-/// new one (added if none matches).
-pub fn replace_station(pid: u64, old: &str, new: String, public: String) {
-    let mut g = STATIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let list = g.get_or_insert_with(HashMap::new).entry(pid).or_default();
-    let same = |u: &String| url_key(u, "address") == url_key(old, "address") && url_key(u, "port") == url_key(old, "port");
-    match list.iter().position(same) {
-        // The local address: the public one follows it.
-        Some(0) | None => *list = vec![new, public],
-        Some(i) => list[i] = new,
-    }
+/// Keeps a player's addresses once its game has done its NAT check.
+pub fn set_both(pid: u64, local: String, public: String) {
+    set_station(pid, vec![local, public]);
+}
+
+/// A player's local and public station URLs.
+pub fn both_of(pid: u64) -> Option<(String, String)> {
+    let g = STATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let l = g.as_ref()?.get(&pid)?;
+    Some((l.first()?.clone(), l.last()?.clone()))
+}
+
+/// Whether two players are in one home, behind one router: the same public
+/// address, other local ones. (Local alone says nothing: every home has a
+/// 192.168.1.10.)
+pub fn one_home(a: u64, b: u64) -> bool {
+    let (Some((la, pa)), Some((lb, pb))) = (both_of(a), both_of(b)) else { return false };
+    let at = |u: &str| url_key(u, "address").map(str::to_owned);
+    a != b && at(&pa) == at(&pb) && at(&la) != at(&lb)
 }
 
 /// A game's Pia packet seen by the NAT check (`ip`:`port`, its station's
@@ -422,7 +431,9 @@ pub fn learn_from_packet(ip: std::net::IpAddr, port: u16, cid: u32) -> Option<(u
     let mut found = map
         .iter()
         .filter(|(_, l)| l.iter().any(|u| url_key(u, "address") == Some(ip.as_str())))
-        .filter(|(_, l)| l.first().is_some_and(|u| url_key(u, "CID").is_none()))
+        // (With an address outside its home, the game names its id for the
+        // public URL only.)
+        .filter(|(_, l)| l.iter().all(|u| url_key(u, "CID").is_none()))
         .map(|(pid, _)| *pid);
     let pid = found.next()?;
     if found.next().is_some() {
@@ -437,7 +448,7 @@ pub fn learn_from_packet(ip: std::net::IpAddr, port: u16, cid: u32) -> Option<(u
 }
 
 /// A station URL with one key set (added if missing).
-fn with_key(url: &str, key: &str, value: &str) -> String {
+pub fn with_key(url: &str, key: &str, value: &str) -> String {
     let (scheme, rest) = url.split_once(":/").unwrap_or(("prudp", url));
     let mut parts: Vec<String> = rest.split(';').filter(|p| !p.is_empty()).map(String::from).collect();
     match parts.iter_mut().find(|p| p.split('=').next().unwrap_or("").eq_ignore_ascii_case(key)) {
@@ -453,23 +464,15 @@ pub fn station_of(pid: u64) -> Option<String> {
     g.as_ref()?.get(&pid)?.first().cloned()
 }
 
-/// The session host's station URLs (what joiners connect to).
-pub fn station_urls(gid: u32) -> Option<Vec<String>> {
+/// The session host's station URL (what `joiner` connects to). Just one:
+/// given both, the joiner compares the two with what the host says of
+/// itself and leaves at once ("Unable to enter arena"). A player in the
+/// host's own home gets the address inside it: many routers don't send a
+/// packet for their own outside address back in.
+pub fn station_urls(gid: u32, joiner: u64) -> Option<Vec<String>> {
     let host = with(|m| m.get(&gid).map(|s| s.host))?;
-    let g = STATIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let urls = g.as_ref().and_then(|m| m.get(&host).cloned()).unwrap_or_default();
-    Some(as_host_sees_itself(urls))
-}
-
-/// A joiner rebuilds the host's Pia location from these URLs and drops the
-/// host if it differs from the location the host itself sends. When the
-/// public address is the local one (players on one machine), the game merged
-/// the two into one public URL, so joiners get just that one.
-fn as_host_sees_itself(urls: Vec<String>) -> Vec<String> {
-    match urls.as_slice() {
-        [local, public] if url_key(local, "address") == url_key(public, "address") => vec![public.clone()],
-        _ => urls,
-    }
+    let Some((local, public)) = both_of(host) else { return Some(Vec::new()) };
+    Some(vec![if one_home(host, joiner) { with_key(&local, "type", "2") } else { public }])
 }
 
 /// Who a station URL belongs to (its PID, or a known station's text).
@@ -564,12 +567,27 @@ mod tests {
     }
 
     #[test]
-    fn one_url_when_public_is_local() {
-        let l = "prudp:/address=127.0.0.3;port=5;PID=1".to_string();
-        let p = "prudp:/address=127.0.0.3;port=5;PID=1;type=2".to_string();
-        assert_eq!(as_host_sees_itself(vec![l.clone(), p.clone()]), vec![p.clone()]);
-        let p2 = "prudp:/address=203.0.113.9;port=5;PID=1;type=2".to_string();
-        assert_eq!(as_host_sees_itself(vec![l.clone(), p2.clone()]), vec![l, p2]);
+    fn players_in_one_home_meet_inside_it() {
+        let at = |pid, local: &str, public: &str| set_both(pid, format!("prudp:/address={local};port=5;PID={pid}"), format!("prudp:/address={public};port=9;PID={pid};type=2"));
+        let (host, brother, friend, alike) = (0x5eed_0011, 0x5eed_0012, 0x5eed_0013, 0x5eed_0014);
+        at(host, "192.168.1.10", "203.0.113.9");
+        at(brother, "192.168.1.11", "203.0.113.9");
+        at(friend, "192.168.50.4", "198.51.100.7");
+        at(alike, "192.168.1.10", "198.51.100.8");
+        let (_, gid) = {
+            let p = auto_request(0x5eed_41, 4);
+            let (reply, gid, _, _) = auto_matchmake("home-test", host, &p).unwrap();
+            (reply, gid)
+        };
+        let seen = |by| station_urls(gid, by).unwrap();
+        assert_eq!(seen(brother), [format!("prudp:/address=192.168.1.10;port=5;PID={host};type=2")]);
+        for other in [friend, alike] {
+            assert_eq!(seen(other), [format!("prudp:/address=203.0.113.9;port=9;PID={host};type=2")]);
+        }
+        // On one machine or network: one address, as it was.
+        at(host, "192.168.1.10", "192.168.1.10");
+        at(brother, "192.168.1.11", "192.168.1.11");
+        assert!(seen(brother)[0].contains("address=192.168.1.10;port=9"));
     }
 
     fn station_urls_of(pid: u64) -> Vec<String> {

@@ -90,7 +90,7 @@ The Deck still converts the game and links the result, but every C file
 goes to the PC to be compiled, and comes back over your network (the
 same Wi-Fi; Homeport, or its save sync helper, must be running on the
 PC). Only the two linked machines can use this: each message is checked
-against the secret they made when you linked them. If the PC can't be
+against the secret they made when you linked them, but not encrypted. If the PC can't be
 reached, the Deck compiles by itself, as it would anyway.
 
 You can also prepare the game on a Linux PC and copy the working folder to

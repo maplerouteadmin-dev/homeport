@@ -1,7 +1,7 @@
 //! Finding a Homeport server on the home network: Homeport's launcher
 //! broadcasts `HOMEPORT-ONLINE?` on UDP 47822 and every server answers with
 //! a line of JSON (its name, HTTPS port and certificate fingerprint, so the
-//! launcher can pin it).
+//! launcher can pin it). Askers out on the internet get no answer.
 
 use std::net::UdpSocket;
 
@@ -24,6 +24,7 @@ pub fn start(name: String, https_port: u16, fingerprint: String) {
         loop {
             if let Ok((n, from)) = socket.recv_from(&mut buf)
                 && &buf[..n] == ASK
+                && crate::outside::is_near(from.ip())
             {
                 let _ = socket.send_to(reply.as_bytes(), from);
             }

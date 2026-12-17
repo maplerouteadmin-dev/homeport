@@ -4,6 +4,31 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.2.1 (16 December 2026)
+
+- **Mario Golf: Super Rush can be prepared like any other game.** Homeport
+  takes the game's hidden code out of its files by itself.
+- Cartridge dumps (.xci) without the game's ID in their name: Super Smash
+  Bros. Ultimate's and Mario Golf's extra code is no longer skipped.
+- Pictures a game draws only once are no longer missed the first time it
+  runs: Kirby and the Forgotten Land's menu buttons have their labels.
+- Kirby's "Would you like to connect online?": choosing **Use** now says
+  that its online features aren't available, and to choose Do Not Use.
+- A shader could be missing for a whole run when it was translated twice at
+  the same moment (wrong colours).
+- Windows: local play and online play no longer lose a message that arrives
+  just as Homeport stops waiting for one. A friend's game could be missing
+  from the list.
+- **Saves away from home.** Two linked computers also sync over a VPN such
+  as Tailscale, and Homeport says whether your saves are up to date on both
+  before you leave. Syncing is encrypted now. **Link your two computers
+  again once, after updating both**: the old link was easier to copy.
+- **Online play between homes (experimental).** Pick "Friends in other
+  homes" when hosting, then send the invite; Homeport checks the connection
+  and says what's wrong. It needs a VPN or forwarded ports. Tried with
+  simulated networks only so far: see docs/away-from-home.md, and tell us
+  how it goes.
+
 ## 0.2.0 (16 December 2026)
 
 Eight more games, a full-screen home made for a controller, and online
@@ -18,8 +43,8 @@ which update)
 - Super Mario 3D World + Bowser's Fury
 - The Legend of Zelda: Echoes of Wisdom
 - Mario Tennis Aces
-- Mario Golf: Super Rush. Homeport can't prepare this one by itself yet:
-  its code is hidden in its data files and takes an extra step by hand.
+- Mario Golf: Super Rush (0.2.1 prepares it by itself; 0.2.0 needed an
+  extra step by hand)
 
 **Homeport**
 

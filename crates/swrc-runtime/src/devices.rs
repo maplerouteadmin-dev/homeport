@@ -1857,6 +1857,7 @@ impl Devices {
             || self.keyboard_open
             || self.joining.is_some()
             || self.hint_until.is_some_and(|t| std::time::Instant::now() < t)
+            || crate::menu_ui::notice().is_some()
             || crate::savepicker::active()
     }
 
@@ -1908,6 +1909,10 @@ impl Devices {
             return;
         }
         let Some(panel) = self.panel else {
+            if let Some(text) = crate::menu_ui::notice() {
+                crate::menu_ui::draw_notice(buf, w, h, &text);
+                return;
+            }
             // For a few seconds after starting: how to open the menu.
             if let Some(until) = self.hint_until {
                 let left = until.saturating_duration_since(std::time::Instant::now()).as_secs_f32();
@@ -2173,6 +2178,21 @@ struct Canvas<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The window draws a message to the player over the game, in the place
+    /// of the start-up hint and without opening the menu.
+    #[test]
+    fn draws_a_notice() {
+        let d = Devices::new(None);
+        let (w, h) = (1280usize, 800usize);
+        let mut hint = vec![0x406080u32; w * h];
+        d.draw_overlay(&mut hint, w, h);
+        crate::menu_ui::notify("A message.");
+        let mut buf = vec![0x406080u32; w * h];
+        d.draw_overlay(&mut buf, w, h);
+        assert!(d.overlay_open() && d.panel.is_none());
+        assert!(buf != hint && buf[w * h / 2] == 0x406080 && buf[(h - 60) * w + w / 2 - 60] != 0x406080);
+    }
 
     fn pad(id: &str) -> PadInfo {
         PadInfo {

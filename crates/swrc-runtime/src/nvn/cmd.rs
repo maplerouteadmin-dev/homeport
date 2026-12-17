@@ -1146,8 +1146,30 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                 }
                 // Draws into a small table wait for their shaders.
                 let table = |t: &Target| (t.target == 2 || t.depth > 1) && t.width <= 256 && t.height <= 256;
-                crate::vk::pipeline::set_table_bound(colors.iter().flatten().any(table));
                 let subs: Vec<(u32, u32)> = (0..=n).map(sub).collect();
+                // So do draws into a small picture that was not being drawn
+                // until now: games draw some once and keep them (the labels
+                // of Kirby and the Forgotten Land's buttons), and a draw
+                // skipped there is never made again. Left out are targets of
+                // a whole scene: as large as the screen, or with a depth
+                // buffer of more than an icon's size.
+                let picture = |t: &Target| {
+                    let area = t.width as u64 * t.height as u64;
+                    area <= 512 * 512 || (depth.is_none() && area < 1280 * 720)
+                };
+                static RECENT: Mutex<Option<crate::vk::pipeline::RecentTargets>> = Mutex::new(None);
+                let mut recent = RECENT.lock().unwrap();
+                let recent = recent.get_or_insert_default();
+                let frame = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+                let mut waits = colors.iter().flatten().any(table);
+                for (t, sub) in colors.iter().zip(&subs) {
+                    if let Some(t) = t
+                        && picture(t)
+                    {
+                        waits |= recent.bind((t.addr, t.width, t.height, t.format, *sub), frame);
+                    }
+                }
+                crate::vk::pipeline::set_table_bound(waits);
                 // Layered targets bound whole (no layer chosen by the view):
                 // the pass renders all their layers (the fewest of them).
                 let layers = if crate::vk::layered_targets() {
@@ -2737,7 +2759,18 @@ fn show_on(system: &crate::services::System, n: u64, frame: crate::display::Fram
         let saved = SAVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if saved < max {
             let _ = std::fs::create_dir_all("shots");
-            let _ = frame.write_bmp(std::path::Path::new(&format!("shots/frame_{n:05}.bmp")));
+            let path = format!("shots/frame_{n:05}.bmp");
+            // A message to the player is drawn by the window: shown here too.
+            if let Some(text) = crate::menu_ui::notice() {
+                let (w, h) = (frame.width as usize, frame.height as usize);
+                let mut buf: Vec<u32> = frame.rgba.chunks_exact(4).map(|p| u32::from_be_bytes([0, p[0], p[1], p[2]])).collect();
+                crate::menu_ui::draw_notice(&mut buf, w, h, &text);
+                let rgba = buf.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+                let (width, height) = (frame.width, frame.height);
+                let _ = crate::display::Frame { width, height, rgba }.write_bmp(std::path::Path::new(&path));
+            } else {
+                let _ = frame.write_bmp(std::path::Path::new(&path));
+            }
         } else if saved == max {
             eprintln!("swrc: {max} screenshots saved; no more (SWRC_SHOT_MAX)");
         }

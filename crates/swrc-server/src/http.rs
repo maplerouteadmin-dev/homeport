@@ -59,6 +59,11 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
+/// Limits, so nobody who reaches the port can fill this computer's memory:
+/// far above what games send.
+const MAX_HEAD: usize = 64 << 10;
+const MAX_BODY: usize = 32 << 20;
+
 /// Serves one connection until the client closes it.
 /// Something to read and write (the TLS stream), for upgraded connections.
 pub trait Duplex: Read + Write {}
@@ -76,6 +81,7 @@ pub fn serve(tcp: TcpStream, tls: Arc<ServerConfig>, handler: &dyn Fn(&Request) 
     loop {
         // Headers.
         let head_end = loop {
+            anyhow::ensure!(buf.len() <= MAX_HEAD, "request headers too large");
             if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 break p;
             }
@@ -96,6 +102,7 @@ pub fn serve(tcp: TcpStream, tls: Arc<ServerConfig>, handler: &dyn Fn(&Request) 
             };
             buf.extend_from_slice(&chunk[..n]);
         };
+        anyhow::ensure!(head_end <= MAX_HEAD, "request headers too large");
         let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
         let mut lines = head.split("\r\n");
         let first = lines.next().unwrap_or_default();
@@ -110,6 +117,7 @@ pub fn serve(tcp: TcpStream, tls: Arc<ServerConfig>, handler: &dyn Fn(&Request) 
             .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
             .and_then(|(_, v)| v.parse::<usize>().ok())
             .unwrap_or(0);
+        anyhow::ensure!(len <= MAX_BODY, "request too large ({len} bytes)");
         let start = head_end + 4;
         while buf.len() < start + len {
             let mut chunk = [0u8; 8192];

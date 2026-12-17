@@ -1,6 +1,6 @@
 [package]
 name = "swrc-gui"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 
 [dependencies]
@@ -11,6 +11,10 @@ swrc-profiles = { path = "../swrc-profiles" }
 # Compiling for a linked Steam Deck (swrc_recomp::remote).
 swrc-recomp = { path = "../swrc-recomp" }
 sha2.workspace = true
+# Save sync's encryption, and checking a friend's online server before
+# joining it (both already in the server and the runtime).
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Steam library artwork from the game's icon (JPEG in, PNG out).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp"] }
 # Paste in the right-click menu (already part of the window toolkit).
@@ -25,7 +29,12 @@ path = "src/main.rs"
 # Windows draws Homeport's window with DirectX 12: NVIDIA's OpenGL driver
 # showed frames half drawn (the window flashed black as the mouse moved).
 [target.'cfg(windows)'.dependencies]
+# Waiting for a UDP answer (ready.rs), as the runtime does.
+windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock"] }
 eframe = { workspace = true, features = ["wgpu"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # Pictures of the screens without a window (pictures.rs).
 [dev-dependencies]

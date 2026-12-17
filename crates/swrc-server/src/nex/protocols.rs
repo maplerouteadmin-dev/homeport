@@ -85,9 +85,7 @@ fn dispatch(server: &GameServer, conn: &mut Conn, port: u8, proto: u16, method: 
         (_, 11, 7) => {
             let mut i = In::new(p);
             let (old, new) = (i.string().ok_or(INVALID_ARGUMENT)?, i.string().ok_or(INVALID_ARGUMENT)?);
-            let new = with_ids(&new, conn.pid, conn.cid);
-            let public = public_of(&new, &conn.peer);
-            super::matchmake::replace_station(conn.pid, &old, new.clone(), public);
+            keep_station(conn, &new);
             log(format!("nex {}: {} replaces {old} with {new}", server.game, conn.pid));
             Ok(Vec::new())
         }
@@ -293,7 +291,7 @@ fn dispatch(server: &GameServer, conn: &mut Conn, port: u8, proto: u16, method: 
         // Match making: the participants' station URLs.
         (_, 21, 41) => {
             let gid = In::new(p).u32().ok_or(INVALID_ARGUMENT)?;
-            let urls = super::matchmake::station_urls(gid).ok_or(RV_SESSION_VOID)?;
+            let urls = super::matchmake::station_urls(gid, conn.pid).ok_or(RV_SESSION_VOID)?;
             let mut o = Out::default();
             o.u32(urls.len() as u32);
             for u in &urls {
@@ -314,11 +312,19 @@ fn dispatch(server: &GameServer, conn: &mut Conn, port: u8, proto: u16, method: 
             }
             let probe = if method == 3 { i.string().ok_or(INVALID_ARGUMENT)? } else { super::matchmake::station_of(conn.pid).unwrap_or_default() };
             if method == 3 {
-                learn_station(conn, &probe);
+                keep_station(conn, &probe);
             }
             let probe = local_probe(conn, probe);
             for t in &targets {
                 if let Some(pid) = super::matchmake::pid_of_url(t) {
+                    // A player in the same home answers inside it.
+                    let probe = match super::matchmake::both_of(conn.pid) {
+                        Some((local, _)) if super::matchmake::one_home(conn.pid, pid) => {
+                            let k = |k| super::matchmake::url_key(&local, k).unwrap_or_default();
+                            set_keys(&probe, &[("address", k("address")), ("port", k("port"))])
+                        }
+                        _ => probe.clone(),
+                    };
                     let mut o = Out::default();
                     o.string(&probe);
                     super::post(pid, 3, 2, o.0);
@@ -593,24 +599,34 @@ fn public_of(local: &str, peer: &str) -> String {
     }
 }
 
-/// A game that never sent ReplaceURL (its station still has the placeholder
-/// port 1) tells its real port, id and NAT type in the URL it asks others to
-/// probe: keep those for players who join later.
-fn learn_station(conn: &Conn, probe: &str) {
-    use super::matchmake::{replace_station, station_of, url_key};
-    let Some(cur) = station_of(conn.pid) else { return };
-    if url_key(&cur, "port") != Some("1") {
-        return;
-    }
-    let mut kv = Vec::new();
-    for k in ["port", "CID", "natf", "natm"] {
-        if let Some(v) = url_key(probe, k) {
+/// Keeps a player's addresses from what its game found out with its NAT
+/// check: the URL in ReplaceURL, or the one it asks others to probe. Behind
+/// a router that changes ports, ReplaceURL names the port inside the home
+/// and the probe URL the one outside (seen with Smash through a NAT
+/// simulator), so the outside port comes from the check itself.
+fn keep_station(conn: &Conn, found: &str) {
+    use super::matchmake::{both_of, set_both, url_key};
+    let Some((local, _)) = both_of(conn.pid) else { return };
+    let Some(port) = url_key(found, "port").and_then(|p| p.parse::<u16>().ok()) else { return };
+    let ip = conn.peer.parse::<std::net::SocketAddr>().map(|a| a.ip()).ok();
+    // (Known by its own address: no router in between.)
+    let routed = ip.filter(|ip| url_key(&local, "address") != Some(ip.to_string().as_str()));
+    let outside = routed.and_then(|ip| crate::natcheck::outside_port(ip, port)).unwrap_or(port);
+    let mut kv: Vec<(&str, &str)> = Vec::new();
+    for k in ["CID", "natf", "natm"] {
+        if let Some(v) = url_key(found, k) {
             kv.push((k, v));
         }
     }
-    let new = set_keys(&cur, &kv);
-    log(format!("nex: {} station learned from its probe: {new}", conn.pid));
-    replace_station(conn.pid, &cur, new.clone(), public_of(&new, &conn.peer));
+    // Known inside port (ReplaceURL came first): the probe's is the outside one.
+    let inside = match url_key(&local, "port") {
+        Some(p) if url_key(&local, "CID").is_some() && url_key(&local, "CID") == url_key(found, "CID") => p.to_string(),
+        _ => port.to_string(),
+    };
+    kv.push(("port", &inside));
+    let new = set_keys(&local, &kv);
+    let public = set_keys(&public_of(&new, &conn.peer), &[("port", &outside.to_string())]);
+    set_both(conn.pid, new, public);
 }
 
 /// Players on this machine: the game names the address we told it at

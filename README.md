@@ -88,12 +88,19 @@ When it's done, the game lights up on the left: click it to play, or press
 Play on a PC and a Steam Deck? Link them once: **Link another computer**
 under the game list, **Show a code** on one, type it on the other. From
 then on, whenever both are on the same Wi-Fi, saves sync by themselves
-(before and after play, and every two minutes in the background). Nothing
+(before and after play, and every two minutes in the background), and
+Homeport's window says whether they're **up to date on both**: worth a
+look before you take the Deck out. Away from home they sync over a VPN
+such as Tailscale, once it's on both computers (see
+[docs/away-from-home.md](docs/away-from-home.md)). Nothing
 is ever overwritten or deleted: a newer copy replaces an older one after
 backing it up, a save played on both since they last matched is kept as
 two, removing a save only removes it on that computer, and the picker
 says when each save last synced. Without linking, saves can also go
 through any shared folder (Syncthing, OneDrive, Dropbox).
+
+Update Homeport on both. If you linked them with 0.2.0 or older, link
+them again once: that makes a stronger secret.
 
 ### Let your PC prepare games for your Steam Deck
 
@@ -113,6 +120,23 @@ your two linked computers take part. Preparing on the Deck alone works
 too: leave it plugged in overnight and stop it from sleeping (see
 [docs/steam-deck.md](docs/steam-deck.md)).
 
+## Online with friends (experimental)
+
+Some games' online modes work without Nintendo's servers: one of you hosts
+a small server from Homeport, the others join it. Tried so far: Animal
+Crossing visits with a Dodo Code, Smash's Quickplay and Battle Arenas.
+
+1. One player picks **Play online with friends** > **Host for friends**.
+2. Friends on the same Wi-Fi see that computer there and press **Join**.
+   Friends in other homes paste the invite the host sends them.
+3. Start the same game, with the same update, and play online as usual.
+
+For friends in other homes, everyone uses one VPN (the easy way), or the
+host forwards some ports on their router. This has been tested with
+simulated routers only, not yet between two real homes:
+[docs/away-from-home.md](docs/away-from-home.md) has the ports, when it
+can't work, and a test to do with a phone hotspot.
+
 ## Compatible games
 
 Homeport converts each game's own code, so every game needs testing. This
@@ -127,11 +151,11 @@ list is kept up to date as games are tried.
 | Super Smash Bros. Ultimate | `01006A800016E000` | 13.0.5 | ✅ Playable | 60 fps on Windows: the opening, menus, matches against the CPU on every stage tried, four players with four controllers, saving; a two-hour run of matches back to back passes. On a Steam Deck: menus at 60 fps, matches mostly 52-60. Preparing it on a Deck alone takes most of a night; a linked PC can do the compiling (see [docs/steam-deck.md](docs/steam-deck.md)). |
 | Pokémon Sword | `0100ABF008968000` | 1.3.2, The Isle of Armor, The Crown Tundra | ✅ Playable | Shield's engine and fixes. 30 fps on Windows and a Steam Deck; tested: the opening, the Slumbering Weald, wild battles, saving and reloading. |
 | Pokémon Scarlet and Violet | `0100A3D008C5C000`, `01008F6008C5E000` | 4.0.0 (update needed) | 🟡 In progress | 30 fps on Windows and a Steam Deck; tested: a new game through the opening and the house, the first walks in the open world, saving and reloading. Battles and the rest of the game are still being tested. |
-| Kirby and the Forgotten Land | `01004D300C5AE000` | 1.0.0 (base) | 🟡 In progress | 30 fps on Windows and a Steam Deck; tested: the opening, the first stage with copy abilities and Car Mouth, the world map, two players, a two-hour soak. Later stages and bosses are still being tested. At the first start, answer "Would you like to connect online?" with the left button (its label shows once selected); "Use" only asks again. |
+| Kirby and the Forgotten Land | `01004D300C5AE000` | 1.0.0 (base) | 🟡 In progress | 30 fps on Windows and a Steam Deck; tested: the opening, the first stage with copy abilities and Car Mouth, the world map, two players, a two-hour soak. Later stages and bosses are still being tested. Its online features aren't available: answer "Would you like to connect online?" with "Do Not Use". |
 | Super Mario 3D World + Bowser's Fury | `010028600EBDA000` | 1.2.2 | ✅ Playable | 60 fps on Windows and a Steam Deck, docked and handheld; tested: the opening, World 1-1, the start of Bowser's Fury. |
 | The Legend of Zelda: Echoes of Wisdom | `01008CF01BAAC000` | 1.1.0 | 🟡 In progress | 30 fps in play and 60 in cutscenes, as on the console; tested: a new game up to Zelda's first echo, saving and reloading. The rest of the game is still being tested. |
 | Mario Tennis Aces | `0100BDE00862A000` | 3.1.0 | 🟡 In progress | 60 fps on Windows and a Steam Deck, the adventure map 30 as on the console; tested: a new game through the opening to the first adventure match, full Free Play matches on several courts, saving and reloading. The rest of the adventure is still being tested. Online play is not supported. |
-| Mario Golf: Super Rush | `0100C9C00E25C000` | 4.0.0 | 🟡 In progress | 60 fps on Windows, mostly 50–60 on a Steam Deck (handheld); tested: the opening, Standard Golf on the Rookie Course against the computer, whole holes played out. The other courses and modes are still being tested. Online play is not supported. Its code sits inside the game's data archive, so preparing it takes an extra step that Homeport does not do by itself yet (`games/0100c9c00e25c000.recomp.toml`). |
+| Mario Golf: Super Rush | `0100C9C00E25C000` | 4.0.0 | 🟡 In progress | 60 fps on Windows, mostly 50–60 on a Steam Deck (handheld); tested: the opening, Standard Golf on the Rookie Course against the computer, whole holes played out. The other courses and modes are still being tested. Online play is not supported. |
 
 ✅ Playable: through what was tested without crashes or blocking glitches.
 🟡 In progress: starts and runs, with known problems. ❌ Not working.
@@ -157,8 +181,10 @@ and the Homeport version.
   out (a banner; **Update now**).
 - **If the game stops with an error**, Homeport shows the last log lines and
   saves a report in `crash_reports/`; the first line says which build.
-- Save sync between computers is checked for tampering but not encrypted:
-  it's for your home network.
+- Save sync between computers is encrypted once both run this version.
+  With a computer on 0.2.0 it is only checked for tampering, and works
+  only on your home network. The code a Deck sends to your PC to compile
+  is checked, not encrypted.
 
 ## Troubleshooting
 

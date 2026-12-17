@@ -25,6 +25,9 @@ const FLAG_NEED_ACK: u16 = 0x004;
 const FLAG_HAS_SIZE: u16 = 0x008;
 const FLAG_MULTI_ACK: u16 = 0x200;
 
+/// Largest message taken from a game (they send a few kilobytes).
+const MAX_MESSAGE: usize = 4 << 20;
+
 /// Largest payload in one packet; bigger messages are split.
 const FRAGMENT: usize = 1300;
 
@@ -124,6 +127,8 @@ pub struct Conn {
     /// Who is logged in (secure server), after CONNECT.
     pub pid: u64,
     pub cid: u32,
+    /// This login's number (see [`CURRENT`]).
+    login: u64,
     /// The peer's address as the server sees it.
     pub peer: String,
     /// Server-to-game RMC requests (notifications) to send after the reply.
@@ -133,6 +138,42 @@ pub struct Conn {
     next_call: u32,
 }
 
+/// Each player's newest login, by game server. A game whose connection
+/// broke signs in again while the old connection still looks open here
+/// (over the internet nobody says it's gone, for up to an hour): only the
+/// newest one gets what's posted, and only its end takes the player out.
+static CURRENT: std::sync::Mutex<Option<HashMap<(String, u64), u64>>> = std::sync::Mutex::new(None);
+
+/// A player signed in on `conn`.
+fn signed_in(game: &str, conn: &mut Conn) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    conn.login = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let old = {
+        let mut g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        g.get_or_insert_with(HashMap::new).insert((game.to_owned(), conn.pid), conn.login)
+    };
+    if old.is_some() {
+        log(format!("nex {game}: {} signed in again", conn.pid));
+        matchmake::leave_all(conn.pid);
+        take_posted(conn.pid);
+    }
+}
+
+fn is_current(game: &str, conn: &Conn) -> bool {
+    let g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().and_then(|m| m.get(&(game.to_owned(), conn.pid))) == Some(&conn.login)
+}
+
+/// The connection ended.
+fn signed_out(game: &str, conn: &Conn) {
+    if conn.pid != 0 && is_current(game, conn) {
+        let mut g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_mut().map(|m| m.remove(&(game.to_owned(), conn.pid)));
+        drop(g);
+        matchmake::leave_all(conn.pid);
+    }
+}
+
 /// Requests for players on other connections: pid -> (protocol, method,
 /// parameters). Each connection delivers its own.
 static HUB: std::sync::Mutex<Option<HashMap<u64, Vec<(u8, u32, Vec<u8>)>>>> = std::sync::Mutex::new(None);
@@ -140,7 +181,11 @@ static HUB: std::sync::Mutex<Option<HashMap<u64, Vec<(u8, u32, Vec<u8>)>>>> = st
 /// Queues a request (a notification) for whoever is logged in as `pid`.
 pub fn post(pid: u64, proto: u8, method: u32, params: Vec<u8>) {
     let mut g = HUB.lock().unwrap_or_else(|e| e.into_inner());
-    g.get_or_insert_with(HashMap::new).entry(pid).or_default().push((proto, method, params));
+    let waiting = g.get_or_insert_with(HashMap::new).entry(pid).or_default();
+    // (A player who left takes none: kept small.)
+    if waiting.len() < 256 {
+        waiting.push((proto, method, params));
+    }
 }
 
 fn take_posted(pid: u64) -> Vec<(u8, u32, Vec<u8>)> {
@@ -149,8 +194,8 @@ fn take_posted(pid: u64) -> Vec<(u8, u32, Vec<u8>)> {
 }
 
 /// Sends what was posted for the players on this connection.
-fn deliver(conns: &mut HashMap<u8, Conn>, out: &mut Vec<Packet>) {
-    for conn in conns.values_mut().filter(|c| c.pid != 0) {
+fn deliver(game: &str, conns: &mut HashMap<u8, Conn>, out: &mut Vec<Packet>) {
+    for conn in conns.values_mut().filter(|c| c.pid != 0 && is_current(game, c)) {
         let Some(to) = conn.last.clone() else { continue };
         for (proto, method, params) in take_posted(conn.pid) {
             log(format!("nex: delivered {proto}.{method} ({} bytes) to {}", params.len(), conn.pid));
@@ -189,9 +234,25 @@ pub struct GameServer {
 
 /// Serves NEX on an upgraded WebSocket until it closes.
 pub fn serve<S: Read + Write + ?Sized>(s: &mut S, leftover: Vec<u8>, server: &GameServer, peer: String) -> anyhow::Result<()> {
+    let mut conns = HashMap::new();
+    let end = serve_until_closed(s, leftover, server, peer, &mut conns);
+    // However it ended, its players are gone.
+    for c in conns.values() {
+        signed_out(&server.game, c);
+    }
+    log(format!("nex {}: websocket closed", server.game));
+    end
+}
+
+fn serve_until_closed<S: Read + Write + ?Sized>(
+    s: &mut S,
+    leftover: Vec<u8>,
+    server: &GameServer,
+    peer: String,
+    conns: &mut HashMap<u8, Conn>,
+) -> anyhow::Result<()> {
     let mut ws = WebSocket { buf: leftover };
     let mut prudp: Vec<u8> = Vec::new();
-    let mut conns: HashMap<u8, Conn> = HashMap::new();
     let mut last_rx = std::time::Instant::now();
     loop {
         let msg = match ws.read_message(s) {
@@ -204,7 +265,7 @@ pub fn serve<S: Read + Write + ?Sized>(s: &mut S, leftover: Vec<u8>, server: &Ga
                 && last_rx.elapsed() < std::time::Duration::from_secs(3600) =>
             {
                 let mut out = Vec::new();
-                deliver(&mut conns, &mut out);
+                deliver(&server.game, conns, &mut out);
                 let mut bytes = Vec::new();
                 for o in out {
                     bytes.extend_from_slice(&o.encode());
@@ -214,13 +275,7 @@ pub fn serve<S: Read + Write + ?Sized>(s: &mut S, leftover: Vec<u8>, server: &Ga
                 }
                 continue;
             }
-            end => {
-                for c in conns.values().filter(|c| c.pid != 0) {
-                    matchmake::leave_all(c.pid);
-                }
-                log(format!("nex {}: websocket closed", server.game));
-                return end.map(|_| ());
-            }
+            end => return end.map(|_| ()),
         };
         prudp.extend_from_slice(&msg);
         for p in Packet::decode_all(&mut prudp)? {
@@ -230,9 +285,11 @@ pub fn serve<S: Read + Write + ?Sized>(s: &mut S, leftover: Vec<u8>, server: &Ga
                 conn.last = Some(p.clone());
             }
             handle(server, conn, &p, &mut out);
-            deliver(&mut conns, &mut out);
+            deliver(&server.game, conns, &mut out);
             if p.kind == DISCONNECT && p.flags & FLAG_ACK == 0 {
-                conns.remove(&p.src);
+                if let Some(c) = conns.remove(&p.src) {
+                    signed_out(&server.game, &c);
+                }
             }
             let mut bytes = Vec::new();
             for o in out {
@@ -269,6 +326,7 @@ fn handle(server: &GameServer, conn: &mut Conn, p: &Packet, out: &mut Vec<Packet
             if port != 1 && !p.payload.is_empty() {
                 match protocols::secure_login(server, conn, &p.payload) {
                     Some(check) => {
+                        signed_in(&server.game, conn);
                         let mut o = Out::default();
                         o.u32(4).u32(check.wrapping_add(1));
                         r.payload = o.0;
@@ -287,6 +345,11 @@ fn handle(server: &GameServer, conn: &mut Conn, p: &Packet, out: &mut Vec<Packet
                 out.push(p.reply(DATA, FLAG_ACK, p.seq));
             }
             conn.partial.extend_from_slice(&p.payload);
+            if conn.partial.len() > MAX_MESSAGE {
+                log(format!("nex {}: message too large", server.game));
+                conn.partial = Vec::new();
+                return;
+            }
             if p.fragment != 0 {
                 return; // more fragments follow
             }
@@ -387,6 +450,7 @@ impl WebSocket {
             if masked {
                 head += 4;
             }
+            anyhow::ensure!(len <= MAX_MESSAGE && message.len() <= MAX_MESSAGE, "WebSocket message too large");
             if !self.fill(s, head + len)? {
                 return Ok(None);
             }
@@ -466,6 +530,22 @@ mod tests {
     #[test]
     fn websocket_accept_matches_rfc_example() {
         assert_eq!(websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    }
+
+    /// A broken connection that ends late doesn't take out the player who
+    /// signed in again meanwhile.
+    #[test]
+    fn an_old_connection_ending_late_changes_nothing() {
+        let conn = || Conn { pid: 0x5eed_7001, ..Default::default() };
+        let (mut old, mut new) = (conn(), conn());
+        signed_in("login-test", &mut old);
+        assert!(is_current("login-test", &old));
+        signed_in("login-test", &mut new);
+        assert!(!is_current("login-test", &old));
+        signed_out("login-test", &old);
+        assert!(is_current("login-test", &new));
+        signed_out("login-test", &new);
+        assert!(!is_current("login-test", &new));
     }
 
     #[test]

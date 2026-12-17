@@ -2165,6 +2165,23 @@ there).
   Dee Town and the world map): clean exit, 1 of 1,801 readings under 29 fps
   (28.1). With this runtime Shield and Animal Crossing boot on the PC and
   the Deck, Violet on the Deck, all at 30 fps.
+- First start (16 December): buttons without a label until selected. The
+  label is drawn once into a picture of its own (432x110, one frame) and
+  kept; with no shaders cached its draw was skipped. Draws into a small
+  colour target wait for their shaders and pipelines now, in every title,
+  for the first 8 frames it is drawn in (pipeline::RecentTargets).
+- A draw that waits could translate a shader while a background translator
+  did the same; both wrote the same files, one failed, and that shader was
+  missing for the rest of the run (1 cold start in 8: a blue menu). Each
+  translation has its own folder now, and its files are moved in whole.
+- "Use", at the online question, asked again for ever. It is not nifm: the
+  game shows an agreement page (applet 0x17, agreement.htdocs) and reads
+  ?ret=Yes, No or Cancel from the page's last address. No and Cancel ask
+  again, so a closed page loops. Only the player can accept it (the save
+  keeps the choice), so it stays closed, and a message over the picture
+  says to choose Do Not Use (applet::set_page_notice, menu_ui::notify: five
+  seconds, input goes on). Only pages listed in quirks.rs get one: Smash
+  opens a page by itself at its first menu.
 
 # Pokémon Sword, and two old Shield faults (15 December)
 
@@ -2289,9 +2306,11 @@ once a second.
 
 # Mario Golf: Super Rush (0100C9C00E25C000)
 
-- 4.0.0, Mario Tennis Aces' engine. The game's own code is an NRO inside its
-  data archive: run once with SWRC_SAVE_NRO, then recompile with the `nro`
-  folder beside the ExeFS. 87,392 functions, 594 MB of C.
+- 4.0.0, Mario Tennis Aces' engine. The game's own code is an NRO, but not in
+  its data archive: nnMain unpacks it from three masked, packed pieces in
+  main's data, and the RomFS only has its NRR. `swrc nros` does the same
+  (swrc-formats packed_nro.rs) into the `nro` folder beside the ExeFS.
+  87,392 functions, 594 MB of C.
 - The ground is tessellated: the stages had to be named right, their outputs
   written as memory and the modes read from OpenGL enums (tools/xlate,
   shader.rs).

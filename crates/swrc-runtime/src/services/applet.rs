@@ -328,6 +328,41 @@ const APPLET_SWKBD: u32 = 0x11;
 /// The web pages: web, shop, offline (HTML in the game), login, wifi.
 const APPLET_WEB: [u32; 5] = [0x13, 0x14, 0x17, 0x18, 0x1A];
 
+/// What to tell the player when a page (HTML in the game) can't be shown:
+/// the start of the page's path, and the message.
+static PAGE_NOTICES: Mutex<Vec<(&str, &str)>> = Mutex::new(Vec::new());
+
+/// Web pages can't be shown, so they close at once, as if the player had
+/// left them. For the pages starting with `path`, `text` says so on the
+/// picture (quirks.rs). Only for pages listed: some titles open one unasked
+/// (Super Smash Bros. Ultimate at its first menu).
+pub fn set_page_notice(path: &'static str, text: &'static str) {
+    PAGE_NOTICES.lock().unwrap_or_else(|e| e.into_inner()).push((path, text));
+}
+
+fn page_notice(path: &str) -> Option<&'static str> {
+    let notices = PAGE_NOTICES.lock().unwrap_or_else(|e| e.into_inner());
+    notices.iter().find(|a| path.starts_with(a.0)).map(|a| a.1)
+}
+
+/// The page the game asks for, from a web applet's arguments: a header (u16
+/// count, u32 kind at 4), then that many items (u16 type, u16 size, 4 bytes,
+/// the data); type 6 is a local page's path.
+fn page_path(args: &[u8]) -> Option<String> {
+    let u16_at = |o: usize| Some(u16::from_le_bytes(args.get(o..o + 2)?.try_into().ok()?));
+    let mut at = 8;
+    for _ in 0..u16_at(0)? {
+        let size = u16_at(at + 2)? as usize;
+        let data = args.get(at + 8..at + 8 + size)?;
+        if u16_at(at)? == 6 {
+            let end = data.iter().position(|b| *b == 0).unwrap_or(size);
+            return String::from_utf8(data[..end].to_vec()).ok();
+        }
+        at += 8 + size;
+    }
+    None
+}
+
 /// What the software keyboard answers by default: the name a title asks for.
 pub const DEFAULT_KEYBOARD_TEXT: &str = "Player";
 
@@ -587,6 +622,18 @@ impl Service for LibraryApplet {
                     let d = d.lock().unwrap_or_else(|e| e.into_inner());
                     ctx.log.push(format!("[swrc] applet: error viewer asked to show {:02x?}", &d[..d.len().min(0x30)]));
                 }
+                if APPLET_WEB.contains(&self.id) {
+                    // The arguments pushed last: 0x2000 bytes.
+                    let recent = RECENT_STORAGES.lock().unwrap_or_else(|e| e.into_inner());
+                    let args = recent.back().map(|d| d.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                    drop(recent);
+                    if let Some(page) = args.filter(|a| a.len() == 0x2000).and_then(|a| page_path(&a)) {
+                        ctx.log.push(format!("[swrc] applet: the page \"{page}\" can't be shown: closed"));
+                        if let Some(text) = page_notice(&page) {
+                            crate::menu_ui::notify(text);
+                        }
+                    }
+                }
                 if self.id == APPLET_SWKBD
                     && let Some(config) = keyboard_config()
                 {
@@ -678,6 +725,28 @@ impl Service for LibraryApplet {
             120 => Reply::ok().u32(self.id).u32(0),
             c => unknown(ctx, "ILibraryAppletAccessor", c),
         }
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_page() {
+        // Two items: a flag (type 0x1E) and the path (type 6, padded).
+        let mut a = vec![0u8; 0x2000];
+        a[..8].copy_from_slice(&[2, 0, 0, 0, 3, 0, 0, 0]);
+        a[8..17].copy_from_slice(&[0x1E, 0, 1, 0, 0, 0, 0, 0, 1]);
+        a[17..21].copy_from_slice(&[6, 0, 0, 0x0C]);
+        a[25..41].copy_from_slice(b"a.htdocs/i.html\0");
+        assert_eq!(page_path(&a).as_deref(), Some("a.htdocs/i.html"));
+        a[0] = 1;
+        assert_eq!(page_path(&a), None);
+        assert_eq!(page_path(&a[..10]), None);
+        set_page_notice("a.htdocs/", "text");
+        assert_eq!(page_notice("a.htdocs/i.html"), Some("text"));
+        assert_eq!(page_notice("b.htdocs/i.html"), None);
     }
 }
 

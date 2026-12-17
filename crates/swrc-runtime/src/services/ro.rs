@@ -61,8 +61,7 @@ fn map_nro(ctx: &mut Ctx, req: &Request) -> Reply {
     let Some(m) = LATE.get().and_then(|l| l.iter().find(|m| m.module_id.as_deref() == Some(id.as_str()))) else {
         // Not recompiled ahead of time: nothing can run it.
         // SWRC_SAVE_NRO=<folder>: saved there as the title read it, for
-        // `swrc recomp` (a title that keeps its NRO in an archive of its own
-        // format, e.g. Mario Golf: Super Rush).
+        // `swrc recomp` (a title whose NRO `swrc nros` can't find).
         if let Some(dir) = crate::envs::var("SWRC_SAVE_NRO")
             && let Ok(bytes) = ctx.mem.read_vec(nro_addr, nro_size as usize)
         {

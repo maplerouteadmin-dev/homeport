@@ -539,7 +539,7 @@ pub fn draws_wait() -> bool {
 /// table (colour grading, lighting probes) that games often draw once, at a
 /// scene's load. Draws into it wait in every title; skipped, the table stays
 /// empty and the scene black (Animal Crossing's opening, with no shaders
-/// cached yet).
+/// cached yet). Or a picture that may be drawn only now (`new_picture`).
 static TABLE_BOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_table_bound(on: bool) {
@@ -548,6 +548,35 @@ pub fn set_table_bound(on: bool) {
 
 pub fn table_bound() -> bool {
     TABLE_BOUND.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A colour target: address, size, format, and the layer and level drawn.
+pub type TargetId = (u64, u32, u32, u32, (u32, u32));
+
+/// Colour targets drawn lately: the first and the last presented frame of the
+/// run of frames each was bound in.
+#[derive(Default)]
+pub struct RecentTargets(HashMap<TargetId, (u64, u64)>);
+
+impl RecentTargets {
+    /// Frames a target stays new for, and the longest pause in a run (games
+    /// take turns between two or three copies of a target).
+    const NEW: u64 = 8;
+    const PAUSE: u64 = 3;
+
+    /// Notes that `t` is bound in `frame`; whether it has only just begun to
+    /// be drawn, so that this could be the one time.
+    pub fn bind(&mut self, t: TargetId, frame: u64) -> bool {
+        if self.0.len() >= 1024 {
+            self.0.retain(|_, r| frame <= r.1 + Self::PAUSE);
+        }
+        let run = self.0.entry(t).or_insert((frame, frame));
+        if frame > run.1 + Self::PAUSE {
+            run.0 = frame;
+        }
+        run.1 = frame;
+        frame - run.0 < Self::NEW
+    }
 }
 
 /// Pipelines finished by the workers, for `Cache::collect`.
@@ -790,7 +819,17 @@ impl Cache {
             return Err(e.clone());
         }
         if self.building.contains(key) {
-            return Err(PENDING.into());
+            // A draw that must wait waits for the worker that has it.
+            let from = std::time::Instant::now();
+            while draws_wait() && self.building.contains(key) && from.elapsed().as_secs() < 10 {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                self.collect(dev);
+            }
+            return match (self.pipelines.get(key), self.failed.get(key)) {
+                (Some(p), _) => Ok(p.clone()),
+                (None, Some(e)) => Err(e.clone()),
+                (None, None) => Err(PENDING.into()),
+            };
         }
         if !crate::env_flag!("SWRC_SYNC_PIPELINES") && !draws_wait() {
             return self.build_in_background(dev, key, stages);
@@ -1011,6 +1050,24 @@ mod tests {
         assert_eq!(Key::from_json(&serde_json::from_str(&line).unwrap()), Some(key.clone()));
         let none = Key { logic_op: None, ..key };
         assert_eq!(Key::from_json(&none.to_json()), Some(none));
+    }
+
+    #[test]
+    fn a_target_is_new_for_its_first_frames() {
+        let t = |addr: u64| (addr, 432, 110, 0x25, (0, 0));
+        let mut r = RecentTargets::default();
+        // Drawn every other frame (double buffered): new at first only.
+        let new: Vec<bool> = (100..120).step_by(2).map(|f| r.bind(t(1), f)).collect();
+        assert_eq!(new, [true, true, true, true, false, false, false, false, false, false]);
+        // Another, and the same again after a pause, are new.
+        assert!(r.bind(t(2), 118));
+        assert!(!r.bind(t(1), 121));
+        assert!(r.bind(t(1), 125));
+        // Old ones are dropped when there are many.
+        for a in 10..3000 {
+            r.bind(t(a), 200 + a);
+        }
+        assert!(r.0.len() <= 1025);
     }
 
     #[test]

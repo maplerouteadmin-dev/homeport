@@ -823,13 +823,10 @@ impl SwrcApp {
         let mut x = p.text(pos2(rect.right() - 48.0, y), Align2::RIGHT_CENTER, format!("{h}:{m:02}"), bold(24.0), WHITE).left() - 22.0;
         let peers = net::peers();
         if !peers.is_empty() {
-            let last = peers.iter().map(|p| p.last_sync).max().unwrap_or(0);
             let words = if self.net_busy.load(std::sync::atomic::Ordering::SeqCst) {
                 "Syncing…".to_owned()
-            } else if last == 0 {
-                "Saves not synced yet".to_owned()
             } else {
-                format!("Saves synced {}", ago_text(last))
+                net::in_step().map(|s| s.0).unwrap_or_default()
             };
             x = p.text(pos2(x, y), Align2::RIGHT_CENTER, words, plain(14.0), WHITE.gamma_multiply(0.8)).left() - 22.0;
         }

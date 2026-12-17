@@ -15,6 +15,12 @@ name = "New game: the prompts, the opening movie and the beach"
 status = "pass"
 
 [[checkpoint]]
+# "Use" opens an online agreement, which can't be shown here: a message says
+# to choose Do Not Use, and the game asks again (quirks.rs).
+name = "First start, no shaders cached: every button has its label, and Do Not Use goes on"
+status = "pass"
+
+[[checkpoint]]
 name = "Stage 1: enemies, inhaling, a copy ability, Car Mouth, the theme song, the rescue"
 status = "pass"
 

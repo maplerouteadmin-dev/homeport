@@ -533,14 +533,18 @@ impl Translator {
                 translate_in_background(&self.dir, (key, p.clone(), extra.clone()));
                 return Err(PENDING.to_string());
             }
-            std::fs::create_dir_all(&self.dir).map_err(|e| format!("shader cache: {e}"))?;
-            // A file of its own for each translator: a draw that waits can ask
-            // for what a background one is translating, and the first done
-            // deleted the other's code.
+            // A folder of its own for each translation, its files moved to
+            // the cache when they are whole: a draw that waits can ask for
+            // what a background translator is at. Writing the same files, one
+            // of the two failed, and the shader was missing for the whole run
+            // (Kirby and the Forgotten Land's menu in the wrong colours).
             let keep = crate::env_flag!("SWRC_KEEP_SHADER_CODE");
             static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let code = self.dir.join(if keep { format!("{key}.bin") } else { format!("{key}.{n}.bin") });
+            let work = self.dir.join(format!("tmp-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&work).map_err(|e| format!("shader cache: {e}"))?;
+            let work = WorkDir(work);
+            let code = if keep { &self.dir } else { &work.0 }.join(format!("{key}.bin"));
             std::fs::write(&code, &p.code).map_err(|e| format!("shader cache: {e}"))?;
             if keep {
                 let _ = std::fs::write(self.dir.join(format!("{key}.ctl")), &p.control);
@@ -555,7 +559,7 @@ impl Translator {
             for (k, v) in extra {
                 job[k] = v.clone();
             }
-            let req = serde_json::json!({ "job": job, "out": self.dir.to_string_lossy() });
+            let req = serde_json::json!({ "job": job, "out": work.0.to_string_lossy() });
             let svc = self.service()?;
             writeln!(svc.stdin, "{req}").map_err(|e| format!("swrc_xlate: {e}"))?;
             svc.stdin.flush().map_err(|e| format!("swrc_xlate: {e}"))?;
@@ -568,10 +572,33 @@ impl Translator {
             if !line.starts_with("ok ") {
                 return Err(format!("translating {key}: {}", line.trim()));
             }
+            let t = Arc::new(load(&work.0.join(format!("{key}.spv")), &work.0.join(format!("{key}.res.json")))?);
+            work.publish(&self.dir);
+            self.cache.insert(key, t.clone());
+            return Ok(t);
         }
         let t = Arc::new(load(&spv, &res)?);
         self.cache.insert(key, t.clone());
         Ok(t)
+    }
+}
+
+/// The folder one translation writes to; removed when dropped.
+struct WorkDir(PathBuf);
+
+impl WorkDir {
+    /// Moves the files to the cache. One that can't be moved is there
+    /// already, from another translator, and open.
+    fn publish(&self, cache: &Path) {
+        for e in std::fs::read_dir(&self.0).into_iter().flatten().flatten() {
+            let _ = std::fs::rename(e.path(), cache.join(e.file_name()));
+        }
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

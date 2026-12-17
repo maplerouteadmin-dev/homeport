@@ -8,6 +8,7 @@ pub mod keys;
 pub mod nca;
 pub mod nro;
 pub mod nso;
+pub mod packed_nro;
 pub mod pfs0;
 pub mod romfs;
 pub mod ticket;

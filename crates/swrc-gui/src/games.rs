@@ -20,6 +20,7 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("010028600ebda000", "Super Mario 3D World + Bowser's Fury"),
     ("01008cf01baac000", "The Legend of Zelda: Echoes of Wisdom"),
     ("0100bde00862a000", "Mario Tennis Aces"),
+    ("0100c9c00e25c000", "Mario Golf: Super Rush"),
 ];
 
 /// Games sold as two versions: they share one block in the list (title ids,
@@ -41,9 +42,9 @@ pub fn pair_of(title_id: &str) -> Option<&'static ([&'static str; 2], &'static s
     PAIRS.iter().find(|(ids, _)| ids.contains(&title_id))
 }
 
-/// Games that load code modules (NROs) from their files as they play:
+/// Games that load code modules (NROs) of their own as they play:
 /// Prepare extracts them (`swrc nros`) and converts them with the game.
-pub const LOADS_NROS: &[u64] = &[0x01006a800016e000];
+pub const LOADS_NROS: &[u64] = &[0x01006a800016e000, 0x0100c9c00e25c000];
 
 /// What has been tested for a game beyond its base game: the update (its
 /// version number and the version players see) and DLC played with it.
@@ -131,6 +132,12 @@ pub const TESTED: &[Tested] = &[
         title_id: 0x0100bde00862a000,
         base: false,
         update: Some((786432, "3.1.0")),
+        dlc: &[],
+    },
+    Tested {
+        title_id: 0x0100c9c00e25c000,
+        base: false,
+        update: Some((262144, "4.0.0")),
         dlc: &[],
     },
 ];

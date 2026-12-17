@@ -98,14 +98,15 @@ impl RomFs {
         }
         Ok(parent.join(name))
     }
+    /// Calls `visit` with every folder (None) and file (its place in the
+    /// image and its size) below `dir_off`.
     fn walk<R: Read + Seek>(
         &self,
         r: &mut R,
         dir_off: u32,
         path: &Path,
         seen: &mut HashSet<u32>,
-        files: &mut u64,
-        progress: &mut impl FnMut(u64, &Path),
+        visit: &mut impl FnMut(&mut R, &Path, Option<(u64, u64)>) -> Result<()>,
     ) -> Result<()> {
         if !seen.insert(dir_off) {
             return Err(invalid("RomFS", "directory cycle"));
@@ -119,16 +120,8 @@ impl RomFs {
             }
             let e = self.file(r, f)?;
             let p = Self::safe(path, &e.name)?;
-            if let Some(parent) = p.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut out = fs::File::create(&p)?;
-            r.seek(SeekFrom::Start(
-                self.file_data.checked_add(e.offset).ok_or_else(|| invalid("RomFS", "file offset overflow"))?,
-            ))?;
-            std::io::copy(&mut r.take(e.size), &mut out)?;
-            *files += 1;
-            progress(*files, &p);
+            let at = self.file_data.checked_add(e.offset).ok_or_else(|| invalid("RomFS", "file offset overflow"))?;
+            visit(r, &p, Some((at, e.size)))?;
             f = e.sibling;
         }
         let mut child = d.child_dir;
@@ -139,8 +132,8 @@ impl RomFs {
             }
             let e = self.dir(r, child)?;
             let p = Self::safe(path, &e.name)?;
-            fs::create_dir_all(&p)?;
-            self.walk(r, child, &p, seen, files, progress)?;
+            visit(r, &p, None)?;
+            self.walk(r, child, &p, seen, visit)?;
             child = e.sibling;
         }
         Ok(())
@@ -148,8 +141,35 @@ impl RomFs {
     pub fn extract<R: Read + Seek>(&self, r: &mut R, out: &Path, mut progress: impl FnMut(u64, &Path)) -> Result<u64> {
         fs::create_dir_all(out)?;
         let mut files = 0;
-        self.walk(r, 0, out, &mut HashSet::new(), &mut files, &mut progress)?;
+        self.walk(r, 0, out, &mut HashSet::new(), &mut |r, path, file| {
+            let Some((at, size)) = file else {
+                return Ok(fs::create_dir_all(path)?);
+            };
+            let mut dst = fs::File::create(path)?;
+            r.seek(SeekFrom::Start(at))?;
+            std::io::copy(&mut r.take(size), &mut dst)?;
+            files += 1;
+            progress(files, path);
+            Ok(())
+        })?;
         Ok(files)
+    }
+    /// The files with this extension (any case), read into memory: path in
+    /// the RomFS and contents.
+    pub fn read_with_ext<R: Read + Seek>(&self, r: &mut R, ext: &str) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+        let mut found = Vec::new();
+        self.walk(r, 0, Path::new(""), &mut HashSet::new(), &mut |r, path, file| {
+            if let Some((at, size)) = file
+                && path.extension().is_some_and(|x| x.eq_ignore_ascii_case(ext))
+            {
+                let mut data = Vec::new();
+                r.seek(SeekFrom::Start(at))?;
+                r.take(size).read_to_end(&mut data)?;
+                found.push((path.to_owned(), data));
+            }
+            Ok(())
+        })?;
+        Ok(found)
     }
 }
 
@@ -157,14 +177,14 @@ impl RomFs {
 mod tests {
     use super::*;
     use std::io::Cursor;
-    #[test]
-    fn extracts_tiny_tree() {
+    /// An image with one file, `name` (at most 24 bytes), holding "hey".
+    fn tiny(name: &str) -> Cursor<Vec<u8>> {
         let mut b = vec![0u8; 0x120];
         b[0..8].copy_from_slice(&0x50u64.to_le_bytes());
         b[0x18..0x20].copy_from_slice(&0x50u64.to_le_bytes());
         b[0x20..0x28].copy_from_slice(&0x18u64.to_le_bytes());
         b[0x38..0x40].copy_from_slice(&0x68u64.to_le_bytes());
-        b[0x40..0x48].copy_from_slice(&0x24u64.to_le_bytes());
+        b[0x40..0x48].copy_from_slice(&(0x20 + name.len() as u64).to_le_bytes());
         b[0x48..0x50].copy_from_slice(&0x100u64.to_le_bytes());
         b[0x54..0x58].copy_from_slice(&NONE.to_le_bytes());
         b[0x58..0x5c].copy_from_slice(&NONE.to_le_bytes());
@@ -172,10 +192,21 @@ mod tests {
         b[0x6c..0x70].copy_from_slice(&NONE.to_le_bytes());
         b[0x70..0x78].copy_from_slice(&0u64.to_le_bytes());
         b[0x78..0x80].copy_from_slice(&3u64.to_le_bytes());
-        b[0x84..0x88].copy_from_slice(&1u32.to_le_bytes());
-        b[0x88] = b'a';
+        b[0x84..0x88].copy_from_slice(&(name.len() as u32).to_le_bytes());
+        b[0x88..0x88 + name.len()].copy_from_slice(name.as_bytes());
         b[0x100..0x103].copy_from_slice(b"hey");
-        let mut c = Cursor::new(b);
+        Cursor::new(b)
+    }
+    #[test]
+    fn reads_files_by_extension() {
+        let mut c = tiny("list.NRR");
+        let fs = RomFs::parse(&mut c).unwrap();
+        assert_eq!(fs.read_with_ext(&mut c, "nrr").unwrap(), [(PathBuf::from("list.NRR"), b"hey".to_vec())]);
+        assert!(fs.read_with_ext(&mut c, "nro").unwrap().is_empty());
+    }
+    #[test]
+    fn extracts_tiny_tree() {
+        let mut c = tiny("a");
         let fs = RomFs::parse(&mut c).unwrap();
         let d = std::env::temp_dir().join(format!("swrc-romfs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);

@@ -10,7 +10,7 @@
 //! Errors are Linux errno values (the SDK's numbering); option and flag
 //! numbers are FreeBSD's, as the SDK passes them.
 
-use super::{Net, is_local_address, log};
+use super::{Net, is_local_address, log, ready};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
@@ -417,7 +417,7 @@ impl Sockets {
         };
         match r {
             Ok(c) => {
-                let _ = c.set_read_timeout(Some(READ_TICK));
+                let _ = c.set_read_timeout(Some(ready::FALLBACK));
                 let _ = c.set_write_timeout(Some(Duration::from_millis(500)));
                 if let Ok(SocketAddr::V4(a)) = c.local_addr() {
                     s.bound = Some(a);
@@ -764,7 +764,7 @@ fn open_udp(net: &Arc<Net>, fd: i32, want: SocketAddrV4) -> Result<(), i32> {
         }
     };
     let _ = u.set_broadcast(true);
-    let _ = u.set_read_timeout(Some(READ_TICK));
+    let _ = u.set_read_timeout(Some(ready::FALLBACK));
     let port = u.local_addr().map(|a| a.port()).unwrap_or(want.port());
     let u = Arc::new(u);
     let mut t = net.socks.lock();
@@ -854,14 +854,19 @@ fn nat_in(from: SocketAddrV4) -> SocketAddrV4 {
 
 fn udp_reader(net: &Arc<Net>, fd: i32, epoch: u64, u: &UdpSocket) {
     let mut buf = vec![0u8; 0x10000];
+    let alive = |t: &Table| t.socks.get(&fd).is_some_and(|s| s.epoch == epoch);
     loop {
-        let r = u.recv_from(&mut buf);
-        let alive = |t: &Table| t.socks.get(&fd).is_some_and(|s| s.epoch == epoch);
-        let (n, from) = match r {
+        if !ready::readable(u, READ_TICK) {
+            if !alive(&net.socks.lock()) {
+                return;
+            }
+            continue;
+        }
+        let (n, from) = match u.recv_from(&mut buf) {
             Ok((n, SocketAddr::V4(a))) => (n, nat_in(a)),
             Ok(_) => continue,
             Err(_) => {
-                // A timeout, or Windows' report of an earlier datagram nobody took.
+                // Windows' report of an earlier datagram nobody took.
                 if !alive(&net.socks.lock()) {
                     return;
                 }
@@ -921,6 +926,9 @@ fn tcp_reader(net: &Arc<Net>, fd: i32, epoch: u64, c: &TcpStream) {
                 }
                 _ => return,
             }
+        }
+        if !ready::readable(c, READ_TICK) {
+            continue;
         }
         let r = (&*c).read(&mut buf);
         let mut t = net.socks.lock();
@@ -982,7 +990,7 @@ fn accept_one(net: &Arc<Net>, t: &mut Table, fd: i32) -> Result<Option<(i32, Soc
     }
     let new = (FD_FIRST..).find(|fd| !t.socks.contains_key(fd)).unwrap();
     let _ = c.set_nonblocking(false);
-    let _ = c.set_read_timeout(Some(READ_TICK));
+    let _ = c.set_read_timeout(Some(ready::FALLBACK));
     let _ = c.set_write_timeout(Some(Duration::from_millis(500)));
     let mut v = VSock::new(true, false);
     if let Ok(SocketAddr::V4(a)) = c.local_addr() {

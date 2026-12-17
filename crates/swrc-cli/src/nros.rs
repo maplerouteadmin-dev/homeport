@@ -7,16 +7,28 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use swrc_formats::arc::{Arc, nrr_hashes};
+use swrc_formats::{
+    arc::{Arc, nrr_hashes},
+    nso, packed_nro,
+    romfs::RomFs,
+};
 
 #[derive(Args)]
 pub(crate) struct Nros {
-    /// The game's unpacked RomFS folder containing data.arc and .nrr files
+    /// The game's unpacked RomFS folder containing data.arc and .nrr files,
+    /// or its image (romfs.bin) for a game without a data.arc
     #[arg(long)]
     romfs: PathBuf,
+    /// The game's ExeFS folder, for a game that keeps its NRO packed in
+    /// `main` (default: exefs beside the RomFS)
+    #[arg(long)]
+    exefs: Option<PathBuf>,
     /// Destination for the current NROs, nros.json and nrr/ copies
     #[arg(long)]
     out: PathBuf,
+    /// Say what went wrong and go on (for a game whose title isn't known)
+    #[arg(long)]
+    optional: bool,
 }
 
 #[derive(Serialize)]
@@ -24,7 +36,8 @@ struct NroMetadata {
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
-    hash40: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hash40: Option<String>,
     sha256: String,
     size: u64,
     build_id: String,
@@ -36,12 +49,19 @@ struct NrrFile {
 }
 
 pub(crate) fn run(args: &Nros) -> Result<()> {
+    match extract(args) {
+        Err(e) if args.optional => {
+            println!("No code modules taken out: {e:#}");
+            Ok(())
+        }
+        r => r,
+    }
+}
+
+fn extract(args: &Nros) -> Result<()> {
     let arc_path = args.romfs.join("data.arc");
-    // Homeport runs this for the games that need it; anything else has
-    // nothing to extract.
     if !arc_path.is_file() {
-        println!("No data.arc in {}: no NROs to extract.", args.romfs.display());
-        return Ok(());
+        return run_packed(args);
     }
     let arc = Arc::open(&arc_path).with_context(|| format!("opening {}", arc_path.display()))?;
 
@@ -61,19 +81,8 @@ pub(crate) fn run(args: &Nros) -> Result<()> {
         bail!("no .nrr files were found in {} or data.arc", args.romfs.display());
     }
 
-    let mut registered = HashSet::new();
-    for nrr in &nrrs {
-        let hashes = nrr_hashes(&nrr.data).with_context(|| format!("parsing NRR `{}`", nrr.name))?;
-        registered.extend(hashes);
-    }
-
-    fs::create_dir_all(&args.out).with_context(|| format!("creating {}", args.out.display()))?;
-    let nrr_out = args.out.join("nrr");
-    fs::create_dir_all(&nrr_out).with_context(|| format!("creating {}", nrr_out.display()))?;
-    for nrr in &nrrs {
-        let destination = nrr_out.join(&nrr.name);
-        fs::write(&destination, &nrr.data).with_context(|| format!("writing {}", destination.display()))?;
-    }
+    let registered = registered_hashes(&nrrs)?;
+    write_nrrs(&args.out, &nrrs)?;
 
     let candidates = arc.list_paths_with_ext("nro");
     if candidates.is_empty() {
@@ -105,7 +114,7 @@ pub(crate) fn run(args: &Nros) -> Result<()> {
         metadata.push(NroMetadata {
             name,
             path: None,
-            hash40: format!("{:010x}", entry.hash40),
+            hash40: Some(format!("{:010x}", entry.hash40)),
             sha256: hex::encode(digest),
             size: data.len() as u64,
             build_id: hex::encode(&data[0x40..0x60]),
@@ -113,9 +122,7 @@ pub(crate) fn run(args: &Nros) -> Result<()> {
     }
     metadata.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
-    let json_path = args.out.join("nros.json");
-    let json = serde_json::to_vec_pretty(&metadata)?;
-    fs::write(&json_path, json).with_context(|| format!("writing {}", json_path.display()))?;
+    write_metadata(&args.out, &metadata)?;
 
     println!("Read {} NRR files with {} unique registered NRO hashes.", nrrs.len(), registered.len());
     println!(
@@ -130,7 +137,94 @@ pub(crate) fn run(args: &Nros) -> Result<()> {
     Ok(())
 }
 
+/// A game without a data.arc: Mario Golf: Super Rush has its NRO packed in
+/// `main`. Nothing to do for a game that registers no NROs.
+fn run_packed(args: &Nros) -> Result<()> {
+    let nrrs = read_romfs_nrrs(&args.romfs)?;
+    let registered = registered_hashes(&nrrs)?;
+    if registered.is_empty() {
+        println!("No data.arc or .nrr files in {}: no NROs to extract.", args.romfs.display());
+        return Ok(());
+    }
+    let exefs = match &args.exefs {
+        Some(p) => p.clone(),
+        None => args.romfs.parent().unwrap_or(Path::new("")).join("exefs"),
+    };
+    let main_path = exefs.join("main.nso");
+    let main = fs::read(&main_path).with_context(|| format!("reading {}", main_path.display()))?;
+    let main = nso::parse(&main).with_context(|| format!("parsing {}", main_path.display()))?;
+    println!("Looking for the game's code module in its main program...");
+    let nro = [&main.data, &main.rodata]
+        .into_iter()
+        .find_map(|s| packed_nro::find(&s.bytes, |h| registered.contains(h)))
+        .with_context(|| {
+            format!(
+                "the game has code modules of its own ({} in its .nrr files), and none was found in {}: \
+                 is this a version of the game Homeport was tested with?",
+                registered.len(),
+                main_path.display()
+            )
+        })?;
+    write_nrrs(&args.out, &nrrs)?;
+    // Named by its module ID, as the runtime's SWRC_SAVE_NRO does.
+    let name = hex::encode(nro.get(0x40..0x48).context("the NRO's header is truncated")?);
+    let destination = args.out.join(format!("{name}.nro"));
+    fs::write(&destination, &nro).with_context(|| format!("writing {}", destination.display()))?;
+    write_metadata(
+        &args.out,
+        &[NroMetadata {
+            name,
+            path: None,
+            hash40: None,
+            sha256: hex::encode(Sha256::digest(&nro)),
+            size: nro.len() as u64,
+            build_id: hex::encode(&nro[0x40..0x60]),
+        }],
+    )?;
+    println!("Unpacked the game's NRO ({} bytes) from its main program to {}.", nro.len(), args.out.display());
+    if registered.len() > 1 {
+        println!("{} other registered NROs were not found.", registered.len() - 1);
+    }
+    Ok(())
+}
+
+fn registered_hashes(nrrs: &[NrrFile]) -> Result<HashSet<[u8; 32]>> {
+    let mut registered = HashSet::new();
+    for nrr in nrrs {
+        let hashes = nrr_hashes(&nrr.data).with_context(|| format!("parsing NRR `{}`", nrr.name))?;
+        registered.extend(hashes);
+    }
+    Ok(registered)
+}
+
+/// Creates the output folder, with copies of the NRRs in nrr/.
+fn write_nrrs(out: &Path, nrrs: &[NrrFile]) -> Result<()> {
+    let nrr_out = out.join("nrr");
+    fs::create_dir_all(&nrr_out).with_context(|| format!("creating {}", nrr_out.display()))?;
+    for nrr in nrrs {
+        let destination = nrr_out.join(&nrr.name);
+        fs::write(&destination, &nrr.data).with_context(|| format!("writing {}", destination.display()))?;
+    }
+    Ok(())
+}
+
+fn write_metadata(out: &Path, metadata: &[NroMetadata]) -> Result<()> {
+    let json_path = out.join("nros.json");
+    fs::write(&json_path, serde_json::to_vec_pretty(metadata)?).with_context(|| format!("writing {}", json_path.display()))
+}
+
+/// The .nrr files of a RomFS folder or image.
 fn read_romfs_nrrs(romfs: &Path) -> Result<Vec<NrrFile>> {
+    if romfs.is_file() {
+        let mut image = fs::File::open(romfs).with_context(|| format!("opening {}", romfs.display()))?;
+        let files = RomFs::parse(&mut image)
+            .and_then(|r| r.read_with_ext(&mut image, "nrr"))
+            .with_context(|| format!("reading {}", romfs.display()))?;
+        return Ok(files
+            .into_iter()
+            .filter_map(|(path, data)| Some(NrrFile { name: path.file_name()?.to_str()?.to_owned(), data }))
+            .collect());
+    }
     let mut paths = Vec::new();
     collect_nrr_paths(romfs, &mut paths)?;
     paths.sort();

@@ -95,7 +95,9 @@ mod online;
 mod pad;
 #[cfg(all(test, windows))]
 mod pictures;
+mod ready;
 mod report;
+mod seal;
 mod steam;
 mod sync;
 mod updater;
@@ -381,6 +383,12 @@ struct SwrcApp {
     online_addr: String,
     online_note: String,
     online_mode: online::Mode,
+    /// The address typed for friends in other homes, and this computer's
+    /// VPN address when the window opened.
+    online_host: String,
+    online_vpn: Option<std::net::Ipv4Addr>,
+    /// Addresses being typed for linked computers (by their id).
+    sync_places: std::collections::HashMap<String, String>,
     /// Homeport's profiles (players), as last read; the Profiles window is
     /// open; the profile being renamed and the name typed.
     profiles: swrc_profiles::Store,
@@ -489,6 +497,9 @@ impl Default for SwrcApp {
             online_addr: String::new(),
             online_note: String::new(),
             online_mode: online::load(),
+            online_host: String::new(),
+            online_vpn: None,
+            sync_places: Default::default(),
             profiles: swrc_profiles::Store::default(),
             profiles_open: false,
             profile_edit: None,
@@ -586,10 +597,17 @@ impl SwrcApp {
                     "--out".into(),
                     output.join("shader_cache").into(),
                 ]);
-                // Games that load code from their files as they play (Smash's
-                // fighters): it's taken out now and converted with the rest.
-                if peek_title_id(Path::new(self.nsp.trim())).is_some_and(|t| games::LOADS_NROS.contains(&t)) {
-                    c.push(vec!["nros".into(), "--romfs".into(), output.join("romfs").into(), "--out".into(), output.join("nro").into()]);
+                // Games that load code of their own as they play (Smash's
+                // fighters, Mario Golf's whole game): it's taken out now and
+                // converted with the rest. Looked for too when the dump
+                // doesn't say which game it is (a cartridge's .xci).
+                let title = peek_title_id(Path::new(self.nsp.trim()));
+                if title.is_none_or(|t| games::LOADS_NROS.contains(&t)) {
+                    let mut n: Vec<OsString> = vec!["nros".into(), "--romfs".into(), output.join("romfs").into(), "--out".into(), output.join("nro").into()];
+                    if title.is_none() {
+                        n.push("--optional".into());
+                    }
+                    c.push(n);
                 }
                 c.extend([recompile, build]);
                 c
@@ -924,6 +942,7 @@ impl SwrcApp {
         self.renaming = None;
         self.confirm_remove = None;
         self.sync_open = false;
+        self.sync_places.clear();
         self.kick_sync();
         if let Some(root) = self.sync_root() {
             let notes = sync::pull(&folder, &root);
@@ -958,11 +977,15 @@ impl SwrcApp {
             // Profiles may have come in.
             self.profiles = swrc_profiles::Store::load_default();
             notes.extend(out.notes);
-            if !out.missed.is_empty() && out.reached.is_empty() {
+            if !out.old.is_empty() {
+                self.sync_note = format!("{} has an older Homeport, which only syncs at home. Update Homeport on both.", out.old.join(", "));
+            } else if !out.missed.is_empty() && out.reached.is_empty() {
                 self.sync_note = format!(
-                    "Couldn't reach {} just now. It syncs by itself when both are on the same Wi-Fi.",
+                    "Couldn't reach {} just now. It syncs by itself when both are on, on the same Wi-Fi or VPN.",
                     out.missed.join(", ")
                 );
+            } else if !out.waiting.is_empty() && self.sync_note.is_empty() {
+                self.sync_note = format!("Some saves wait: a game is being played here or on {}.", out.waiting.join(", "));
             }
         }
         if !notes.is_empty() {
@@ -1051,8 +1074,8 @@ impl SwrcApp {
         let syncing = self.net_busy.load(std::sync::atomic::Ordering::SeqCst);
         let link_code = self.link_code.clone();
         let mut link_input = self.link_input.clone();
-        // The last time any linked computer synced (for "Synced" marks).
-        let synced_at = links.iter().map(|p| p.last_sync).max().unwrap_or(0);
+        let step = net::in_step();
+        let mut places = std::mem::take(&mut self.sync_places);
         let mut rename_text = renaming.as_ref().map(|r| r.1.clone()).unwrap_or_default();
         let profiles = self.profiles.clone();
         egui::Window::new(look::strong(format!("Saves: {name}"), 19.0))
@@ -1147,9 +1170,9 @@ impl SwrcApp {
                                         }
                                         if !links.is_empty() && s.last_played > 0 {
                                             let names: Vec<&str> = links.iter().map(|p| p.name.as_str()).collect();
-                                            if synced_at >= s.last_played {
+                                            if s.synced >= s.last_played {
                                                 ui.label(
-                                                    egui::RichText::new(format!("✔ Synced with {} {}", names.join(", "), ago_text(synced_at)))
+                                                    egui::RichText::new(format!("✔ Synced with {}", names.join(", ")))
                                                         .size(12.0)
                                                         .color(brand::TEAL),
                                                 );
@@ -1221,7 +1244,11 @@ impl SwrcApp {
                 ui.add_space(8.0);
                 ui.separator();
                 if !links.is_empty() {
-                    // Linked: when it last synced, and Sync now.
+                    // Linked: whether all matches, when it last synced, and
+                    // Sync now.
+                    if let Some((words, good)) = &step {
+                        ui.label(egui::RichText::new(words).strong().color(if *good { brand::TEAL } else { brand::SAND }));
+                    }
                     ui.horizontal_wrapped(|ui| {
                         for p in &links {
                             let when = if p.last_sync == 0 {
@@ -1247,10 +1274,30 @@ impl SwrcApp {
                             action = Some(("sync_now", String::new()));
                         }
                         ui.label(
-                            egui::RichText::new("It also syncs by itself whenever both are on the same Wi-Fi.")
+                            egui::RichText::new("It also syncs by itself whenever both are on the same Wi-Fi or VPN.")
                                 .size(12.0)
                                 .color(brand::MUTED),
                         );
+                    });
+                    ui.collapsing(egui::RichText::new("Away from home").size(12.0).color(brand::MUTED), |ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "Before you leave, check that saves are up to date. To sync from elsewhere, use a VPN such as Tailscale on both computers: after one sync at home with it on, they find each other by themselves. With another VPN, type the other computer's address in it:",
+                            )
+                            .size(12.0)
+                            .color(brand::MUTED),
+                        );
+                        for p in &links {
+                            let text = places.entry(p.id.clone()).or_insert_with(|| p.typed.join(", "));
+                            ui.horizontal(|ui| {
+                                ui.label(&p.name);
+                                let r = ui.add(egui::TextEdit::singleline(text).hint_text("address").desired_width(220.0));
+                                text_menu(&r, text);
+                                if *text != p.typed.join(", ") && ui.button("Keep").clicked() {
+                                    action = Some(("places", p.id.clone()));
+                                }
+                            });
+                        }
                     });
                 } else if sync_on {
                     ui.label(egui::RichText::new("🔄  Your saves sync through a shared folder.").color(brand::TEAL));
@@ -1334,6 +1381,7 @@ impl SwrcApp {
             r.1 = rename_text.clone();
         }
         self.link_input = link_input;
+        self.sync_places = places;
         let note = |e: String| e;
         match action {
             Some(("play", id)) => self.play_slot(folder, id),
@@ -1376,6 +1424,15 @@ impl SwrcApp {
                 net::unlink(&id);
                 self.sync_note = "Unlinked. Your saves on this computer stay as they are.".to_owned();
             }
+            Some(("places", id)) => match net::set_addresses(&id, self.sync_places.get(&id).map(String::as_str).unwrap_or_default()) {
+                Ok(()) => {
+                    // Shown again as it was kept.
+                    self.sync_places.clear();
+                    self.sync_note.clear();
+                    self.kick_sync();
+                }
+                Err(e) => self.sync_note = e,
+            },
             Some(("sync_now", _)) => {
                 self.sync_note.clear();
                 self.kick_sync();
@@ -2242,6 +2299,10 @@ impl SwrcApp {
     fn open_online(&mut self) {
         self.online_open = true;
         self.online_note.clear();
+        if let online::Mode::Host { address } = &self.online_mode {
+            self.online_host = address.clone();
+        }
+        self.online_vpn = net::vpn_ip();
         self.look_for_servers();
     }
 
@@ -2257,18 +2318,19 @@ impl SwrcApp {
     /// Keeps a new online play choice (hosting: the server starts now).
     fn set_online(&mut self, mode: online::Mode) {
         self.online_note.clear();
-        if self.online_mode == online::Mode::Host && mode != online::Mode::Host {
+        let hosts = |m: &online::Mode| matches!(m, online::Mode::Host { .. });
+        if hosts(&mode) {
+            if let Err(e) = online::host(&mode) {
+                self.online_note = e;
+                return;
+            }
+        } else if hosts(&self.online_mode) {
             online::stop_server();
         }
-        if mode == online::Mode::Host
-            && let Err(e) = online::ensure_server()
-        {
-            self.online_note = e;
-            return;
-        }
         online::store(&mode);
+        // A host stays here: the invite is shown now.
+        self.online_open = hosts(&mode);
         self.online_mode = mode;
-        self.online_open = false;
     }
 
     /// Play online with friends: host, or join a server found on this
@@ -2282,6 +2344,13 @@ impl SwrcApp {
         let mut again = false;
         let found = self.online_found.lock().unwrap().clone();
         let mut addr = self.online_addr.clone();
+        let mut typed = None;
+        let mut host_at = self.online_host.clone();
+        let vpn = self.online_vpn.map(|ip| ip.to_string());
+        let hosting = match &self.online_mode {
+            online::Mode::Host { address } => Some(address.clone()),
+            _ => None,
+        };
         let note = self.online_note.clone();
         let me = online::lan_ip();
         egui::Window::new(look::strong("Play online with friends", 19.0))
@@ -2297,6 +2366,14 @@ impl SwrcApp {
                         .color(brand::TEXT),
                 );
                 ui.add_space(10.0);
+                if let Some(address) = &hosting {
+                    Self::hosting_part(ui, address, vpn.as_deref(), &mut host_at, &mut choice);
+                    if !note.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(&note).color(brand::SAND));
+                    }
+                    return;
+                }
                 // Join: servers on this network, as big buttons.
                 ui.label(egui::RichText::new("JOIN A FRIEND").size(13.0).strong().color(brand::MUTED));
                 match &found {
@@ -2331,12 +2408,12 @@ impl SwrcApp {
                     }
                 }
                 ui.add_space(4.0);
-                ui.collapsing(egui::RichText::new("Friend not on your Wi-Fi? Type the address they sent").size(12.0).color(brand::MUTED), |ui| {
+                ui.collapsing(egui::RichText::new("Friend not on your Wi-Fi? Paste the invite they sent").size(12.0).color(brand::MUTED), |ui| {
                     ui.horizontal(|ui| {
-                        let r = ui.add(egui::TextEdit::singleline(&mut addr).hint_text("address").desired_width(260.0));
+                        let r = ui.add(egui::TextEdit::singleline(&mut addr).hint_text("invite or address").desired_width(330.0));
                         text_menu(&r, &mut addr);
                         if ui.add_enabled(!addr.trim().is_empty(), egui::Button::new("Join")).clicked() {
-                            choice = Some(online::Mode::Join { name: String::new(), addr: addr.trim().to_owned(), pin: String::new() });
+                            typed = Some(addr.clone());
                         }
                     });
                 });
@@ -2351,7 +2428,7 @@ impl SwrcApp {
                         .color(brand::MUTED),
                 );
                 if ui.add(Self::big("Host for friends", brand::SAND).min_size(egui::vec2(ui.available_width(), 40.0))).clicked() {
-                    choice = Some(online::Mode::Host);
+                    choice = Some(online::Mode::Host { address: String::new() });
                 }
                 if cfg!(windows) {
                     ui.label(
@@ -2366,6 +2443,18 @@ impl SwrcApp {
                 }
             });
         self.online_addr = addr;
+        self.online_host = host_at;
+        if let Some(text) = typed {
+            // Looked at first: what's wrong is said here, not in the game.
+            match online::join(&text) {
+                Ok((mode, warning)) => {
+                    self.set_online(mode);
+                    self.online_addr.clear();
+                    self.online_note = warning;
+                }
+                Err(e) => self.online_note = e,
+            }
+        }
         if again {
             self.look_for_servers();
         }
@@ -2378,6 +2467,63 @@ impl SwrcApp {
         if self.online_open {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+    }
+
+    /// The online window while this computer hosts: the invite, and what
+    /// friends in other homes need.
+    fn hosting_part(ui: &mut egui::Ui, address: &str, vpn: Option<&str>, typed: &mut String, choice: &mut Option<online::Mode>) {
+        let small = |t: String| egui::RichText::new(t).size(12.0).color(brand::MUTED);
+        let host = |a: &str| Some(online::Mode::Host { address: a.trim().to_owned() });
+        ui.label(egui::RichText::new("YOU ARE HOSTING").size(13.0).strong().color(brand::MUTED));
+        if online::is_vpn(address) {
+            ui.label("Everyone joins with the invite, over your VPN: friends on your Wi-Fi too.");
+        } else {
+            ui.label("Friends on your Wi-Fi find this computer by themselves.");
+        }
+        ui.add_space(6.0);
+        if !address.is_empty() {
+            ui.label(format!("Friends in other homes join {address}."));
+            if let Some(invite) = online::invite(address) {
+                ui.horizontal(|ui| {
+                    if ui.add(Self::big("Copy invite", brand::TEAL).min_size(egui::vec2(140.0, 34.0))).clicked() {
+                        ui.ctx().copy_text(invite.clone());
+                    }
+                    ui.label(small("Send it to them; they paste it under Play online.".into()));
+                });
+            }
+            if ui.small_button("Only my Wi-Fi again").clicked() {
+                *choice = host("");
+            }
+            ui.add_space(6.0);
+        }
+        egui::CollapsingHeader::new("Friends in other homes").default_open(address.is_empty() && vpn.is_some()).show(ui, |ui| {
+            ui.label(egui::RichText::new("With a VPN (easiest)").strong().color(brand::TEXT));
+            ui.label(small("Everyone who plays needs the same VPN, such as Tailscale, switched on. Nothing to change on your router.".into()));
+            match vpn {
+                Some(ip) if ip != address && ui.button(format!("Use this computer's VPN address ({ip})")).clicked() => {
+                    *choice = host(ip);
+                }
+                _ => {}
+            }
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Without a VPN").strong().color(brand::TEXT));
+            let udp = online::UDP_PORTS.map(|p| p.to_string()).join(", ");
+            let here = online::lan_ip().map(|ip| ip.to_string()).unwrap_or_default();
+            ui.label(small(format!(
+                "In your router's settings, forward TCP port {} and UDP ports {udp} to this computer ({here}). Then anyone on the internet can reach this server: remove them when you're done. Some providers don't allow this; use a VPN then.",
+                online::HTTPS_PORT
+            )));
+            ui.label(small("Then type your home's internet address (your router shows it), or the VPN address if it isn't above:".into()));
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::TextEdit::singleline(typed).hint_text("address").desired_width(220.0));
+                text_menu(&r, typed);
+                if ui.add_enabled(!typed.trim().is_empty() && typed.trim() != address, egui::Button::new("Use this address")).clicked() {
+                    *choice = host(typed);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.label(small("To join someone else instead, turn online play off first.".into()));
     }
 
     /// Link another computer: show a code here, or type the other's code.
@@ -3974,8 +4120,33 @@ fn main() -> eframe::Result {
     if args.get(1).map(String::as_str) == Some("--sync-now") {
         let out = net::sync_now();
         println!("reached: {:?}; missed: {:?}", out.reached, out.missed);
+        if !out.old.is_empty() {
+            println!("update Homeport on both to sync outside the home network: {:?}", out.old);
+        }
+        if let Some((words, _)) = net::in_step() {
+            println!("{words}");
+        }
         for n in out.notes {
             println!("{n}");
+        }
+        return Ok(());
+    }
+    // `swrc-gui --sync-status`: whether the saves here are in step.
+    if args.get(1).map(String::as_str) == Some("--sync-status") {
+        println!("{}", net::in_step().map_or_else(|| "No computer is linked.".into(), |s| s.0));
+        return Ok(());
+    }
+    // `swrc-gui --sync-address NAME [ADDRESS,...]`: where else to look for
+    // a linked computer (a VPN's address); none: forget them.
+    if args.get(1).map(String::as_str) == Some("--sync-address") {
+        let name = args.get(2).map(String::as_str).unwrap_or_default();
+        let kept = match net::peers().into_iter().find(|p| p.name == name) {
+            Some(p) => net::set_addresses(&p.id, args.get(3).map(String::as_str).unwrap_or_default()),
+            None => Err(format!("No linked computer is called \"{name}\".")),
+        };
+        if let Err(e) = kept {
+            eprintln!("{e}");
+            std::process::exit(1);
         }
         return Ok(());
     }
@@ -4189,6 +4360,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Run by hand, with APPDATA on a test folder that has a game and a
+    /// linked computer: the sync and hosting parts (HOMEPORT_PICTURES=folder).
+    #[test]
+    #[ignore]
+    fn pictures_of_sync_and_hosting() {
+        let out = PathBuf::from(std::env::var_os("HOMEPORT_PICTURES").expect("HOMEPORT_PICTURES=folder"));
+        let mut stage = pictures::Stage::new((1280, 800), 1.0);
+        look::install(&stage.ctx);
+        let mut app = SwrcApp::default();
+        app.load_settings();
+        let game = PathBuf::from(app.games.first().expect("a game"));
+        app.shown = Some(game.clone());
+        let mut shot = |app: &mut SwrcApp, name: &str, clicks: &[egui::Pos2]| {
+            for _ in 0..60 {
+                stage.frame(vec![], false, &mut |ctx| app.frame(ctx));
+            }
+            for pos in clicks {
+                let press = |pressed| egui::Event::PointerButton { pos: *pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                for e in [egui::Event::PointerMoved(*pos), press(true), press(false)] {
+                    stage.frame(vec![e], false, &mut |ctx| app.frame(ctx));
+                }
+                for _ in 0..60 {
+                    stage.frame(vec![], false, &mut |ctx| app.frame(ctx));
+                }
+            }
+            let p = stage.frame(vec![], true, &mut |ctx| app.frame(ctx)).1.unwrap();
+            p.save(out.join(format!("{name}.png"))).unwrap();
+        };
+        // Where to click, to open a part: HOMEPORT_CLICK=x,y.
+        let click = std::env::var("HOMEPORT_CLICK").ok().and_then(|c| {
+            let (x, y) = c.split_once(',')?;
+            Some(egui::pos2(x.parse().ok()?, y.parse().ok()?))
+        });
+        shot(&mut app, "sync_panel", &[]);
+        app.manage_saves(game);
+        shot(&mut app, "sync_saves", click.as_slice());
+        app.picker = None;
+        app.online_open = true;
+        for (name, address, vpn) in [("host_wifi", "", None), ("host_vpn_offer", "", Some([100, 101, 1, 10])), ("host_public", "203.0.113.5", None)] {
+            app.online_mode = online::Mode::Host { address: address.into() };
+            app.online_vpn = vpn.map(Into::into);
+            shot(&mut app, name, if name == "host_wifi" { &[] } else { click.as_slice() });
+        }
+    }
+
     /// Run by hand, with APPDATA on a test folder: pictures of every screen
     /// (HOMEPORT_PICTURES=folder), and how often each wants drawing at rest.
     #[test]
@@ -4373,6 +4589,37 @@ mod tests {
         assert_eq!(k("shield.nsp"), DumpKind::Game);
         assert_eq!(k("shield [UPD].nsp"), DumpKind::Update);
         assert_eq!(dlc_base(0x01008DB008C2D001), 0x01008DB008C2C000);
+    }
+
+    /// Prepare takes a game's code modules out between its extraction and
+    /// its recompiling, for the games that have some, and for no other.
+    #[test]
+    fn prepare_extracts_the_code_modules() {
+        let root = std::env::temp_dir().join(format!("homeport_nros_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let out = root.join("game");
+        std::fs::create_dir_all(out.join("fonts").join("sysdata")).unwrap();
+        std::fs::write(out.join("fonts").join("a.bfttf"), b"").unwrap();
+        std::fs::write(root.join("prod.keys"), b"").unwrap();
+        let steps = |id: &str| -> Vec<Vec<OsString>> {
+            let nsp = root.join(format!("game [{id}][v0].nsp"));
+            std::fs::write(&nsp, b"").unwrap();
+            let app = SwrcApp {
+                keys: root.join("prod.keys").display().to_string(),
+                nsp: nsp.display().to_string(),
+                output: out.display().to_string(),
+                ..Default::default()
+            };
+            app.commands(Action::Prepare).unwrap()
+        };
+        let names = |s: &[Vec<OsString>]| s.iter().map(|c| c[0].to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let golf = steps("0100C9C00E25C000");
+        assert_eq!(names(&golf), ["extract", "shaders", "nros", "recomp", "build"]);
+        // Recompiling looks for them in `nro` beside the ExeFS.
+        let to: &OsString = golf[2].last().unwrap();
+        assert_eq!(Path::new(to), out.join("nro"));
+        assert_eq!(names(&steps("01008DB008C2C000")), ["extract", "shaders", "recomp", "build"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1,49 +1,44 @@
-//! Homeport-to-Homeport save sync on the home network: no account, no
-//! other app. Two machines are linked once with a 6-digit code; after
-//! that, whenever both are on the same network they swap whichever copy
-//! of each save is newer (the older one goes to save_backups first).
+//! Homeport-to-Homeport save sync: no account, no other app. Two machines
+//! are linked once with a 6-digit code; after that, whenever they can reach
+//! each other they swap whichever copy of each save is newer (the older one
+//! goes to save_backups first).
 //!
-//! - Discovery: UDP broadcast on port 47820 ("who's there?").
+//! - Finding each other: where the other one was last, its VPN address (it
+//!   says so itself, see `vpn_ip`), addresses typed for it, then a UDP
+//!   broadcast on port 47820 ("who's there?"). Away from home that takes a
+//!   VPN; nothing here opens a router's port.
 //! - Exchange: TCP on port 47821. Linking: the code proves both sides
-//!   typed the same thing, and a shared secret comes out of it. Syncing:
-//!   a challenge proves the other side has the secret, and every message
-//!   after that carries an HMAC-SHA256 under a key for that connection.
-//!   Saves aren't encrypted on the wire (game saves on a home network);
-//!   nobody unlinked can change or send them.
+//!   typed the same thing, and a shared secret comes out of a key exchange.
+//!   Syncing: each side proves it has the secret, and everything after that
+//!   is encrypted with keys made for that connection (seal.rs).
+//! - Homeport 0.2.0 knew no encryption: its messages carry an HMAC-SHA256
+//!   (checked, readable). It is still spoken to, at home addresses only.
+//!   Two newer Homeports can't be talked down to it (`CAN_SEAL`).
 
 use crate::games::{Slots, title_id};
+use crate::seal::{Offer, Sealed, random};
 use crate::sync::{Remote, bring_in};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const UDP_PORT: u16 = 47820;
-const TCP_PORT: u16 = 47821;
 const MAX_FRAME: usize = 256 << 20;
+/// Before the other side has proved who it is.
+const MAX_HELLO: usize = 64 << 10;
+
+/// The discovery (UDP) and exchange (TCP) ports: 47820 and 47821.
+/// SWRC_SYNC_PORT=N makes them N and N+1 (tests beside a running Homeport).
+fn ports() -> (u16, u16) {
+    static P: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    let udp = *P.get_or_init(|| std::env::var("SWRC_SYNC_PORT").ok().and_then(|v| v.trim().parse().ok()).filter(|p| *p < u16::MAX).unwrap_or(47820));
+    (udp, udp + 1)
+}
 
 fn settings_dir() -> Option<PathBuf> {
     crate::settings_path()?.parent().map(Path::to_path_buf)
-}
-
-fn random32() -> [u8; 32] {
-    use std::hash::{BuildHasher, Hasher};
-    let mut out = [0u8; 32];
-    for (i, chunk) in out.chunks_mut(8).enumerate() {
-        // RandomState is seeded from the OS's random source.
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_usize(i);
-        h.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0),
-        );
-        chunk.copy_from_slice(&h.finish().to_le_bytes());
-    }
-    Sha256::digest(out).into()
 }
 
 fn hex(b: &[u8]) -> String {
@@ -68,7 +63,7 @@ pub fn me() -> (String, String) {
     {
         return (id, crate::sync::device_name());
     }
-    let id = hex(&random32()[..16]);
+    let id = hex(&random::<32>()[..16]);
     if let Some(p) = &path {
         let _ = std::fs::create_dir_all(p.parent().unwrap());
         let _ = std::fs::write(p, serde_json::json!({ "id": id }).to_string());
@@ -82,9 +77,33 @@ pub struct Peer {
     pub id: String,
     pub name: String,
     secret: Vec<u8>,
-    /// Where it was last seen (tried first), and when it last synced.
+    /// Where it was last seen, and when it last synced.
     pub addr: String,
     pub last_sync: u64,
+    /// Addresses typed for it, and the VPN addresses it told itself.
+    pub typed: Vec<String>,
+    told: Vec<String>,
+    /// When every save here and there last matched, and what the saves here
+    /// were then (`stamp`).
+    in_step: u64,
+    stamp: String,
+}
+
+impl Peer {
+    fn new(id: String, name: String, secret: Vec<u8>, addr: String) -> Peer {
+        Peer { id, name, secret, addr, last_sync: 0, typed: Vec::new(), told: Vec::new(), in_step: 0, stamp: String::new() }
+    }
+
+    /// Where it may be, each address once.
+    fn places(&self) -> Vec<String> {
+        let mut all: Vec<String> = Vec::new();
+        for a in std::iter::once(&self.addr).chain(&self.told).chain(&self.typed) {
+            if !a.trim().is_empty() && !all.contains(a) {
+                all.push(a.clone());
+            }
+        }
+        all
+    }
 }
 
 pub fn peers() -> Vec<Peer> {
@@ -99,29 +118,60 @@ pub fn peers() -> Vec<Peer> {
         .flatten()
         .filter_map(|x| {
             let text = |k: &str| x.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+            let num = |k: &str| x.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+            let list = |k: &str| strings(x.get(k));
             Some(Peer {
                 id: text("id"),
                 name: text("name"),
                 secret: unhex(&text("secret"))?,
                 addr: text("addr"),
-                last_sync: x.get("last_sync").and_then(|v| v.as_u64()).unwrap_or(0),
+                last_sync: num("last_sync"),
+                typed: list("typed"),
+                told: list("told"),
+                in_step: num("in_step"),
+                stamp: text("stamp"),
             })
         })
         .filter(|p| !p.id.is_empty() && p.secret.len() == 32)
         .collect()
 }
 
+fn strings(v: Option<&serde_json::Value>) -> Vec<String> {
+    v.and_then(|v| v.as_array()).into_iter().flatten().filter_map(|s| s.as_str().map(str::to_owned)).collect()
+}
+
+/// peers.json is read, changed and written by several threads.
+static PEERS: Mutex<()> = Mutex::new(());
+
 fn save_peers(list: &[Peer]) {
     let Some(dir) = settings_dir() else { return };
     let _ = std::fs::create_dir_all(&dir);
     let v: Vec<serde_json::Value> = list
         .iter()
-        .map(|p| serde_json::json!({ "id": p.id, "name": p.name, "secret": hex(&p.secret), "addr": p.addr, "last_sync": p.last_sync }))
+        .map(|p| serde_json::json!({ "id": p.id, "name": p.name, "secret": hex(&p.secret), "addr": p.addr, "last_sync": p.last_sync, "typed": p.typed, "told": p.told, "in_step": p.in_step, "stamp": p.stamp }))
         .collect();
-    let _ = std::fs::write(dir.join("peers.json"), serde_json::Value::from(v).to_string());
+    // Never half a file: it holds the links.
+    let tmp = dir.join(format!("peers.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, serde_json::Value::from(v).to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join("peers.json"));
+    }
+}
+
+/// Keeps a new link (in place of an old one with the same machine, whose
+/// typed addresses stay).
+fn add_peer(mut p: Peer) {
+    let _one = PEERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = peers();
+    if let Some(old) = all.iter().find(|o| o.id == p.id) {
+        (p.typed, p.told) = (old.typed.clone(), old.told.clone());
+    }
+    all.retain(|o| o.id != p.id);
+    all.push(p);
+    save_peers(&all);
 }
 
 fn update_peer(id: &str, f: impl FnOnce(&mut Peer)) {
+    let _one = PEERS.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = peers();
     if let Some(p) = all.iter_mut().find(|p| p.id == id) {
         f(p);
@@ -129,7 +179,18 @@ fn update_peer(id: &str, f: impl FnOnce(&mut Peer)) {
     }
 }
 
+/// Keeps the addresses typed for a linked machine (none: an empty text).
+pub fn set_addresses(id: &str, text: &str) -> Result<(), String> {
+    let list: Vec<String> = text.split([',', ' ', ';']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    if let Some(bad) = list.iter().find(|a| !a.chars().all(|c| c.is_ascii_alphanumeric() || ".-:_[]".contains(c))) {
+        return Err(format!("\"{bad}\" isn't an address. It looks like 100.101.102.103, or a computer's name."));
+    }
+    update_peer(id, |p| p.typed = list);
+    Ok(())
+}
+
 pub fn unlink(id: &str) {
+    let _one = PEERS.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = peers();
     all.retain(|p| p.id != id);
     save_peers(&all);
@@ -162,11 +223,11 @@ fn send_raw(s: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
     s.write_all(data)
 }
 
-fn recv_raw(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+fn recv_raw(s: &mut TcpStream, most: usize) -> std::io::Result<Vec<u8>> {
     let mut n = [0u8; 4];
     s.read_exact(&mut n)?;
     let n = u32::from_le_bytes(n) as usize;
-    if n > MAX_FRAME {
+    if n > most {
         return Err(std::io::Error::other("frame too large"));
     }
     let mut b = vec![0u8; n];
@@ -175,33 +236,55 @@ fn recv_raw(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 }
 
 fn json_raw(s: &mut TcpStream) -> std::io::Result<serde_json::Value> {
-    serde_json::from_slice(&recv_raw(s)?).map_err(std::io::Error::other)
+    serde_json::from_slice(&recv_raw(s, MAX_HELLO)?).map_err(std::io::Error::other)
 }
 
-/// An authenticated connection: each frame carries an HMAC over a counter
-/// and its bytes, so frames can't be changed, replayed or reordered.
+/// How a connection's messages are protected.
+enum Guard {
+    /// Encrypted (seal.rs).
+    Sealed(Box<Sealed>),
+    /// With Homeport 0.2.0: each frame carries an HMAC over a counter and
+    /// its bytes, so frames can't be changed, replayed or reordered.
+    Checked { key: [u8; 32], sent: u64, got: u64 },
+}
+
+/// A connection with a linked machine that has proved itself.
 struct Conn {
     s: TcpStream,
-    key: [u8; 32],
-    sent: u64,
-    got: u64,
+    guard: Guard,
 }
 
 impl Conn {
+    fn checked(s: TcpStream, key: [u8; 32]) -> Conn {
+        Conn { s, guard: Guard::Checked { key, sent: 0, got: 0 } }
+    }
+    fn sealed(&self) -> bool {
+        matches!(self.guard, Guard::Sealed(_))
+    }
     fn send(&mut self, data: &[u8]) -> std::io::Result<()> {
-        let mac = hmac(&self.key, &[b"s", &self.sent.to_le_bytes(), data]);
-        self.sent += 1;
-        let mut f = mac.to_vec();
-        f.extend_from_slice(data);
+        let f = match &mut self.guard {
+            Guard::Sealed(g) => g.seal(data)?,
+            Guard::Checked { key, sent, .. } => {
+                let mut f = hmac(key, &[b"s", &sent.to_le_bytes(), data]).to_vec();
+                *sent += 1;
+                f.extend_from_slice(data);
+                f
+            }
+        };
         send_raw(&mut self.s, &f)
     }
     fn recv(&mut self) -> std::io::Result<Vec<u8>> {
-        let f = recv_raw(&mut self.s)?;
-        if f.len() < 32 || !same(&f[..32], &hmac(&self.key, &[b"s", &self.got.to_le_bytes(), &f[32..]])) {
-            return Err(std::io::Error::other("message failed its check"));
+        let f = recv_raw(&mut self.s, MAX_FRAME)?;
+        match &mut self.guard {
+            Guard::Sealed(g) => g.open(f),
+            Guard::Checked { key, got, .. } => {
+                if f.len() < 32 || !same(&f[..32], &hmac(key, &[b"s", &got.to_le_bytes(), &f[32..]])) {
+                    return Err(std::io::Error::other("message failed its check"));
+                }
+                *got += 1;
+                Ok(f[32..].to_vec())
+            }
         }
-        self.got += 1;
-        Ok(f[32..].to_vec())
     }
     fn send_json(&mut self, v: serde_json::Value) -> std::io::Result<()> {
         self.send(v.to_string().as_bytes())
@@ -305,6 +388,13 @@ pub fn set_playing(folder: &Path, on: bool) {
 /// may all try at once).
 struct Lock(PathBuf);
 
+impl Lock {
+    /// Still in use (see `stale`).
+    fn touch(&self) {
+        let _ = std::fs::write(&self.0, b"");
+    }
+}
+
 impl Drop for Lock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
@@ -340,7 +430,7 @@ pub static LINKED: Mutex<Option<String>> = Mutex::new(None);
 
 /// Shows a 6-digit code for 5 minutes; the other machine types it in.
 pub fn start_pairing() -> String {
-    let r = random32();
+    let r = random::<32>();
     let n = u32::from_le_bytes(r[..4].try_into().unwrap()) % 1_000_000;
     let code = format!("{n:06}");
     *PAIRING.lock().unwrap() = Some((code.clone(), Instant::now() + Duration::from_secs(300), 0));
@@ -359,10 +449,11 @@ pub fn stop_pairing() {
 pub fn serve() {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     STARTED.get_or_init(|| {
-        if let Ok(u) = UdpSocket::bind(("0.0.0.0", UDP_PORT)) {
+        let (udp, tcp) = ports();
+        if let Ok(u) = UdpSocket::bind(("0.0.0.0", udp)) {
             std::thread::spawn(move || udp_loop(u));
         }
-        if let Ok(l) = TcpListener::bind(("0.0.0.0", TCP_PORT)) {
+        if let Ok(l) = TcpListener::bind(("0.0.0.0", tcp)) {
             std::thread::spawn(move || {
                 for s in l.incoming().flatten() {
                     std::thread::spawn(move || {
@@ -377,7 +468,16 @@ pub fn serve() {
 
 fn udp_loop(u: UdpSocket) {
     let mut buf = [0u8; 512];
-    while let Ok((n, from)) = u.recv_from(&mut buf) {
+    loop {
+        let (n, from) = match u.recv_from(&mut buf) {
+            Ok(x) => x,
+            // Windows reports here that an earlier answer found nobody (the
+            // one who asked had stopped looking): carry on.
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
         if &buf[..n.min(9)] != b"HOMEPORT?" {
             continue;
         }
@@ -402,8 +502,12 @@ fn handle(mut s: TcpStream) -> std::io::Result<()> {
     }
 }
 
-/// Linking: both sides prove they know the code; each adds a random half;
-/// the secret is a hash of the code and both halves.
+/// Linking: both sides prove they know the code; each adds a random half
+/// and a throwaway key, and the secret comes out of the key exchange, so
+/// someone listening can't work it out. (With 0.2.0, which sends no key,
+/// the secret is a hash of the code and both halves.) What 6 digits can't
+/// stop is someone already on the home network who meddles during those
+/// minutes; that would take a longer code.
 fn handle_pair(mut s: TcpStream, hello: &serde_json::Value) -> std::io::Result<()> {
     let code = {
         let mut p = PAIRING.lock().unwrap();
@@ -421,60 +525,193 @@ fn handle_pair(mut s: TcpStream, hello: &serde_json::Value) -> std::io::Result<(
     if their_id.is_empty() || their_half.len() != 32 || !same(&proof, &hmac(code.as_bytes(), &[b"pair-a", their_id.as_bytes(), &their_half])) {
         return send_raw(&mut s, br#"{"error":"wrong code"}"#);
     }
+    let their_key = unhex(&text("key")).unwrap_or_default();
+    if !their_key.is_empty() && !same(&unhex(&text("proof2")).unwrap_or_default(), &hmac(code.as_bytes(), &[b"pair2-a", their_id.as_bytes(), &their_half, &their_key])) {
+        return send_raw(&mut s, br#"{"error":"wrong code"}"#);
+    }
     let (my_id, my_name) = me();
-    let half = random32();
-    let reply = serde_json::json!({
+    let half = random::<32>();
+    let mut reply = serde_json::json!({
         "id": my_id, "name": my_name, "half": hex(&half),
         "proof": hex(&hmac(code.as_bytes(), &[b"pair-b", my_id.as_bytes(), &half, &their_half])),
     });
+    let mix = [code.as_bytes(), &their_half[..], &half[..]].concat();
+    let secret = if their_key.is_empty() {
+        Sha256::digest(&mix).to_vec()
+    } else {
+        let offer = Offer::new();
+        reply["proof2"] = hex(&hmac(code.as_bytes(), &[b"pair2-b", my_id.as_bytes(), &half, &their_half, &offer.public, &their_key])).into();
+        reply["key"] = hex(&offer.public).into();
+        offer.link_secret(&their_key, &mix)?
+    };
     send_raw(&mut s, reply.to_string().as_bytes())?;
-    let secret: Vec<u8> = Sha256::digest([code.as_bytes(), &their_half[..], &half[..]].concat()).to_vec();
-    let mut all = peers();
-    all.retain(|p| p.id != their_id);
     let addr = s.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
     let name: String = their_name.chars().take(60).collect();
-    all.push(Peer {
-        id: their_id,
-        name: name.clone(),
-        secret,
-        addr,
-        last_sync: 0,
-    });
-    save_peers(&all);
+    add_peer(Peer::new(their_id, name.clone(), secret, addr));
     stop_pairing();
     *LINKED.lock().unwrap() = Some(name);
     Ok(())
 }
 
-/// The server half of the sync handshake; then answers list/get/put.
+/// In place of the last bytes of a nonce when the old, unencrypted way is
+/// used by a Homeport that can encrypt. Both sides prove they saw each
+/// other's nonces, so if something on the way cut out the offer to encrypt,
+/// this gives it away (TLS 1.3 does the same).
+const CAN_SEAL: &[u8; 8] = b"can seal";
+
+/// The other side's Homeport is too old for where it is.
+const TOO_OLD: &str = "that Homeport is too old";
+
+fn old_way_nonce() -> [u8; 32] {
+    let mut n = random::<32>();
+    n[24..].copy_from_slice(CAN_SEAL);
+    n
+}
+
+/// An address inside a home (or this machine). 0.2.0's readable messages
+/// go no further.
+fn at_home(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => a.is_private() || a.is_link_local() || a.is_loopback(),
+        IpAddr::V6(a) => a.is_loopback() || a.is_unique_local() || a.is_unicast_link_local(),
+    }
+}
+
+/// A hash of everything said while opening an encrypted connection.
+fn talk(asker: &str, answerer: &str, parts: [&[u8]; 4]) -> Vec<u8> {
+    let mut h = Sha256::new();
+    for p in [asker.as_bytes(), answerer.as_bytes()].into_iter().chain(parts) {
+        h.update((p.len() as u32).to_le_bytes());
+        h.update(p);
+    }
+    h.finalize().to_vec()
+}
+
+fn field(v: &serde_json::Value, k: &str) -> Vec<u8> {
+    v.get(k).and_then(|v| v.as_str()).and_then(unhex).unwrap_or_default()
+}
+
+/// The answering half of the sync handshake: both sides prove they have the
+/// link's secret. None: the other side didn't.
+fn answer_handshake(mut s: TcpStream, hello: &serde_json::Value, my_id: &str, peer: &Peer) -> std::io::Result<Option<Conn>> {
+    let their_key = field(hello, "key");
+    if their_key.is_empty() {
+        // Homeport 0.2.0.
+        if !at_home(s.peer_addr()?.ip()) {
+            send_raw(&mut s, br#"{"error":"update Homeport"}"#)?;
+            return Ok(None);
+        }
+        let nonce = old_way_nonce();
+        send_raw(&mut s, serde_json::json!({ "nonce": hex(&nonce) }).to_string().as_bytes())?;
+        let answer = json_raw(&mut s)?;
+        let (theirs, proof) = (field(&answer, "nonce"), field(&answer, "proof"));
+        if theirs.len() != 32 || !same(&proof, &hmac(&peer.secret, &[b"sync-a", &nonce, &theirs])) || theirs.ends_with(CAN_SEAL) {
+            return Ok(None);
+        }
+        send_raw(&mut s, hex(&hmac(&peer.secret, &[b"sync-b", &theirs, &nonce])).as_bytes())?;
+        return Ok(Some(Conn::checked(s, hmac(&peer.secret, &[b"key", &nonce, &theirs]))));
+    }
+    let (offer, nonce) = (Offer::new(), random::<32>());
+    send_raw(&mut s, serde_json::json!({ "nonce": hex(&nonce), "key": hex(&offer.public) }).to_string().as_bytes())?;
+    let answer = json_raw(&mut s)?;
+    let about = talk(&peer.id, my_id, [&their_key, &offer.public, &nonce, &field(&answer, "nonce")]);
+    if !same(&field(&answer, "proof"), &hmac(&peer.secret, &[b"sync2-a", &about])) {
+        return Ok(None);
+    }
+    send_raw(&mut s, hex(&hmac(&peer.secret, &[b"sync2-b", &about])).as_bytes())?;
+    let g = offer.channel(&their_key, &peer.secret, &about, false)?;
+    Ok(Some(Conn { s, guard: Guard::Sealed(Box::new(g)) }))
+}
+
+/// The asking half.
+fn ask_handshake(mut s: TcpStream, my_id: &str, peer: &Peer) -> std::io::Result<Conn> {
+    let offer = Offer::new();
+    let no = |e: &str| Err(std::io::Error::other(e.to_owned()));
+    send_raw(&mut s, serde_json::json!({ "kind": "sync", "id": my_id, "key": hex(&offer.public) }).to_string().as_bytes())?;
+    let r = json_raw(&mut s)?;
+    let (nonce, their_key) = (field(&r, "nonce"), field(&r, "key"));
+    if nonce.len() != 32 {
+        return no("not linked there");
+    }
+    if their_key.is_empty() {
+        // Homeport 0.2.0.
+        if !at_home(s.peer_addr()?.ip()) {
+            return no(TOO_OLD);
+        }
+        let mine = old_way_nonce();
+        let proof = hmac(&peer.secret, &[b"sync-a", &nonce, &mine]);
+        send_raw(&mut s, serde_json::json!({ "nonce": hex(&mine), "proof": hex(&proof) }).to_string().as_bytes())?;
+        let back = recv_raw(&mut s, MAX_HELLO)?;
+        if !same(&back, hex(&hmac(&peer.secret, &[b"sync-b", &mine, &nonce])).as_bytes()) || nonce.ends_with(CAN_SEAL) {
+            return no("the other side isn't who it says");
+        }
+        return Ok(Conn::checked(s, hmac(&peer.secret, &[b"key", &nonce, &mine])));
+    }
+    let mine = random::<32>();
+    let about = talk(my_id, &peer.id, [&offer.public, &their_key, &nonce, &mine]);
+    send_raw(
+        &mut s,
+        serde_json::json!({ "nonce": hex(&mine), "proof": hex(&hmac(&peer.secret, &[b"sync2-a", &about])) }).to_string().as_bytes(),
+    )?;
+    let back = recv_raw(&mut s, MAX_HELLO)?;
+    if !same(&back, hex(&hmac(&peer.secret, &[b"sync2-b", &about])).as_bytes()) {
+        return no("the other side isn't who it says");
+    }
+    let g = offer.channel(&their_key, &peer.secret, &about, true)?;
+    Ok(Conn { s, guard: Guard::Sealed(Box::new(g)) })
+}
+
+/// This machine's address on a VPN such as Tailscale, if it's on one: the
+/// address packets to 100.100.100.100 (Tailscale's own) would leave from,
+/// when that is in the VPN's range. Nothing is sent.
+pub fn vpn_ip() -> Option<Ipv4Addr> {
+    let from = |to: (Ipv4Addr, u16)| {
+        let u = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+        u.connect(to).ok()?;
+        match u.local_addr().ok()?.ip() {
+            IpAddr::V4(a) => Some(a),
+            _ => None,
+        }
+    };
+    let a = from((Ipv4Addr::new(100, 100, 100, 100), 9))?;
+    let o = a.octets();
+    // Not when it's simply the way out (some providers use that range too).
+    (o[0] == 100 && o[1] & 0xC0 == 64 && from((Ipv4Addr::new(192, 0, 2, 123), 9)) != Some(a)).then_some(a)
+}
+
+/// What this machine tells a linked one about where else it can be found.
+fn my_places() -> Vec<String> {
+    vpn_ip().map(|a| a.to_string()).into_iter().collect()
+}
+
+/// Keeps what the other one said about itself.
+fn note_places(id: &str, v: &serde_json::Value) {
+    let usable = |a: &String| a.parse::<IpAddr>().is_ok_and(|a| !a.is_loopback() && !a.is_unspecified());
+    let told: Vec<String> = strings(v.get("places")).into_iter().filter(usable).take(4).collect();
+    if !told.is_empty() && peers().iter().any(|p| p.id == id && p.told != told) {
+        update_peer(id, |p| p.told = told);
+    }
+}
+
+/// Answers a linked machine's list/get/put.
 fn handle_sync(mut s: TcpStream, hello: &serde_json::Value) -> std::io::Result<()> {
     let their_id = hello.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
     let Some(peer) = peers().into_iter().find(|p| p.id == their_id) else {
         return send_raw(&mut s, br#"{"error":"not linked"}"#);
     };
-    let nonce = random32();
-    send_raw(&mut s, serde_json::json!({ "nonce": hex(&nonce) }).to_string().as_bytes())?;
-    let answer = json_raw(&mut s)?;
-    let their_nonce = answer.get("nonce").and_then(|v| v.as_str()).and_then(unhex).unwrap_or_default();
-    let proof = answer.get("proof").and_then(|v| v.as_str()).and_then(unhex).unwrap_or_default();
-    if their_nonce.len() != 32 || !same(&proof, &hmac(&peer.secret, &[b"sync-a", &nonce, &their_nonce])) {
-        return Ok(());
-    }
-    send_raw(&mut s, hex(&hmac(&peer.secret, &[b"sync-b", &their_nonce, &nonce])).as_bytes())?;
-    let mut c = Conn {
-        s,
-        key: hmac(&peer.secret, &[b"key", &nonce, &their_nonce]),
-        sent: 0,
-        got: 0,
-    };
-    let addr = c.s.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
-    update_peer(&their_id, |p| {
-        p.addr = addr;
-        p.last_sync = crate::games::now_secs();
-    });
+    let Some(mut c) = answer_handshake(s, hello, &me().0, &peer)? else { return Ok(()) };
+    let addr = c.s.peer_addr().map(|a| a.ip().to_canonical().to_string()).unwrap_or_default();
+    let mut noted = false;
     let games = local_games();
     loop {
         let Ok(req) = c.recv_json() else { return Ok(()) };
+        if !noted {
+            noted = true;
+            update_peer(&their_id, |p| {
+                p.addr = addr.clone();
+                p.last_sync = crate::games::now_secs();
+            });
+        }
         let tid = req.get("tid").and_then(|v| v.as_str()).unwrap_or_default();
         let game = games.iter().find(|(t, _)| t == tid).map(|(_, g)| g.clone());
         match req.get("op").and_then(|v| v.as_str()) {
@@ -508,13 +745,27 @@ fn handle_sync(mut s: TcpStream, hello: &serde_json::Value) -> std::io::Result<(
                 let theirs = swrc_profiles::from_list(req.get("profiles").unwrap_or(&serde_json::Value::Null));
                 c.send_json(serde_json::json!({ "profiles": merge_profiles(&theirs) }))?;
             }
+            // Where else each of the two can be found.
+            Some("places") => {
+                note_places(&their_id, &req);
+                c.send_json(serde_json::json!({ "places": my_places() }))?;
+            }
+            // The other side went through every game: whether all matches.
+            Some("done") => {
+                if req.get("all").and_then(|v| v.as_bool()) == Some(true) {
+                    set_in_step(&their_id);
+                }
+                c.send_json(serde_json::json!({ "ok": true }))?;
+            }
             // From older versions: removals no longer travel.
             Some("forget") => c.send_json(serde_json::json!({ "ok": true }))?,
             Some("put") => {
                 let rec = req.get("save").and_then(Remote::from_json);
                 let tmp = std::env::temp_dir().join(format!("homeport_in_{}", crate::games::new_uid()));
-                let thumb = recv_files(&mut c, &tmp)?;
+                let thumb = recv_files(&mut c, &tmp).inspect_err(|_| drop(std::fs::remove_dir_all(&tmp)))?;
                 let mut note = None;
+                // Whether it's in now (or was removed here, which stands).
+                let mut taken = false;
                 if let (Some(g), Some(r)) = (&game, rec)
                     && !playing(g)
                     && let Some(_lock) = lock_for(Duration::from_secs(20))
@@ -525,6 +776,7 @@ fn handle_sync(mut s: TcpStream, hello: &serde_json::Value) -> std::io::Result<(
                     }
                     let mut slots = Slots::load(g);
                     note = bring_in(g, &mut slots, &r, &tmp, &png);
+                    taken = slots.removed.contains(&r.uid) || slots.slots.iter().any(|s| s.uid == r.uid && s.last_played >= r.last_played);
                     slots.store(g);
                     let _ = std::fs::remove_file(&png);
                 }
@@ -532,7 +784,7 @@ fn handle_sync(mut s: TcpStream, hello: &serde_json::Value) -> std::io::Result<(
                 if let Some(n) = &note {
                     INCOMING.lock().unwrap().push(n.clone());
                 }
-                c.send_json(serde_json::json!({ "ok": true }))?;
+                c.send_json(serde_json::json!({ "ok": true, "taken": taken }))?;
             }
             _ => return Ok(()),
         }
@@ -548,7 +800,7 @@ pub static INCOMING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub fn discover(wait: Duration) -> Vec<(String, String, IpAddr, bool)> {
     let Ok(u) = UdpSocket::bind(("0.0.0.0", 0)) else { return Vec::new() };
     let _ = u.set_broadcast(true);
-    let _ = u.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = u.set_read_timeout(Some(crate::ready::FALLBACK));
     let (my_id, _) = me();
     let mut found: Vec<(String, String, IpAddr, bool)> = Vec::new();
     let until = Instant::now() + wait;
@@ -556,10 +808,10 @@ pub fn discover(wait: Duration) -> Vec<(String, String, IpAddr, bool)> {
     let mut buf = [0u8; 1024];
     while Instant::now() < until {
         if Instant::now() >= next_ask {
-            let _ = u.send_to(b"HOMEPORT?", ("255.255.255.255", UDP_PORT));
+            let _ = u.send_to(b"HOMEPORT?", ("255.255.255.255", ports().0));
             next_ask = Instant::now() + Duration::from_millis(700);
         }
-        if let Ok((n, from)) = u.recv_from(&mut buf)
+        if let Some((n, from)) = crate::ready::receive(&u, &mut buf, Duration::from_millis(200))
             && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf[..n])
             && v.get("homeport").is_some()
         {
@@ -573,10 +825,49 @@ pub fn discover(wait: Duration) -> Vec<(String, String, IpAddr, bool)> {
     found
 }
 
-fn connect(ip: IpAddr) -> std::io::Result<TcpStream> {
-    let s = TcpStream::connect_timeout(&SocketAddr::new(ip, TCP_PORT), Duration::from_secs(3))?;
+fn connect(to: SocketAddr) -> std::io::Result<TcpStream> {
+    let s = TcpStream::connect_timeout(&to, Duration::from_secs(3))?;
     s.set_read_timeout(Some(Duration::from_secs(60)))?;
     Ok(s)
+}
+
+/// "1.2.3.4", "name" or either with ":port".
+fn look_up(place: &str) -> Vec<SocketAddr> {
+    let port = ports().1;
+    if let Ok(ip) = place.parse::<IpAddr>() {
+        return vec![SocketAddr::new(ip, port)];
+    }
+    let found = if place.contains(':') { place.to_socket_addrs() } else { (place, port).to_socket_addrs() };
+    found.map(|l| l.take(4).collect()).unwrap_or_default()
+}
+
+/// Tries every place at once; the first one that works wins. Err: whether
+/// an answer came from a Homeport too old for its place.
+fn first_of<T: Send + 'static>(places: Vec<String>, go: impl Fn(SocketAddr) -> std::io::Result<T> + Send + Sync + 'static) -> Result<(SocketAddr, T), bool> {
+    let go = std::sync::Arc::new(go);
+    let (tx, rx) = std::sync::mpsc::channel();
+    for p in places {
+        let (go, tx) = (go.clone(), tx.clone());
+        std::thread::spawn(move || {
+            for at in look_up(&p) {
+                let r = go(at);
+                let ok = r.is_ok();
+                if tx.send(r.map(|t| (at, t))).is_err() || ok {
+                    return;
+                }
+            }
+        });
+    }
+    drop(tx);
+    let until = Instant::now() + Duration::from_secs(8);
+    let mut old = false;
+    while let Ok(r) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        match r {
+            Ok(x) => return Ok(x),
+            Err(e) => old |= e.to_string() == TOO_OLD,
+        }
+    }
+    Err(old)
 }
 
 /// The environment for `swrc build` to compile on `peer` (a linked PC):
@@ -584,15 +875,13 @@ fn connect(ip: IpAddr) -> std::io::Result<TcpStream> {
 /// (swrc_recomp::remote). None when it isn't on the network now.
 pub fn compile_helper_env(peer_id: &str) -> Result<Vec<(String, String)>, String> {
     let peer = peers().into_iter().find(|p| p.id == peer_id).ok_or("That PC isn't linked any more.")?;
-    let ip = peer
-        .addr
-        .parse::<IpAddr>()
+    let ip = first_of(peer.places(), connect)
         .ok()
-        .filter(|ip| connect(*ip).is_ok())
+        .map(|(at, _)| at.ip())
         .or_else(|| discover(Duration::from_secs(2)).into_iter().find(|d| d.0 == peer.id).map(|d| d.2))
         .ok_or_else(|| {
             format!(
-                "{} isn't answering: start Homeport on it (or its save sync helper), on the same network.",
+                "{} isn't answering: start Homeport on it (or its save sync helper), on the same network (or VPN).",
                 peer.name
             )
         })?;
@@ -622,11 +911,13 @@ pub fn pair_with_code(code: &str) -> Result<String, String> {
     }
     let (my_id, my_name) = me();
     for (_, _, ip, _) in waiting {
-        let Ok(mut s) = connect(ip) else { continue };
-        let half = random32();
+        let Ok(mut s) = connect(SocketAddr::new(ip, ports().1)) else { continue };
+        let half = random::<32>();
+        let offer = Offer::new();
         let hello = serde_json::json!({
-            "kind": "pair", "id": my_id, "name": my_name, "half": hex(&half),
+            "kind": "pair", "id": my_id, "name": my_name, "half": hex(&half), "key": hex(&offer.public),
             "proof": hex(&hmac(code.as_bytes(), &[b"pair-a", my_id.as_bytes(), &half])),
+            "proof2": hex(&hmac(code.as_bytes(), &[b"pair2-a", my_id.as_bytes(), &half, &offer.public])),
         });
         if send_raw(&mut s, hello.to_string().as_bytes()).is_err() {
             continue;
@@ -641,52 +932,33 @@ pub fn pair_with_code(code: &str) -> Result<String, String> {
         if their_half.len() != 32 || !same(&proof, &hmac(code.as_bytes(), &[b"pair-b", their_id.as_bytes(), &their_half, &half])) {
             continue;
         }
-        let secret: Vec<u8> = Sha256::digest([code.as_bytes(), &half[..], &their_half[..]].concat()).to_vec();
-        let mut all = peers();
-        all.retain(|p| p.id != their_id);
+        let mix = [code.as_bytes(), &half[..], &their_half[..]].concat();
+        let their_key = unhex(&text("key")).unwrap_or_default();
+        let secret = if their_key.is_empty() {
+            Sha256::digest(&mix).to_vec()
+        } else {
+            let proof2 = hmac(code.as_bytes(), &[b"pair2-b", their_id.as_bytes(), &their_half, &half, &their_key, &offer.public]);
+            if !same(&unhex(&text("proof2")).unwrap_or_default(), &proof2) {
+                continue;
+            }
+            let Ok(s) = offer.link_secret(&their_key, &mix) else { continue };
+            s
+        };
         let name: String = their_name.chars().take(60).collect();
-        all.push(Peer {
-            id: their_id,
-            name: name.clone(),
-            secret,
-            addr: ip.to_string(),
-            last_sync: 0,
-        });
-        save_peers(&all);
+        add_peer(Peer::new(their_id, name.clone(), secret, ip.to_string()));
         return Ok(name);
     }
     Err("That code didn't match. Check the numbers on the other computer and try again.".into())
 }
 
-/// The client half of the sync handshake.
-fn open_sync(peer: &Peer, ip: IpAddr) -> std::io::Result<Conn> {
-    let mut s = connect(ip)?;
-    let (my_id, _) = me();
-    send_raw(&mut s, serde_json::json!({ "kind": "sync", "id": my_id }).to_string().as_bytes())?;
-    let r = json_raw(&mut s)?;
-    let nonce = r
-        .get("nonce")
-        .and_then(|v| v.as_str())
-        .and_then(unhex)
-        .filter(|n| n.len() == 32)
-        .ok_or_else(|| std::io::Error::other("not linked there"))?;
-    let mine = random32();
-    send_raw(
-        &mut s,
-        serde_json::json!({ "nonce": hex(&mine), "proof": hex(&hmac(&peer.secret, &[b"sync-a", &nonce, &mine])) })
-            .to_string()
-            .as_bytes(),
-    )?;
-    let back = recv_raw(&mut s)?;
-    if !same(&back, hex(&hmac(&peer.secret, &[b"sync-b", &mine, &nonce])).as_bytes()) {
-        return Err(std::io::Error::other("the other side isn't who it says"));
-    }
-    Ok(Conn {
-        s,
-        key: hmac(&peer.secret, &[b"key", &nonce, &mine]),
-        sent: 0,
-        got: 0,
-    })
+/// Opens a connection to a linked machine at `to`.
+fn open_sync(my_id: &str, peer: &Peer, to: SocketAddr) -> std::io::Result<Conn> {
+    let s = connect(to)?;
+    // Another machine may be at an old address, and say nothing.
+    s.set_read_timeout(Some(Duration::from_secs(6)))?;
+    let c = ask_handshake(s, my_id, peer)?;
+    c.s.set_read_timeout(Some(Duration::from_secs(60)))?;
+    Ok(c)
 }
 
 /// What a sync did: changes, and which linked machines answered.
@@ -695,6 +967,10 @@ pub struct Outcome {
     pub notes: Vec<String>,
     pub reached: Vec<String>,
     pub missed: Vec<String>,
+    /// Answered from outside the home network, but too old to encrypt.
+    pub old: Vec<String>,
+    /// Answered, but some saves have to wait (a game is being played).
+    pub waiting: Vec<String>,
 }
 
 /// Syncs every game with every linked machine reachable now: each save
@@ -707,45 +983,79 @@ pub fn sync_now() -> Outcome {
         return out;
     }
     let Ok(_one) = BUSY.try_lock() else { return out };
-    let Some(_lock) = lock_for(Duration::from_secs(5)) else { return out };
+    let Some(lock) = lock_for(Duration::from_secs(5)) else { return out };
     serve();
     let mut seen: Option<Vec<(String, String, IpAddr, bool)>> = None;
+    let my_id = me().0;
     for peer in links {
-        // Where it was last, else ask the network.
-        let mut conn = peer.addr.parse::<IpAddr>().ok().and_then(|ip| open_sync(&peer, ip).ok());
-        if conn.is_none() {
+        // Where it was last or may be, else ask the network.
+        let (id, p) = (my_id.clone(), peer.clone());
+        let mut conn = first_of(peer.places(), move |at| open_sync(&id, &p, at));
+        if conn.is_err() {
             let found = seen.get_or_insert_with(|| discover(Duration::from_millis(1500)));
-            if let Some(d) = found.iter().find(|d| d.0 == peer.id)
-                && let Ok(c) = open_sync(&peer, d.2)
-            {
-                update_peer(&peer.id, |p| p.addr = d.2.to_string());
-                conn = Some(c);
-            }
-        }
-        let Some(mut c) = conn else {
-            out.missed.push(peer.name.clone());
-            continue;
-        };
-        let mut ok = true;
-        for (tid, game) in local_games() {
-            if playing(&game) {
-                continue;
-            }
-            match sync_game(&mut c, &tid, &game, &peer.name) {
-                Ok(n) => out.notes.extend(n),
-                Err(_) => {
-                    ok = false;
-                    break;
+            if let Some(d) = found.iter().find(|d| d.0 == peer.id) {
+                let at = SocketAddr::new(d.2, ports().1);
+                if let Ok(c) = open_sync(&my_id, &peer, at) {
+                    conn = Ok((at, c));
                 }
             }
         }
+        let (at, mut c) = match conn {
+            Ok(c) => c,
+            Err(old) => {
+                if old { &mut out.old } else { &mut out.missed }.push(peer.name.clone());
+                continue;
+            }
+        };
+        let ip = at.ip().to_canonical().to_string();
+        if at.port() == ports().1 && ip != peer.addr {
+            update_peer(&peer.id, |p| p.addr = ip);
+        }
+        let mut ok = true;
+        // Every save here and there matches at the end.
+        let mut all = true;
+        if c.sealed() {
+            ok = c
+                .send_json(serde_json::json!({ "op": "places", "places": my_places() }))
+                .and_then(|_| c.recv_json())
+                .inspect(|r| note_places(&peer.id, r))
+                .is_ok();
+        }
+        for (tid, game) in local_games() {
+            if !ok {
+                break;
+            }
+            if playing(&game) {
+                all = false;
+                continue;
+            }
+            match sync_game(&mut c, &tid, &game, &peer.name) {
+                Ok((n, whole)) => {
+                    out.notes.extend(n);
+                    all &= whole;
+                }
+                Err(_) => ok = false,
+            }
+            // Still at it (a slow connection): not a lock left behind.
+            lock.touch();
+        }
         // Profiles last: a Homeport from before profiles ends the
         // connection at an op it doesn't know.
-        if ok && let Ok(n) = sync_profiles(&mut c, &peer.name) {
-            out.notes.extend(n);
+        if ok {
+            if c.sealed() {
+                ok = c.send_json(serde_json::json!({ "op": "done", "all": all })).and_then(|_| c.recv_json()).is_ok();
+            }
+            if ok && let Ok(n) = sync_profiles(&mut c, &peer.name) {
+                out.notes.extend(n);
+            }
         }
         if ok {
             update_peer(&peer.id, |p| p.last_sync = crate::games::now_secs());
+            if all {
+                set_in_step(&peer.id);
+            } else {
+                out.waiting.push(peer.name.clone());
+            }
             out.reached.push(peer.name.clone());
         } else {
             out.missed.push(peer.name.clone());
@@ -754,12 +1064,83 @@ pub fn sync_now() -> Outcome {
     out
 }
 
-fn sync_game(c: &mut Conn, tid: &str, game: &Path, peer_name: &str) -> std::io::Result<Vec<String>> {
+/// What the saves here are now: which, and when each was last played.
+fn stamp() -> String {
+    let mut all: Vec<String> = Vec::new();
+    for (tid, g) in local_games() {
+        all.extend(Slots::load(&g).slots.iter().filter(|s| g.join(&s.dir).is_dir()).map(|s| format!("{tid} {} {}", s.uid, s.last_played)));
+    }
+    all.sort();
+    hex(&Sha256::digest(all.join("\n"))[..8])
+}
+
+fn set_in_step(id: &str) {
+    let now = stamp();
+    update_peer(id, |p| (p.in_step, p.stamp) = (crate::games::now_secs(), now));
+}
+
+/// Whether the saves here are in step with the linked machines, in a few
+/// words, and whether all is well. None: nothing is linked.
+pub fn in_step() -> Option<(String, bool)> {
+    // Screens ask every frame.
+    type Words = Option<(String, bool)>;
+    static LAST: Mutex<Option<(Instant, Words)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, words)) = &*last
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return words.clone();
+    }
+    let links = peers();
+    let words = (!links.is_empty()).then(|| step_words(&links, &stamp(), crate::games::now_secs()));
+    *last = Some((Instant::now(), words.clone()));
+    words
+}
+
+/// The helper syncs every two minutes: past this, the other one isn't
+/// there, and may have been played since.
+const FRESH_SECS: u64 = 600;
+
+fn step_words(links: &[Peer], stamp: &str, now: u64) -> (String, bool) {
+    let mut bad: Vec<(&str, String)> = Vec::new();
+    for p in links {
+        let ago = now.saturating_sub(p.in_step);
+        let why = if p.in_step == 0 {
+            "Not synced yet".to_owned()
+        } else if p.stamp != stamp {
+            "Not synced since you last played".to_owned()
+        } else if ago > FRESH_SECS {
+            match ago {
+                0..3600 => format!("Not synced for {} minutes", ago / 60),
+                3600..7200 => "Not synced for an hour".to_owned(),
+                7200..86_400 => format!("Not synced for {} hours", ago / 3600),
+                86_400..172_800 => "Not synced since yesterday".to_owned(),
+                _ => format!("Not synced for {} days", ago / 86_400),
+            }
+        } else {
+            continue;
+        };
+        bad.push((&p.name, why));
+    }
+    match (bad.as_slice(), links.len()) {
+        ([], 1) => ("Saves are up to date on both".to_owned(), true),
+        ([], n) => (format!("Saves are up to date on all {}", n + 1), true),
+        ([(_, why)], 1) => (why.clone(), false),
+        ([(name, why), ..], _) => (format!("{name}: {}{}", why[..1].to_lowercase(), &why[1..]), false),
+    }
+}
+
+/// One game, both ways: what changed, and whether all of it matches now.
+fn sync_game(c: &mut Conn, tid: &str, game: &Path, peer_name: &str) -> std::io::Result<(Vec<String>, bool)> {
     c.send_json(serde_json::json!({ "op": "list", "tid": tid }))?;
     let r = c.recv_json()?;
     let Some(theirs) = r.get("saves").and_then(|s| s.as_array()) else {
-        return Ok(Vec::new());
+        // Not there, or being played there.
+        return Ok((Vec::new(), r.get("missing").is_some()));
     };
+    let mut whole = true;
+    // Removed there: it stays removed there, so it isn't sent again.
+    let gone = strings(r.get("removed"));
     let theirs: Vec<Remote> = theirs.iter().filter_map(Remote::from_json).collect();
     let mut notes = Vec::new();
     // A save removed here stays removed here; the other computer keeps its
@@ -782,15 +1163,19 @@ fn sync_game(c: &mut Conn, tid: &str, game: &Path, peer_name: &str) -> std::io::
         }
         c.send_json(serde_json::json!({ "op": "get", "tid": tid, "uid": t.uid }))?;
         let head = c.recv_json()?;
-        let Some(rec) = head.get("ok").and_then(Remote::from_json) else { continue };
+        let Some(rec) = head.get("ok").and_then(Remote::from_json) else {
+            whole = false;
+            continue;
+        };
         let tmp = std::env::temp_dir().join(format!("homeport_in_{}", crate::games::new_uid()));
-        let thumb = recv_files(c, &tmp)?;
+        let thumb = recv_files(c, &tmp).inspect_err(|_| drop(std::fs::remove_dir_all(&tmp)))?;
         let png = tmp.with_extension("png");
         if let Some(b) = &thumb {
             let _ = std::fs::write(&png, b);
         }
         let mut slots = Slots::load(game);
         notes.extend(bring_in(game, &mut slots, &rec, &tmp, &png));
+        whole &= slots.slots.iter().any(|s| s.uid == rec.uid && s.last_played >= rec.last_played);
         slots.store(game);
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_file(&png);
@@ -798,16 +1183,22 @@ fn sync_game(c: &mut Conn, tid: &str, game: &Path, peer_name: &str) -> std::io::
     // Ours that are newer (or new there): send.
     for s in Slots::load(game).slots {
         let here = game.join(&s.dir);
-        if !here.is_dir() || s.last_played == 0 || theirs.iter().any(|t| t.uid == s.uid && t.last_played >= s.last_played) {
+        if !here.is_dir() || s.last_played == 0 || gone.contains(&s.uid) || theirs.iter().any(|t| t.uid == s.uid && t.last_played >= s.last_played) {
             continue;
         }
         c.send_json(serde_json::json!({ "op": "put", "tid": tid, "save": Remote::of(&s).to_json() }))?;
         send_files(c, &here, &crate::games::thumb_path(game, &s.id))?;
-        let _ = c.recv_json()?;
+        // Not taken there (a game or another sync got in between): it goes
+        // again next time. Marking it as matching would let a later save
+        // from there replace it. (0.2.0 doesn't say.)
+        if c.recv_json()?.get("taken").and_then(|v| v.as_bool()) == Some(false) {
+            whole = false;
+            continue;
+        }
         crate::sync::mark_synced(game, &s.id);
         notes.push(format!("\"{}\" sent to {peer_name}.", s.name));
     }
-    Ok(notes)
+    Ok((notes, whole))
 }
 
 /// Merges another machine's profiles into this one's (see
@@ -920,15 +1311,10 @@ mod tests {
         let (s2, b2) = (src.clone(), base.clone());
         let t = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
-            let mut c = Conn { s, key, sent: 0, got: 0 };
+            let mut c = Conn::checked(s, key);
             send_files(&mut c, &s2, &b2.join("t.png")).unwrap();
         });
-        let mut c = Conn {
-            s: TcpStream::connect(addr).unwrap(),
-            key,
-            sent: 0,
-            got: 0,
-        };
+        let mut c = Conn::checked(TcpStream::connect(addr).unwrap(), key);
         let thumb = recv_files(&mut c, &base.join("dst")).unwrap();
         t.join().unwrap();
         assert_eq!(thumb.as_deref(), Some(&b"png"[..]));
@@ -941,14 +1327,141 @@ mod tests {
             f.extend_from_slice(b"jello");
             send_raw(&mut s, &f).unwrap();
         });
-        let mut c = Conn {
-            s: TcpStream::connect(addr).unwrap(),
-            key,
-            sent: 0,
-            got: 0,
-        };
+        let mut c = Conn::checked(TcpStream::connect(addr).unwrap(), key);
         assert!(c.recv().is_err());
         t.join().unwrap();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn peer(id: &str, secret: &[u8]) -> Peer {
+        Peer::new(id.into(), id.to_uppercase(), secret.to_vec(), "127.0.0.1".into())
+    }
+
+    /// Two ends of a connection on this machine.
+    fn ends() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        (a, l.accept().unwrap().0)
+    }
+
+    /// Homeport 0.2.0's halves of the handshake, as they were.
+    fn old_asks(mut s: TcpStream, my_id: &str, secret: &[u8]) -> std::io::Result<Conn> {
+        send_raw(&mut s, serde_json::json!({ "kind": "sync", "id": my_id }).to_string().as_bytes())?;
+        let nonce = field(&json_raw(&mut s)?, "nonce");
+        let mine = random::<32>();
+        send_raw(&mut s, serde_json::json!({ "nonce": hex(&mine), "proof": hex(&hmac(secret, &[b"sync-a", &nonce, &mine])) }).to_string().as_bytes())?;
+        if !same(&recv_raw(&mut s, MAX_HELLO)?, hex(&hmac(secret, &[b"sync-b", &mine, &nonce])).as_bytes()) {
+            return Err(std::io::Error::other("no"));
+        }
+        Ok(Conn::checked(s, hmac(secret, &[b"key", &nonce, &mine])))
+    }
+
+    fn old_answers(mut s: TcpStream, secret: &[u8]) -> std::io::Result<Conn> {
+        json_raw(&mut s)?;
+        let nonce = random::<32>();
+        send_raw(&mut s, serde_json::json!({ "nonce": hex(&nonce) }).to_string().as_bytes())?;
+        let answer = json_raw(&mut s)?;
+        let theirs = field(&answer, "nonce");
+        if !same(&field(&answer, "proof"), &hmac(secret, &[b"sync-a", &nonce, &theirs])) {
+            return Err(std::io::Error::other("no"));
+        }
+        send_raw(&mut s, hex(&hmac(secret, &[b"sync-b", &theirs, &nonce])).as_bytes())?;
+        Ok(Conn::checked(s, hmac(secret, &[b"key", &nonce, &theirs])))
+    }
+
+    fn new_answers(mut s: TcpStream, peer: Peer) -> std::thread::JoinHandle<std::io::Result<Option<Conn>>> {
+        std::thread::spawn(move || {
+            let hello = json_raw(&mut s)?;
+            answer_handshake(s, &hello, "pc", &peer)
+        })
+    }
+
+    fn talk_both_ways(mut a: Conn, mut b: Conn) {
+        a.send(b"to b").unwrap();
+        assert_eq!(b.recv().unwrap(), b"to b");
+        b.send(b"to a").unwrap();
+        assert_eq!(a.recv().unwrap(), b"to a");
+    }
+
+    #[test]
+    fn linked_homeports_encrypt() {
+        let secret = [9u8; 32];
+        let (a, b) = ends();
+        let t = new_answers(b, peer("deck", &secret));
+        let a = ask_handshake(a, "deck", &peer("pc", &secret)).unwrap();
+        let b = t.join().unwrap().unwrap().unwrap();
+        assert!(a.sealed() && b.sealed());
+        talk_both_ways(a, b);
+        // Someone without the secret gets nowhere, on either side.
+        let (a, b) = ends();
+        let t = new_answers(b, peer("deck", &secret));
+        assert!(ask_handshake(a, "deck", &peer("pc", &[8; 32])).is_err());
+        assert!(t.join().unwrap().is_ok_and(|c| c.is_none()));
+    }
+
+    #[test]
+    fn still_syncs_with_0_2_0_at_home() {
+        let secret = [9u8; 32];
+        let (a, b) = ends();
+        let t = new_answers(b, peer("deck", &secret));
+        let a = old_asks(a, "deck", &secret).unwrap();
+        talk_both_ways(a, t.join().unwrap().unwrap().unwrap());
+        let (a, b) = ends();
+        let t = std::thread::spawn(move || old_answers(b, &secret));
+        let a = ask_handshake(a, "deck", &peer("pc", &secret)).unwrap();
+        assert!(!a.sealed());
+        talk_both_ways(a, t.join().unwrap().unwrap());
+        for (ip, home) in [("192.168.1.5", true), ("10.1.2.3", true), ("::ffff:192.168.1.5", true), ("100.100.1.2", false), ("203.0.113.5", false), ("2001:db8::1", false)] {
+            assert_eq!(at_home(ip.parse().unwrap()), home, "{ip}");
+        }
+    }
+
+    /// Something in between takes the offer to encrypt out of what either
+    /// side says, so each takes the other for 0.2.0: both refuse.
+    #[test]
+    fn two_new_homeports_are_not_talked_down() {
+        let secret = [9u8; 32];
+        let ((a, mut to_a), (mut to_b, b)) = (ends(), ends());
+        let t = new_answers(b, peer("deck", &secret));
+        let asks = std::thread::spawn(move || ask_handshake(a, "deck", &peer("pc", &secret)));
+        let strip = |from: &mut TcpStream, to: &mut TcpStream| {
+            let mut v = json_raw(from).unwrap();
+            v.as_object_mut().unwrap().remove("key");
+            send_raw(to, v.to_string().as_bytes()).unwrap();
+        };
+        strip(&mut to_a, &mut to_b);
+        strip(&mut to_b, &mut to_a);
+        strip(&mut to_a, &mut to_b);
+        assert!(t.join().unwrap().is_ok_and(|c| c.is_none()));
+        drop(to_a);
+        assert!(asks.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn says_whether_saves_are_in_step() {
+        let at = |in_step, stamp: &str, name: &str| Peer { in_step, stamp: stamp.into(), name: name.into(), ..peer("x", &[0; 32]) };
+        let one = |p: Peer| step_words(&[p], "now", 1_000_000);
+        assert_eq!(one(at(999_900, "now", "PC")), ("Saves are up to date on both".into(), true));
+        assert_eq!(one(at(0, "", "PC")), ("Not synced yet".into(), false));
+        assert_eq!(one(at(999_900, "before", "PC")), ("Not synced since you last played".into(), false));
+        assert_eq!(one(at(1_000_000 - 3 * 3600, "now", "PC")), ("Not synced for 3 hours".into(), false));
+        let two = [at(999_900, "now", "PC"), at(0, "", "Deck")];
+        assert_eq!(step_words(&two, "now", 1_000_000), ("Deck: not synced yet".into(), false));
+        assert_eq!(step_words(&[two[0].clone(), two[0].clone()], "now", 1_000_000), ("Saves are up to date on all 3".into(), true));
+    }
+
+    #[test]
+    fn looks_in_every_known_place() {
+        let mut p = peer("pc", &[0; 32]);
+        (p.told, p.typed) = (vec!["100.100.1.2".into()], vec!["100.100.1.2".into(), "my-pc".into()]);
+        assert_eq!(p.places(), ["127.0.0.1", "100.100.1.2", "my-pc"]);
+        assert_eq!(look_up("100.100.1.2"), ["100.100.1.2:47821".parse().unwrap()]);
+        assert_eq!(look_up("100.100.1.2:9000"), ["100.100.1.2:9000".parse().unwrap()]);
+        // The one that answers wins, whichever is first in the list.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let there = l.local_addr().unwrap();
+        let (at, _) = first_of(vec!["127.0.0.1:1".into(), there.to_string()], connect).unwrap();
+        assert_eq!(at, there);
+        assert!(first_of(vec!["127.0.0.1:1".into()], |_| -> std::io::Result<()> { Err(std::io::Error::other(TOO_OLD)) }).is_err_and(|old| old));
     }
 }

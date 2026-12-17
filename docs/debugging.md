@@ -29,7 +29,7 @@ repeatable runs, and `--saves <copy>` so a test never touches a real save.
 
 | Switch | What it does |
 |---|---|
-| `SWRC_SHOT_EVERY=N` (+ `SWRC_SHOT_FROM=M`, `SWRC_SHOT_MAX=K`) | Saves every Nth presented frame as `shots/frame_<n>.bmp` from frame M (at most K, default 400). The fastest way to see a headless run. |
+| `SWRC_SHOT_EVERY=N` (+ `SWRC_SHOT_FROM=M`, `SWRC_SHOT_MAX=K`) | Saves every Nth presented frame as `shots/frame_<n>.bmp` from frame M (at most K, default 400). The fastest way to see a headless run. Homeport's short messages to the player are drawn on them; its menus are not. |
 | `SWRC_FRAMETIMES=1` | Prints, every 300 frames, how evenly frames reached the screen (p5, median, p95, max) and the pacing figures. |
 | `SWRC_VSYNC_FLUSH=1` | Windowed runs on Windows: count refreshes by DwmFlush's returns, as before 5 December (the clock now counts them by time, from the compositor's refresh period and phase). With `SWRC_FRAMETIMES=1` the clock's own ticks are summarised every 1,800 (`[vsync]` lines). |
 | `SWRC_SLOWFRAMES=1` | Names the cause of every frame over 45 ms: what the runtime spent (draw recording, GPU waits, pipelines made, texture views…) versus the game's own work; `[spans]` totals per 120 frames. |

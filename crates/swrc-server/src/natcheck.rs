@@ -4,7 +4,8 @@
 
 use crate::log;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// (primary, secondary) port pairs: the documented ones, and the pair the
 /// Switch's peer-to-peer library was seen using.
@@ -28,9 +29,27 @@ pub fn alias(ip: IpAddr) -> IpAddr {
     table.iter().find(|(r, _)| *r == ip).map_or(ip, |(_, g)| *g)
 }
 
+/// Where recent checks came from: address, port, when.
+static SEEN: Mutex<Vec<(IpAddr, u16, Instant)>> = Mutex::new(Vec::new());
+
+fn saw(from: SocketAddr) {
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(ip, p, at)| at.elapsed() < Duration::from_secs(60) && (*ip, *p) != (from.ip(), from.port()));
+    g.push((from.ip(), from.port(), Instant::now()));
+}
+
+/// The port a player's packets come from outside its home, whose game names
+/// `port`: that one if checks came from it (most routers keep it), else the
+/// one the newest check from that address came from.
+pub fn outside_port(ip: IpAddr, port: u16) -> Option<u16> {
+    let g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mine = || g.iter().filter(|(a, _, _)| *a == ip).map(|(_, p, _)| *p);
+    mine().find(|p| *p == port).or_else(|| mine().last())
+}
+
 /// Fills in what the server sees for a request from `from`.
 pub fn answer(req: &[u8], from: SocketAddr, local: IpAddr) -> Option<(u32, [u8; 16])> {
-    let from = SocketAddr::new(alias(from.ip()), from.port());
+    let from = SocketAddr::new(crate::outside::known_as(from.ip()), from.port());
     if req.len() < 16 {
         return None;
     }
@@ -72,14 +91,15 @@ pub const NAT2_VIRTUAL: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 0, 2, 
 /// Listens on both ports of both addresses. With no second address, a
 /// non-loopback IPv4 server serves two virtual ones (NAT1_VIRTUAL on its own
 /// ports, NAT2_VIRTUAL at ports +NAT2_OFFSET), which games map to it;
-/// otherwise type 2 replies come from the other port only.
-pub fn start(ip: IpAddr, ip2: Option<IpAddr>) -> anyhow::Result<()> {
+/// otherwise type 2 replies come from the other port only. `one_address`:
+/// the virtual ones on loopback too (tests of a server behind a router).
+pub fn start(ip: IpAddr, ip2: Option<IpAddr>, one_address: bool) -> anyhow::Result<()> {
     // (bind address, the address replies report, port offset)
     let sets: Vec<(IpAddr, IpAddr, u16)> = match (ip, ip2) {
         (_, Some(b)) => vec![(ip, ip, 0), (b, b, 0)],
         // One address (or every address, 0.0.0.0): the two checks get
         // virtual addresses.
-        (IpAddr::V4(v4), None) if !v4.is_loopback() => {
+        (IpAddr::V4(v4), None) if !v4.is_loopback() || one_address => {
             vec![(ip, NAT1_VIRTUAL.into(), 0), (ip, NAT2_VIRTUAL.into(), NAT2_OFFSET)]
         }
         _ => vec![(ip, ip, 0)],
@@ -117,13 +137,14 @@ fn start_pair(sets: &[(IpAddr, IpAddr, u16)], PRIMARY: u16, SECONDARY: u16) -> a
                         // header names the game's station (variable id).
                         if n >= 13 && buf[..4] == [0x32, 0xab, 0x98, 0x64] {
                             let cid = u32::from_be_bytes([buf[9], buf[10], buf[11], buf[12]]);
-                            if let Some((pid, url)) = crate::nex::matchmake::learn_from_packet(alias(from.ip()), from.port(), cid) {
+                            if let Some((pid, url)) = crate::nex::matchmake::learn_from_packet(crate::outside::known_as(from.ip()), from.port(), cid) {
                                 log(format!("nat check: {pid} station learned from its packets: {url}"));
                             }
                         }
                         continue;
                     }
                     let Some((kind, reply)) = answer(&buf[..n], from, local) else { continue };
+                    saw(SocketAddr::new(crate::outside::known_as(from.ip()), from.port()));
                     let (ri, rp) = reply_from(kind, i, p);
                     let _ = socks[ri][rp].send_to(&reply, from);
                     log(format!("nat check type {kind} from {from} to {local}:{}", me.local_addr().map(|a| a.port()).unwrap_or(0)));
@@ -137,6 +158,17 @@ fn start_pair(sets: &[(IpAddr, IpAddr, u16)], PRIMARY: u16, SECONDARY: u16) -> a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_the_outside_port() {
+        let ip: IpAddr = "198.51.100.77".parse().unwrap();
+        assert_eq!(outside_port(ip, 5), None);
+        saw(SocketAddr::new(ip, 26666));
+        saw(SocketAddr::new(ip, 49008));
+        saw(SocketAddr::new("198.51.100.78".parse().unwrap(), 1));
+        assert_eq!(outside_port(ip, 55734), Some(49008), "the router changed it");
+        assert_eq!(outside_port(ip, 26666), Some(26666), "the router kept it");
+    }
 
     #[test]
     fn fills_in_the_outside_address() {

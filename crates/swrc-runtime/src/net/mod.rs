@@ -24,6 +24,7 @@ pub mod guard;
 pub mod lan;
 pub mod lan_proto;
 pub mod ldn_types;
+mod ready;
 pub mod vsock;
 
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
@@ -224,6 +225,26 @@ pub fn title_version(romfs: Option<&std::path::Path>) -> Option<u32> {
 mod tests {
     use super::*;
 
+    /// A port nothing holds on 127.0.0.1-3 (UDP and TCP), below the range
+    /// systems hand out themselves; each process starts at another one, so
+    /// test runs side by side do not meet.
+    pub fn free_port() -> u16 {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        loop {
+            let n = (std::process::id() / 4).wrapping_mul(8).wrapping_add(NEXT.fetch_add(1, Ordering::SeqCst));
+            let port = 21452 + (n % 10000) as u16;
+            let free = (1..=3).all(|i| {
+                let a = (Ipv4Addr::new(127, 0, 0, i), port);
+                UdpSocket::bind(a).is_ok() && TcpListener::bind(a).is_ok()
+            });
+            if free {
+                return port;
+            }
+        }
+    }
+
     #[test]
     fn address_classes() {
         for a in ["192.168.1.5", "10.1.2.3", "172.20.0.1", "169.254.3.4", "100.100.1.1", "127.0.0.2"] {
@@ -252,7 +273,7 @@ mod tests {
         use super::ldn_types::*;
         use std::sync::atomic::AtomicBool;
         use std::time::Duration;
-        let port = 23452;
+        let port = free_port();
         let game = GameVersion {
             title: 0x0100_6F80_0232_6000,
             version: Some(1),
@@ -295,7 +316,7 @@ mod tests {
         assert_eq!(found.len(), 1);
         lb.connect(&found[0], b"B", 0).unwrap();
         // Game sockets on the same port on both machines.
-        let game_port = 23460;
+        let game_port = free_port();
         let any = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, game_port);
         let sa = a.socks.socket(2, vsock::SOCK_DGRAM, 17).unwrap();
         a.socks.bind(&a, sa, any).unwrap();

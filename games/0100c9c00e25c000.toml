@@ -1,6 +1,6 @@
 # Mario Golf: Super Rush: the game profile (docs/process.md).
 # Not read by the tools yet (see the roadmap). Status as of 16 December 2026:
-# Standard Golf plays on the PC and a Steam Deck; not in SUPPORTED.
+# Standard Golf plays on the PC and a Steam Deck.
 
 title_id = "0100C9C00E25C000"
 name = "Mario Golf: Super Rush"

@@ -1,8 +1,9 @@
 # Mario Golf: Super Rush 4.0.0: recompile settings, used by `swrc recomp` for
 # this title id.
 #
-# The game's own code is an NRO inside its data archive (format CRA): run once
-# with SWRC_SAVE_NRO=<game>/nro to save it, then recompile.
+# The game's own code is an NRO packed inside its main program: `swrc nros`
+# unpacks it into <game>/nro (Homeport's Prepare does), and it is recompiled
+# with the rest from there.
 
 # Functions end at a call that never returns, as in Mario Tennis Aces (the
 # same engine): 594 MB of C instead of 739.

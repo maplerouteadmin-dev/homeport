@@ -161,6 +161,12 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // also for meshes without one: the world map's trees were black.
         crate::nvn::set_missing_input_w_one(true);
         k.log_line("[quirks] Kirby and the Forgotten Land: missing vertex inputs read 0, 0, 0, 1".to_string());
+        // "Use", at "Would you like to connect online?", shows an agreement,
+        // a page only the player can accept. Closed, the game asks again.
+        crate::services::applet::set_page_notice(
+            "agreement.htdocs/",
+            "Kirby's online features aren't available in Homeport. Choose Do Not Use.",
+        );
     }
     if matches!(k.program_id, SCARLET | VIOLET) {
         // They pass GetNpadStyleSet's result straight to

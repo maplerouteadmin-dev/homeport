@@ -332,6 +332,38 @@ pub fn draw_hint(buf: &mut [u32], w: usize, h: usize, controller: bool, fade: f3
     text_at(&mut c, f, x + 6.0 * s, cy - size * 0.62, size, tail, TEXT);
 }
 
+/// A short message on the picture, and when it goes.
+static NOTICE: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+/// Shows `text` over the game for five seconds; play goes on meanwhile.
+pub fn notify(text: &str) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some((text.to_owned(), until));
+}
+
+/// The message to show now.
+pub fn notice() -> Option<String> {
+    let n = NOTICE.lock().unwrap_or_else(|e| e.into_inner());
+    n.as_ref().filter(|n| std::time::Instant::now() < n.1).map(|n| n.0.clone())
+}
+
+/// Draws `notify`'s message at the bottom of the screen.
+pub fn draw_notice(buf: &mut [u32], w: usize, h: usize, text: &str) {
+    let mut c = Canvas { buf, w, h };
+    let s = (h as f32 / 720.0).clamp(0.75, 2.2);
+    let f = font();
+    let size = 22.0 * s;
+    let lines = wrap(text, size, w as f32 - 96.0 * s);
+    let bw = lines.iter().map(|l| text_width(f, size, l)).fold(0.0_f32, f32::max) + 48.0 * s;
+    let bh = lines.len() as f32 * 30.0 * s + 24.0 * s;
+    let (bx, by) = ((w as f32 - bw) / 2.0, h as f32 - bh - 28.0 * s);
+    rect(&mut c, bx, by, bw, bh, 0x1e1e1e, 0.92, 12.0 * s);
+    for (i, l) in lines.iter().enumerate() {
+        let x = (w as f32 - text_width(f, size, l)) / 2.0;
+        text_at(&mut c, f, x, by + (14.0 + i as f32 * 30.0) * s, size, l, TEXT);
+    }
+}
+
 /// "Connect controllers" (the game asks for players, party play): a box per
 /// player, filled in the order controllers joined.
 pub fn draw_join(buf: &mut [u32], w: usize, h: usize, min: u8, max: u8, names: &[String]) {
@@ -471,6 +503,7 @@ mod tests {
             let mut buf = vec![0x445566u32; w * h];
             draw(&mut buf, w, h, 3, &lines, true, 0);
             draw_hint(&mut buf, w, h, false, 1.0);
+            draw_notice(&mut buf, w, h, &"A message of some length. ".repeat(8));
         }
     }
 }
