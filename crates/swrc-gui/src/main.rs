@@ -4362,6 +4362,7 @@ mod tests {
 
     /// Run by hand, with APPDATA on a test folder that has a game and a
     /// linked computer: the sync and hosting parts (HOMEPORT_PICTURES=folder).
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn pictures_of_sync_and_hosting() {
