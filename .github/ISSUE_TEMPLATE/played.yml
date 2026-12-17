@@ -1,0 +1,70 @@
+name: How far did you get?
+description: You played a game in Homeport. Tell us how it went, even if nothing went wrong.
+title: "[Played] "
+labels: ["played"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing! "Ten hours in, no problems" is just what we need. For a crash or a glitch you want fixed, **A problem with a game** is the better form.
+
+        **Never attach or paste** your keys, your game files, or links to them. This page is public.
+  - type: dropdown
+    id: game
+    attributes:
+      label: Game
+      options:
+        - "Animal Crossing: New Horizons"
+        - Kirby and the Forgotten Land
+        - "Mario Golf: Super Rush"
+        - Mario Tennis Aces
+        - Pokémon Scarlet
+        - Pokémon Shield
+        - Pokémon Sword
+        - Pokémon Violet
+        - "Super Mario 3D World + Bowser's Fury"
+        - Super Mario Odyssey
+        - Super Smash Bros. Ultimate
+        - "The Legend of Zelda: Echoes of Wisdom"
+        - "The Legend of Zelda: Link's Awakening"
+        - Another game (name it below)
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: Where
+      options:
+        - Windows
+        - Steam Deck
+        - Other Linux
+    validations:
+      required: true
+  - type: input
+    id: far
+    attributes:
+      label: How far did you get, and about how long did you play?
+      placeholder: "Finished World 3, about 5 hours"
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: How did it go?
+      options:
+        - No problems
+        - Small problems, still playable
+        - Something stopped me from going on
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything that looked, sounded or felt wrong?
+      description: Optional. Slow spots count too.
+  - type: input
+    id: versions
+    attributes:
+      label: Homeport version, game version and graphics card
+      description: Optional, but it helps.
+      placeholder: "Homeport 0.2.1, game 1.2.2, RTX 3060"
