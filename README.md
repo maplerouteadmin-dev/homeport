@@ -142,6 +142,14 @@ can't work, and a test to do with a phone hotspot.
 Homeport converts each game's own code, so every game needs testing. This
 list is kept up to date as games are tried.
 
+**Testers wanted!** The games marked 🟡 **In progress** start and run. They
+just haven't been played far enough yet to call them playable: we know of
+nothing that stops you from finishing them, but nobody has tried. If you own
+one, play it and
+[tell us how it went](https://github.com/maplerouteadmin-dev/homeport/issues/new/choose):
+how far you got, on what computer, and anything that looked or sounded
+wrong. "Ten hours in, no problems" helps just as much as a bug.
+
 | Game | Title ID | Version | Status | Notes |
 |---|---|---|---|---|
 | Pokémon Shield | `01008DB008C2C000` | 1.0.0 (base) | ✅ Playable | Steady 30 fps on Windows and a Steam Deck; tested through Postwick, the Slumbering Weald, wild and trainer battles, menus, saving; a two-hour soak test passes. Resolution up to 6K. |
@@ -158,7 +166,8 @@ list is kept up to date as games are tried.
 | Mario Golf: Super Rush | `0100C9C00E25C000` | 4.0.0 | 🟡 In progress | 60 fps on Windows, mostly 50–60 on a Steam Deck (handheld); tested: the opening, Standard Golf on the Rookie Course against the computer, whole holes played out. The other courses and modes are still being tested. Online play is not supported. |
 
 ✅ Playable: through what was tested without crashes or blocking glitches.
-🟡 In progress: starts and runs, with known problems. ❌ Not working.
+🟡 In progress: starts and runs, but hasn't been played enough yet; testers
+wanted. Anything we know is wrong is in its notes. ❌ Not working.
 ❔ Untested. Tried a game? Add a row with what you tested, what went wrong,
 and the Homeport version.
 
