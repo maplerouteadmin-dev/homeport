@@ -4,6 +4,17 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.2.4 (17 December 2026)
+
+- **Steam Deck: Prepare game no longer gets stuck on its last few files.**
+  A few of a big game's files (Animal Crossing's, for example) take too long
+  at full optimisation, so after 5 minutes Homeport builds them a lighter way.
+  On a Steam Deck the slow build wasn't really stopped: it kept running in
+  the background for hours and Prepare waited for it. Now it stops, and those
+  files finish in minutes. If a Prepare got stuck, update, then press
+  **Troubleshooting tools → Single steps → Build**: the files already built
+  are kept, so only the last few are made.
+
 ## 0.2.3 (17 December 2026)
 
 - **Windows: Prepare game sets up its own compiler.** Homeport now checks

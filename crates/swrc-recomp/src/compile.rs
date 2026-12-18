@@ -563,7 +563,12 @@ fn box_wrapper() -> Result<PathBuf> {
     let folder = data.join("homeport");
     let path = folder.join("cc-box.sh");
     std::fs::create_dir_all(&folder).map_err(|e| box_failure("writing its compiler launcher", e))?;
-    std::fs::write(&path, "#!/bin/sh\nexec distrobox enter --name homeport-build -- clang \"$@\"\n")
+    // SWRC_CC_LIMIT (seconds, set by run_limited): clang is stopped inside
+    // the box too; a signal sent from outside never reaches it there.
+    std::fs::write(
+        &path,
+        "#!/bin/sh\nexec distrobox enter --name homeport-build -- timeout -k 5 \"${SWRC_CC_LIMIT:-0}\" clang \"$@\"\n",
+    )
         .map_err(|e| box_failure("writing its compiler launcher", e))?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|e| box_failure("making its compiler launcher executable", e))?;
     Ok(path)
@@ -994,6 +999,21 @@ fn compiler_output_error(text: String) -> Error {
 pub(crate) fn run_limited(mut cmd: Command, limit: Option<std::time::Duration>) -> std::io::Result<Option<(bool, String)>> {
     use std::io::Read;
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    // Its own process group, so stopping it reaches everything it started:
+    // on a Steam Deck the compiler runs in the build container behind
+    // wrappers and `podman exec`, which passes the signal in. Killing only
+    // the first process left the compiler running for hours, its output
+    // pipes open, and this waiting for them.
+    #[cfg(unix)]
+    if limit.is_some() {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    // For the Deck's container launcher: the same limit inside the box (a
+    // few seconds later, so the stop here comes first).
+    if let Some(l) = limit {
+        cmd.env("SWRC_CC_LIMIT", (l.as_secs() + 10).to_string());
+    }
     let mut child = cmd.spawn()?;
     // Drain both pipes while it runs, so a chatty compiler can't block.
     let mut out = child.stdout.take();
@@ -1020,13 +1040,18 @@ pub(crate) fn run_limited(mut cmd: Command, limit: Option<std::time::Duration>) 
             break Some(status);
         }
         if limit.is_some_and(|l| started.elapsed() > l) {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_tree(&mut child);
             break None;
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     };
-    let mut text: String = readers.into_iter().map(|r| r.join().unwrap_or_default()).collect();
+    // A stopped compiler's output isn't needed, and something it started may
+    // still hold the pipes open: don't wait for them.
+    let mut text: String = if status.is_some() {
+        readers.into_iter().map(|r| r.join().unwrap_or_default()).collect()
+    } else {
+        String::new()
+    };
     // A compiler stopped from outside (out of memory on a Steam Deck)
     // prints nothing: say so, or the failure reads as success.
     if let Some(s) = status
@@ -1036,6 +1061,27 @@ pub(crate) fn run_limited(mut cmd: Command, limit: Option<std::time::Duration>) 
         text = format!("the compiler stopped without a message ({s}): probably out of memory");
     }
     Ok(status.map(|s| (s.success(), text)))
+}
+
+/// Stops a compiler run by run_limited and what it started: its process
+/// group asked first (TERM, which `podman exec` passes into the container),
+/// then killed.
+fn stop_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pg = child.id() as libc::pid_t;
+        unsafe { libc::kill(-pg, libc::SIGTERM) };
+        let asked = std::time::Instant::now();
+        while asked.elapsed() < std::time::Duration::from_secs(5) {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        unsafe { libc::kill(-pg, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Runs a compiler over `sources`, reporting "compile" progress by the bytes
