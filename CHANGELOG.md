@@ -4,6 +4,16 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.2.2 (17 December 2026)
+
+- **Steam Deck: Prepare game works with one click.** SteamOS has no
+  working C compiler, so preparing a game stopped at "Compiling" with
+  hundreds of "'string.h' file not found" errors. Homeport now sets up its
+  own compiler the first time (once, about 5 minutes, needs the internet)
+  and carries on. Press **Prepare game** again: files already done are kept.
+- If a compiler can't work, Homeport now says so before it starts, in one
+  line that says what to do, instead of after minutes of errors.
+
 ## 0.2.1 (16 December 2026)
 
 - **Mario Golf: Super Rush can be prepared like any other game.** Homeport

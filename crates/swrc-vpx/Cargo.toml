@@ -1,6 +1,6 @@
 [package]
 name = "swrc-vpx"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "VP8/VP9 decoding with the vendored libvpx (third_party/libvpx), for nn::movie"
 license = "MIT OR Apache-2.0"

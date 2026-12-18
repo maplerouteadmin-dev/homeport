@@ -204,7 +204,7 @@ and the Homeport version.
 |---|---|
 | "No prod.keys in the usual places" | Browse to your `prod.keys`. It must come from your console. |
 | "Console fonts: not found" | Install your console's firmware in Ryujinx or a yuzu-family emulator, or choose its folder in Troubleshooting tools. |
-| Prepare game stops at "Compiling" | Install Visual Studio Build Tools with "Desktop development with C++". |
+| Prepare game stops at "Compiling" | Windows: install Visual Studio Build Tools with "Desktop development with C++". SteamOS or a `string.h` error: stay online and press Prepare game again so Homeport can set up its compiler box, or set **Compile on** to **My PC**. |
 | The game window is black or closes | Homeport shows the last log lines (**Show log** has everything); update your GPU driver. |
 | "is an update, not the base game" | Choose the base game as the game, and add the update to the Updates and DLC list. |
 | Buttons feel swapped | Menu → Controllers → your pad → Layout. |

@@ -6,9 +6,8 @@ On a Steam Deck the game plays in Game Mode like any other Steam game.
 ## What's different from Windows
 
 - Preparing a game compiles its converted code with a C compiler. SteamOS
-  has none, so prepare inside a **distrobox** container (built into
-  SteamOS 3.5 and later), or on another Linux PC and copy the working
-  folder over. Playing needs no compiler.
+  has none, so Homeport sets up a small **distrobox** compiler container
+  for itself, or a linked PC can compile. Playing needs no compiler.
 - A game prepared on Windows (`game.dll`) can't run on Linux: prepare it
   again on Linux (`game.so`). Saves, keys and the game dump carry over.
 
@@ -43,10 +42,27 @@ Still inside the container (it shares your home folder and screen):
 ./dist/homeport-linux/swrc-gui
 ```
 
-Choose your keys and your game, then **Prepare game**. Find
+Choose your keys and your game, then **Prepare game**. On SteamOS, Homeport
+creates its `homeport-build` Ubuntu 24.04 compiler box by itself the first
+time it needs one. Allow about 5 minutes and roughly a 300 MB download (about
+1 GB once installed); it needs an internet connection that first time.
+
+Find
 automatically also looks in `~/Emulation/roms/switch` (EmuDeck), on SD
 cards and drives (`/run/media`), and in the Linux and Flatpak folders of
 Ryujinx and the yuzu family (keys, game folders and saves).
+
+If the automatic setup cannot run, the manual fallback is to open Konsole
+outside any container and run:
+
+```sh
+distrobox create --yes --name homeport-build --image docker.io/library/ubuntu:24.04
+distrobox enter homeport-build -- sudo apt-get update
+distrobox enter homeport-build -- sudo apt-get install -y clang build-essential
+```
+
+Then press **Prepare game** again. You can instead set **Compile on** to
+**My PC** as described below.
 
 ### Preparing takes hours on a Deck: do it overnight
 
@@ -112,7 +128,9 @@ controls to the game as an Xbox controller.
 
 ## Troubleshooting
 
-- "no C compiler found": you're preparing outside the container.
+- A compiler or `string.h` error: press **Prepare game** again after checking
+  the Deck is online; Homeport sets up its compiler box by itself. If that
+  fails, use the manual fallback above or set **Compile on** to **My PC**.
 - The game isn't in the library: restart Steam. Steam reads its non-Steam
   games only when it starts.
 - Played from Steam, the game's log is `last_run.log` in the working

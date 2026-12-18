@@ -2,8 +2,10 @@
 //! located through the `cc` crate so a developer prompt is not required.
 
 use crate::{Error, Result};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -102,18 +104,9 @@ pub fn build_with_flags(
     gcc_flags: &[&str],
     progress: crate::Progress,
 ) -> Result<()> {
-    let target = host_target();
-    let mut build = cc::Build::new();
-    if let Some(clang) = preferred_clang_cl() {
-        build.compiler(clang);
-    }
-    let tool = build
-        .target(target)
-        .host(target)
-        .opt_level(opt_level)
-        .cargo_metadata(false)
-        .try_get_compiler()
-        .map_err(|e| Error::Compile(format!("no C compiler found: {e}")))?;
+    // Do this before touching any object files. In particular, a SteamOS
+    // compiler can exist but be unusable because the OS image omits /usr/include.
+    let tool = working_compiler(kind, opt_level, gcc_flags, progress)?;
     let out: PathBuf = if out.is_absolute() {
         out.to_path_buf()
     } else {
@@ -194,7 +187,7 @@ pub fn build_with_flags(
         let res = cmd.output()?;
         progress("link", 1, 1);
         if !res.status.success() {
-            return Err(Error::Compile(format!(
+            return Err(compiler_output_error(format!(
                 "{}
 {}",
                 String::from_utf8_lossy(&res.stdout),
@@ -247,7 +240,7 @@ pub fn build_with_flags(
         let res = cmd.output()?;
         progress("link", 1, 1);
         if !res.status.success() {
-            return Err(Error::Compile(format!(
+            return Err(compiler_output_error(format!(
                 "{}
 {}",
                 String::from_utf8_lossy(&res.stdout),
@@ -268,6 +261,254 @@ fn response_file(dir: &Path, sources: &[String], ext: &str) -> Result<String> {
     }
     std::fs::write(dir.join("swrc_link.rsp"), text)?;
     Ok("@swrc_link.rsp".into())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompilerBoxChoice {
+    KeepCompiler,
+    UseBox,
+    NoBox,
+}
+
+/// Pure policy for the Linux fallback. A compiler chosen by the user is
+/// never silently replaced, even when it does not work.
+fn compiler_box_choice(linux: bool, compiler_works: bool, user_chose: bool, disabled: bool, distrobox: bool) -> CompilerBoxChoice {
+    if compiler_works {
+        CompilerBoxChoice::KeepCompiler
+    } else if linux && !user_chose && !disabled && distrobox {
+        CompilerBoxChoice::UseBox
+    } else {
+        CompilerBoxChoice::NoBox
+    }
+}
+
+fn compiler_tool(opt_level: u32, compiler: Option<&Path>) -> std::result::Result<cc::Tool, String> {
+    let target = host_target();
+    let mut build = cc::Build::new();
+    if let Some(compiler) = compiler {
+        build.compiler(compiler);
+    } else if let Some(clang) = preferred_clang_cl() {
+        build.compiler(clang);
+    }
+    build
+        .target(target)
+        .host(target)
+        .opt_level(opt_level)
+        .cargo_metadata(false)
+        .try_get_compiler()
+        .map_err(|e| e.to_string())
+}
+
+/// Flags which are common to the real compile, with compile-to-object
+/// replaced by a syntax-only check.
+fn compiler_check_flags(tool: &cc::Tool, kind: Kind, opt_level: u32, gcc_flags: &[&str]) -> Vec<String> {
+    let o = if tool.is_like_msvc() {
+        match opt_level {
+            0 => "/Od".to_string(),
+            1 => "/O1".to_string(),
+            _ => "/O2".to_string(),
+        }
+    } else {
+        format!("-O{}", opt_level.min(3))
+    };
+    let extra: Vec<String> = std::env::var("SWRC_CFLAGS")
+        .map(|v| v.split_whitespace().map(String::from).collect())
+        .unwrap_or_default();
+    if tool.is_like_msvc() {
+        let clang = tool
+            .path()
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("clang"));
+        ["/nologo", "/std:c11", if clang { "/W0" } else { "/W3" }]
+            .into_iter()
+            .map(String::from)
+            .chain([o, "/Zs".to_string()])
+            .chain(extra)
+            .collect()
+    } else {
+        ["-std=c11", "-w"]
+            .into_iter()
+            .map(String::from)
+            .chain([o])
+            .chain((kind == Kind::SharedLibrary).then(|| "-fPIC".to_string()))
+            .chain(gcc_flags.iter().map(|f| f.to_string()))
+            .chain(extra)
+            .chain(["-fsyntax-only".to_string()])
+            .collect()
+    }
+}
+
+static COMPILER_CHECKS: OnceLock<Mutex<HashMap<String, std::result::Result<(), String>>>> = OnceLock::new();
+
+/// Makes sure the selected compiler can see the platform's C headers. The
+/// result is cached because a prepare can build both game and game_late.
+fn check_compiler(tool: &cc::Tool, kind: Kind, opt_level: u32, gcc_flags: &[&str], force: bool) -> std::result::Result<(), String> {
+    let flags = compiler_check_flags(tool, kind, opt_level, gcc_flags);
+    let key = tool.path().to_string_lossy().into_owned();
+    let checks = COMPILER_CHECKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut checks = checks.lock().unwrap();
+    if !force
+        && let Some(result) = checks.get(&key)
+    {
+        return result.clone();
+    }
+
+    let folder = std::env::temp_dir().join(format!("homeport-compiler-check-{}", std::process::id()));
+    let source = folder.join("headers.c");
+    let mut text = "#include <string.h>\n#include <stdint.h>\n#include <setjmp.h>\n#include <math.h>\n".to_string();
+    if cfg!(target_os = "linux") {
+        text.push_str("#include <pthread.h>\n");
+    }
+    text.push_str("int main(void) { return 0; }\n");
+    let result = (|| -> std::result::Result<(), String> {
+        std::fs::create_dir_all(&folder).map_err(|e| format!("could not make the compiler check folder: {e}"))?;
+        std::fs::write(&source, text).map_err(|e| format!("could not write the compiler check: {e}"))?;
+        let mut cmd = quiet(tool.to_command());
+        cmd.current_dir(&folder).args(&flags).arg(&source);
+        let output = cmd.output().map_err(|e| format!("could not start {}: {e}", tool.path().display()))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let details = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            Err(details.trim().to_string())
+        }
+    })();
+    let _ = std::fs::remove_file(&source);
+    let _ = std::fs::remove_dir(&folder);
+    checks.insert(key, result.clone());
+    result
+}
+
+fn working_compiler(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: crate::Progress) -> Result<cc::Tool> {
+    let selected = compiler_tool(opt_level, None);
+    let (compiler_works, failure) = match selected.as_ref() {
+        Ok(tool) => match check_compiler(tool, kind, opt_level, gcc_flags, false) {
+            Ok(()) => (true, String::new()),
+            Err(e) => (false, e),
+        },
+        Err(e) => (false, format!("no C compiler found: {e}")),
+    };
+    let user_chose = std::env::var_os("CC").is_some() || std::env::var_os("SWRC_CC").is_some();
+    let disabled = std::env::var("SWRC_NO_BOX").is_ok_and(|v| v == "1");
+    #[cfg(target_os = "linux")]
+    let distrobox = command_on_path("distrobox").is_some();
+    #[cfg(not(target_os = "linux"))]
+    let distrobox = false;
+    match compiler_box_choice(cfg!(target_os = "linux"), compiler_works, user_chose, disabled, distrobox) {
+        CompilerBoxChoice::KeepCompiler => Ok(selected.unwrap()),
+        #[cfg(target_os = "linux")]
+        CompilerBoxChoice::UseBox => distrobox_compiler(kind, opt_level, gcc_flags, progress),
+        #[cfg(not(target_os = "linux"))]
+        CompilerBoxChoice::UseBox => unreachable!(),
+        CompilerBoxChoice::NoBox if cfg!(windows) => Err(Error::Compile(
+            "Homeport's C compiler can't find its system files. Install Visual Studio Build Tools with \"Desktop development with C++\" (keep the Windows SDK ticked), then press Prepare game again."
+                .to_string(),
+        )),
+        CompilerBoxChoice::NoBox if cfg!(target_os = "linux") => {
+            let chosen = if user_chose {
+                " The compiler selected by CC or SWRC_CC did not work, and Homeport will not replace a compiler you chose."
+            } else if disabled {
+                " The automatic compiler box is off because SWRC_NO_BOX=1."
+            } else {
+                " Distrobox was not found."
+            };
+            Err(Error::Compile(format!(
+                "SteamOS or this Linux installation has no working C compiler.{chosen} Set Compile on to My PC so a linked PC compiles, or install gcc/clang with the C library headers (for example, build-essential), then press Prepare game again.\n\nCompiler check: {failure}"
+            )))
+        }
+        CompilerBoxChoice::NoBox => Err(Error::Compile(format!(
+            "Homeport's C compiler can't find its system files. Install a working C compiler and its system headers, then try again.\n\nCompiler check: {failure}"
+        ))),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn command_on_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file()))
+}
+
+#[cfg(target_os = "linux")]
+fn box_failure(step: &str, detail: impl std::fmt::Display) -> Error {
+    let detail = detail.to_string().lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join(" ");
+    let detail = if detail.is_empty() { "unknown error" } else { &detail };
+    Error::Compile(format!(
+        "Homeport couldn't set up its compiler box while {step}: {detail}. Check the internet connection and that Podman works, or set Compile on to My PC so a linked PC compiles."
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn box_exists() -> Result<bool> {
+    let output = quiet(Command::new("distrobox"))
+        .args(["list", "--no-color"])
+        .output()
+        .map_err(|e| box_failure("checking for homeport-build", e))?;
+    if !output.status.success() {
+        let detail = format!("{} {}", String::from_utf8_lossy(&output.stderr).trim(), output.status);
+        return Err(box_failure("checking for homeport-build", detail.trim()));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(text.lines().any(|line| line.split('|').any(|part| part.trim() == "homeport-build")))
+}
+
+#[cfg(target_os = "linux")]
+fn box_wrapper() -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .ok_or_else(|| box_failure("writing its compiler launcher", "no home or XDG data folder was found"))?;
+    let folder = data.join("homeport");
+    let path = folder.join("cc-box.sh");
+    std::fs::create_dir_all(&folder).map_err(|e| box_failure("writing its compiler launcher", e))?;
+    std::fs::write(&path, "#!/bin/sh\nexec distrobox enter --name homeport-build -- clang \"$@\"\n")
+        .map_err(|e| box_failure("writing its compiler launcher", e))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|e| box_failure("making its compiler launcher executable", e))?;
+    Ok(path)
+}
+
+#[cfg(target_os = "linux")]
+fn run_box_setup(args: &[&str], step: &str) -> Result<()> {
+    let status = quiet(Command::new("distrobox")).args(args).status().map_err(|e| box_failure(step, e))?;
+    if status.success() { Ok(()) } else { Err(box_failure(step, status)) }
+}
+
+#[cfg(target_os = "linux")]
+fn install_box_tools() -> Result<()> {
+    run_box_setup(
+        &["enter", "homeport-build", "--", "sudo", "apt-get", "update"],
+        "updating Ubuntu's package list",
+    )?;
+    run_box_setup(
+        &["enter", "homeport-build", "--", "sudo", "apt-get", "install", "-y", "clang", "build-essential"],
+        "installing clang and the C system files",
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn distrobox_compiler(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: crate::Progress) -> Result<cc::Tool> {
+    progress("compiler.setup", 0, 0);
+    let exists = box_exists()?;
+    let wrapper = box_wrapper()?;
+    if exists
+        && let Ok(tool) = compiler_tool(opt_level, Some(&wrapper))
+        && check_compiler(&tool, kind, opt_level, gcc_flags, false).is_ok()
+    {
+        progress("compiler.setup", 1, 1);
+        return Ok(tool);
+    }
+
+    eprintln!("Setting up the compiler (once, about 5 minutes, needs the internet)");
+    if !exists {
+        run_box_setup(
+            &["create", "--yes", "--name", "homeport-build", "--image", "docker.io/library/ubuntu:24.04"],
+            "creating the Ubuntu 24.04 container",
+        )?;
+    }
+    install_box_tools()?;
+    let tool = compiler_tool(opt_level, Some(&wrapper)).map_err(|e| box_failure("starting clang after installing it", e))?;
+    check_compiler(&tool, kind, opt_level, gcc_flags, true).map_err(|e| box_failure("checking clang after installing it", cap_error_text(&e, 1)))?;
+    progress("compiler.setup", 1, 1);
+    Ok(tool)
 }
 
 /// clang-cl, when installed and no compiler is chosen (CC or SWRC_CC; set
@@ -525,7 +766,7 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
             )),
         }
     }
-    if e.is_empty() { Ok(()) } else { Err(Error::Compile(e)) }
+    if e.is_empty() { Ok(()) } else { Err(compiler_output_error(e)) }
 }
 
 /// Compiles `src` on the helper behind `c`: preprocessed here (kept in `pre`
@@ -627,6 +868,24 @@ fn light_flags(flags: &[&str]) -> Option<Vec<String>> {
     })
 }
 
+/// The error returned to a caller stays readable; the complete compiler
+/// output is written first, so the GUI's log still has every diagnostic.
+fn cap_error_text(text: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = text.trim().lines().collect();
+    if lines.len() <= max_lines {
+        return lines.join("\n");
+    }
+    format!("{}\n{} more lines in the log", lines[..max_lines].join("\n"), lines.len() - max_lines)
+}
+
+fn compiler_output_error(text: String) -> Error {
+    let capped = cap_error_text(&text, 30);
+    if capped != text.trim() {
+        eprintln!("{text}");
+    }
+    Error::Compile(capped)
+}
+
 /// Runs `cmd`, collecting its output; None when it was still running after
 /// `limit` (it is stopped). Some((succeeded, stdout + stderr)) otherwise.
 pub(crate) fn run_limited(mut cmd: Command, limit: Option<std::time::Duration>) -> std::io::Result<Option<(bool, String)>> {
@@ -694,10 +953,13 @@ fn run_compiler(mut cmd: Command, dir: &Path, sources: &[String], ext: &str, pro
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             Error::Compile(if cfg!(windows) {
-                "no C compiler found: install Visual Studio Build Tools (C++) or LLVM".to_string()
+                "Homeport's C compiler can't find its system files. Install Visual Studio Build Tools with \"Desktop development with C++\" (keep the Windows SDK ticked), then press Prepare game again."
+                    .to_string()
+            } else if cfg!(target_os = "linux") {
+                "SteamOS or this Linux installation has no working C compiler. Set Compile on to My PC so a linked PC compiles, or install gcc/clang with the C library headers (for example, build-essential), then press Prepare game again."
+                    .to_string()
             } else {
-                "no C compiler found (cc/gcc/clang). SteamOS has none: install gcc inside a \
-                 distrobox container (see docs/steam-deck.md), or build the game on another Linux PC"
+                "Homeport's C compiler is no longer available. Install a working C compiler and its system headers, then try again."
                     .to_string()
             })
         } else {
@@ -755,7 +1017,7 @@ fn run_compiler(mut cmd: Command, dir: &Path, sources: &[String], ext: &str, pro
         progress("link", 1, 1);
     }
     if !res.status.success() {
-        return Err(Error::Compile(format!(
+        return Err(compiler_output_error(format!(
             "{}\n{}",
             String::from_utf8_lossy(&res.stdout),
             String::from_utf8_lossy(&res.stderr)
@@ -823,7 +1085,7 @@ fn stop_children_with_us() {
 
 #[cfg(test)]
 mod slow_tests {
-    use super::light_flags;
+    use super::{CompilerBoxChoice, cap_error_text, compiler_box_choice, light_flags};
 
     #[test]
     fn lighter_optimisation_flags() {
@@ -831,5 +1093,25 @@ mod slow_tests {
         assert_eq!(light_flags(&["-std=c11", "-O3", "-c"]).unwrap(), ["-std=c11", "-O1", "-c", "-DSWRC_NO_FORCE_INLINE"]);
         assert!(light_flags(&["/O1", "/c"]).is_none());
         assert!(light_flags(&["-O0"]).is_none());
+    }
+
+    #[test]
+    fn compiler_box_respects_platform_environment_and_flags() {
+        assert_eq!(compiler_box_choice(true, false, false, false, true), CompilerBoxChoice::UseBox);
+        assert_eq!(compiler_box_choice(true, true, false, false, true), CompilerBoxChoice::KeepCompiler);
+        assert_eq!(compiler_box_choice(true, false, true, false, true), CompilerBoxChoice::NoBox);
+        assert_eq!(compiler_box_choice(true, false, false, true, true), CompilerBoxChoice::NoBox);
+        assert_eq!(compiler_box_choice(true, false, false, false, false), CompilerBoxChoice::NoBox);
+        assert_eq!(compiler_box_choice(false, false, false, false, true), CompilerBoxChoice::NoBox);
+    }
+
+    #[test]
+    fn compiler_error_text_is_capped_by_lines() {
+        assert_eq!(cap_error_text("one\ntwo\n", 30), "one\ntwo");
+        let text = (1..=35).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        let capped = cap_error_text(&text, 30);
+        assert!(capped.starts_with("line 1\nline 2\n"));
+        assert!(capped.contains("line 30\n5 more lines in the log"));
+        assert!(!capped.contains("line 31"));
     }
 }

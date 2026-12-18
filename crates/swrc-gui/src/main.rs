@@ -174,6 +174,10 @@ fn phase_text(phase: &str) -> (&'static str, &'static [&'static str]) {
             &["Teaching your PC to speak Switch…", "Rewriting each instruction as portable C…"],
         ),
         "write" => ("Writing the C files", &["Saving the translation to disk…"]),
+        "compiler.setup" => (
+            "Setting up the compiler (once, about 5 minutes, needs the internet)",
+            &["Making a small Ubuntu compiler box for Homeport..."],
+        ),
         "shaders" => (
             "Preparing the game's shaders",
             &["Translating graphics programs now, so they don't hitch the first time you see them…"],

@@ -19,7 +19,8 @@ use std::path::Path;
 pub use config::Config;
 
 /// Progress reports: (phase, done, total). `total` is 0 when unknown.
-/// Phases: "load", "analyze", "emit", "write", "compile", "link".
+/// Phases: "load", "analyze", "emit", "write", "compiler.setup",
+/// "compile", "link".
 pub type Progress<'a> = &'a mut dyn FnMut(&str, u64, u64);
 
 #[derive(Debug, thiserror::Error)]
