@@ -16,7 +16,37 @@ fn h(f: impl Fn(&mut Call) + Send + Sync + 'static) -> Handler {
 pub const MAGIC_POOL: u32 = u32::from_le_bytes(*b"NVmp");
 pub const MAGIC_TEXTURE: u32 = u32::from_le_bytes(*b"NVtx");
 
-// Memory pool builder (0x40) and memory pool (0x100).
+/// The bytes of each builder our handlers may touch. A title keeps builders
+/// on its stack or inside its own objects, with no more room than its SDK's
+/// NVN gives them: what is written past that lands in a saved register or a
+/// heap's bookkeeping. These are the bytes NVN itself writes in every
+/// version seen (SDK 0.12, 4.5, 7.3 to 13.3 and 20.5), found by running the
+/// SetDefaults and Set procs of the titles' own SDK files and noting their
+/// stores; the smallest of them counts:
+///
+/// | builder     | SDK 0.12 | 4.5  | 7.3-11.4 | 13.3, 20.5 |
+/// |-------------|----------|------|----------|------------|
+/// | device      | 0x04     | 0x10 | 0x18     | 0x18       |
+/// | queue       | 0x30     | 0x30 | 0x3C     | 0x3C       |
+/// | buffer      | 0x20     | 0x20 | 0x28     | 0x28       |
+/// | memory pool | 0x1C     | 0x38 | 0x40     | 0x40       |
+/// | window      | 0x24     | 0x24 | 0x2C     | 0x30       |
+/// | texture     | 0x64     | 0x64 | 0x6C     | 0x68       |
+/// | sampler     | 0x48     | 0x4C | 0x4C     | 0x30       |
+///
+/// (A sampler builder has 0x40 bytes in the new SDKs, which `smp` uses.)
+#[cfg(test)]
+const BUILDER_WRITES: [(&str, usize); 7] = [
+    ("Device", 0x4),
+    ("Queue", 0x30),
+    ("Buffer", 0x20),
+    ("MemoryPool", 0x1C),
+    ("Window", 0x24),
+    ("Texture", 0x64),
+    ("Sampler", 0x40),
+];
+
+// Memory pool builder (0x1C) and memory pool (0x100).
 mod mpb {
     pub const MEM: u64 = 0x8;
     pub const SIZE: u64 = 0x10;
@@ -28,7 +58,7 @@ pub mod mp {
     pub const MEM: u64 = 0x8;
     pub const SIZE: u64 = 0x10;
 }
-// Buffer builder (0x40) and buffer (0x30).
+// Buffer builder (0x20).
 mod bb {
     pub const POOL: u64 = 0x8;
     pub const OFF: u64 = 0x10;
@@ -123,12 +153,16 @@ pub mod tdesc {
     pub const ADDR: u64 = 0x0;
     pub const WIDTH: u64 = 0x8;
     pub const HEIGHT: u64 = 0xC;
+    /// Depth or layers; with vk::view_levels, for a view of some layers the
+    /// first in bits 12-21 and how many in bits 22-31 (0: all).
     pub const DEPTH: u64 = 0x10;
     pub const FORMAT: u64 = 0x14; // u16
     pub const TARGET: u64 = 0x16; // u8
     pub const TILE_H: u64 = 0x17; // u8
     pub const LEVELS: u64 = 0x18; // u8
-    pub const BASE_LEVEL: u64 = 0x19; // u8
+    /// u8: a view's first level; with vk::view_levels, in the high 4 bits
+    /// the texture's level count (LEVELS holds the view's).
+    pub const BASE_LEVEL: u64 = 0x19;
     /// u16: bit 0 linear, bit 1 stencil (a depth/stencil texture sampled
     /// for its stencil: vk::stencil_views), bits 4-15 the component swizzle
     /// (3 bits per component, NVN_TEXTURE_SWIZZLE values: 0 zero, 1 one,
@@ -141,7 +175,13 @@ pub mod prog {
     pub const COUNT: u64 = 0x4;
     pub const STAGES: u64 = 0x8; // 6 x {code address, control section}
 }
-// Window builder (0x40) and window (0x180).
+// Window builder (0x20): the first four fields, then where the title's list
+// of textures is, as NVN keeps it (read when the window is made).
+mod wb {
+    pub const LIST: u64 = 0x18;
+    pub const LEN: usize = 0x20;
+}
+// Window (0x180).
 pub mod win {
     pub const NATIVE: u64 = 0x8;
     pub const COUNT: u64 = 0x10;
@@ -260,6 +300,20 @@ fn write_texture_desc(c: &mut Call, at: u64, texture: u64, view_ptr: u64) {
     d[tdesc::TILE_H as usize] = c.r32(texture + tex::TILE_H) as u8;
     d[tdesc::LEVELS as usize] = levels as u8;
     d[tdesc::BASE_LEVEL as usize] = base as u8;
+    if crate::vk::view_levels() {
+        let all = c.r32(texture + tb::LEVELS).clamp(1, 15);
+        d[tdesc::BASE_LEVEL as usize] = (base.min(15) | all << 4) as u8;
+        // Some of an array's layers (as the array it is).
+        let depth = u32::from_le_bytes(d[tdesc::DEPTH as usize..tdesc::DEPTH as usize + 4].try_into().unwrap());
+        if view_ptr != 0 && c.r32(view_ptr + view::SET) & 2 != 0 && target == c.r32(texture + tb::TARGET) && matches!(target, 4 | 6) {
+            let w = c.r32(view_ptr + 4);
+            let (first, n) = (w & 0xFFFF, w >> 16);
+            if (first != 0 || n < depth) && first < depth.min(1024) {
+                let n = n.clamp(1, (depth - first).min(1023));
+                put32(&mut d, tdesc::DEPTH, depth | first << 12 | n << 22);
+            }
+        }
+    }
     let stride = c.r32(texture + tex::LINEAR_STRIDE);
     // NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL (1), from the view or else the
     // texture's builder.
@@ -300,7 +354,7 @@ fn ret_f32_field(c: &mut Call, field: u64) {
 pub fn handler(name: &str) -> Option<Handler> {
     Some(match name {
         // ---- Memory pools
-        "nvnMemoryPoolBuilderSetDefaults" => h(|c| c.zero(c.arg(0), 0x40)),
+        "nvnMemoryPoolBuilderSetDefaults" => h(|c| c.zero(c.arg(0), 0x1C)),
         "nvnMemoryPoolBuilderSetDevice" => h(|c| c.w64(c.arg(0), c.arg(1))),
         "nvnMemoryPoolBuilderSetStorage" => h(|c| {
             let b = c.arg(0);
@@ -388,7 +442,7 @@ pub fn handler(name: &str) -> Option<Handler> {
         // Memory is coherent here.
         "nvnMemoryPoolFlushMappedRange" | "nvnMemoryPoolInvalidateMappedRange" | "nvnMemoryPoolSetDebugLabel" => h(|_| {}),
         // ---- Buffers
-        "nvnBufferBuilderSetDefaults" => h(|c| c.zero(c.arg(0), 0x40)),
+        "nvnBufferBuilderSetDefaults" => h(|c| c.zero(c.arg(0), 0x20)),
         "nvnBufferBuilderSetDevice" => h(|c| c.w64(c.arg(0), c.arg(1))),
         "nvnBufferBuilderSetStorage" => h(|c| {
             let b = c.arg(0);
@@ -827,6 +881,9 @@ pub fn handler(name: &str) -> Option<Handler> {
         // released.
         "nvnSyncWait" => h(|c| {
             let job = c.r64(c.arg(0) + 8);
+            if super::cmd::oplog_now() {
+                eprintln!("[op] wait for sync {:x}: job {job} (last {}, done {}), timeout {} from {:x}", c.arg(0), super::cmd::last_job(), super::cmd::done_job(), c.arg(1) as i64, c.cpu.x[30]);
+            }
             if super::cmd::job_done(job) {
                 c.ret(0);
             } else if c.arg(1) == 0 {
@@ -848,10 +905,14 @@ pub fn handler(name: &str) -> Option<Handler> {
         "nvnQueueFenceSync" => h(|c| {
             c.w32(c.arg(1) + 4, 1);
             c.w64(c.arg(1) + 8, super::cmd::last_job());
+            if super::cmd::oplog_now() {
+                eprintln!("[op] fence sync {:x}: job {} from {:x}", c.arg(1), super::cmd::last_job(), c.cpu.x[30]);
+            }
         }),
         "nvnQueueWaitSync" => h(|c| c.ret(1)),
         // ---- Queues
-        "nvnQueueBuilderSetDefaults" => h(|c| c.zero(c.arg(0), 0x40)),
+        // (Nothing is kept in a queue builder, so nothing is written.)
+        "nvnQueueBuilderSetDefaults" => h(|_| {}),
         "nvnQueueBuilderGetQueueMemorySize" => h(|c| c.ret(0x1000)),
         n if n.starts_with("nvnQueueBuilderSet") => h(|_| {}),
         n if n.starts_with("nvnQueueBuilderGet") => h(|c| c.ret(0)),
@@ -863,7 +924,7 @@ pub fn handler(name: &str) -> Option<Handler> {
         // ---- Windows
         "nvnWindowBuilderSetDefaults" => h(|c| {
             let b = c.arg(0);
-            c.zero(b, 0x40);
+            c.zero(b, wb::LEN);
             c.w32(b + win::INTERVAL, 1);
         }),
         "nvnWindowBuilderSetDevice" => h(|c| c.w64(c.arg(0), c.arg(1))),
@@ -876,10 +937,7 @@ pub fn handler(name: &str) -> Option<Handler> {
             let (b, n, list) = (c.arg(0), (c.arg(1) as u32).min(win::MAX_TEXTURES), c.arg(2));
             let active = c.r32(b + win::COUNT) & 0xFFFF_0000;
             c.w32(b + win::COUNT, n | active);
-            for i in 0..n as u64 {
-                let t = c.r64(list + 8 * i);
-                c.w64(b + win::TEXTURES + 8 * i, t);
-            }
+            c.w64(b + wb::LIST, list);
         }),
         "nvnWindowBuilderGetNumTextures" => h(|c| c.ret((c.r32(c.arg(0) + win::COUNT) & 0xFFFF) as u64)),
         // SetNumActiveTextures(builder, n) (newer SDKs): how many of the
@@ -896,11 +954,13 @@ pub fn handler(name: &str) -> Option<Handler> {
         }),
         "nvnWindowInitialize" => h(|c| {
             let (w, b) = (c.arg(0), c.arg(1));
-            c.copy(w, b, 0x40);
+            c.zero(w, win::MAGIC as usize);
+            c.copy(w, b, wb::LIST as usize);
             c.w32(w + win::MAGIC, 1);
             c.w32(w + win::NEXT, 0);
             let v = c.r32(b + win::COUNT);
-            let n = v & 0xFFFF;
+            let n = (v & 0xFFFF).min(win::MAX_TEXTURES);
+            c.copy(w + win::TEXTURES, c.r64(b + wb::LIST), 8 * n as usize);
             c.w32(w + win::COUNT, n);
             c.w32(w + win::ACTIVE, if v >> 16 != 0 { (v >> 16).min(n.max(1)) } else { n });
             c.ret(1);
@@ -913,6 +973,9 @@ pub fn handler(name: &str) -> Option<Handler> {
             let i = c.r32(w + win::NEXT) % n;
             c.w32(w + win::NEXT, (i + 1) % n);
             c.w32(out, i);
+            if super::cmd::oplog_now() {
+                eprintln!("[op] acquired texture {i} of {n}, sync {sync:x}, last job {}, done {}", super::cmd::last_job(), super::cmd::done_job());
+            }
             if sync != 0 {
                 c.w32(sync + 4, 1);
             }
@@ -939,5 +1002,90 @@ pub fn handler(name: &str) -> Option<Handler> {
 
 /// The present interval to use instead of the title's (SWRC_FORCE_INTERVAL).
 fn forced_interval(asked: u32) -> u32 {
+    // SWRC_LOG_INTERVAL: log each change of the interval the title asks for
+    // (a title that switches between 2 and 3 runs at an uneven 20-30 fps).
+    if crate::env_flag!("SWRC_LOG_INTERVAL") {
+        static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+        if LAST.swap(asked, std::sync::atomic::Ordering::Relaxed) != asked {
+            let frame = super::cmd::PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!("[interval] frame {frame}: the title asks for {asked}");
+        }
+    }
     crate::envs::var("SWRC_FORCE_INTERVAL").and_then(|v| v.parse().ok()).unwrap_or(asked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::Cpu;
+    use crate::kernel::Kernel;
+    use crate::memory::{GuestMemory, perm, state};
+
+    const AT: u64 = 0x1000_0000;
+
+    fn kernel() -> Kernel {
+        let mut mem = GuestMemory::new().unwrap();
+        mem.map(AT, 0x10000, state::HEAP, perm::RW).unwrap();
+        Kernel::new(mem)
+    }
+
+    fn call(k: &mut Kernel, name: &str, args: &[u64]) -> u64 {
+        let mut cpu = Cpu::boxed();
+        cpu.x[..args.len()].copy_from_slice(args);
+        super::super::implemented(name).unwrap_or_else(|| panic!("{name}"))(&mut Call { k, cpu: &mut cpu, name });
+        cpu.x[0]
+    }
+
+    /// Every builder proc, with nothing written past what NVN writes itself
+    /// (titles have their own data right behind).
+    #[test]
+    fn builders_stay_within_their_size() {
+        let mut k = kernel();
+        let (b, list) = (AT + 0x1000, AT + 0x3000);
+        let list_args = [b, 5, list, 3, 4, 5, 6];
+        for (kind, len) in BUILDER_WRITES {
+            k.mem.write(b, &[0xCC; 0x200]).unwrap();
+            for set in [
+                "Defaults", "Device", "Flags", "Storage", "Textures", "NativeWindow", "PresentInterval", "NumActiveTextures", "QueueMemory",
+                "CommandMemorySize", "Target", "Size2D", "Size3D", "Levels", "Format", "Samples", "Swizzle", "DepthStencilMode", "Stride",
+                "PackagedTextureData", "PackagedTextureLayout", "MinMagFilter", "WrapMode", "LodClamp", "LodBias", "LodSnap", "MaxAnisotropy",
+                "Compare", "ReductionFilter", "BorderColor",
+            ] {
+                let name = format!("nvn{kind}BuilderSet{set}");
+                if super::super::implemented(&name).is_some() {
+                    call(&mut k, &name, &list_args);
+                }
+            }
+            let past = k.mem.read_vec(b + len as u64, 0x200 - len).unwrap();
+            assert!(past.iter().all(|v| *v == 0xCC), "{kind} builder written past 0x{len:x}");
+        }
+    }
+
+    #[test]
+    fn a_window_takes_its_textures_from_the_builders_list() {
+        let mut k = kernel();
+        let (b, w, list) = (AT + 0x1000, AT + 0x2000, AT + 0x3000);
+        let textures = [0x100u64, 0x200, 0x300, 0x400, 0x500];
+        for (i, t) in textures.iter().enumerate() {
+            k.mem.write(list + 8 * i as u64, &t.to_le_bytes()).unwrap();
+        }
+        call(&mut k, "nvnWindowBuilderSetDefaults", &[b]);
+        call(&mut k, "nvnWindowBuilderSetNativeWindow", &[b, 0x1234]);
+        call(&mut k, "nvnWindowBuilderSetTextures", &[b, 5, list]);
+        call(&mut k, "nvnWindowBuilderSetPresentInterval", &[b, 2]);
+        call(&mut k, "nvnWindowBuilderSetNumActiveTextures", &[b, 3]);
+        k.mem.write(w, &[0xCC; 0x180]).unwrap();
+        assert_eq!(call(&mut k, "nvnWindowInitialize", &[w, b]), 1);
+        assert_eq!(call(&mut k, "nvnWindowGetNumTextures", &[w]), 5);
+        assert_eq!(call(&mut k, "nvnWindowGetNumActiveTextures", &[w]), 3);
+        assert_eq!(call(&mut k, "nvnWindowGetPresentInterval", &[w]), 2);
+        assert_eq!(k.mem.read_u64(w + win::NATIVE).unwrap(), 0x1234);
+        for (i, t) in textures.iter().enumerate() {
+            assert_eq!(k.mem.read_u64(w + win::TEXTURES + 8 * i as u64).unwrap(), *t);
+        }
+        for want in [0, 1, 2, 0] {
+            assert_eq!(call(&mut k, "nvnWindowAcquireTexture", &[w, 0, AT]), 0);
+            assert_eq!(k.mem.read_u32(AT).unwrap(), want);
+        }
+    }
 }

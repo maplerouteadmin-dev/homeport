@@ -325,6 +325,7 @@ impl Hle {
         crate::movie::install(&mut h);
         crate::fontpatch::install(&mut h);
         crate::la_jobs::install(&mut h);
+        crate::dread::install(&mut h);
         crate::acnh_miles::install(&mut h);
         crate::smo::install(&mut h);
         crate::fiber::install(&mut h);

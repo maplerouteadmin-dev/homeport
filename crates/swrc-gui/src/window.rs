@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use crate::couch::{Do, MenuItem, fitted, version_text};
+use crate::couch::{Do, MenuItem, fitted, versions_text};
 use crate::look::{self, Art, Pill, bold, mix, plain, strong};
-use crate::{SwrcApp, ago_text, brand, can_compile_for_deck, games, net, online, profile_pic, steam_deck};
+use crate::{SwrcApp, ago_text, brand, can_compile_for_deck, discord, games, net, online, profile_pic, steam_deck};
 
 /// What the right side shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -82,13 +82,22 @@ impl SwrcApp {
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(brand::NAVY).inner_margin(egui::Margin::symmetric(16, 7)))
             .show(context, |ui| {
-                ui.label(
-                    egui::RichText::new(
-                        "Homeport uses only files from your own console. It contains no keys, firmware or game data, and never shows or stores your keys.",
-                    )
-                    .size(12.0)
-                    .color(brand::MUTED),
-                );
+                ui.spacing_mut().interact_size.y = 0.0;
+                ui.horizontal(|ui| {
+                    let link = if discord::address().is_some() { 90.0 } else { 0.0 };
+                    let words = ui.available_width() - link;
+                    ui.vertical(|ui| {
+                        ui.set_width(words);
+                        ui.label(
+                            egui::RichText::new(
+                                "Homeport uses only files from your own console. It contains no keys, firmware or game data, and never shows or stores your keys.",
+                            )
+                            .size(12.0)
+                            .color(brand::MUTED),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.discord_link(ui, "💬 Discord", 12.0));
+                });
             });
         egui::SidePanel::left("games")
             .resizable(true)
@@ -376,6 +385,29 @@ impl SwrcApp {
                 });
             ui.add_space(12.0);
         }
+        if let Some(offer) = self.offer.clone() {
+            egui::Frame::new()
+                .fill(brand::CARD)
+                .stroke(egui::Stroke::new(2.0_f32, brand::SAND))
+                .corner_radius(egui::CornerRadius::same(18))
+                .inner_margin(egui::Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(strong("A version that worked?", 19.0).color(brand::SAND));
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(offer.words()).size(15.0).color(brand::TEXT));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(Self::big(&offer.yes(), brand::SAND)).clicked() {
+                            self.use_version(&offer.folder, offer.to.clone());
+                        }
+                        if ui.button(offer.no()).clicked() {
+                            self.carry_out(ui.ctx(), Do::KeepVersion(offer.folder.clone()));
+                        }
+                    });
+                });
+            ui.add_space(12.0);
+        }
         if let Some(problem) = self.problem.clone() {
             egui::Frame::new()
                 .fill(brand::CARD)
@@ -417,8 +449,8 @@ impl SwrcApp {
                 ui.label(strong(&e.name, 34.0).color(WHITE));
                 let when = match (e.ready, e.last_played) {
                     (false, _) => "Almost there: it only has to be prepared".to_owned(),
-                    (true, 0) => format!("Ready when you are   ·   {}", version_text(&e.version)),
-                    (true, t) => format!("Last played {}   ·   {}", ago_text(t), version_text(&e.version)),
+                    (true, 0) => format!("Ready when you are   ·   {}", versions_text(e)),
+                    (true, t) => format!("Last played {}   ·   {}", ago_text(t), versions_text(e)),
                 };
                 ui.label(egui::RichText::new(when).size(15.0).color(WHITE.gamma_multiply(0.82)));
                 ui.add_space(8.0);

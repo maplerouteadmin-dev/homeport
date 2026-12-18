@@ -16,9 +16,9 @@
 //! calls).
 
 mod cmd;
-pub use cmd::{download_image, download_image_late, occlusion_on, set_count_small_blocks, set_linear_read_back, set_occlusion, set_whole_window};
+pub use cmd::{download_image, download_image_late, land_linear_targets, occlusion_on, set_count_small_blocks, set_linear_read_back, set_occlusion, set_whole_window};
 pub use draw::set_sampler_snapshot;
-pub use draw::{exact_depth_equal, follow_depth_direction};
+pub use draw::{exact_depth_equal, follow_depth_direction, set_capture_runs};
 pub use cmd::{after_unlock, last_job, texture_info, write_texture_rows};
 mod draw;
 pub use draw::set_missing_input_w_one;
@@ -65,6 +65,8 @@ pub fn set_api_version_for_sdk(sdk: Option<(u32, u32)>) {
     });
     let (version, why) = match (forced, sdk) {
         (Some(v), _) => (v, "SWRC_NVN_VERSION".to_string()),
+        // Breath of the Wild 1.0.0 (SDK 0.12) wants 52 and minor >= 32.
+        (None, Some((0, n))) => ((52, 32), format!("NintendoSDK 0.{n}")),
         (None, Some((m, n))) if m < 15 => ((53, 313), format!("NintendoSDK {m}.{n}")),
         (None, Some((m, n))) => ((55, 15), format!("NintendoSDK {m}.{n}")),
         (None, None) => ((55, 15), "SDK version not found".to_string()),
@@ -104,8 +106,9 @@ fn implemented(name: &str) -> Option<Handler> {
             let addr = proc_address(&mut c.k.hle, &name);
             c.ret(addr);
         }),
-        // Device builder: { flags }
-        "nvnDeviceBuilderSetDefaults" => Arc::new(|c: &mut Call| zero(c, c.arg(0), 0x40)),
+        // Device builder: { flags }, all the oldest NVN writes of one (see
+        // objects::BUILDER_WRITES).
+        "nvnDeviceBuilderSetDefaults" => Arc::new(|c: &mut Call| wr32(c, c.arg(0), 0)),
         "nvnDeviceBuilderSetFlags" => Arc::new(|c: &mut Call| wr32(c, c.arg(0), c.arg(1) as u32)),
         "nvnDeviceBuilderGetFlags" => Arc::new(|c: &mut Call| {
             let v = rd32(c, c.arg(0));

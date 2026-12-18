@@ -18,15 +18,53 @@ const LINKS_AWAKENING: u64 = 0x0100_6BB0_0C6F_0000;
 const ECHOES: u64 = 0x0100_8CF0_1BAA_C000;
 const TENNIS_ACES: u64 = 0x0100_bde0_0862_a000;
 const GOLF_SUPER_RUSH: u64 = 0x0100_c9c0_0e25_c000;
+/// The Legend of Zelda: Breath of the Wild.
+pub const BREATH_OF_THE_WILD: u64 = 0x0100_7EF0_0011_E000;
 /// Super Mario Odyssey.
 pub const ODYSSEY: u64 = 0x0100_0000_0001_0000;
 /// Super Mario 3D World + Bowser's Fury.
 const WORLD_3D: u64 = 0x0100_2860_0EBD_A000;
 pub const SMASH: u64 = 0x0100_6A80_0016_E000;
+const UNICORN_OVERLORD: u64 = 0x0100_6940_1ADB_8000;
 const KIRBY_FORGOTTEN_LAND: u64 = 0x0100_4d30_0c5a_e000;
 /// Pokémon Scarlet and Violet.
 pub const SCARLET: u64 = 0x0100_A3D0_08C5_C000;
 pub const VIOLET: u64 = 0x0100_8F60_08C5_E000;
+/// Pokémon Legends: Arceus (the engine's step between Sword and Scarlet).
+pub const ARCEUS: u64 = 0x0100_1F50_10DF_A000;
+
+/// Sid Meier's Civilization VII.
+pub const CIVILIZATION_7: u64 = 0x0100_c360_1518_c000;
+/// An Unreal Engine 5 title (NintendoSDK 20.5).
+const UE5_0100606026F12000: u64 = 0x0100_6060_26F1_2000;
+
+/// Whether the account service lists the player among the users a program
+/// left open for the one it starts next (nn::account::PopOpenUsers). The
+/// console lists none unless a program stored them first. Given one,
+/// Civilization VII takes its id but never keeps the handle, and crashes
+/// using it. Other games get what they always got: of those tried here only
+/// Breath of the Wild 1.9 asks.
+pub fn lists_stored_users(program_id: u64) -> bool {
+    program_id != CIVILIZATION_7
+}
+
+/// Whether an asynchronous nn::friends call tells the program when it is done
+/// (services/sdk.rs, FriendService), as on the console. Civilization VII
+/// waits for its friend list before its first frame. Other games never got
+/// the event: one that polls for it would go on to read an empty list.
+pub fn completes_friend_calls(program_id: u64) -> bool {
+    program_id == CIVILIZATION_7
+}
+
+/// Whether svcResetSignal says that an event was not signalled, as on the
+/// console. nn::os::TryWaitSystemEvent asks nothing else of an event that
+/// clears itself, so without it such an event always looks signalled:
+/// Civilization VII saw the screen change size every frame, and takes no
+/// controller for five seconds after that. Other games were all brought up
+/// on the old answer.
+pub fn tells_unsignaled_resets(program_id: u64) -> bool {
+    program_id == CIVILIZATION_7
+}
 
 /// Whether continuing a save presses A past the title by itself (input.rs,
 /// AUTO_CONTINUE_AT: frames measured on Shield's opening). Other games'
@@ -48,8 +86,23 @@ pub fn vamm_alias_size(program_id: u64) -> u64 {
     if let Some(v) = crate::envs::var("SWRC_ALIAS_SIZE").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
         return v;
     }
+    // Arceus: 16 GB for its start-up allocator (32 GB in the original code,
+    // swrc-recomp's hooks.rs), and room beside it.
+    if program_id == ARCEUS {
+        return 0x6_0000_0000;
+    }
+    // 0100606026F12000 (Unreal Engine 5): its nnMain reserves 62 GB with
+    // nn::os::AllocateAddressRegion (0xF_8000_0000 unless a host argument
+    // sets the size) and calls exit(1) if that fails, before opening any
+    // file. A console's alias region is 64 GB; so is this one (32 to 96 GB,
+    // inside the 128 GB host reservation).
+    if program_id == UE5_0100606026F12000 {
+        return 0x10_0000_0000;
+    }
     // Mario Golf: Super Rush: nninitStartup sets up such an allocator too.
-    if matches!(program_id, SCARLET | VIOLET | GOLF_SUPER_RUSH) {
+    // Civilization VII: its JavaScript engine (V8) reserves 4 GB aligned to
+    // 4 GB for its heap, and stops if it can't.
+    if matches!(program_id, SCARLET | VIOLET | GOLF_SUPER_RUSH | CIVILIZATION_7) {
         0x4_0000_0000
     } else {
         crate::kernel::layout::VAMM_ALIAS_SIZE
@@ -66,7 +119,7 @@ pub fn total_memory(program_id: u64) -> u64 {
     if let Some(v) = crate::envs::var("SWRC_TOTAL_MEMORY").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
         return v;
     }
-    if matches!(program_id, SCARLET | VIOLET) {
+    if matches!(program_id, SCARLET | VIOLET | ARCEUS) {
         0xCD50_0000
     } else {
         crate::kernel::layout::TOTAL_MEMORY
@@ -168,45 +221,74 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
             "Kirby's online features aren't available in Homeport. Choose Do Not Use.",
         );
     }
-    if matches!(k.program_id, SCARLET | VIOLET) {
+    if matches!(k.program_id, SCARLET | VIOLET | ARCEUS) {
         // They pass GetNpadStyleSet's result straight to
         // GetVibrationDeviceHandles, which aborts unless it is one style.
         crate::input::single_style();
-        k.log_line("[quirks] Pokémon Scarlet/Violet: one npad style per controller".to_string());
+        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus: one npad style per controller".to_string());
         // The player walks with the Handheld npad's stick only: docked, with
         // it unplugged, menus took the controller but the player stood
         // still (up alone moved a step).
         crate::input::handheld_when_docked();
-        k.log_line("[quirks] Pokémon Scarlet/Violet: handheld controls connected when docked".to_string());
+        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus: handheld controls connected when docked".to_string());
         // Reversed depth: the second pass over a depth pre-pass (EQUAL,
         // loosened) tests GREATER_OR_EQUAL; LESS_OR_EQUAL left characters
         // and props see-through outdoors.
         crate::nvn::follow_depth_direction();
-        k.log_line("[quirks] Pokémon Scarlet/Violet: depth-equal passes follow reversed depth".to_string());
+        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus: depth-equal passes follow reversed depth".to_string());
     }
-    if matches!(k.program_id, SCARLET | VIOLET) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
+    if k.program_id == CIVILIZATION_7 {
+        // Its depth pre-pass cuts leaves to shape; the colour pass (depth
+        // EQUAL) draws the whole card and relies on the test. Loosened,
+        // leaves were pale solid cards (and, loosened the usual way, leaders
+        // were missing: its depth is reversed).
+        crate::nvn::exact_depth_equal();
+        k.log_line("[quirks] Civilization VII: depth EQUAL kept exact".to_string());
+        // The map's ground is made by compute shaders that write images.
+        // (Its colours are an sRGB one.)
+        crate::vk::set_storage_images(true);
+        // SWRC_NO_SRGB_STORAGE / SWRC_NO_VIEW_LEVELS / SWRC_NO_STORAGE_ON_DEMAND:
+        // each part off, to find what draws squares over water on a Deck.
+        crate::vk::set_srgb_storage(!crate::env_flag!("SWRC_NO_SRGB_STORAGE"));
+        // ... through views of one mip level, also to make the next levels.
+        crate::vk::set_view_levels(!crate::env_flag!("SWRC_NO_VIEW_LEVELS"));
+        crate::vk::set_storage_on_demand(!crate::env_flag!("SWRC_NO_STORAGE_ON_DEMAND"));
+        k.log_line("[quirks] Civilization VII: storage images".to_string());
+        // It copies every object's place and look into one buffer at the
+        // start of each frame. Copied early, the frame before it lost its
+        // rocks, trees and animals: one picture in ten flashed.
+        crate::vk::set_gpu_copies(true);
+        k.log_line("[quirks] Civilization VII: buffer copies on the GPU (SWRC_NO_GPU_COPIES=1: off)".to_string());
+        // Its shaders write storage buffers of 1 MB. Where guest memory is
+        // copied to the GPU (AMD on Linux: a Steam Deck), each use made a
+        // copy and lost what was written: 8 GB of copies in the first menu,
+        // and the graphics driver hung.
+        crate::vk::set_import_written(true);
+        k.log_line("[quirks] Civilization VII: pools the GPU writes imported where memory is copied".to_string());
+    }
+    if matches!(k.program_id, SCARLET | VIOLET | ARCEUS) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
         // They skin characters on the GPU with transform feedback: a
         // vertex-only draw under rasterizer discard captures the skinned
         // vertices into buffers the character draws then read. Captures are
         // emulated: the vertex shader stores its outputs (vk/shader.rs).
         // SWRC_SV_NO_FEEDBACK=1: not captured.
         crate::vk::shader::set_feedback(true);
-        k.log_line("[quirks] Pokémon Scarlet/Violet: transform feedback captured (SWRC_SV_NO_FEEDBACK=1: off)".to_string());
+        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus: transform feedback captured (SWRC_SV_NO_FEEDBACK=1: off)".to_string());
     }
-    if matches!(k.program_id, SCARLET | VIOLET) {
+    if matches!(k.program_id, SCARLET | VIOLET | ARCEUS) {
         // Their characters (the player, Mom) were invisible on the Deck:
         // where guest memory is copied (AMD on Linux), the storage buffers
         // the GPU writes for them were copies and the writes were lost.
         crate::vk::set_import_written(true);
-        k.log_line("[quirks] Pokémon Scarlet/Violet: pools the GPU writes imported where memory is copied".to_string());
+        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus: pools the GPU writes imported where memory is copied".to_string());
     }
-    if matches!(k.program_id, SCARLET | VIOLET) {
+    if matches!(k.program_id, SCARLET | VIOLET | ARCEUS) {
         // Their colour grading table (32x32x32, a 3D texture bound whole)
         // is one 32-instance draw whose vertex shader picks the slice with
         // gl_Layer. Rendered as one layer, the table stayed empty and the
         // tone-mapped world black (the HDR scene before it was right).
         crate::vk::set_layered_targets(true);
-        k.log_line("[quirks] Pokémon Scarlet/Violet: layered render targets (SWRC_NO_LAYERED=1: off)".to_string());
+        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus: layered render targets (SWRC_NO_LAYERED=1: off)".to_string());
         // Their deferred lighting discards the pixels whose stencil has bit
         // 6 set, read through a stencil view of the depth buffer. Read as
         // depth, the bit came from the depth's mantissa: moiré stripes over
@@ -215,8 +297,8 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // Their screen-space reflections clear an R32 image and fill it with
         // imageAtomicMax from a pixel shader before resolving.
         crate::vk::set_storage_images(true);
-        k.log_line("[quirks] Pokémon Scarlet/Violet: storage images (SWRC_NO_STORAGE_IMAGES=1: off)".to_string());
-        k.log_line("[quirks] Pokémon Scarlet/Violet: stencil texture views (SWRC_NO_STENCIL_VIEWS=1: off)".to_string());
+        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus: storage images (SWRC_NO_STORAGE_IMAGES=1: off)".to_string());
+        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus: stencil texture views (SWRC_NO_STENCIL_VIEWS=1: off)".to_string());
     }
     if k.program_id == LINKS_AWAKENING {
         // Some of its models are written by compute shaders into storage
@@ -226,6 +308,69 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // there, as for Smash (vk/mod.rs).
         crate::vk::set_import_written(true);
         k.log_line("[quirks] Link's Awakening: pools the GPU writes imported where memory is copied".to_string());
+    }
+    if matches!(k.program_id, ODYSSEY | BREATH_OF_THE_WILD) {
+        // Docked they draw 900 rows at most (SWRC_SIZESTATS) and stretch
+        // them to 1080.
+        crate::graphics::set_scene_height(900);
+    }
+    if k.program_id == BREATH_OF_THE_WILD {
+        // Around Link the game draws the ground's heights (256x256), its
+        // materials and grass (128x128, 64x64) and the water's heights
+        // (64x64) into linear images that the CPU reads. Without them every
+        // height is 0: his feet follow the drawn ground, so he sinks in to
+        // the knees where he stands.
+        crate::nvn::set_linear_read_back(256 * 256);
+        // A saved game's picture is drawn as sRGB and copied out as plain
+        // RGBA8: it was black in the list of saves.
+        crate::vk::set_format_aliases(true);
+        // Its compute shaders write guest memory later draws read, and its
+        // terrain reads the G-buffer target it draws to. First settings,
+        // from Savage Wind Recomp's notes (github.com/Revivedx/
+        // SavageWindRecomp, MIT); each to be confirmed here.
+        crate::vk::set_import_written(true);
+        crate::vk::set_storage_images(true);
+        crate::vk::set_self_reads(true);
+        k.log_line("[quirks] Breath of the Wild: storage images, written pools imported, draws read copies of their own targets".to_string());
+        // Its light passes pick their pixels by material: EQUAL against the
+        // material number in a 16-bit depth target. As LEQUAL (what other
+        // games get) a later material painted black over the light.
+        crate::nvn::exact_depth_equal();
+        // Tables and terrain tiles drawn once.
+        crate::vk::pipeline::set_draws_wait(true);
+        // Each frame it takes the longer of its CPU time and its GPU time
+        // (main + 0xc4f73c: two counters' times), and after three frames in a
+        // row over 1.9 refreshes (31.7 ms) goes from a present interval of 2
+        // to 3, 20 frames a second (main + 0xc4f430). The queue thread's
+        // clock gave it our recording time for the GPU's.
+        crate::vk::counters::set(true);
+        k.log_line("[quirks] Breath of the Wild: counters are the GPU's (SWRC_NO_GPU_COUNTERS=1: off)".to_string());
+        // Some 400 uniform buffer updates a frame between passes: recorded
+        // after the pass before them, in its command buffer (vk/record.rs).
+        crate::vk::record::set_tails(true);
+        k.log_line("[quirks] Breath of the Wild: buffer updates recorded after their pass (SWRC_PASS_TAILS=0: off)".to_string());
+        // Six submissions a frame, and the recording thread has the last
+        // pass to end before each: it submits (as on Linux), the queue
+        // thread goes on with the next frame.
+        crate::vk::record::set_submits_here(true);
+        k.log_line("[quirks] Breath of the Wild: the recording thread submits (SWRC_QUEUE_SUBMITS=1: off)".to_string());
+        // Its heaps without locks are shared by the threads of one core.
+        if crate::sched::enable() {
+            k.log_line("[quirks] Breath of the Wild: emulated core scheduling (SWRC_NO_CORES=1: off)".to_string());
+        }
+    }
+    if (k.program_id == ARCEUS && !crate::env_flag!("SWRC_NO_CAPTURE_RUNS")) || crate::env_flag!("SWRC_CAPTURE_RUNS") {
+        // Jubilife Village skins its people in some 200 captures a frame;
+        // a barrier after each cost more GPU time than drawing the village.
+        crate::nvn::set_capture_runs(true);
+        k.log_line("[quirks] captures in a row share a barrier (on for Legends: Arceus; SWRC_NO_CAPTURE_RUNS=1: off)".to_string());
+    }
+    if k.program_id == ARCEUS && !crate::env_flag!("SWRC_NO_SCREEN_PICTURES") {
+        // Its menu keeps one blurred copy of the scene, drawn as it opens
+        // (1920x1080). The first menu ever opened was black behind: that
+        // draw was skipped while its shader was being made.
+        crate::vk::pipeline::set_screen_pictures(true);
+        k.log_line("[quirks] Pokémon Legends: Arceus: draws into new screen-sized pictures wait for their shaders (SWRC_NO_SCREEN_PICTURES=1: off)".to_string());
     }
     if k.program_id == WORLD_3D {
         // Bowser's Fury draws its colour grading table (8x8x8) once, as its
@@ -257,6 +402,11 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // through a stencil view of the depth buffer.
         crate::vk::set_stencil_views(true);
         k.log_line("[quirks] Echoes of Wisdom: stencil texture views (SWRC_NO_STENCIL_VIEWS=1: off)".to_string());
+        // Compute shaders pick the trees (and more) in view and count them in
+        // the draws' arguments: read when the draws were recorded, before
+        // those shaders ran, the counts were often 0 and the trees missing.
+        crate::vk::set_gpu_indirect(true);
+        k.log_line("[quirks] Echoes of Wisdom: indirect draws counted on the GPU (SWRC_NO_GPU_INDIRECT=1: off)".to_string());
         // Compute shaders also write buffers later draws read (the engine is
         // Link's Awakening's): imported where memory is copied (AMD on Linux).
         crate::vk::set_import_written(true);
@@ -345,7 +495,7 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // SWRC_SMO_DECK_FULL=1: the settings as they are.
         crate::graphics::force_docked();
         crate::graphics::set_game_scale(0.75);
-        k.log_line("[quirks] Super Mario Odyssey on a Steam Deck: docked, 0.75x the chosen resolution, for 60 fps (SWRC_SMO_DECK_FULL=1: off)".to_string());
+        k.log_line("[quirks] Super Mario Odyssey on a Steam Deck: docked, drawn at 675p, for 60 fps (SWRC_SMO_DECK_FULL=1: off)".to_string());
     }
     if k.program_id == ODYSSEY && crate::sched::enable() {
         // It leans on a core running one thread at a time: a helper thread
@@ -356,6 +506,12 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // pointer in that update (guest 0x858b530 in the update's build);
         // with emulated cores 14 loads in a row ran clean.
         k.log_line("[quirks] Super Mario Odyssey: emulated core scheduling (SWRC_NO_CORES=1: off)".to_string());
+    }
+    if k.program_id == UNICORN_OVERLORD {
+        // It offers to load the demo's save when it can open one: given an
+        // empty one, every start without a save stopped at that question.
+        crate::services::fs::set_foreign_saves_must_exist(true);
+        k.log_line("[quirks] Unicorn Overlord: the demo's save is only found if there is one".to_string());
     }
     if k.program_id == LINKS_AWAKENING && crate::sched::enable() {
         // Its job workers (0x93c62b0) reset a job (vtable slot 0x10) while

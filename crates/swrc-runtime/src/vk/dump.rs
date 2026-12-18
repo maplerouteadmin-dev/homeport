@@ -152,6 +152,8 @@ fn dxgi(f: ash::vk::Format) -> Option<u32> {
         F::BC4_SNORM_BLOCK => 81,
         F::BC5_UNORM_BLOCK => 83,
         F::BC5_SNORM_BLOCK => 84,
+        F::BC6H_UFLOAT_BLOCK => 95,
+        F::BC6H_SFLOAT_BLOCK => 96,
         F::BC7_UNORM_BLOCK => 98,
         F::BC7_SRGB_BLOCK => 99,
         F::R8G8B8A8_UNORM => 28,

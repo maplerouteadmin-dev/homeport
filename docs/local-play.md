@@ -43,6 +43,22 @@ settings file (`input.toml` in `%APPDATA%\swrc` on Windows,
 `peers` (or `--ldn-peer`) is for networks that carry no broadcasts, such
 as some VPNs (Tailscale): searches also go to those addresses directly.
 
+## Civilization VII
+
+Choose **Multiplayer > Wireless**. No 2K account is needed.
+
+- Everyone needs their own copy with the same update and DLC.
+- Play on the same network, or on a VPN such as Tailscale that every player
+  is on. On Windows, allow Homeport on private networks in the firewall.
+- A player who drops can rejoin from the game list and gets their own seat
+  back. If joining fails with "Host connection lost", try again.
+- For long games, use a turn timer.
+
+Tested in December 2026 with copies on one PC: two and three players, a game
+to turn 40, a player dropping and rejoining, and a simulated VPN link (30-60
+ms delay, 1-2% loss). Not tested yet: two real machines, Wi-Fi, a real VPN,
+and the later ages.
+
 ## Privacy and safety
 
 Only private (192.168.x.x, 10.x.x.x, 172.16-31.x.x), link-local, CGNAT
@@ -65,6 +81,12 @@ Animal Crossing does not list an island its player already lives on. With
 `SWRC_LDN_IP` on 127.x and no peers named, a search asks 127.0.0.1-8. Log
 lines starting `ldn:` (searches, joins, state changes) and `vsock:` (the
 game's first packets each way) show what happens.
+
+Over a VPN or a bad network, on one PC: `tools/link_sim.py` passes every
+packet between the copies late, or drops it (its first lines say how to
+start the copies). Each copy then has a 100.100.0.x address of its own, as
+on Tailscale; `SWRC_ADDR_ALIAS` maps it to a loopback address, and local
+play uses the same table for its own ports.
 
 ## Known
 

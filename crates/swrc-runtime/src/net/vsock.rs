@@ -810,7 +810,7 @@ fn aliases() -> &'static [(Ipv4Addr, Ipv4Addr)] {
 }
 
 /// The real address behind a game address.
-fn alias_real(ip: Ipv4Addr) -> Ipv4Addr {
+pub fn alias_real(ip: Ipv4Addr) -> Ipv4Addr {
     aliases().iter().find(|(g, _)| *g == ip).map_or(ip, |(_, r)| *r)
 }
 

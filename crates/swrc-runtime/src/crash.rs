@@ -623,7 +623,7 @@ fn guest_objects(mem_base: usize) {
 
 /// The current guest Cpu's x0-x30 and sp, as last written to it (recompiled
 /// code may hold newer values in host registers).
-fn guest_registers() -> String {
+pub fn guest_registers() -> String {
     let cpu = CURRENT.with(|c| c.get()) as *const crate::cpu::Cpu;
     if cpu.is_null() {
         return "no current Cpu".into();
@@ -774,6 +774,10 @@ mod linux {
     }
 
     extern "C" fn handler(sig: libc::c_int, si: *mut libc::siginfo_t, uc: *mut libc::c_void) {
+        // A write into memory being moved to the GPU's: again, after that.
+        if sig == libc::SIGSEGV && crate::memory::moved::waited(unsafe { (*si).si_addr() } as usize) {
+            return;
+        }
         // The process is ending: the report is worth the allocation.
         if let Some(info) = INFO.get() {
             #[cfg(target_arch = "x86_64")]

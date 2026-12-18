@@ -5,9 +5,11 @@ the update feed that tells installed copies about it.
 
 ## 1. Version and notes
 
-1. Bump `version` in every `crates/*/Cargo.toml` (they move together), or
-   at least `crates/swrc-gui/Cargo.toml`: the self-updater compares that
-   one, and `swrc run` prints it at the top of every log.
+1. Bump `version` in every `crates/*/Cargo.toml` (they move together): the
+   self-updater compares `swrc-gui`'s, `swrc run` prints `swrc-cli`'s at
+   the top of every log, and the copy of `swrc` kept for games that need an
+   older one is named by it (two releases with one number would replace
+   each other there).
 2. Move the **Unreleased** notes in `CHANGELOG.md` under the new version
    with today's date. Write for players: what they'll notice.
 3. Commit, then tag: `git tag -a v0.2.0 -m "Homeport 0.2.0"` and
@@ -18,11 +20,15 @@ the update feed that tells installed copies about it.
 The feed's address is baked into the build, so decide where the files will
 live first (below) and pass it:
 
-- Windows: `powershell -File tools\package.ps1 -Feed https://<host>/homeport-feed.json -Report https://github.com/<owner>/<repo>/issues/new/choose`
+- Windows: `powershell -File tools\package.ps1 -Feed https://<host>/homeport-feed.json -Report https://github.com/<owner>/<repo>/issues/new/choose -Discord https://discord.gg/<invite>`
   → `dist\homeport-<version>-windows.zip`
 - Linux (on the Steam Deck's container or any Linux box with the tools from
-  docs/steam-deck.md): `HOMEPORT_UPDATE_FEED=https://<host>/homeport-feed.json HOMEPORT_REPORT_URL=https://github.com/<owner>/<repo>/issues/new/choose sh tools/build_linux.sh`
+  docs/steam-deck.md): `HOMEPORT_UPDATE_FEED=https://<host>/homeport-feed.json HOMEPORT_REPORT_URL=https://github.com/<owner>/<repo>/issues/new/choose HOMEPORT_DISCORD_URL=https://discord.gg/<invite> sh tools/build_linux.sh`
   → `dist/homeport-linux.tar.gz`
+
+`-Discord` / `HOMEPORT_DISCORD_URL` is the Discord server's invite, the whole
+address starting with `https://`. Use one that never expires: it stays in
+every copy of that release. Without it Homeport doesn't mention Discord.
 
 Then play through the checkpoints for every game in the compatibility
 table on both builds (the game's profile lists them) before publishing.
@@ -44,10 +50,30 @@ them; use a public **releases** repository (GitHub Releases on it work:
 3. Upload `homeport-feed.json` to the fixed address the builds were given.
    Installed copies see the new version at their next start.
 
+## When a release breaks a game
+
+Players can keep that game on the version that worked (More > Homeport
+version); `crates/swrc-gui/src/runtimes.rs` has the rules. What that asks of
+a release:
+
+- The kept `swrc` runs with the **newest** `swrc_xlate` (80 MB: not kept) and
+  the same shader cache, settings and profiles. New fields in the
+  translator's jobs, `input.toml` and `profiles.json` have to be ones an
+  older `swrc` can do without.
+- New `swrc run` options are left out for versions whose `--help` doesn't
+  list them, so an option must not be needed for the right save or game.
+- Raising `SWRC_ABI_VERSION`, or changing the size of `SwrcCpu` or
+  `SwrcHost`, means games prepared from then on can't start with older
+  versions (and games prepared before need preparing again); Homeport then
+  offers the newest.
+
 ## Checklist
 
 - [ ] CI green on the tag
 - [ ] version bumped, CHANGELOG moved, tag pushed
-- [ ] Windows zip and Linux tarball built with the feed address
+- [ ] `git grep DISCORD_INVITE README.md CHANGELOG.md .github` finds nothing (the
+  placeholder for the Discord invite, until it is filled in)
+- [ ] Windows zip and Linux tarball built with the feed, report and Discord
+  addresses
 - [ ] checkpoints played on both platforms
 - [ ] files and feed uploaded; a fresh install updates itself to it

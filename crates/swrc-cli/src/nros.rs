@@ -137,13 +137,36 @@ fn extract(args: &Nros) -> Result<()> {
     Ok(())
 }
 
-/// A game without a data.arc: Mario Golf: Super Rush has its NRO packed in
-/// `main`. Nothing to do for a game that registers no NROs.
+/// A game without a data.arc: Civilization VII has its NRO as a file of its
+/// RomFS, Mario Golf: Super Rush packed in `main`. Nothing to do for a game that registers no NROs.
 fn run_packed(args: &Nros) -> Result<()> {
     let nrrs = read_romfs_nrrs(&args.romfs)?;
     let registered = registered_hashes(&nrrs)?;
     if registered.is_empty() {
         println!("No data.arc or .nrr files in {}: no NROs to extract.", args.romfs.display());
+        return Ok(());
+    }
+    let loose = registered_files(read_romfs_files(&args.romfs, "nro")?, &registered);
+    if !loose.is_empty() {
+        write_nrrs(&args.out, &nrrs)?;
+        let mut metadata = Vec::new();
+        for (name, data) in &loose {
+            let destination = args.out.join(format!("{name}.nro"));
+            fs::write(&destination, data).with_context(|| format!("writing {}", destination.display()))?;
+            metadata.push(NroMetadata {
+                name: name.clone(),
+                path: None,
+                hash40: None,
+                sha256: hex::encode(Sha256::digest(data)),
+                size: data.len() as u64,
+                build_id: hex::encode(&data[0x40..0x60]),
+            });
+        }
+        write_metadata(&args.out, &metadata)?;
+        println!("Extracted {} NROs to {}.", loose.len(), args.out.display());
+        if registered.len() > loose.len() {
+            println!("{} other registered NROs were not found.", registered.len() - loose.len());
+        }
         return Ok(());
     }
     let exefs = match &args.exefs {
@@ -188,6 +211,29 @@ fn run_packed(args: &Nros) -> Result<()> {
     Ok(())
 }
 
+/// The NROs among `files` whose hash an NRR registers, each once, as (name
+/// without extension, contents), by name.
+fn registered_files(files: Vec<NrrFile>, registered: &HashSet<[u8; 32]>) -> Vec<(String, Vec<u8>)> {
+    let mut seen = HashSet::new();
+    let mut out: Vec<(String, Vec<u8>)> = files
+        .into_iter()
+        .filter(|f| f.data.len() >= 0x60 && f.data[0x10..0x14] == *b"NRO0")
+        .filter(|f| {
+            let digest: [u8; 32] = Sha256::digest(&f.data).into();
+            registered.contains(&digest) && seen.insert(digest)
+        })
+        .map(|f| (Path::new(&f.name).file_stem().unwrap_or_default().to_string_lossy().into_owned(), f.data))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    // Two of one name in different folders: told apart by their module ID.
+    for i in 1..out.len() {
+        if out[..i].iter().any(|o| o.0.eq_ignore_ascii_case(&out[i].0)) {
+            out[i].0 = format!("{}-{}", out[i].0, hex::encode(&out[i].1[0x40..0x48]));
+        }
+    }
+    out
+}
+
 fn registered_hashes(nrrs: &[NrrFile]) -> Result<HashSet<[u8; 32]>> {
     let mut registered = HashSet::new();
     for nrr in nrrs {
@@ -215,10 +261,15 @@ fn write_metadata(out: &Path, metadata: &[NroMetadata]) -> Result<()> {
 
 /// The .nrr files of a RomFS folder or image.
 fn read_romfs_nrrs(romfs: &Path) -> Result<Vec<NrrFile>> {
+    read_romfs_files(romfs, "nrr")
+}
+
+/// The files with an extension in a RomFS folder or image.
+fn read_romfs_files(romfs: &Path, ext: &str) -> Result<Vec<NrrFile>> {
     if romfs.is_file() {
         let mut image = fs::File::open(romfs).with_context(|| format!("opening {}", romfs.display()))?;
         let files = RomFs::parse(&mut image)
-            .and_then(|r| r.read_with_ext(&mut image, "nrr"))
+            .and_then(|r| r.read_with_ext(&mut image, ext))
             .with_context(|| format!("reading {}", romfs.display()))?;
         return Ok(files
             .into_iter()
@@ -226,7 +277,7 @@ fn read_romfs_nrrs(romfs: &Path) -> Result<Vec<NrrFile>> {
             .collect());
     }
     let mut paths = Vec::new();
-    collect_nrr_paths(romfs, &mut paths)?;
+    collect_paths(romfs, ext, &mut paths)?;
     paths.sort();
     paths
         .into_iter()
@@ -234,7 +285,7 @@ fn read_romfs_nrrs(romfs: &Path) -> Result<Vec<NrrFile>> {
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .context("NRR filename is not valid UTF-8")?
+                .context("a filename is not valid UTF-8")?
                 .to_owned();
             let data = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
             Ok(NrrFile { name, data })
@@ -242,21 +293,40 @@ fn read_romfs_nrrs(romfs: &Path) -> Result<Vec<NrrFile>> {
         .collect()
 }
 
-fn collect_nrr_paths(directory: &Path, output: &mut Vec<PathBuf>) -> Result<()> {
+fn collect_paths(directory: &Path, ext: &str, output: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(directory).with_context(|| format!("reading {}", directory.display()))? {
         let entry = entry?;
         let file_type = entry.file_type()?;
         let path = entry.path();
         if file_type.is_dir() {
-            collect_nrr_paths(&path, output)?;
+            collect_paths(&path, ext, output)?;
         } else if file_type.is_file()
             && path
                 .extension()
                 .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("nrr"))
+                .is_some_and(|extension| extension.eq_ignore_ascii_case(ext))
         {
             output.push(path);
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_registered_nros_once() {
+        let nro = |fill: u8| {
+            let mut d = vec![fill; 0x80];
+            d[0x10..0x14].copy_from_slice(b"NRO0");
+            d
+        };
+        let file = |name: &str, data: Vec<u8>| NrrFile { name: name.into(), data };
+        let registered = HashSet::from([Sha256::digest(nro(1)).into(), Sha256::digest(nro(2)).into()]);
+        let files = vec![file("b.nro", nro(2)), file("a.N.nro", nro(1)), file("copy.nro", nro(1)), file("other.nro", nro(3)), file("short.nro", vec![0; 4])];
+        let names: Vec<String> = registered_files(files, &registered).into_iter().map(|f| f.0).collect();
+        assert_eq!(names, ["a.N", "b"]);
+    }
 }

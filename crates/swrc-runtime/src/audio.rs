@@ -47,6 +47,18 @@ pub struct AudioOut {
     prime_waits: AtomicU64,
 }
 
+/// SWRC_SOUND_DUMP=<file>: everything the title sends to the speakers, as raw
+/// 48 kHz stereo 16-bit samples (checking its sound without listening).
+fn dump(samples: &[i16]) {
+    use std::io::Write;
+    static FILE: std::sync::LazyLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::LazyLock::new(|| crate::envs::var("SWRC_SOUND_DUMP").and_then(|p| std::fs::File::create(p).ok()).map(std::sync::Mutex::new));
+    if let Some(f) = &*FILE {
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let _ = f.lock().unwrap().write_all(&bytes);
+    }
+}
+
 impl AudioOut {
     /// Creates the output and starts its consumer thread.
     pub fn open(sink: Sink) -> Arc<AudioOut> {
@@ -73,6 +85,7 @@ impl AudioOut {
     }
 
     pub fn append(&self, tag: u64, samples: Vec<i16>) {
+        dump(&samples);
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(Pending { tag, samples, pos: 0 });
     }
     pub fn take_released(&self, max: usize) -> Vec<u64> {

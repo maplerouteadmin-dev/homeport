@@ -22,6 +22,89 @@ pub fn game_saved() {
     SAVES.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Save data written to since its last commit (their folders), and whether
+/// the game is being stopped. On a console writes only count once committed;
+/// here they go straight to the files, so a game must not be stopped between
+/// a write and its commit.
+struct Pending {
+    roots: Vec<PathBuf>,
+    stopping: bool,
+}
+static PENDING: Mutex<Pending> = Mutex::new(Pending { roots: Vec::new(), stopping: false });
+
+fn pending() -> std::sync::MutexGuard<'static, Pending> {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Runs a change to the save data in `root`; None (nothing done) once the
+/// game is being stopped.
+pub fn write<T>(root: &std::path::Path, f: impl FnOnce() -> T) -> Option<T> {
+    let mut p = pending();
+    if p.stopping {
+        return None;
+    }
+    if !p.roots.iter().any(|r| r == root) {
+        if crate::env_flag!("SWRC_SAVELOG") {
+            eprintln!("[save] writing {}", root.display());
+        }
+        p.roots.push(root.to_path_buf());
+    }
+    let r = f();
+    drop(p);
+    // Testing: saves that take long.
+    static SLOW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let slow = *SLOW.get_or_init(|| std::env::var("SWRC_SLOW_SAVE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if slow > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(slow));
+    }
+    Some(r)
+}
+
+/// The save data in `root` (None: all of it) was committed.
+pub fn committed(root: Option<&std::path::Path>) {
+    let mut p = pending();
+    p.roots.retain(|r| root.is_some_and(|x| x != r));
+    if crate::env_flag!("SWRC_SAVELOG") {
+        eprintln!("[save] committed ({} still open)", p.roots.len());
+    }
+}
+
+/// Before the game is stopped: waits for a save in progress to be committed
+/// (at most `limit`; a game may write without ever committing), then lets
+/// no more writes through.
+pub fn finish(limit: std::time::Duration) {
+    let end = std::time::Instant::now() + limit;
+    let mut waited = false;
+    loop {
+        let late = std::time::Instant::now() >= end;
+        // Held while a write is under way: on a drive that no longer
+        // answers, for good.
+        let mut p = match PENDING.try_lock() {
+            Ok(p) => p,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if late => {
+                eprintln!("swrc: the save wasn't written in time");
+                return;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                waited = true;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+        };
+        if p.roots.is_empty() || late {
+            p.stopping = true;
+            if waited {
+                eprintln!("swrc: {}", if p.roots.is_empty() { "the save was finished first" } else { "the save wasn't committed in time" });
+            }
+            return;
+        }
+        drop(p);
+        waited = true;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 pub fn saves() -> u64 {
     SAVES.load(Ordering::Relaxed)
 }

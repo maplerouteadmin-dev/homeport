@@ -1,0 +1,24 @@
+# Sid Meier's Civilization VII 1.5.1.1: recompile settings, used by
+# `swrc recomp` for this title id.
+
+# 176,000 C++ landing pads, and many small functions ending in a call that
+# never returns, one after another: as written they came to 3.2 GB of C
+# (40 million instructions translated for the 16 million there are).
+end_at_starts = true
+inline_switch_bases = true
+# V8's scanner: the switch on the first character took another table.
+compact_switches = true
+split_pads = [[0x8005000, 0xbca2000]]
+# V8 goes back into its interpreter (InterpreterEnterAtBytecode: a script
+# caught an exception) by a jump to where InterpreterEntryTrampoline's call of
+# a bytecode handler returns.
+functions = [0xb5a9a98]
+
+# Its interface is web pages (Coherent Gameface) and JavaScript, run by V8
+# without its JIT: the bytecode handlers and the JavaScript library are
+# V8's embedded builtins.
+[v8]
+code = 0xb59d020
+code_size = 0x150da0
+table = 0xcb7a510
+builtins = 1643

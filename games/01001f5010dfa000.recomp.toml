@@ -1,0 +1,21 @@
+# Pokémon Legends: Arceus 1.1.1 (main build ID AEE8F150...): recompile
+# settings, used by `swrc recomp` for this title id.
+
+# Runs of small functions that each end in a call of abort(): lifted through
+# the call, every one held a copy of all that follow it.
+end_at_starts = true
+
+# Switches whose table address is set above a loop, with another use of the
+# register in between (0x8cbd754: the opening stopped there).
+follow_paths = true
+
+# Two switches of subsdk1 whose table base is loaded far from the jump.
+# The inner one's 91 entries (0xd133bc4) name two targets:
+[[jump_tables]]
+branch = 0xcbd2ee8
+targets = [0xcbce578, 0xcbd2eec]
+
+# 9 byte entries at 0xd1465fc:
+[[jump_tables]]
+branch = 0xcdd42a4
+targets = [0xcdd42a8, 0xcdd42d0, 0xcdd4338]

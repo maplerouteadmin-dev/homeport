@@ -1,0 +1,27 @@
+# Metroid Dread 2.1.0 derives its video decoder from the SDK's
+# movie::Decoder. Its class installs another vtable, so calls would otherwise
+# return to the SDK's NVDEC implementation after the host constructor takes
+# over the object, leaving the opening movie black forever.
+hle_try = [
+    "_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi",
+    "_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi",
+    "_ZN5movie7DecoderD1Ev",
+    "_ZN5movie7DecoderD2Ev",
+    "_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE",
+    "_ZN5movie7Decoder20RegisterClientEventsEPNS_13DecoderEventsE",
+    "_ZN5movie7Decoder15GetOutputFormatEPNS_9MediaDataE",
+    "_ZN5movie7Decoder5StartEv",
+    "_ZN5movie7Decoder4StopEv",
+    "_ZN5movie7Decoder5ResetEv",
+    "_ZN5movie7Decoder5FlushEv",
+    "_ZN5movie7Decoder23AcquireInputBufferIndexEPiS1_",
+    "_ZN5movie7Decoder14GetInputBufferEiPNS_6BufferE",
+    "_ZN5movie7Decoder24SendInputBufferForDecodeEiiilj",
+    "_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_",
+    "_ZN5movie7Decoder15GetOutputBufferEiPNS_6BufferE",
+    "_ZN5movie7Decoder19GetOutputBufferSizeEPiS1_",
+    "_ZN5movie7Decoder24ReleaseOutputBufferIndexEi",
+    "_ZN5movie7Decoder12GetLastErrorEv",
+    "_ZN5movie7Decoder15GetOutputBufferEiPNS_6BufferEPNS_9MediaDataE",
+    "_ZN5movie7Decoder21GetOutputBufferFormatEiPNS_9MediaDataE",
+]

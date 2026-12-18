@@ -24,7 +24,7 @@
 use super::draw::{DynCache, Dynamic};
 use ash::vk;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 /// Nanoseconds the recording thread spent recording.
 pub static RECORD_NS: AtomicU64 = AtomicU64::new(0);
@@ -78,6 +78,7 @@ pub struct RecDraw {
     pub first: u32,
     pub base_vertex: i32,
     pub base_instance: u32,
+    pub indirect: Option<(vk::Buffer, u64)>,
     pub dynamic: Dynamic,
     /// The scissor, already clamped to the targets.
     pub scissor: vk::Rect2D,
@@ -95,14 +96,59 @@ pub enum Cmd {
         views: (u32, u32),
         depth: vk::ImageView,
         stencil: vk::ImageView,
+        /// Bit n: colour target n is in the feedback loop layout.
+        loops: u32,
     },
+    /// What the pass has drawn so far is seen by the next draw's samples of
+    /// the pass's own targets (`loop_barrier`).
+    LoopBarrier,
     Draw(RecDraw),
     Clear(vk::ClearAttachment, vk::ClearRect),
     /// Begins or ends an occlusion query in the pass (Odyssey's occlusion
     /// tests; the pool is reset by the queue thread before the pass).
     Query(super::occlusion::QueryCmd),
-    /// Ends the pass and its command buffer.
+    /// A time stamp or sample query in the pass (counters.rs).
+    Counter(super::counters::CounterCmd),
+    /// Ends the pass. Its command buffer stays open for `Update` and
+    /// `Barrier` (see `tails`) until the next pass or submission.
     End,
+    /// After `End`: vkCmdUpdateBuffer of `data` (a range of the list's
+    /// bytes) at `offset` in `buffer`.
+    Update { buffer: vk::Buffer, offset: u64, data: (u32, u32) },
+    /// After `End`: a full memory barrier (`full_barrier`).
+    Barrier,
+}
+
+/// Whether a pass's command buffer also takes the buffer updates and
+/// barriers recorded right after it (`Cmd::Update`, `Cmd::Barrier`), instead
+/// of the queue thread opening a command buffer of its own for them: Breath
+/// of the Wild updates uniform buffers between some 400 passes a frame, and
+/// beginning those command buffers was a sixth of its queue thread. The same
+/// commands in the same order, in fewer command buffers. On for titles that
+/// ask (quirks.rs); SWRC_PASS_TAILS=1/0: on/off for any.
+static TAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_tails(on: bool) {
+    TAILS.store(on, Ordering::Relaxed);
+}
+
+pub fn tails() -> bool {
+    static FORCED: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| match crate::envs::var("SWRC_PASS_TAILS") {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    (*FORCED).unwrap_or_else(|| TAILS.load(Ordering::Relaxed))
+}
+
+/// A barrier between everything before it and everything after.
+pub fn full_barrier(d: &ash::Device, cb: vk::CommandBuffer) {
+    let b = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+    unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
 }
 
 /// (stream, buffer, offset, size, stride)
@@ -117,6 +163,8 @@ pub struct Batch {
     pub spans: Vec<Span>,
     pub vbs: Vec<Vb>,
     pub views: Vec<vk::ImageView>,
+    /// `Cmd::Update`'s data.
+    pub bytes: Vec<u8>,
     draws: usize,
 }
 
@@ -128,6 +176,7 @@ impl Batch {
         self.spans.clear();
         self.vbs.clear();
         self.views.clear();
+        self.bytes.clear();
         self.draws = 0;
     }
 }
@@ -135,8 +184,60 @@ impl Batch {
 // Handles and numbers only (the union in ClearAttachment is plain data).
 unsafe impl Send for Batch {}
 
+/// A submission for this thread to make: the queue thread's command
+/// buffers, with None where one of the passes recorded here goes.
+pub struct Submission {
+    pub segs: Vec<Option<vk::CommandBuffer>>,
+    pub queue: vk::Queue,
+    pub fence: vk::Fence,
+    /// The timeline, its value for this submission, and the tag its
+    /// completion reports.
+    pub timeline: Option<(Arc<super::backend::Timeline>, u64, u64)>,
+}
+
+/// Whether submissions are made by the recording thread. The kernel's share
+/// of one is about half a millisecond on a Steam Deck, and Breath of the Wild
+/// makes six a frame. SWRC_QUEUE_SUBMITS=1: by the queue thread, as elsewhere.
+/// Elsewhere only for titles that ask (`set_submits_here`).
+pub fn submits_here() -> bool {
+    (cfg!(target_os = "linux") || SUBMITS_HERE.load(Ordering::Relaxed)) && !crate::env_flag!("SWRC_QUEUE_SUBMITS")
+}
+
+static SUBMITS_HERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Submissions by the recording thread on every system (set before the
+/// first submission).
+pub fn set_submits_here(on: bool) {
+    SUBMITS_HERE.store(on, Ordering::Relaxed);
+}
+
+/// Submits `cbs`; the completion thread hears of it once it is made.
+pub fn submit(
+    d: &ash::Device,
+    cbs: &[vk::CommandBuffer],
+    queue: vk::Queue,
+    fence: vk::Fence,
+    timeline: Option<(&super::backend::Timeline, u64, u64)>,
+) {
+    let failed = |e| super::fault::lost("vkQueueSubmit", e);
+    match timeline {
+        Some((t, value, tag)) => {
+            let (values, sems) = ([value], [t.semaphore]);
+            let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+            let info = vk::SubmitInfo::default().command_buffers(cbs).signal_semaphores(&sems).push_next(&mut ts);
+            unsafe { d.queue_submit(queue, &[info], fence) }.unwrap_or_else(failed);
+            t.pending.lock().unwrap().push_back((value, tag));
+            t.cv.notify_all();
+        }
+        None => unsafe { d.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(cbs)], fence) }.unwrap_or_else(failed),
+    }
+}
+
 enum Msg {
     Batch(Box<Batch>),
+    Submit(Submission),
+    /// Replies once everything sent before it is done.
+    Wait(mpsc::SyncSender<()>),
     /// Replies with the command buffers recorded since the last one, in order.
     Sync(mpsc::SyncSender<Vec<vk::CommandBuffer>>),
     Quit,
@@ -148,6 +249,9 @@ pub struct Recorder {
     back: mpsc::Receiver<Box<Batch>>,
     /// The list being filled.
     pub batch: Box<Batch>,
+    /// Submissions sent, and made so far.
+    sent: u64,
+    made: Arc<AtomicU64>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -165,13 +269,16 @@ impl Recorder {
         .map_err(|e| format!("vkCreateCommandPool: {e}"))?;
         let (tx, rx) = mpsc::channel::<Msg>();
         let (back_tx, back) = mpsc::channel::<Box<Batch>>();
+        let made = Arc::new(AtomicU64::new(0));
         let mut w = Worker {
+            made: made.clone(),
             d,
             push: dev.push.clone(),
             pool,
             cbs: (0..slots).map(|_| Vec::new()).collect(),
             used: 0,
             cur: None,
+            in_pass: false,
             done: Vec::new(),
             k: DynCache::default(),
             writes: Vec::new(),
@@ -187,6 +294,8 @@ impl Recorder {
             tx,
             back,
             batch: Default::default(),
+            sent: 0,
+            made,
             thread: Some(thread),
         })
     }
@@ -209,6 +318,30 @@ impl Recorder {
         let next = self.back.try_recv().unwrap_or_default();
         let full = std::mem::replace(&mut self.batch, next);
         let _ = self.tx.send(Msg::Batch(full));
+    }
+
+    /// Has the recording thread make a submission, after the passes sent so
+    /// far; its number, for `submitted`.
+    pub fn submit(&mut self, s: Submission) -> u64 {
+        self.flush();
+        self.sent += 1;
+        self.tx.send(Msg::Submit(s)).expect("the GPU recording thread stopped");
+        self.sent
+    }
+
+    /// Whether submission `n` has been made (its fence may be waited for,
+    /// and the device's queue is not in use for it).
+    pub fn submitted(&self, n: u64) -> bool {
+        self.made.load(Ordering::Acquire) >= n
+    }
+
+    /// Waits until every submission sent has been made.
+    pub fn wait_submitted(&self) {
+        if !self.submitted(self.sent) {
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.tx.send(Msg::Wait(tx)).expect("the GPU recording thread stopped");
+            rx.recv().expect("the GPU recording thread stopped");
+        }
     }
 
     /// Waits until everything sent is recorded; the passes' command buffers
@@ -237,6 +370,7 @@ impl Drop for Recorder {
 }
 
 struct Worker {
+    made: Arc<AtomicU64>,
     d: ash::Device,
     push: Option<ash::khr::push_descriptor::Device>,
     pool: vk::CommandPool,
@@ -247,6 +381,8 @@ struct Worker {
     /// How many of the current slot's are taken in this submission.
     used: usize,
     cur: Option<vk::CommandBuffer>,
+    /// `cur` is inside its pass (after `End`, only its tail is recorded).
+    in_pass: bool,
     done: Vec<vk::CommandBuffer>,
     k: DynCache,
     writes: Vec<vk::WriteDescriptorSet<'static>>,
@@ -297,28 +433,61 @@ impl Worker {
                     let _ = back.send(b);
                 }
                 Msg::Sync(reply) => {
-                    // A pass is always ended before a submission; one left
-                    // open would be a bug upstream, closed here so the
-                    // command buffer is valid.
-                    if self.cur.is_some() {
-                        self.end();
-                    }
-                    self.used = 0;
-                    let _ = reply.send(std::mem::take(&mut self.done));
+                    let _ = reply.send(self.passes());
+                }
+                Msg::Submit(s) => {
+                    let mut passes = self.passes().into_iter();
+                    let cbs: Vec<_> = s.segs.iter().filter_map(|seg| seg.or_else(|| passes.next())).collect();
+                    let timeline = s.timeline.as_ref().map(|(t, value, tag)| (&**t, *value, *tag));
+                    submit(&self.d, &cbs, s.queue, s.fence, timeline);
+                    self.made.fetch_add(1, Ordering::Release);
+                }
+                Msg::Wait(reply) => {
+                    let _ = reply.send(());
                 }
                 Msg::Quit => return,
             }
         }
     }
 
+    /// The command buffers of the passes recorded since the last call.
+    fn passes(&mut self) -> Vec<vk::CommandBuffer> {
+        // The last pass's command buffer (kept open for its tail, `tails`)
+        // is ended here; a pass left open would be a bug upstream, closed
+        // here so the command buffer is valid.
+        if self.cur.is_some() {
+            self.end();
+        }
+        self.used = 0;
+        std::mem::take(&mut self.done)
+    }
+
     fn end(&mut self) {
         if let Some(cb) = self.cur.take() {
             unsafe {
-                self.d.cmd_end_rendering(cb);
+                if std::mem::take(&mut self.in_pass) {
+                    self.d.cmd_end_rendering(cb);
+                }
                 self.d.end_command_buffer(cb).expect("vkEndCommandBuffer");
             }
             self.done.push(cb);
         }
+    }
+
+    /// The command buffer of the pass just ended, for its tail.
+    fn tail(&self) -> Option<vk::CommandBuffer> {
+        let cb = self.cur.filter(|_| !self.in_pass);
+        if cb.is_none() {
+            // (The queue thread only sends a tail after a pass's End.)
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("[vk] a pass tail without its pass: commands lost"));
+        }
+        cb
+    }
+
+    /// The open pass's command buffer.
+    fn pass(&self) -> Option<vk::CommandBuffer> {
+        self.cur.filter(|_| self.in_pass)
     }
 
     fn record(&mut self, b: &Batch, c: &Cmd) {
@@ -330,6 +499,7 @@ impl Worker {
                 views,
                 depth,
                 stencil,
+                loops,
             } => {
                 if self.cur.is_some() {
                     self.end();
@@ -354,9 +524,12 @@ impl Worker {
                 };
                 let colors: Vec<vk::RenderingAttachmentInfo> = b.views[views.0 as usize..views.1 as usize]
                     .iter()
-                    .map(|v| {
+                    .enumerate()
+                    .map(|(i, v)| {
                         if *v == vk::ImageView::null() {
                             vk::RenderingAttachmentInfo::default().image_view(vk::ImageView::null())
+                        } else if loops >> i & 1 != 0 {
+                            attachment(*v).image_layout(vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT)
                         } else {
                             attachment(*v)
                         }
@@ -388,20 +561,50 @@ impl Worker {
                 }
                 self.k = DynCache::default();
                 self.cur = Some(cb);
+                self.in_pass = true;
             }
-            Cmd::End => self.end(),
+            Cmd::End => {
+                if tails() {
+                    if let Some(cb) = self.pass() {
+                        unsafe { self.d.cmd_end_rendering(cb) };
+                        self.in_pass = false;
+                    }
+                } else {
+                    self.end();
+                }
+            }
+            Cmd::Update { buffer, offset, data } => {
+                if let Some(cb) = self.tail() {
+                    unsafe { self.d.cmd_update_buffer(cb, *buffer, *offset, &b.bytes[data.0 as usize..data.1 as usize]) };
+                }
+            }
+            Cmd::Barrier => {
+                if let Some(cb) = self.tail() {
+                    full_barrier(&self.d, cb);
+                }
+            }
+            Cmd::LoopBarrier => {
+                if let Some(cb) = self.pass() {
+                    super::draw::loop_barrier(&self.d, cb);
+                }
+            }
             Cmd::Query(q) => {
-                if let Some(cb) = self.cur {
+                if let Some(cb) = self.pass() {
+                    q.record(&self.d, cb);
+                }
+            }
+            Cmd::Counter(q) => {
+                if let Some(cb) = self.pass() {
                     q.record(&self.d, cb);
                 }
             }
             Cmd::Clear(att, rect) => {
-                if let Some(cb) = self.cur {
+                if let Some(cb) = self.pass() {
                     unsafe { self.d.cmd_clear_attachments(cb, &[*att], &[*rect]) };
                 }
             }
             Cmd::Draw(r) => {
-                let Some(cb) = self.cur else { return };
+                let Some(cb) = self.pass() else { return };
                 let buffers = &b.buffers[r.buffers.0 as usize..r.buffers.1 as usize];
                 let images = &b.images[r.images.0 as usize..r.images.1 as usize];
                 let spans = &b.spans[r.spans.0 as usize..r.spans.1 as usize];
@@ -440,6 +643,7 @@ impl Worker {
                     r.first,
                     r.base_vertex,
                     r.base_instance,
+                    r.indirect,
                 );
             }
         }

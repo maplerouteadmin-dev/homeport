@@ -12,7 +12,10 @@ pub mod draw;
 pub mod dump;
 pub mod fsr;
 pub mod fxaa;
+pub mod geometry;
 pub mod gpuprof;
+pub mod counters;
+mod fault;
 pub mod occlusion;
 pub mod pipeline;
 pub mod record;
@@ -21,6 +24,13 @@ pub mod target;
 
 use ash::vk;
 use std::ffi::{CStr, c_char};
+
+/// Whether the GPU reads copies of guest memory (AMD on Linux).
+static COPIES_GUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn copies_guest() -> bool {
+    COPIES_GUEST.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 static IMPORT_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -68,19 +78,73 @@ pub fn storage_images() -> bool {
     (STORAGE_IMAGES.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_STORAGE_IMAGES")) && !crate::env_flag!("SWRC_NO_STORAGE_IMAGES")
 }
 
+static VIEW_LEVELS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Textures and images bound through a view that starts at a later mip level
+/// or array layer, or ends early: views of the one texture (quirks.rs: Civilization VII).
+/// Off, the view's levels are taken for the whole texture's, from its first
+/// layer.
+pub fn set_view_levels(on: bool) {
+    VIEW_LEVELS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn view_levels() -> bool {
+    VIEW_LEVELS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static SRGB_STORAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// With storage images: sRGB RGBA8 ones can be written too, as plain RGBA8
+/// (made with a changeable format, which can cost colour compression). Per
+/// game (quirks.rs). Off, a dispatch writing one is skipped.
+pub fn set_srgb_storage(on: bool) {
+    SRGB_STORAGE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn srgb_storage() -> bool {
+    SRGB_STORAGE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static GPU_COPIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Buffer copies and clears in command buffers are done by the GPU, in
+/// order with the draws around them. Off, the CPU does them as the commands
+/// are recorded, which can be while the GPU still reads the target's old
+/// contents for an earlier frame. Per game (quirks.rs);
+/// SWRC_NO_GPU_COPIES=1 turns it off.
+pub fn set_gpu_copies(on: bool) {
+    GPU_COPIES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn gpu_copies() -> bool {
+    GPU_COPIES.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_GPU_COPIES")
+}
+
 static SELF_READS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Draws that sample a colour target they render into read a copy of it
-/// made just before the draw. Read in place, the result is undefined: the
-/// Steam Deck (a compressed target) shows garbage 4x4 and 8x8 tiles, NVIDIA
-/// the picture. Per game (quirks.rs); SWRC_SELF_READS=1 turns it on for any
-/// game, SWRC_NO_SELF_READS=1 off.
+/// made just before the draw, or the target itself in a feedback loop where
+/// the GPU has those (`Device::feedback_loop`). Read in place without either,
+/// the result is undefined: the Steam Deck (a compressed target) shows
+/// garbage 4x4 and 8x8 tiles, NVIDIA the picture. Per game (quirks.rs);
+/// SWRC_SELF_READS=1 turns it on for any game, SWRC_NO_SELF_READS=1 off.
 pub fn set_self_reads(on: bool) {
     SELF_READS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn self_reads() -> bool {
     (SELF_READS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_SELF_READS")) && !crate::env_flag!("SWRC_NO_SELF_READS")
+}
+
+/// Addresses of the targets draws have sampled while rendering into them.
+static LOOP_WANTED: std::sync::Mutex<std::collections::BTreeSet<u64>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn loop_wanted(addr: u64) -> bool {
+    LOOP_WANTED.lock().unwrap().contains(&addr)
+}
+
+fn want_loop(addr: u64) {
+    LOOP_WANTED.lock().unwrap().insert(addr);
 }
 
 static FORMAT_ALIASES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -97,6 +161,34 @@ pub fn set_format_aliases(on: bool) {
 
 pub fn format_aliases() -> bool {
     (FORMAT_ALIASES.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_FORMAT_ALIASES")) && !crate::env_flag!("SWRC_NO_FORMAT_ALIASES")
+}
+
+static GPU_INDIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Indirect draws take their instance count on the GPU, after the compute
+/// shader that counts what is in view, instead of from guest memory as it is
+/// when the draw is recorded (the count of an earlier frame, or none yet).
+/// Per game (quirks.rs); SWRC_GPU_INDIRECT=1 for any, SWRC_NO_GPU_INDIRECT=1
+/// off.
+pub fn set_gpu_indirect(on: bool) {
+    GPU_INDIRECT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn gpu_indirect() -> bool {
+    (GPU_INDIRECT.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_GPU_INDIRECT")) && !crate::env_flag!("SWRC_NO_GPU_INDIRECT")
+}
+
+static GPU_INDIRECT_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The same for draws whose arguments start at a later index or instance,
+/// which `gpu_indirect` alone leaves as they were. Per game (quirks.rs);
+/// SWRC_GPU_INDIRECT_ALL=1 for any, SWRC_NO_GPU_INDIRECT=1: off.
+pub fn set_gpu_indirect_all(on: bool) {
+    GPU_INDIRECT_ALL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn gpu_indirect_all() -> bool {
+    (GPU_INDIRECT_ALL.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_GPU_INDIRECT_ALL")) && !crate::env_flag!("SWRC_NO_GPU_INDIRECT")
 }
 
 static STORAGE_ON_DEMAND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -160,6 +252,10 @@ pub struct Device {
     pub depth_clip_control: bool,
     /// VK_EXT_external_memory_host: guest memory pools become buffers in place.
     pub host_memory: Option<ash::ext::external_memory_host::Device>,
+    /// Pools are not imported but moved into exported GPU memory (AMD on
+    /// Linux; see `draw::export`).
+    #[cfg(target_os = "linux")]
+    pub export: Option<ash::khr::external_memory_fd::Device>,
     /// Every pool is imported (else, with `host_memory`, only the pools the
     /// GPU writes: storage buffers; the rest is copied).
     pub import_all: bool,
@@ -175,6 +271,13 @@ pub struct Device {
     pub max_push: u32,
     /// samplerAnisotropy.
     pub anisotropy: bool,
+    /// Occlusion queries count samples, not just "any".
+    pub precise_queries: bool,
+    /// VK_EXT_attachment_feedback_loop_layout, with barriers inside dynamic
+    /// rendering (VK_KHR_dynamic_rendering_local_read): a draw may sample the
+    /// colour target it writes, each pixel what earlier draws left there.
+    /// Only made use of by titles with `self_reads`.
+    pub feedback_loop: bool,
 }
 
 impl Device {
@@ -257,16 +360,74 @@ impl Device {
             eprintln!("[vk] guest memory is copied, except pools the GPU writes (imported)");
         }
         let host_memory = has(c"VK_EXT_external_memory_host") && (import_wanted || import_written);
+        // With AMD's Linux driver every submission checks all the imported
+        // pages again (2-3 ms each on a Steam Deck): the pools are moved
+        // into GPU memory mapped at their addresses instead.
+        // SWRC_NO_POOL_EXPORT=1: imported.
+        let export = host_memory
+            && amd_linux
+            && has(c"VK_KHR_external_memory_fd")
+            && has(c"VK_EXT_external_memory_dma_buf")
+            && !crate::env_flag!("SWRC_NO_POOL_EXPORT");
         let index_u8 = has(c"VK_EXT_index_type_uint8");
         let interlock = has(c"VK_EXT_fragment_shader_interlock");
         let push = has(c"VK_KHR_push_descriptor") && !crate::env_flag!("SWRC_NO_PUSH");
+        // A point whose shader writes no size is undefined in plain Vulkan
+        // (a Steam Deck's GPU can hang on it) and 1.0 with this extension, as
+        // on the console. The translator writes 1.0 at the start of every
+        // vertex shader, so this is for points out of a tessellation or
+        // geometry shader. SWRC_NO_MAINTENANCE5=1: off.
+        let maintenance5 = has(c"VK_KHR_maintenance5") && !crate::env_flag!("SWRC_NO_MAINTENANCE5") && {
+            let mut f = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+            unsafe { instance.get_physical_device_features2(physical, &mut f2) };
+            f.maintenance5 != 0
+        };
+        // Feedback loops, for titles whose draws sample their own target
+        // (`self_reads`). Not on Intel GPUs nor AMD's before Vega, which drew
+        // them wrong (seen by Savage Wind, a Breath of the Wild port, MIT; so
+        // is the way they are used here: the layout for the passes that loop,
+        // a barrier inside the pass before each such draw).
+        // SWRC_NO_FEEDBACK_LOOP=1: a copy of the target before each draw.
+        let feedback_loop = self_reads()
+            && !crate::env_flag!("SWRC_NO_FEEDBACK_LOOP")
+            && has(c"VK_EXT_attachment_feedback_loop_layout")
+            && has(c"VK_KHR_dynamic_rendering_local_read")
+            && props.vendor_id != 0x8086
+            && !["POLARIS", "TONGA", "FIJI", "ICELAND", "CARRIZO", "STONEY", "HAWAII", "BONAIRE", "TAHITI", "PITCAIRN", "VERDE", "OLAND", "HAINAN", "KAVERI", "KABINI", "VEGAM"]
+                .iter()
+                .any(|c| name.contains(c))
+            && {
+                let mut l = vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::default();
+                let mut r = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut l).push_next(&mut r);
+                unsafe { instance.get_physical_device_features2(physical, &mut f2) };
+                l.attachment_feedback_loop_layout != 0 && r.dynamic_rendering_local_read != 0
+            };
+        // What the GPU choked on, told when it is lost (fault.rs).
+        let device_fault = has(c"VK_EXT_device_fault") && {
+            let mut f = vk::PhysicalDeviceFaultFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+            unsafe { instance.get_physical_device_features2(physical, &mut f2) };
+            f.device_fault != 0
+        };
+        if self_reads() {
+            let how = if feedback_loop { "in feedback loops (SWRC_NO_FEEDBACK_LOOP=1: copies)" } else { "from copies" };
+            eprintln!("[vk] draws that sample their own target read it {how}");
+        }
         let mut enabled: Vec<*const c_char> = Vec::new();
         for (on, n) in [
             (depth_clip_control, c"VK_EXT_depth_clip_control"),
             (host_memory, c"VK_EXT_external_memory_host"),
+            (export, c"VK_KHR_external_memory_fd"),
+            (export, c"VK_EXT_external_memory_dma_buf"),
             (index_u8, c"VK_EXT_index_type_uint8"),
             (interlock, c"VK_EXT_fragment_shader_interlock"),
             (push, c"VK_KHR_push_descriptor"),
+            (maintenance5, c"VK_KHR_maintenance5"),
+            (feedback_loop, c"VK_EXT_attachment_feedback_loop_layout"),
+            (feedback_loop, c"VK_KHR_dynamic_rendering_local_read"),
+            (device_fault, c"VK_EXT_device_fault"),
         ] {
             if on {
                 enabled.push(n.as_ptr());
@@ -323,6 +484,10 @@ impl Device {
         let mut il = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default()
             .fragment_shader_pixel_interlock(true)
             .fragment_shader_sample_interlock(true);
+        let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
+        let mut fbl = vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::default().attachment_feedback_loop_layout(true);
+        let mut lr = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default().dynamic_rendering_local_read(true);
+        let mut flt = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&enabled)
@@ -339,7 +504,17 @@ impl Device {
         if interlock {
             info = info.push_next(&mut il);
         }
+        if maintenance5 {
+            info = info.push_next(&mut m5);
+        }
+        if feedback_loop {
+            info = info.push_next(&mut fbl).push_next(&mut lr);
+        }
+        if device_fault {
+            info = info.push_next(&mut flt);
+        }
         let device = unsafe { instance.create_device(physical, &info, None) }.map_err(|e| format!("vkCreateDevice on {name}: {e}"))?;
+        fault::init(device_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device)));
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
         let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
@@ -349,8 +524,11 @@ impl Device {
         let limits = props2.properties.limits;
         let host_pointer_align = host_props.min_imported_host_pointer_alignment.max(0x1000);
         let host_memory = host_memory.then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
+        #[cfg(target_os = "linux")]
+        let export = export.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
         let max_push = push_props.max_push_descriptors;
         let push = push.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
+        COPIES_GUEST.store(!(host_memory.is_some() && import_wanted), std::sync::atomic::Ordering::Relaxed);
         Ok(Device {
             entry,
             instance,
@@ -363,12 +541,16 @@ impl Device {
             depth_clip_control,
             import_all: host_memory.is_some() && import_wanted,
             host_memory,
+            #[cfg(target_os = "linux")]
+            export,
             host_pointer_align,
             index_u8,
             limits,
             push,
             max_push,
             anisotropy: core.sampler_anisotropy != 0,
+            precise_queries: core.occlusion_query_precise != 0,
+            feedback_loop,
         })
     }
 

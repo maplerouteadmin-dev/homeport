@@ -97,6 +97,70 @@ pub fn invariant_position(spirv: &[u32]) -> Vec<u32> {
     out
 }
 
+/// Reads a multisampled texture as the ordinary one it is here: images have
+/// one sample a pixel, and a multisampled type in the shader reads such an
+/// image as nothing. Every sample becomes the pixel (Civilization VII copies
+/// its depth buffer with a shader that looks at all four). None: the shader
+/// has no such texture.
+pub fn single_sample(spirv: &[u32]) -> Option<Vec<u32>> {
+    const TYPE_INT: u32 = 21;
+    const TYPE_IMAGE: u32 = 25;
+    const CONSTANT: u32 = 43;
+    const IMAGE_FETCH: u32 = 95;
+    const IMAGE_QUERY_SIZE: u32 = 104;
+    const IMAGE_QUERY_SIZE_LOD: u32 = 103;
+    const IMAGE_QUERY_SAMPLES: u32 = 107;
+    const COPY_OBJECT: u32 = 83;
+    const LOD: u32 = 2;
+    const SAMPLE: u32 = 0x40;
+    let ops = || {
+        let mut i = 5;
+        std::iter::from_fn(move || {
+            let n = (*spirv.get(i)? >> 16) as usize;
+            let op = spirv.get(i..i + n.max(1))?;
+            i += n.max(1);
+            Some(op)
+        })
+    };
+    let multisampled = |o: &[u32]| o[0] & 0xFFFF == TYPE_IMAGE && o.get(6) == Some(&1);
+    if !ops().any(multisampled) {
+        return None;
+    }
+    let (zero, one) = (spirv[3], spirv[3] + 1);
+    let mut out = spirv[..5].to_vec();
+    out[3] += 2;
+    let mut constants = false;
+    for o in ops() {
+        let at = out.len();
+        out.extend_from_slice(o);
+        match o[0] & 0xFFFF {
+            // The constants the changed instructions use, after the first
+            // 32-bit integer type.
+            TYPE_INT if o.get(2) == Some(&32) && !constants => {
+                constants = true;
+                out.extend([4 << 16 | CONSTANT, o[1], zero, 0, 4 << 16 | CONSTANT, o[1], one, 1]);
+            }
+            TYPE_IMAGE if multisampled(o) => out[at + 6] = 0,
+            // type, result, image, coordinates, operand mask, operands (the
+            // sample is the only one these have)
+            IMAGE_FETCH if o.len() == 7 && o[5] == SAMPLE => {
+                out[at + 5] = LOD;
+                out[at + 6] = zero;
+            }
+            IMAGE_QUERY_SIZE if o.len() == 4 => {
+                out[at] = 5 << 16 | IMAGE_QUERY_SIZE_LOD;
+                out.push(zero);
+            }
+            IMAGE_QUERY_SAMPLES if o.len() == 4 => {
+                out[at] = 4 << 16 | COPY_OBJECT;
+                out[at + 3] = one;
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
 /// What a descriptor binding holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -107,8 +171,9 @@ pub enum Kind {
     /// A storage buffer: the translator's slot, and the c0 byte offset of
     /// its descriptor (-1: unknown).
     Storage { slot: u32, cb: i32 },
-    /// A combined texture: its NVN texture slot, whether it is a texel
-    /// buffer, and its Ryujinx SamplerType (dimension, array, shadow bits).
+    /// A combined texture: its NVN texture slot (or, bound apart, see
+    /// `SEPARATE`), whether it is a texel buffer, and its Ryujinx SamplerType
+    /// (dimension, array, shadow bits).
     Texture { slot: u32, buffer: bool, ty: u32 },
     /// A storage image slot (the translator's texture slot: 32 + the NVN
     /// image slot), whether it is a texel buffer, and its SamplerType.
@@ -117,12 +182,30 @@ pub enum Kind {
     Feedback(u32),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug)]
 pub struct Binding {
     pub binding: u32,
     pub stage: Stage,
     pub kind: Kind,
     pub count: u32,
+    /// Uniform blocks: how many bytes the shader can read
+    /// (`shader::uniform_reach`; u32::MAX: not known). Not part of what
+    /// makes two bindings the same: they share their layouts.
+    pub reach: u32,
+}
+
+impl PartialEq for Binding {
+    fn eq(&self, o: &Binding) -> bool {
+        (self.binding, self.stage, self.kind, self.count) == (o.binding, o.stage, o.kind, o.count)
+    }
+}
+
+impl Eq for Binding {}
+
+impl std::hash::Hash for Binding {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        (self.binding, self.stage, self.kind, self.count).hash(h);
+    }
 }
 
 impl Binding {
@@ -140,8 +223,36 @@ impl Binding {
 
 /// Ryujinx's SamplerType: the low bits are the dimension (2 = buffer).
 const SAMPLER_BUFFER: u32 = 2;
-/// NVN's combined texture handles: driver bank (c2) word 8 + 2 * slot.
+/// A texture slot that is a separate texture (the low 8 bits) and a separate
+/// sampler (bits 8-15, 0xFF: none, a texel fetch): the shader joins two
+/// handles, bound with nvnCommandBufferBindSeparateTexture and -Sampler.
+pub const SEPARATE: u32 = 1 << 31;
+/// Their first words in the driver bank, and how many of each there can be.
+const SEPARATE_TEXTURE_WORD: i64 = 0x168 / 4;
+const SEPARATE_SAMPLER_WORD: i64 = 0x568 / 4;
+
+/// The image slot of a translator's handle: 32 + the NVN image slot.
+fn image_slot(handle: i64) -> u32 {
+    ((handle - 8).max(0) / 2) as u32
+}
+
+/// The texture slot of a translator's handle. NVN's combined texture handles
+/// are the driver bank's (c2) words 8 + 2 * slot. A handle joined from two
+/// has both words, 14 bits each, in either order, and 1 in the top four bits.
 pub fn texture_slot(handle: i64) -> u32 {
+    let (texture, sampler) = match (handle >> 28, handle & 0x3FFF, handle >> 14 & 0x3FFF) {
+        (0, ..) => (handle, None),
+        (_, a, b) if a >= SEPARATE_SAMPLER_WORD => (b, Some(a)),
+        (_, a, b) => (a, Some(b)),
+    };
+    let separate = |t: i64, s: u32| SEPARATE | s << 8 | ((t - SEPARATE_TEXTURE_WORD) / 2) as u32;
+    if (SEPARATE_TEXTURE_WORD..SEPARATE_SAMPLER_WORD).contains(&texture) {
+        match sampler {
+            None => return separate(texture, 0xFF),
+            Some(s) if s >= SEPARATE_SAMPLER_WORD => return separate(texture, ((s - SEPARATE_SAMPLER_WORD) / 2).min(0xFE) as u32),
+            _ => {}
+        }
+    }
     ((handle - 8).max(0) / 2) as u32
 }
 
@@ -153,13 +264,18 @@ pub fn bindings(stage: Stage, t: &Translated) -> Vec<Binding> {
         stage,
         kind: Kind::Support,
         count: 1,
+        reach: u32::MAX,
     }];
+    let reach = super::shader::uniform_reach(&t.spirv);
     for b in &t.cbufs {
         out.push(Binding {
             binding: base + b.binding,
             stage,
             kind: Kind::Uniform(b.slot.max(0) as u32),
             count: 1,
+            // (In steps, so that stages reading one buffer mostly share
+            // its copy.)
+            reach: reach.get(&b.binding).map_or(u32::MAX, |n| n.next_multiple_of(256).max(256)),
         });
     }
     for b in &t.sbufs {
@@ -171,6 +287,7 @@ pub fn bindings(stage: Stage, t: &Translated) -> Vec<Binding> {
                 cb: b.cb_offset as i32,
             },
             count: 1,
+            reach: u32::MAX,
         });
     }
     if t.tfe_base >= 0 {
@@ -179,6 +296,7 @@ pub fn bindings(stage: Stage, t: &Translated) -> Vec<Binding> {
             stage,
             kind: Kind::Feedback(i),
             count: 1,
+            reach: u32::MAX,
         }));
     }
     for b in &t.textures {
@@ -192,6 +310,7 @@ pub fn bindings(stage: Stage, t: &Translated) -> Vec<Binding> {
                 ty: b.kind,
             },
             count: b.count.max(1),
+            reach: u32::MAX,
         });
     }
     for b in &t.images {
@@ -200,11 +319,12 @@ pub fn bindings(stage: Stage, t: &Translated) -> Vec<Binding> {
             binding: base + b.binding,
             stage,
             kind: Kind::Image {
-                slot: texture_slot(b.slot),
+                slot: image_slot(b.slot),
                 buffer,
                 ty: b.kind,
             },
             count: b.count.max(1),
+            reach: u32::MAX,
         });
     }
     out
@@ -370,6 +490,7 @@ fn build(
     key: &Key,
     stages: &[(vk::ShaderStageFlags, vk::ShaderModule)],
     layout: vk::PipelineLayout,
+    flags: vk::PipelineCreateFlags,
 ) -> Result<vk::Pipeline, String> {
     let infos: Vec<vk::PipelineShaderStageCreateInfo> = stages
         .iter()
@@ -448,6 +569,7 @@ fn build(
         .depth_attachment_format(key.depth)
         .stencil_attachment_format(key.stencil);
     let mut info = vk::GraphicsPipelineCreateInfo::default()
+        .flags(flags)
         .stages(&infos)
         .vertex_input_state(&vertex)
         .input_assembly_state(&assembly)
@@ -474,6 +596,25 @@ pub struct Pipeline {
     pub bindings: Vec<Binding>,
     /// The set layout is for push descriptors (see Device::push).
     pub push: bool,
+    /// What `Cache::loop_variant` makes it again from (feedback loops only).
+    again: Option<Arc<Again>>,
+}
+
+/// A graphics pipeline's key and shaders.
+struct Again {
+    key: Key,
+    modules: Vec<(vk::ShaderStageFlags, vk::ShaderModule)>,
+}
+
+impl Again {
+    fn of(dev: &Device, key: &Key, modules: &[(vk::ShaderStageFlags, vk::ShaderModule)]) -> Option<Arc<Again>> {
+        dev.feedback_loop.then(|| {
+            Arc::new(Again {
+                key: key.clone(),
+                modules: modules.to_vec(),
+            })
+        })
+    }
 }
 
 /// The stages of one pipeline.
@@ -488,6 +629,9 @@ pub struct Cache {
     compute: HashMap<String, Result<Arc<Pipeline>, String>>,
     layouts: HashMap<Vec<Binding>, (vk::DescriptorSetLayout, vk::PipelineLayout, bool)>,
     pipelines: HashMap<Key, Arc<Pipeline>>,
+    /// Pipelines made again for draws that sample their own target in a
+    /// feedback loop, by the ordinary one (None: being made, or it failed).
+    loops: HashMap<vk::Pipeline, Option<vk::Pipeline>>,
     failed: HashMap<Key, String>,
     /// Being compiled on a worker thread.
     building: std::collections::HashSet<Key>,
@@ -550,6 +694,19 @@ pub fn table_bound() -> bool {
     TABLE_BOUND.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Set for a title that keeps pictures as large as the screen too: draws into
+/// one that has only just begun to be drawn (no depth buffer) wait as the
+/// small ones do.
+static SCREEN_PICTURES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_screen_pictures(on: bool) {
+    SCREEN_PICTURES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn screen_pictures() -> bool {
+    SCREEN_PICTURES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A colour target: address, size, format, and the layer and level drawn.
 pub type TargetId = (u64, u32, u32, u32, (u32, u32));
 
@@ -581,6 +738,9 @@ impl RecentTargets {
 
 /// Pipelines finished by the workers, for `Cache::collect`.
 static BUILT: std::sync::Mutex<Vec<(Key, Result<Pipeline, String>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Feedback loop variants finished by the workers: (ordinary, variant).
+static LOOPS_BUILT: std::sync::Mutex<Vec<(vk::Pipeline, vk::Pipeline)>> = std::sync::Mutex::new(Vec::new());
 
 /// Runs `job` on one of the pipeline workers (three).
 fn background(job: Box<dyn FnOnce() + Send>) {
@@ -677,6 +837,7 @@ impl Cache {
             compute: HashMap::new(),
             layouts: HashMap::new(),
             pipelines: HashMap::new(),
+            loops: HashMap::new(),
             failed: HashMap::new(),
             building: Default::default(),
             vk_cache: vk::PipelineCache::null(),
@@ -767,6 +928,9 @@ impl Cache {
         let mut code = rebase_bindings(&t.spirv, STAGE_BINDINGS * stage_index(stage));
         if !matches!(stage, Stage::Fragment | Stage::Compute) && !crate::env_flag!("SWRC_NO_INVARIANT") {
             code = invariant_position(&code);
+        }
+        if let Some(plain) = single_sample(&code) {
+            code = plain;
         }
         let m = unsafe { dev.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }
             .map_err(|e| format!("vkCreateShaderModule {key}: {e}"))?;
@@ -860,20 +1024,51 @@ impl Cache {
         let pc = self.vk_cache(dev);
         self.building.insert(key.clone());
         let (device, dcc, key) = (dev.device.clone(), dev.depth_clip_control, key.clone());
+        let again = Again::of(dev, &key, &modules);
         background(Box::new(move || {
             let t = std::time::Instant::now();
-            let r = build(&device, dcc, pc, &key, &modules, layout).map(|pipeline| Pipeline {
+            let r = build(&device, dcc, pc, &key, &modules, layout, vk::PipelineCreateFlags::empty()).map(|pipeline| Pipeline {
                 pipeline,
                 layout,
                 set_layout,
                 bindings,
                 push,
+                again,
             });
             CREATE_US.fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             BUILT.lock().unwrap().push((key, r));
         }));
         Err(PENDING.into())
+    }
+
+    /// `p` made for a draw that samples a colour target it writes, in a
+    /// feedback loop: None while a worker makes it (the draw reads a copy of
+    /// its target meanwhile, so it needs no waiting in any title).
+    pub fn loop_variant(&mut self, dev: &Device, p: &Pipeline) -> Option<vk::Pipeline> {
+        match self.loops.get(&p.pipeline) {
+            Some(Some(v)) => return Some(*v),
+            Some(None) => {
+                for (from, v) in std::mem::take(&mut *LOOPS_BUILT.lock().unwrap()) {
+                    self.loops.insert(from, Some(v));
+                }
+                return self.loops.get(&p.pipeline).copied().flatten();
+            }
+            None => {}
+        }
+        self.loops.insert(p.pipeline, None);
+        let again = p.again.clone()?;
+        let pc = self.vk_cache(dev);
+        self.unsaved += 1;
+        let (device, dcc, layout, from) = (dev.device.clone(), dev.depth_clip_control, p.layout, p.pipeline);
+        background(Box::new(move || {
+            let flags = vk::PipelineCreateFlags::COLOR_ATTACHMENT_FEEDBACK_LOOP_EXT;
+            match build(&device, dcc, pc, &again.key, &again.modules, layout, flags) {
+                Ok(v) => LOOPS_BUILT.lock().unwrap().push((from, v)),
+                Err(e) => eprintln!("[vk] no feedback loop pipeline, its draws copy their target: {e}"),
+            }
+        }));
+        None
     }
 
     /// Takes in the pipelines the workers finished.
@@ -942,6 +1137,7 @@ impl Cache {
                 set_layout,
                 bindings: list,
                 push,
+                again: None,
             }))
         })();
         if r.is_ok() {
@@ -968,7 +1164,7 @@ impl Cache {
             infos.push((stage_flags(s.stage), self.module(dev, s.key, s.stage, s.t)?));
         }
         let pc = self.vk_cache(dev);
-        let pipeline = build(&dev.device, dev.depth_clip_control, pc, key, &infos, layout)?;
+        let pipeline = build(&dev.device, dev.depth_clip_control, pc, key, &infos, layout, vk::PipelineCreateFlags::empty())?;
         self.created(dev);
         Ok(Arc::new(Pipeline {
             pipeline,
@@ -976,6 +1172,7 @@ impl Cache {
             set_layout,
             bindings,
             push,
+            again: Again::of(dev, key, &infos),
         }))
     }
 
@@ -988,6 +1185,9 @@ impl Cache {
             }
             for p in self.pipelines.values().chain(self.compute.values().flatten()) {
                 d.destroy_pipeline(p.pipeline, None);
+            }
+            for p in self.loops.drain().filter_map(|(_, v)| v) {
+                d.destroy_pipeline(p, None);
             }
             for (s, l, _) in self.layouts.values() {
                 d.destroy_pipeline_layout(*l, None);
@@ -1071,6 +1271,20 @@ mod tests {
     }
 
     #[test]
+    fn multisampled_fetches_read_the_one_sample() {
+        // Header, OpTypeInt %6 32 1, OpTypeImage %14 (2D, MS, sampled),
+        // OpImageFetch %5 %163 %162 %160 Sample %161.
+        let image = |ms| [(9 << 16) | 25, 14, 4, 1, 0, 0, ms, 1, 0];
+        let head = [0x0723_0203, 0x10000, 0, 200, 0, (4 << 16) | 21, 6, 32, 1];
+        let spirv = [&head[..], &image(1), &[(7 << 16) | 95, 5, 163, 162, 160, 0x40, 161]].concat();
+        let constants = [(4 << 16) | 43, 6, 200, 0, (4 << 16) | 43, 6, 201, 1];
+        let mut want = [&head[..], &constants, &image(0), &[(7 << 16) | 95, 5, 163, 162, 160, 2, 200]].concat();
+        want[3] = 202;
+        assert_eq!(super::single_sample(&spirv), Some(want));
+        assert_eq!(super::single_sample(&[&head[..], &image(0)].concat()), None);
+    }
+
+    #[test]
     fn rebases_binding_decorations() {
         // Header (5 words), OpDecorate %7 Binding 2, OpDecorate %7 DescriptorSet 0.
         let spirv = [0x0723_0203, 0x10000, 0, 10, 0, (4 << 16) | 71, 7, 33, 2, (4 << 16) | 71, 7, 34, 0];
@@ -1085,5 +1299,10 @@ mod tests {
         assert_eq!(invariant_position(&out), out);
         assert_eq!(texture_slot(8), 0);
         assert_eq!(texture_slot(14), 3);
+        // Civilization VII: separate texture 3 (c2+0x180), sampler 8 (0x5a8).
+        assert_eq!(texture_slot(274366560), SEPARATE | 8 << 8 | 3);
+        // The sampler's word first: texture 16 (c2+0x1e8), sampler 0 (0x568).
+        assert_eq!(texture_slot(270434650), SEPARATE | 16);
+        assert_eq!(texture_slot(0x168 / 4 + 4), SEPARATE | 0xFF << 8 | 2);
     }
 }

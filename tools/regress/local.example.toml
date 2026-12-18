@@ -1,0 +1,25 @@
+# This machine's folders. Copy to local.toml (git ignores it) and fill in.
+# Everything the checks write goes under `work`; the rest is only read.
+work = "<a folder with about 1 GB free>"
+games_root = "<the folder holding the prepared games>"
+# Copies of saves made for testing, one folder each, named as `save` in
+# games.toml and holding <title id>/user_.../: never a save somebody plays.
+saves_root = "<folder>"
+swrc = "<the swrc to test>"
+xlate = "<swrc_xlate>"
+# The player's settings file, read (never written) by --settings player.
+# On Windows: "%APPDATA%/swrc/input.toml"
+player_settings = "<input.toml>"
+keep_reports = 14
+min_free_disk_gb = 5    # on the drive of `work`: with less, the checks stop and say so
+
+[wait]                 # a game starts only when all of this holds
+min_free_gb = 8.5
+quiet_file = ""        # while this file exists, nothing starts
+not_while = []         # nor while a program with one of these in its name runs
+not_while_playing = true
+max_minutes = 60       # then the game is reported as not run
+
+# This machine's own changes to a game of games.toml, for instance another folder:
+# [game.shield]
+# folder = "Pokemon Shield"

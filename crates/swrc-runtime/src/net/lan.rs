@@ -554,7 +554,7 @@ impl Lan {
             }
             st.mac
         };
-        let addr = SocketAddrV4::new(Ipv4Addr::from(host.ipv4()), me.port);
+        let addr = SocketAddrV4::new(super::vsock::alias_real(Ipv4Addr::from(host.ipv4())), me.port);
         let stream = match TcpStream::connect_timeout(&addr.into(), CONNECT_TIME) {
             Ok(s) => s,
             Err(e) => {

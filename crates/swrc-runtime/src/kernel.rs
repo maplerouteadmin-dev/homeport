@@ -11,7 +11,9 @@ use std::time::Instant;
 /// Fixed guest layout. All regions sit inside the host reservation.
 pub mod layout {
     pub const ASLR_BASE: u64 = 0x800_0000;
-    pub const ASLR_SIZE: u64 = crate::memory::RESERVED - ASLR_BASE;
+    /// Ends at 64 GB (the host reservation's size before it grew to 128 GB
+    /// for big VAMM alias regions); what games are told is unchanged.
+    pub const ASLR_SIZE: u64 = 0x10_0000_0000 - ASLR_BASE;
     pub const HEAP_BASE: u64 = 0x1_0000_0000;
     pub const HEAP_SIZE: u64 = 0x1_8000_0000;
     pub const ALIAS_BASE: u64 = 0x3_0000_0000;
@@ -30,6 +32,10 @@ pub mod layout {
     /// HOST_ALLOC_BASE (Animal Crossing's movie lost its decoder buffers
     /// to a thread stack in about half the runs).
     pub const GUEST_STACK_SIZE: u64 = TLS_BASE - STACK_BASE;
+    /// Where programs of firmware 1.0.0's time map thread stacks, above
+    /// the program's own modules (svc.rs, map_memory).
+    pub const OLD_STACK_BASE: u64 = 0x1000_0000;
+    pub const OLD_STACK_SIZE: u64 = 0x7000_0000;
     pub const TLS_BASE: u64 = STACK_BASE + 0x8000_0000;
     pub const TLS_SIZE: u64 = 0x10_0000;
     pub const CONFIG_BASE: u64 = STACK_BASE + 0x9000_0000;

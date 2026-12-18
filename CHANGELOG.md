@@ -4,6 +4,64 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.3.0 (18 December 2026)
+
+- **Less stutter the first time you play.** Prepare now adds the graphics
+  pipelines our own play of each supported game built (only their settings
+  and shader fingerprints), and Homeport builds them in the background from
+  the first minute. In Super Mario Odyssey the first kingdom no longer
+  stutters for seconds after you arrive.
+
+- **Homeport has a Discord server**: [join here](https://discord.gg/J3yEhxJBUa) to ask
+  questions, say what works for you and vote on the next games. There's a
+  link at the bottom of the window, in full screen's menu and in Report a
+  problem.
+- **Five new games start and play, and are looking for testers**: **The Legend
+  of Zelda: Breath of the Wild**, **Metroid Dread**, **Unicorn Overlord**,
+  **Pokémon Legends: Arceus** and **Sid Meier's Civilization VII** (on
+  Windows and a Steam Deck; on a Deck some rivers and lakes show square
+  patches for now). The list of games in the README says how far each was tested.
+- **Civilization VII: local multiplayer** works between copies on one network
+  (**Multiplayer > Wireless**), without a 2K account: two or three players,
+  rejoining after a drop, and over a VPN such as Tailscale. 2K's own online
+  play isn't available.
+- **Pokémon Scarlet and Violet:** plants no longer sometimes disappear while
+  an area loads.
+- Closing a game now waits for a save in progress to finish.
+- The **Make the report** button is now readable.
+- **Faster on the Steam Deck.** Games that draw a lot, such as Animal
+  Crossing and Pokémon Violet, take much less work there.
+- **Echoes of Wisdom: trees have their leaves**, and trunks no longer flicker.
+- **The resolution setting is a resolution**: 720p, 1080p, 1440p, 4K
+  instead of 1x, 1.33x. It sets how tall a game's picture is, also in games
+  that draw at 900p on the console. New setups on a Steam Deck start at
+  720p, its screen's height; any other choice still works.
+- **A game can stay on the version of Homeport that works for it.** When
+  Homeport updates, it keeps the part that plays games from before. If a
+  game crashes after an update, Homeport says which version it last worked
+  with and asks whether to use that one; everything else stays up to date.
+  **More > Homeport version** changes it at any time, in the window and in
+  full screen.
+
+- **Errors in plain words.** When something goes wrong, Homeport now says
+  what happened and what you can try (disk full, not enough memory, missing
+  keys, a dump that doesn't match, and more). **Copy error** copies it, and
+  **Report error** copies it too and opens #error-reports in our Discord,
+  where you start a private thread that only you and the team can see. Extra details for us are only
+  added if you tick the box.
+- **Controllers:** Xbox and PlayStation pads now use the button labels you
+  see (A is the bottom button), Nintendo pads keep the positions. In full
+  screen the controller works right away, without clicking the window
+  first, also after a game closes.
+- **Games show their icon** in the taskbar.
+- **A warning for games that aren't supported yet**, before the long
+  Prepare starts. You can still try them (experimental).
+- **Breath of the Wild runs lighter**: the part of Homeport that sends its
+  drawing to the graphics card does about a third less work per frame.
+- **Breath of the Wild: Death Mountain's lava, smoke and the sky's clouds
+  look right.** Some of the game's 3D textures were read in the wrong order,
+  so lava glowed flat yellow and orange blotches hung over the slopes.
+
 ## 0.2.4 (17 December 2026)
 
 - **Steam Deck: Prepare game no longer gets stuck on its last few files.**

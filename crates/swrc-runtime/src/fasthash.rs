@@ -58,6 +58,7 @@ impl Hasher for Fx {
 }
 
 pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+pub type FastSet<K> = std::collections::HashSet<K, BuildHasherDefault<Fx>>;
 
 #[cfg(test)]
 mod tests {

@@ -11,8 +11,12 @@ pub struct GraphicsSettings {
     /// Anisotropic filtering forced on the game's mipmapped textures: 1
     /// (off, as the Switch renders), 2, 4, 8 or 16.
     pub anisotropy: u32,
-    /// Internal resolution: the game's render targets are made this many
-    /// times larger (1: as the Switch renders, 1080p docked).
+    /// The picture's rows: 1440 for 1440p, 0 for the game's own (1080p
+    /// docked, 720p handheld). It stays what it is when the console mode
+    /// changes. None: settings of a version before 0.3 (`upgrade`).
+    pub resolution: Option<u32>,
+    /// The same as a factor on the game's own size, which versions before
+    /// 0.3 read (a game can be kept on one).
     pub resolution_scale: f32,
     /// The picture on a screen of another shape (ultrawide, 16:10): kept
     /// at the game's shape with black bars, or stretched to fill.
@@ -39,6 +43,7 @@ impl Default for GraphicsSettings {
         let deck = is_steam_deck();
         GraphicsSettings {
             anisotropy: if deck { 4 } else { 16 },
+            resolution: None,
             resolution_scale: 1.0,
             stretch: false,
             fsr: true,
@@ -61,16 +66,6 @@ pub fn is_steam_deck() -> bool {
     cfg!(target_os = "linux") && read("board_vendor") == "Valve" && matches!(read("product_name").as_str(), "Jupiter" | "Galileo")
 }
 
-/// The resolution choices: (scale, label). The scale multiplies every
-/// size the game draws at (Shield: its 3D at 1280x720, menus at 1920x1080).
-pub const RESOLUTIONS: [(f32, &str); 5] = [
-    (2.0 / 3.0, "0.67x (lighter)"),
-    (1.0, "1x (as on Switch)"),
-    (4.0 / 3.0, "1.33x"),
-    (2.0, "2x"),
-    (3.0, "3x"),
-];
-
 static CURRENT_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);
 
 /// The anisotropy choices, in order.
@@ -82,7 +77,7 @@ impl GraphicsSettings {
     /// Makes these the settings the renderer uses.
     pub fn apply(&self) {
         CURRENT_ANISOTROPY.store(self.anisotropy.clamp(1, 16), Ordering::Relaxed);
-        CURRENT_SCALE.store(self.resolution_scale.clamp(0.25, 4.0).to_bits(), Ordering::Relaxed);
+        CURRENT_SCALE.store(self.scale().to_bits(), Ordering::Relaxed);
         STRETCH.store(self.stretch, Ordering::Relaxed);
         FSR.store(self.fsr, Ordering::Relaxed);
         FXAA.store(self.fxaa, Ordering::Relaxed);
@@ -93,27 +88,61 @@ impl GraphicsSettings {
         }
     }
 
-    /// The next (or previous) resolution choice.
-    pub fn step_resolution(&mut self, up: bool) {
-        let i = RESOLUTIONS.iter().position(|(s, _)| (s - self.resolution_scale).abs() < 0.01).unwrap_or(1);
-        let j = if up { (i + 1).min(RESOLUTIONS.len() - 1) } else { i.saturating_sub(1) };
-        self.resolution_scale = RESOLUTIONS[j].0;
+    /// The rows of the game's own picture: 1080 docked, 720 handheld.
+    fn own_height(&self) -> u32 {
+        if self.handheld { 720 } else { 1080 }
     }
 
-    /// The label of the current resolution choice.
-    /// The picture's size at this resolution: "1440p (2560 x 1440)". The
-    /// game's picture is 1920 x 1080 docked, 1280 x 720 handheld.
+    /// The rows of the picture chosen.
+    fn height(&self) -> u32 {
+        match self.resolution {
+            Some(0) => self.own_height(),
+            Some(h) => h.clamp(360, 4320),
+            // Settings of an older version: a factor.
+            None => (self.own_height() as f32 * self.resolution_scale).round() as u32,
+        }
+    }
+
+    /// What the game's sizes are multiplied by for it.
+    fn scale(&self) -> f32 {
+        (self.height() as f32 / self.own_height() as f32).clamp(0.25, 4.0)
+    }
+
+    /// Settings read from a file: an older version's factor becomes the
+    /// resolution it stood for.
+    pub fn upgrade(&mut self) {
+        if self.resolution.is_none() {
+            let h = self.height();
+            self.resolution = Some(if h == self.own_height() { 0 } else { h });
+        }
+    }
+
+    /// The next (or previous) resolution choice.
+    pub fn step_resolution(&mut self, up: bool) {
+        let own = self.own_height();
+        // The lightest choice is two thirds of the game's own.
+        let mut all = vec![own * 2 / 3];
+        all.extend([720, 1080, 1440, 2160, 3240].into_iter().filter(|&h| h >= own && h <= own * 3));
+        let now = self.height();
+        let i = (0..all.len()).min_by_key(|&i| all[i].abs_diff(now)).unwrap_or(0);
+        let h = all[if up { (i + 1).min(all.len() - 1) } else { i.saturating_sub(1) }];
+        self.resolution = Some(if h == own { 0 } else { h });
+        // (For an older version reading this file.)
+        self.resolution_scale = self.scale();
+    }
+
+    /// The current choice: "1440p (2560 x 1440)".
     pub fn resolution_label(&self) -> String {
-        let (w, h) = if self.handheld { (1280.0, 720.0) } else { (1920.0, 1080.0) };
-        let (pw, ph) = ((w * self.resolution_scale).round() as u32, (h * self.resolution_scale).round() as u32);
-        let name = match ph {
+        let h = self.height();
+        let w = (h as f32 * 16.0 / 9.0).round() as u32;
+        let name = match h {
             2160 => "4K".to_owned(),
             4320 => "8K".to_owned(),
             3240 => "6K".to_owned(),
             p => format!("{p}p"),
         };
-        let note = if (self.resolution_scale - 1.0).abs() < 0.01 { ", as on Switch" } else { "" };
-        format!("{name} ({pw} x {ph}{note})")
+        let note = if h == self.own_height() { ", as on Switch" } else { "" };
+        format!("{name} ({w} x {h}{note})")
     }
 
     /// The next (or previous) anisotropy choice.
@@ -134,6 +163,17 @@ pub fn set_resolution_scale(s: f32) {
 /// Deck), 1.0 for most.
 static GAME_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);
 
+/// The rows of the running title's scene, docked, where that is less than
+/// the 1080 of its picture (quirks.rs: Breath of the Wild, 900).
+static SCENE_HEIGHT: AtomicU32 = AtomicU32::new(1080);
+
+/// The title draws its scene at `h` rows when docked. A resolution above
+/// the game's own is then reached by the scene too: 1440p is 1440 rows of
+/// scene, not 1440 rows of a picture stretched from fewer.
+pub fn set_scene_height(h: u32) {
+    SCENE_HEIGHT.store(h.clamp(540, 1080), Ordering::Relaxed);
+}
+
 /// Sets the running game's factor on the chosen resolution scale.
 pub fn set_game_scale(f: f32) {
     GAME_SCALE.store(f.clamp(0.25, 1.0).to_bits(), Ordering::Relaxed);
@@ -146,7 +186,16 @@ pub fn resolution_scale() -> f32 {
     if let Some(s) = *ENV.get_or_init(|| crate::envs::var("SWRC_SCALE").and_then(|v| v.parse::<f32>().ok()).map(|s| s.clamp(0.25, 4.0))) {
         return s;
     }
-    let s = f32::from_bits(CURRENT_SCALE.load(Ordering::Relaxed)) * f32::from_bits(GAME_SCALE.load(Ordering::Relaxed));
+    // SWRC_RES=1440: the resolution setting, for this run.
+    static RES: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let chosen = match *RES.get_or_init(|| crate::envs::var("SWRC_RES").and_then(|v| v.trim_end_matches('p').parse().ok())) {
+        Some(h) => h as f32 / if handheld() { 720.0 } else { 1080.0 },
+        None => f32::from_bits(CURRENT_SCALE.load(Ordering::Relaxed)),
+    };
+    let mut s = chosen * f32::from_bits(GAME_SCALE.load(Ordering::Relaxed));
+    if s > 1.01 && !handheld() {
+        s *= 1080.0 / SCENE_HEIGHT.load(Ordering::Relaxed) as f32;
+    }
     s.clamp(0.25, 4.0)
 }
 
@@ -258,6 +307,47 @@ pub fn anisotropy() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resolution_is_a_resolution() {
+        let old = |scale, handheld| {
+            let mut g = GraphicsSettings { resolution: None, resolution_scale: scale, handheld, ..Default::default() };
+            g.upgrade();
+            g
+        };
+        // An older version's factors.
+        assert_eq!(old(4.0 / 3.0, false).resolution, Some(1440));
+        assert_eq!(old(1.333_333_4, false).resolution_label(), "1440p (2560 x 1440)");
+        assert_eq!(old(1.0, false).resolution, Some(0));
+        assert_eq!(old(2.0, true).resolution, Some(1440));
+        assert_eq!(old(2.0 / 3.0, true).resolution_label(), "480p (853 x 480)");
+        // 1440p stays 1440p in the other console mode; the game's own follows it.
+        let mut g = old(4.0 / 3.0, false);
+        g.handheld = true;
+        assert_eq!((g.height(), g.scale()), (1440, 2.0));
+        let mut g = old(1.0, false);
+        assert_eq!(g.resolution_label(), "1080p (1920 x 1080, as on Switch)");
+        g.handheld = true;
+        assert_eq!(g.resolution_label(), "720p (1280 x 720, as on Switch)");
+        // The choices.
+        let steps = |mut g: GraphicsSettings| {
+            (0..9).for_each(|_| g.step_resolution(false));
+            let mut v = vec![g.height()];
+            for _ in 0..9 {
+                g.step_resolution(true);
+                if v.last() != Some(&g.height()) {
+                    v.push(g.height());
+                }
+            }
+            v
+        };
+        assert_eq!(steps(old(1.0, false)), [720, 1080, 1440, 2160, 3240]);
+        assert_eq!(steps(old(1.0, true)), [480, 720, 1080, 1440, 2160]);
+        // And what an older version reads of it.
+        let mut g = old(1.0, false);
+        g.step_resolution(true);
+        assert!((g.resolution_scale - 4.0 / 3.0).abs() < 0.001);
+    }
 
     #[test]
     fn anisotropy_steps_stay_in_range() {

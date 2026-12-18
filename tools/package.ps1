@@ -1,12 +1,13 @@
 # Builds the Windows release of Homeport into dist\homeport-windows\ and a zip.
 #
-#   powershell -File tools\package.ps1 [-Feed https://.../homeport-feed.json]
+#   powershell -File tools\package.ps1 [-Feed https://.../homeport-feed.json] [-Report https://...] [-Discord https://discord.gg/...]
 #
 # Needs Rust, Visual Studio Build Tools (C++) and the .NET 10 SDK (for the
 # shader translator). -Feed bakes the release feed's address in, so the
 # build checks it for updates (see docs\releasing.md). -Report is the page
 # Homeport's Report a problem opens (the issue tracker's new-issue page).
-param([string]$Feed = "", [string]$Report = "")
+# -Discord is the Discord server's invite (not mentioned without one).
+param([string]$Feed = "", [string]$Report = "", [string]$Discord = "")
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
 
@@ -20,6 +21,7 @@ New-Item -ItemType Directory $out | Out-Null
 
 if ($Feed) { $env:HOMEPORT_UPDATE_FEED = $Feed }
 if ($Report) { $env:HOMEPORT_REPORT_URL = $Report }
+if ($Discord) { $env:HOMEPORT_DISCORD_URL = $Discord }
 cargo build --release -p swrc-cli -p swrc-gui -p swrc-server
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 Copy-Item target\release\swrc.exe, target\release\swrc-gui.exe, target\release\swrc-server.exe $out

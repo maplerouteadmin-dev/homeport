@@ -60,6 +60,7 @@ mod code {
     pub const DISCONNECT: u32 = 11;
     pub const ALLOCATE_BUFFERS: u32 = 13;
     pub const SET_PREALLOCATED_BUFFER: u32 = 14;
+    pub const GET_BUFFER_HISTORY: u32 = 17;
 }
 /// Android status codes (negated errno).
 const BAD_VALUE: i32 = -22;
@@ -281,6 +282,13 @@ impl BufferQueue {
             code::CONNECT => {
                 self.connected = true;
                 w.data(&buffer_output()).i32(0);
+            }
+            // nn::vi::ListFrameHistory (an Unreal Engine 5 title,
+            // 0100606026F12000, aborts when it fails). Status first, then
+            // the count and the BufferInfo entries (0x1C bytes each), as
+            // Ryujinx's IGraphicBufferProducer writes them: no history kept.
+            code::GET_BUFFER_HISTORY => {
+                w.i32(0).i32(0);
             }
             c => {
                 ctx.log.push(format!("[swrc] vi: unimplemented buffer queue transaction {c}"));

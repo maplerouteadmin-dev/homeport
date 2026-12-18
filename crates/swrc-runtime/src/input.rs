@@ -41,6 +41,10 @@ pub const STICK_MAX: i32 = 0x7FFF;
 /// The frame the live script's DRAWLOG line asked for (0: none).
 pub static LIVE_DRAWLOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The frame the live script's OPLOG line asked for (0: none), and how many.
+pub static LIVE_OPLOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LIVE_OPLOG_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// The frame the live script's DUMP line asked for (0: none).
 pub static LIVE_DUMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -189,6 +193,12 @@ pub fn scripted(frame: u64) -> Option<Held> {
             // SWRC_DRAWLOG).
             if text.lines().any(|l| l.trim() == "DRAWLOG") {
                 LIVE_DRAWLOG.store(PRESENTED.load(std::sync::atomic::Ordering::Relaxed) + 2, std::sync::atomic::Ordering::Relaxed);
+            }
+            // A line "OPLOG [frames]": the next frames' GPU commands,
+            // submissions and syncs are logged (as SWRC_OPLOG).
+            if let Some(n) = text.lines().find_map(|l| l.trim().strip_prefix("OPLOG")) {
+                LIVE_OPLOG_FRAMES.store(n.trim().parse().unwrap_or(1), std::sync::atomic::Ordering::Relaxed);
+                LIVE_OPLOG.store(PRESENTED.load(std::sync::atomic::Ordering::Relaxed) + 2, std::sync::atomic::Ordering::Relaxed);
             }
             // A line "DUMP": the next frame's textures and render targets
             // are written to targets/ (as SWRC_DUMP_TEXTURES/TARGETS).
@@ -744,7 +754,7 @@ fn write_npad(
 pub const KEYBOARD_HELP: &str = "\
 Keyboard: D-pad = arrow keys; A/B/X/Y = L/K/I/J (Switch layout); L/R = Q/E; ZL/ZR = Z/C;
           + = Enter; - = Backspace; left stick = W/A/S/D (click: F); right stick = numpad 8/4/5/6 (click: numpad 0)
-Gamepad:  the first connected controller also drives player 1 (face buttons by position: bottom = B, right = A)";
+Gamepad:  the first connected controller also drives player 1 (Xbox-style pads by letter: A = A, X = X; Nintendo pads by position)";
 
 #[cfg(test)]
 mod tests {

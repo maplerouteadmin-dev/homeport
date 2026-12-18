@@ -6,8 +6,10 @@ use std::collections::BTreeMap;
 
 /// Size of the guest address space reported to software (39-bit).
 pub const ADDRESS_SPACE_END: u64 = 1 << 39;
-/// Host reservation; every guest mapping must fall below this.
-pub const RESERVED: u64 = 0x10_0000_0000;
+/// Host reservation; every guest mapping must fall below this. 128 GB of
+/// address space (nothing is committed until mapped): room for a 64 GB
+/// VAMM alias region at 32 GB, as on a console (quirks::vamm_alias_size).
+pub const RESERVED: u64 = 0x20_0000_0000;
 pub const PAGE: u64 = 0x1000;
 
 /// Horizon MemoryType values (switchbrew "SVC#MemoryType").
@@ -161,9 +163,6 @@ mod os {
             libc::madvise(p as _, len, libc::MADV_DONTNEED);
             libc::mprotect(p as _, len, libc::PROT_NONE);
         }
-        // Zeroed pages read as unwritten to `wp::written`: counted once they
-        // are zeroed (a check reading the count before sees it change later).
-        super::DECOMMITS.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
     pub unsafe fn release(p: *mut u8, size: usize) {
         #[cfg(target_os = "linux")]
@@ -178,7 +177,8 @@ mod os {
 pub fn tracks_writes() -> bool {
     #[cfg(windows)]
     {
-        std::env::var_os("SWRC_NO_WRITE_WATCH").is_none()
+        // (Looked up once: asked per vertex and index buffer of each draw.)
+        !crate::env_flag!("SWRC_NO_WRITE_WATCH")
     }
     #[cfg(target_os = "linux")]
     {
@@ -350,7 +350,7 @@ mod wp {
             return None;
         }
         let mut out = Vec::new();
-        let mut regions = vec![PageRegion::default(); 512];
+        let mut regions = vec![PageRegion::default(); (len / super::PAGE as usize).clamp(1, 512)];
         let (mut start, end) = (p as u64, (p + len) as u64);
         while start < end {
             let mut arg = PmScanArg {
@@ -385,7 +385,34 @@ mod wp {
 
 /// Guest memory decommitted (zeroed) so far: `texture_pages_written` can't
 /// see those pages change.
-pub static DECOMMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DECOMMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The last of them, oldest first. A title that streams (Breath of the Wild
+/// walking) unmaps a few ranges every frame: what lies elsewhere is as it was.
+static DECOMMITTED: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+const DECOMMITTED_KEPT: usize = 4096;
+
+/// [addr, end) was zeroed. Called once it is: a check that read the count
+/// before sees it change later.
+fn note_decommit(addr: u64, end: u64) {
+    let mut l = DECOMMITTED.lock().unwrap();
+    if l.len() == DECOMMITTED_KEPT {
+        l.pop_front();
+    }
+    l.push_back((addr, end));
+    DECOMMITS.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// The ranges decommitted since the count was `seen`, which becomes the
+/// count now; None when that is too long ago to say.
+pub fn decommitted_since(seen: &mut u64) -> Option<Vec<(u64, u64)>> {
+    if DECOMMITS.load(std::sync::atomic::Ordering::Acquire) == *seen {
+        return Some(Vec::new());
+    }
+    let l = DECOMMITTED.lock().unwrap();
+    let now = DECOMMITS.load(std::sync::atomic::Ordering::Acquire);
+    let n = (now - std::mem::replace(seen, now)) as usize;
+    (n <= l.len()).then(|| l.range(l.len() - n..).copied().collect())
+}
 
 /// Guest ranges whose host pages the GPU imported (Vulkan external host
 /// memory). An import holds the physical pages it was made over: pages
@@ -400,6 +427,88 @@ static PINNED: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::ne
 
 pub fn pin(addr: u64, size: u64) {
     PINNED.lock().unwrap().push((addr, addr + size));
+}
+
+/// Guest memory moved into memory of the GPU's (Linux): the pages of a range
+/// are replaced, in place, by a mapping of a file descriptor (a dma-buf), so
+/// the title and the GPU share them without the driver having to hold on to
+/// the program's own pages (which it checks again at every submission).
+#[cfg(target_os = "linux")]
+pub mod moved {
+    use super::{GuestMemory, PAGE, PINNED};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+
+    /// The host range being moved now (end 0: none), and when a move last
+    /// ended (monotonic milliseconds).
+    static START: AtomicUsize = AtomicUsize::new(0);
+    static END: AtomicUsize = AtomicUsize::new(0);
+    static ENDED: AtomicU64 = AtomicU64::new(0);
+    static LAST: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+    /// Held while a range moves and while mappings change.
+    pub(super) static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn now_ms() -> u64 {
+        let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+        t.tv_sec as u64 * 1000 + t.tv_nsec as u64 / 1_000_000
+    }
+
+    /// For the fault handler: whether the fault at host address `a` was a
+    /// write into a range being moved (read-only meanwhile). Returns once
+    /// the move is over; the write then runs again. (Only calls that a
+    /// signal handler may make.)
+    pub fn waited(a: usize) -> bool {
+        let mut waited = false;
+        while (START.load(SeqCst)..END.load(SeqCst)).contains(&a) {
+            waited = true;
+            let t = libc::timespec { tv_sec: 0, tv_nsec: 50_000 };
+            unsafe { libc::nanosleep(&t, std::ptr::null_mut()) };
+        }
+        // Or the move ended between the fault and this look.
+        waited || ((LAST[0].load(SeqCst)..LAST[1].load(SeqCst)).contains(&a) && now_ms() < ENDED.load(SeqCst) + 200)
+    }
+
+    /// Replaces the pages of [addr, addr + size), contents kept, by a
+    /// shared mapping of `fd`. Reads go on meanwhile; writes wait. The
+    /// range then stays mapped whatever the title unmaps (as if pinned).
+    pub fn replace(mem: &GuestMemory, addr: u64, size: u64, fd: std::os::fd::BorrowedFd) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        let _lock = LOCK.lock().unwrap();
+        if !addr.is_multiple_of(PAGE) || !size.is_multiple_of(PAGE) || !super::mapped_now(addr, size) {
+            return Err("not whole mapped pages".into());
+        }
+        let (p, len) = (unsafe { mem.host_base().add(addr as usize) }, size as usize);
+        let map = |at: *mut u8, fixed: i32| {
+            let r = unsafe { libc::mmap(at as _, len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | fixed, fd.as_raw_fd(), 0) };
+            if r == libc::MAP_FAILED { Err(format!("mmap: {}", std::io::Error::last_os_error())) } else { Ok(r as *mut u8) }
+        };
+        let to = map(std::ptr::null_mut(), 0)?;
+        END.store(0, SeqCst);
+        START.store(p as usize, SeqCst);
+        END.store(p as usize + len, SeqCst);
+        let mut r = Err("mprotect failed".to_string());
+        if unsafe { libc::mprotect(p as _, len, libc::PROT_READ) } == 0 {
+            unsafe { std::ptr::copy_nonoverlapping(p, to, len) };
+            r = map(p, libc::MAP_FIXED).map(|_| ());
+        }
+        match &r {
+            Ok(()) => {
+                let mut pins = PINNED.lock().unwrap();
+                if !pins.iter().any(|&(a, b)| a <= addr && addr + size <= b) {
+                    pins.push((addr, addr + size));
+                }
+            }
+            Err(_) => unsafe {
+                libc::mprotect(p as _, len, libc::PROT_READ | libc::PROT_WRITE);
+            },
+        }
+        LAST[0].store(p as usize, SeqCst);
+        LAST[1].store(p as usize + len, SeqCst);
+        ENDED.store(now_ms(), SeqCst);
+        END.store(0, SeqCst);
+        unsafe { libc::munmap(to as _, len) };
+        r
+    }
 }
 
 pub fn unpin(addr: u64, size: u64) {
@@ -470,6 +579,17 @@ fn count_write(addr: u64, len: u64) {
     for p in first..=last {
         PAGE_WRITES[p as usize % WRITE_SLOTS].fetch_max(n, Release);
     }
+}
+
+/// Asks the CPU to fetch the start of `[p, p + len)` (a few cache lines;
+/// its own prefetching follows on from there). Any address will do.
+pub fn prefetch(p: *const u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    for at in (0..len.min(512)).step_by(64) {
+        unsafe { std::arch::x86_64::_mm_prefetch(p.wrapping_add(at) as *const i8, std::arch::x86_64::_MM_HINT_T0) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (p, len);
 }
 
 /// The current write count, for `unwritten_since` (read before copying).
@@ -662,6 +782,8 @@ impl GuestMemory {
         if self.overlaps(addr, end) {
             return Err(result::INVALID_CURRENT_MEMORY);
         }
+        #[cfg(target_os = "linux")]
+        let _lock = moved::LOCK.lock().unwrap();
         if !unsafe { os::commit(self.base.add(addr as usize), size as usize) } {
             return Err(result::OUT_OF_MEMORY);
         }
@@ -724,14 +846,16 @@ impl GuestMemory {
         MAP_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Published before the pages go, so lock-free readers stop first.
         self.publish();
+        #[cfg(target_os = "linux")]
+        let _lock = moved::LOCK.lock().unwrap();
         for (a, b, pinned) in pinned_pieces(addr, end) {
             let p = unsafe { self.base.add(a as usize) };
             if pinned {
                 unsafe { std::ptr::write_bytes(p, 0, (b - a) as usize) };
-                DECOMMITS.fetch_add(1, std::sync::atomic::Ordering::Release);
             } else {
                 unsafe { os::decommit(p, (b - a) as usize) };
             }
+            note_decommit(a, b);
         }
         Ok(())
     }
@@ -834,6 +958,28 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Writes pieces of [addr, addr + size) and nothing between them (other
+    /// threads may be writing there): `pieces` is given a function that
+    /// writes bytes at an offset from `addr`.
+    pub fn write_pieces(&mut self, addr: u64, size: u64, pieces: impl FnOnce(&mut dyn FnMut(u64, &[u8]))) -> KResult<()> {
+        if !self.is_mapped(addr, size) {
+            return Err(result::INVALID_ADDRESS);
+        }
+        let (mut from, mut to) = (u64::MAX, 0);
+        pieces(&mut |at, data| {
+            let end = at.saturating_add(data.len() as u64);
+            if end <= size {
+                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.base.add((addr + at) as usize), data.len()) };
+                (from, to) = (from.min(at), to.max(end));
+            }
+        });
+        if from < to {
+            count_write(addr + from, to - from);
+            note_write(addr + from, to - from);
+        }
+        Ok(())
+    }
+
     /// Copies guest memory within the address space (ranges must be mapped).
     pub fn copy(&mut self, dst: u64, src: u64, len: u64) -> KResult<()> {
         if !self.is_mapped(dst, len) || !self.is_mapped(src, len) {
@@ -916,6 +1062,30 @@ impl GuestMemory {
 #[cfg(test)]
 mod tests {
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn moved_range_keeps_contents_and_is_shared() {
+        use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+        let mut m = GuestMemory::new().unwrap();
+        m.map(0x20_0000, 0x4000, state::HEAP, perm::RW).unwrap();
+        m.write(0x20_1004, b"before").unwrap();
+        let fd = unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"moved".as_ptr(), 0)) };
+        assert_eq!(unsafe { libc::ftruncate(std::os::fd::AsRawFd::as_raw_fd(&fd), 0x2000) }, 0);
+        // (mapped_now looks at the memory made last: other tests make some.)
+        if moved::replace(&m, 0x20_1000, 0x2000, fd.as_fd()).is_err() {
+            return;
+        }
+        assert_eq!(m.read_vec(0x20_1004, 6).unwrap(), b"before");
+        m.write(0x20_1004, b"after!").unwrap();
+        let mut b = [0u8; 6];
+        std::os::unix::fs::FileExt::read_exact_at(&std::fs::File::from(fd), &mut b, 4).unwrap();
+        assert_eq!(&b, b"after!");
+        // Unmapped and mapped again: zeroes, still the same pages.
+        m.unmap(0x20_0000, 0x4000).unwrap();
+        m.map(0x20_0000, 0x4000, state::HEAP, perm::RW).unwrap();
+        assert_eq!(m.read_vec(0x20_1004, 6).unwrap(), [0; 6]);
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn texture_watch_reports_writes() {
@@ -952,6 +1122,17 @@ mod tests {
         assert_eq!(m.written_pages(0x10_0000, 0x4000), Some(vec![]));
     }
     use super::*;
+
+    /// What was unmapped is named, not only counted. (Other tests unmap too.)
+    #[test]
+    fn decommits_are_named() {
+        let mut m = GuestMemory::new().unwrap();
+        m.map(0x40_0000, 0x8000, state::HEAP, perm::RW).unwrap();
+        let mut seen = 0;
+        let _ = decommitted_since(&mut seen);
+        m.unmap(0x40_2000, 0x3000).unwrap();
+        assert!(decommitted_since(&mut seen).unwrap().contains(&(0x40_2000, 0x40_5000)));
+    }
 
     #[test]
     fn mapped_check_cache_sees_unmaps_and_other_memories() {

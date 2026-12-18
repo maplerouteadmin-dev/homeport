@@ -150,6 +150,8 @@ pub fn dispatch(k: &mut Kernel, cpu: &mut Cpu, imm: u32) {
         }
         0x07 => {
             k.log_line("[swrc] svcExitProcess");
+            let trace: Vec<String> = backtrace(k, cpu).iter().map(|a| format!("0x{a:x}")).collect();
+            k.log_line(format!("[swrc] exit backtrace: {}", trace.join(" <- ")));
             if k.exit_code.is_none() {
                 k.exit_code = Some(0);
             }
@@ -197,6 +199,10 @@ pub fn dispatch(k: &mut Kernel, cpu: &mut Cpu, imm: u32) {
         0x11 | 0x12 | 0x17 => {
             let h = w(0);
             cpu.x[0] = match k.get(h) {
+                // ResetSignal fails when there was nothing to reset.
+                Some(Object::Event(e)) if imm == 0x17 && !e.is_signaled() && crate::quirks::tells_unsignaled_resets(k.program_id) => {
+                    result::INVALID_STATE as u64
+                }
                 Some(Object::Event(e)) => {
                     if imm == 0x11 {
                         e.signal()
@@ -412,7 +418,12 @@ fn unmap_physical(k: &mut Kernel, addr: u64, size: u64) -> KResult<()> {
 }
 
 fn map_memory(k: &mut Kernel, dst: u64, src: u64, size: u64) -> KResult<()> {
-    let ok_dst = in_region(dst, size, layout::STACK_BASE, layout::GUEST_STACK_SIZE) || in_region(dst, size, k.alias.0, k.alias.1);
+    // The SDK of firmware 1.0.0's time (Breath of the Wild 1.0.0) doesn't ask
+    // for the stack region (GetInfo 14 and 15 came with 2.0.0): it maps its
+    // thread stacks at random in the 36-bit address space's fixed one.
+    let ok_dst = in_region(dst, size, layout::STACK_BASE, layout::GUEST_STACK_SIZE)
+        || in_region(dst, size, k.alias.0, k.alias.1)
+        || in_region(dst, size, layout::OLD_STACK_BASE, layout::OLD_STACK_SIZE);
     if !ok_dst {
         return Err(result::INVALID_MEMORY_REGION);
     }

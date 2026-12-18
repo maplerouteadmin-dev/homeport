@@ -101,6 +101,9 @@ fn register_locals(body: &str) -> (String, String) {
 /// function that called setjmp, an unwind to one of its setjmp return
 /// addresses (a longjmp from deeper down another call) resumes there.
 fn after_call(f: &Function, ret: u64) -> String {
+    if f.v8 {
+        return format!("SWRC_V8_AFTER_CALL(0x{ret:x}ull);");
+    }
     if f.resume.is_empty() {
         return format!("SWRC_AFTER_CALL(0x{ret:x}ull);");
     }
@@ -110,6 +113,23 @@ fn after_call(f: &Function, ret: u64) -> String {
     }
     s.push_str(" default: return; } }");
     s
+}
+
+/// A branch out of the function: the callee returns to this one's caller. In
+/// V8's builtins a real tail call (`SWRC_V8_TAIL`), as a script is one long
+/// chain of them.
+fn tail(prog: &Program, f: &Function, t: u64) -> String {
+    if f.v8 && prog.functions.contains_key(&t) {
+        format!("SWRC_V8_TAIL({});", fn_name(t))
+    } else {
+        format!("{SPILL}{} SWRC_RETURN();", call(prog, t))
+    }
+}
+
+/// `ldr x17, [x17]; br x17`: how V8's CEntry leaves for the handler of an
+/// exception, once the stack pointer is the catching frame's.
+fn v8_throws(f: &Function, a: u64) -> bool {
+    f.v8 && f.insns.get(&a).is_some_and(|l| l.word == 0xd61f_0220) && f.insns.get(&(a - 4)).is_some_and(|l| l.word == 0xf940_0231)
 }
 
 /// Libraries whose functions one thread at a time may run (by symbol
@@ -180,6 +200,9 @@ fn emit_function(out: &mut String, prog: &Program, f: &Function) {
     }
     // Return address on entry: a `ret` to anywhere else continues there.
     out.push_str("    const uint64_t ra = c->x[30]; (void)ra;\n");
+    if f.v8 {
+        out.push_str("    const uint64_t esp = c->x[31]; (void)esp;\n");
+    }
     // Call tracing (SWRC_CALLTRACE): reports the entry when enabled.
     let _ = writeln!(out, "    SWRC_TRACE(0x{:x}ull);", f.start);
     if f.hle_try && !f.skipped {
@@ -224,7 +247,7 @@ fn emit_function(out: &mut String, prog: &Program, f: &Function) {
                 if local(*t) {
                     let _ = write!(s, " goto L_{t:x};");
                 } else {
-                    let _ = write!(s, " {SPILL}{} SWRC_RETURN();", call(prog, *t));
+                    let _ = write!(s, " {}", tail(prog, f, *t));
                 }
                 false
             }
@@ -232,7 +255,7 @@ fn emit_function(out: &mut String, prog: &Program, f: &Function) {
                 if local(*target) {
                     let _ = write!(s, " if ({cond}) goto L_{target:x};");
                 } else {
-                    let _ = write!(s, " if ({cond}) {{ {SPILL}{} SWRC_RETURN(); }}", call(prog, *target));
+                    let _ = write!(s, " if ({cond}) {{ {} }}", tail(prog, f, *target));
                 }
                 true
             }
@@ -264,6 +287,10 @@ fn emit_function(out: &mut String, prog: &Program, f: &Function) {
                         }
                     }
                     let _ = write!(s, " default: {SPILL}swrc_ijump(c, m, t, 0x{a:x}ull, 0x{:x}ull); SWRC_RETURN(); }} }}", f.start);
+                } else if v8_throws(f, a) {
+                    let _ = write!(s, " SWRC_V8_THROW({e});");
+                } else if f.v8 {
+                    let _ = write!(s, " {{ uint64_t t = {e}; SWRC_V8_JUMP(t); swrc_ijump(c, m, t, 0x{a:x}ull, 0x{:x}ull); SWRC_RETURN(); }}", f.start);
                 } else {
                     let _ = write!(
                         s,

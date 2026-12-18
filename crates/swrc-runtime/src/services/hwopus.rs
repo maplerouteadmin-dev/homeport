@@ -2,13 +2,14 @@
 //! (movie soundtracks, streamed music and voice).
 //!
 //! Packets are decoded with a pure-Rust Opus decoder (the opus1 crate).
-//! Where it cannot be used (multistream layouts of more than one stream),
-//! silence of the exact length each packet holds is produced instead: the
-//! sample count comes from the packet's TOC byte (RFC 6716 section 3.1), so
-//! a player that paces itself by decoded audio still runs at the right speed.
+//! Where it cannot be used (a layout it refuses), silence of the exact
+//! length each packet holds is produced instead: the sample count comes from
+//! the packet's TOC byte (RFC 6716 section 3.1), so a player that paces
+//! itself by decoded audio still runs at the right speed.
 
 use super::{Ctx, Reply, Service, unknown, write_out};
 use crate::ipc::Request;
+use opus1::multistream::MultistreamDecoder;
 
 /// Per-channel samples in an Opus packet at `rate` Hz (0 if malformed).
 pub fn packet_samples(packet: &[u8], rate: u32) -> u32 {
@@ -44,17 +45,37 @@ impl Service for HwOpus {
             }
             // ...ForMultiStream(params in a buffer)
             2 | 6 => {
-                // {rate, channels, streams, coupled streams, mapping[256]}
-                let p = req.in_buffer(0).and_then(|b| ctx.mem.read_vec(b.addr, 16).ok()).unwrap_or_default();
+                // {rate, channels, streams, coupled streams, mapping[256]};
+                // Ex has {large frames, padding} before the mapping.
+                let size = if req.cmd == 2 { 0x110 } else { 0x118 };
+                let p = req.in_buffer(0).and_then(|b| ctx.mem.read_vec(b.addr, size).ok()).unwrap_or_default();
                 let w = |o: usize| p.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
                 let (rate, channels, streams) = (w(0).max(8000), w(4).clamp(1, 255), w(8).max(1));
                 ctx.log.push(format!(
                     "[swrc] hwopus: multistream decoder at {rate} Hz, {channels} channels, {streams} streams"
                 ));
-                Reply::ok().move_service(Box::new(Decoder::new(rate, channels, streams)))
+                let mut d = Decoder::new(rate, channels, streams);
+                let mapping = p.len().checked_sub(0x100).and_then(|o| p[o..].get(..channels as usize));
+                if d.opus.is_none()
+                    && let (Some(r), Some(m)) = (sample_rate(rate), mapping)
+                {
+                    match MultistreamDecoder::new(r, channels as usize, streams as usize, w(12) as usize, m) {
+                        Ok(o) => d.multi = Some(o),
+                        Err(e) => ctx.log.push(format!("[swrc] hwopus: {w3} coupled streams, mapping {m:?}: {e:?}; silence", w3 = w(12))),
+                    }
+                }
+                Reply::ok().move_service(Box::new(d))
             }
             // GetWorkBufferSize(...): any generous size works.
             1 | 3 | 5 | 7 | 8 => Reply::ok().u32(0x4_C000 + 0x1_0000 * req.arg_u32(4).clamp(1, 8)),
+            // GetWorkBufferSizeForMultiStreamExEx (SDK 16; the parameters in
+            // a buffer, as for opening one). A size of 0 and the title opened
+            // no decoder: Unicorn Overlord had no sound at all.
+            9 => {
+                let p = req.in_buffer(0).and_then(|b| ctx.mem.read_vec(b.addr, 16).ok()).unwrap_or_default();
+                let streams = p.get(8..12).map_or(1, |b| u32::from_le_bytes(b.try_into().unwrap()));
+                Reply::ok().u32(0x4_C000 + 0x1_0000 * streams.clamp(1, 255))
+            }
             c => unknown(ctx, "hwopus", c),
         }
     }
@@ -65,6 +86,8 @@ struct Decoder {
     channels: u32,
     /// The real decoder (single stream, mono or stereo).
     opus: Option<opus1::OpusDecoder>,
+    /// Or the one for several streams or channels.
+    multi: Option<MultistreamDecoder>,
 }
 
 fn sample_rate(rate: u32) -> Option<opus1::SampleRate> {
@@ -90,7 +113,12 @@ impl Decoder {
             (Some(r), Some(c), 1) => opus1::OpusDecoder::new(r, c).ok(),
             _ => None,
         };
-        Decoder { rate, channels, opus }
+        Decoder {
+            rate,
+            channels,
+            opus,
+            multi: None,
+        }
     }
 
     /// Decodes the packets in input buffer 0 into output buffer 0.
@@ -106,11 +134,15 @@ impl Decoder {
         let packet = input.get(8..8 + size).ok_or(OPUS_INVALID_INPUT)?;
         let mut samples = packet_samples(packet, self.rate);
         let mut pcm = vec![0i16; samples as usize * self.channels as usize];
-        if let Some(d) = self.opus.as_mut() {
-            match d.decode_i16(packet, samples as usize, &mut pcm) {
-                Ok(n) => samples = n as u32,
-                Err(_) => pcm.iter_mut().for_each(|v| *v = 0),
-            }
+        let decoded = match (self.opus.as_mut(), self.multi.as_mut()) {
+            (Some(d), _) => Some(d.decode_i16(packet, samples as usize, &mut pcm).ok()),
+            (None, Some(d)) => Some(d.decode_i16(packet, samples as usize, &mut pcm).ok()),
+            (None, None) => None,
+        };
+        match decoded {
+            Some(Some(n)) => samples = n as u32,
+            Some(None) => pcm.iter_mut().for_each(|v| *v = 0),
+            None => {}
         }
         let bytes: Vec<u8> = pcm[..samples as usize * self.channels as usize].iter().flat_map(|v| v.to_le_bytes()).collect();
         write_out(ctx, req, 0, &bytes)?;

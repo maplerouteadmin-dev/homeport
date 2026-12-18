@@ -1,0 +1,24 @@
+# Unicorn Overlord 1.05: recompile settings, used by `swrc recomp` for this
+# title id.
+
+# Its scripts (AngelScript) call the game's functions through a hand-written
+# trampoline that fills the argument registers from an array: a jump back
+# from the end of a run of eight loads by the number of arguments (0 to 8).
+# One run for the vector registers, one for the general ones.
+[[jump_tables]]
+branch = 0x85f8dc0
+targets = [0x85f8dc4, 0x85f8dc8, 0x85f8dcc, 0x85f8dd0, 0x85f8dd4, 0x85f8dd8, 0x85f8ddc, 0x85f8de0, 0x85f8de4]
+
+[[jump_tables]]
+branch = 0x85f8df0
+targets = [0x85f8df4, 0x85f8df8, 0x85f8dfc, 0x85f8e00, 0x85f8e04, 0x85f8e08, 0x85f8e0c, 0x85f8e10, 0x85f8e14]
+
+# The same for a result of up to four doubles or floats, stored from the
+# vector registers.
+[[jump_tables]]
+branch = 0x85f8d48
+targets = [0x85f8d4c, 0x85f8d50, 0x85f8d54, 0x85f8d58, 0x85f8d5c]
+
+[[jump_tables]]
+branch = 0x85f8d68
+targets = [0x85f8d6c, 0x85f8d70, 0x85f8d74, 0x85f8d78, 0x85f8d7c]

@@ -77,6 +77,108 @@ fn find_address(img: &Image, lo: u64, mut pc: u64, reg: u32) -> Option<u64> {
     None
 }
 
+/// Set by the config's `follow_paths`.
+static FOLLOW_PATHS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// (target, source) of every direct branch in a program, sorted.
+type Branches = std::sync::Arc<Vec<(u64, u64)>>;
+/// Those of the program being analyzed, filled when paths are followed. A
+/// game's NROs are analyzed in the same process as its main program.
+static BRANCHES: std::sync::Mutex<Option<((u64, usize, (u64, u64)), Branches)>> = std::sync::Mutex::new(None);
+
+fn branches(img: &Image) -> Branches {
+    let key = (img.base, img.mem.len(), img.text);
+    let mut cached = BRANCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((k, v)) = &*cached
+        && *k == key
+    {
+        return v.clone();
+    }
+    let mut v: Vec<(u64, u64)> = (0..img.mem.len() as u64 / 4)
+        .map(|i| img.base + i * 4)
+        .filter(|a| img.in_text(*a))
+        .filter_map(|a| branch_target(img.read_u32(a)?, a).map(|(t, _)| (t, a)))
+        .collect();
+    v.sort_unstable();
+    let v = Branches::new(v);
+    *cached = Some((key, v.clone()));
+    v
+}
+
+/// Finds table addresses along the branches that lead to a switch (see
+/// `Config::follow_paths`), where the scan up the listing disagrees.
+pub fn follow_paths(on: bool) {
+    FOLLOW_PATHS.store(on, std::sync::atomic::Ordering::Relaxed);
+    *BRANCHES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Where a direct branch goes (not `bl`), and whether it always does.
+fn branch_target(w: u32, pc: u64) -> Option<(u64, bool)> {
+    let to = |off: i64| pc.wrapping_add((off * 4) as u64);
+    if w & 0xFC00_0000 == 0x1400_0000 {
+        return Some((to(sext(bits(w, 0, 26) as u64, 26)), true));
+    }
+    if w & 0xFF00_0010 == 0x5400_0000 || w & 0x7E00_0000 == 0x3400_0000 {
+        return Some((to(sext(bits(w, 5, 19) as u64, 19)), false));
+    }
+    (w & 0x7E00_0000 == 0x3600_0000).then(|| (to(sext(bits(w, 5, 14) as u64, 14)), false))
+}
+
+/// The address `reg` holds at `pc`, found by walking back along the code's
+/// branches: the one every path that sets it agrees on. None if they don't,
+/// or none is found (paths through a computed jump or a spill end there).
+fn address_on_paths(img: &Image, lo: u64, pc: u64, reg: u32) -> Option<u64> {
+    let branches = branches(img);
+    let mut found: Option<u64> = None;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut todo = vec![(pc, reg, 0u64)];
+    while let Some((at, want, offset)) = todo.pop() {
+        if !seen.insert((at, want, offset)) || seen.len() > 20_000 {
+            continue;
+        }
+        // What can run just before `at`: branches to it, and the
+        // instruction above unless that one never goes on.
+        let from = branches.partition_point(|b| b.0 < at);
+        let mut before: Vec<u64> = branches[from..].iter().take_while(|b| b.0 == at).map(|b| b.1).filter(|a| *a >= lo).collect();
+        if at >= lo + 4
+            && let Some(w) = img.read_u32(at - 4)
+            && !branch_target(w, at - 4).is_some_and(|(_, always)| always)
+            && !matches!(w & 0xFFFF_FC1F, 0xD61F_0000 | 0xD65F_0000) // br, ret
+        {
+            before.push(at - 4);
+        }
+        for p in before {
+            let Some(w) = img.read_u32(p) else { continue };
+            let rd = bits(w, 0, 5);
+            if rd == want && w & 0xFFE0_FFE0 == 0xAA00_03E0 {
+                todo.push((p, bits(w, 16, 5), offset));
+                continue;
+            }
+            if rd == want && w & 0xFF80_0000 == 0x9100_0000 {
+                if offset == 0 && bits(w, 5, 5) != 31 {
+                    todo.push((p, bits(w, 5, 5), (bits(w, 10, 12) as u64) << (12 * bits(w, 22, 1))));
+                }
+                continue;
+            }
+            if let Some((_, a)) = adrp_target(w, p).or_else(|| adr_target(w, p)).filter(|(r, _)| *r == want) {
+                if found.is_some_and(|f| f != a + offset) {
+                    return None;
+                }
+                found = Some(a + offset);
+                continue;
+            }
+            // Set to something else, or lost in a call: not this path.
+            let pair = w & 0x3A40_0000 == 0x2840_0000 && bits(w, 26, 1) == 0 && bits(w, 10, 5) == want;
+            let exclusive = w & 0x3F40_0000 == 0x0840_0000 && rd == want;
+            let call = (w & 0xFC00_0000 == 0x9400_0000 || w & 0xFFFF_FC1F == 0xD63F_0000) && want <= 18;
+            if (writes_rd(w) && !writes_vector(w) && rd == want) || (w & 0x3A40_0000 == 0x2840_0000 && rd == want) || pair || exclusive || call {
+                continue;
+            }
+            todo.push((p, want, offset));
+        }
+    }
+    found
+}
+
 /// The address the first `adrp xR, page; add xR, xR, #off` after `pc` puts
 /// in `reg` (within 16,384 instructions).
 fn address_set_after(img: &Image, pc: u64, reg: u32) -> Option<u64> {
@@ -550,8 +652,59 @@ fn nearby_tables(img: &Image, func_start: u64, br_pc: u64, any: bool) -> Vec<u64
     if sure.is_empty() && any { maybe } else { sure }
 }
 
+/// `detect`, and a second look at compact switches (`adr xB, <after the br>;
+/// ldrb/ldrh wE, [xT, wI..]; add xD, xB, xE, lsl #2; br xD`) whose table was
+/// found through copies of xT, or doesn't lead to the instruction after the
+/// br: V8's scanner (Civilization VII) keeps its tables in registers it
+/// shuffles at the end of a loop placed above the switch, and the copies lead
+/// to another table. Tries every address adrp + add or adr puts in xT itself,
+/// the nearest before the br first.
+pub fn detect_compact(img: &Image, func_start: u64, br_pc: u64) -> Option<Vec<u64>> {
+    let found = detect(img, func_start, br_pc);
+    let mut table_reg = None;
+    trace_with(img, func_start, br_pc, None, &mut table_reg);
+    let Some((reg, copied)) = table_reg else { return found };
+    if !copied && found.as_ref().is_some_and(|t| t.contains(&(br_pc + 4))) {
+        return found;
+    }
+    const AHEAD: u64 = 0x1_0000;
+    let before = (1..=br_pc.saturating_sub(func_start) / 4).map(|i| br_pc - 4 * i);
+    let after = (br_pc + 4..br_pc + AHEAD).step_by(4);
+    for p in before.chain(after) {
+        let Some(w) = img.read_u32(p) else { break };
+        let table = if let Some((rd, a)) = adr_target(w, p) {
+            (rd == reg).then_some(a)
+        } else if let Some((rd, page)) = adrp_target(w, p) {
+            (1..=8u64).find_map(|i| {
+                let n = img.read_u32(p + 4 * i)?;
+                (n & 0xFFC0_0000 == 0x9100_0000 && bits(n, 5, 5) == rd && bits(n, 0, 5) == reg).then_some(page + bits(n, 10, 12) as u64)
+            })
+        } else {
+            None
+        };
+        let Some(table) = table else { continue };
+        if let Some(mut t) = trace_with(img, func_start, br_pc, Some(table), &mut None)
+            && t.contains(&(br_pc + 4))
+        {
+            // As in `detect`: an extra case label is harmless.
+            t.extend(found.into_iter().flatten());
+            t.sort_unstable();
+            t.dedup();
+            return Some(t);
+        }
+    }
+    found
+}
+
 /// The table jump at `br_pc` by following its registers back.
 fn trace(img: &Image, func_start: u64, br_pc: u64) -> Option<Vec<u64>> {
+    trace_with(img, func_start, br_pc, None, &mut None)
+}
+
+/// `trace`, given the table's address if it is `known`, and telling which
+/// register holds it in a switch with entries of 8 or 16 bits, and whether
+/// the nearest instruction before the load to write it is a copy.
+fn trace_with(img: &Image, func_start: u64, br_pc: u64, known: Option<u64>, table_in: &mut Option<(u32, bool)>) -> Option<Vec<u64>> {
     let br = img.read_u32(br_pc)?;
     if br & 0xFFFF_FC1F != 0xD61F_0000 {
         return None;
@@ -659,6 +812,21 @@ fn trace(img: &Image, func_start: u64, br_pc: u64) -> Option<Vec<u64>> {
     let signed_load = opc >= 2;
     let (table_reg, index_reg) = (bits(load, 5, 5), bits(load, 16, 5));
     let size = bits(load, 30, 2);
+    if size < 2 && !signed_load && base == br_pc + 4 {
+        let copied = (1..=2048u64)
+            .map(|i| load_pc.wrapping_sub(4 * i))
+            .take_while(|p| *p >= func_start)
+            .find_map(|p| {
+                let w = img.read_u32(p)?;
+                (bits(w, 0, 5) == table_reg).then(|| {
+                    let mov = w & 0xFFE0_FFE0 == 0xAA00_03E0;
+                    let reload = w & 0xFFC0_03E0 == 0xF940_03E0;
+                    let address = w & 0xFF80_0000 == 0x9100_0000 || adrp_target(w, p).is_some() || adr_target(w, p).is_some();
+                    (mov || reload || address).then_some(mov || reload)
+                })?
+            });
+        *table_in = Some((table_reg, copied.unwrap_or(false)));
+    }
     let (count, exact, guess) = match bound(img, func_start, load_pc, index_reg) {
         Some(Bound::Exact(n)) => (n, true, false),
         Some(Bound::AtMost(n)) => (n, false, false),
@@ -680,7 +848,18 @@ fn trace(img: &Image, func_start: u64, br_pc: u64) -> Option<Vec<u64>> {
     // 0xb4cfa74 with `adrp x26; add x26` at 0xb4d0090) by the first
     // adrp + add into that register after it. Entries are then only taken
     // while they point into this function.
-    let (table, guess) = match find_address(img, func_start, load_pc, table_reg) {
+    let mut above = known.or_else(|| find_address(img, func_start, load_pc, table_reg));
+    if known.is_none()
+        && FOLLOW_PATHS.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some(a) = address_on_paths(img, func_start, load_pc, table_reg)
+        && above != Some(a)
+    {
+        if std::env::var_os("SWRC_JTLOG").is_some() {
+            eprintln!("[jt] {br_pc:#x}: table {a:#x} along its branches, {above:x?} up the listing (function {func_start:#x})");
+        }
+        above = Some(a);
+    }
+    let (table, guess) = match above {
         Some(t) => (t, guess),
         None => match address_set_after(img, br_pc, table_reg) {
             Some(t) => (t, true),
@@ -697,11 +876,12 @@ fn trace(img: &Image, func_start: u64, br_pc: u64) -> Option<Vec<u64>> {
     // the same index can undercount, and an extra case label is harmless
     // where a missing one stops the program.
     const EXTRA: u64 = 16;
+    let extra = if known.is_some() { 0 } else { EXTRA };
     // Either side of the start: a shared tail split off as its own function
     // jumps back into the code before it (Animal Crossing 3.0.3's
     // 0xb5220e0, cases from 0xb521fd8).
     const NEAR: u64 = 0x2_0000;
-    for i in 0..if guess { count } else { count + EXTRA } {
+    for i in 0..if guess { count } else { count + extra } {
         let a = table + i * esize;
         let beyond = i >= count || guess;
         let raw = match esize {
@@ -763,6 +943,43 @@ fn trace(img: &Image, func_start: u64, br_pc: u64) -> Option<Vec<u64>> {
 mod tests {
     use super::*;
     use swrc_formats::nso::{Nso, Segment};
+
+    #[test]
+    fn table_address_set_on_the_path_not_above() {
+        // The code right above the switch belongs to another switch; the one
+        // that leads here jumps over it. (The only test that may use
+        // address_on_paths: its branch list is kept for the process.)
+        let code: [u32; 7] = [
+            0xB000_000B, // adrp x11, 0x11000
+            0x9100_816B, // add x11, x11, #0x20
+            0x1400_0004, // b +0x10
+            0xB000_000B, // adrp x11, 0x11000
+            0x9101_816B, // add x11, x11, #0x60
+            0xD65F_03C0, // ret
+            0x3868_696A, // ldrb w10, [x11, x8]
+        ];
+        let base = 0x10000u64;
+        let mut text = vec![0u8; 0x200];
+        for (i, w) in code.iter().enumerate() {
+            text[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let nso = Nso {
+            text: Segment { memory_offset: 0, bytes: text },
+            rodata: Segment {
+                memory_offset: 0x1000,
+                bytes: vec![0; 0x100],
+            },
+            data: Segment {
+                memory_offset: 0x2000,
+                bytes: vec![0; 0x10],
+            },
+            bss_size: 0,
+            module_id: [0; 32],
+        };
+        let img = crate::image::from_module(&nso, base).unwrap();
+        assert_eq!(find_address(&img, base, base + 0x18, 11), Some(0x11060));
+        assert_eq!(address_on_paths(&img, base, base + 0x18, 11), Some(0x11020));
+    }
 
     #[test]
     fn ccmp_bound() {
@@ -1164,5 +1381,54 @@ mod tests {
         let img = crate::image::from_module(&nso, base).unwrap();
         assert_eq!(trace(&img, base, base + 0x24), None);
         assert_eq!(detect(&img, base, base + 0x24), Some(cases));
+    }
+
+    #[test]
+    fn compact_switch_with_shuffled_table_registers() {
+        // x23 holds the switch's table; the end of a loop placed above it
+        // puts x27 (another table) there.
+        let code: [u32; 12] = [
+            0xB000_001B, // adrp x27, 0x11000
+            0x9101_037B, // add x27, x27, #0x40
+            0xB000_0017, // adrp x23, 0x11000
+            0x9100_82F7, // add x23, x23, #0x20
+            0x1400_0002, // b 0x18
+            0xAA1B_03F7, // mov x23, x27
+            0x7100_0C1F, // cmp w0, #3
+            0x5400_0128, // b.hi 0x40
+            0x1000_0088, // adr x8, 0x30
+            0x7860_7AE9, // ldrh w9, [x23, x0, lsl #1]
+            0x8B09_0908, // add x8, x8, x9, lsl #2
+            0xD61F_0100, // br x8
+        ];
+        let base = 0x10000u64;
+        let mut text = vec![0u8; 0x100];
+        for (i, w) in code.iter().enumerate() {
+            text[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut ro = vec![0u8; 0x100];
+        for i in 0..4u16 {
+            ro[0x20 + i as usize * 2..][..2].copy_from_slice(&i.to_le_bytes());
+        }
+        for i in 0..32u16 {
+            ro[0x40 + i as usize * 2..][..2].copy_from_slice(&(5 + i % 4).to_le_bytes());
+        }
+        let nso = Nso {
+            text: Segment { memory_offset: 0, bytes: text },
+            rodata: Segment {
+                memory_offset: 0x1000,
+                bytes: ro,
+            },
+            data: Segment {
+                memory_offset: 0x2000,
+                bytes: vec![0; 0x10],
+            },
+            bss_size: 0,
+            module_id: [0; 32],
+        };
+        let img = crate::image::from_module(&nso, base).unwrap();
+        let at = |n: u64| base + 0x30 + 4 * n;
+        assert_eq!(detect(&img, base, base + 0x2C), Some((5..9).map(at).collect()));
+        assert_eq!(detect_compact(&img, base, base + 0x2C), Some([0, 1, 2, 3, 5, 6, 7, 8].map(at).to_vec()));
     }
 }

@@ -403,6 +403,7 @@ fn translate_in_background(dir: &Path, job: Job) {
                     let job = rx.lock().unwrap().recv();
                     let Ok((key, p, extra)) = job else { return };
                     let started = std::time::Instant::now();
+                    slow_down(&key);
                     let r = t.translate_with(&p, &extra);
                     if let Ok(tr) = &r {
                         PRELOADED.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.clone(), tr.clone());
@@ -426,6 +427,27 @@ fn translate_in_background(dir: &Path, job: Job) {
         std::sync::Mutex::new(tx)
     });
     let _ = tx.lock().unwrap().send(job);
+}
+
+/// SWRC_SLOW_SHADERS=ms[:from-to[:key]] (debugging): each background
+/// translation takes this much longer, only in these frames and for keys with
+/// this in them if given: a first visit as on a slow or busy machine.
+fn slow_down(key: &str) {
+    static SLOW: std::sync::LazyLock<Option<(u64, u64, u64, String)>> = std::sync::LazyLock::new(|| {
+        let v = crate::envs::var("SWRC_SLOW_SHADERS")?;
+        let mut p = v.split(':');
+        let ms = p.next()?.parse().ok()?;
+        let (from, to) = p.next().and_then(|r| r.split_once('-')).unwrap_or(("0", "999999999"));
+        Some((ms, from.parse().ok()?, to.parse().ok()?, p.next().unwrap_or("").to_string()))
+    });
+    if let Some((ms, from, to, k)) = &*SLOW {
+        let now = crate::nvn::presents();
+        let hit = now >= *from && now <= *to && key.contains(k.as_str());
+        eprintln!("[shaders] frame {now} {key} {}", if hit { "held back" } else { "translated" });
+        if hit {
+            std::thread::sleep(std::time::Duration::from_millis(*ms));
+        }
+    }
 }
 
 /// Background translations that failed, with their errors.
@@ -737,6 +759,61 @@ mod tests {
         assert_eq!(t.textures[0].slot, 45);
         assert_eq!(t.notes, vec!["x".to_string()]);
     }
+}
+
+/// How far into each uniform block a shader reads, in bytes, by binding
+/// number: the blocks it reads at constant offsets only (the translator
+/// declares every block as 64 KB of vectors, and titles bind that much for
+/// shaders that read a few of them).
+pub fn uniform_reach(spirv: &[u32]) -> std::collections::HashMap<u32, u32> {
+    use std::collections::HashMap;
+    const OP_CONSTANT: u32 = 43;
+    const OP_VARIABLE: u32 = 59;
+    const OP_ACCESS_CHAIN: [u32; 2] = [65, 66];
+    const OP_DECORATE: u32 = 71;
+    const DECORATION_BINDING: u32 = 33;
+    const STORAGE_UNIFORM: u32 = 2;
+    // Instructions that name variables without reading through them: names,
+    // the entry point's interface, decorations.
+    const HARMLESS: [u32; 7] = [5, 6, 15, 16, 71, 72, 59];
+    let mut constants: HashMap<u32, u32> = HashMap::new();
+    let mut bindings: HashMap<u32, u32> = HashMap::new();
+    // Variable -> bytes read; None: anything else than a constant offset.
+    let mut reach: HashMap<u32, Option<u32>> = HashMap::new();
+    let mut i = 5;
+    while i < spirv.len() {
+        let (op, n) = (spirv[i] & 0xFFFF, (spirv[i] >> 16) as usize);
+        if n == 0 || i + n > spirv.len() {
+            return HashMap::new();
+        }
+        let w = &spirv[i + 1..i + n];
+        if op == OP_CONSTANT && w.len() == 3 {
+            constants.insert(w[1], w[2]);
+        } else if op == OP_DECORATE && w.len() == 3 && w[1] == DECORATION_BINDING {
+            bindings.insert(w[0], w[2]);
+        } else if op == OP_VARIABLE && w.len() >= 3 && w[2] == STORAGE_UNIFORM {
+            reach.insert(w[1], Some(0));
+        } else if OP_ACCESS_CHAIN.contains(&op) && w.len() >= 5 && reach.contains_key(&w[2]) {
+            // Type, result, block, member 0, vector and maybe component.
+            let at = match (constants.get(&w[3]), constants.get(&w[4]), w.get(5).map(|c| constants.get(c))) {
+                (Some(0), Some(v), Some(Some(c))) => Some(v.saturating_mul(16).saturating_add(c.saturating_mul(4)).saturating_add(4)),
+                (Some(0), Some(v), _) => Some(v.saturating_mul(16).saturating_add(16)),
+                _ => None,
+            };
+            let r = reach.get_mut(&w[2]).unwrap();
+            *r = r.zip(at).map(|(a, b)| a.max(b));
+        } else if !HARMLESS.contains(&op) {
+            // (A literal that happens to equal the variable's number only
+            // costs the shortcut.)
+            for v in w {
+                if let Some(r) = reach.get_mut(v) {
+                    *r = None;
+                }
+            }
+        }
+        i += n;
+    }
+    reach.into_iter().filter_map(|(v, r)| Some((*bindings.get(&v)?, r?))).collect()
 }
 
 /// The input locations a SPIR-V vertex shader declares, with their numeric

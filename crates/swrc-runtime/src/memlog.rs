@@ -4,9 +4,32 @@
 //! the driver, C allocations).
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
-static HEAP: AtomicI64 = AtomicI64::new(0);
+/// The bytes counted, in parts: each thread adds to one of them. (One
+/// count for all was a cache line every allocating core fought over, a few
+/// percent of a Steam Deck's GPU thread.) Memory freed by another thread
+/// than its maker leaves both parts off; only the sum means something.
+#[repr(align(64))]
+struct Part(AtomicI64);
+static HEAP: [Part; 64] = [const { Part(AtomicI64::new(0)) }; 64];
+
+fn count(bytes: i64) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        // (No destructor and nothing allocated: safe inside the allocator.)
+        static PART: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    let i = PART.get();
+    let i = if i != usize::MAX {
+        i
+    } else {
+        let i = NEXT.fetch_add(1, Ordering::Relaxed) % HEAP.len();
+        PART.set(i);
+        i
+    };
+    HEAP[i].0.fetch_add(bytes, Ordering::Relaxed);
+}
 
 /// The system allocator, counting the bytes allocated.
 pub struct Counting;
@@ -15,25 +38,25 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let p = unsafe { System.alloc(l) };
         if !p.is_null() {
-            HEAP.fetch_add(l.size() as i64, Ordering::Relaxed);
+            count(l.size() as i64);
         }
         p
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         let p = unsafe { System.alloc_zeroed(l) };
         if !p.is_null() {
-            HEAP.fetch_add(l.size() as i64, Ordering::Relaxed);
+            count(l.size() as i64);
         }
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         unsafe { System.dealloc(p, l) };
-        HEAP.fetch_sub(l.size() as i64, Ordering::Relaxed);
+        count(-(l.size() as i64));
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         let q = unsafe { System.realloc(p, l, n) };
         if !q.is_null() {
-            HEAP.fetch_add(n as i64 - l.size() as i64, Ordering::Relaxed);
+            count(n as i64 - l.size() as i64);
         }
         q
     }
@@ -41,7 +64,7 @@ unsafe impl GlobalAlloc for Counting {
 
 /// Bytes on the Rust heap now (0 when [`Counting`] isn't the allocator).
 pub fn heap() -> i64 {
-    HEAP.load(Ordering::Relaxed)
+    HEAP.iter().map(|p| p.0.load(Ordering::Relaxed)).sum()
 }
 
 /// The process's private memory and working set, in bytes.

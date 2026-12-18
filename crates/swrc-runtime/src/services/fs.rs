@@ -8,6 +8,7 @@ use crate::ipc::Request;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const fn fs_err(desc: u32) -> u32 {
     2 | (desc << 9)
@@ -60,6 +61,17 @@ fn reply<T>(r: Result<T, u32>, f: impl FnOnce(T) -> Reply) -> Reply {
     }
 }
 
+/// The save data asked for doesn't exist.
+const TARGET_NOT_FOUND: u32 = fs_err(1002);
+
+/// Opening another title's save data fails when there is none, as on the
+/// console, instead of giving an empty one. Opt-in (quirks.rs): the titles
+/// that look for other titles' saves were all tested with empty ones.
+static FOREIGN_SAVES_MUST_EXIST: AtomicBool = AtomicBool::new(false);
+pub fn set_foreign_saves_must_exist(on: bool) {
+    FOREIGN_SAVES_MUST_EXIST.store(on, Ordering::Relaxed);
+}
+
 /// A host file shown at a fixed guest path (e.g. the running NRO, so libnx
 /// can mount its embedded RomFS).
 pub type Overlays = std::sync::Arc<Vec<(String, PathBuf)>>;
@@ -107,6 +119,14 @@ impl FspSrv {
 
     fn open_save(&self, ctx: &mut Ctx, attr: &[u8]) -> Reply {
         let dir = self.save_dir(ctx, attr);
+        // Another title's save (a demo's, an earlier game's): only there if
+        // that title made one. The own save is made when first opened.
+        if FOREIGN_SAVES_MUST_EXIST.load(Ordering::Relaxed)
+            && !dir.starts_with(self.save_root.join(format!("{:016x}", ctx.program_id)))
+            && fs::read_dir(&dir).map_or(true, |mut d| d.next().is_none())
+        {
+            return Reply::err(TARGET_NOT_FOUND);
+        }
         if let Err(e) = fs::create_dir_all(&dir) {
             ctx.log.push(format!("[swrc] fsp-srv: cannot create {}: {e}", dir.display()));
             return Reply::err(io_err(&e));
@@ -133,6 +153,20 @@ struct Storage {
 /// scenes). On a Switch the file system is another process, so the game's
 /// other threads keep running while one reads.
 const UNLOCKED_READ: usize = 64 * 1024;
+
+/// SWRC_DELAY_READS=ms[:MB/s] (debugging): the game's larger reads take this
+/// much longer, as from a card, to see whether a fault hangs on their timing.
+fn delay_read(n: usize) {
+    static DELAY: std::sync::LazyLock<Option<(f64, f64)>> = std::sync::LazyLock::new(|| {
+        let v = crate::envs::var("SWRC_DELAY_READS")?;
+        let (ms, rate) = v.split_once(':').unwrap_or((v, "0"));
+        Some((ms.parse().ok()?, rate.parse().ok()?))
+    });
+    if let Some((ms, rate)) = *DELAY {
+        let more = if rate > 0.0 { n as f64 / rate / 1e6 } else { 0.0 };
+        std::thread::sleep(std::time::Duration::from_secs_f64(ms / 1e3 + more));
+    }
+}
 
 /// Reads `buf.len()` bytes at `offset` without moving a shared position, so
 /// reads on several threads don't race.
@@ -172,6 +206,9 @@ impl Service for Storage {
                 let read = move |file: &File| {
                     let mut data = vec![0u8; n];
                     let t = std::time::Instant::now();
+                    if n >= UNLOCKED_READ {
+                        delay_read(n);
+                    }
                     read_exact_at(file, offset, &mut data).map(|()| (data, t.elapsed()))
                 };
                 let done = move |ctx: &mut Ctx, r: std::io::Result<(Vec<u8>, std::time::Duration)>| match r {
@@ -179,7 +216,7 @@ impl Service for Storage {
                         // SWRC_SLOW_READS: reads that took over 20 ms, asked to answered.
                         let all = asked.elapsed();
                         if crate::env_flag!("SWRC_IPCTIME") {
-                            eprintln!("[fsread] {:.3} s: {n} bytes at 0x{offset:x}, {:.1} ms asked to answered ({:.1} ms reading)", crate::services::audren_engine::clock_us() as f64 / 1e6, all.as_secs_f64() * 1e3, took.as_secs_f64() * 1e3);
+                            eprintln!("[fsread] frame {} {:.3} s: {n} bytes at 0x{offset:x}, {:.1} ms asked to answered ({:.1} ms reading)", crate::nvn::presents(), crate::services::audren_engine::clock_us() as f64 / 1e6, all.as_secs_f64() * 1e3, took.as_secs_f64() * 1e3);
                         }
                         if all.as_millis() >= 20 && crate::env_flag!("SWRC_SLOW_READS") {
                             ctx.log.push(format!(
@@ -246,8 +283,10 @@ impl Service for FspSrv {
                 let attr = req.args.get(8..).unwrap_or(&[]).to_vec();
                 self.open_save(ctx, &attr)
             }
-            // OpenDataStorageByCurrentProcess: the program's RomFS image
-            200 => {
+            // OpenDataStorageByCurrentProcess: the program's RomFS image.
+            // OpenPatchDataStorageByCurrentProcess: the same, asked for by old
+            // SDKs (Breath of the Wild 1.0.0); ours has the update in it.
+            200 | 203 => {
                 let Some(path) = &self.romfs else {
                     ctx.log.push("[swrc] fsp-srv: the program asked for its RomFS; pass it with --romfs".into());
                     return Reply::err(PATH_NOT_FOUND);
@@ -286,8 +325,8 @@ impl Service for FspSrv {
                 ));
                 Reply::err(PATH_NOT_FOUND)
             }
-            // OpenDataStorageByDataId (others) / OpenPatchDataStorageByCurrentProcess
-            201..=203 => {
+            // OpenDataStorageByDataId (others)
+            201 | 202 => {
                 ctx.log.push(format!("[swrc] fsp-srv: storage command {} is not supported yet", req.cmd));
                 Reply::err(UNSUPPORTED)
             }
@@ -324,6 +363,7 @@ impl Service for MultiCommitManager {
             }
             // Commit
             2 => {
+                crate::saveinfo::committed(None);
                 crate::saveinfo::game_saved();
                 Reply::ok()
             }
@@ -359,6 +399,17 @@ impl Service for FileSystem {
         "IFileSystem"
     }
     fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        // Changes to save data (create, delete, rename, clean).
+        if self.save && matches!(req.cmd, 0..=6 | 13) {
+            let root = self.root.clone();
+            return crate::saveinfo::write(&root, || self.run(ctx, req)).unwrap_or_else(Reply::ok);
+        }
+        self.run(ctx, req)
+    }
+}
+
+impl FileSystem {
+    fn run(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
         let p = self.path(ctx, req, 0);
         match req.cmd {
             // CreateFile(option, size, path)
@@ -396,7 +447,10 @@ impl Service for FileSystem {
                 let mode = req.arg_u32(0);
                 let f = OpenOptions::new().read(true).write(mode & 6 != 0).open(&p);
                 match f {
-                    Ok(f) if f.metadata().map(|m| m.is_file()).unwrap_or(false) => Reply::ok().move_service(Box::new(OpenFile { file: f })),
+                    Ok(f) if f.metadata().map(|m| m.is_file()).unwrap_or(false) => Reply::ok().move_service(Box::new(OpenFile {
+                        file: f,
+                        save: self.save.then(|| self.root.clone()),
+                    })),
                     Ok(_) => Reply::err(PATH_NOT_FOUND),
                     Err(e) => Reply::err(io_err(&e)),
                 }
@@ -409,6 +463,7 @@ impl Service for FileSystem {
             // Commit: on save data, the game just saved.
             10 => {
                 if self.save {
+                    crate::saveinfo::committed(Some(&self.root));
                     crate::saveinfo::game_saved();
                 }
                 Reply::ok()
@@ -462,6 +517,18 @@ fn unit(r: std::io::Result<()>) -> Reply {
 
 struct OpenFile {
     file: File,
+    /// The save data it belongs to.
+    save: Option<PathBuf>,
+}
+
+impl OpenFile {
+    fn change(&mut self, f: impl FnOnce(&mut File) -> std::io::Result<()>) -> Reply {
+        let file = &mut self.file;
+        match &self.save {
+            Some(root) => crate::saveinfo::write(root, || unit(f(file))).unwrap_or_else(Reply::ok),
+            None => unit(f(file)),
+        }
+    }
 }
 
 impl Service for OpenFile {
@@ -500,11 +567,10 @@ impl Service for OpenFile {
                     Ok(d) => d,
                     Err(e) => return Reply::err(e),
                 };
-                let r = self.file.seek(SeekFrom::Start(offset)).and_then(|_| self.file.write_all(&data));
-                unit(r)
+                self.change(|f| f.seek(SeekFrom::Start(offset)).and_then(|_| f.write_all(&data)))
             }
             2 => unit(self.file.flush()),
-            3 => unit(self.file.set_len(req.arg_u64(0))),
+            3 => self.change(|f| f.set_len(req.arg_u64(0))),
             4 => match self.file.metadata() {
                 Ok(m) => Reply::ok().u64(m.len()),
                 Err(e) => Reply::err(io_err(&e)),

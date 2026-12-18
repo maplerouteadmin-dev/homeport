@@ -199,6 +199,11 @@ pub fn build_with_flags(
         // gcc/clang: each file compiled by its own process, all cores at
         // once (one driver run compiles its files one after another), then
         // linked. Incremental as above, the stamp naming compiler and flags.
+        // Without a compiler nothing may be touched: another one in the stamp
+        // means every object goes, and they could not be made again.
+        if let Err(e) = quiet(Command::new(tool.path())).arg("--version").output() {
+            return Err(Error::Compile(format!("no C compiler found: {}: {e}", tool.path().display())));
+        }
         let o = format!("-O{}", opt_level.min(3));
         let pic = kind == Kind::SharedLibrary;
         let extra: Vec<String> = gcc_flags

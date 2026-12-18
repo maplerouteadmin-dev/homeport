@@ -387,6 +387,10 @@ impl Service for Acc {
             // ListOpenContextStoredUsers: the one playing.
             2 | 3 | 131 | 141 => {
                 let mut list = vec![0u8; 16 * 8];
+                if req.cmd == 131 && !crate::quirks::lists_stored_users(ctx.program_id) {
+                    let _ = write_out(ctx, req, 0, &list);
+                    return Reply::ok();
+                }
                 if matches!(req.cmd, 2 | 141) {
                     for (i, u) in users.iter().take(8).enumerate() {
                         list[16 * i..16 * i + 16].copy_from_slice(&u.uid);
@@ -409,8 +413,9 @@ impl Service for Acc {
             50 | 150 => Reply::ok().u32(0),
             // InitializeApplicationInfoV0 / InitializeApplicationInfo / ...Restricted
             100 | 140 | 160 => Reply::ok(),
-            // GetBaasAccountManagerForApplication(uid)
-            101 => Reply::ok().move_service(Box::new(NetworkAccount)),
+            // GetBaasAccountManagerForApplication(uid); LoadOpenContext(uid),
+            // the same for a user 131 lists (nn::account::PopOpenUsers)
+            101 | 130 => Reply::ok().move_service(Box::new(NetworkAccount)),
             // StoreSaveDataThumbnail / ClearSaveDataThumbnail
             110 | 111 => Reply::ok(),
             c => unknown(ctx, self.name, c),
@@ -841,7 +846,11 @@ impl Service for Friend {
     fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
         match req.cmd {
             // CreateFriendService
-            0 => Reply::ok().move_service(Box::new(FriendService::default())),
+            0 => Reply::ok().move_service(Box::new(FriendService {
+                completes: crate::quirks::completes_friend_calls(ctx.program_id),
+                seen: Default::default(),
+                done: None,
+            })),
             // CreateNotificationService(uid)
             1 => Reply::ok().move_service(Box::new(Acknowledge {
                 name: "friend INotificationService",
@@ -863,6 +872,22 @@ impl Service for Friend {
 #[derive(Default)]
 pub struct FriendService {
     seen: std::collections::HashSet<u32>,
+    /// Signal `done` when the session closes.
+    completes: bool,
+    done: Option<Arc<Event>>,
+}
+
+impl Drop for FriendService {
+    /// nn::friends makes each of its asynchronous calls on a session of its
+    /// own, keeps the result, closes the session, and only then expects the
+    /// event that tells the title it is done.
+    fn drop(&mut self) {
+        if self.completes
+            && let Some(e) = &self.done
+        {
+            e.signal();
+        }
+    }
 }
 
 impl Service for FriendService {
@@ -890,12 +915,66 @@ impl Service for FriendService {
                 let _ = write_out(ctx, req, 0, &key);
                 Reply::ok()
             }
+            // GetCompletionEvent
             0 => {
+                let e = self.done.get_or_insert_default().clone();
                 let mut r = ok_zero();
-                r.copy.push(event());
+                r.copy.push(Object::Event(e));
                 r
             }
             _ => ok_zero(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- nim:eca
+
+/// The eShop's web API for applications (nn::ec::ShopServiceAccessor), with
+/// no shop behind it: an accessor is made, and each request ends at once
+/// with an error. Civilization VII makes one at start; handed no object, it
+/// crashed.
+enum ShopService {
+    AccessServerInterface,
+    AccessServer,
+    Accessor,
+    Async,
+}
+
+impl Service for ShopService {
+    fn name(&self) -> &str {
+        match self {
+            ShopService::AccessServerInterface => "nim:eca",
+            ShopService::AccessServer => "nim IShopServiceAccessServer",
+            ShopService::Accessor => "nim IShopServiceAccessor",
+            ShopService::Async => "nim IShopServiceAsync",
+        }
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match (&self, req.cmd) {
+            // CreateServerInterface, and its newer form
+            (ShopService::AccessServerInterface, 0 | 5) => Reply::ok().move_service(Box::new(ShopService::AccessServer)),
+            // IsLargeResourceAvailable: no
+            (ShopService::AccessServerInterface, 4) => ok_zero(),
+            // CreateAccessorInterface
+            (ShopService::AccessServer, 0) => Reply::ok().move_service(Box::new(ShopService::Accessor)),
+            // CreateAsyncInterface -> the request and its completion event
+            (ShopService::Accessor, 0) => {
+                let e = Arc::new(Event::default());
+                e.signal();
+                let mut r = Reply::ok().move_service(Box::new(ShopService::Async));
+                r.copy.push(Object::Event(e));
+                r
+            }
+            // Cancel, Request, Prepare
+            (ShopService::Async, 0 | 4 | 5) => Reply::ok(),
+            // GetSize, Read: nim's "the server answered with an error",
+            // which nn::ec looks up with GetErrorCode (none).
+            (ShopService::Async, 1 | 2) => Reply::err(137 | (1453 << 9)),
+            (ShopService::Async, 3) => ok_zero(),
+            (_, c) => {
+                let name = self.name().to_owned();
+                unknown(ctx, &name, c)
+            }
         }
     }
 }
@@ -1113,6 +1192,7 @@ pub fn register(r: &mut super::Registry, shared_fonts: Option<PathBuf>, dlc: Vec
         r.register(name, move || Box::new(Friend { name }));
     }
     r.register("psm", || Box::new(Psm));
+    r.register("nim:eca", || Box::new(ShopService::AccessServerInterface));
     r.register("mm:u", || Box::new(Mm::default()));
     r.register("bcat:u", || Box::new(Bcat { name: "bcat:u" }));
     r.register("erpt:c", || Box::new(Acknowledge { name: "erpt:c", events: &[] }));

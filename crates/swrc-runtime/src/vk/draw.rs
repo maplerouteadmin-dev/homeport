@@ -25,6 +25,8 @@ struct Chunk {
 }
 
 const CHUNK: u64 = 16 << 20;
+/// The most one frame's copies may take.
+const MAX_CHUNKS: u64 = 1 << 30;
 
 /// Storage buffers bound with fewer bytes than this reach that far all the
 /// same. The console doesn't check a shader's reads against the bound size;
@@ -250,7 +252,7 @@ fn import_raw(
         format!("vkAllocateMemory (import): {e}")
     })?;
     unsafe { d.bind_buffer_memory(buffer, mem, 0) }.map_err(|e| format!("vkBindBufferMemory: {e}"))?;
-    Ok(Imported { buffer, memory: mem, size })
+    Ok(Imported { buffer, memory: mem, size, exported: false })
 }
 
 /// A guest memory pool imported as a buffer.
@@ -258,6 +260,9 @@ struct Imported {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     size: u64,
+    /// GPU memory now at the pool's addresses (`Resources::export`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    exported: bool,
 }
 
 type SamplerKey = ([u8; 32], bool, u32);
@@ -269,10 +274,48 @@ struct SlotRes {
     current: usize,
     descriptor_pools: Vec<vk::DescriptorPool>,
     pool_index: usize,
+    blocks: Vec<Block>,
+    blocks_used: usize,
+}
+
+/// A whole uniform block's room in GPU memory, kept by its slot: all zero
+/// from `used` on.
+struct Block {
+    buffer: vk::Buffer,
+    off: u64,
+    ptr: *mut u8,
+    used: usize,
+}
+
+/// The size of a block bound whole.
+const BLOCK: usize = 0x1_0000;
+/// How many are made at a time, and per slot at most.
+const BLOCKS: usize = 16;
+const MAX_BLOCKS: usize = 256;
+
+/// The bytes of `b` up to its last that isn't zero.
+fn used_bytes(b: &[u8]) -> usize {
+    let (chunks, rest) = b.as_chunks::<64>();
+    if rest.iter().any(|x| *x != 0) {
+        return b.len();
+    }
+    let zero = |c: &[u8; 64]| c.as_chunks::<8>().0.iter().fold(0, |a, w| a | u64::from_ne_bytes(*w)) == 0;
+    chunks.iter().rposition(|c| !zero(c)).map_or(0, |i| (i + 1) * 64)
+}
+
+const RECENT_COPIES: usize = 256;
+
+fn no_copies() -> [(u64, u64, vk::Buffer, u64, u64); RECENT_COPIES] {
+    [(0, 0, vk::Buffer::null(), 0, 0); RECENT_COPIES]
 }
 
 pub struct Resources {
     chunks: Vec<Chunk>,
+    /// The active slot's whole uniform blocks (`block_copy`), and every
+    /// slot's memory for them.
+    blocks: Vec<Block>,
+    blocks_used: usize,
+    block_memory: Vec<(vk::Buffer, vk::DeviceMemory)>,
     current: usize,
     /// Every submission slot's chunks and pools; the active slot's entry is
     /// an empty placeholder while its contents are in the fields above.
@@ -280,14 +323,20 @@ pub struct Resources {
     /// Imported guest memory, by start address: whole aligned chunks around
     /// the pools (see `chunk_for`), None where an import failed.
     imported: std::collections::BTreeMap<u64, Option<Imported>>,
-    /// Generation, base and size of the last pool containing a guest buffer.
-    last_pool: Option<(u64, u64, u64)>,
+    /// Generation, base and size of the last pools containing a guest
+    /// buffer (a draw's uniform buffers and meshes are often in different
+    /// pools: one entry missed, and the lookup locked the pool list).
+    last_pool: [(u64, u64, u64); 4],
+    /// The entry of `last_pool` replaced next.
+    last_pool_next: usize,
     /// Base, size and buffer of the last imported range used.
     last_imported: Option<(u64, u64, vk::Buffer)>,
     /// (descriptor, depth compare, anisotropy) -> sampler.
     samplers: crate::fasthash::FastMap<SamplerKey, vk::Sampler>,
-    /// The last sampler lookup (consecutive draws usually keep it bound).
-    last_sampler: Option<(SamplerKey, vk::Sampler)>,
+    /// The last few sampler lookups (a draw's textures usually have
+    /// samplers of their own: one entry missed most of the time).
+    last_sampler: [Option<(SamplerKey, vk::Sampler)>; 4],
+    last_sampler_next: usize,
     descriptor_pools: Vec<vk::DescriptorPool>,
     pool_index: usize,
     dummy_buffer: Option<(vk::Buffer, vk::DeviceMemory)>,
@@ -307,11 +356,19 @@ pub struct Resources {
     /// the title's threads write guest memory through services thousands of
     /// times a frame).
     copies: crate::fasthash::FastMap<(u64, u64), (vk::Buffer, u64, u64)>,
+    /// The last of them used, by address: draws in a row bind mostly the
+    /// same buffers, and the map is too large for the CPU's nearer caches.
+    /// (Address, size, buffer, offset, write count; size 0: none.)
+    recent_copies: Box<[(u64, u64, vk::Buffer, u64, u64); RECENT_COPIES]>,
     /// `guest` imports the pool even when not every pool is (`guest_written`).
     force_import: bool,
     /// Imports replaced by a larger one at the same address (kept: the GPU
     /// may still be using them; freed with the rest).
     outgrown: Vec<Imported>,
+    /// Exported ones (real memory, unlike imports) and how many more slots
+    /// have to be free again before the GPU is done with each.
+    #[cfg(target_os = "linux")]
+    retired: Vec<(Imported, usize)>,
     pub pipelines: super::pipeline::Cache,
     pub draws: u64,
 }
@@ -342,10 +399,12 @@ pub enum Res {
     /// Bytes for this draw only (program constants, the support buffer).
     /// Shared bytes: the same allocation is uploaded once per slot.
     Bytes(std::sync::Arc<[u8]>),
-    /// A texture and its sampler descriptor (pool format).
-    Texture { surface: Surface, sampler: [u8; 32], swizzle: u16 },
-    /// An image a shader reads and writes (a storage image).
-    Image { surface: Surface },
+    /// A texture and its sampler descriptor (pool format). `swizzle`: the
+    /// swizzle, levels and layers (nvn::draw::texture).
+    Texture { surface: Surface, sampler: [u8; 32], swizzle: u64 },
+    /// An image a shader reads and writes (a storage image), at a mip level
+    /// and of some layers (as `swizzle`, without one).
+    Image { surface: Surface, level: u64 },
     /// Nothing bound: zeros / a transparent black texture.
     Null,
 }
@@ -439,10 +498,12 @@ impl Resources {
             current: 0,
             slots: (0..super::backend::SLOTS).map(|_| SlotRes::default()).collect(),
             imported: std::collections::BTreeMap::new(),
-            last_pool: None,
+            last_pool: [(u64::MAX, 0, 0); 4],
+            last_pool_next: 0,
             last_imported: None,
             samplers: Default::default(),
-            last_sampler: None,
+            last_sampler: [None; 4],
+            last_sampler_next: 0,
             descriptor_pools: Vec::new(),
             pool_index: 0,
             dummy_buffer: None,
@@ -451,8 +512,14 @@ impl Resources {
             dummy_sampler: sampler,
             shared: Default::default(),
             copies: Default::default(),
+            blocks: Vec::new(),
+            blocks_used: 0,
+            block_memory: Vec::new(),
+            recent_copies: Box::new(no_copies()),
             force_import: false,
             outgrown: Vec::new(),
+            #[cfg(target_os = "linux")]
+            retired: Vec::new(),
             pipelines: super::pipeline::Cache::new(),
             draws: 0,
         })
@@ -462,11 +529,14 @@ impl Resources {
     fn swap_with(&mut self, i: usize) {
         self.shared.clear();
         self.copies.clear();
+        *self.recent_copies = no_copies();
         let o = &mut self.slots[i];
         std::mem::swap(&mut self.chunks, &mut o.chunks);
         std::mem::swap(&mut self.current, &mut o.current);
         std::mem::swap(&mut self.descriptor_pools, &mut o.descriptor_pools);
         std::mem::swap(&mut self.pool_index, &mut o.pool_index);
+        std::mem::swap(&mut self.blocks, &mut o.blocks);
+        std::mem::swap(&mut self.blocks_used, &mut o.blocks_used);
     }
 
     /// Stores the active slot `from`'s memory and pools and makes slot
@@ -495,6 +565,19 @@ impl Resources {
     pub fn reset(&mut self, d: &ash::Device) {
         self.shared.clear();
         self.copies.clear();
+        *self.recent_copies = no_copies();
+        #[cfg(target_os = "linux")]
+        if !self.retired.is_empty() {
+            for (_, left) in &mut self.retired {
+                *left -= 1;
+            }
+            for (i, _) in self.retired.extract_if(.., |(_, left)| *left == 0) {
+                unsafe {
+                    d.destroy_buffer(i.buffer, None);
+                    d.free_memory(i.memory, None);
+                }
+            }
+        }
         for c in &mut self.chunks {
             c.used = 0;
         }
@@ -505,9 +588,47 @@ impl Resources {
             }
         }
         self.pool_index = 0;
+        self.blocks_used = 0;
     }
 
-    fn host_buffer(dev: &Device, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
+    /// A copy of the 64 KB at `addr`, writing only the part in use: titles
+    /// bind a whole block for shaders that read it at computed offsets and
+    /// fill a few hundred bytes (Breath of the Wild updates one between
+    /// draws, 224 whole copies a frame). The rest of the range reads as the
+    /// zeros it holds. None: copy it as any other.
+    fn block_copy(&mut self, dev: &Device, mem: &GuestMemory, addr: u64) -> Option<(vk::Buffer, u64)> {
+        if !mem.is_mapped(addr, BLOCK as u64) || crate::env_flag!("SWRC_WHOLE_UNIFORMS") {
+            return None;
+        }
+        if self.blocks_used == self.blocks.len() {
+            if self.blocks.len() >= MAX_BLOCKS {
+                return None;
+            }
+            let (buffer, memory, ptr) = Self::host_buffer(dev, (BLOCKS * BLOCK) as u64, Self::USAGE).ok()?;
+            self.block_memory.push((buffer, memory));
+            // (Its contents aren't known: zeroed by the first use.)
+            self.blocks.extend((0..BLOCKS).map(|i| Block {
+                buffer,
+                off: (i * BLOCK) as u64,
+                ptr: unsafe { ptr.add(i * BLOCK) },
+                used: BLOCK,
+            }));
+        }
+        let b = &mut self.blocks[self.blocks_used];
+        self.blocks_used += 1;
+        let from = unsafe { std::slice::from_raw_parts(mem.host_base().add(addr as usize), BLOCK) };
+        let n = used_bytes(from);
+        unsafe {
+            std::ptr::copy_nonoverlapping(from.as_ptr(), b.ptr, n);
+            if b.used > n {
+                std::ptr::write_bytes(b.ptr.add(n), 0, b.used - n);
+            }
+        }
+        b.used = n;
+        Some((b.buffer, b.off))
+    }
+
+    pub(super) fn host_buffer(dev: &Device, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
         let d = &dev.device;
         let buffer = unsafe { d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None) }.map_err(|e| format!("vkCreateBuffer: {e}"))?;
         let req = unsafe { d.get_buffer_memory_requirements(buffer) };
@@ -524,7 +645,7 @@ impl Resources {
         Ok((buffer, memory, ptr))
     }
 
-    const USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    pub(super) const USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
         vk::BufferUsageFlags::VERTEX_BUFFER.as_raw()
             | vk::BufferUsageFlags::INDEX_BUFFER.as_raw()
             | vk::BufferUsageFlags::UNIFORM_BUFFER.as_raw()
@@ -575,6 +696,13 @@ impl Resources {
                 }
             }
             let csize = CHUNK.max(size.next_power_of_two());
+            // Without a limit a title whose buffers are copied for every
+            // draw fills the memory, and a Steam Deck's driver then hangs
+            // until a restart (Civilization VII's menu).
+            let held: u64 = self.chunks.iter().map(|c| c.size).sum();
+            if held + csize > MAX_CHUNKS {
+                return Err(format!("{} MB of copied buffers in one frame: no more", held >> 20));
+            }
             let (buffer, memory, ptr) = Self::host_buffer(dev, csize, Self::USAGE)?;
             self.chunks.push(Chunk {
                 buffer,
@@ -643,11 +771,24 @@ impl Resources {
         // Counted only for the draw-phase report (shared atomics per uniform
         // buffer were a measurable cost on a Steam Deck).
         let count = crate::env_flag!("SWRC_OPPROF");
+        let slot = ((addr >> 8) ^ (addr >> 16)) as usize % RECENT_COPIES;
+        let (a, s, b, o, n) = self.recent_copies[slot];
+        if (a, s) == (addr, size) && size != 0 {
+            let now = crate::memory::write_count();
+            if now == n || crate::memory::unwritten_since(addr, size, n) {
+                self.recent_copies[slot].4 = now;
+                if count {
+                    COPY_STATS[0].fetch_add(1, Relaxed);
+                }
+                return Ok((b, o));
+            }
+        }
         if let Some(&(b, o, n)) = self.copies.get(&(addr, size)) {
             if crate::memory::unwritten_since(addr, size, n) {
                 if count {
                     COPY_STATS[0].fetch_add(1, Relaxed);
                 }
+                self.recent_copies[slot] = (addr, size, b, o, n);
                 return Ok((b, o));
             }
             if count {
@@ -659,27 +800,37 @@ impl Resources {
             COPY_STATS[3].fetch_add(size, Relaxed);
         }
         let n = crate::memory::write_count();
-        let r = self.guest(dev, mem, addr, size)?;
+        let r = match (size == BLOCK as u64).then(|| self.block_copy(dev, mem, addr)).flatten() {
+            Some(r) => r,
+            None => self.guest(dev, mem, addr, size)?,
+        };
         self.copies.insert((addr, size), (r.0, r.1, n));
+        self.recent_copies[slot] = (addr, size, r.0, r.1, n);
         Ok(r)
+    }
+
+    /// Guest range [addr, addr + size) in a pool the GPU shares (imported
+    /// because it writes it), where others are copied.
+    pub fn shared_pool(&mut self, dev: &Device, addr: u64, size: u64) -> Option<(vk::Buffer, u64)> {
+        dev.host_memory.as_ref()?;
+        self.imported_at(addr, addr + size)
     }
 
     /// The registered pool containing `[addr, end)`. Pool registration can
     /// happen on another thread, so the cached hit carries its generation.
-    fn pool_at(&mut self, addr: u64, end: u64) -> Option<(u64, u64)> {
+    pub(super) fn pool_at(&mut self, addr: u64, end: u64) -> Option<(u64, u64)> {
         let generation = pools_generation();
-        if let Some((g, base, size)) = self.last_pool
-            && g == generation
-            && addr >= base
-            && end <= base + size
-        {
-            return Some((base, size));
+        for &(g, base, size) in &self.last_pool {
+            if g == generation && addr >= base && end <= base + size {
+                return Some((base, size));
+            }
         }
         let hit = pools().lock().unwrap().range(..=addr).next_back().map(|(b, s)| (*b, *s));
         if let Some((base, size)) = hit
             && end <= base + size
         {
-            self.last_pool = Some((generation, base, size));
+            self.last_pool[self.last_pool_next] = (generation, base, size);
+            self.last_pool_next = (self.last_pool_next + 1) % self.last_pool.len();
             return Some((base, size));
         }
         None
@@ -746,10 +897,15 @@ impl Resources {
             if !dev.import_all
                 && let Some(Some(old)) = self.imported.get(&cbase)
                 && old.size < csize
+                && !self.retire(cbase, csize)
                 && let Some(Some(old)) = self.imported.remove(&cbase)
             {
                 self.outgrown.push(old);
                 self.last_imported = None;
+            }
+            #[cfg(target_os = "linux")]
+            if dev.export.is_some() && !self.imported.contains_key(&cbase) {
+                self.retire(cbase, csize);
             }
             if !self.imported.contains_key(&cbase) {
                 let r = match take_import(base) {
@@ -822,7 +978,94 @@ impl Resources {
         self.transient(dev, &bytes)
     }
 
+    /// Before [base, base + size) is moved into new GPU memory (`export`):
+    /// what was exported in it is out of date from then on, and freed once
+    /// the GPU is done with it. (Its contents are complete: the title waits
+    /// for the GPU before it gives a pool's memory to another.) False where
+    /// nothing is exported.
+    fn retire(&mut self, base: u64, size: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let old: Vec<u64> = self
+                .imported
+                .range(..base + size)
+                .filter(|(b, i)| i.as_ref().is_some_and(|i| i.exported && **b + i.size > base))
+                .map(|(b, _)| *b)
+                .collect();
+            for b in &old {
+                if let Some(Some(i)) = self.imported.remove(b) {
+                    self.retired.push((i, super::backend::SLOTS * 2));
+                }
+            }
+            if !old.is_empty() {
+                self.last_imported = None;
+            }
+            !old.is_empty()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (base, size);
+            false
+        }
+    }
+
+    /// Guest range [base, base + size) moved into GPU memory, exported as a
+    /// dma-buf and mapped at the same addresses (as Savage Wind Recomp, MIT,
+    /// does with its whole heap): memory like any other to the driver, and
+    /// cached, so the title reads and writes it at its usual speed.
+    #[cfg(target_os = "linux")]
+    fn export(dev: &Device, fds: &ash::khr::external_memory_fd::Device, mem: &GuestMemory, base: u64, size: u64) -> Result<Imported, String> {
+        use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+        let ty = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+        let d = &dev.device;
+        let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ty);
+        let buffer = unsafe { d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(Self::USAGE).push_next(&mut ext), None) }
+            .map_err(|e| format!("vkCreateBuffer: {e}"))?;
+        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        use vk::MemoryPropertyFlags as P;
+        let want = P::HOST_VISIBLE | P::HOST_COHERENT | P::HOST_CACHED;
+        let mt = (0..dev.memory.memory_type_count).find(|&i| {
+            let f = dev.memory.memory_types[i as usize].property_flags;
+            req.memory_type_bits & (1 << i) != 0 && f.contains(want) && !f.intersects(P::DEVICE_COHERENT_AMD)
+        });
+        let mut memory = vk::DeviceMemory::null();
+        let mut make = || {
+            let mt = mt.ok_or("no cached memory type")?;
+            let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(ty);
+            let info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt).push_next(&mut export);
+            memory = unsafe { d.allocate_memory(&info, None) }.map_err(|e| format!("vkAllocateMemory: {e}"))?;
+            unsafe { d.bind_buffer_memory(buffer, memory, 0) }.map_err(|e| format!("vkBindBufferMemory: {e}"))?;
+            let info = vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(ty);
+            let fd = unsafe { fds.get_memory_fd(&info) }.map_err(|e| format!("vkGetMemoryFd: {e}"))?;
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            crate::memory::moved::replace(mem, base, size, fd.as_fd())
+        };
+        match make() {
+            Ok(()) => Ok(Imported { buffer, memory, size, exported: true }),
+            Err(e) => {
+                unsafe {
+                    d.destroy_buffer(buffer, None);
+                    d.free_memory(memory, None);
+                }
+                Err(e)
+            }
+        }
+    }
+
     fn import(dev: &Device, host: &ash::ext::external_memory_host::Device, mem: &GuestMemory, base: u64, size: u64) -> Result<Imported, String> {
+        #[cfg(target_os = "linux")]
+        if let Some(fds) = &dev.export {
+            let t = std::time::Instant::now();
+            match Self::export(dev, fds, mem, base, size) {
+                Ok(i) => {
+                    if crate::env_flag!("SWRC_IMPORTLOG") {
+                        eprintln!("[import] 0x{base:x}+0x{size:x} moved into GPU memory in {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    return Ok(i);
+                }
+                Err(e) => eprintln!("[vk] moving 0x{base:x}+0x{size:x} into GPU memory: {e}; importing it"),
+            }
+        }
         let align = dev.host_pointer_align;
         if !base.is_multiple_of(align) || !size.is_multiple_of(align) {
             return Err(format!("not aligned to 0x{align:x}"));
@@ -859,7 +1102,7 @@ impl Resources {
         })?;
         unsafe { d.bind_buffer_memory(buffer, memory, 0) }.map_err(|e| format!("vkBindBufferMemory: {e}"))?;
         crate::memory::pin(base, size);
-        Ok(Imported { buffer, memory, size })
+        Ok(Imported { buffer, memory, size, exported: false })
     }
 
     fn dummy_buffer(&mut self, dev: &Device) -> Result<vk::Buffer, String> {
@@ -949,14 +1192,12 @@ impl Resources {
     pub fn sampler(&mut self, dev: &Device, desc: &[u8; 32], compare: bool) -> Result<vk::Sampler, String> {
         let aniso = crate::graphics::anisotropy();
         let key = (*desc, compare, aniso);
-        if let Some((last, sampler)) = &self.last_sampler
-            && *last == key
-        {
+        if let Some((_, sampler)) = self.last_sampler.iter().flatten().find(|(last, _)| *last == key) {
             return Ok(*sampler);
         }
-        if let Some(s) = self.samplers.get(&key) {
-            self.last_sampler = Some((key, *s));
-            return Ok(*s);
+        if let Some(&s) = self.samplers.get(&key) {
+            self.remember_sampler(key, s);
+            return Ok(s);
         }
         let w = |i: usize| u32::from_le_bytes(desc[4 * i..4 * i + 4].try_into().unwrap());
         let f = |i: usize| f32::from_bits(w(i));
@@ -1011,8 +1252,13 @@ impl Resources {
             });
         let s = unsafe { dev.device.create_sampler(&info, None) }.map_err(|e| format!("vkCreateSampler: {e}"))?;
         self.samplers.insert(key, s);
-        self.last_sampler = Some((key, s));
+        self.remember_sampler(key, s);
         Ok(s)
+    }
+
+    fn remember_sampler(&mut self, key: SamplerKey, s: vk::Sampler) {
+        self.last_sampler[self.last_sampler_next] = Some((key, s));
+        self.last_sampler_next = (self.last_sampler_next + 1) % self.last_sampler.len();
     }
 
     fn descriptor_set(&mut self, dev: &Device, layout: vk::DescriptorSetLayout) -> Result<vk::DescriptorSet, String> {
@@ -1096,6 +1342,8 @@ impl Resources {
                 d.destroy_buffer(c.buffer, None);
                 d.free_memory(c.memory, None);
             }
+            #[cfg(target_os = "linux")]
+            self.outgrown.extend(self.retired.drain(..).map(|(i, _)| i));
             for i in std::mem::take(&mut self.imported).into_values().flatten().chain(self.outgrown.drain(..)) {
                 d.destroy_buffer(i.buffer, None);
                 d.free_memory(i.memory, None);
@@ -1107,7 +1355,7 @@ impl Resources {
             for p in self.descriptor_pools.drain(..) {
                 d.destroy_descriptor_pool(p, None);
             }
-            for (b, m) in [self.dummy_buffer.take(), self.dummy_storage.take()].into_iter().flatten() {
+            for (b, m) in [self.dummy_buffer.take(), self.dummy_storage.take()].into_iter().flatten().chain(self.block_memory.drain(..)) {
                 d.destroy_buffer(b, None);
                 d.free_memory(m, None);
             }
@@ -1124,17 +1372,23 @@ impl Resources {
 /// A draw's texture views and samplers by (binding, element): a few, so a
 /// list (a hash map per draw showed up in profiles).
 #[derive(Default)]
-struct Views(Vec<((usize, usize), (vk::ImageView, vk::Sampler))>);
+pub(crate) struct Views {
+    list: Vec<((usize, usize), (vk::ImageView, vk::Sampler))>,
+    /// The bindings that sample a target of this draw in place, and the
+    /// pipeline made for that.
+    in_loop: Vec<(usize, usize)>,
+    pipeline: Option<vk::Pipeline>,
+}
 
 impl Views {
     fn insert(&mut self, k: (usize, usize), v: (vk::ImageView, vk::Sampler)) {
-        match self.0.iter_mut().find(|(x, _)| *x == k) {
+        match self.list.iter_mut().find(|(x, _)| *x == k) {
             Some(e) => e.1 = v,
-            None => self.0.push((k, v)),
+            None => self.list.push((k, v)),
         }
     }
     fn get(&self, k: &(usize, usize)) -> Option<&(vk::ImageView, vk::Sampler)> {
-        self.0.iter().find(|(x, _)| x == k).map(|(_, v)| v)
+        self.list.iter().find(|(x, _)| x == k).map(|(_, v)| v)
     }
 }
 
@@ -1240,6 +1494,18 @@ pub(crate) struct RecDescriptors {
     images: (u32, u32),
 }
 
+/// Inside a render pass with targets in the feedback loop layout: what the
+/// draws so far wrote is seen, pixel by pixel, by the next draw's samples.
+pub(crate) fn loop_barrier(dv: &ash::Device, cb: vk::CommandBuffer) {
+    let b = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+        .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+        .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)];
+    let flags = vk::DependencyFlags::BY_REGION | vk::DependencyFlags::FEEDBACK_LOOP_EXT;
+    unsafe { dv.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().dependency_flags(flags).memory_barriers(&b)) };
+}
+
 /// Records a resolved draw into `cb`: the dynamic state that differs from
 /// what `k` says the command buffer has, the buffer bindings and the draw.
 /// `first` is the first index (indexed) or the first vertex.
@@ -1258,6 +1524,7 @@ pub(crate) fn record_state_and_draw(
     first: u32,
     base_vertex: i32,
     base_instance: u32,
+    indirect: Option<(vk::Buffer, u64)>,
 ) {
     // State the previous draws in this command buffer left as wanted is
     // not set again (vkCmdSet* calls dominate recording otherwise).
@@ -1363,7 +1630,10 @@ pub(crate) fn record_state_and_draw(
                     k.index = Some((b, o, t.as_raw()));
                     dv.cmd_bind_index_buffer(cb, b, o, t);
                 }
-                dv.cmd_draw_indexed(cb, count, instances.max(1), first, base_vertex, base_instance);
+                match indirect {
+                    Some((args, at)) => dv.cmd_draw_indexed_indirect(cb, args, at, 1, 20),
+                    None => dv.cmd_draw_indexed(cb, count, instances.max(1), first, base_vertex, base_instance),
+                }
             }
             None => dv.cmd_draw(cb, count, instances.max(1), first, base_instance),
         }
@@ -1389,6 +1659,9 @@ impl Backend {
     pub fn draw(&mut self, mem: &GuestMemory, d: &Draw) -> Result<(), String> {
         // Recording time, from one draw in eight (a clock read per draw
         // showed up in profiles).
+        if self.res.draws == 0 {
+            crate::sampler::register_current();
+        }
         let timed = self.res.draws.is_multiple_of(8);
         let t = timed.then(std::time::Instant::now);
         let r = self.draw_inner(mem, d);
@@ -1425,12 +1698,18 @@ impl Backend {
     /// Image views and samplers for a pipeline's texture bindings (loading
     /// a texture ends the render pass, so this runs before rendering).
     fn texture_views(&mut self, mem: &GuestMemory, p: &Pipeline, resources: &[Res], draw: bool) -> Result<Views, String> {
-        let mut views = Views::default();
-        let mut used: Vec<u64> = Vec::new();
+        let mut views = std::mem::take(&mut self.views_scratch);
+        views.list.clear();
+        views.in_loop.clear();
+        views.pipeline = None;
+        let mut used = std::mem::take(&mut self.used_scratch);
+        used.clear();
         // Storage images: written by this draw or dispatch.
         let mut stored: Vec<u64> = Vec::new();
         // Targets of this draw it samples too: copied once each.
         let mut copied: Vec<u64> = Vec::new();
+        // Targets it samples in place (a feedback loop).
+        let mut looped: Vec<u64> = Vec::new();
         let mut offset = 0;
         for (i, b) in p.bindings.iter().enumerate() {
             let n = b.count as usize;
@@ -1441,13 +1720,13 @@ impl Backend {
                     return Err(format!("{:?} bindings are not supported yet", b.kind));
                 }
                 for (j, r) in rs.iter().enumerate() {
-                    let Res::Image { surface } = r else {
+                    let Res::Image { surface, level } = r else {
                         return Err(format!("image binding {i}.{j}: no image bound"));
                     };
                     let k = self.image(mem, *surface)?;
                     self.storage_ready(k);
                     let view = self
-                        .storage_view(k, view_type(ty))
+                        .storage_view(k, view_type(ty), *level)
                         .ok_or_else(|| format!("image binding {i}.{j}: NVN format 0x{:x} at 0x{:x} can't be a storage image", surface.format, surface.addr))?;
                     if crate::env_flag!("SWRC_TEXLOG") {
                         let (a, w, h, f) = (surface.addr, surface.width, surface.height, surface.format);
@@ -1470,14 +1749,22 @@ impl Backend {
                                 self.dump_texture(mem, k);
                             }
                             let own = draw && super::self_reads() && self.renders_to(k);
-                            if !own {
+                            // In place (only a fragment shader's reads can be
+                            // ordered after the draws before, inside a pass).
+                            let in_loop = own && b.stage == super::shader::Stage::Fragment && self.loop_ready(k, p, &mut views.pipeline);
+                            if in_loop {
+                                views.in_loop.push((i, j));
+                                if !looped.contains(&k) {
+                                    looped.push(k);
+                                }
+                            } else if !own {
                                 used.push(k);
                             } else if !copied.contains(&k) {
                                 self.self_copy(k)?;
                                 copied.push(k);
                             }
                             // The view the shader's sampler type needs, with the texture's swizzle.
-                            let view = if own { self.self_copy_view(k, want, *swizzle) } else { self.sample_view(k, want, *swizzle) };
+                            let view = if own && !in_loop { self.self_copy_view(k, want, *swizzle) } else { self.sample_view(k, want, *swizzle) };
                             let s = self.res.sampler(&self.dev, sampler, shadow)?;
                             view.map(|v| (v, s))
                         }
@@ -1518,7 +1805,9 @@ impl Backend {
         // Sampling what an earlier pass rendered: make it visible.
         used.extend_from_slice(&stored);
         self.sync_images(&used);
+        self.enter_loop(&looped);
         self.note_sampled(&used);
+        self.used_scratch = used;
         // What a storage image gets written here is the GPU's (not reloaded
         // from guest memory, read back when asked) and is made visible
         // before its next use.
@@ -1574,7 +1863,11 @@ impl Backend {
                     for j in 0..n {
                         let (buf, off, range) = match rs.get(j) {
                             Some(Res::Guest { addr, size }) if *size > 0 => {
-                                let size = (*size).min(limit);
+                                let mut size = (*size).min(limit);
+                                // A copy holds only what the shader can read.
+                                if ty == vk::DescriptorType::UNIFORM_BUFFER && !self.dev.import_all && !crate::env_flag!("SWRC_WHOLE_UNIFORMS") {
+                                    size = size.min(b.reach as u64);
+                                }
                                 if ty == vk::DescriptorType::STORAGE_BUFFER {
                                     self.gpu_writes(*addr, size);
                                 }
@@ -1587,6 +1880,13 @@ impl Backend {
                                 };
                                 let (buf, off) = crate::stats::span("uniform/storage buffers", || {
                                     if ty == vk::DescriptorType::UNIFORM_BUFFER {
+                                        // Big blocks (read at computed
+                                        // offsets) are kept as meshes are.
+                                        if size >= 4096
+                                            && let Some(r) = self.kept(mem, *addr, size)
+                                        {
+                                            return Ok(r);
+                                        }
                                         self.res.guest_uniform(&self.dev, mem, *addr, size)
                                     } else {
                                         self.res.guest_written(&self.dev, mem, *addr, size)
@@ -1629,7 +1929,11 @@ impl Backend {
                         image_infos.push(vk::DescriptorImageInfo {
                             sampler,
                             image_view: view,
-                            image_layout: vk::ImageLayout::GENERAL,
+                            image_layout: if views.in_loop.contains(&(i, j)) {
+                                vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+                            } else {
+                                vk::ImageLayout::GENERAL
+                            },
                         });
                     }
                     spans.push((false, start, n));
@@ -1706,16 +2010,20 @@ impl Backend {
 
     /// Runs a compute pipeline over `groups` workgroups. Storage buffers are
     /// guest memory, so the results land where the title reads them.
-    pub fn dispatch(&mut self, mem: &GuestMemory, p: &Pipeline, resources: &[Res], groups: [u32; 3]) -> Result<(), String> {
+    pub fn dispatch(&mut self, mem: &GuestMemory, p: &Pipeline, resources: &[Res], groups: [u32; 3], indirect: Option<u64>) -> Result<(), String> {
         let t = std::time::Instant::now();
         self.end_rendering();
+        let counts = indirect.and_then(|a| self.res.guest_in_place(&self.dev, mem, a, 12));
         let views = self.texture_views(mem, p, resources, false)?;
         self.descriptors(mem, p, resources, &views, vk::PipelineBindPoint::COMPUTE)?;
         let cb = self.cmd();
         unsafe {
             let dv = &self.dev.device;
             dv.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p.pipeline);
-            dv.cmd_dispatch(cb, groups[0], groups[1], groups[2]);
+            match counts {
+                Some((buf, off)) => dv.cmd_dispatch_indirect(cb, buf, off),
+                None => dv.cmd_dispatch(cb, groups[0], groups[1], groups[2]),
+            }
         }
         self.barrier();
         self.stats.draw_us += t.elapsed().as_micros() as u64;
@@ -1727,7 +2035,8 @@ impl Backend {
         let views = crate::stats::span("texture views", || self.texture_views(mem, &p, &d.resources, true))?;
         self.restore_depth(mem)?;
         // Geometry, from the pools' GPU copies where current.
-        let mut vbs = Vec::new();
+        let mut vbs = std::mem::take(&mut self.vbs_scratch);
+        vbs.clear();
         for (stream, addr, size, stride) in &d.vertex {
             let (buf, off) = if *size > 0 {
                 crate::stats::span("vertex buffers", || self.geometry(mem, *addr, *size))?
@@ -1736,9 +2045,14 @@ impl Backend {
             };
             vbs.push((*stream, buf, off, *size, *stride as u64));
         }
+        // The arguments a compute shader wrote: read in the memory it wrote
+        // them to. They add the first index themselves, so the index buffer
+        // is bound at its start.
+        let args = self.next_indirect.take().filter(|_| matches!(d.index, Some(Index::Guest(..))));
         let index = match &d.index {
             Some(Index::Guest(addr, t)) => {
-                let (bytes, t) = (d.count as u64 * index_size(*t), *t);
+                let skipped = args.map_or(0, |(_, first)| first as u64 * index_size(*t));
+                let (addr, bytes, t) = (&(*addr - skipped), d.count as u64 * index_size(*t) + skipped, *t);
                 if t == vk::IndexType::UINT8_EXT && !self.dev.index_u8 {
                     let src = mem.read_vec(*addr, bytes as usize).map_err(|e| format!("indices: 0x{e:x}"))?;
                     let wide: Vec<u8> = src.iter().flat_map(|b| (*b as u16).to_le_bytes()).collect();
@@ -1756,9 +2070,14 @@ impl Backend {
             }
             None => None,
         };
+        let indirect = match args {
+            Some((a, _)) => Some(self.res.guest_written(&self.dev, mem, a, 20)?),
+            None => None,
+        };
         let Some(extent) = crate::stats::span("begin rendering", || self.begin_rendering()) else {
             return Ok(());
         };
+        let pipeline = views.pipeline.filter(|_| !views.in_loop.is_empty()).unwrap_or(p.pipeline);
         crate::stats::span("descriptors", || {
             self.descriptors(mem, &p, &d.resources, &views, vk::PipelineBindPoint::GRAPHICS)
         })?;
@@ -1766,6 +2085,7 @@ impl Backend {
         // Occlusion tests (Odyssey): a query begins before the draw, in the
         // pass (on the recording thread with two GPU threads).
         self.occlusion_before_draw();
+        self.counter_before_draw();
         let y = &d.dynamic;
         let scissor = vk::Rect2D {
             offset: y.scissor.offset,
@@ -1784,7 +2104,7 @@ impl Backend {
             let v0 = rec.batch.vbs.len() as u32;
             rec.batch.vbs.extend_from_slice(&vbs);
             rec.push(super::record::Cmd::Draw(super::record::RecDraw {
-                pipeline: p.pipeline,
+                pipeline,
                 layout: ds.layout,
                 push: ds.push,
                 set: ds.set,
@@ -1798,6 +2118,7 @@ impl Backend {
                 first,
                 base_vertex: d.base_vertex,
                 base_instance: d.base_instance,
+                indirect,
                 dynamic: *y,
                 scissor,
             }));
@@ -1807,7 +2128,7 @@ impl Backend {
                 &self.dev.device,
                 cb,
                 &mut self.dyn_cache,
-                p.pipeline,
+                pipeline,
                 y,
                 scissor,
                 &vbs,
@@ -1817,9 +2138,13 @@ impl Backend {
                 first,
                 d.base_vertex,
                 d.base_instance,
+                indirect,
             );
         }
         self.res.draws += 1;
+        self.pass_drawn = true;
+        self.vbs_scratch = vbs;
+        self.views_scratch = views;
         if let Some(t) = t_state {
             crate::stats::span_add("state + draw calls", t.elapsed().as_nanos() as u64);
         }

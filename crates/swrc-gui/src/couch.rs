@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use crate::look::{self, Art, Pill, Spring, bold, mix, plain};
 use crate::pad::{Kind, Nav, Pads};
-use crate::{Action, SwrcApp, ago_text, brand, duration_text, games, net, profile_pic, steam_deck};
+use crate::{Action, SwrcApp, ago_text, brand, duration_text, games, net, profile_pic, runtimes, steam_deck};
 
 /// Something chosen from a menu (or the window's right-click menu).
 #[derive(Clone, Debug, PartialEq)]
@@ -29,10 +29,16 @@ pub enum Do {
     Shortcut(PathBuf),
     OpenFolder(PathBuf),
     Properties(PathBuf),
+    /// Homeport version: which one plays this game, and the choice.
+    Versions(PathBuf),
+    UseVersion(PathBuf, Option<String>),
+    /// No, to the offer of a version that worked.
+    KeepVersion(PathBuf),
     Report(PathBuf),
     AskDeleteBuild(PathBuf),
     Profiles,
     Online,
+    Discord,
     Link,
     SyncNow,
     CheckUpdates,
@@ -201,6 +207,8 @@ pub struct Couch {
     pub keys: Vec<egui::Event>,
     wheel: f32,
     was_playing: bool,
+    /// The offer of an older version shown already (Back leaves it open).
+    asked: Option<runtimes::Offer>,
     /// The widget last scrolled to.
     seen_focus: Option<egui::Id>,
 }
@@ -278,6 +286,11 @@ impl SwrcApp {
         let prepare = if e.ready { "Updates, DLC, prepare again" } else { "Set up and prepare" };
         v.push(MenuItem::new(prepare, Do::SetUp(f.clone())).only_if(!self.running));
         v.push(MenuItem::new("Open its folder", Do::OpenFolder(f.clone())));
+        v.push(
+            MenuItem::new("Homeport version…", Do::Versions(f.clone()))
+                .only_if(e.ready)
+                .hint("If an update gives this game trouble, it can stay on a version that works"),
+        );
         v.push(MenuItem::new("Properties", Do::Properties(f.clone())));
         v.push(MenuItem::new("Report a problem…", Do::Report(f.clone())));
         v.push(
@@ -375,6 +388,23 @@ impl SwrcApp {
                 self.select_game(&f);
                 self.properties = Some(f);
             }
+            Do::Versions(f) if self.couch.on => {
+                let choices = runtimes::choices(&f);
+                let now = choices.iter().position(|c| c.now).unwrap_or(0);
+                let items = choices.into_iter().map(|c| {
+                    let label = if c.now { format!("{}   ·   now", c.label) } else { c.label };
+                    MenuItem::new(label, Do::UseVersion(f.clone(), c.version)).hint(c.hint)
+                });
+                let mut menu = Menu::new("Homeport version", items.collect());
+                (menu.sel, menu.bar) = (now, Spring::still(now as f32));
+                self.couch.menus.push(menu);
+            }
+            Do::Versions(f) => self.versions = Some(f),
+            Do::UseVersion(f, v) => self.use_version(&f, v),
+            Do::KeepVersion(f) => {
+                runtimes::decline(&f);
+                self.offer = None;
+            }
             Do::Report(f) => self.open_report(f),
             Do::AskDeleteBuild(f) => self.confirm_delete = Some(f),
             Do::Profiles => {
@@ -382,6 +412,7 @@ impl SwrcApp {
                 self.profiles_open = true;
             }
             Do::Online => self.open_online(),
+            Do::Discord => self.open_discord(ctx),
             Do::Link => self.link_open = true,
             Do::SyncNow => {
                 self.sync_note.clear();
@@ -424,6 +455,7 @@ impl SwrcApp {
         }
         self.couch = Couch { on, key, side, ..Default::default() };
         if on {
+            self.focus_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
             if !cfg!(test) {
                 self.couch.pads = Some(Pads::start(ctx));
             }
@@ -449,6 +481,7 @@ impl SwrcApp {
             || self.profiles_open
             || self.confirm_delete.is_some()
             || self.properties.is_some()
+            || self.versions.is_some()
             || self.reporting.is_some()
             || self.library_pick.is_some()
     }
@@ -458,7 +491,7 @@ impl SwrcApp {
         if let Some(p) = self.library_pick.take() {
             // Asked once; Change… is there later.
             self.library_chosen |= p.purpose == crate::PickFor::Library;
-        } else if self.confirm_delete.take().is_some() || self.reporting.take().is_some() || self.properties.take().is_some() {
+        } else if self.confirm_delete.take().is_some() || self.reporting.take().is_some() || self.properties.take().is_some() || self.versions.take().is_some() {
             // Closed.
         } else if self.link_open {
             net::stop_pairing();
@@ -552,6 +585,9 @@ impl SwrcApp {
         }
         v.push(MenuItem::new("Link another computer", Do::Link).hint("Your saves follow you between a PC and a Steam Deck"));
         v.push(MenuItem::new("Check for updates", Do::CheckUpdates));
+        if crate::discord::address().is_some() {
+            v.push(MenuItem::new("Discord", Do::Discord).hint("Questions, what works, and votes on the next games"));
+        }
         v.push(MenuItem::new("Leave full screen", Do::Leave).hint("Back to the window (F11 on a keyboard)"));
         v.push(MenuItem::new("Close Homeport", Do::Quit));
         self.couch.menus.push(Menu::new("Homeport", v));
@@ -615,6 +651,22 @@ impl SwrcApp {
             self.refresh_blocks(ctx);
         }
         self.couch.was_playing = playing;
+        if playing {
+            self.couch.asked = None;
+        } else if self.couch.menus.is_empty()
+            && self.couch.screen == Screen::Home
+            && !self.dialog_open()
+            && let Some(o) = self.offer.clone().filter(|o| self.couch.asked.as_ref() != Some(o))
+        {
+            // The answer that changes nothing first: a button may still be
+            // held down from the game.
+            let items = vec![
+                MenuItem::new(o.no(), Do::KeepVersion(o.folder.clone())).hint(o.words()),
+                MenuItem::new(o.yes(), Do::UseVersion(o.folder.clone(), o.to.clone())).hint(o.words()),
+            ];
+            self.couch.menus.push(Menu::new("A version that worked?", items));
+            self.couch.asked = Some(o);
+        }
         let tiles = self.tiles();
         let mut sel = tiles.iter().position(|t| t.key == self.couch.key).unwrap_or(0);
         let dialog = self.dialog_open();
@@ -677,7 +729,7 @@ impl SwrcApp {
                     self.couch.menus.pop();
                 }
                 what => {
-                    if !matches!(what, Do::AskRemoveSave(..)) {
+                    if !matches!(what, Do::AskRemoveSave(..) | Do::Versions(_)) {
                         self.couch.menus.clear();
                     }
                     self.carry_out(ctx, what);
@@ -949,8 +1001,8 @@ impl SwrcApp {
         p.galley(pos2(cx, y) - g.size() / 2.0, g, WHITE);
         let line = match t.entry() {
             _ if t.add => "From a cartridge or an account of your own".to_owned(),
-            Some(e) if e.ready && e.last_played > 0 => format!("Last played {}   ·   {}", ago_text(e.last_played), version_text(&e.version)),
-            Some(e) if e.ready => format!("Ready when you are   ·   {}", version_text(&e.version)),
+            Some(e) if e.ready && e.last_played > 0 => format!("Last played {}   ·   {}", ago_text(e.last_played), versions_text(e)),
+            Some(e) if e.ready => format!("Ready when you are   ·   {}", versions_text(e)),
             Some(_) => "Almost there: it only has to be prepared".to_owned(),
             None => "Dump your own copy, and Homeport does the rest".to_owned(),
         };
@@ -1274,6 +1326,15 @@ impl SwrcApp {
 /// "version 1.2", or "update 12" where only its number is known.
 pub fn version_text(v: &str) -> String {
     if v.starts_with("update") { v.to_owned() } else { format!("version {v}") }
+}
+
+/// The game's version, and Homeport's when the game stays on one.
+pub fn versions_text(e: &games::Entry) -> String {
+    let game = version_text(&e.version);
+    match runtimes::stays_on(&e.folder) {
+        Some(v) => format!("{game}   ·   stays on Homeport {v}"),
+        None => game,
+    }
 }
 
 /// Last played first.

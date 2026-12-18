@@ -230,6 +230,12 @@ pub fn take_late(mem: &mut GuestMemory, addr: u64) -> Result<(), String> {
         let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values);
         let _ = unsafe { t.device.wait_semaphores(&info, 4_000_000) };
     }
+    take_late_done(mem, addr)
+}
+
+/// `take_late` without any wait.
+pub fn take_late_done(mem: &mut GuestMemory, addr: u64) -> Result<(), String> {
+    let Some(t) = LATE_TIMELINE.get() else { return Ok(()) };
     let done = unsafe { t.device.get_semaphore_counter_value(t.semaphore) }.map_err(|e| format!("{e}"))?;
     let mut g = LATE.lock().unwrap();
     let (copies, free) = &mut *g;
@@ -366,6 +372,9 @@ pub struct Backend {
     cbs: [vk::CommandBuffer; SLOTS],
     fences: [vk::Fence; SLOTS],
     in_flight: [bool; SLOTS],
+    /// Each slot's submission by number, where the recording thread makes
+    /// them (record.rs `submitted`).
+    sent: [u64; SLOTS],
     slot: usize,
     recording: bool,
     /// Caller's tag for the next submission; the newest tag whose submission
@@ -397,6 +406,9 @@ pub struct Backend {
     gpuprof: Option<super::gpuprof::GpuProf>,
     /// Occlusion tests read back for render conditions (enable_occlusion).
     occlusion: Option<super::occlusion::Occlusion>,
+    /// Time and samples the title has reported (counters.rs), if it is told
+    /// the GPU's own.
+    counters: Option<super::counters::Counters>,
     pass_draws: u32,
     /// Readback buffers for reuse, by size.
     readbacks: Vec<(u64, Staging)>,
@@ -440,18 +452,40 @@ pub struct Backend {
     layers: u32,
     /// Inside vkCmdBeginRendering for the bound targets.
     rendering: bool,
+    /// The open pass's `target_extent` (asked for by every draw): set when
+    /// a pass begins, dropped when it ends or an image is made or replaced.
+    pass_extent: Option<vk::Extent2D>,
     /// Copies of colour targets for the draws that sample what they render
     /// into (`super::self_reads`), by image.
     self_copies: std::collections::HashMap<u64, Image>,
+    /// Targets the draw being resolved samples in place: the next pass to
+    /// begin has them in the feedback loop layout.
+    loop_next: Vec<u64>,
+    /// Guest ranges written by the buffer updates recorded last, with no
+    /// barrier after them yet.
+    updates: Vec<(u64, u64)>,
+    /// An image was ever made at another scale than 1.
+    pub(crate) scaled: bool,
+    /// A draw's lists, kept for the next one.
+    pub(crate) used_scratch: Vec<u64>,
+    pub(crate) vbs_scratch: Vec<(u32, vk::Buffer, u64, u64, u64)>,
+    pub(crate) views_scratch: super::draw::Views,
+    /// The open pass's targets in that layout.
+    loops: Vec<u64>,
+    /// The open pass wrote its targets since it began or its last barrier.
+    pub(crate) pass_drawn: bool,
+    /// The next draw's indirect arguments in guest memory (vk::gpu_indirect)
+    /// and the first index they give.
+    pub(crate) next_indirect: Option<(u64, u32)>,
     /// Images render passes wrote since the last barrier: a later pass that
     /// renders to or samples one needs a barrier first (others do not).
-    unsynced: std::collections::HashSet<u64>,
+    unsynced: crate::fasthash::FastSet<u64>,
     /// Images sampled since the last barrier: rendering into one of them
     /// waits for those reads first (write after read). AMD GPUs overlap
     /// consecutive passes, so without the wait a pass could overwrite a
     /// texture an earlier pass was still reading (black flashes on a Steam
     /// Deck); NVIDIA happened to run them one after the other.
-    sampled: std::collections::HashSet<u64>,
+    sampled: crate::fasthash::FastSet<u64>,
     pub stats: Stats,
     /// Draw resources (pipelines, samplers, transient memory...).
     pub res: super::draw::Resources,
@@ -461,7 +495,10 @@ pub struct Backend {
     /// vk::record). None: everything is recorded here, into `cbs`.
     pub(crate) rec: Option<super::record::Recorder>,
     /// Written-page checks before CPU texture comparisons (Linux).
-    watch: TexWatch,
+    pub(super) watch: TexWatch,
+    /// Copies of geometry kept between submissions (geometry.rs).
+    pub(super) geo: super::geometry::GeometryCache,
+    geo_on: bool,
     /// With `rec`: the descriptors of the draw being resolved.
     pub(crate) rec_descriptors: Option<super::draw::RecDescriptors>,
     /// With `rec`: this submission's command buffers in order. Some: one
@@ -474,6 +511,10 @@ pub struct Backend {
     /// submission has taken (counting `cbs[slot]`).
     extra: [Vec<vk::CommandBuffer>; SLOTS],
     segs_used: usize,
+    /// The recording thread's command buffer of the pass just ended is
+    /// still open, and nothing was recorded here since: buffer updates and
+    /// barriers go there (`record::tails`).
+    rec_tail: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -498,6 +539,10 @@ pub struct Stats {
     /// Render passes begun and full barriers recorded.
     pub passes: u64,
     pub barriers: u64,
+    /// Draws that sampled their own target in place, and copies made for
+    /// such draws.
+    pub loops: u64,
+    pub self_copies: u64,
     /// CPU-texture change checks (no write tracking): checks, bytes
     /// hashed, the checks of textures seen changing before, and changes.
     pub tex_checks: u64,
@@ -509,11 +554,11 @@ pub struct Stats {
 }
 
 /// A texture slice's written-page state when it was last hashed: the
-/// `TexWatch` count, `memory::DECOMMITS` and the submission count then.
+/// `TexWatch` count and epoch, and the submission count then.
 #[derive(Clone, Copy, Default)]
 pub struct Watched {
     count: u64,
-    decommits: u64,
+    epoch: u64,
     submit: u64,
 }
 
@@ -529,8 +574,11 @@ pub struct Watched {
 /// SWRC_NO_TEXTURE_WATCH=1: off (hash every time, as before).
 pub struct TexWatch {
     count: u64,
-    /// memory::DECOMMITS read before the last scan.
+    /// Memory decommitted before the last scan (memory::decommitted_since):
+    /// its pages count as written. The epoch changes when more was than is
+    /// remembered; nothing seen before it is trusted.
     decommits: u64,
+    epoch: u64,
     /// The count when each page was last seen written.
     cpu: Box<[u64]>,
     /// Guest ranges the GPU writes (storage buffers, copies into guest
@@ -556,6 +604,7 @@ impl TexWatch {
         TexWatch {
             count: 1,
             decommits: 0,
+            epoch: 0,
             cpu: vec![0; WATCH_SLOTS].into_boxed_slice(),
             gpu: std::collections::HashMap::new(),
         }
@@ -576,11 +625,27 @@ impl TexWatch {
         self.gpu.insert((addr, len), submit);
     }
 
+    /// Takes in what was decommitted since the last scan. Before each scan:
+    /// what is decommitted later shows at the next check.
+    fn take_decommits(&mut self) {
+        match crate::memory::decommitted_since(&mut self.decommits) {
+            Some(r) if r.is_empty() => {}
+            Some(ranges) => {
+                self.count += 1;
+                for (a, e) in ranges {
+                    for i in Self::pages(a, e - a) {
+                        self.cpu[i] = self.count;
+                    }
+                }
+            }
+            None => self.epoch += 1,
+        }
+    }
+
     /// Scans [addr, addr + len) for written pages, then: whether it is
     /// surely unchanged since `w` (a slice's state at its last hash).
     fn unwritten(&mut self, mem: &GuestMemory, addr: u64, len: u64, w: Option<Watched>, submit: u64) -> bool {
-        // Read first: a decommit after it shows at the next check.
-        self.decommits = crate::memory::DECOMMITS.load(std::sync::atomic::Ordering::Acquire);
+        self.take_decommits();
         let t = std::time::Instant::now();
         let pages = mem.texture_pages_written(addr, len);
         WATCH_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -599,7 +664,7 @@ impl TexWatch {
             r[0].fetch_add(1, Relaxed);
             return false;
         };
-        if self.decommits != w.decommits {
+        if self.epoch != w.epoch {
             r[1].fetch_add(1, Relaxed);
             return false;
         }
@@ -624,11 +689,36 @@ impl TexWatch {
         ok
     }
 
+    /// Asks the kernel which pages of [addr, addr + len) the title wrote
+    /// since they were last asked about, and remembers them. None when the
+    /// host can't say.
+    pub(super) fn scan(&mut self, mem: &GuestMemory, addr: u64, len: u64) -> Option<()> {
+        self.take_decommits();
+        let pages = mem.texture_pages_written(addr, len)?;
+        if !pages.is_empty() {
+            self.count += 1;
+            for p in pages {
+                for i in Self::pages(p, 1) {
+                    self.cpu[i] = self.count;
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// Whether the title had written none of [addr, addr + len) since `seen`
+    /// (None: never asked) when its pages were last scanned, and the state
+    /// to ask with the next time. For memory the GPU doesn't write.
+    pub(super) fn cpu_unwritten(&self, addr: u64, len: u64, seen: Option<(u64, u64)>) -> (bool, (u64, u64)) {
+        let ok = seen.is_some_and(|(count, epoch)| epoch == self.epoch && Self::pages(addr, len).all(|i| self.cpu[i] <= count));
+        (ok, (self.count, self.epoch))
+    }
+
     /// The state to keep for a slice hashed now (after `unwritten`).
     fn now(&self, submit: u64) -> Watched {
         Watched {
             count: self.count,
-            decommits: self.decommits,
+            epoch: self.epoch,
             submit,
         }
     }
@@ -671,7 +761,12 @@ impl Backend {
                 })
             });
         let res = super::draw::Resources::new(&dev)?;
+        let geo_on = cfg!(target_os = "linux") && !dev.import_all && !crate::env_flag!("SWRC_NO_GEOMETRY_CACHE");
         let gpuprof = super::gpuprof::GpuProf::new(d, SLOTS, dev.limits.timestamp_period);
+        let bits = unsafe { dev.instance.get_physical_device_queue_family_properties(dev.physical) }
+            .get(dev.queue_family as usize)
+            .map_or(0, |q| q.timestamp_valid_bits);
+        let counters = super::counters::Counters::new(d, SLOTS, dev.limits.timestamp_period, bits, dev.precise_queries);
         // The pass timings of SWRC_GPUPROF are taken in one command buffer.
         let rec = if super::record::threaded() && gpuprof.is_none() {
             match super::record::Recorder::new(&dev, SLOTS) {
@@ -687,6 +782,7 @@ impl Backend {
         Ok(Backend {
             gpuprof,
             occlusion: None,
+            counters,
             pass_draws: 0,
             write_tracking: false,
             res,
@@ -695,6 +791,7 @@ impl Backend {
             cbs: std::array::from_fn(|i| cbs[i]),
             fences,
             in_flight: [false; SLOTS],
+            sent: [0; SLOTS],
             slot: 0,
             recording: false,
             tag: 0,
@@ -729,16 +826,29 @@ impl Backend {
             subs: Vec::new(),
             layers: 1,
             self_copies: Default::default(),
+            loop_next: Vec::new(),
+            updates: Vec::new(),
+            scaled: false,
+            used_scratch: Vec::new(),
+            vbs_scratch: Vec::new(),
+            views_scratch: Default::default(),
+            loops: Vec::new(),
+            pass_drawn: false,
+            next_indirect: None,
             unsynced: Default::default(),
             sampled: Default::default(),
             rendering: false,
+            pass_extent: None,
             stats: Stats::default(),
             rec,
             watch: TexWatch::new(),
+            geo: Default::default(),
+            geo_on,
             rec_descriptors: None,
             segs: Vec::new(),
             seg: None,
             extra: Default::default(),
+            rec_tail: false,
             segs_used: 0,
         })
     }
@@ -749,6 +859,7 @@ impl Backend {
 
     /// The command buffer, recording.
     pub fn cmd(&mut self) -> vk::CommandBuffer {
+        self.sync_updates();
         if self.rec.is_some() {
             return self.cmd_between_passes();
         }
@@ -770,6 +881,9 @@ impl Backend {
             if let Some(o) = self.occlusion.as_mut() {
                 o.begin(&self.dev.device, cb, self.slot);
             }
+            if let Some(c) = self.counters.as_mut() {
+                c.begin(cb, self.slot);
+            }
         }
         cb
     }
@@ -781,6 +895,7 @@ impl Backend {
         if let Some(cb) = self.seg {
             return cb;
         }
+        self.rec_tail = false;
         if self.rendering {
             // Nothing records here while a pass is open (its commands go
             // to the other thread); a command recorded now would run after
@@ -815,6 +930,10 @@ impl Backend {
         self.dyn_cache = Default::default();
         self.seg = Some(cb);
         self.segs.push(Some(cb));
+        // (A submission that would start with a pass opens one first.)
+        if let Some(c) = self.counters.as_mut().filter(|c| c.needs_begin) {
+            c.begin(cb, s);
+        }
         cb
     }
 
@@ -830,20 +949,31 @@ impl Backend {
     pub fn barrier(&mut self) {
         self.unsynced.clear();
         self.sampled.clear();
+        self.updates.clear();
         self.stats.barriers += 1;
+        if self.rec_tail
+            && self.seg.is_none()
+            && let Some(rec) = self.rec.as_mut()
+        {
+            rec.push(super::record::Cmd::Barrier);
+            return;
+        }
         let cb = self.cmd();
-        let b = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
-        unsafe { self.d().cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
+        super::record::full_barrier(self.d(), cb);
+    }
+
+    /// The barrier after buffer updates (`update_buffer`), if one is due.
+    fn sync_updates(&mut self) {
+        if !self.updates.is_empty() {
+            self.barrier();
+        }
     }
 
     /// Sends what was recorded to the GPU without waiting for it: recording
     /// continues in the other slot, once that slot's previous submission has
     /// completed.
     pub fn submit(&mut self) {
+        self.sync_updates();
         self.end_rendering();
         if !self.recording {
             return;
@@ -852,53 +982,50 @@ impl Backend {
         self.end_rendering();
         // Texture data the workers are still unpacking for this submission.
         crate::stats::span("submit: unpack wait", unpack_pool::wait);
+        let s = self.slot;
+        if self.counters.is_some() {
+            let cb = self.cmd();
+            let value = self.timeline.as_ref().map_or(0, |_| self.timeline_value + 1);
+            // (In line before the completion thread can see the submission.)
+            self.counters.as_mut().unwrap().end(cb, s, value);
+        }
         self.recording = false;
         self.chunk_draws = 0;
-        let s = self.slot;
         if let Some(p) = self.gpuprof.as_mut() {
             p.mark(&self.dev.device, self.cbs[s], s, "end".into());
         }
         let t_submit = crate::env_flag!("SWRC_SLOWFRAMES").then(std::time::Instant::now);
-        // Two GPU threads: the passes' command buffers, once the other
-        // thread has recorded them all, between the ones recorded here.
-        let mut list: Vec<vk::CommandBuffer> = Vec::new();
-        if self.rec.is_some() {
+        let timeline = self.timeline.clone().map(|t| {
+            self.timeline_value += 1;
+            (t, self.timeline_value, self.tag)
+        });
+        let (queue, fence) = (self.dev.queue, self.fences[s]);
+        // (The recording thread ends a pass's command buffer, tail and all,
+        // when it hands it over below.)
+        self.rec_tail = false;
+        if self.rec.is_some() && super::record::submits_here() {
             self.close_segment();
-            let passes = self.rec.as_mut().unwrap().sync();
-            let mut passes = passes.into_iter();
-            for seg in self.segs.drain(..) {
-                match seg {
-                    Some(cb) => list.push(cb),
-                    None => list.extend(passes.next()),
-                }
-            }
             self.segs_used = 0;
-        }
-        let d = &self.dev.device;
-        unsafe {
-            if self.rec.is_none() {
-                d.end_command_buffer(self.cbs[s]).expect("vkEndCommandBuffer");
+            let segs = std::mem::take(&mut self.segs);
+            self.sent[s] = self.rec.as_mut().unwrap().submit(super::record::Submission { segs, queue, fence, timeline });
+        } else {
+            // Two GPU threads: the passes' command buffers, once the other
+            // thread has recorded them all, between the ones recorded here.
+            let mut list: Vec<vk::CommandBuffer> = Vec::new();
+            if self.rec.is_some() {
+                self.close_segment();
+                let mut passes = self.rec.as_mut().unwrap().sync().into_iter();
+                list.extend(self.segs.drain(..).filter_map(|seg| seg.or_else(|| passes.next())));
+                self.segs_used = 0;
+            } else {
+                unsafe { self.dev.device.end_command_buffer(self.cbs[s]) }.expect("vkEndCommandBuffer");
                 list.push(self.cbs[s]);
             }
             if let Some(t) = t_submit {
                 crate::stats::span_add("submit: vkEndCommandBuffer", t.elapsed().as_nanos() as u64);
             }
-            let cbs = &list[..];
-            match &self.timeline {
-                Some(t) => {
-                    self.timeline_value += 1;
-                    let values = [self.timeline_value];
-                    let sems = [t.semaphore];
-                    let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
-                    let info = vk::SubmitInfo::default().command_buffers(cbs).signal_semaphores(&sems).push_next(&mut ts);
-                    d.queue_submit(self.dev.queue, &[info], self.fences[s]).expect("vkQueueSubmit");
-                    t.pending.lock().unwrap().push_back((self.timeline_value, self.tag));
-                    t.cv.notify_all();
-                }
-                None => d
-                    .queue_submit(self.dev.queue, &[vk::SubmitInfo::default().command_buffers(cbs)], self.fences[s])
-                    .expect("vkQueueSubmit"),
-            }
+            let timeline = timeline.as_ref().map(|(t, value, tag)| (&**t, *value, *tag));
+            super::record::submit(&self.dev.device, &list, queue, fence, timeline);
         }
         if let Some(t) = t_submit {
             crate::stats::span_add("submit: end + vkQueueSubmit (total)", t.elapsed().as_nanos() as u64);
@@ -922,10 +1049,13 @@ impl Backend {
         if !self.in_flight[s] {
             return;
         }
+        if let Some(r) = self.rec.as_ref().filter(|r| !r.submitted(self.sent[s])) {
+            r.wait_submitted();
+        }
         let d = &self.dev.device;
         unsafe {
             let t = std::time::Instant::now();
-            d.wait_for_fences(&[self.fences[s]], true, u64::MAX).expect("vkWaitForFences");
+            d.wait_for_fences(&[self.fences[s]], true, u64::MAX).unwrap_or_else(|e| super::fault::lost("vkWaitForFences", e));
             self.stats.wait_us += t.elapsed().as_micros() as u64;
             d.reset_fences(&[self.fences[s]]).expect("vkResetFences");
         }
@@ -935,6 +1065,10 @@ impl Backend {
         if let Some(o) = self.occlusion.as_mut() {
             o.collect(d, s);
         }
+        if let Some(c) = &self.counters {
+            c.finish(s);
+        }
+        crate::nvn::land_linear_targets();
         self.in_flight[s] = false;
         self.completed_tag = self.completed_tag.max(self.tags[s]);
         for st in std::mem::take(&mut self.transient[s]) {
@@ -961,6 +1095,26 @@ impl Backend {
         for s in 0..SLOTS {
             self.finish(s);
         }
+    }
+
+    /// `wait_idle` without the wait: submits what was recorded and frees the
+    /// submissions that have completed, in order. True when none is left.
+    pub fn finish_done(&mut self) -> bool {
+        self.submit();
+        for i in 1..=SLOTS {
+            let s = (self.slot + i) % SLOTS;
+            if !self.in_flight[s] {
+                continue;
+            }
+            if self.rec.as_ref().is_some_and(|r| !r.submitted(self.sent[s])) {
+                return false;
+            }
+            if !unsafe { self.d().get_fence_status(self.fences[s]) }.unwrap_or(true) {
+                return false;
+            }
+            self.finish(s);
+        }
+        true
     }
 
     /// An upload staging buffer of at least `size` bytes, reused when one
@@ -1174,8 +1328,10 @@ impl Backend {
             if img.rendered && img.surface.aliases(&s) && super::format_aliases() {
                 return self.reformat(s);
             }
-            let old = self.images.remove(&s.addr).unwrap();
+            // (First, while a pass's targets can still be found.)
             self.end_rendering();
+            let old = self.images.remove(&s.addr).unwrap();
+            self.pass_extent = None;
             // Rendered targets are parked (their contents were the GPU's
             // anyway); CPU-written textures are retired as before.
             if (old.rendered || old.depth) && !crate::env_flag!("SWRC_NO_PARK") {
@@ -1193,6 +1349,7 @@ impl Backend {
             if let Some(i) = self.parked.iter().position(|p| p.surface == s) {
                 let img = self.parked.remove(i);
                 self.images.insert(s.addr, img);
+                self.pass_extent = None;
                 self.stats.unparked += 1;
                 return Ok(s.addr);
             }
@@ -1209,6 +1366,7 @@ impl Backend {
         let cb = self.cmd();
         img.transition(&self.dev.device, cb, vk::ImageLayout::GENERAL);
         self.images.insert(s.addr, img);
+        self.pass_extent = None;
         if !self.images[&s.addr].depth {
             self.upload(mem, s.addr)?;
         }
@@ -1218,10 +1376,10 @@ impl Backend {
     /// A view of image `key` as `want` (the shader's sampler type) with the
     /// NVN component swizzle `swizzle` (3 bits per component), if possible.
     /// A storage view of image `key` (None: it was not made for storage).
-    pub fn storage_view(&mut self, key: u64, want: vk::ImageViewType) -> Option<vk::ImageView> {
+    pub fn storage_view(&mut self, key: u64, want: vk::ImageViewType, level: u64) -> Option<vk::ImageView> {
         let dev = &self.dev.device;
         let img = self.images.get_mut(&key)?;
-        img.storage_view(dev, want)
+        img.storage_view(dev, want, level)
     }
 
     /// Images a draw or dispatch writes as storage images: the GPU's from
@@ -1236,7 +1394,7 @@ impl Backend {
         self.unsynced.extend(keys.iter().copied());
     }
 
-    pub fn sample_view(&mut self, key: u64, want: vk::ImageViewType, swizzle: u16) -> Option<vk::ImageView> {
+    pub fn sample_view(&mut self, key: u64, want: vk::ImageViewType, swizzle: u64) -> Option<vk::ImageView> {
         let dev = &self.dev.device;
         let img = self.images.get_mut(&key)?;
         img.view_as(dev, want, swizzle)
@@ -1245,6 +1403,58 @@ impl Backend {
     /// Whether `key` is one of the bound colour targets.
     pub fn renders_to(&self, key: u64) -> bool {
         self.colors.contains(&Some(key))
+    }
+
+    /// Whether the draw being resolved, into colour target `key`, may sample
+    /// it in place with pipeline `p`'s feedback loop variant (left in
+    /// `variant`). Not while that variant is being made: a copy then.
+    pub(crate) fn loop_ready(&mut self, key: u64, p: &super::pipeline::Pipeline, variant: &mut Option<vk::Pipeline>) -> bool {
+        if !self.dev.feedback_loop {
+            return false;
+        }
+        if variant.is_none() {
+            *variant = self.res.pipelines.loop_variant(&self.dev, p);
+        }
+        if variant.is_none() {
+            return false;
+        }
+        let Some(img) = self.images.get(&key) else { return false };
+        if !img.looped && !img.loop_refused {
+            // Made again with the usage, once.
+            let (addr, scale) = (img.surface.addr, img.scale);
+            super::want_loop(addr);
+            self.end_pass();
+            self.remake(key, scale);
+            if let Some(img) = self.images.get_mut(&key) {
+                img.loop_refused = !img.looped;
+            }
+        }
+        self.images.get(&key).is_some_and(|i| i.looped)
+    }
+
+    /// The next draw samples its own targets `keys` in place: a pass with
+    /// them in the feedback loop layout, and a barrier in it when something
+    /// was drawn before. (Empty: an ordinary draw, which can be in either
+    /// kind of pass.)
+    pub(crate) fn enter_loop(&mut self, keys: &[u64]) {
+        self.loop_next.clear();
+        if keys.is_empty() {
+            return;
+        }
+        self.stats.loops += 1;
+        self.loop_next.extend_from_slice(keys);
+        if !self.rendering {
+            return;
+        }
+        if !keys.iter().all(|k| self.loops.contains(k)) {
+            self.end_pass();
+        } else if self.pass_drawn {
+            self.pass_drawn = false;
+            match self.rec.as_mut() {
+                Some(rec) => rec.push(super::record::Cmd::LoopBarrier),
+                None => super::draw::loop_barrier(&self.dev.device, self.cbs[self.slot]),
+            }
+        }
     }
 
     /// Copies colour target `key` as it is now, for a draw into it that also
@@ -1262,6 +1472,7 @@ impl Backend {
             }
         }
         self.barrier();
+        self.stats.self_copies += 1;
         let cb = self.cmd();
         super::target::copy_all(&self.dev.device, cb, &self.images[&key], &self.self_copies[&key]);
         self.barrier();
@@ -1269,7 +1480,7 @@ impl Backend {
     }
 
     /// `sample_view` of the copy `self_copy` made.
-    pub fn self_copy_view(&mut self, key: u64, want: vk::ImageViewType, swizzle: u16) -> Option<vk::ImageView> {
+    pub fn self_copy_view(&mut self, key: u64, want: vk::ImageViewType, swizzle: u64) -> Option<vk::ImageView> {
         self.self_copies.get_mut(&key)?.view_as(&self.dev.device, want, swizzle)
     }
 
@@ -1599,7 +1810,11 @@ impl Backend {
             let img = self.images.get(&addr).ok_or("no such image")?;
             (img.surface, img.bpp)
         };
-        let total = s.total_size(bpp) as usize;
+        let mut total = s.total_size(bpp) as usize;
+        // A 3D texture's own layout can be longer (block depth padding).
+        if s.kind == super::target::Kind::Tex3D {
+            total = total.max(crate::nvn::layout::size_of_3d(s.addr).unwrap_or(0) as usize);
+        }
         // Mapped guest memory is read in place (no copy of the texture).
         let copied;
         let guest: &[u8] = if mem.is_mapped(s.addr, total as u64) {
@@ -1661,6 +1876,10 @@ impl Backend {
         let mut size = 0usize;
         for layer in 0..s.layer_count() {
             for level in 0..levels {
+                // A 3D texture's level `level` has depth >> level slices.
+                if s.kind == super::target::Kind::Tex3D && layer >= (s.layer_count() >> level).max(1) {
+                    continue;
+                }
                 let ls = s.level(layer, level);
                 let start = (ls.addr - s.addr) as usize;
                 if start >= guest.len() {
@@ -2053,6 +2272,15 @@ impl Backend {
         Ok(Some(guest))
     }
 
+    /// Guest range [addr, addr + size) where the GPU can read it without a
+    /// copy made for this submission: a pool it shares, or a kept copy.
+    pub(super) fn kept(&mut self, mem: &GuestMemory, addr: u64, size: u64) -> Option<(vk::Buffer, u64)> {
+        if size == 0 || !self.geo_on {
+            return None;
+        }
+        self.res.shared_pool(&self.dev, addr, size).or_else(|| self.kept_geometry(mem, addr, size))
+    }
+
     /// The buffer and offset to read vertex or index data at guest range
     /// [addr, addr + size) from: the pool's GPU copy when it is current,
     /// otherwise guest memory (and the copy is brought up to date before
@@ -2064,14 +2292,14 @@ impl Backend {
         // Copied (no import): a copy made earlier in this slot is reused, as
         // for uniforms (a mesh drawn in several passes was copied each time).
         if size == 0 || crate::env_flag!("SWRC_NO_MIRROR") || !crate::memory::tracks_writes() {
+            if let Some(r) = self.kept(mem, addr, size) {
+                return Ok(r);
+            }
             return self.res.guest_uniform(&self.dev, mem, addr, size);
         }
-        let Some((base, psize)) = pools().lock().unwrap().range(..=addr).next_back().map(|(b, s)| (*b, *s)) else {
+        let Some((base, psize)) = self.res.pool_at(addr, addr + size) else {
             return self.res.guest(&self.dev, mem, addr, size);
         };
-        if addr + size > base + psize {
-            return self.res.guest(&self.dev, mem, addr, size);
-        }
         // A pool freed and made again at the same address with another size
         // (a scene load): its old mirror is the wrong size (Animal Crossing
         // indexed past it on the island). Made again, once the GPU is done
@@ -2200,12 +2428,78 @@ impl Backend {
         let Some((buf, off)) = self.res.guest_in_place(&self.dev, mem, addr, n as u64) else {
             return false;
         };
-        self.end_rendering();
-        self.barrier();
+        // Updates in a row share the barriers around them (the one after
+        // them is `cmd`'s, before whatever comes next). One that writes the
+        // same bytes again starts over.
+        let end = addr + n as u64;
+        if self.updates.is_empty() || self.updates.iter().any(|&(a, b)| a < end && addr < b) {
+            self.end_rendering();
+            self.barrier();
+        }
         self.watch.gpu_wrote(addr, n as u64, self.stats.submits);
+        let mut open = std::mem::take(&mut self.updates);
+        if self.rec_tail
+            && self.seg.is_none()
+            && let Some(rec) = self.rec.as_mut()
+        {
+            let b0 = rec.batch.bytes.len() as u32;
+            rec.batch.bytes.extend_from_slice(&data[..n]);
+            rec.push(super::record::Cmd::Update {
+                buffer: buf,
+                offset: off,
+                data: (b0, b0 + n as u32),
+            });
+        } else {
+            let cb = self.cmd();
+            unsafe { self.d().cmd_update_buffer(cb, buf, off, &data[..n]) };
+        }
+        open.push((addr, end));
+        self.updates = open;
+        true
+    }
+
+    /// A GPU command that writes guest range [addr, addr + size) is recorded
+    /// next, outside a pass: after what came before that range's earlier
+    /// users and `read` (a range it reads), sharing barriers as
+    /// `update_buffer` does.
+    fn begin_buffer_write(&mut self, addr: u64, size: u64, read: Option<(u64, u64)>) -> Vec<(u64, u64)> {
+        let meets = |&(a, b): &(u64, u64)| a < addr + size && addr < b || read.is_some_and(|(r, n)| a < r + n && r < b);
+        if self.updates.is_empty() || self.updates.iter().any(meets) {
+            self.end_rendering();
+            self.barrier();
+        }
+        std::mem::take(&mut self.updates)
+    }
+
+    /// nvnCommandBufferCopyBufferToBuffer in GPU order (`super::gpu_copies`).
+    /// False when the target isn't imported guest memory, or the ranges
+    /// meet: the caller copies.
+    pub fn copy_buffer(&mut self, mem: &GuestMemory, src: u64, dst: u64, size: u64) -> bool {
+        if size == 0 || (src < dst + size && dst < src + size) {
+            return false;
+        }
+        let Some((to, to_off)) = self.res.guest_in_place(&self.dev, mem, dst, size) else { return false };
+        let Ok((from, from_off)) = self.res.guest(&self.dev, mem, src, size) else { return false };
+        let mut open = self.begin_buffer_write(dst, size, Some((src, size)));
+        let region = vk::BufferCopy::default().src_offset(from_off).dst_offset(to_off).size(size);
         let cb = self.cmd();
-        unsafe { self.d().cmd_update_buffer(cb, buf, off, &data[..n]) };
-        self.barrier();
+        unsafe { self.d().cmd_copy_buffer(cb, from, to, &[region]) };
+        open.push((dst, dst + size));
+        self.updates = open;
+        true
+    }
+
+    /// nvnCommandBufferClearBuffer in GPU order, as `copy_buffer`.
+    pub fn fill_buffer(&mut self, mem: &GuestMemory, addr: u64, size: u64, value: u32) -> bool {
+        if size == 0 || !size.is_multiple_of(4) || !addr.is_multiple_of(4) {
+            return false;
+        }
+        let Some((buf, off)) = self.res.guest_in_place(&self.dev, mem, addr, size) else { return false };
+        let mut open = self.begin_buffer_write(addr, size, None);
+        let cb = self.cmd();
+        unsafe { self.d().cmd_fill_buffer(cb, buf, off, size, value) };
+        open.push((addr, addr + size));
+        self.updates = open;
         true
     }
 
@@ -2334,6 +2628,8 @@ impl Backend {
         self.barrier();
         let cb = self.cmd();
         let Some(Ok(fxaa)) = self.fxaa.as_mut() else { unreachable!() };
+        // (It may wait for the whole device.)
+        self.rec.iter().for_each(|r| r.wait_submitted());
         let (out, _) = fxaa.run(&self.dev, cb, src, srgb, w, h)?;
         let region = [vk::BufferImageCopy::default()
             .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
@@ -2383,12 +2679,16 @@ impl Backend {
         let cb = self.cmd();
         let (src, srgb) = if crate::graphics::fxaa() && self.ensure_fxaa() {
             let Some(Ok(fxaa)) = self.fxaa.as_mut() else { unreachable!() };
+            // (It may wait for the whole device.)
+            self.rec.iter().for_each(|r| r.wait_submitted());
             let (_, view) = fxaa.run(&self.dev, cb, src, srgb, src_w, src_h)?;
             (view, false)
         } else {
             (src, srgb)
         };
         let Some(Ok(fsr)) = self.fsr.as_mut() else { unreachable!() };
+        // (It may wait for the whole device.)
+        self.rec.iter().for_each(|r| r.wait_submitted());
         let out = fsr.run(&self.dev, cb, src, srgb, w, h)?;
         let region = [vk::BufferImageCopy::default()
             .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
@@ -2558,9 +2858,11 @@ impl Backend {
         let cb = self.cmd();
         new.transition(&d, cb, vk::ImageLayout::GENERAL);
         let old = self.images.remove(&s.addr).unwrap();
+        self.pass_extent = None;
         super::target::copy_all(&d, cb, &old, &new);
         (new.dirty, new.rendered) = (old.dirty, true);
         self.images.insert(s.addr, new);
+        self.pass_extent = None;
         self.parked.push(old);
         self.barrier();
         Ok(s.addr)
@@ -2581,7 +2883,7 @@ impl Backend {
     pub fn storage_ready(&mut self, key: u64) {
         let Some(img) = self.images.get(&key).filter(|i| !i.storage && !i.depth) else { return };
         let (addr, scale, format) = (img.surface.addr, img.scale, img.format);
-        if !super::target::is_compressed(img.surface.format) && Image::storable(&self.dev, format) && super::want_storage(addr) {
+        if !super::target::is_compressed(img.surface.format) && Image::storable(&self.dev, Image::storage_format(format)) && super::want_storage(addr) {
             self.end_pass();
             self.remake(key, scale);
         }
@@ -2593,6 +2895,7 @@ impl Backend {
         let Ok(mut new) = Image::new_scaled(&self.dev, img.surface, want) else {
             return;
         };
+        self.scaled |= want != 1.0;
         if crate::env_flag!("SWRC_RTLOG") {
             eprintln!("[rt] {key:x} {}x{} remade at {want}", img.surface.width, img.surface.height);
         }
@@ -2601,11 +2904,13 @@ impl Backend {
         let cb = self.cmd();
         new.transition(&d, cb, vk::ImageLayout::GENERAL);
         let old = self.images.remove(&key).unwrap();
+        self.pass_extent = None;
         super::target::blit_all(&d, cb, &old, &new);
         (new.dirty, new.rendered, new.fingerprint, new.checked, new.stable, new.stale) =
             (old.dirty, old.rendered, old.fingerprint, old.checked, old.stable, old.stale);
         (new.chunk_fps, new.chunk_next, new.dynamic, new.verify) = (old.chunk_fps.clone(), old.chunk_next, old.dynamic, old.verify);
         self.images.insert(key, new);
+        self.pass_extent = None;
         self.retired[self.slot].push(old);
         self.barrier();
     }
@@ -2710,6 +3015,19 @@ impl Backend {
 
     /// The size of the bound targets (the smallest of them).
     pub fn target_extent(&self) -> Option<vk::Extent2D> {
+        if self.rendering
+            && let Some(e) = self.pass_extent
+        {
+            // SWRC_CHECK_EXTENT=1: compared with the size worked out again.
+            if crate::env_flag!("SWRC_CHECK_EXTENT") && self.extent_now() != Some(e) {
+                eprintln!("[vk] pass extent {e:?} is now {:?}", self.extent_now());
+            }
+            return Some(e);
+        }
+        self.extent_now()
+    }
+
+    fn extent_now(&self) -> Option<vk::Extent2D> {
         let mut e: Option<vk::Extent2D> = None;
         let n = self.colors.len();
         let bound = self
@@ -2740,6 +3058,7 @@ impl Backend {
         if self.rendering {
             return Some(extent);
         }
+        self.sync_updates();
         let targets: Vec<u64> = self.colors.iter().flatten().copied().chain(self.depth).collect();
         self.sync_images(&targets);
         // Rendering into something sampled since the last barrier: wait
@@ -2752,6 +3071,17 @@ impl Backend {
         {
             let _ = self.copy_pending(&mem);
             self.mem_view = Some(mem);
+        }
+        // Targets the first draw samples: in the feedback loop layout until
+        // the pass ends (RADV decompresses them on the way in).
+        self.pass_drawn = false;
+        for k in std::mem::take(&mut self.loop_next) {
+            let cb = self.cmd();
+            let d = self.dev.device.clone();
+            if let Some(img) = self.images.get_mut(&k).filter(|i| i.looped) {
+                img.transition(&d, cb, vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT);
+                self.loops.push(k);
+            }
         }
         let attachment = |view: vk::ImageView| {
             vk::RenderingAttachmentInfo::default()
@@ -2776,9 +3106,13 @@ impl Backend {
                 }
             }));
         }
+        let in_loop = |i: usize| self.colors[i].is_some_and(|k| self.loops.contains(&k));
+        let loops = (0..n).filter(|i| in_loop(*i)).fold(0u32, |m, i| m | 1 << i);
         let colors: Vec<vk::RenderingAttachmentInfo> = views[..n]
             .iter()
-            .map(|v| match v {
+            .enumerate()
+            .map(|(i, v)| match v {
+                Some(v) if in_loop(i) => attachment(*v).image_layout(vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT),
                 Some(v) => attachment(*v),
                 None => vk::RenderingAttachmentInfo::default().image_view(vk::ImageView::null()),
             })
@@ -2815,7 +3149,11 @@ impl Backend {
                     o.begin(&d, cb, slot);
                 }
             }
+            if self.counters.as_ref().is_some_and(|c| c.needs_begin) {
+                self.cmd_between_passes();
+            }
             self.close_segment();
+            self.rec_tail = false;
             self.segs.push(None);
             self.recording = true;
             let slot = self.slot;
@@ -2834,9 +3172,11 @@ impl Backend {
                 } else {
                     vk::ImageView::null()
                 },
+                loops,
             });
             self.stats.passes += 1;
             self.rendering = true;
+            self.pass_extent = Some(extent);
             for a in self.colors.clone().into_iter().flatten().chain(self.depth) {
                 if let Some(img) = self.images.get_mut(&a) {
                     img.dirty = true;
@@ -2856,6 +3196,7 @@ impl Backend {
         unsafe { self.d().cmd_begin_rendering(cb, &info) };
         self.stats.passes += 1;
         self.rendering = true;
+        self.pass_extent = Some(extent);
         for a in self.colors.clone().into_iter().flatten().chain(self.depth) {
             if let Some(img) = self.images.get_mut(&a) {
                 img.dirty = true;
@@ -2928,6 +3269,53 @@ impl Backend {
         }
     }
 
+    /// Records a counter's command, in the open pass or outside of one.
+    fn record_counter(&mut self, q: super::counters::CounterCmd) {
+        match self.rec.as_mut() {
+            Some(rec) if self.rendering => rec.push(super::record::Cmd::Counter(q)),
+            _ => {
+                let cb = self.cmd();
+                q.record(&self.dev.device, cb);
+            }
+        }
+    }
+
+    /// The title reports counter `kind` to `addr` (`again`: right after
+    /// another report). False if the caller is to write it (counters.rs).
+    pub fn counter_report(&mut self, kind: u32, addr: u64, again: bool) -> bool {
+        if self.counters.is_none() {
+            return false;
+        }
+        // (Starts the submission, if this is its first command.)
+        if !self.rendering {
+            self.cmd();
+        }
+        let slot = self.slot;
+        for q in self.counters.as_mut().unwrap().report(slot, kind, addr, again).into_iter().flatten() {
+            self.record_counter(q);
+        }
+        true
+    }
+
+    /// The title resets its sample counter.
+    pub fn counter_reset(&mut self) {
+        let slot = self.slot;
+        if let Some(q) = self.counters.as_mut().and_then(|c| c.reset(slot)) {
+            self.record_counter(q);
+        }
+    }
+
+    /// Before a draw in a render pass (its samples may be counted).
+    pub fn counter_before_draw(&mut self) {
+        if self.counters.is_none() || !self.rendering {
+            return;
+        }
+        let (slot, scale) = (self.slot, self.target_scale());
+        if let Some(q) = self.counters.as_mut().and_then(|c| c.before_draw(slot, scale)) {
+            self.record_counter(q);
+        }
+    }
+
     /// Whether the last test reported to `addr` passed no samples.
     pub fn occlusion_hidden(&mut self, addr: u64) -> bool {
         let sem = self.timeline.as_ref().map(|t| t.semaphore);
@@ -2957,11 +3345,18 @@ impl Backend {
             if let Some(q) = self.occlusion.as_mut().and_then(|o| o.end_pass(slot)) {
                 self.record_query(q);
             }
+            if let Some(q) = self.counters.as_mut().and_then(|c| c.end_pass(slot)) {
+                self.record_counter(q);
+            }
             match self.rec.as_mut() {
-                Some(rec) => rec.push(super::record::Cmd::End),
+                Some(rec) => {
+                    rec.push(super::record::Cmd::End);
+                    self.rec_tail = self.seg.is_none() && super::record::tails();
+                }
                 None => unsafe { self.dev.device.cmd_end_rendering(self.cbs[self.slot]) },
             }
             self.rendering = false;
+            self.pass_extent = None;
             if self.gpuprof.is_some() {
                 let draws = self.chunk_draws.saturating_sub(self.pass_draws);
                 let cb = self.cbs[self.slot];
@@ -2975,6 +3370,13 @@ impl Backend {
             }
             let written: Vec<u64> = self.colors.iter().flatten().copied().chain(self.depth).collect();
             self.unsynced.extend(written);
+            for k in std::mem::take(&mut self.loops) {
+                let cb = self.cmd();
+                let d = self.dev.device.clone();
+                if let Some(img) = self.images.get_mut(&k) {
+                    img.transition(&d, cb, vk::ImageLayout::GENERAL);
+                }
+            }
         }
     }
 
@@ -3038,6 +3440,7 @@ impl Backend {
             None => unsafe { self.d().cmd_clear_attachments(self.cbs[self.slot], &[att], &rects) },
         }
         self.stats.clears += 1;
+        self.pass_drawn = true;
     }
 
     /// Copies (or, for different sizes, formats or a mirror flag, blits) a
@@ -3162,6 +3565,10 @@ fn buffer_image_copy(img: &Image, w: u32, h: u32) -> vk::BufferImageCopy {
 impl Drop for Backend {
     fn drop(&mut self) {
         self.wait_idle();
+        unsafe {
+            let _ = self.dev.device.device_wait_idle();
+        }
+        self.geo.destroy(&self.dev.device);
         // Stops the recording thread (its command pool goes with it).
         self.rec = None;
         if let Some(mut p) = self.gpuprof.take() {
@@ -3169,6 +3576,9 @@ impl Drop for Backend {
         }
         if let Some(mut o) = self.occlusion.take() {
             o.destroy(&self.dev.device);
+        }
+        if let Some(mut c) = self.counters.take() {
+            c.destroy();
         }
         if let Some(Ok(f)) = self.fsr.take() {
             f.destroy(&self.dev.device);

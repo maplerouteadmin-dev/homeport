@@ -5,6 +5,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::runtimes;
+
 /// The games Homeport supports (title id, name): always in the list, grey
 /// until they're set up here.
 pub const SUPPORTED: &[(&str, &str)] = &[
@@ -21,7 +23,18 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("01008cf01baac000", "The Legend of Zelda: Echoes of Wisdom"),
     ("0100bde00862a000", "Mario Tennis Aces"),
     ("0100c9c00e25c000", "Mario Golf: Super Rush"),
+    ("01007ef00011e000", "The Legend of Zelda: Breath of the Wild"),
+    ("010093801237c000", "Metroid Dread"),
+    ("010069401adb8000", "Unicorn Overlord"),
+    ("01001f5010dfa000", "Pokémon Legends: Arceus"),
+    ("0100c3601518c000", "Sid Meier's Civilization VII"),
 ];
+
+/// Whether a game (title id) is one Homeport supports.
+pub fn is_supported(title_id: u64) -> bool {
+    let t = format!("{title_id:016x}");
+    SUPPORTED.iter().any(|(id, _)| *id == t)
+}
 
 /// Games sold as two versions: they share one block in the list (title ids,
 /// the block's name).
@@ -44,7 +57,7 @@ pub fn pair_of(title_id: &str) -> Option<&'static ([&'static str; 2], &'static s
 
 /// Games that load code modules (NROs) of their own as they play:
 /// Prepare extracts them (`swrc nros`) and converts them with the game.
-pub const LOADS_NROS: &[u64] = &[0x01006a800016e000, 0x0100c9c00e25c000];
+pub const LOADS_NROS: &[u64] = &[0x01006a800016e000, 0x0100c9c00e25c000, 0x0100c3601518c000];
 
 /// What has been tested for a game beyond its base game: the update (its
 /// version number and the version players see) and DLC played with it.
@@ -809,10 +822,20 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     let slot = slots.get(&slots.current).cloned().ok_or("no save slot")?;
     slots.store(&folder);
     let mut args = play_args(&folder, &slot)?;
-    args.extend(["--log".into(), folder.join("last_run.log").into()]);
+    let log = folder.join("last_run.log");
+    args.extend(["--log".into(), log.clone().into()]);
+    let picked = runtimes::pick(&folder, &args)?;
+    runtimes::starting(&folder, &picked);
     let started = std::time::Instant::now();
-    let mut cmd = Command::new(crate::cli_path()?);
-    cmd.args(args).current_dir(&folder).envs(crate::online::game_env());
+    let mut cmd = Command::new(&picked.exe);
+    cmd.args(&picked.args).current_dir(&folder).envs(crate::online::game_env()).envs(picked.env.iter().cloned());
+    // A version from before --log: its words go to the file all the same.
+    if !picked.args.iter().any(|a| a == "--log")
+        && let Ok(f) = std::fs::File::create(&log)
+        && let Ok(g) = f.try_clone()
+    {
+        cmd.stdout(f).stderr(g);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -823,14 +846,25 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     // alone until it closes).
     crate::net::serve();
     let status = cmd.status();
+    let secs = started.elapsed().as_secs();
     crate::net::set_playing(&folder, false);
     let status = status.map_err(|e| format!("Could not start the game: {e}"))?;
     // The save chosen in the game window.
     let played = Slots::load(&folder).current;
-    Slots::finish_session(&folder, &played, started.elapsed().as_secs());
+    Slots::finish_session(&folder, &played, secs);
     crate::net::sync_now();
     if let Some(root) = &sync {
         let _ = crate::sync::push(&folder, root, &played);
+    }
+    // After a crash, perhaps a question. Where there is no box to ask it
+    // in, Homeport asks the next time it opens.
+    let said = std::fs::read(&log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    if let Some(offer) = runtimes::finished(&folder, &picked.version, secs, status.into(), &said) {
+        match crate::ask_box("Homeport", &offer.words()) {
+            Some(true) => runtimes::choose(&folder, offer.to)?,
+            Some(false) => runtimes::decline(&folder),
+            None => {}
+        }
     }
     Ok(status.code().unwrap_or(1))
 }

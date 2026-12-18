@@ -138,10 +138,29 @@ fn region(b: &[u8]) -> Region {
     }
 }
 
+/// What recording a command buffer touches: kept apart from `State`, so the
+/// title's recording threads (a lock per command) don't hold up the GPU
+/// queue thread's list lookups (Breath of the Wild: a tenth of that thread
+/// went to waiting for `State`'s lock). Locked after `State` when both are.
 #[derive(Default)]
-struct State {
+struct Rec {
     /// Command buffer (guest address) -> ops being recorded.
     recording: crate::fasthash::FastMap<u64, Vec<Op>>,
+    /// Command and control memory each command buffer was given and "used".
+    memory: crate::fasthash::FastMap<u64, MemUse>,
+}
+
+/// The condition's occlusion test passed no samples: draws skipped. (Not in
+/// `State`: every draw asks, and its lock is the recording threads' too.)
+static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn rec() -> &'static Mutex<Rec> {
+    static R: OnceLock<Mutex<Rec>> = OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+#[derive(Default)]
+struct State {
     /// Command handle -> recorded ops, and the frame it was last recorded,
     /// submitted or called in.
     lists: crate::fasthash::FastMap<u64, (Arc<Vec<Op>>, u64)>,
@@ -150,16 +169,17 @@ struct State {
     /// Handles by the command memory (pool, offset) they were recorded into:
     /// dropped when that memory is given to a command buffer again.
     by_region: crate::fasthash::FastMap<(u64, u64), Vec<u64>>,
-    /// The frame lists were last swept in.
-    swept: u64,
-    /// Command and control memory each command buffer was given and "used".
-    memory: crate::fasthash::FastMap<u64, MemUse>,
+    /// Handles dropped that way from small memory -> the memory and their
+    /// place among its lists (see `current`).
+    rewritten: crate::fasthash::FastMap<u64, ((u64, u64), usize)>,
+    /// Where lists lie in command memory.
+    spans: Spans,
+    /// The memory and use of command buffers when their recording began.
+    began: crate::fasthash::FastMap<u64, ((u64, u64), u64)>,
     /// The bound depth target during execution (guest address).
     depth: Option<u64>,
     /// Inside SetRenderEnableConditional .. SetRenderEnable.
     conditional: bool,
-    /// The condition's occlusion test passed no samples: draws skipped.
-    hidden: bool,
     /// Conditional clears applied: target -> frame.
     cleared_in: crate::fasthash::FastMap<ClearKey, u64>,
     next_handle: u64,
@@ -168,8 +188,6 @@ struct State {
     /// The (layer, level) each bound target's view selects: colours, then
     /// depth (as `set_targets_at` takes them).
     subs: Vec<(u32, u32)>,
-    /// Scissor 0 as the title gives it (origin per the device's mode).
-    scissor: Option<Rect>,
     /// Buffer row and image strides of texture/buffer copies (0: packed).
     copy_strides: (u64, u64),
 }
@@ -231,14 +249,19 @@ impl MemUse {
 }
 
 /// Records `op` into command buffer `cb`, counting its memory use.
-fn record_op(s: &mut State, cb: u64, op: Op) {
+fn record_op(cb: u64, op: Op) {
     // CopyCommands takes the commands as they are now: Mario Tennis Aces
     // records each object into a scratch buffer, measures it, copies it into
     // memory of the object's own and reuses the scratch memory. (A handle we
     // don't know stays a call, reported when it runs.)
     if op.kind == K::CopyCommands {
         let handles: Vec<u64> = op.data.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
-        if let Some(lists) = handles.iter().map(|h| s.lists.get(h).map(|e| e.0.clone())).collect::<Option<Vec<_>>>() {
+        let lists = {
+            let s = state().lock().unwrap();
+            handles.iter().map(|h| s.lists.get(h).map(|e| e.0.clone())).collect::<Option<Vec<_>>>()
+        };
+        if let Some(lists) = lists {
+            let mut s = rec().lock().unwrap();
             for o in lists.iter().flat_map(|l| l.iter()) {
                 s.recording.entry(cb).or_default().push(o.clone());
                 s.memory.entry(cb).or_default().record();
@@ -246,14 +269,32 @@ fn record_op(s: &mut State, cb: u64, op: Op) {
             return;
         }
     }
+    if op.kind == K::DrawElementsInstanced {
+        draw_origin(&op);
+    }
+    let mut s = rec().lock().unwrap();
     s.recording.entry(cb).or_default().push(op);
     s.memory.entry(cb).or_default().record();
+}
+
+/// SWRC_DRAW_BT=<indices>x<instances>[x<how many>]: the guest call stack and
+/// registers the first times the title records that instanced draw.
+fn draw_origin(op: &Op) {
+    static WANT: std::sync::LazyLock<Option<(u64, u64, u64)>> = std::sync::LazyLock::new(|| {
+        let n: Vec<u64> = crate::envs::var("SWRC_DRAW_BT")?.split('x').filter_map(|v| v.parse().ok()).collect();
+        Some((*n.first()?, *n.get(1)?, n.get(2).copied().unwrap_or(4)))
+    });
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some((count, instances, most)) = *WANT else { return };
+    if (op.x[3], op.x[7]) == (count, instances) && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < most {
+        eprintln!("[draw] frame {}: {count} x {instances} recorded by {}\n  {}", super::presents(), crate::crash::backtrace_text(), crate::crash::guest_registers());
+    }
 }
 
 /// The memory queries: (size, used, free) of command (false) or control
 /// (true) memory.
 fn memory_query(cb: u64, control: bool) -> (u64, u64, u64) {
-    let s = state().lock().unwrap();
+    let s = rec().lock().unwrap();
     let m = s.memory.get(&cb).copied().unwrap_or_default();
     let (size, used) = (m.size(control), m.used(control));
     (size, used, size.saturating_sub(used))
@@ -287,6 +328,8 @@ fn start_completion_watcher(t: Arc<crate::vk::backend::Timeline>) {
                     continue;
                 }
                 let done = unsafe { t.device.get_semaphore_counter_value(t.semaphore) }.unwrap_or(next.0);
+                crate::vk::counters::land(done);
+                land_linear_targets();
                 let mut tag = 0;
                 {
                     let mut p = t.pending.lock().unwrap();
@@ -336,7 +379,7 @@ pub fn download_image_late(k: &mut crate::kernel::Kernel, addr: u64) {
 /// into one to read it on the CPU (block-linear targets it would copy to a
 /// buffer first, which writes them back anyway). Mario Golf draws a hole's
 /// map of surfaces that way and takes the playable area from it (quirks.rs).
-/// Only targets of up to this many pixels: each read-back waits for the GPU
+/// Only targets of up to this many pixels: each read-back costs a copy
 /// (Golf also draws a 1024x1024 linear one every frame, for the GPU only).
 static LINEAR_READ_BACK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The linear targets drawn to so far.
@@ -359,6 +402,9 @@ fn note_linear_target(t: &Target) {
         (None, true) => {
             l.push(t.addr);
             crate::vk::backend::watch_readback(t.addr);
+            if crate::env_flag!("SWRC_LINLOG") {
+                eprintln!("[linear] {}x{} format 0x{:x} stride {} at 0x{:x}", t.width, t.height, t.format, t.linear_stride, t.addr);
+            }
         }
         (Some(i), false) => {
             l.swap_remove(i);
@@ -368,25 +414,36 @@ fn note_linear_target(t: &Target) {
     }
 }
 
-/// Writes the linear targets the last submission drew to guest memory, before
-/// the title hears that the submission is done (it reads them then).
-fn land_linear_targets(g: &mut Backend, mem: &mut crate::memory::GuestMemory) {
-    let l = LINEAR_TARGETS.lock().unwrap();
-    let drawn: Vec<u64> = l.iter().copied().filter(|a| crate::vk::backend::late_pending(*a)).collect();
-    if drawn.is_empty() {
+/// The title's memory as the last submission with a linear target saw it.
+static LINEAR_MEMORY: Mutex<Option<crate::memory::GuestMemory>> = Mutex::new(None);
+
+/// Writes the linear targets whose copies have completed to guest memory, to
+/// be called before the title hears that their submission is done (it reads
+/// them then): from the completion thread and where a slot is freed.
+pub fn land_linear_targets() {
+    if LINEAR_READ_BACK.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         return;
     }
-    g.wait_idle();
+    // Held while writing: whoever comes second finds it all written.
+    let mut mem = LINEAR_MEMORY.lock().unwrap();
+    let Some(mem) = mem.as_mut() else { return };
+    let drawn: Vec<u64> = LINEAR_TARGETS.lock().unwrap().iter().copied().filter(|a| crate::vk::backend::late_pending(*a)).collect();
     for a in drawn {
-        if let Err(e) = crate::vk::backend::take_late(mem, a) {
+        if let Err(e) = crate::vk::backend::take_late_done(mem, a) {
             eprintln!("[nvn] read-back of 0x{a:x}: {e}");
+        }
+        // SWRC_LINLOG=1: the linear targets read back, and what came.
+        if crate::env_flag!("SWRC_LINLOG") {
+            let b = mem.read_vec(a, 16).unwrap_or_default();
+            let f: Vec<f32> = b.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            eprintln!("[linear] frame {} 0x{a:x}: {b:02x?} {f:?}", PRESENTS.load(std::sync::atomic::Ordering::Relaxed));
         }
     }
 }
 
 static BACKEND: OnceLock<Option<Mutex<Backend>>> = OnceLock::new();
 
-fn gpu() -> Option<MutexGuard<'static, Backend>> {
+pub(super) fn gpu() -> Option<MutexGuard<'static, Backend>> {
     let mut report = None;
     let b = BACKEND.get_or_init(|| {
         if crate::envs::var("SWRC_GPU").is_some_and(|v| v == "cpu") {
@@ -510,13 +567,42 @@ fn queue() -> &'static Queue {
                     let job = match rx.try_recv() {
                         Ok(job) => job,
                         Err(std::sync::mpsc::TryRecvError::Empty) => {
-                            // Idle: let the GPU finish, so waiters wake.
-                            if let Some(mut g) = gpu() {
-                                g.wait_idle();
-                                finish_presents(&mut g);
+                            // Idle: waiters wake as the GPU finishes, but
+                            // a job that comes meanwhile starts at once
+                            // (waiting for the GPU to go idle first kept the
+                            // next frame's commands from being recorded
+                            // beside it: 7 ms a frame in Breath of the Wild
+                            // on a Steam Deck).
+                            let mut next = None;
+                            loop {
+                                let done = match gpu() {
+                                    Some(mut g) => {
+                                        let done = if crate::env_flag!("SWRC_IDLE_WAIT") {
+                                            g.wait_idle();
+                                            true
+                                        } else {
+                                            g.finish_done()
+                                        };
+                                        finish_presents(&mut g);
+                                        completed(g.completed_tag);
+                                        done
+                                    }
+                                    None => true,
+                                };
+                                if done {
+                                    completed(executed);
+                                    break;
+                                }
+                                match rx.recv_timeout(std::time::Duration::from_micros(200)) {
+                                    Ok(job) => {
+                                        next = Some(job);
+                                        break;
+                                    }
+                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                                    Err(_) => return,
+                                }
                             }
-                            completed(executed);
-                            match rx.recv() {
+                            match next.map_or_else(|| rx.recv(), Ok) {
                                 Ok(job) => job,
                                 Err(_) => break,
                             }
@@ -539,10 +625,14 @@ fn queue() -> &'static Queue {
                             }
                             match gpu() {
                                 Some(mut g) => {
+                                    // (Its linear targets are written to this
+                                    // memory when it completes.)
+                                    if LINEAR_READ_BACK.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                                        *LINEAR_MEMORY.lock().unwrap() = Some(x.k.mem.view());
+                                    }
                                     // Runs on the GPU while the next job records.
                                     g.tag = executed;
                                     g.submit();
-                                    land_linear_targets(&mut g, &mut x.k.mem);
                                     completed(g.completed_tag);
                                     finish_presents(&mut g);
                                 }
@@ -595,8 +685,31 @@ fn queue() -> &'static Queue {
     })
 }
 
-/// Queues a job; returns its number.
+/// Textures written by the CPU (nvnTextureWriteTexels) since the last job:
+/// uploaded once, before whatever is queued next, however many calls wrote
+/// them. Metroid Dread writes its map a texel a call, up to half a million
+/// calls in a row: each waited for the last one's upload of the whole image,
+/// and its first world load looked hung.
+static WRITTEN: Mutex<Vec<(crate::memory::GuestMemory, u64)>> = Mutex::new(Vec::new());
+
+/// Queues a job, after the uploads of textures written since the last one;
+/// returns its number.
 fn enqueue(job: Job) -> u64 {
+    let mut written = WRITTEN.lock().unwrap();
+    for (mem, texture) in written.drain(..) {
+        send(Job::Upload(mem, texture));
+    }
+    send(job)
+}
+
+/// Queues the uploads of textures written since the last job.
+fn flush_written() {
+    for (mem, texture) in WRITTEN.lock().unwrap().drain(..) {
+        send(Job::Upload(mem, texture));
+    }
+}
+
+fn send(job: Job) -> u64 {
     let q = queue();
     let mut p = q.progress.lock().unwrap();
     p.0 += 1;
@@ -631,6 +744,7 @@ pub fn job_done(n: u64) -> bool {
 
 /// Waits for every queued job (CPU access to GPU results).
 pub fn drain() {
+    flush_written();
     wait_for_job(last_job());
 }
 
@@ -647,14 +761,18 @@ thread_local! {
 /// blanks of 60 Hz per frame; Shield uses 2, 30 fps): its present returns
 /// once the frame is due. SWRC_UNPACED runs as fast as possible;
 /// SWRC_FAST_UNTIL=<frame> does until that frame (scripted runs through a
-/// long intro).
+/// long intro), SWRC_UNPACED_FROM=<frame> from that frame (headroom in a
+/// scene whose load takes time, not frames).
 fn pace(interval: u32) {
     if crate::env_flag!("SWRC_UNPACED") {
         return;
     }
     static FAST_UNTIL: OnceLock<u64> = OnceLock::new();
     let until = *FAST_UNTIL.get_or_init(|| crate::envs::var("SWRC_FAST_UNTIL").and_then(|v| v.parse().ok()).unwrap_or(0));
-    if PRESENTS.load(std::sync::atomic::Ordering::Relaxed) < until {
+    static UNPACED_FROM: OnceLock<u64> = OnceLock::new();
+    let from = *UNPACED_FROM.get_or_init(|| crate::envs::var("SWRC_UNPACED_FROM").and_then(|v| v.parse().ok()).unwrap_or(u64::MAX));
+    let shown = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+    if shown < until || shown >= from {
         return;
     }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -853,14 +971,14 @@ pub fn fast_handler(name: &str) -> Option<crate::hle::FastFn> {
     let f: FastFn = match name {
         "nvnCommandBufferInitialize" => Box::new(|c, m| {
             let cb = c.x[0];
-            state().lock().unwrap().memory.remove(&cb);
+            rec().lock().unwrap().memory.remove(&cb);
             write_zero(m, cb, 0xA0);
             w64(m, cb + 0x20, u64::MAX);
             w64(m, cb + 0x28, 0);
             c.x[0] = 1;
         }),
         "nvnCommandBufferFinalize" => Box::new(|c, _| {
-            let mut s = state().lock().unwrap();
+            let mut s = rec().lock().unwrap();
             s.recording.remove(&c.x[0]);
             s.memory.remove(&c.x[0]);
         }),
@@ -868,7 +986,7 @@ pub fn fast_handler(name: &str) -> Option<crate::hle::FastFn> {
         // AddCommandMemory(cmd, pool, offset, size) / AddControlMemory(cmd, memory, size)
         "nvnCommandBufferAddCommandMemory" => Box::new(|c, _| add_command_memory(c.x[0], (c.x[1], c.x[2]), c.x[3])),
         "nvnCommandBufferAddControlMemory" => Box::new(|c, _| {
-            let mut s = state().lock().unwrap();
+            let mut s = rec().lock().unwrap();
             let e = s.memory.entry(c.x[0]).or_default();
             e.control_size = c.x[2];
             e.control_used = 0;
@@ -880,7 +998,7 @@ pub fn fast_handler(name: &str) -> Option<crate::hle::FastFn> {
         "nvnCommandBufferGetCommandMemoryUsed" => Box::new(|c, _| c.x[0] = memory_query(c.x[0], false).1),
         "nvnCommandBufferGetControlMemoryUsed" => Box::new(|c, _| c.x[0] = memory_query(c.x[0], true).1),
         "nvnCommandBufferBeginRecording" => Box::new(|c, _| {
-            state().lock().unwrap().recording.insert(c.x[0], Vec::new());
+            begin_recording(c.x[0]);
         }),
         "nvnCommandBufferEndRecording" => Box::new(|c, _| {
             let mut s = state().lock().unwrap();
@@ -898,7 +1016,7 @@ pub fn fast_handler(name: &str) -> Option<crate::hle::FastFn> {
                     f: std::array::from_fn(|i| crate::hle::CallArgs::farg(&a, i)),
                     data: capture(&a, &name),
                 };
-                record_op(&mut state().lock().unwrap(), c.x[0], op);
+                record_op(c.x[0], op);
             })
         }
     };
@@ -913,14 +1031,14 @@ pub fn handler(name: &str) -> Option<Handler> {
         // every command comes through the API.
         "nvnCommandBufferInitialize" => h(|c| {
             let cb = c.arg(0);
-            state().lock().unwrap().memory.remove(&cb);
+            rec().lock().unwrap().memory.remove(&cb);
             c.zero(cb, 0xA0);
             c.w64(cb + 0x20, u64::MAX);
             c.w64(cb + 0x28, 0);
             c.ret(1)
         }),
         "nvnCommandBufferFinalize" => h(|c| {
-            let mut s = state().lock().unwrap();
+            let mut s = rec().lock().unwrap();
             s.recording.remove(&c.arg(0));
             s.memory.remove(&c.arg(0));
         }),
@@ -930,7 +1048,7 @@ pub fn handler(name: &str) -> Option<Handler> {
         // AddCommandMemory(cmd, pool, offset, size) / AddControlMemory(cmd, memory, size)
         "nvnCommandBufferAddCommandMemory" => h(|c| add_command_memory(c.arg(0), (c.arg(1), c.arg(2)), c.arg(3))),
         "nvnCommandBufferAddControlMemory" => h(|c| {
-            let m = &mut state().lock().unwrap().memory;
+            let m = &mut rec().lock().unwrap().memory;
             let e = m.entry(c.arg(0)).or_default();
             e.control_size = c.arg(2);
             e.control_used = 0;
@@ -942,7 +1060,7 @@ pub fn handler(name: &str) -> Option<Handler> {
         "nvnCommandBufferGetCommandMemoryUsed" => h(|c| c.ret(memory_query(c.arg(0), false).1)),
         "nvnCommandBufferGetControlMemoryUsed" => h(|c| c.ret(memory_query(c.arg(0), true).1)),
         "nvnCommandBufferBeginRecording" => h(|c| {
-            state().lock().unwrap().recording.insert(c.arg(0), Vec::new());
+            begin_recording(c.arg(0));
         }),
         "nvnCommandBufferEndRecording" => h(|c| {
             let mut s = state().lock().unwrap();
@@ -960,7 +1078,7 @@ pub fn handler(name: &str) -> Option<Handler> {
                     f: std::array::from_fn(|i| c.farg(i)),
                     data: capture(c, &name),
                 };
-                record_op(&mut state().lock().unwrap(), c.arg(0), op);
+                record_op(c.arg(0), op);
             })
         }
         // SubmitCommands(queue, count, const NVNcommandHandle *handles)
@@ -977,6 +1095,7 @@ pub fn handler(name: &str) -> Option<Handler> {
                 (0..n)
                     .filter_map(|i| {
                         let h = c.r64(list + 8 * i);
+                        let h = st.current(h);
                         let Some(e) = st.lists.get_mut(&h) else {
                             static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                             if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
@@ -994,7 +1113,11 @@ pub fn handler(name: &str) -> Option<Handler> {
                     })
                     .collect()
             };
+            let count = lists.len();
             let n = enqueue(Job::Submit(Exec::from_call(c), lists));
+            if oplog_now() {
+                eprintln!("[op] submit of {count} lists: job {n} (done {}) from {:x}", done_job(), c.cpu.x[30]);
+            }
             // SWRC_SYNC_GPU: the title waits for each submission (debugging).
             if crate::env_flag!("SWRC_SYNC_GPU") {
                 wait_after_unlock(n);
@@ -1017,8 +1140,11 @@ pub fn handler(name: &str) -> Option<Handler> {
             }
         }),
         // WriteTexels / ReadTexels(texture, view, const NVNcopyRegion *region, data)
-        "nvnTextureWriteTexels" => h(|c| texels(c, true)),
-        "nvnTextureReadTexels" => h(|c| texels(c, false)),
+        "nvnTextureWriteTexels" => h(|c| texels(c, true, (0, 0))),
+        "nvnTextureReadTexels" => h(|c| texels(c, false, (0, 0))),
+        // ...Strided(texture, view, region, data, row stride, image stride)
+        "nvnTextureWriteTexelsStrided" => h(|c| texels(c, true, (c.arg(4), c.arg(5)))),
+        "nvnTextureReadTexelsStrided" => h(|c| texels(c, false, (c.arg(4), c.arg(5)))),
         // CPU caches are coherent here.
         "nvnTextureFlushTexels" | "nvnTextureInvalidateTexels" => h(|_| {}),
         _ => return None,
@@ -1082,24 +1208,58 @@ fn report_clock() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
 }
 
+/// Bind...Deferred(cmd, stage, first, count, list) as the bind it is when it
+/// runs. The plain binds copy the list into the command buffer; the deferred
+/// ones (API 55) only its address, for the GPU to read, so a title may fill
+/// it in after recording. (NVN's own procs, run on the SDK of a title that
+/// has both: the plain one loads the handles, the deferred one none.)
+fn bound_now(c: &Exec, op: &Op) -> Op {
+    let name = op.name.strip_suffix("Deferred").unwrap_or(&op.name);
+    let entry = if name.ends_with("Buffers") { 16 } else { 8 };
+    let len = entry * (op.x[3] as usize).min(64);
+    let data = c.k.mem.read_vec(op.x[4], len).unwrap_or_else(|_| vec![0; len]);
+    Op {
+        name: Arc::from(name),
+        kind: K::of(name),
+        x: op.x,
+        f: op.f,
+        data,
+    }
+}
+
+/// SWRC_OPLOG=N: log every executed op from presented frame N on; a line
+/// "OPLOG [frames]" in the live script: for one frame, or as many.
+pub fn oplog_now() -> bool {
+    static FROM: OnceLock<Option<u64>> = OnceLock::new();
+    let from = FROM.get_or_init(|| crate::envs::var("SWRC_OPLOG").and_then(|v| v.parse().ok()));
+    let live = crate::input::LIVE_OPLOG.load(std::sync::atomic::Ordering::Relaxed);
+    if from.is_none() && live == 0 {
+        return false;
+    }
+    let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+    from.is_some_and(|n| now >= n) || (live != 0 && now + 1 >= live && now + 1 < live + crate::input::LIVE_OPLOG_FRAMES.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
-    // SWRC_OPLOG=N: log every executed op from presented frame N on.
-    static OPLOG: OnceLock<Option<u64>> = OnceLock::new();
-    let oplog = OPLOG.get_or_init(|| crate::envs::var("SWRC_OPLOG").and_then(|v| v.parse().ok()));
+    let oplog = oplog_now();
     static OPPROF: OnceLock<bool> = OnceLock::new();
     let prof = *OPPROF.get_or_init(|| crate::env_flag!("SWRC_OPPROF"));
-    for op in ops {
+    for (i, op) in ops.iter().enumerate() {
         // Regions read back for guest memory land before anything that
         // could look at it (a run of such copies waits for the GPU once).
         if READS_PENDING.load(std::sync::atomic::Ordering::Relaxed) && !matches!(op.kind, K::CopyTextureToBuffer | K::SetCopyRowStride | K::SetCopyImageStride)
         {
             flush_reads(c);
         }
-        if oplog.is_some_and(|n| PRESENTS.load(std::sync::atomic::Ordering::Relaxed) >= n) {
+        if oplog {
             eprintln!("[op] f{} {} {:x?}", PRESENTS.load(std::sync::atomic::Ordering::Relaxed), op.name, &op.x[1..6]);
         }
         // Calls are left out: their time is the ops inside, counted already.
         let _prof = (prof && !matches!(op.kind, K::CallCommands | K::CopyCommands)).then(|| OpTimer(op.name.clone(), std::time::Instant::now()));
+        if is_draw(op.kind) {
+            crate::vk::counters::draw_asked();
+        }
+        super::draw::sync_captures(op);
         match op.kind {
             K::SetRenderTargets => {
                 let n = (op.x[1] as usize).min(8);
@@ -1155,7 +1315,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                 // buffer of more than an icon's size.
                 let picture = |t: &Target| {
                     let area = t.width as u64 * t.height as u64;
-                    area <= 512 * 512 || (depth.is_none() && area < 1280 * 720)
+                    area <= 512 * 512 || (depth.is_none() && (area < 1280 * 720 || crate::vk::pipeline::screen_pictures()))
                 };
                 static RECENT: Mutex<Option<crate::vk::pipeline::RecentTargets>> = Mutex::new(None);
                 let mut recent = RECENT.lock().unwrap();
@@ -1230,6 +1390,10 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     g.set_targets_layered(keys, dk, subs, layers);
                 }
             }
+            K::BindDeferred => {
+                let now = bound_now(c, op);
+                execute_at(c, std::slice::from_ref(&now), depth);
+            }
             K::SetScissors => {
                 if op.x[1] == 0 && op.x[2] > 0 {
                     let d = &op.data;
@@ -1239,7 +1403,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                         w: i32_at(d, 8).max(0) as u32,
                         h: i32_at(d, 12).max(0) as u32,
                     };
-                    state().lock().unwrap().scissor = Some(r);
+                    *SCISSOR.lock().unwrap() = Some(r);
                 }
             }
             // Conditional rendering. Engines clear a target each time a pass
@@ -1256,7 +1420,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                 let hidden = op.x[1] == 1 && occlusion_on() && gpu().is_some_and(|mut g| g.occlusion_hidden(op.x[2]));
                 let mut s = state().lock().unwrap();
                 s.conditional = true;
-                s.hidden = hidden;
+                HIDDEN.store(hidden, std::sync::atomic::Ordering::Relaxed);
             }
             // UpdateUniformBuffer: a write into the buffer in GPU order (a
             // CPU write now would give every draw of the frame the last
@@ -1277,7 +1441,12 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                             .collect();
                         eprintln!("[ubupdate] 0x{buf:x}+{off:x} of {size:x}: {} bytes, gpu {on_gpu}: {words:?}", data.len());
                     }
-                    if c.k.hle.first_report(&format!("ubupdate:{on_gpu}")) {
+                    // (Checked without a string and a lock per update.)
+                    static REPORTED: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+                    if !REPORTED[on_gpu as usize].load(std::sync::atomic::Ordering::Relaxed)
+                        && c.k.hle.first_report(&format!("ubupdate:{on_gpu}"))
+                    {
+                        REPORTED[on_gpu as usize].store(true, std::sync::atomic::Ordering::Relaxed);
                         c.k.log_line(format!(
                             "[nvn] uniform update at 0x{:x}+{:x} ({} bytes): {}",
                             buf,
@@ -1294,7 +1463,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
             K::SetRenderEnable => {
                 let mut s = state().lock().unwrap();
                 s.conditional = false;
-                s.hidden = false;
+                HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             K::ClearColor | K::ClearColori | K::ClearColorui | K::ClearDepthStencil if conditional_repeat(op) => {}
             K::ClearColor | K::ClearColori | K::ClearColorui => {
@@ -1366,20 +1535,47 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                 }
             }
             K::CallCommands | K::CopyCommands => {
-                for h in op.data.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)) {
-                    let ops = state().lock().unwrap().lists.get_mut(&h).map(|e| {
-                        e.1 = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
-                        e.0.clone()
-                    });
-                    match ops {
-                        Some(ops) if depth < 8 => execute_at(c, &ops, depth + 1),
-                        Some(_) => gpu_error(c, "command calls", "nested more than 8 deep".into()),
-                        None => {
-                            if crate::env_flag!("SWRC_CMDSTATS") {
-                                let why = DROPPED.lock().unwrap().get(&h).copied();
-                                eprintln!("[cmdlist] f{} unknown handle 0x{h:x}: dropped {why:x?}", PRESENTS.load(std::sync::atomic::Ordering::Relaxed));
+                // Titles record a list per draw or two, thousands a frame,
+                // on other threads: each was three waits for memory (the
+                // map, the list, its commands), one after the other. They
+                // are looked up and fetched a batch at a time.
+                // (A batch on the stack: a Vec per call was an allocation
+                // per list called.)
+                for hs in op.data.as_chunks::<8>().0.chunks(16) {
+                    let mut batch: [(u64, Option<Arc<Vec<Op>>>); 16] = Default::default();
+                    let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+                    let mut s = state().lock().unwrap();
+                    let mut runs = [0; 16];
+                    for (h, run) in hs.iter().zip(&mut runs) {
+                        *run = u64::from_le_bytes(*h);
+                        if !s.lists.contains_key(run) {
+                            // A list whose memory was recorded into again
+                            // runs what is there now.
+                            *run = s.current(*run);
+                        }
+                        if let Some(e) = s.lists.get_mut(run) {
+                            e.1 = now;
+                            crate::memory::prefetch(Arc::as_ptr(&e.0) as *const u8, 1);
+                        }
+                    }
+                    for ((b, h), run) in batch.iter_mut().zip(hs).zip(&runs) {
+                        *b = (u64::from_le_bytes(*h), s.lists.get(run).map(|e| e.0.clone()));
+                    }
+                    drop(s);
+                    for ops in batch[..hs.len()].iter().filter_map(|(_, o)| o.as_ref()) {
+                        crate::memory::prefetch(ops.as_ptr() as *const u8, std::mem::size_of_val(ops.as_slice()));
+                    }
+                    for (h, ops) in batch[..hs.len()].iter_mut().map(|(h, o)| (*h, o.take())) {
+                        match ops {
+                            Some(ops) if depth < 8 => execute_at(c, &ops, depth + 1),
+                            Some(_) => gpu_error(c, "command calls", "nested more than 8 deep".into()),
+                            None => {
+                                if crate::env_flag!("SWRC_CMDSTATS") {
+                                    let why = DROPPED.lock().unwrap().get(&h).copied();
+                                    eprintln!("[cmdlist] f{} unknown handle 0x{h:x}: dropped {why:x?}", PRESENTS.load(std::sync::atomic::Ordering::Relaxed));
+                                }
+                                gpu_error(c, "command calls", format!("unknown command handle 0x{h:x}"))
                             }
-                            gpu_error(c, "command calls", format!("unknown command handle 0x{h:x}"))
                         }
                     }
                 }
@@ -1392,7 +1588,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     w: (op.x[3] as i32).max(0) as u32,
                     h: (op.x[4] as i32).max(0) as u32,
                 };
-                state().lock().unwrap().scissor = Some(r);
+                *SCISSOR.lock().unwrap() = Some(r);
             }
             K::ClearTexture | K::ClearTexturei | K::ClearTextureui => {
                 let d = &op.data;
@@ -1475,18 +1671,43 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     gpu_error(c, "texture/buffer copy", e);
                 }
             }
+            // ClearBuffer(cmd, buffer, size, value): filled with the word
+            K::ClearBuffer => {
+                let (addr, size) = (op.x[1], op.x[2] & !3);
+                if let Some(mut g) = gpu() {
+                    g.gpu_writes(addr, size);
+                    if crate::vk::gpu_copies() && g.fill_buffer(&c.k.mem, addr, size, op.x[3] as u32) {
+                        continue;
+                    }
+                }
+                const PART: u64 = 0x10_0000;
+                let words = (op.x[3] as u32).to_le_bytes().repeat(size.min(PART) as usize / 4);
+                let mut at = 0;
+                while at + 4 <= size {
+                    let n = (size - at).min(PART) as usize & !3;
+                    if let Err(e) = c.k.mem.write(addr + at, &words[..n]) {
+                        gpu_error(c, "buffer clear", format!("0x{e:x}"));
+                        break;
+                    }
+                    at += n as u64;
+                }
+            }
             // CopyBufferToBuffer(cmd, src, dst, size, flags)
             K::CopyBufferToBuffer => {
                 // Written during execution: geometry there is read in place.
                 if let Some(mut g) = gpu() {
                     g.gpu_writes(op.x[2], op.x[3]);
+                    if crate::vk::gpu_copies() && g.copy_buffer(&c.k.mem, op.x[1], op.x[2], op.x[3]) {
+                        continue;
+                    }
                 }
                 if let Err(e) = c.k.mem.copy(op.x[2], op.x[1], op.x[3]) {
                     gpu_error(c, "buffer copy", format!("0x{e:x}"));
                 }
             }
-            // ReportCounter(cmd, counter, address): {value, timestamp}. Work is
-            // done by the time it is reported, and counters other than the
+            // ReportCounter(cmd, counter, address): {value, timestamp}. The
+            // GPU's own for the titles that steer by them (vk/counters.rs).
+            // Else: work is done by the time it is reported, and counters other than the
             // timestamps (0, and 16: TIMESTAMP_TOP, the top of the pipe) read 0
             // (1 for samples passed: everything is visible). A top timestamp of
             // 0 makes GPU time (bottom - top) look like the whole uptime.
@@ -1499,6 +1720,10 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                 }
                 if c.k.hle.first_report(&format!("counter:{}", op.x[1])) {
                     c.k.log_line(format!("[nvn] counter type {} reported", op.x[1]));
+                }
+                let again = i > 0 && ops[i - 1].kind == K::ReportCounter;
+                if crate::vk::counters::on() && gpu().is_some_and(|mut g| g.counter_report(op.x[1] as u32, op.x[2], again)) {
+                    continue;
                 }
                 let ns = report_clock();
                 let value = match op.x[1] {
@@ -1515,20 +1740,25 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                 let _ = c.k.mem.write(op.x[2], &(op.x[1] as u32).to_le_bytes());
             }
             // Synchronisation: every submission completes before the next.
-            K::Barrier => {}
+            K::Barrier | K::DebugGroup => {}
             K::DrawArrays
             | K::DrawArraysInstanced
             | K::DrawElements
             | K::DrawElementsBaseVertex
             | K::DrawElementsInstanced
             | K::DrawElementsIndirect
-                if state().lock().unwrap().hidden => {}
+                if HIDDEN.load(std::sync::atomic::Ordering::Relaxed) => {}
             // Samples-passed counter (type 1) resets and reports bracket an
             // occlusion test's box (vk/occlusion.rs).
             K::ResetCounter if op.x[1] == 1 && occlusion_on() => {
                 if let Some(mut g) = gpu() {
                     g.enable_occlusion();
                     g.occlusion_reset();
+                }
+            }
+            K::ResetCounter if op.x[1] == 1 && crate::vk::counters::on() => {
+                if let Some(mut g) = gpu() {
+                    g.counter_reset();
                 }
             }
             // Other counters are not counted (they report 0, or the clock
@@ -1614,6 +1844,38 @@ fn repeat_in_frame(cleared_in: &mut crate::fasthash::FastMap<ClearKey, u64>, key
 }
 
 #[cfg(test)]
+mod deferred_tests {
+    use super::{Exec, ExecK, K, Op, Reports, bound_now};
+    use crate::memory::{GuestMemory, perm, state};
+
+    #[test]
+    fn deferred_binds_read_their_list_when_they_run() {
+        const LIST: u64 = 0x1000_0000;
+        let mut mem = GuestMemory::new().unwrap();
+        mem.map(LIST, 0x1000, state::HEAP, perm::RW).unwrap();
+        let k = crate::kernel::Kernel::new(GuestMemory::new().unwrap());
+        let c = Exec {
+            k: ExecK { mem: mem.view(), hle: Reports, system: k.registry.system.clone() },
+        };
+        let name = "nvnCommandBufferBindTexturesDeferred";
+        let op = Op { name: name.into(), kind: K::of(name), x: [0, 1, 2, 3, LIST, 0, 0, 0], f: [0.0; 8], data: Vec::new() };
+        assert_eq!(op.kind, K::BindDeferred);
+        // Filled in after the bind was recorded.
+        for i in 0..3u64 {
+            mem.write(LIST + 8 * i, &(0x100 + i).to_le_bytes()).unwrap();
+        }
+        let now = bound_now(&c, &op);
+        assert_eq!(now.kind, K::BindTextures);
+        assert_eq!(now.x, op.x);
+        let want: Vec<u8> = (0..3u64).flat_map(|i| (0x100 + i).to_le_bytes()).collect();
+        assert_eq!(now.data, want);
+        let name = "nvnCommandBufferBindUniformBuffersDeferred";
+        let now = bound_now(&c, &Op { name: name.into(), kind: K::of(name), ..op });
+        assert_eq!((now.kind, now.data.len()), (K::BindUniformBuffers, 48));
+    }
+}
+
+#[cfg(test)]
 mod clear_tests {
     use super::{clear_key, repeat_in_frame};
 
@@ -1636,9 +1898,13 @@ mod clear_tests {
     }
 }
 
+/// Scissor 0 as the title gives it (origin per the device's mode). Apart
+/// from `State`: every draw reads it, and waited for the threads recording.
+static SCISSOR: Mutex<Option<Rect>> = Mutex::new(None);
+
 /// Scissor 0 in upper-left pixels of the bound targets.
 pub(super) fn scissor_rect(extent: Option<ashvk::Extent2D>) -> Rect {
-    let Some(r) = state().lock().unwrap().scissor else { return Rect::full() };
+    let Some(r) = *SCISSOR.lock().unwrap() else { return Rect::full() };
     if !super::flip_y() {
         return r;
     }
@@ -1647,10 +1913,10 @@ pub(super) fn scissor_rect(extent: Option<ashvk::Extent2D>) -> Rect {
     Rect { y, ..r }
 }
 
-/// WriteTexels / ReadTexels: copies between tightly packed rows and a
-/// texture's level 0 (views, other levels and compressed formats are not
-/// handled yet).
-fn texels(c: &mut Call, write: bool) {
+/// WriteTexels / ReadTexels: copies between rows of texels, tightly packed
+/// or `strides` (rows, images) apart, and the level and layers of a texture
+/// that the view selects (none: level 0).
+fn texels(c: &mut Call, write: bool, strides: (u64, u64)) {
     if crate::env_flag!("SWRC_NOTEXELS") {
         return;
     }
@@ -1658,9 +1924,18 @@ fn texels(c: &mut Call, write: bool) {
     let Some(t) = c.k.mem.read_vec(texture, TEXTURE_CAPTURE).ok().as_deref().and_then(Target::from_bytes) else {
         return;
     };
-    let r = region(&c.k.mem.read_vec(region_ptr, REGION).unwrap_or_default());
-    // In order with the queued GPU work.
-    drain();
+    let mut r = region(&c.k.mem.read_vec(region_ptr, REGION).unwrap_or_default());
+    let view = if c.arg(1) == 0 { Vec::new() } else { c.k.mem.read_vec(c.arg(1), VIEW_CAPTURE).unwrap_or_default() };
+    let (layer, level) = view_sub(&view);
+    r.z += layer as i32;
+    // A read waits for the GPU work queued. A write does not: as on the
+    // console the bytes are in guest memory at once, and the GPU queue loads
+    // them in order with the work before it. (Metroid Dread writes its
+    // minimap every frame: the wait there had the CPU and GPU take turns,
+    // 47-55 fps. SWRC_TEXELS_WAIT=1 waits, to compare.)
+    if !write || crate::env_flag!("SWRC_TEXELS_WAIT") {
+        drain();
+    }
     let mut x = Exec::from_call(c);
     // A write's upload goes on the GPU queue, in order after the work before
     // it: getting the backend here holds the kernel lock while it waits,
@@ -1668,13 +1943,16 @@ fn texels(c: &mut Call, write: bool) {
     // colour table before drawing anything: ~200 ms in which no other
     // thread's system call ran, and the boot jingle cut out for 0.8 s
     // while its stream's file read waited).
-    if let Err(e) = copy_texels_into(&mut x, t, r, 0, data, write, 0, 0, !write)
+    if let Err(e) = copy_texels_into(&mut x, t, r, level, data, write, strides.0, strides.1, !write)
         && c.k.hle.first_report(&format!("texels:{e}"))
     {
         c.k.log_line(format!("[nvn] texel access: {e}"));
     }
     if write {
-        enqueue(Job::Upload(c.k.mem.view(), t.addr));
+        let mut written = WRITTEN.lock().unwrap();
+        if !written.iter().any(|w| w.1 == t.addr) {
+            written.push((c.k.mem.view(), t.addr));
+        }
     }
 }
 
@@ -1756,35 +2034,27 @@ fn copy_texels_into(c: &mut Exec, t: Target, r: Region, level: u32, data: u64, w
         } else {
             s
         };
-        let (tw, th) = ls.blocks();
         let at_data = data + k as u64 * layer_bytes as u64;
-        let mut guest =
-            c.k.mem
-                .read_vec(ls.addr, ls.guest_size(bpp) as usize)
-                .map_err(|e| format!("texture at 0x{:x}: 0x{e:x}", ls.addr))?;
-        let mut rows = ls.unpack(bpp, &guest);
         let mut packed = c.k.mem.read_vec(at_data, span).map_err(|e| format!("buffer at 0x{at_data:x}: 0x{e:x}"))?;
-        for y in 0..rh {
-            let (gx, gy) = (rx, ry + y);
-            if gy >= th || gx >= tw {
-                continue;
-            }
-            let n = (rw.min(tw - gx) * bpp) as usize;
-            let at = ((gy * tw + gx) * bpp) as usize;
-            let p = y as usize * row;
-            if p + n > packed.len() {
-                break;
-            }
-            if write {
-                rows[at..at + n].copy_from_slice(&packed[p..p + n]);
-            } else {
-                packed[p..p + n].copy_from_slice(&rows[at..at + n]);
-            }
-        }
+        let size = ls.guest_size(bpp);
+        let unmapped = |e: u32| format!("texture at 0x{:x}: 0x{e:x}", ls.addr);
         if write {
-            ls.pack(bpp, &rows, &mut guest);
-            let _ = c.k.mem.write(ls.addr, &guest);
+            // The region's bytes only: the GPU queue may be storing others.
+            let put = |put: &mut dyn FnMut(u64, &[u8])| {
+                ls.rect(bpp, rx, ry, rw, rh, row, |from, at, n| {
+                    if let Some(bytes) = packed.get(from..from + n) {
+                        put(at, bytes);
+                    }
+                });
+            };
+            c.k.mem.write_pieces(ls.addr, size, put).map_err(unmapped)?;
         } else {
+            let guest = c.k.mem.read_vec(ls.addr, size as usize).map_err(unmapped)?;
+            ls.rect(bpp, rx, ry, rw, rh, row, |from, at, n| {
+                if let (Some(a), Some(b)) = (packed.get_mut(from..from + n), guest.get(at as usize..at as usize + n)) {
+                    a.copy_from_slice(b);
+                }
+            });
             c.k.mem.write(at_data, &packed).map_err(|e| format!("buffer at 0x{at_data:x}: 0x{e:x}"))?;
         }
     }
@@ -2078,8 +2348,12 @@ fn delta_scan(c: &mut Exec, n: u64) {
 /// when that memory (pool, offset) is added to a command buffer again
 /// (`add_command_memory`). Lists recorded once at load and called much later
 /// (Animal Crossing's, thousands of frames on) stay. A safety net bounds the
-/// count (MAX_LISTS): past it, lists not among their command buffer's last
-/// KEEP_RECENT recordings go, least recently used first.
+/// count: past MAX_LISTS, lists go whose memory was recorded over from another
+/// offset. The rest are alive however long ago they were used (Breath of the
+/// Wild keeps 55,000 outdoors; a tree not looked at for a minute lost its
+/// lists and was drawn with another's buffers). Only past MOST_LISTS do lists
+/// not among their command buffer's last KEEP_RECENT recordings go, least
+/// recently used first.
 /// SWRC_CMDSTATS: command lists recorded and submitted (and their draws),
 /// printed every 300 frames: draws recorded but never submitted show here.
 /// SWRC_CMDSTATS: how a list was dropped (its memory reused, or the count
@@ -2100,10 +2374,93 @@ fn is_draw(k: K) -> bool {
     )
 }
 
+/// Starts a recording into command buffer `cmdbuf`, with room for as many
+/// commands as its last one had: growing the list step by step took a tenth
+/// of a game's render thread (Unicorn Overlord, 5,000 draws a frame).
+fn begin_recording(cmdbuf: u64) {
+    let mut s = state().lock().unwrap();
+    let last = s.recent.get(&cmdbuf).and_then(|r| r.back());
+    let room = last.and_then(|h| s.lists.get(h)).map_or(0, |(ops, _)| ops.len().min(1 << 16));
+    let m = {
+        let mut r = rec().lock().unwrap();
+        r.recording.insert(cmdbuf, Vec::with_capacity(room));
+        r.memory.get(&cmdbuf).copied().unwrap_or_default()
+    };
+    s.began.insert(cmdbuf, (m.region, m.command_used));
+}
+
+/// Where the lists lie in command memory, as the memory use told to the title
+/// counts it, and those whose memory a later list was recorded over.
+#[derive(Default)]
+struct Spans {
+    /// Pool -> from -> to, list: the newest lists, none over another.
+    pools: crate::fasthash::FastMap<u64, std::collections::BTreeMap<u64, (u64, u64)>>,
+    /// List -> the memory it was recorded into, and where its span starts.
+    of: crate::fasthash::FastMap<u64, ((u64, u64), u64)>,
+    over: std::collections::VecDeque<u64>,
+}
+
+impl Spans {
+    fn add(&mut self, h: u64, region: (u64, u64), from: u64, to: u64) {
+        self.of.insert(h, (region, from));
+        if from >= to {
+            return;
+        }
+        let pool = self.pools.entry(region.0).or_default();
+        while let Some((&at, &(end, old))) = pool.range(..to).next_back() {
+            if end <= from {
+                break;
+            }
+            pool.remove(&at);
+            self.over.push_back(old);
+        }
+        pool.insert(from, (to, h));
+        // (Most were dropped since, their memory added again.)
+        if self.over.len() > 1024 && self.over.len() > 2 * self.of.len() {
+            let of = &self.of;
+            self.over.retain(|h| of.contains_key(h));
+        }
+    }
+
+    /// List `h` is gone; the memory it was recorded into.
+    fn remove(&mut self, h: u64) -> Option<(u64, u64)> {
+        let (region, from) = self.of.remove(&h)?;
+        if let Some(pool) = self.pools.get_mut(&region.0)
+            && pool.get(&from).is_some_and(|s| s.1 == h)
+        {
+            pool.remove(&from);
+        }
+        Some(region)
+    }
+}
+
+impl State {
+    /// The list a handle runs now. A handle is an address on the console, so
+    /// one whose memory was recorded into again runs what is there now:
+    /// Breath of the Wild records three small lists of vertex bindings,
+    /// records them again for another buffer, and calls them by the first
+    /// handles every frame outdoors.
+    fn current(&self, h: u64) -> u64 {
+        if self.lists.contains_key(&h) {
+            return h;
+        }
+        let now = self.rewritten.get(&h).and_then(|(region, i)| self.by_region.get(region)?.get(*i));
+        now.copied().unwrap_or(h)
+    }
+}
+
+/// Command memory this small holds lists made once and called by handle; a
+/// title's per-frame memory is larger, and its old handles are never called.
+const SMALL_COMMANDS: u64 = 0x400;
+
 fn end_recording(s: &mut State, cmdbuf: u64) -> u64 {
     const KEEP_RECENT: usize = 256;
     const MAX_LISTS: usize = 60_000;
-    let ops = s.recording.remove(&cmdbuf).unwrap_or_default();
+    const MOST_LISTS: usize = 1_000_000;
+    let (ops, memory) = {
+        let mut r = rec().lock().unwrap();
+        (r.recording.remove(&cmdbuf).unwrap_or_default(), r.memory.get(&cmdbuf).copied().unwrap_or_default())
+    };
     if crate::env_flag!("SWRC_CMDSTATS") {
         use std::sync::atomic::Ordering::Relaxed;
         // One frame in detail: every list recorded during frame 1500.
@@ -2128,36 +2485,57 @@ fn end_recording(s: &mut State, cmdbuf: u64) -> u64 {
     let handle = s.next_handle;
     let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
     s.lists.insert(handle, (Arc::new(ops), now));
-    let region = s.memory.get(&cmdbuf).map_or((0, 0), |m| m.region);
+    let region = memory.region;
+    let began = s.began.remove(&cmdbuf);
     if region != (0, 0) {
         s.by_region.entry(region).or_default().push(handle);
+        // (Memory added while recording: the part in it.)
+        let from = began.filter(|b| b.0 == region && b.1 <= memory.command_used).map_or(0, |b| b.1);
+        s.spans.add(handle, region, region.1 + from, region.1 + memory.command_used);
     }
     let recent = s.recent.entry(cmdbuf).or_default();
     recent.push_back(handle);
     if recent.len() > KEEP_RECENT {
         recent.pop_front();
     }
-    if now >= s.swept + 60 && s.lists.len() > MAX_LISTS {
-        s.swept = now;
+    // SWRC_LISTS=N: from N lists on (is one still in use lost?).
+    static MOST_UNSWEPT: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| crate::envs::var("SWRC_LISTS").and_then(|v| v.parse().ok()).unwrap_or(MAX_LISTS));
+    // (A few at a time: all at once stopped the picture for a second.)
+    for _ in 0..4 {
+        if s.lists.len() <= *MOST_UNSWEPT {
+            break;
+        }
+        let Some(h) = s.spans.over.pop_front() else { break };
+        drop_list(s, h, now);
+    }
+    if s.lists.len() > MOST_LISTS {
         let keep: std::collections::HashSet<u64> = s.recent.values().flatten().copied().collect();
         let mut old: Vec<(u64, u64)> = s.lists.iter().filter(|(h, _)| !keep.contains(h)).map(|(h, (_, used))| (*used, *h)).collect();
         old.sort_unstable();
-        let excess = s.lists.len() - MAX_LISTS * 3 / 4;
-        for (_, h) in old.into_iter().take(excess) {
-            let l = s.lists.remove(&h);
-            if crate::env_flag!("SWRC_CMDSTATS") {
-                DROPPED.lock().unwrap().insert(h, ("limit", now, l.map_or(0, |l| l.0.iter().filter(|o| is_draw(o.kind)).count()), (0, 0)));
-            }
+        eprintln!("[nvn] more than {MOST_LISTS} command lists: the {} longest unused dropped", (MOST_LISTS / 4).min(old.len()));
+        for (_, h) in old.into_iter().take(MOST_LISTS / 4) {
+            drop_list(s, h, now);
         }
-        let lists = &s.lists;
-        let mut by_region = std::mem::take(&mut s.by_region);
-        by_region.retain(|_, hs| {
-            hs.retain(|h| lists.contains_key(h));
-            !hs.is_empty()
-        });
-        s.by_region = by_region;
     }
     handle
+}
+
+/// Drops list `h` (if it is not gone already).
+fn drop_list(s: &mut State, h: u64, now: u64) {
+    if let Some(region) = s.spans.remove(h)
+        && let Some(hs) = s.by_region.get_mut(&region)
+    {
+        // (Its place stays, empty: `current` goes by them.)
+        hs.iter_mut().filter(|x| **x == h).for_each(|x| *x = 0);
+        if hs.iter().all(|x| *x == 0) {
+            s.by_region.remove(&region);
+        }
+    }
+    let l = s.lists.remove(&h);
+    if crate::env_flag!("SWRC_CMDSTATS") && l.is_some() {
+        DROPPED.lock().unwrap().insert(h, ("limit", now, l.map_or(0, |l| l.0.iter().filter(|o| is_draw(o.kind)).count()), (0, 0)));
+    }
 }
 
 /// AddCommandMemory(cmd, pool, offset, size): the lists recorded into that
@@ -2165,15 +2543,21 @@ fn end_recording(s: &mut State, cmdbuf: u64) -> u64 {
 fn add_command_memory(cb: u64, region: (u64, u64), size: u64) {
     let mut s = state().lock().unwrap();
     if let Some(old) = s.by_region.remove(&region) {
-        for h in old {
+        for (i, h) in old.into_iter().enumerate().filter(|(_, h)| *h != 0) {
+            if size <= SMALL_COMMANDS && s.rewritten.len() < 1 << 16 {
+                s.rewritten.insert(h, (region, i));
+            }
             let l = s.lists.remove(&h);
+            s.spans.remove(h);
             if crate::env_flag!("SWRC_CMDSTATS") {
                 let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
                 DROPPED.lock().unwrap().insert(h, ("reused", now, l.map_or(0, |l| l.0.iter().filter(|o| is_draw(o.kind)).count()), region));
             }
         }
     }
-    let e = s.memory.entry(cb).or_default();
+    drop(s);
+    let mut r = rec().lock().unwrap();
+    let e = r.memory.entry(cb).or_default();
     e.region = region;
     e.command_size = size;
     e.command_used = 0;
@@ -2189,7 +2573,7 @@ fn present(c: &mut Exec, window: u64, index: u32) {
         let v: Vec<u64> = CMDSTATS.iter().map(|a| a.swap(0, Relaxed)).collect();
         let (recording, kept) = {
             let s = state().lock().unwrap();
-            (s.recording.len(), s.lists.len())
+            (rec().lock().unwrap().recording.len(), s.lists.len())
         };
         eprintln!(
             "[cmdstats] frames to {n}: recorded {} lists ({} draws), submitted {} lists ({} draws); {} buffers recording now, {} lists kept",
@@ -2377,6 +2761,16 @@ fn present(c: &mut Exec, window: u64, index: u32) {
                     (b - l.1) as f64 / 120.0
                 ));
                 *l = (p, b, d);
+                static SELF: Mutex<(u64, u64)> = Mutex::new((0, 0));
+                let (now, mut l) = ((g.stats.loops, g.stats.self_copies), SELF.lock().unwrap());
+                if now != *l {
+                    c.k.log_line(format!(
+                        "[perf] draws sampling their own target, per frame: {:.1} in place, {:.1} from a copy",
+                        (now.0 - l.0) as f64 / 120.0,
+                        (now.1 - l.1) as f64 / 120.0
+                    ));
+                    *l = now;
+                }
                 if let Some((tested, skipped, missed)) = g.occlusion_stats() {
                     c.k.log_line(format!(
                         "[perf] occlusion: {:.0} conditions a frame, {:.0} skipped as hidden ({missed} of them visible by then)",
@@ -2422,6 +2816,11 @@ fn present(c: &mut Exec, window: u64, index: u32) {
                 c.k.log_line(format!("[perf] {p}"));
             }
         }
+    }
+    if n.is_multiple_of(300)
+        && let Some(s) = super::draw::size_stats()
+    {
+        c.k.log_line(format!("[sizes] draws of the last 300 frames: {s}"));
     }
     if n == 1 || n.is_power_of_two() || n.is_multiple_of(600) {
         let stats = gpu().map(|g| format!(", {} draws, {:?}", g.res.draws, g.stats)).unwrap_or_default();
@@ -2776,4 +3175,37 @@ fn show_on(system: &crate::services::System, n: u64, frame: crate::display::Fram
         }
     }
     system.display.present(frame);
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::Spans;
+
+    #[test]
+    fn lists_under_newer_ones_are_found() {
+        let mut s = Spans::default();
+        // One after the other in a block; the block taken again from the
+        // middle; another pool; a list that recorded nothing.
+        s.add(1, (7, 0), 0, 0x100);
+        s.add(2, (7, 0), 0x100, 0x200);
+        s.add(3, (7, 0), 0x200, 0x300);
+        s.add(4, (8, 0), 0, 0x300);
+        s.add(5, (7, 0x180), 0x180, 0x180);
+        assert!(s.over.is_empty());
+        s.add(6, (7, 0x180), 0x180, 0x240);
+        s.add(7, (7, 0x240), 0x240, 0x280);
+        let mut over: Vec<u64> = s.over.iter().copied().collect();
+        over.sort_unstable();
+        assert_eq!(over, [2, 3]);
+        // Removed ones are under nothing.
+        assert_eq!(s.remove(1), Some((7, 0)));
+        assert_eq!(s.remove(1), None);
+        s.add(8, (7, 0), 0, 0x180);
+        assert_eq!(s.over.len(), 2);
+        // Over several.
+        s.add(9, (7, 0), 0x10, 0x250);
+        let mut over: Vec<u64> = s.over.iter().copied().collect();
+        over.sort_unstable();
+        assert_eq!(over, [2, 3, 6, 7, 8]);
+    }
 }

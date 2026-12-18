@@ -27,6 +27,8 @@ enum JobEvent {
     },
     Finished {
         success: bool,
+        end: runtimes::End,
+        code: Option<i32>,
     },
     Failed(String),
 }
@@ -86,6 +88,9 @@ impl PhaseState {
 
 /// Friendly name and a few rotating remarks per phase reported by `swrc`.
 mod couch;
+mod discord;
+mod errors;
+mod focus;
 mod games;
 mod icon;
 mod library;
@@ -97,6 +102,7 @@ mod pad;
 mod pictures;
 mod ready;
 mod report;
+mod runtimes;
 mod seal;
 mod steam;
 mod sync;
@@ -212,7 +218,7 @@ fn duration_text(d: Duration) -> String {
 }
 
 /// Runs `swrc` with `args`, forwarding its output and progress lines.
-fn run_step(cli: &Path, args: &[OsString], play: bool, env: &[(String, String)], sender: &Sender<JobEvent>) -> Result<bool, String> {
+fn run_step(cli: &Path, args: &[OsString], play: bool, env: &[(String, String)], sender: &Sender<JobEvent>) -> Result<std::process::ExitStatus, String> {
     use std::io::BufRead;
     use std::process::Stdio;
     let mut command = Command::new(cli);
@@ -275,7 +281,7 @@ fn run_step(cli: &Path, args: &[OsString], play: bool, env: &[(String, String)],
     for r in readers.into_iter().flatten() {
         let _ = r.join();
     }
-    Ok(status.success())
+    Ok(status)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -289,7 +295,19 @@ enum Action {
     Prepare,
 }
 
+struct ErrorNotice {
+    explanation: errors::Explanation,
+    step: String,
+    log: String,
+    gpu: Option<String>,
+    include_details: bool,
+    note: Option<&'static str>,
+}
+
 struct SwrcApp {
+    /// Until when full screen keeps taking the keyboard focus (focus.rs), and the last try.
+    focus_until: Option<Instant>,
+    focus_tried: Option<Instant>,
     keys: String,
     title_keys: String,
     nsp: String,
@@ -303,6 +321,8 @@ struct SwrcApp {
     update_rx: Option<Receiver<UpdateMsg>>,
     /// The game stopped with an error: what its log said last.
     problem: Option<String>,
+    /// A failed step, shown in plain words with copy/report actions.
+    error_notice: Option<ErrorNotice>,
     /// Settings as last saved, and when they were last compared.
     saved: String,
     saved_at: Instant,
@@ -312,6 +332,8 @@ struct SwrcApp {
     /// the log is there to send us even if Homeport itself closes.
     job_log: Option<(std::fs::File, usize)>,
     running: bool,
+    /// The version of swrc that plays the game (runtimes.rs).
+    playing_with: String,
     receiver: Option<Receiver<JobEvent>>,
     job_started: Instant,
     step: (usize, usize, String),
@@ -374,6 +396,10 @@ struct SwrcApp {
     /// Delete build is asking about this game; Properties shows this one.
     confirm_delete: Option<PathBuf>,
     properties: Option<PathBuf>,
+    /// Homeport version is open for this game; and a game that stopped
+    /// early could go back to a version it worked with.
+    versions: Option<PathBuf>,
+    offer: Option<runtimes::Offer>,
     /// Report a problem: the game it is about, what the player wrote,
     /// whether the save goes in, and what building the report said.
     reporting: Option<PathBuf>,
@@ -388,6 +414,9 @@ struct SwrcApp {
     move_note: String,
     /// The Link another computer window is open.
     link_open: bool,
+    /// Prepare was pressed for a game Homeport doesn't support yet: the
+    /// warning shown before it starts (its title id).
+    unsupported_ask: Option<u64>,
     /// The Play online with friends window, and its servers found on this
     /// network (None: still looking), the address typed, and a note.
     online_open: bool,
@@ -442,6 +471,8 @@ impl Default for SwrcApp {
         let (control_tx, control_rx) = mpsc::channel();
         let (net_tx, net_rx) = mpsc::channel();
         Self {
+            focus_until: None,
+            focus_tried: None,
             // Nothing is looked up until the player asks (Find automatically).
             keys: String::new(),
             title_keys: String::new(),
@@ -454,6 +485,7 @@ impl Default for SwrcApp {
             update_state: UpdateState::Off,
             update_rx: None,
             problem: None,
+            error_notice: None,
             saved: String::new(),
             saved_at: Instant::now(),
             log: "Welcome to Homeport. Choose your keys and your game, then Prepare game and Play.\n\
@@ -461,6 +493,7 @@ impl Default for SwrcApp {
                 .to_owned(),
             job_log: None,
             running: false,
+            playing_with: String::new(),
             receiver: None,
             job_started: Instant::now(),
             step: (0, 0, String::new()),
@@ -505,6 +538,7 @@ impl Default for SwrcApp {
             sync_open: false,
             sync_note: String::new(),
             link_open: false,
+            unsupported_ask: None,
             online_open: false,
             online_found: Default::default(),
             online_addr: String::new(),
@@ -518,6 +552,8 @@ impl Default for SwrcApp {
             profile_edit: None,
             confirm_delete: None,
             properties: None,
+            versions: None,
+            offer: None,
             reporting: None,
             report_text: String::new(),
             report_save: false,
@@ -542,6 +578,23 @@ impl Default for SwrcApp {
 }
 
 impl SwrcApp {
+    fn show_error(&mut self, step: impl Into<String>, exit_code: Option<i32>, technical: &str) {
+        let step = step.into();
+        let mut log = self.log.clone();
+        if !technical.trim().is_empty() && !log.contains(technical) {
+            log.push('\n');
+            log.push_str(technical);
+        }
+        self.error_notice = Some(ErrorNotice {
+            explanation: errors::classify(&step, exit_code, &log),
+            step,
+            gpu: errors::gpu_name(&log),
+            log: errors::last_lines(&log, 40),
+            include_details: false,
+            note: None,
+        });
+    }
+
     fn browse_file(target: &mut String, label: &str, extensions: &[&str]) {
         let mut dialog = rfd::FileDialog::new().set_title(label);
         if !extensions.is_empty() {
@@ -1568,17 +1621,45 @@ impl SwrcApp {
         if self.running {
             return;
         }
-        let commands = match self.commands(action) {
+        let play = action == Action::Play;
+        let mut commands = match self.commands(action) {
             Ok(c) => c,
             Err(message) => {
-                self.log = message;
+                self.log = message.clone();
+                let step = match action {
+                    Action::Info => "Inspect",
+                    Action::Extract => "Extract",
+                    Action::Recompile => "Recompile",
+                    Action::Build => "Build",
+                    Action::Prepare => "Prepare",
+                    Action::Play => "Play",
+                };
+                self.show_error(step, None, &message);
                 return;
             }
         };
-        let cli = match cli_path() {
+        // A game may stay on an older swrc; all else is done by the newest.
+        let mut version_env = Vec::new();
+        let cli = if play {
+            runtimes::pick(&self.play_target, &commands[0]).map(|p| {
+                runtimes::starting(&self.play_target, &p);
+                version_env = p.env;
+                commands[0] = p.args;
+                self.playing_with = p.version;
+                self.offer = None;
+                if let Some(note) = p.note {
+                    self.say(note);
+                }
+                p.exe
+            })
+        } else {
+            cli_path()
+        };
+        let cli = match cli {
             Ok(path) => path,
             Err(message) => {
-                self.log = message;
+                self.log = message.clone();
+                self.show_error(if play { "Play" } else { "Prepare" }, None, &message);
                 return;
             }
         };
@@ -1614,7 +1695,6 @@ impl SwrcApp {
         self.job_started = Instant::now();
         self.step = (0, commands.len(), String::new());
         self.phase = None;
-        let play = action == Action::Play;
         let helper = Some(self.compile_on.clone()).filter(|id| !id.is_empty() && net::peers().iter().any(|p| &p.id == id));
         thread::spawn(move || {
             let count = commands.len();
@@ -1629,7 +1709,7 @@ impl SwrcApp {
                 // build (the earlier steps can take a while). If it can't
                 // be reached, this machine compiles, as it would anyway.
                 let env = match (&helper, name.as_str()) {
-                    _ if play => online::game_env(),
+                    _ if play => online::game_env().into_iter().chain(version_env.iter().cloned()).collect(),
                     (Some(id), "build") => match net::compile_helper_env(id) {
                         Ok(env) => env,
                         Err(e) => {
@@ -1640,9 +1720,14 @@ impl SwrcApp {
                     _ => Vec::new(),
                 };
                 match run_step(&cli, args, play, &env, &sender) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        let _ = sender.send(JobEvent::Finished { success: false });
+                    Ok(s) if s.success() => {}
+                    Ok(s) => {
+                        let code = s.code();
+                        let _ = sender.send(JobEvent::Finished {
+                            success: false,
+                            end: s.into(),
+                            code,
+                        });
                         return;
                     }
                     Err(message) => {
@@ -1651,7 +1736,11 @@ impl SwrcApp {
                     }
                 }
             }
-            let _ = sender.send(JobEvent::Finished { success: true });
+            let _ = sender.send(JobEvent::Finished {
+                success: true,
+                end: runtimes::End::Closed,
+                code: Some(0),
+            });
         });
     }
 
@@ -1697,21 +1786,24 @@ impl SwrcApp {
                         self.phase = Some(PhaseState::new(phase, done, total))
                     }
                 },
-                JobEvent::Finished { success } => {
+                JobEvent::Finished { success, end, code } => {
+                    let success = success && !(self.step.2 == "Play" && errors::game_log_failed(&self.log));
                     self.running = false;
                     self.phase = None;
                     if !success && self.step.2 == "Play" {
-                        self.problem = Some(self.crash_report());
+                        let _ = self.crash_report();
                     }
                     if self.action == Some(Action::Play) {
                         // Back in front when the game closes, so the
                         // controller (and keyboard) drive Homeport again
                         // without a click.
                         context.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        self.focus_until = Some(Instant::now() + Duration::from_secs(3));
                         net::set_playing(&self.play_target, false);
                         // The save chosen in the game window.
                         self.play_slot = games::Slots::load(&self.play_target).current;
                         games::Slots::finish_session(&self.play_target, &self.play_slot, self.job_started.elapsed().as_secs());
+                        self.offer = runtimes::finished(&self.play_target, &self.playing_with, self.job_started.elapsed().as_secs(), end, &self.log);
                         self.kick_sync();
                         if let Some(root) = self.sync_root()
                             && let Err(e) = sync::push(&self.play_target, &root, &self.play_slot)
@@ -1722,6 +1814,8 @@ impl SwrcApp {
                     if success && self.action == Some(Action::Prepare) {
                         self.remember_game(PathBuf::from(self.output.trim()));
                         self.icons.remove(&PathBuf::from(self.output.trim()));
+                        // The game's window and taskbar icon, made now.
+                        let _ = games::game_ico(&PathBuf::from(self.output.trim()));
                         self.guide = None;
                         self.prepared(PathBuf::from(self.output.trim()));
                         self.log.push_str("\nThe game is ready: press Play.\n");
@@ -1732,11 +1826,18 @@ impl SwrcApp {
                     } else {
                         format!("\n✘ Stopped after {took}: the step above failed (details just above).\n")
                     });
+                    if !success {
+                        let step = self.step.2.clone();
+                        self.show_error(step, code, "");
+                        self.problem = self.error_notice.as_ref().map(|notice| errors::text(notice.explanation));
+                    }
                 }
                 JobEvent::Failed(message) => {
                     self.running = false;
                     self.phase = None;
                     self.log.push_str(&format!("\n✘ {message}\n"));
+                    let step = self.step.2.clone();
+                    self.show_error(step, None, &message);
                 }
             }
         }
@@ -1793,11 +1894,12 @@ impl SwrcApp {
                 std::fs::write(
                     &file,
                     format!(
-                        "Homeport {} ({}) on {} {}\n\n{}\n",
+                        "Homeport {} ({}) on {} {}, the game with {}\n\n{}\n",
                         updater::VERSION,
                         updater::GIT,
                         std::env::consts::OS,
                         std::env::consts::ARCH,
+                        self.playing_with,
                         tail.join("\n")
                     ),
                 )
@@ -2017,9 +2119,9 @@ impl SwrcApp {
         ui.horizontal(|ui| {
             ui.spinner();
             if *count > 1 {
-                ui.strong(format!("Step {} of {count}: {title}", index + 1));
+                ui.label(egui::RichText::new(format!("Step {} of {count}: {title}", index + 1)).strong().color(brand::TEXT));
             } else {
-                ui.strong(title.as_str());
+                ui.label(egui::RichText::new(title.as_str()).strong().color(brand::TEXT));
             }
             ui.label(format!("· {} elapsed", duration_text(elapsed)));
         });
@@ -2717,6 +2819,11 @@ impl SwrcApp {
                 })
             })
             .collect();
+        // One started from Steam or the desktop may have stopped early, and
+        // the question may have been answered there.
+        if !self.running {
+            self.offer = runtimes::pending(&self.games);
+        }
         self.blocks_of = self.games.clone();
         self.blocks_at = Some(Instant::now());
     }
@@ -2814,7 +2921,7 @@ impl SwrcApp {
                         .color(brand::MUTED),
                 );
                 ui.add_space(8.0);
-                if ui.button(egui::RichText::new("Make the report").strong()).clicked() {
+                if ui.button(egui::RichText::new("Make the report").strong().color(brand::TEXT)).clicked() {
                     self.report_done = Some(report::build(&folder, &self.report_text, &self.log, self.report_save));
                 }
                 match &self.report_done {
@@ -2844,9 +2951,149 @@ impl SwrcApp {
                     }
                     None => {}
                 }
+                if discord::address().is_some() && !matches!(self.report_done, Some(Ok(_))) {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Not sure it's a bug?").color(brand::MUTED));
+                        self.discord_link(ui, "Ask on Discord", 14.0);
+                    });
+                }
             });
         if !open {
             self.reporting = None;
+        }
+    }
+
+    fn error_report_text(&self, notice: &ErrorNotice) -> String {
+        let folder = if notice.step == "Play" { &self.play_target } else { Path::new(self.output.trim()) };
+        let prepared_id = games::title_id(folder);
+        let title_id = prepared_id
+            .clone()
+            .or_else(|| peek_title_id(Path::new(self.nsp.trim())).map(|id| format!("{id:016x}")));
+        let game_version = if prepared_id.is_some() {
+            Some(games::version_name(folder))
+        } else {
+            peek_version(Path::new(self.nsp.trim())).map(|version| format!("{version}"))
+        };
+        let details = notice.include_details.then_some(errors::Details {
+            title_id: title_id.as_deref(),
+            game_version: game_version.as_deref(),
+            os: if steam_deck() {
+                "Steam Deck"
+            } else if cfg!(windows) {
+                "Windows"
+            } else {
+                "Linux"
+            },
+            gpu: notice.gpu.as_deref(),
+            log: &notice.log,
+        });
+        errors::report(updater::VERSION, &notice.step, notice.explanation, details)
+    }
+
+    fn error_window(&mut self, ctx: &egui::Context) {
+        let Some(notice) = &mut self.error_notice else { return };
+        let mut open = true;
+        let mut copy = false;
+        let mut report = false;
+        egui::Window::new(look::strong("Homeport could not finish", 19.0))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(18)))
+            .show(ctx, |ui| {
+                ui.set_width(560.0_f32.min(ctx.content_rect().width() - 60.0));
+                ui.label(look::strong(notice.explanation.what, 17.0).color(brand::TEXT));
+                ui.add_space(7.0);
+                ui.label(egui::RichText::new(format!("Most likely: {}", notice.explanation.reason)).color(brand::MUTED));
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Try this:").strong().color(brand::TEXT));
+                for (index, suggestion) in notice.explanation.suggestions.iter().enumerate() {
+                    ui.label(egui::RichText::new(format!("{}. {suggestion}", index + 1)).color(brand::TEXT));
+                }
+                ui.add_space(12.0);
+                ui.checkbox(&mut notice.include_details, "Include details that help us fix it");
+                ui.label(
+                    egui::RichText::new("Off by default. When on, this adds game and system details plus the last 40 log lines.")
+                        .size(12.0)
+                        .color(brand::MUTED),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    copy = ui.add(Self::big("Copy error", brand::MUTED)).clicked();
+                    report = ui.add(Self::big("Report error", brand::TEAL)).clicked();
+                });
+                if let Some(note) = notice.note {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(note).color(brand::SAND));
+                }
+            });
+        if copy || report {
+            if let Some(notice) = &self.error_notice {
+                ctx.copy_text(self.error_report_text(notice));
+            }
+            if let Some(notice) = &mut self.error_notice {
+                notice.note = Some(if report {
+                    "Start a private thread in #error-reports and paste it in. Only you and the team can see it."
+                } else {
+                    "Error copied to the clipboard."
+                });
+            }
+            if report {
+                ctx.open_url(egui::OpenUrl::new_tab(errors::DISCORD_ERROR_CHANNEL_URL));
+            }
+        }
+        if !open {
+            self.error_notice = None;
+        }
+    }
+
+    /// Homeport version: the swrc a game plays with (full screen has a menu).
+    fn versions_window(&mut self, ctx: &egui::Context) {
+        let Some(folder) = self.versions.clone() else { return };
+        let mut open = true;
+        let mut chosen = None;
+        egui::Window::new(look::strong(format!("Homeport version: {}", games::name(&folder)), 19.0))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(18)))
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                let words = "If an update ever gives this game trouble, it can stay on a version that works. Homeport and your other games still update.";
+                ui.label(egui::RichText::new(words).color(brand::TEXT));
+                ui.add_space(10.0);
+                for c in runtimes::choices(&folder) {
+                    if ui.radio(c.now, egui::RichText::new(&c.label).size(15.0).color(brand::TEXT)).clicked() && !c.now {
+                        chosen = Some(c.version);
+                    }
+                    ui.indent(&c.label, |ui| ui.label(egui::RichText::new(&c.hint).color(brand::MUTED)));
+                    ui.add_space(6.0);
+                }
+                let words = "Before an older version opens your saves, Homeport copies them to save_backups.";
+                ui.label(egui::RichText::new(words).color(brand::MUTED));
+            });
+        if let Some(v) = chosen {
+            self.use_version(&folder, v);
+        }
+        if !open {
+            self.versions = None;
+        }
+    }
+
+    /// From its next start, the game plays with `version` (None: the newest).
+    fn use_version(&mut self, folder: &Path, version: Option<String>) {
+        let name = games::name(folder);
+        let words = match &version {
+            Some(v) => format!("{name} now plays with {v}. More > Homeport version changes it back."),
+            None => format!("{name} now plays with the newest version."),
+        };
+        self.offer = self.offer.take().filter(|o| o.folder != folder);
+        match runtimes::choose(folder, version) {
+            Ok(()) => self.say(words),
+            Err(e) => self.say(e),
         }
     }
 
@@ -3122,6 +3369,25 @@ impl eframe::App for SwrcApp {
 }
 
 impl SwrcApp {
+    /// In full screen, for a few seconds after it starts or a game closes:
+    /// make sure the window really has the focus, so the controller works
+    /// without a click.
+    fn keep_focus(&mut self, context: &egui::Context) {
+        let Some(until) = self.focus_until else { return };
+        let now = Instant::now();
+        if !self.couch.on || now > until || context.input(|i| i.viewport().focused) == Some(true) {
+            if now > until || !self.couch.on {
+                self.focus_until = None;
+            }
+            return;
+        }
+        if self.focus_tried.is_none_or(|t| now - t > Duration::from_millis(400)) {
+            self.focus_tried = Some(now);
+            focus::take();
+        }
+        context.request_repaint_after(Duration::from_millis(200));
+    }
+
     /// One frame of the window.
     fn frame(&mut self, context: &egui::Context) {
         self.poll(context);
@@ -3133,6 +3399,7 @@ impl SwrcApp {
             context.request_repaint();
         }
         self.save_settings();
+        self.keep_focus(context);
         if matches!(self.update_state, UpdateState::Checking | UpdateState::Installing(..)) {
             context.request_repaint_after(Duration::from_millis(250));
         }
@@ -3151,7 +3418,9 @@ impl SwrcApp {
         self.profiles_window(context);
         self.delete_build_window(context);
         self.properties_window(context);
+        self.versions_window(context);
         self.report_window(context);
+        self.error_window(context);
         self.poll_move(context);
         self.library_pick_window(context);
     }
@@ -3399,8 +3668,48 @@ impl SwrcApp {
             if open_link {
                 self.link_open = true;
             }
+            if let Some(t) = self.unsupported_ask {
+                let mut answer = None;
+                egui::Window::new("This game isn't supported yet")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .show(ui.ctx(), |ui| {
+                        ui.set_max_width(460.0);
+                        ui.label(format!(
+                            "Homeport only plays the games on its list so far, and this one ({t:016X}) isn't on it. Every game needs its own work, so it will most likely stop during Prepare game or when you play."
+                        ));
+                        ui.add_space(6.0);
+                        ui.label("You can vote for the games you want next on our Discord, in #vote-next-game.");
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(Self::big("Cancel", brand::TEAL)).clicked() {
+                                answer = Some(false);
+                            }
+                            if ui
+                                .add(Self::big("Try anyway (experimental)", brand::MUTED))
+                                .on_hover_text("Prepare it anyway: it takes a while and will most likely not work")
+                                .clicked()
+                            {
+                                answer = Some(true);
+                            }
+                        });
+                    });
+                match answer {
+                    Some(true) => {
+                        self.unsupported_ask = None;
+                        self.start(Action::Prepare);
+                    }
+                    Some(false) => self.unsupported_ask = None,
+                    None => {}
+                }
+            }
             match clicked {
-                Some(0) => self.start(Action::Prepare),
+                // A game that isn't supported yet: warn first (it can still be tried).
+                Some(0) => match peek_title_id(Path::new(self.nsp.trim())) {
+                    Some(t) if !games::is_supported(t) => self.unsupported_ask = Some(t),
+                    _ => self.start(Action::Prepare),
+                },
                 Some(1) => self.play(output.clone()),
                 Some(2) => self.add_to_steam(&output),
                 Some(3) => self.desktop_shortcut(&output),
@@ -3573,6 +3882,26 @@ fn message_box(title: &str, text: &str) {
     }
     #[cfg(not(windows))]
     eprintln!("{title}: {text}");
+}
+
+/// A yes or no question, where Homeport has no window open. None: not
+/// asked (only Windows always has a box for it).
+fn ask_box(title: &str, text: &str) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBoxW(hwnd: *mut std::ffi::c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
+        }
+        // Yes and No, with a question mark; No is the default.
+        Some(unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide(title).as_ptr(), 0x124) } == 6)
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("{title}: {text} (Open Homeport to answer.)");
+        None
+    }
 }
 
 fn cli_path() -> Result<PathBuf, String> {
@@ -4344,7 +4673,8 @@ fn main() -> eframe::Result {
             }
             // Files an earlier update set aside, and a look for a new one.
             if let Ok(dir) = updater::install_dir() {
-                updater::clean_up(&dir);
+                let games: Vec<PathBuf> = app.games.iter().map(PathBuf::from).collect();
+                updater::clean_up(&dir, &games);
             }
             app.check_for_updates();
             Ok(Box::new(app))
@@ -4489,6 +4819,88 @@ mod tests {
         }
     }
 
+    /// Run by hand, with APPDATA on a test folder whose first game is really
+    /// prepared, and swrc (and runtimes/) beside the test program: Play from
+    /// the window, and what it makes of how the game ended.
+    #[test]
+    #[ignore]
+    fn plays_the_first_game() {
+        let mut app = SwrcApp::default();
+        app.load_settings();
+        let game = PathBuf::from(app.games.first().expect("a game"));
+        app.play(game.clone());
+        assert!(app.running, "{}", app.log);
+        let ctx = egui::Context::default();
+        while app.running {
+            app.poll(&ctx);
+            thread::sleep(Duration::from_millis(100));
+        }
+        let said = app.said.as_ref().map(|s| &s.0);
+        let seen = format!("with {}; said {said:?}; offer {:?}; stays on {:?}", app.playing_with, app.offer, runtimes::stays_on(&game));
+        println!("{seen}");
+        let _ = std::fs::write(game.join("window_run.txt"), format!("{seen}\n{}", app.log));
+    }
+
+    /// Run by hand, with APPDATA on a test folder whose first game is
+    /// prepared (and versions in runtimes/ beside the test program): the
+    /// choice of a version, and the offer after a crash
+    /// (HOMEPORT_PICTURES=folder).
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn pictures_of_versions() {
+        use couch::Do;
+        let out = PathBuf::from(std::env::var_os("HOMEPORT_PICTURES").expect("HOMEPORT_PICTURES=folder"));
+        let mut stage = pictures::Stage::new((1280, 800), 1.0);
+        look::install(&stage.ctx);
+        let mut app = SwrcApp::default();
+        app.load_settings();
+        let game = PathBuf::from(app.games.first().expect("a game"));
+        let older = runtimes::choices(&game).pop().expect("a kept version").version;
+        let note = game.join("homeport_runtime.json");
+        let stopped = serde_json::json!({ "worked": older, "offer": older }).to_string();
+        std::fs::write(&note, &stopped).unwrap();
+        let ctx = stage.ctx.clone();
+        let mut shot = |app: &mut SwrcApp, name: &str| {
+            for _ in 0..200 {
+                stage.frame(std::mem::take(&mut app.couch.keys), false, &mut |ctx| app.frame(ctx));
+            }
+            let p = stage.frame(vec![], true, &mut |ctx| app.frame(ctx)).1.unwrap();
+            p.save(out.join(format!("{name}.png"))).unwrap();
+        };
+        app.shown = Some(game.clone());
+        shot(&mut app, "window_offer");
+        assert!(app.offer.is_some());
+        app.carry_out(&ctx, Do::UseVersion(game.clone(), older.clone()));
+        assert!(app.offer.is_none() && runtimes::stays_on(&game) == older);
+        shot(&mut app, "window_stays");
+        app.said = None;
+        app.carry_out(&ctx, Do::Versions(game.clone()));
+        shot(&mut app, "window_versions");
+        app.versions = None;
+        app.full_screen(&ctx, true);
+        std::fs::write(&note, &stopped).unwrap();
+        shot(&mut app, "full_offer");
+        app.couch.menus.clear();
+        app.carry_out(&ctx, Do::UseVersion(game.clone(), older.clone()));
+        shot(&mut app, "full_stays");
+        app.carry_out(&ctx, Do::Versions(game.clone()));
+        shot(&mut app, "full_versions");
+        app.couch.menus.clear();
+        app.carry_out(&ctx, Do::UseVersion(game.clone(), None));
+        shot(&mut app, "full_newest");
+        assert_eq!(runtimes::stays_on(&game), None);
+    }
+
+    /// Discord is in full screen's menu when the build has its address.
+    #[test]
+    fn discord_shows_with_an_address_only() {
+        let mut app = SwrcApp::default();
+        app.press_in_dialog(&egui::Context::default(), pad::Nav::Menu, false);
+        let shown = app.couch.menus.last().unwrap().items.iter().any(|i| i.label == "Discord");
+        assert_eq!(shown, discord::address().is_some());
+    }
+
     /// Run by hand, with APPDATA on a test folder: pictures of every screen
     /// (HOMEPORT_PICTURES=folder), and how often each wants drawing at rest.
     #[test]
@@ -4546,6 +4958,9 @@ mod tests {
             app.manage_saves(find(&app, "Animal Crossing New Horizons 3.0.3"));
             shot(&mut stage, &mut app, "window_saves");
             fresh(&mut app);
+            app.open_report(find(&app, "Animal Crossing New Horizons 3.0.3"));
+            shot(&mut stage, &mut app, "window_report");
+            app.reporting = None;
             app.full_screen(&ctx, true);
             app.couch.kind = Some(Kind::Xbox);
             app.shown = None;
@@ -4601,6 +5016,9 @@ mod tests {
             app.open_online();
             shot(&mut stage, &mut app, "full_online");
             fresh(&mut app);
+            app.open_report(find(&app, "Animal Crossing New Horizons 3.0.3"));
+            shot(&mut stage, &mut app, "full_report");
+            app.reporting = None;
             (app.running, app.action) = (true, Some(Action::Prepare));
             app.step = (1, 4, "Recompile".into());
             app.phase = Some(PhaseState::new("compile".into(), 43, 100));

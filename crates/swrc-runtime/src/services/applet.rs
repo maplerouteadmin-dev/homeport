@@ -254,6 +254,13 @@ impl Service for Simple {
                 r.copy.push(Object::Event(Arc::new(Event::default())));
                 r
             }
+            // ISelfController::LockExit / UnlockExit
+            ("ISelfController", 1 | 2) => {
+                if crate::env_flag!("SWRC_SAVELOG") {
+                    eprintln!("[save] {}", if req.cmd == 1 { "exit held back" } else { "exit allowed" });
+                }
+                Reply::ok()
+            }
             // ISelfController::CreateManagedDisplayLayer -> layer id
             ("ISelfController", 40) => Reply::ok().u64(1),
             // ISelfController::CreateManagedDisplaySeparableLayer -> (layer id,
@@ -394,14 +401,16 @@ static RECENT_STORAGES: Mutex<VecDeque<Arc<Mutex<Vec<u8>>>>> = Mutex::new(VecDeq
 static WORK_BUFFER: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 /// The text to start from: in the work buffer at the settings' offset,
-/// `length` UTF-16 units (or bytes, for UTF-8).
+/// `length` UTF-16 units (or bytes, for UTF-8). The UTF-8 setting is about the
+/// answer: Civilization VII's text is UTF-16 with it set, told by the zero
+/// after its first character.
 fn initial_text(config: &[u8], work: &[u8]) -> String {
     let u32_at = |o: usize| u32::from_le_bytes(config[o..o + 4].try_into().unwrap()) as usize;
     let (off, len) = (u32_at(0x3C0), u32_at(0x3C4));
     if len == 0 {
         return String::new();
     }
-    if config[0x3BD] != 0 {
+    if config[0x3BD] != 0 && (len == 1 || work.get(off + 1) != Some(&0)) {
         let Some(b) = work.get(off..off + len) else { return String::new() };
         return String::from_utf8_lossy(b).trim_end_matches('\0').to_string();
     }
@@ -770,6 +779,11 @@ mod keyboard_tests {
             work[0x10 + 2 * i..0x12 + 2 * i].copy_from_slice(&u.to_le_bytes());
         }
         assert_eq!(initial_text(&c, &work), "Eevee");
+        // UTF-8 answers: the text is UTF-8 too, or still UTF-16.
+        let mut utf8 = c.clone();
+        utf8[0x3BD] = 1;
+        assert_eq!(initial_text(&utf8, &work), "Eevee");
+        assert_eq!(initial_text(&utf8, &[vec![0u8; 0x10], b"Eevee".to_vec()].concat()), "Eevee");
         let p = keyboard_prompt(&c);
         assert_eq!((p.header.as_str(), p.max_len, p.min_len, p.numeric), ("Nickname?", 12, 1, false));
         let r = keyboard_result(Some("Bé"), false);

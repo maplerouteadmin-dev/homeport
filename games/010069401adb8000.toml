@@ -1,0 +1,46 @@
+# Unicorn Overlord: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 16 December 2026:
+# boots, plays the prologue and into the first stage, saves and loads on the
+# PC, headless; not in SUPPORTED.
+
+title_id = "010069401ADB8000"
+name = "Unicorn Overlord"
+versions = ["1.0.0", "1.05"]
+tested_version = "1.05"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "Boot: the warnings, the logos, the title and its menu"
+status = "pass"
+# The menu shows from about frame 3100.
+
+[[checkpoint]]
+name = "New Game: the opening, the town map, a battle, Valmore"
+status = "pass"
+# Cutscenes: PLUS, then LEFT and A. West of the town two units turn you back:
+# move Ilenia to Valmore.
+
+[[checkpoint]]
+name = "The Unicorn Ring: deploying, two battles, freeing Palevia, night"
+status = "pass"
+
+[[checkpoint]]
+name = "Autosave, a save by hand, Continue and Load Game in a fresh start"
+status = "pass"
+
+[[checkpoint]]
+name = "First start, no shaders cached"
+status = "pass"
+
+[[checkpoint]]
+name = "The overworld, recruiting, shops, the colosseum"
+status = "open"
+
+[[checkpoint]]
+name = "The add-ons' items; online play"
+status = "open"
+
+[[checkpoint]]
+name = "Soak: two hours unattended"
+status = "open"

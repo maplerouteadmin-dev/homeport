@@ -344,7 +344,16 @@ pub fn note_texture(addr: u64, d: &Desc, l: &Layout) {
     let mut g = TEX3D.lock().unwrap();
     let m = g.get_or_insert_with(Default::default);
     let (dims, ..) = shape(d);
-    if dims == 3 && !l.linear && l.tile_d > 0 && d.levels <= 1 {
+    // Mip levels of a 3D texture follow each other (level 0's slices, then
+    // level 1's), the runtime keeps each slice's levels together: reordered
+    // too, with or without a block depth.
+    if dims == 3 && !l.linear && (l.tile_d > 0 || d.levels > 1) {
+        if crate::env_flag!("SWRC_TEXLOG") {
+            eprintln!(
+                "[nvn] 3D texture 0x{addr:x}: {}x{}x{} format 0x{:x} levels {} block h/d {}/{}",
+                d.width, d.height, d.depth, d.format, d.levels, l.tile_h, l.tile_d
+            );
+        }
         m.insert(addr, (*d, *l));
     } else {
         m.remove(&addr);
@@ -358,33 +367,62 @@ pub fn slices_of_3d(addr: u64, guest: &[u8]) -> Option<Vec<u8>> {
     reorder_3d(&d, &l, guest)
 }
 
+/// Bytes of the 3D texture at `addr` as the title laid it out (all levels),
+/// when it is reordered: more than its slices' 2D chains when the block
+/// depth pads them.
+pub fn size_of_3d(addr: u64) -> Option<u64> {
+    TEX3D.lock().unwrap().as_ref()?.get(&addr).map(|(_, l)| l.size)
+}
+
+/// The guest 3D layout (level after level, each level's slices in blocks of
+/// GOBs stacked in Z, block height and depth shrinking with the level as in
+/// `level_offset`) -> the runtime's (vk::target::Surface for a 3D texture):
+/// slice after slice, each slice the 2D block-linear chain of its levels;
+/// level `l` has `depth >> l` slices, the rest of its slots stay unused.
 fn reorder_3d(d: &Desc, l: &Layout, guest: &[u8]) -> Option<Vec<u8>> {
     let (_, _, w, h, z) = shape(d);
     let f = format_info(d.format);
-    let (lw, lh) = (blocks(w, f.bw), blocks(h, f.bh));
-    let th = adj_tile(l.tile_h, 8, lh);
-    let td = adj_tile(l.tile_d, 1, z);
-    if td == 0 {
+    let levels = d.levels.max(1);
+    if levels == 1 && adj_tile(l.tile_d, 1, z) == 0 {
         return None;
     }
-    let (bh, bd) = (1usize << th, 1usize << td);
-    let wg = ((lw * f.bpb) as usize).div_ceil(64);
-    let hg = (lh as usize).div_ceil(8);
-    let by_n = hg.div_ceil(bh);
-    let bz_n = (z as usize).div_ceil(bd);
+    // The runtime's slices: one 2D slice with the same block height.
+    let d2 = Desc { target: 1, depth: 1, samples: 1, ..*d };
+    let l2 = Layout { tile_h: l.tile_h, ..Default::default() };
     const GOB: usize = 512;
-    let src_size = wg * by_n * bz_n * bh * bd * GOB;
-    let slice = wg * by_n * bh * GOB;
-    if guest.len() < src_size || slice * z as usize > guest.len() {
-        return None;
-    }
+    let slice_size = if levels == 1 {
+        // vk::target::Surface::guest_size
+        let wg = ((blocks(w, f.bw) * f.bpb) as usize).div_ceil(64);
+        let rows = (blocks(h, f.bh) as usize).div_ceil(8 << l.tile_h) * (8 << l.tile_h);
+        wg * 64 * rows
+    } else {
+        level_offset(&d2, &l2, levels) as usize
+    };
     let mut out = guest.to_vec();
-    for zz in 0..z as usize {
-        for gy in 0..hg {
-            for gx in 0..wg {
-                let src = (((zz / bd) * by_n + gy / bh) * wg + gx) * (bh * bd * GOB) + ((zz % bd) * bh + gy % bh) * GOB;
-                let dst = zz * slice + ((gy / bh) * wg + gx) * (bh * GOB) + (gy % bh) * GOB;
-                out[dst..dst + GOB].copy_from_slice(&guest[src..src + GOB]);
+    out.resize(out.len().max(slice_size * z as usize), 0);
+    for level in 0..levels {
+        let (lw, lh, ld) = (blocks(mip(w, level), f.bw), blocks(mip(h, level), f.bh), mip(z, level));
+        let th = adj_tile(l.tile_h, 8, lh);
+        let td = adj_tile(l.tile_d, 1, ld);
+        let (bh, bd) = (1usize << th, 1usize << td);
+        let wg = ((lw * f.bpb) as usize).div_ceil(64);
+        let hg = (lh as usize).div_ceil(8);
+        let by_n = hg.div_ceil(bh);
+        let src_base = level_offset(d, l, level) as usize;
+        let dst_base = level_offset(&d2, &l2, level) as usize;
+        let src_size = wg * by_n * (ld as usize).div_ceil(bd) * bh * bd * GOB;
+        if src_base + src_size > guest.len() {
+            return None;
+        }
+        for zz in 0..ld as usize {
+            for gy in 0..hg {
+                for gx in 0..wg {
+                    let src = src_base
+                        + (((zz / bd) * by_n + gy / bh) * wg + gx) * (bh * bd * GOB)
+                        + ((zz % bd) * bh + gy % bh) * GOB;
+                    let dst = zz * slice_size + dst_base + ((gy / bh) * wg + gx) * (bh * GOB) + (gy % bh) * GOB;
+                    out[dst..dst + GOB].copy_from_slice(&guest[src..src + GOB]);
+                }
             }
         }
     }
@@ -408,5 +446,78 @@ mod tex3d_tests {
         assert_eq!(out[1024 + 512], 17);
         assert_eq!(out[0], 0);
         assert_eq!(out[512], 16);
+    }
+
+    /// Address of texel (x, y, z) of `level` in a block-linear 3D texture,
+    /// written the way Ryujinx's SizeCalculator / BlockLinearLayout do it
+    /// (block height and depth shrink while the level fits in half a block).
+    fn ryujinx_offset(w: u32, h: u32, d: u32, bpp: u32, gy: u32, gz: u32, level: u32, x: u32, y: u32, z: u32) -> usize {
+        let mut base = 0usize;
+        let mut at = 0usize;
+        for l in 0..=level {
+            let (lw, lh, ld) = ((w >> l).max(1), (h >> l).max(1), (d >> l).max(1));
+            let (mut by, mut bz) = (1u32 << gy, 1u32 << gz);
+            while lh <= (by >> 1) * 8 && by != 1 {
+                by >>= 1;
+            }
+            while ld <= (bz >> 1) && bz != 1 {
+                bz >>= 1;
+            }
+            let wg = (lw * bpp).div_ceil(64) as usize;
+            let (ah, ad) = (lh.next_multiple_of(by * 8) as usize, ld.next_multiple_of(bz) as usize);
+            if l == level {
+                let (xb, yh) = ((x * bpp) as usize, (y / 8) as usize);
+                let rob = 512 * (by * bz) as usize * wg;
+                let slice = ah / (8 * by as usize) * rob;
+                let (by, bz) = (by as usize, bz as usize);
+                let mut o = (z as usize / bz) * slice + (yh / by) * rob + (xb / 64) * 512 * by * bz;
+                o += ((z as usize % bz) * by + yh % by) * 512;
+                let (bx, yy) = (xb % 64, (y % 8) as usize);
+                o += (bx / 32) * 256 + (yy / 2) * 64 + ((bx % 32) / 16) * 32 + (yy % 2) * 16 + bx % 16;
+                at = base + o;
+            }
+            base += wg * 64 * ah * ad;
+        }
+        at
+    }
+
+    #[test]
+    fn reorders_every_level_of_a_mipmapped_3d_texture() {
+        for (w, h, z, levels, packaged) in [(64, 32, 16, 5, 0), (32, 32, 32, 6, 0), (128, 64, 20, 4, 0), (16, 64, 8, 4, 0x31 + 1)] {
+            let d = Desc { target: 2, format: 0x25, width: w, height: h, depth: z, levels, packaged_block: packaged, ..Default::default() };
+            let l = layout(&d);
+            assert_eq!(level_offset(&d, &l, levels), l.size);
+            // Each texel holds its level and coordinates.
+            let mut guest = vec![0u8; l.size as usize];
+            for lv in 0..levels {
+                let (lw, lh, ld) = (mip(w, lv), mip(h, lv), mip(z, lv));
+                assert_eq!(level_offset(&d, &l, lv) as usize, ryujinx_offset(w, h, z, 4, l.tile_h, l.tile_d, lv, 0, 0, 0));
+                for zz in 0..ld {
+                    for y in 0..lh {
+                        for x in 0..lw {
+                            let o = ryujinx_offset(w, h, z, 4, l.tile_h, l.tile_d, lv, x, y, zz);
+                            guest[o..o + 4].copy_from_slice(&[lv as u8, x as u8, y as u8, zz as u8]);
+                        }
+                    }
+                }
+            }
+            let out = reorder_3d(&d, &l, &guest).unwrap();
+            // The runtime's slices: each a 2D block-linear chain of levels.
+            let d2 = Desc { target: 1, depth: 1, samples: 1, ..d };
+            let l2 = Layout { tile_h: l.tile_h, ..Default::default() };
+            let slice = level_offset(&d2, &l2, levels) as usize;
+            for lv in 0..levels {
+                let (lw, lh, ld) = (mip(w, lv), mip(h, lv), mip(z, lv));
+                let th = adj_tile(l.tile_h, 8, lh);
+                for zz in 0..ld {
+                    for y in 0..lh {
+                        for x in 0..lw {
+                            let o = zz as usize * slice + level_offset(&d2, &l2, lv) as usize + block_linear_offset(x, y, lw, 4, th) as usize;
+                            assert_eq!(out[o..o + 4], [lv as u8, x as u8, y as u8, zz as u8], "{w}x{h}x{z} level {lv} ({x},{y},{zz})");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

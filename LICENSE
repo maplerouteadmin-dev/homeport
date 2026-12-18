@@ -25,6 +25,9 @@ SOFTWARE.
 Third-party code under its own licence:
 
 - tools/vendor/ryujinx: parts of Ryujinx (MIT), see tools/vendor/ryujinx/LICENSE.txt
+- crates/swrc-runtime/src/vk/counters.rs: sample counting after Savage Wind
+  Recomp (MIT, terms as above), Copyright (c) 2026 Revivedx and the Savage
+  Wind Recomp contributors, Copyright (c) 2026 Peiikai (LAS Recomp)
 - tools/xlate: adapted from totk-pc-recomp (MIT), see tools/xlate/LICENSE.totk-pc-recomp
 
 Homeport contains no Nintendo keys, firmware or game data, and does not

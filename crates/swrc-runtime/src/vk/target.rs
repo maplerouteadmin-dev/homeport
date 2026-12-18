@@ -443,12 +443,21 @@ impl Surface {
     /// contiguous in guest memory: `f(row index from y0, byte in the row,
     /// guest byte offset, length)`. Block-linear GOB rows are four runs of
     /// 16 bytes; a pitch-linear row is one run.
-    fn row_runs(&self, bpp: u32, y0: u32, y1: u32, mut f: impl FnMut(usize, usize, usize, usize)) {
-        let (w, _) = self.blocks();
-        let row = w as usize * bpp as usize;
+    fn row_runs(&self, bpp: u32, y0: u32, y1: u32, f: impl FnMut(usize, usize, usize, usize)) {
+        let row = self.blocks().0 as usize * bpp as usize;
+        self.rect_runs(bpp, 0..row, y0, y1, f);
+    }
+
+    /// As `row_runs`, for the bytes `bytes` of each row only.
+    fn rect_runs(&self, bpp: u32, bytes: std::ops::Range<usize>, y0: u32, y1: u32, mut f: impl FnMut(usize, usize, usize, usize)) {
+        let row = self.blocks().0 as usize * bpp as usize;
+        let end = bytes.end.min(row);
+        if bytes.start >= end {
+            return;
+        }
         if self.stride != 0 {
             for (i, y) in (y0..y1).enumerate() {
-                f(i, 0, y as usize * self.stride as usize, row);
+                f(i, bytes.start, y as usize * self.stride as usize + bytes.start, end - bytes.start);
             }
             return;
         }
@@ -459,11 +468,11 @@ impl Surface {
             let y = y as u64;
             let yy = y % 8;
             let row_base = (y / rows_per_block) * gob_cols * block_bytes + ((y % rows_per_block) / 8) * 512 + (yy / 2) * 64 + (yy % 2) * 16;
-            let mut xb = 0usize;
-            while xb < row {
+            let mut xb = bytes.start;
+            while xb < end {
                 let bx = (xb % 64) as u64;
                 let src = row_base + (xb as u64 / 64) * block_bytes + (bx / 32) * 256 + ((bx % 32) / 16) * 32;
-                let n = (16 - xb % 16).min(row - xb);
+                let n = (16 - xb % 16).min(end - xb);
                 f(i, xb, src as usize + xb % 16, n);
                 xb += n;
             }
@@ -500,6 +509,21 @@ impl Surface {
             if n > 0 {
                 guest[dst..dst + n].copy_from_slice(&rows[at..at + n]);
             }
+        });
+    }
+
+    /// Where a rectangle of `w` x `h` blocks at (`x`, `y`) lies in guest
+    /// memory, clipped to the surface: `f(byte in the rectangle's rows,
+    /// `row_stride` apart; byte offset from the surface; length)` per
+    /// contiguous run. A write of a few texels (nvnTextureWriteTexels)
+    /// touches only these, not the whole image.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rect(&self, bpp: u32, x: u32, y: u32, w: u32, h: u32, row_stride: usize, mut f: impl FnMut(usize, u64, usize)) {
+        let (_, th) = self.blocks();
+        let b = bpp as usize;
+        let x0 = x as usize * b;
+        self.rect_runs(bpp, x0..x0 + w as usize * b, y.min(th), y.saturating_add(h).min(th), |i, xb, at, n| {
+            f(i * row_stride + xb - x0, at as u64, n)
         });
     }
 
@@ -602,7 +626,7 @@ pub struct Image {
     pub cube_compatible: bool,
     pub levels: u32,
     /// Further sampling views made on demand: (type, swizzle) -> view.
-    pub extra_views: Vec<(vk::ImageViewType, u16, vk::ImageView)>,
+    pub extra_views: Vec<(vk::ImageViewType, u64, vk::ImageView)>,
     /// 2D views of (layer, level) for rendering into one face or level.
     pub attach_views: Vec<((u32, u32), vk::ImageView)>,
     /// An ASTC texture the GPU cannot sample: an RGBA8 image, decoded on
@@ -611,6 +635,10 @@ pub struct Image {
     /// Made with storage usage (`super::storage_images`): shaders may load,
     /// store and do atomics on it.
     pub storage: bool,
+    /// Made so that draws may sample it while rendering into it.
+    pub looped: bool,
+    /// Its format can't have that usage.
+    pub loop_refused: bool,
     /// A colour image the GPU can sample but not render to (NVIDIA:
     /// B5G6R5, which is NVN's RGB565).
     pub sampled_only: bool,
@@ -679,6 +707,22 @@ impl Image {
             .contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
     }
 
+    /// The format shaders write an sRGB image through (`super::srgb_storage`):
+    /// Vulkan has no sRGB storage images. The bytes are written as they are.
+    pub fn storage_format(format: vk::Format) -> vk::Format {
+        match format {
+            vk::Format::R8G8B8A8_SRGB if super::srgb_storage() => vk::Format::R8G8B8A8_UNORM,
+            f => f,
+        }
+    }
+
+    /// What a view in the image's own format may be used for, where that is
+    /// less than the image's usage (an sRGB image written as plain RGBA8).
+    fn view_usage(storage: bool, format: vk::Format) -> Option<vk::ImageViewUsageCreateInfo<'static>> {
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        (storage && Self::storage_format(format) != format).then(|| vk::ImageViewUsageCreateInfo::default().usage(usage))
+    }
+
     /// Whether the GPU renders to colour images of this format.
     fn renderable(dev: &Device, format: vk::Format) -> bool {
         unsafe { dev.instance.get_physical_device_format_properties(dev.physical, format) }
@@ -711,7 +755,7 @@ impl Image {
         let storage = attach == vk::ImageUsageFlags::COLOR_ATTACHMENT
             && super::storage_images()
             && super::storage_wanted(surface.addr, surface.kind == Kind::Tex3D)
-            && Self::storable(dev, format);
+            && Self::storable(dev, Self::storage_format(format));
         if storage {
             usage |= vk::ImageUsageFlags::STORAGE;
         }
@@ -721,6 +765,25 @@ impl Image {
         } else {
             (vk::ImageType::TYPE_2D, vk::ImageCreateFlags::empty())
         };
+        let alias = if storage && Self::storage_format(format) != format {
+            vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE
+        } else {
+            vk::ImageCreateFlags::empty()
+        };
+        let base_flags = base_flags | alias;
+        // (Feedback loop usage can cost compression too: only for targets seen
+        // sampled by a draw into them, Backend::loop_ready.)
+        let looped = attach == vk::ImageUsageFlags::COLOR_ATTACHMENT && dev.feedback_loop && super::loop_wanted(surface.addr) && {
+            let with = usage | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
+            unsafe {
+                dev.instance
+                    .get_physical_device_image_format_properties(dev.physical, format, image_type, vk::ImageTiling::OPTIMAL, with, base_flags)
+            }
+            .is_ok()
+        };
+        if looped {
+            usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
+        }
         let supported = unsafe {
             dev.instance
                 .get_physical_device_image_format_properties(dev.physical, format, image_type, vk::ImageTiling::OPTIMAL, usage, base_flags)
@@ -747,7 +810,7 @@ impl Image {
         // render cube maps as arrays and sample them as cubes.
         let cube_compatible = !three_d && surface.width == surface.height && layers >= 6 && layers.is_multiple_of(6);
         let info = vk::ImageCreateInfo::default()
-            .flags(if cube_compatible { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { base_flags })
+            .flags(if cube_compatible { vk::ImageCreateFlags::CUBE_COMPATIBLE | alias } else { base_flags })
             .image_type(image_type)
             .format(format)
             .extent(vk::Extent3D {
@@ -782,16 +845,17 @@ impl Image {
         } else {
             aspect
         };
-        let make = |ty: vk::ImageViewType, aspect: vk::ImageAspectFlags, levels: u32, layers: u32| unsafe {
-            d.create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(image)
-                    .view_type(ty)
-                    .format(format)
-                    .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(levels).layer_count(layers)),
-                None,
-            )
-            .map_err(|e| format!("vkCreateImageView: {e}"))
+        let make = |ty: vk::ImageViewType, aspect: vk::ImageAspectFlags, levels: u32, layers: u32| {
+            let mut usage = Self::view_usage(storage, format);
+            let mut info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(ty)
+                .format(format)
+                .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(levels).layer_count(layers));
+            if let Some(u) = &mut usage {
+                info = info.push_next(u);
+            }
+            unsafe { d.create_image_view(&info, None) }.map_err(|e| format!("vkCreateImageView: {e}"))
         };
         let view = make(vk::ImageViewType::TYPE_2D, aspect, 1, 1)?;
         let kind = if three_d {
@@ -842,6 +906,8 @@ impl Image {
             shadow: None,
             astc,
             storage,
+            looped,
+            loop_refused: false,
             sampled_only,
         })
     }
@@ -899,6 +965,11 @@ impl Image {
                     .base_array_layer(layer)
                     .layer_count(1),
             );
+        let mut usage = Self::view_usage(self.storage, self.format);
+        let info = match &mut usage {
+            Some(u) => info.push_next(u),
+            None => info,
+        };
         match unsafe { d.create_image_view(&info, None) } {
             Ok(v) => {
                 self.attach_views.push(((layer, level), v));
@@ -930,6 +1001,11 @@ impl Image {
                     .base_array_layer(0)
                     .layer_count(count),
             );
+        let mut usage = Self::view_usage(self.storage, self.format);
+        let info = match &mut usage {
+            Some(u) => info.push_next(u),
+            None => info,
+        };
         match unsafe { d.create_image_view(&info, None) } {
             Ok(v) => {
                 self.attach_views.push(((LAYERED | count, level), v));
@@ -939,45 +1015,62 @@ impl Image {
         }
     }
 
+    /// The first layer and how many a view of `range` (nvn::draw::texture)
+    /// has.
+    fn view_layers(&self, range: u64) -> (u32, u32) {
+        let all = self.surface.layer_count();
+        let (first, n) = ((range >> 32 & 0x3FF) as u32, (range >> 42 & 0x3FF) as u32);
+        if n == 0 || first >= all { (0, all) } else { (first, n.min(all - first)) }
+    }
+
     /// A sampling view as `want` with swizzle `swizzle` (made once, then cached).
-    /// A view for binding as a storage image: identity swizzle, the first
-    /// level (None: the image was not made with storage usage).
-    pub fn storage_view(&mut self, d: &ash::Device, want: vk::ImageViewType) -> Option<vk::ImageView> {
-        if !self.storage {
+    /// A view for binding as a storage image: identity swizzle, one
+    /// level (None: the image was not made with storage usage, or has no
+    /// such level).
+    pub fn storage_view(&mut self, d: &ash::Device, want: vk::ImageViewType, range: u64) -> Option<vk::ImageView> {
+        let level = (range >> 16 & 0xF) as u32;
+        let (first, n) = self.view_layers(range);
+        if !self.storage || level >= self.levels {
             return None;
         }
         // (Kept among the extra views under a swizzle no sampling view has.)
-        const STORAGE_KEY: u16 = 0x4000;
-        if let Some((_, _, v)) = self.extra_views.iter().find(|(t, s, _)| *t == want && *s == STORAGE_KEY) {
+        const STORAGE_KEY: u64 = 0x4000;
+        let key = STORAGE_KEY | range;
+        if let Some((_, _, v)) = self.extra_views.iter().find(|(t, s, _)| *t == want && *s == key) {
             return Some(*v);
         }
         let layer_count = match want {
             vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_3D => 1,
-            _ => self.surface.layer_count(),
+            _ => n,
         };
         let view = unsafe {
             d.create_image_view(
-                &vk::ImageViewCreateInfo::default().image(self.image).view_type(want).format(self.format).subresource_range(
+                &vk::ImageViewCreateInfo::default().image(self.image).view_type(want).format(Self::storage_format(self.format)).subresource_range(
                     vk::ImageSubresourceRange::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .base_mip_level(level)
                         .level_count(1)
+                        .base_array_layer(first)
                         .layer_count(layer_count),
                 ),
                 None,
             )
         }
         .ok()?;
-        self.extra_views.push((want, STORAGE_KEY, view));
+        self.extra_views.push((want, key, view));
         Some(view)
     }
 
     /// `swizzle`: NVN's component swizzle (12 bits, 0: identity) and bit 15
-    /// for the stencil of a depth/stencil image (nvn::draw::texture).
-    pub fn view_as(&mut self, d: &ash::Device, want: vk::ImageViewType, swizzle: u16) -> Option<vk::ImageView> {
+    /// for the stencil of a depth/stencil image; above, the levels and
+    /// layers seen (nvn::draw::texture).
+    pub fn view_as(&mut self, d: &ash::Device, want: vk::ImageViewType, swizzle: u64) -> Option<vk::ImageView> {
         let stencil = swizzle & 0x8000 != 0 && self.aspect().contains(vk::ImageAspectFlags::STENCIL);
-        let swizzle = swizzle & 0x0FFF;
+        let range = swizzle & !0xFFFF;
+        let first = ((range >> 16 & 0xF) as u32).min(self.levels - 1);
+        let swizzle = (swizzle & 0x0FFF) as u16;
         let swizzle = if swizzle == 0 { SWIZZLE_IDENTITY } else { swizzle };
-        let layers = self.surface.layer_count();
+        let (first_layer, layers) = self.view_layers(range);
         // Which views this image can give.
         let ok = want == self.kind.view_type()
             || want == vk::ImageViewType::TYPE_2D_ARRAY
@@ -987,7 +1080,7 @@ impl Image {
         if !ok {
             return None;
         }
-        if swizzle == SWIZZLE_IDENTITY && !stencil {
+        if swizzle == SWIZZLE_IDENTITY && !stencil && range == 0 {
             if want == self.kind.view_type() {
                 return Some(self.sample_view);
             }
@@ -996,7 +1089,7 @@ impl Image {
             }
         }
         // (Stencil views are kept with bit 15 set in their swizzle.)
-        let key = swizzle | (stencil as u16) << 15;
+        let key = u64::from(swizzle) | (stencil as u64) << 15 | range;
         if let Some((_, _, v)) = self.extra_views.iter().find(|(t, s, _)| *t == want && *s == key) {
             return Some(*v);
         }
@@ -1015,6 +1108,8 @@ impl Image {
         // 2D views of a 3D image's slices take one level.
         let level_count = if self.kind == Kind::Tex3D && want != vk::ImageViewType::TYPE_3D {
             1
+        } else if range >> 20 & 0x1F != 0 {
+            ((range >> 20 & 0x1F) as u32).clamp(1, self.levels - first)
         } else {
             self.levels
         };
@@ -1030,23 +1125,24 @@ impl Image {
                 self.format, self.surface.width, self.surface.height
             );
         }
-        let view = unsafe {
-            d.create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(self.image)
-                    .view_type(want)
-                    .format(self.format)
-                    .components(mapping)
-                    .subresource_range(
-                        vk::ImageSubresourceRange::default()
-                            .aspect_mask(aspect)
-                            .level_count(level_count)
-                            .layer_count(layer_count),
-                    ),
-                None,
-            )
+        let mut usage = Self::view_usage(self.storage, self.format);
+        let mut info = vk::ImageViewCreateInfo::default()
+            .image(self.image)
+            .view_type(want)
+            .format(self.format)
+            .components(mapping)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(aspect)
+                    .base_mip_level(first)
+                    .level_count(level_count)
+                    .base_array_layer(first_layer)
+                    .layer_count(layer_count),
+            );
+        if let Some(u) = &mut usage {
+            info = info.push_next(u);
         }
-        .ok()?;
+        let view = unsafe { d.create_image_view(&info, None) }.ok()?;
         self.extra_views.push((want, key, view));
         Some(view)
     }
@@ -1408,5 +1504,32 @@ mod tests {
         let mut guest = vec![0u8; lin.guest_size(4) as usize];
         lin.pack(4, &rows, &mut guest);
         assert_eq!(lin.unpack(4, &guest), rows);
+    }
+
+    #[test]
+    fn a_rectangle_writes_what_a_whole_repack_would() {
+        for (format, bpp) in [(0x01u32, 1u32), (0x25, 4), (0x2E, 16), (0x42, 8)] {
+            for (stride, tile_h) in [(0u32, 0u32), (0, 3), (8192, 0)] {
+                let s = Surface::texture(0, 300, 129, format, tile_h, stride, 1, 1, 1, 0);
+                let (tw, th) = s.blocks();
+                let mut guest: Vec<u8> = (0..s.guest_size(bpp)).map(|i| (i * 7 % 251) as u8).collect();
+                for (x, y, w, h) in [(0, 0, 1, 1), (17, 33, 1, 1), (5, 3, 40, 20), (tw - 3, th - 2, 10, 10), (0, 0, tw, th), (tw, 0, 1, 1)] {
+                    let stride = (w * bpp) as usize + 5;
+                    let data: Vec<u8> = (0..stride * h as usize).map(|i| (i * 13 % 241) as u8).collect();
+                    let mut rows = s.unpack(bpp, &guest);
+                    for r in 0..h.min(th.saturating_sub(y)) {
+                        let n = (w.min(tw - x) * bpp) as usize;
+                        let at = (((y + r) * tw + x) * bpp) as usize;
+                        rows[at..at + n].copy_from_slice(&data[r as usize * stride..][..n]);
+                    }
+                    let mut want = guest.clone();
+                    s.pack(bpp, &rows, &mut want);
+                    s.rect(bpp, x, y, w, h, stride, |from, at, n| {
+                        guest[at as usize..at as usize + n].copy_from_slice(&data[from..from + n]);
+                    });
+                    assert!(guest == want, "format {format:x} stride {stride} tile_h {tile_h}: {w}x{h} at {x},{y}");
+                }
+            }
+        }
     }
 }

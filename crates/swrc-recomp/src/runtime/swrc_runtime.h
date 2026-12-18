@@ -131,6 +131,26 @@ void swrc_return_to(SwrcCpu *c, uint8_t *m, uint64_t addr);
  * else keep unwinding. */
 #define SWRC_AFTER_CALL(ret) do { if (c->unwind) { if (c->unwind == (ret)) c->unwind = 0; else return; } } while (0)
 
+/* V8's embedded builtins (the config's `v8`). A branch to another builtin is
+ * a C tail call when the link register is still the one this function was
+ * entered with, so a script's chain of bytecode handlers takes no stack. */
+#if defined(__clang__)
+#define SWRC_MUSTTAIL(call) __attribute__((musttail)) return call
+#else
+#define SWRC_MUSTTAIL(call) do { call; return; } while (0)
+#endif
+#define SWRC_V8_TAIL(fn) do { if (c->x[30] == ra) SWRC_MUSTTAIL(fn(c, m)); fn(c, m); SWRC_RETURN(); } while (0)
+#define SWRC_V8_JUMP(t) do { if (c->x[30] == ra) { SwrcFn f_ = swrc_lookup(t); if (f_) SWRC_MUSTTAIL(f_(c, m)); } } while (0)
+/* A throw: SP is already that of the frame that catches. Every C function
+ * between returns (unwind = 1, the handler's address in the link register);
+ * the first one whose own frame holds SP runs the handler, as if it had been
+ * called from where that frame waits. */
+#define SWRC_V8_THROW(handler) do { c->x[30] = (handler); c->unwind = 1; return; } while (0)
+#define SWRC_V8_AFTER_CALL(ret) while (c->unwind) { \
+    if (c->unwind == (ret)) { c->unwind = 0; break; } \
+    if (c->unwind != 1 || c->x[31] >= esp) return; \
+    { uint64_t t_ = c->x[30]; c->unwind = 0; c->x[30] = (ret); swrc_icall(c, m, t_); } }
+
 #ifdef SWRC_MSVC
 #define SWRC_FENCE() _mm_mfence()
 #define SWRC_CBARRIER() _ReadWriteBarrier()
@@ -470,18 +490,20 @@ SWRC_INLINE float swrc_frsqrts_s(float a, float b) {
     /* ARM negates op1 before the NaN checks. */
     if (a != a || b != b) return swrc_nan2_s(-a, b);
     if ((isinf(a) && b == 0) || (a == 0 && isinf(b))) return 1.5f;
-    /* One rounding of 3 - a*b, as the fused ARM step; halved exactly. */
-    float r = fmaf(-a, b, 3.0f);
-    if (isinf(r)) return fmaf(-a * 0.5f, b, 1.5f);
-    return r * 0.5f;
+    /* Put the halving inside the FMA for the architecture's single rounding.
+     * Scale an operand only when the result stays normal (and exact); if both
+     * are smaller, their product cannot affect 1.5. */
+    if (fabsf(a) >= swrc_u2f(0x01000000u)) return fmaf(-a * 0.5f, b, 1.5f);
+    if (fabsf(b) >= swrc_u2f(0x01000000u)) return fmaf(-b * 0.5f, a, 1.5f);
+    return 1.5f;
 }
 SWRC_INLINE double swrc_frsqrts_d(double a, double b) {
     /* ARM negates op1 before the NaN checks. */
     if (a != a || b != b) return swrc_nan2_d(-a, b);
     if ((isinf(a) && b == 0) || (a == 0 && isinf(b))) return 1.5;
-    double r = fma(-a, b, 3.0);
-    if (isinf(r)) return fma(-a * 0.5, b, 1.5);
-    return r * 0.5;
+    if (fabs(a) >= swrc_u2d(0x0020000000000000ull)) return fma(-a * 0.5, b, 1.5);
+    if (fabs(b) >= swrc_u2d(0x0020000000000000ull)) return fma(-b * 0.5, a, 1.5);
+    return 1.5;
 }
 /* FRECPE / FRSQRTE: the architecture's 8-bit estimates (not exact). */
 SWRC_INLINE int swrc_recip_est(int a) {
@@ -1225,6 +1247,46 @@ SWRC_INLINE void swrc_vlong(SwrcCpu *c, int d, int n, int m, int op, int size, i
         default: v = t + abd; break;
         }
         swrc_lane_set(&r, size + 1, i, v);
+    }
+    c->q[d] = r;
+}
+
+/* ADDHN (op 0) and SUBHN (op 1), rounded for RADDHN and RSUBHN: the high half
+ * of each wide lane's sum, to the low (half 0) or high (half 1) of d. */
+SWRC_INLINE void swrc_vaddhn(SwrcCpu *c, int d, int n, int m, int size, int half, int op, int round) {
+    SwrcVReg r;
+    int bits = 8 << size, lanes = 64 / bits;
+    memset(&r, 0, sizeof r);
+    if (half) r.d[0] = c->q[d].d[0];
+    for (int i = 0; i < lanes; i++) {
+        uint64_t a = swrc_vget(c, n, size + 1, i), b = swrc_vget(c, m, size + 1, i);
+        uint64_t v = op ? a - b : a + b;
+        if (round) v += 1ull << (bits - 1);
+        swrc_lane_set(&r, size, i + half * lanes, v >> bits);
+    }
+    c->q[d] = r;
+}
+
+/* SQDMULL (op 0), SQDMLAL (1), SQDMLSL (2): the doubled product saturated to
+ * the wide lane, then added to or taken from d's, saturated again. idx: the
+ * lane of m, or -1 for lane by lane; scalar: one lane. */
+SWRC_INLINE void swrc_vsqdml(SwrcCpu *c, int d, int n, int m, int op, int size, int half, int idx, int scalar) {
+    SwrcVReg r, acc = c->q[d];
+    int bits = 8 << size, lanes = scalar ? 1 : 64 / bits, from = scalar ? 0 : half * lanes;
+    int64_t max = (int64_t)(~0ull >> (65 - 2 * bits)), min = -max - 1;
+    memset(&r, 0, sizeof r);
+    for (int i = 0; i < lanes; i++) {
+        int64_t a = swrc_sext(swrc_vget(c, n, size, i + from), bits);
+        int64_t b = swrc_sext(swrc_vget(c, m, size, idx >= 0 ? idx : i + from), bits);
+        int64_t p = a * b, v;
+        p = p > max / 2 ? max : p * 2;
+        v = p;
+        if (op) {
+            int64_t t = swrc_sext(swrc_lane_get(&acc, size + 1, i), 2 * bits);
+            if (op == 1) v = p > 0 && t > max - p ? max : p < 0 && t < min - p ? min : t + p;
+            else v = p < 0 && t > max + p ? max : p > 0 && t < min + p ? min : t - p;
+        }
+        swrc_lane_set(&r, size + 1, i, (uint64_t)v);
     }
     c->q[d] = r;
 }

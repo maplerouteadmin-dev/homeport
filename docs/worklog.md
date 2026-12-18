@@ -2322,3 +2322,249 @@ once a second.
   reads it on the CPU; such targets (small ones) are written back now.
 - The minimap was empty: 16 bytes of a 32-byte block are bound, the rest is
   read all the same (set_storage_past_size).
+
+# Unicorn Overlord (010069401ADB8000)
+
+- 1.05 with its two add-ons. No NROs; 72,731 functions, 447 MB of C. The
+  scripts (AngelScript) call the game through a hand-written trampoline with
+  computed jumps: four jump tables (games/010069401adb8000.recomp.toml).
+- Every start stopped at "Load demo save data?": opening another title's save
+  always worked here, with an empty one. The console says there is none
+  (fs 1002), and for this title so do we (a quirk: other games look for other
+  titles' saves too, and were only tested with empty ones).
+- New Game wrote to address 0: the game cuts its graphics memory into 64 KB
+  steps by GPU address, which here is the CPU's, and one pool was only 4 KB
+  aligned. Its allocation sizes and alignment are patched (hooks.rs).
+- It draws thousands of sprites a frame (3,500 on the first map, over 5,000
+  zoomed in or in battle), so the cost of one draw sets the frame rate.
+  SWRC_OPPROF showed 3.1-3.9 us in recording one: on Windows, whether page
+  writes are tracked was looked up in the environment for every vertex and
+  index buffer. Asked once, 1.4 us, in every game.
+- It had no sound at all: it asks hwopus for a work buffer size with a command
+  of SDK 16 (9, GetWorkBufferSizeForMultiStreamExEx) that was missing, got 0
+  and opened no decoder. Opus of several streams is decoded now too (silence
+  before); this game's has one, so that part is untested in a game.
+
+# Breath of the Wild on the Steam Deck: the CPU side of drawing (17 December)
+
+Handheld, 15 W, 1280x720 (the size it really draws at, SWRC_SIZESTATS), from
+the outdoor save on the Great Plateau: about 3,000 draws, 172 passes. The GPU
+needs 10 to 11 ms a frame; what missed 30 fps was our queue thread.
+
+- It waited for the GPU to go idle whenever it ran out of jobs, 7.5 ms once a
+  frame, while the next frame was already queued. It takes a new job meanwhile
+  now (Backend::finish_done).
+- Guest memory is copied on AMD under Linux, and every submission copied
+  afresh: 224 uniform blocks bound as 64 KB (read at computed offsets; 432
+  bytes of each in use, so only those are copied now), 14.7 MB a frame, and
+  every mesh. Meshes' copies are kept until the kernel says their
+  pages were written (vk/geometry.rs; the same userfaultfd watch the texture
+  checks use). Asking mesh by mesh cost 18% of a core in the kernel; asking for
+  all meshes of a 2 MB block at once, 9 to 13%.
+- Uniform buffers read at constant offsets are copied only as far as the
+  shader reads: the median shader reads 176 bytes.
+- Pools the GPU writes are memory of the GPU's, mapped in place of the guest's
+  pages (memory.rs `moved`), not imported: the kernel checked imported pages at
+  every submission.
+- The whole heap that way was tried and left out: Animal Crossing 35-39 fps
+  against 35-36 with copies, for 200 barriers a frame instead of 71.
+
+- Walking was slower than standing with the same draws: the game unmaps memory
+  as it streams, and each time every texture and kept mesh counted as changed.
+  memory.rs names the unmapped ranges now (`decommitted_since`).
+- The ground images the game reads (its heights, its grass) made the queue
+  thread wait for the whole GPU, 5.6 ms a frame. The completion thread writes
+  them back.
+- Handing a submission to the driver is half a millisecond; six a frame. The
+  recording thread does it.
+- `--profile dist` (one code unit, optimized as a whole): 1.2 ms a frame less on
+  the queue thread. Building for newer processors (x86-64-v3) gained nothing.
+
+Before and after, two runs each except where said:
+
+| | before | after |
+|---|---|---|
+| Zelda 1.9.0, standing, with grass | 28.4 (one run) | 30.0, 30.0 (capped) |
+| Zelda 1.9.0, walking circles, with grass | 25.0 (one run) | 28.5, 29.1 |
+| Zelda 1.9.0, standing, without grass | 26.9 (one run) | 29.9, 30.0 (capped) |
+| Animal Crossing 3.0.3 island, unpaced | 36, 36 | 48, 48 |
+| Violet outdoors, unpaced | 44, 43 | 53, 54 |
+
+(The rows with grass start from a build that had the first half of the above.)
+With the fixes merged since, two more runs: standing 29.9 and 30.0, walking 28.4
+and 28.6, turning the camera in place 28.3 and 29.0.
+
+A run of 37,000 frames (22 minutes), walking small squares by the pines: 27.4 fps
+on average, 24.5 in the slowest 120 frames, no lost GPU, no unknown command
+handle, memory steady at 5.7 GB. So 30 holds standing, not yet walking.
+
+In a real window on the Deck's own screen (one run): 30 standing, 28.4-29.9
+walking small squares, 25-26 while the camera turned and 27-29 in the open view
+it ended on. A window shows in Game Mode without Steam starting it once its
+STEAM_GAME property holds an app id gamescope's base layer lists. Scripted
+sticks (SWRC_PRESS) do nothing in a window: held keys do.
+
+Tried and left out: the recording thread copying uniform buffers just before
+the submission that reads them. It took about 0.8 ms a frame off the queue
+thread (28.8 fps walking against 27.9 and 28.4). But the game writes memory that
+draws not yet submitted still read: in 5,000 frames at least 83 of some 8
+million copies no longer held the bytes they had at their draw. The copies stay
+on the queue thread. Four fifths of the time goes to some 2,100 small ones a
+frame.
+
+Metroid Dread's first run there: title, file menu and first area at 60 fps.
+
+Unicorn Overlord on the same Deck: title and first map 60 fps, 30 with a unit
+picked (5,650 draws), 30 to 58 in battle. There the queue thread needs 13 ms
+after the game's own threads are done, one after the other.
+
+Walking still misses 30 now and then: the queue thread needs 26.5 ms of each
+frame and the game waits for it. What is left is spread thin; copying uniform
+data (about a tenth) is the largest piece.
+
+A compile running beside the game halves these figures: check for one first.
+The largest file of 1.9.0 (swrc_funcs_31) does not finish at -O1 in 15 minutes
+on the Deck and was built without optimisation.
+
+# Breath of the Wild: trees that turned into torn sheets (17 December)
+
+About a minute after loading, a tree or rock coming into view was drawn with
+another object's buffers. Recorded command lists were dropped past 60,000,
+longest unused first, and this game keeps about 55,000 alive outdoors: what had
+been out of view lost its lists, whose handles then ran what was recorded in
+the same memory later.
+
+- A list is only certainly dead when its command memory is recorded over.
+  `Spans` (nvn/cmd.rs) finds those; past 60,000 they go, four at a time. A
+  sweep in one go froze the game for 0.7 to 1.4 s.
+- `SWRC_LISTS=N` starts the sweep at N. With N = 100, ten games (Shield, ACNH,
+  Kirby, Golf, Tennis, Smash, 3D World, Odyssey, Echoes, Violet) lost no list
+  and drew right.
+- A pond that looks like a white sheet at dawn: the picture of the sky it
+  reflects has a horizon 10 to 20 times brighter than the rest at that hour.
+  Thought to be right; not seen at noon or beside a console.
+- SWRC_DUMP_MIPS on a render target shows black smaller levels: only level 0
+  is read back for the dump. Not a fault of the game's picture.
+
+# Pokémon Legends: Arceus (01001F5010DFA000)
+
+- 1.1.1, Scarlet and Violet's engine on SDK 11.4.0; it starts from their
+  settings (quirks.rs). Each was not tried on its own.
+- Its start-up allocator reserves 32 GB of address space; the size is patched
+  to 16 GB (hooks.rs), in a 24 GB alias region.
+- The opening stopped at a switch whose table address is set above a loop,
+  with another use of the register in between in the listing. With
+  `follow_paths = true` in <id>.recomp.toml the recompiler looks for it along
+  the branches that lead to the switch. Off for every other title: it changes
+  which tables are found, and their builds were tested without it.
+- The first menu opened with an empty shader cache was black behind: its one
+  blurred copy of the scene (1920x1080, drawn once) was skipped while its
+  shader was being made. Draws into pictures the size of the screen without a
+  depth buffer wait for theirs in this title (SWRC_NO_SCREEN_PICTURES=1: off).
+- Hard-edged teal and yellow patches on rocks and clothes are the game's own
+  rim light: its lighting pass has those two colours as constants.
+- Played: the opening, the beach, three catches, a save reloaded, the first
+  walk into Jubilife Village. 30 fps up to the village.
+- Jubilife Village ran at 14-20 fps. SWRC_GPUPROF: of 36-56 ms a frame, the
+  gaps between 269 passes took 15-27. It skins its people in 207 transform
+  feedback captures, and each ended the pass and put a full barrier after it.
+  Captures in a row share one now, unless one uses memory an earlier one wrote
+  (nvn/draw.rs sync_captures; this title only, SWRC_NO_CAPTURE_RUNS=1: off,
+  SWRC_CAPTURELOG=1: what ended each run): 63 passes, 68 barriers, 22-30 fps
+  beside other games and compiles.
+- The same with the PC nearly quiet (one other game, 3-20% of the GPU): 30 fps
+  in the village. Outside Galaxy Hall, 136 captures: 15.6 ms of GPU a frame
+  with runs, 19.8 without; the captures 5.6 ms. The 15 ms seen for 207 of them
+  was mostly other programs' use of the GPU.
+- Violet with SWRC_CAPTURE_RUNS=1 (off by default), a walk by the coast: each
+  run ended after one capture at SetConservativeRasterEnable, which does
+  nothing here; with that let through, 194 passes become 150 and 219 barriers
+  131, the pictures are the same, but the gaps only go from 0.9 to 0.7 ms a
+  frame. Left off there: a busier place was not tried.
+- Played on: Jubilife Village by day, dusk and night, the partner, the first
+  battle, the Obsidian Fieldlands, a wild battle, the three catches of the
+  trial. Pale hard-edged flecks on dirt and coloured edges on shaded rocks are
+  the game's look: its own tutorial card "Take Cues by Focusing" shows both.
+- 22 minutes in the Fieldlands (40,000 frames): exit code 0, no stall, Rust
+  heap flat at 220-240 MB. SWRC_CMDSTATS=1 itself grows by 28 MB a minute (it
+  remembers every dropped list): not for memory measurements. Command lists
+  kept: 2,100 to 9,300 in ten minutes, the sweep starts at 60,000. 50 minutes with
+  SWRC_LISTS=1 lost none.
+- A new game with an empty shader cache: every scene of the opening complete
+  from its first picture; the first menu takes over a second to fill.
+- On the Steam Deck (handheld, 1280x720, 15 W, without a window): 30 fps
+  standing, walking and turning in Jubilife Village and the Fieldlands, and in
+  the first battle but for one stretch of 120 frames at 27.3. Loading the
+  village drops to 16-30. The GPU needs 6.0-6.3 ms a frame in the village and
+  6.7-6.8 in the Fieldlands (SWRC_GPUPROF). 22 minutes in the Fieldlands
+  (39,675 frames): exit code 0, no 120 frames under 29.9 fps, no unknown
+  handles, memory 2.15 to 2.33 GB (it still rose slowly at the end).
+- Compiling it on the Deck (clang 18.1.3): two files crash the compiler at -O1,
+  exit code 139.
+  swrc_funcs_5.c: "Running pass 'Machine Instruction Scheduler' on function
+  '@swrc_f_80b00fc'"; with -enable-misched=false, 'Greedy Register Allocator' on
+  the same function.
+  swrc_funcs_377.c: 'Greedy Register Allocator' on '@swrc_f_af23af8', with and
+  without that flag.
+  Both compile at -O0, the last step `swrc build` falls back to; the village
+  held 30 fps with file 5 built so. That whole path was not run on the Deck.
+  swrc_funcs_3, 4, 5, 6 and 381 were not done after 15 minutes at -O2.
+  The module tested has files 5 and 377 from another computer's clang at -O1,
+  and 3, 4, 6, 381, 52, 151, 259, 386, 388, 540 and 676 at -O1. The last seven
+  need not be: their -O2 output was deleted by mistake while being written.
+- Not tried: the Deck with a window, 1440p, version 1.0.0, two hours. No save is possible at
+  the village gate: the way there is the third catch and two minutes of talk.
+
+# Pokémon Violet and Scarlet: plants missing in places (fixed)
+
+- On the walk from the coast to the village, the distant reeds, sometimes the
+  bushes by the rock and the tall grass at the kerb, were missing in 4 of 20
+  runs whose shader cache lacked this place, and stayed missing. The cache
+  only mattered for the CPU time it takes: translating shaders up to 3 s late
+  never did it, two CPU cores for the whole program (processor affinity 3) did
+  it in nearly every start, with a full cache too.
+- The game's own race. Plants are drawn in cells, and a cell's signal ("out of
+  view": 1, "in view": 0) has two or three handlers: one stores the state in
+  the cell's entity (0xa963628), the others (0x8d66780, 0x8c9dfac, 0x8f59b30)
+  read it back from there and show or hide the plants. The signal (0x99c5e54)
+  calls them in the order they were connected, and worker threads connect
+  them while the area loads. A reader connected first always reads the state
+  before the change: 69 of 69 such calls set the wrong one, 179 of 179 with
+  the writer first the right one. Such a cell is drawn out of view and
+  missing close up.
+- Cells with the reader first at a start, of those with three handlers: 7 to
+  10 of about 100 with twelve cores, 16 to 93 with two; with two handlers: 90
+  and 120 of 400.
+- Fix (swrc-runtime/src/sv_plants.rs): a reader called by the signal has the
+  writers run first. By the code's hash, so only for 4.0.0 of these two games
+  (the same code in both), and through the module's function table, so
+  nothing is recompiled. Two and twelve cores then draw the same plants.
+- A quick test: a start only (frame 560), SWRC_BATCHES=1; the reeds (18 x 538,
+  42 x 240) drawn there already means they will be missing at the village.
+- Not the indirect draws (Echoes of Wisdom's fault). SWRC_GPU_INDIRECT=1 does
+  nothing here: every indirect draw of the world has a base instance, which it
+  leaves alone. SWRC_GPU_INDIRECT_ALL=1 takes those too: 8 runs each way, one
+  with the plants missing in both. 0.1% of the zero counts were read too early
+  (for one frame, while the camera turns); the others are still 0 when the GPU
+  is done, so they are parts not in view or at another level of detail.
+  Nothing better to see, 180 more draws a frame: off in every game.
+- Skipped dispatches and slow file reads were not it either, and keeping guest
+  threads to the console's cores (SWRC_CORES=1) does not cure it.
+- Short grass that comes and goes is the game's wind, not this.
+
+# Civilization VII on the Steam Deck (17 December)
+
+- Handheld (1280x720), dist build: 60 fps in the menu, 57-59 on the map standing
+  or panning, 53-55 zooming; a 20-minute session of turns averaged 55 (lowest
+  120 frames 35, none under 30). An autosave was written. Process 2.3 GB, GPU
+  memory 2.4 GB, flat after the first minutes.
+- Its shaders write 1 MB storage buffers. Where guest memory is copied (AMD on
+  Linux) each use was a new copy and the writes were lost: 8 GB of copies in
+  the first menu, and the driver hung in its swap-out (only a restart freed
+  it). Now the pools it writes are imported (quirks.rs), and one frame's copies
+  are held to 1 GB for every title (vk/draw.rs MAX_CHUNKS).
+- Open: on the Deck the map's ground has square patches with sand where rivers
+  and lakes should be, the same on every start; not on the PC, handheld and
+  with the same import setting. Not cured by RADV_DEBUG=nodcc,nohiz,nofastclears
+  or SWRC_NO_POOL_EXPORT=1. The ground is made by compute shaders writing
+  images (storage images, views of one level): the place to look next.

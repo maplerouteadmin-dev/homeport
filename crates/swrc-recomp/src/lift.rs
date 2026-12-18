@@ -1226,6 +1226,12 @@ fn fp_misc_id(opcode: u32, u: u32, a: u32) -> Option<u32> {
     })
 }
 
+/// swrc_vsqdml's operation from the encodings' order (SQDMLAL, SQDMLSL,
+/// SQDMULL): 1 accumulate, 2 subtract, 0 neither.
+fn sqdml_op(n: u32, ours: bool) -> Option<u32> {
+    (ours && n < 3).then(|| [1, 2, 0][n as usize])
+}
+
 fn simd(w: u32) -> Option<Lifted> {
     let q = bit(w, 30);
     let rd = f(w, 0, 5);
@@ -1314,6 +1320,10 @@ fn simd(w: u32) -> Option<Lifted> {
                 scalar as u32
             ));
         }
+        // Saturating doubling long by element: SQDMLAL, SQDMLSL, SQDMULL.
+        if u == 0 && let Some(op) = sqdml_op(opc >> 2, opc & 3 == 3) {
+            return next(format!("swrc_vsqdml(c, {rd}, {rn}, {rmi}, {op}, {size}, {}, {idx}, {});", q as u32, scalar as u32));
+        }
         if scalar {
             return None;
         }
@@ -1358,6 +1368,31 @@ fn simd(w: u32) -> Option<Lifted> {
             )
         });
     }
+    // FMAXP/FMINP/FMAXNMP/FMINNMP (scalar): the larger (smaller) lane of a pair.
+    if matches!(w & 0xFF3F_FC00, 0x7E30_F800 | 0x7E30_C800) {
+        let op = match (bit(w, 23), f(w, 12, 5) == 0xF) {
+            (false, true) => "fmax",
+            (true, true) => "fmin",
+            (false, false) => "fmaxnm",
+            (true, false) => "fminnm",
+        };
+        return next(if bit(w, 22) {
+            format!("{{ double v = swrc_{op}_d(c->q[{rn}].df[0], c->q[{rn}].df[1]); swrc_vset2(c, {rd}, 0, 0); c->q[{rd}].df[0] = v; }}")
+        } else {
+            format!("{{ float v = swrc_{op}_s(c->q[{rn}].f[0], c->q[{rn}].f[1]); swrc_vset2(c, {rd}, 0, 0); c->q[{rd}].f[0] = v; }}")
+        });
+    }
+    // SRSHR/URSHR (scalar): d0 = d1 >> #n, rounded.
+    if w & 0xDFC0_FC00 == 0x5F40_2400 {
+        let n = 128 - f(w, 16, 7);
+        let x = format!("c->q[{rn}].d[0]");
+        let shifted = match (bit(w, 29), n) {
+            (false, _) => format!("(uint64_t)((int64_t){x} >> {})", n.min(63)),
+            (true, 64) => "0".to_string(),
+            (true, _) => format!("({x} >> {n})"),
+        };
+        return next(format!("swrc_vset2(c, {rd}, {shifted} + (({x} >> {}) & 1), 0);", n - 1));
+    }
     // ADDP (scalar): d0 = v1.d[0] + v1.d[1].
     if w & 0xFFFF_FC00 == 0x5EF1_B800 {
         return next(format!("swrc_vset2(c, {rd}, c->q[{rn}].d[0] + c->q[{rn}].d[1], 0);"));
@@ -1374,6 +1409,13 @@ fn simd(w: u32) -> Option<Lifted> {
     // multiply-high, and the 64-bit-only add/sub, shifts and compares.
     if w & 0xDF20_0400 == 0x5E20_0400 {
         let (u, size) = (f(w, 29, 1), f(w, 22, 2));
+        if f(w, 11, 5) == 0x1F && u == 0 {
+            let sz = size & 1;
+            let op = if size >> 1 == 0 { "frecps" } else { "frsqrts" };
+            let suffix = if sz == 0 { "s" } else { "d" };
+            let e = format!("swrc_{op}_{suffix}({}, {})", fr(sz, rn), fr(sz, rm));
+            return next(fset(sz, rd, &e));
+        }
         let d = size == 3;
         let id = match (f(w, 11, 5), u) {
             (0x01, u) => 26 + u,                           // SQADD / UQADD
@@ -1438,6 +1480,19 @@ fn simd(w: u32) -> Option<Lifted> {
             }
             return next(format!("swrc_pmull(c, {rd}, {rn}, {rm}, {size}, {});", q as u32));
         }
+        // ADDHN, SUBHN and the rounding RADDHN, RSUBHN: the high half.
+        if let opc @ (0x4 | 0x6) = f(w, 12, 4)
+            && size != 3
+        {
+            return next(format!("swrc_vaddhn(c, {rd}, {rn}, {rm}, {size}, {}, {}, {u});", q as u32, (opc == 0x6) as u32));
+        }
+        if let opc @ (0x9 | 0xB | 0xD) = f(w, 12, 4)
+            && u == 0
+            && matches!(size, 1 | 2)
+        {
+            let op = sqdml_op((opc - 9) >> 1, true)?;
+            return next(format!("swrc_vsqdml(c, {rd}, {rn}, {rm}, {op}, {size}, {}, -1, 0);", q as u32));
+        }
         let op = match f(w, 12, 4) {
             0xC => 0,
             0x8 => 1,
@@ -1455,6 +1510,14 @@ fn simd(w: u32) -> Option<Lifted> {
         }
         let sign = (u == 0) as u32;
         return next(format!("swrc_vlong(c, {rd}, {rn}, {rm}, {op}, {size}, {}, {sign}, -1);", q as u32));
+    }
+    // SQDMLAL, SQDMLSL, SQDMULL, scalar.
+    if w & 0xFF20_0C00 == 0x5E20_0000
+        && let opc @ (0x9 | 0xB | 0xD) = f(w, 12, 4)
+        && let size @ (1 | 2) = f(w, 22, 2)
+    {
+        let op = sqdml_op((opc - 9) >> 1, true)?;
+        return next(format!("swrc_vsqdml(c, {rd}, {rn}, {rm}, {op}, {size}, 0, -1, 1);"));
     }
     // Copy group (DUP/INS/UMOV/SMOV).
     if w & 0x9FE0_8400 == 0x0E00_0400 {
@@ -1904,6 +1967,32 @@ mod tests {
     }
 
     #[test]
+    fn reciprocal_step_forms() {
+        let forms = [
+            (0x5E22_FC20, "swrc_set_s(c, 0, swrc_frecps_s(c->q[1].f[0], c->q[2].f[0]));"),
+            (0x5E62_FC20, "swrc_set_d(c, 0, swrc_frecps_d(c->q[1].df[0], c->q[2].df[0]));"),
+            (0x5EA2_FC20, "swrc_set_s(c, 0, swrc_frsqrts_s(c->q[1].f[0], c->q[2].f[0]));"),
+            (0x5EE4_FE10, "swrc_set_d(c, 16, swrc_frsqrts_d(c->q[16].df[0], c->q[4].df[0]));"),
+            (0x0E22_FC20, "swrc_vfp3(c, 0, 1, 2, 12, 0, 0);"),
+            (0x4E22_FC20, "swrc_vfp3(c, 0, 1, 2, 12, 0, 1);"),
+            (0x4E62_FC20, "swrc_vfp3(c, 0, 1, 2, 12, 1, 1);"),
+            (0x0EA2_FC20, "swrc_vfp3(c, 0, 1, 2, 13, 0, 0);"),
+            (0x4EA2_FC20, "swrc_vfp3(c, 0, 1, 2, 13, 0, 1);"),
+            (0x4EE2_FC20, "swrc_vfp3(c, 0, 1, 2, 13, 1, 1);"),
+        ];
+        for (word, code) in forms {
+            let lifted = lift(word, 0);
+            assert_eq!(lifted.code, code, "word {word:#010x}");
+            assert!(lifted.unimpl.is_none(), "word {word:#010x}");
+        }
+
+        // FP16 scalar (H) and vector (4H/8H) encodings remain unsupported.
+        for word in [0x5E42_3C20, 0x0E42_3C20, 0x4E42_3C20, 0x5EC2_3C20, 0x0EC2_3C20, 0x4EC2_3C20] {
+            assert!(lift(word, 0).unimpl.is_some(), "word {word:#010x}");
+        }
+    }
+
+    #[test]
     fn extension_forms_are_lifted() {
         // CRC32, single-structure LDn/STn, crypto and the misc SIMD forms
         // (encodings from the devkitA64 assembler).
@@ -2031,6 +2120,11 @@ mod tests {
             (0x6E21_9820, "frintx v0.4s, v1.4s"),
             (0x6EA1_9820, "frinti v0.4s, v1.4s"),
             (0x6E30_C821, "fmaxnmv s1, v1.4s"),
+            (0x7E30_F800, "fmaxp s0, v0.2s"),
+            (0x7EB0_F801, "fminp s1, v0.2s"),
+            (0x7E70_C820, "fmaxnmp d0, v1.2d"),
+            (0x5F71_2421, "srshr d1, d1, #15"),
+            (0x7F40_2420, "urshr d0, d1, #64"),
             (0x6EB0_C820, "fminnmv s0, v1.4s"),
             (0x6E30_F820, "fmaxv s0, v1.4s"),
             (0x6EB0_F820, "fminv s0, v1.4s"),

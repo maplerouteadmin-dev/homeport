@@ -23,6 +23,8 @@ pub struct Function {
     /// back to one of them while the function's frame is live, from deeper
     /// down a different call (see `setjmp_resumes`).
     pub resume: BTreeSet<u64>,
+    /// One of V8's embedded builtins (or a part of one): config `v8`.
+    pub v8: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -90,6 +92,7 @@ pub fn analyze(img: &Image, cfg: &Config) -> Program {
 
 /// [`analyze`] reporting (functions found, found + still queued) as it goes.
 pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Program {
+    jumptable::follow_paths(cfg.follow_paths);
     // Strong function starts bound functions: entry, symbols, config, BL targets.
     let mut strong: BTreeSet<u64> = BTreeSet::new();
     strong.insert(img.entry);
@@ -99,6 +102,8 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
     strong.extend(cfg.skip.iter().copied());
     strong.extend(hle_addresses(img, cfg).into_iter().map(|(a, _)| a));
     strong.extend(hle_try_addresses(img, cfg).into_iter().map(|(a, _)| a));
+    let v8 = v8_builtins(img, cfg);
+    strong.extend(v8.iter().map(|b| b.0));
     for m in &img.modules {
         let mut a = m.text.0;
         while a + 4 <= m.text.1 {
@@ -162,7 +167,7 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
     // Code addresses built in registers (adrp + add, or adr), e.g. a resolver
     // or callback stored at run time: kept when they look like functions.
     if cfg.pointer_scan.unwrap_or(true) {
-        for t in computed_code_addresses(img) {
+        for t in computed_code_addresses(img, cfg.inline_switch_bases) {
             if !seeds.contains(&t) && plausible_function_with(img, t, !in_late(&t)) {
                 seeds.insert(t);
             }
@@ -176,7 +181,14 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
     } else {
         img.landing_pads.iter().copied().collect()
     };
-    let inline = |a: u64| !strong.contains(&a) && !pads.contains(&a) && cfg.inline.iter().any(|[lo, hi]| (*lo..*hi).contains(&a));
+    // V8's builtins are entered at their starts and at their exception
+    // handlers (found below); the addresses they form of their own insides
+    // are return addresses.
+    let inline = |a: u64| {
+        !strong.contains(&a)
+            && !pads.contains(&a)
+            && (cfg.inline.iter().any(|[lo, hi]| (*lo..*hi).contains(&a)) || cfg.v8.as_ref().is_some_and(|v| v.contains(a)))
+    };
     seeds.retain(|a| !inline(*a));
     let tables: BTreeMap<u64, Vec<u64>> = cfg.jump_tables.iter().map(|t| (t.branch, t.targets.clone())).collect();
     let mut skip: BTreeSet<u64> = cfg.skip.iter().copied().collect();
@@ -191,20 +203,32 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
     // own sees the `br` but not where its base register was set. Functions
     // with such a `br` are lifted again with the table known (a few rounds:
     // a re-lift can reach more code and more tables).
-    for round in 0..4 {
+    // Where a block split off in block mode came from: a switch in it finds
+    // what was set up before the split there.
+    let mut origin: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut v8_left = v8;
+    let mut relifts = 0;
+    for round in 0.. {
         while let Some(start) = queue.pop() {
             if prog.functions.contains_key(&start) || !img.in_text(start) {
                 continue;
             }
             let block = stops.contains(&start);
-            let (func, new_funcs, new_blocks) = walk(img, &strong, &stops, &tables, start, skip.contains(&start), block, cfg.end_at_starts);
+            let from = origin.get(&start).copied().unwrap_or(start);
+            let (func, new_funcs, new_blocks) = walk(img, &strong, &stops, &tables, start, from, skip.contains(&start), block, cfg);
             for t in new_blocks {
+                // (A block split off from a much earlier one is another
+                // function's, or too far for its registers to matter.)
+                origin.entry(t).or_insert(if t - from < 0x4000 { from } else { start });
                 if img.in_text(t) && !prog.functions.contains_key(&t) {
                     stops.insert(t);
                 }
             }
             for t in new_funcs {
-                if img.in_text(t) && !inline(t) && queued.insert(t) {
+                // A block of a V8 builtin before the handler that jumps back
+                // to it: a function too (`walk` made it a tail call).
+                let block = || func.insns.values().any(|l| matches!(&l.flow, Flow::Branch(b) | Flow::CondBranch { target: b, .. } if *b == t));
+                if img.in_text(t) && (!inline(t) || block()) && queued.insert(t) {
                     queue.push(t);
                 }
             }
@@ -213,6 +237,20 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
                 let found = prog.functions.len() as u64;
                 progress("analyze", found, found + queue.len() as u64);
             }
+        }
+        // The code of a V8 builtin nothing branches to: its exception
+        // handlers, entered by a throw.
+        v8_left.retain(|&(lo, hi)| match v8_unreached(img, &prog, lo, hi) {
+            Some(a) => {
+                if queued.insert(a) {
+                    queue.push(a);
+                }
+                true
+            }
+            None => false,
+        });
+        if !queue.is_empty() {
+            continue;
         }
         let before = tables.len();
         for f in prog.functions.values() {
@@ -230,9 +268,10 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
             })
             .map(|f| f.start)
             .collect();
-        if stale.is_empty() || (round > 0 && tables.len() == before) {
+        if stale.is_empty() || relifts > 2 || (round > 0 && tables.len() == before) {
             break;
         }
+        relifts += 1;
         for start in stale {
             prog.functions.remove(&start);
             queue.push(start);
@@ -240,6 +279,11 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
     }
     progress("analyze", prog.functions.len() as u64, prog.functions.len() as u64);
     setjmp_resumes(img, &mut prog);
+    if let Some(v) = &cfg.v8 {
+        for (_, f) in prog.functions.range_mut(v.code..v.code + v.code_size) {
+            f.v8 = true;
+        }
+    }
     for (a, _) in hle_try_addresses(img, cfg) {
         if let Some(f) = prog.functions.get_mut(&a) {
             f.hle_try = true;
@@ -260,9 +304,33 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
     prog
 }
 
+/// V8's embedded builtins as [start, end) (config `v8`).
+fn v8_builtins(img: &Image, cfg: &Config) -> Vec<(u64, u64)> {
+    let Some(v) = &cfg.v8 else { return Vec::new() };
+    (0..v.builtins)
+        .filter_map(|i| {
+            let at = v.code + img.read_u32(v.table + 16 * i)? as u64;
+            let len = img.read_u32(v.table + 16 * i + 4)? as u64;
+            (len >= 4 && at % 4 == 0 && v.contains(at) && img.in_text(at)).then_some((at, at + len))
+        })
+        .collect()
+}
+
+/// The first instruction in [lo, hi) that no function starting there holds
+/// (padding and traps apart).
+fn v8_unreached(img: &Image, prog: &Program, lo: u64, hi: u64) -> Option<u64> {
+    let held: Vec<&Function> = prog.functions.range(lo..hi).map(|(_, f)| f).collect();
+    (lo..hi).step_by(4).find(|a| {
+        let filler = img.read_u32(*a).is_none_or(|w| w == 0xD503_201F || w & 0xFFE0_001F == 0xD420_0000);
+        !filler && !held.iter().any(|f| f.insns.contains_key(a))
+    })
+}
+
 /// Lifts the function at `start`: its instructions, in-function labels and
 /// jump tables (`tables` first, then detection), and the functions it calls
 /// or tail-calls (returned).
+/// `origin`: where the code `start` was split off from begins (block mode),
+/// or `start`; a switch's table and bound are looked for from there.
 /// `stops`: addresses no function runs on into (late modules' landing pads):
 /// code falling through into one tail-calls it.
 fn walk(
@@ -271,9 +339,10 @@ fn walk(
     stops: &BTreeSet<u64>,
     tables: &BTreeMap<u64, Vec<u64>>,
     start: u64,
+    origin: u64,
     skipped: bool,
     block: bool,
-    end_at_starts: bool,
+    cfg: &Config,
 ) -> (Function, Vec<u64>, Vec<u64>) {
     let mut func = Function {
         start,
@@ -284,7 +353,9 @@ fn walk(
         skipped,
         hle_try: false,
         resume: BTreeSet::new(),
+        v8: false,
     };
+    let (end_at_starts, inline_switch_bases, compact) = (cfg.end_at_starts, cfg.inline_switch_bases, cfg.compact_switches);
     let mut new_funcs = Vec::new();
     // Block mode (late landing pads and the code they reach): a forward
     // branch starts a function of its own, also in block mode, so the many
@@ -340,7 +411,13 @@ fn walk(
                 todo.push(a + 4);
             }
             Flow::IndirectJump(_) => {
-                let found = tables.get(&a).cloned().or_else(|| jumptable::detect(img, start, a));
+                let found = tables.get(&a).cloned().or_else(|| {
+                    if compact {
+                        jumptable::detect_compact(img, origin, a)
+                    } else {
+                        jumptable::detect(img, origin, a)
+                    }
+                });
                 if let Some(ts) = found {
                     for t in &ts {
                         func.labels.insert(*t);
@@ -360,7 +437,7 @@ fn walk(
     }
     // Code addresses materialised in code (adr, adrp+add) are callbacks:
     // bsearch/qsort comparators, thread entries, vtable-less dispatch.
-    new_funcs.extend(code_pointers(img, &func));
+    new_funcs.extend(code_pointers(img, &func, inline_switch_bases));
     (func, new_funcs, new_blocks)
 }
 
@@ -398,6 +475,31 @@ fn setjmp_resumes(img: &Image, prog: &mut Program) {
     }
 }
 
+/// Whether the `adr` at `a` sets up a switch: within a few instructions, and
+/// before any other branch, an offset is added to it and jumped to. (A
+/// callback's address can come before a jump through another register: a tail
+/// call through a vtable.)
+fn switch_base(img: &Image, a: u64) -> bool {
+    let Some(base) = img.read_u32(a).map(|w| w & 31) else { return false };
+    let mut sum = None;
+    for k in 1..=8u64 {
+        let Some(w) = img.read_u32(a + 4 * k) else { return false };
+        if w & 0xFFFF_FC1F == 0xD61F_0000 {
+            return sum == Some((w >> 5) & 31);
+        }
+        // add xD, xN, xM (shifted or extended)
+        if w & 0xFF00_0000 == 0x8B00_0000 && ((w >> 5) & 31 == base || (w >> 16) & 31 == base) {
+            sum = Some(w & 31);
+            continue;
+        }
+        // b, bl, b.cond, cbz/cbnz, tbz/tbnz, blr, ret.
+        if w & 0x7C00_0000 == 0x1400_0000 || w & 0xFF00_0000 == 0x5400_0000 || w & 0x7C00_0000 == 0x3400_0000 || w & 0xFE00_0000 == 0xD600_0000 {
+            return false;
+        }
+    }
+    false
+}
+
 /// The GOT slot a PLT stub at `a` jumps through, if it is one.
 fn plt_slot(img: &Image, a: u64) -> Option<u64> {
     let (w0, w1, w3) = (img.read_u32(a)?, img.read_u32(a + 4)?, img.read_u32(a + 12)?);
@@ -413,7 +515,7 @@ fn plt_slot(img: &Image, a: u64) -> Option<u64> {
 
 /// Text addresses formed by `adr` or `adrp`+`add` inside `f` that point
 /// outside `f` itself.
-fn code_pointers(img: &Image, f: &Function) -> Vec<u64> {
+fn code_pointers(img: &Image, f: &Function, inline_switch_bases: bool) -> Vec<u64> {
     let mut pages: [Option<u64>; 32] = [None; 32];
     let mut out = Vec::new();
     // adr/adrp also point at data that lives in .text, so only accept targets
@@ -435,7 +537,9 @@ fn code_pointers(img: &Image, f: &Function) -> Vec<u64> {
             continue;
         }
         if w & 0x9F00_0000 == 0x1000_0000 {
-            consider(pc.wrapping_add(imm21() as u64), &mut out);
+            if !(inline_switch_bases && switch_base(img, pc)) {
+                consider(pc.wrapping_add(imm21() as u64), &mut out);
+            }
             pages[rd] = None;
             continue;
         }
@@ -461,7 +565,7 @@ fn code_pointers(img: &Image, f: &Function) -> Vec<u64> {
 /// Addresses in text formed by `adr xD, label`, by `adrp xD, page` followed
 /// (within four instructions) by `add xD', xD, #off`, or by rtld's
 /// `bl`-over-a-word sequence.
-fn computed_code_addresses(img: &Image) -> BTreeSet<u64> {
+fn computed_code_addresses(img: &Image, inline_switch_bases: bool) -> BTreeSet<u64> {
     let mut out = BTreeSet::new();
     // The signed 21-bit immediate of adr/adrp.
     let imm21 = |w: u32| -> u64 {
@@ -475,7 +579,7 @@ fn computed_code_addresses(img: &Image) -> BTreeSet<u64> {
             if w & 0x9F00_0000 == 0x1000_0000 {
                 // adr
                 let t = a.wrapping_add(imm21(w));
-                if t.is_multiple_of(4) && img.in_text(t) {
+                if t.is_multiple_of(4) && img.in_text(t) && !(inline_switch_bases && switch_base(img, a)) {
                     out.insert(t);
                 }
             } else if w == 0x9400_0002
@@ -604,6 +708,51 @@ mod setjmp_tests {
             raw: mem.clone(),
             mem,
         }
+    }
+
+    #[test]
+    fn v8_builtins_tail_call_and_catch() {
+        // Two builtins: `bl second; brk; mov x0, x0 (a handler only a throw
+        // reaches); b second` and `mov x17, x2; br x17`; then their table.
+        let words = [
+            0x9400_0004u32,
+            0xd420_0000,
+            0xaa00_03e0,
+            0x1400_0001,
+            0xaa02_03f1,
+            0xd61f_0220,
+            0x0,
+            0x10,
+            0,
+            0,
+            0x10,
+            0x8,
+            0,
+            0,
+        ];
+        let mut img = image_at(0x1000, &words);
+        img.text.1 = 0x1018;
+        img.modules[0].text.1 = 0x1018;
+        let cfg = Config::parse("pointer_scan = false\n[v8]\ncode = 0x1000\ncode_size = 0x18\ntable = 0x1018\nbuiltins = 2\n").unwrap();
+        let prog = analyze(&img, &cfg);
+        assert_eq!(prog.functions.keys().copied().collect::<Vec<_>>(), [0x1000, 0x1008, 0x1010]);
+        assert!(prog.functions.values().all(|f| f.v8));
+        let files = crate::emit::generate(&prog, &img, 20_000);
+        let c = files.iter().find(|f| f.path.starts_with("swrc_funcs_")).unwrap();
+        let c = String::from_utf8(c.contents.clone()).unwrap();
+        assert!(c.contains("swrc_f_1010(c, m); SWRC_V8_AFTER_CALL(0x1004ull);"), "{c}");
+        assert!(c.contains("SWRC_V8_TAIL(swrc_f_1010);"), "{c}");
+        assert!(c.contains("SWRC_V8_JUMP(t);"), "{c}");
+    }
+
+    #[test]
+    fn tells_a_switch_base_from_a_callback() {
+        // adr x9, 1f; ldrb w10, [x8, x1]; add x9, x9, x10, lsl #2; br x9
+        let img = image_at(0x1000, &[0x1000_0089, 0x3861_690a, 0x8b0a_0929, 0xd61f_0120, 0xd65f_03c0]);
+        assert!(switch_base(&img, 0x1000));
+        // Civilization VII: adr x4, callback; mov w3, #132; ldr x7, [x8, #72]; br x7
+        let img = image_at(0x1000, &[0x1000_0084, 0x5280_1083, 0xf940_2507, 0xd61f_00e0, 0xd65f_03c0]);
+        assert!(!switch_base(&img, 0x1000));
     }
 
     #[test]

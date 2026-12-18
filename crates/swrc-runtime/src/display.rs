@@ -338,10 +338,17 @@ fn apply_icon(_win: &minifb::Window) {}
 #[cfg(windows)]
 fn bring_to_front(win: &minifb::Window) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_MENU};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
     use windows_sys::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, SetForegroundWindow};
     let hwnd = win.get_window_handle() as windows_sys::Win32::Foundation::HWND;
     unsafe {
+        // In front is not enough: controllers (Windows.Gaming.Input) only
+        // reach a window that is also active with the keyboard focus, which
+        // a window put in front by another program may not get until it is
+        // clicked or the mouse moves over it.
         if GetForegroundWindow() == hwnd {
+            SetActiveWindow(hwnd);
+            SetFocus(hwnd);
             return;
         }
         let key = |flags| INPUT {
@@ -352,6 +359,8 @@ fn bring_to_front(win: &minifb::Window) {
         SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
         SetForegroundWindow(hwnd);
         BringWindowToTop(hwnd);
+        SetActiveWindow(hwnd);
+        SetFocus(hwnd);
     }
 }
 
@@ -485,6 +494,9 @@ fn quit(sys: &Arc<crate::services::System>) {
     let sys = sys.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(5));
+        // Not in the middle of a save (the console too gives a game that
+        // holds its exit back 15 seconds).
+        crate::saveinfo::finish(Duration::from_secs(10));
         if let (Some(path), Some(f)) = (EXIT_SHOT.lock().unwrap().clone(), sys.display.last_frame()) {
             let _ = f.write_bmp(&path);
         }

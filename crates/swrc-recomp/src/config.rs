@@ -53,9 +53,23 @@ pub struct Config {
     /// is lifted as part of this one, and the one after it: 100 small
     /// functions in a row, each ending so, became 75 MB of C.
     pub end_at_starts: bool,
+    /// The base address of a compact switch (`adr xB, base; ldrb ...; add xT,
+    /// xB, ...; br xT`) doesn't start a function: each was a copy of the
+    /// rest of the function around it.
+    pub inline_switch_bases: bool,
+    /// Look twice at compact switches whose table doesn't lead to the code
+    /// right after them (jumptable::detect_compact).
+    pub compact_switches: bool,
+    /// A switch's table address is followed along the branches that lead to
+    /// it, instead of only up the listing, where a set-up of the same
+    /// register for another path may come first. Off: as games were built
+    /// before it.
+    pub follow_paths: bool,
     /// Functions (by start address) clang compiles for size: long vector
     /// maths it doesn't get through at full optimisation.
     pub small: Vec<u64>,
+    /// A V8 JavaScript engine linked into the program (see [`V8`]).
+    pub v8: Option<V8>,
     /// Approximate number of instructions per generated .c file.
     pub file_insn_budget: Option<usize>,
     /// Where the generated C goes, when it is written as it is generated
@@ -69,6 +83,33 @@ pub struct Config {
 pub struct JumpTable {
     pub branch: u64,
     pub targets: Vec<u64>,
+}
+
+/// V8's embedded builtins: machine code made by V8's own compiler when the
+/// engine was built (the bytecode handlers of its interpreter, the entry and
+/// exit stubs, most of the JavaScript library), in .text with a table of
+/// offsets in .rodata. Consoles run V8 without its JIT, so this is all the
+/// code there is. It needs three things ordinary code doesn't:
+/// - starts from the table (no symbols, reached through computed addresses);
+/// - real tail calls: each bytecode handler jumps to the next one, for as
+///   long as the script runs;
+/// - a throw: CEntry sets the stack pointer of the frame that catches and
+///   jumps to its handler, dropping every frame between.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V8 {
+    /// The code (what `v8::internal::DefaultEmbeddedBlobCode` returns).
+    pub code: u64,
+    pub code_size: u64,
+    /// The table: {u32 code offset, u32 code length, ...} every 16 bytes.
+    pub table: u64,
+    pub builtins: u64,
+}
+
+impl V8 {
+    pub fn contains(&self, a: u64) -> bool {
+        (self.code..self.code + self.code_size).contains(&a)
+    }
 }
 
 impl Config {

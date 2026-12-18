@@ -30,3 +30,8 @@ shader_cache/
 
 # Local screenshots and captures (game imagery is never committed)
 /screenshots/
+
+# tools/regress: this machine's folders (and, by habit, its work folder)
+/tools/regress/local.toml
+/tools/regress/work/
+__pycache__/

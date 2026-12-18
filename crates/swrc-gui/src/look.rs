@@ -419,6 +419,33 @@ pub fn clock() -> (u32, u32) {
 mod tests {
     use super::*;
 
+    fn relative_luminance(c: Color32) -> f32 {
+        let channel = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let (light, dark) = (relative_luminance(a), relative_luminance(b));
+        (light.max(dark) + 0.05) / (light.min(dark) + 0.05)
+    }
+
+    #[test]
+    fn button_text_meets_wcag_contrast() {
+        let v = visuals();
+        for (name, widget) in [
+            ("inactive", &v.widgets.inactive),
+            ("hovered", &v.widgets.hovered),
+            ("active", &v.widgets.active),
+            ("open", &v.widgets.open),
+        ] {
+            let ratio = contrast(widget.fg_stroke.color, widget.bg_fill);
+            assert!(ratio >= 4.5, "{name} button contrast is {ratio:.2}:1");
+        }
+    }
+
     #[test]
     fn springs_settle() {
         let mut s = Spring::still(0.0);

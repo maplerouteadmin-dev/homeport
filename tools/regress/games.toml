@@ -1,0 +1,128 @@
+# The games the regression check plays. No machine paths here: `folder` is
+# looked up in local.toml's games_root, `save` in its saves_root.
+#
+# press        SWRC_PRESS script (docs/debugging.md), by presented frame
+# frames       where the run ends
+# checkpoints  frames compared; pictures from `span` frames either side are
+#              kept (every `every`th). Pick moments where the game waits for
+#              the player, not cuts, fades or text being typed. Many games
+#              walk by time, not by frame: on a busy PC a timed walk ends
+#              elsewhere, so let it end against something.
+# spread       for a checkpoint where something drifts slowly (clouds), take
+#              known good pictures from this many frames either side instead
+# clock        what the game's clock reads at the start (default noon)
+# env          extra switches for this game
+
+# What each adds (crates/swrc-runtime/src/quirks.rs):
+#   shield   style events kept quiet, handheld controls while docked, exact
+#            depth EQUAL (grass), DLC, an older SDK (NVN 53)
+#   acnh     its memory budget patch, the serialized font library, the clock,
+#            a colour table drawn once, two CPU-heavy loads
+#   violet   the big alias region and memory limit, GPU skinning by transform
+#            feedback, layered targets, stencil views, reversed depth,
+#            storage images and atomics
+#   odyssey  emulated cores, draws that wait for pipelines, samplers read when
+#            bound, occlusion tests, the fog read-back, trimmed shader keys
+#   kirby    draws that read their own target, storage images on demand,
+#            missing vertex inputs, one npad style per controller
+# Left to the rotation: format aliases, linear read-back and small command
+# blocks (golf, tennis), the whole window texture (world3d), compute skinning
+# into imported pools (smash, awakening: only differs on AMD under Linux).
+core = ["shield", "acnh", "violet", "odyssey", "kirby"]
+rotate_by = 3
+
+[game.shield]
+folder = "Pokemon Shield"
+save = "shield"
+press = "A:780-1800/90;UP:2000-2400/1;X:2700-2702/1"
+frames = 3000
+checkpoints = [680, 1900, 2550, 2900]
+
+[game.acnh]
+folder = "Animal Crossing New Horizons"
+save = "acnh"
+# She walks by time, not by frame: on until the sea stops her.
+press = "A:900-3000/60;DOWN:3300-4000/1;X:4260-4262/1"
+frames = 4560
+checkpoints = [1650, 2900, 4160, 4480]
+
+[game.violet]
+folder = "Pokemon Violet"
+save = "violet"
+press = "A:600-1500/60;SUP:2400-2700/1;X:3500-3502/1"
+frames = 4100
+checkpoints = [480, 2000, 3200, 3820]
+spread = { 2000 = 300, 3200 = 260, 3820 = 260 }  # clouds' shadows drift over it
+
+[game.odyssey]
+folder = "Super Mario Odyssey"
+save = "odyssey"
+press = "A:600-2400/60;UP:3000-3600/1"
+frames = 4500
+checkpoints = [400, 2850, 4000, 4400]
+
+[game.kirby]
+folder = "Kirby and the Forgotten Land"
+save = "kirby"
+press = "A:400-2000/90;PLUS:2700-2702/1"
+frames = 3200
+checkpoints = [300, 2400, 3100]
+spread = { 3100 = 100 }
+
+[game.echoes]
+folder = "The Legend of Zelda Echoes of Wisdom"
+save = "echoes"
+press = "A:700-702/1;A:800-802/1;A:900-902/1;A:1000-1002/1;A:1100-1102/1;SUP:1180-1184/1;A:1200-1204/1;UP:1800-2300/1;RIGHT:2300-2600/1;UP:2600-3000/1;PLUS:3500-3503/1"
+frames = 4000
+checkpoints = [500, 1720, 2200, 3300, 3900]
+
+[game.world3d]
+folder = "Super Mario 3D World"
+save = "world3d"
+press = "A:300-900/60;L:1000-1200/30;R:1000-1200/30;A:1300-1700/60;A:2300-3600/60;RIGHT:3300-3700/1"
+frames = 4400
+checkpoints = [200, 2400, 4300]
+spread = { 2400 = 200 }  # the buildings on the map sway
+
+[game.tennis]
+folder = "Mario Tennis Aces"
+save = "tennis"
+press = "L:400-410/1;R:400-410/1;A:800-810/1;A:1300-1310/1;A:1400-4200/90"
+frames = 4200
+checkpoints = [300, 1150, 3600, 4100]
+
+[game.golf]
+folder = "Mario Golf Super Rush"
+press = "PLUS:700-703/1;PLUS:800-803/1;L:1100-1115/1;R:1100-1115/1;A:1300-4300/125"
+frames = 5000
+checkpoints = [1000, 4700, 4900]
+
+[game.smash]
+folder = "Super Smash Bros. Ultimate"
+save = "smash"
+press = "A:600-1020/60;SRIGHT:1120-1130/1;SDOWN:1120-1130/1;A:1200-1202/1;SUP:1600-1625/1;A:1700-1702/1;PLUS:1900-1903/1;PLUS:2700-2703/1"
+frames = 3100
+# Fighters are random, so the paused battle differs: approve several runs.
+checkpoints = [1500, 2900]
+
+[game.sword]
+folder = "Pokemon Sword"
+save = "sword"
+press = "A:780-1800/90;UP:2000-2400/1;X:2700-2702/1"
+frames = 3000
+checkpoints = [680, 1900, 2550, 2900]
+
+[game.scarlet]
+folder = "Pokemon Scarlet"
+save = "scarlet"
+press = "A:600-1500/60;SUP:2400-2700/1;X:3500-3502/1"
+frames = 4100
+checkpoints = [480, 2000, 3200, 3820]
+spread = { 2000 = 300, 3200 = 260, 3820 = 260 }  # clouds' shadows drift over it
+
+[game.awakening]
+folder = "The Legend of Zelda Links Awakening"
+save = "awakening"
+press = "PLUS:500-503/1;L:900-910/1;R:900-910/1;A:1000-2200/60;SUP:2800-2900/1;PLUS:3600-3603/1"
+frames = 4000
+checkpoints = [780, 2500, 3900]

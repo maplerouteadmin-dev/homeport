@@ -1,0 +1,437 @@
+//! Plain-language child-process errors and the small clipboard report.
+
+pub const DISCORD_ERROR_CHANNEL_URL: &str = "https://discord.com/channels/1583139524119109725/1583363663354658856";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Explanation {
+    pub what: &'static str,
+    pub reason: &'static str,
+    pub suggestions: &'static [&'static str],
+}
+
+const DISK: Explanation = Explanation {
+    what: "Homeport ran out of room while making the game.",
+    reason: "The drive holding the game's working folder is probably full.",
+    suggestions: &["Free some space on that drive.", "Then press Prepare game again."],
+};
+const MEMORY: Explanation = Explanation {
+    what: "Homeport ran out of memory and had to stop.",
+    reason: "Preparing or playing this game needed more memory than was available.",
+    suggestions: &["Close other large apps and try again.", "Restart the computer if memory is still low."],
+};
+const KEYS: Explanation = Explanation {
+    what: "Homeport could not open the game with the selected keys.",
+    reason: "The keys file may be missing, old, or from a different console setup.",
+    suggestions: &["Choose your prod.keys file again.", "If needed, dump fresh keys from your own console, then press Prepare game again."],
+};
+const DUMP: Explanation = Explanation {
+    what: "This game dump does not match what Homeport expected.",
+    reason: "It may be incomplete, an update instead of the base game, or a game version Homeport does not support yet.",
+    suggestions: &["Check that the base game dump and its updates belong together.", "Use the supported game version, then press Prepare game again."],
+};
+const COMPILER_MISSING: Explanation = Explanation {
+    what: "Homeport could not find the tools it needs to build the game.",
+    reason: "The compiler setup may not have finished or may have been removed.",
+    suggestions: &["Press Prepare game again and allow the compiler setup to finish.", "Update Homeport if setup keeps stopping."],
+};
+const COMPILER_FAILED: Explanation = Explanation {
+    what: "Homeport could not finish building the game.",
+    reason: "The compiler stopped before the game program was ready.",
+    suggestions: &["Press Prepare game again.", "Check that the drive has plenty of free space.", "Update Homeport if it fails again."],
+};
+const PREPARE_AGAIN: Explanation = Explanation {
+    what: "The game reached a part Homeport had not prepared yet.",
+    reason: "Homeport learned about that part while the game was running.",
+    suggestions: &["Press Prepare game again, then retry the same place."],
+};
+const GAME_CRASH: Explanation = Explanation {
+    what: "The game stopped unexpectedly.",
+    reason: "The game or Homeport hit a problem while it was running.",
+    suggestions: &["Press Prepare game again.", "Update Homeport, then try once more."],
+};
+const UNKNOWN: Explanation = Explanation {
+    what: "Homeport could not finish this step.",
+    reason: "Something unexpected stopped it.",
+    suggestions: &["Try the step again.", "Update Homeport if it happens again."],
+};
+
+/// Turns exit information and familiar log messages into a short explanation.
+pub fn classify(step: &str, exit_code: Option<i32>, log: &str) -> Explanation {
+    let text = log.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    let code = exit_code.map(|c| c as u32);
+
+    if has(&["no space left", "disk full", "not enough space", "out of disk space"]) || code == Some(112) {
+        DISK
+    } else if has(&["out of memory", "cannot allocate memory", "memory allocation", "not enough memory", "bad_alloc"])
+        || matches!(code, Some(137 | 0xC000_0017))
+    {
+        MEMORY
+    } else if has(&[
+        "prod.keys",
+        "missing key",
+        "key not found",
+        "failed to decrypt",
+        "title key",
+        "key area key",
+    ]) {
+        KEYS
+    } else if has(&[
+        "unsupported game version",
+        "unsupported version",
+        "select your own dumped game",
+        "not a game dump",
+        "dump does not match",
+        "doesn't match the game",
+        "invalid nca",
+        "bad nca",
+        "title id mismatch",
+    ]) {
+        DUMP
+    } else if has(&[
+        "compiler not found",
+        "could not find a compiler",
+        "no c compiler",
+        "cl.exe was not found",
+        "clang: command not found",
+        "cmake: command not found",
+    ]) || step.eq_ignore_ascii_case("C compiler")
+    {
+        COMPILER_MISSING
+    } else if step.eq_ignore_ascii_case("Build") || has(&["compiler failed", "linker command failed", "link.exe", "lld-link"]) {
+        COMPILER_FAILED
+    } else if has(&["no recompiled function", "unrecompiled function"]) {
+        PREPARE_AGAIN
+    } else if step.eq_ignore_ascii_case("Play") || has(&["host crash", "segmentation fault", "panicked at"]) {
+        GAME_CRASH
+    } else {
+        UNKNOWN
+    }
+}
+
+pub fn game_log_failed(log: &str) -> bool {
+    let log = log.to_ascii_lowercase();
+    ["host crash", "host stack overflow", "panicked at", "program stopped:", "no recompiled function", "segmentation fault"]
+        .iter()
+        .any(|sign| log.contains(sign))
+}
+
+pub fn text(explanation: Explanation) -> String {
+    let tries = explanation
+        .suggestions
+        .iter()
+        .enumerate()
+        .map(|(i, suggestion)| format!("{}. {suggestion}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{}\n\nMost likely: {}\n\nTry this:\n{tries}", explanation.what, explanation.reason)
+}
+
+pub struct Details<'a> {
+    pub title_id: Option<&'a str>,
+    pub game_version: Option<&'a str>,
+    pub os: &'a str,
+    pub gpu: Option<&'a str>,
+    pub log: &'a str,
+}
+
+/// Makes the clipboard text. Details are present only after explicit opt-in.
+pub fn report(version: &str, step: &str, explanation: Explanation, details: Option<Details<'_>>) -> String {
+    let mut out = format!(
+        "Homeport error\nHomeport version: {version}\nStep: {step}\n\nWhat happened: {}\nMost likely: {}\n",
+        explanation.what, explanation.reason
+    );
+    if let Some(details) = details {
+        out.push_str("\nDetails included by the user:\n");
+        if let Some(id) = details.title_id {
+            out.push_str(&format!("Game title id: {id}\n"));
+        }
+        if let Some(version) = details.game_version {
+            out.push_str(&format!("Game version: {version}\n"));
+        }
+        out.push_str(&format!("OS: {}\n", details.os));
+        if let Some(gpu) = details.gpu {
+            out.push_str(&format!("GPU: {gpu}\n"));
+        }
+        out.push_str("\nLast log lines:\n");
+        out.push_str(details.log);
+        out.push('\n');
+    }
+    scrub(&out)
+}
+
+pub fn last_lines(text: &str, count: usize) -> String {
+    let lines = text.lines().rev().take(count).collect::<Vec<_>>();
+    lines.into_iter().rev().collect::<Vec<_>>().join("\n")
+}
+
+/// Returns a GPU name only when the app's log already named one.
+pub fn gpu_name(log: &str) -> Option<String> {
+    log.lines().find_map(|line| {
+        let lower = line.to_ascii_lowercase();
+        let at = lower.find("rendering with")?;
+        Some(line[at + "rendering with".len()..].trim_matches([' ', ':', '-']).to_owned()).filter(|s| !s.is_empty())
+    })
+}
+
+/// Removes common personal or secret-looking data from clipboard reports.
+pub fn scrub(text: &str) -> String {
+    let mut out = text.to_owned();
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let home = home.to_string_lossy();
+        if home.len() >= 3 {
+            for form in [home.to_string(), home.replace('\\', "/"), home.replace('\\', "\\\\")] {
+                out = replace_ascii_case(&out, &form, "~");
+            }
+        }
+    }
+    if let Some(user) = std::env::var_os("USERNAME").or_else(|| std::env::var_os("USER")) {
+        let user = user.to_string_lossy();
+        if user.len() >= 2 {
+            out = replace_ascii_case(&out, &user, "<user>");
+        }
+    }
+    out = redact_tokens(&out);
+    shorten_paths(&out)
+}
+
+fn replace_ascii_case(text: &str, needle: &str, replacement: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let needle = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    while let Some(relative) = lower[from..].find(&needle) {
+        let at = from + relative;
+        out.push_str(&text[from..at]);
+        out.push_str(replacement);
+        from = at + needle.len();
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+fn redact_tokens(text: &str) -> String {
+    let text = redact_emails(text);
+    let text = redact_ipv4_runs(&text);
+    let text = redact_hex_runs(&text);
+    let mut out = String::with_capacity(text.len());
+    for part in text.split_inclusive(char::is_whitespace) {
+        let end = part.trim_end_matches(char::is_whitespace);
+        let spacing = &part[end.len()..];
+        let (lead, token, tail) = trim_token(end);
+        out.push_str(lead);
+        if is_long_hex(token) || is_email(token) || is_ip(token) {
+            out.push_str("<redacted>");
+        } else {
+            out.push_str(token);
+        }
+        out.push_str(tail);
+        out.push_str(spacing);
+    }
+    out
+}
+
+fn redact_hex_runs(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at].is_ascii_hexdigit() {
+            let start = at;
+            while at < bytes.len() && bytes[at].is_ascii_hexdigit() {
+                at += 1;
+            }
+            if at - start >= 32 {
+                out.push_str(&text[copied..start]);
+                out.push_str("<redacted>");
+                copied = at;
+            }
+        } else {
+            at += 1;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+fn redact_ipv4_runs(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        let boundary = at == 0 || (!bytes[at - 1].is_ascii_digit() && bytes[at - 1] != b'.');
+        if boundary && bytes[at].is_ascii_digit() {
+            let start = at;
+            while at < bytes.len() && (bytes[at].is_ascii_digit() || bytes[at] == b'.') {
+                at += 1;
+            }
+            let address = &text[start..at];
+            if is_ipv4(address) {
+                if at < bytes.len() && bytes[at] == b':' {
+                    let port = at + 1;
+                    let mut end = port;
+                    while end < bytes.len() && bytes[end].is_ascii_digit() {
+                        end += 1;
+                    }
+                    if end > port {
+                        at = end;
+                    }
+                }
+                out.push_str(&text[copied..start]);
+                out.push_str("<redacted>");
+                copied = at;
+            }
+        } else {
+            at += 1;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+fn redact_emails(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"._%+-".contains(&byte);
+    let host = |byte: u8| byte.is_ascii_alphanumeric() || b".-".contains(&byte);
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'@' {
+            at += 1;
+            continue;
+        }
+        let mut start = at;
+        while start > copied && allowed(bytes[start - 1]) {
+            start -= 1;
+        }
+        let mut end = at + 1;
+        while end < bytes.len() && host(bytes[end]) {
+            end += 1;
+        }
+        let candidate = &text[start..end];
+        if is_email(candidate) {
+            out.push_str(&text[copied..start]);
+            out.push_str("<redacted>");
+            copied = end;
+            at = end;
+        } else {
+            at += 1;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+fn trim_token(token: &str) -> (&str, &str, &str) {
+    let start = token.find(|c: char| c.is_ascii_alphanumeric() || "/~".contains(c)).unwrap_or(token.len());
+    let end = token.rfind(|c: char| c.is_ascii_alphanumeric()).map_or(start, |i| i + 1);
+    (&token[..start], &token[start..end], &token[end..])
+}
+
+fn is_long_hex(token: &str) -> bool {
+    let token = token.strip_prefix("0x").unwrap_or(token);
+    token.len() >= 32 && token.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn is_email(token: &str) -> bool {
+    let Some((name, host)) = token.split_once('@') else { return false };
+    !name.is_empty() && host.contains('.') && !host.ends_with('.') && !host.contains('@')
+}
+
+fn is_ipv4(token: &str) -> bool {
+    let address = token.split_once(':').map_or(token, |(address, port)| if port.parse::<u16>().is_ok() { address } else { token });
+    let parts = address.split('.').collect::<Vec<_>>();
+    parts.len() == 4 && parts.iter().all(|part| !part.is_empty() && part.len() <= 3 && part.parse::<u8>().is_ok())
+}
+
+fn is_ip(token: &str) -> bool {
+    is_ipv4(token)
+        || token.parse::<std::net::IpAddr>().is_ok()
+        || token
+            .strip_prefix('[')
+            .and_then(|token| token.split_once(']'))
+            .is_some_and(|(address, tail)| address.parse::<std::net::Ipv6Addr>().is_ok() && (tail.is_empty() || tail.starts_with(':')))
+}
+
+fn shorten_paths(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        let windows = bytes.get(at).is_some_and(u8::is_ascii_alphabetic)
+            && bytes.get(at + 1) == Some(&b':')
+            && bytes.get(at + 2).is_some_and(|c| *c == b'\\' || *c == b'/');
+        let unix = bytes[at] == b'/' && bytes.get(at + 1).is_some_and(|c| *c != b'/');
+        if !windows && !unix {
+            at += 1;
+            continue;
+        }
+        let quote = at.checked_sub(1).and_then(|i| matches!(bytes[i], b'\'' | b'"').then_some(bytes[i]));
+        let mut end = at;
+        while end < bytes.len()
+            && match quote {
+                Some(quote) => bytes[end] != quote && bytes[end] != b'\r' && bytes[end] != b'\n',
+                None => !bytes[end].is_ascii_whitespace() && !b"\"'<>|)]]}".contains(&bytes[end]),
+            }
+        {
+            end += 1;
+        }
+        let candidate = &text[at..end];
+        if let Some(name) = candidate.rsplit(['/', '\\']).next().filter(|name| !name.is_empty()) {
+            out.push_str(&text[copied..at]);
+            out.push_str(name);
+            copied = end;
+        }
+        at = end.max(at + 1);
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_known_failures_and_has_a_friendly_fallback() {
+        assert_eq!(classify("Extract", Some(1), "write failed: No space left on device"), DISK);
+        assert_eq!(classify("Extract", None, "failed to decrypt NCA: missing key"), KEYS);
+        assert_eq!(classify("Build", Some(1), "linker stopped"), COMPILER_FAILED);
+        assert_eq!(classify("Play", Some(1), ""), GAME_CRASH);
+        assert_eq!(classify("Shaders", Some(7), "surprise"), UNKNOWN);
+    }
+
+    #[test]
+    fn scrubs_secrets_contacts_addresses_and_full_paths() {
+        let input = "key aabbccddeeff00112233445566778899 at C:\\work\\private\\build.log /opt/homeport/cache/error.txt 192.168.1.42:7777 2001:db8::1 me@example.com";
+        let got = scrub(input);
+        assert!(!got.contains("aabbccdd"));
+        assert!(!got.contains("192.168"));
+        assert!(!got.contains("2001:db8"));
+        assert!(!got.contains("example.com"));
+        assert!(!got.contains("private"));
+        assert!(!got.contains("/opt/homeport"));
+        assert!(got.contains("build.log"));
+        assert!(got.contains("error.txt"));
+        assert_eq!(got.matches("<redacted>").count(), 4);
+    }
+
+    #[test]
+    fn report_details_are_opt_in_and_log_is_limited_by_the_caller() {
+        let plain = report("1.2.3", "Build", COMPILER_FAILED, None);
+        assert!(!plain.contains("Game title"));
+        assert!(!plain.contains("Last log"));
+        let detailed = report(
+            "1.2.3",
+            "Build",
+            COMPILER_FAILED,
+            Some(Details { title_id: Some("0100123456789000"), game_version: Some("1.0"), os: "Linux", gpu: Some("Example GPU"), log: "last line" }),
+        );
+        assert!(detailed.contains("0100123456789000"));
+        assert!(detailed.contains("last line"));
+    }
+}

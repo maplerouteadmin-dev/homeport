@@ -566,10 +566,29 @@ fn extract(mut loaded: Loaded, out: &Path) -> Result<Metadata> {
         let mut check = u.1.ivfc(ui)?.checker(&mut bktr).context("checking the updated RomFS's hashes")?;
         let mut sub = SubReader::new(bktr, off, size)?;
         println!("Applying the update to the RomFS, all of the game's assets ({})...", megabytes(size));
-        let mut dst = File::create(out.join("romfs.bin"))?;
         let mut report = reporter();
         let mut buf = vec![0u8; 8 << 20];
         let mut done = 0u64;
+        // SWRC_RESUME=1: goes on with the romfs.bin an interrupted run left
+        // (a slow network share, a full disk). What is there is checked
+        // against the hashes like the rest.
+        let image = out.join("romfs.bin");
+        let mut dst = if swrc_runtime::envs::flag("SWRC_RESUME") && image.is_file() {
+            let mut dst = fs::OpenOptions::new().read(true).write(true).open(&image)?;
+            let keep = dst.metadata()?.len().min(size) >> 23 << 23;
+            while done < keep {
+                let n = buf.len().min((keep - done) as usize);
+                dst.read_exact(&mut buf[..n]).context("reading romfs.bin")?;
+                check.update(&buf[..n]);
+                done += n as u64;
+            }
+            dst.set_len(keep)?;
+            sub.seek(SeekFrom::Start(keep))?;
+            println!("Going on from {}.", megabytes(keep));
+            dst
+        } else {
+            File::create(&image)?
+        };
         loop {
             let n = sub.read(&mut buf).context("reading the updated RomFS")?;
             if n == 0 {
@@ -593,15 +612,19 @@ fn extract(mut loaded: Loaded, out: &Path) -> Result<Metadata> {
         expand_romfs(&out.join("romfs.bin"), &u.1.sections[ui])?;
         let mut img = File::open(out.join("romfs.bin"))?;
         let rom = RomFs::parse(&mut img).context("the updated RomFS")?;
-        println!("Unpacking RomFS files into romfs\\ so you can browse them...");
-        let _ = fs::remove_dir_all(out.join("romfs"));
-        let mut report = reporter();
-        let mut done = 0u64;
-        let files = rom.extract(&mut img, &out.join("romfs"), |_, path| {
-            done += fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-            report("romfs-files", done, size);
-        })?;
-        println!("Unpacked {} RomFS files.", thousands(files));
+        // SWRC_NO_BROWSE=1: leave out the browsable copy (a game runs from
+        // the image alone, and the copy is as large again).
+        if !swrc_runtime::envs::flag("SWRC_NO_BROWSE") {
+            println!("Unpacking RomFS files into romfs\\ so you can browse them...");
+            let _ = fs::remove_dir_all(out.join("romfs"));
+            let mut report = reporter();
+            let mut done = 0u64;
+            let files = rom.extract(&mut img, &out.join("romfs"), |_, path| {
+                done += fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                report("romfs-files", done, size);
+            })?;
+            println!("Unpacked {} RomFS files.", thousands(files));
+        }
     } else if let Some(ri) = program.1.sections.iter().position(|s| s.fs_type == 0 && s.hash_type == 3) {
         let (off, size) = program.1.romfs_region(ri)?;
         // The image itself, which `swrc run --romfs` serves to the program.
@@ -632,14 +655,18 @@ fn extract(mut loaded: Loaded, out: &Path) -> Result<Metadata> {
         // be compressed.
         let mut sub = File::open(out.join("romfs.bin"))?;
         let rom = RomFs::parse(&mut sub)?;
-        println!("Unpacking RomFS files into romfs\\ so you can browse them...");
-        let mut report = reporter();
-        let mut done = 0u64;
-        let files = rom.extract(&mut sub, &out.join("romfs"), |_, path| {
-            done += fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-            report("romfs-files", done, size);
-        })?;
-        println!("Unpacked {} RomFS files.", thousands(files));
+        // SWRC_NO_BROWSE=1: leave out the browsable copy (a game runs from
+        // the image alone, and the copy is as large again).
+        if !swrc_runtime::envs::flag("SWRC_NO_BROWSE") {
+            println!("Unpacking RomFS files into romfs\\ so you can browse them...");
+            let mut report = reporter();
+            let mut done = 0u64;
+            let files = rom.extract(&mut sub, &out.join("romfs"), |_, path| {
+                done += fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                report("romfs-files", done, size);
+            })?;
+            println!("Unpacked {} RomFS files.", thousands(files));
+        }
     }
     // The game's name and icon (control.nacp, icon_<language>.dat), for
     // Homeport's Add to Steam. The update's are newer when there is one.
@@ -786,6 +813,33 @@ fn sarc_files(b: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// The shader files in `b`: itself, or those in the archives it is made of.
+/// Breath of the Wild keeps its own in SARCs within SARCs, each of them and
+/// each file in them a Yaz0 stream or not (Pack/Bootup_Graphics.pack >
+/// agl_resource.Nin_NX_NVN.release.ssarc > agl_technique.sharcb).
+fn shader_files(b: &[u8], depth: u32, found: &mut impl FnMut(&[u8])) {
+    // What a Yaz0 stream holds shows in its first four bytes, which it can
+    // only give as they are: nothing else is decompressed.
+    let yaz = b.get(0..4) == Some(b"Yaz0");
+    let kind = if yaz { b.get(17..21) } else { b.get(0..4) };
+    let Some(b"SARC" | b"BAHS" | b"BNSH" | b"FSHA" | b"VFXB") = kind.and_then(|k| k.first_chunk::<4>()) else {
+        return;
+    };
+    let plain = if yaz { yaz0(b) } else { None };
+    let b = match &plain {
+        Some(p) => p,
+        None if yaz => return,
+        None => b,
+    };
+    if kind != Some(b"SARC") {
+        found(b);
+    } else if depth < 4 {
+        for inner in sarc_files(b) {
+            shader_files(inner, depth + 1, found);
+        }
+    }
+}
+
 /// The programs of every BNSH in `b` (a shader file of its own, or held in
 /// another: a .bfsha shader archive, an effect file). A BNSH's offsets are
 /// from its own start, and its size is at +0x1C.
@@ -803,12 +857,13 @@ fn embedded_bnsh_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
 }
 
 /// The NVN programs in a SHAB shader archive ("BAHS", version 9: Super Mario
-/// Odyssey's al*Shader.szs). The file is a region of records and control
+/// Odyssey's al*Shader.szs, Breath of the Wild's .sharcb). The file is a region of records and control
 /// sections (its size is the word at 0x1C), then the code. Each stage of
 /// each program variation has a record:
 ///   +0x00 the record's size, +0x04 the stage (0 vertex, 1 fragment,
 ///   2 geometry, 3 compute), +0x08 0, +0x0C the size less 0x10,
-///   +0x10 the code's offset in the code region, +0x14 0, +0x18 0x7D1,
+///   +0x10 the code's offset in the code region, +0x14 0, +0x18 0x7D1
+///   (0x7D0 in Breath of the Wild's, of an older SDK),
 ///   +0x1C where the control section is, from +0x10 (0x60 when it follows
 ///   the record; negative when the variation shares an earlier one).
 /// The code's length is in the control section (0x704), as in a BNSH.
@@ -826,7 +881,7 @@ fn bahs_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
     };
     let mut seen = std::collections::HashSet::new();
     for r in (0..base.saturating_sub(0x20)).step_by(4) {
-        if u32at(r + 0x18) != Some(0x7d1) || u32at(r + 8) != Some(0) || u32at(r + 0x14) != Some(0) {
+        if !matches!(u32at(r + 0x18), Some(0x7d0 | 0x7d1)) || u32at(r + 8) != Some(0) || u32at(r + 0x14) != Some(0) {
             continue;
         }
         let (Some(size), Some(stage), Some(less), Some(code), Some(rel)) = (u32at(r), u32at(r + 4), u32at(r + 0xc), u32at(r + 0x10), u32at(r + 0x1c)) else {
@@ -867,20 +922,24 @@ fn no_shab() -> bool {
 }
 
 /// `swrc shaders`: every program in the RomFS's .bnsh* files, and in the
-/// shader files inside its .szs archives (Yaz0 over SARC: Super Mario
-/// Odyssey keeps all of its shaders that way), translated into the shader
+/// shader files inside its archives (.szs, Yaz0 over SARC: Super Mario
+/// Odyssey keeps all of its shaders that way; Breath of the Wild's packs,
+/// effects and layouts), and for the latter game in its
+/// executable, translated into the shader
 /// cache (skipping those already there).
 fn shaders(s: &Shaders) -> Result<()> {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>, archives: &mut Vec<PathBuf>) {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, archives: &mut Vec<PathBuf>, nested: &mut Vec<PathBuf>) {
         for e in fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
             let ext = p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
             if p.is_dir() {
-                walk(&p, out, archives);
+                walk(&p, out, archives, nested);
             } else if ext.starts_with("bnsh") {
                 out.push(p);
             } else if ext == "szs" {
                 archives.push(p);
+            } else if matches!(ext.as_str(), "pack" | "sbeventpack" | "sesetlist" | "ssarc" | "sblarc" | "sbfarc" | "sbfsha") {
+                nested.push(p);
             }
         }
     }
@@ -894,8 +953,14 @@ fn shaders(s: &Shaders) -> Result<()> {
     if title == Some(swrc_runtime::quirks::ODYSSEY) {
         swrc_runtime::vk::shader::set_trim_control(true);
     }
-    let (mut files, mut archives) = (Vec::new(), Vec::new());
-    walk(&s.romfs, &mut files, &mut archives);
+    let (mut files, mut archives, mut nested) = (Vec::new(), Vec::new(), Vec::new());
+    walk(&s.romfs, &mut files, &mut archives, &mut nested);
+    // This game's executable has two shader files that no archive has.
+    if title == Some(swrc_runtime::quirks::BREATH_OF_THE_WILD)
+        && let Some(main) = s.romfs.parent().map(|d| d.join("exefs").join("main.elf")).filter(|f| f.is_file())
+    {
+        nested.push(main);
+    }
     let mut programs = Vec::new();
     let mut keys = std::collections::HashSet::new();
     for f in &files {
@@ -925,6 +990,27 @@ fn shaders(s: &Shaders) -> Result<()> {
             files.push(f.clone());
         }
     }
+    for (i, f) in nested.iter().enumerate() {
+        report("shader archives", i as u64, nested.len() as u64);
+        let b = fs::read(f)?;
+        let before = programs.len();
+        let mut add = |b: &[u8]| {
+            let shab = if no_shab() { Vec::new() } else { bahs_programs(b) };
+            for p in embedded_bnsh_programs(b).into_iter().chain(shab) {
+                if keys.insert(p.key()) {
+                    programs.push(p);
+                }
+            }
+        };
+        if f.extension().is_some_and(|e| e == "elf") {
+            add(&b);
+        } else {
+            shader_files(&b, 0, &mut add);
+        }
+        if programs.len() > before {
+            files.push(f.clone());
+        }
+    }
     let cached = |k: &str| s.out.join(format!("{k}.spv")).is_file();
     let have = programs.iter().filter(|p| cached(&p.key())).count();
     println!("{} shader files, {} programs, {have} already in the cache", files.len(), programs.len());
@@ -946,7 +1032,66 @@ fn shaders(s: &Shaders) -> Result<()> {
     }
     report("shaders", todo.len() as u64, todo.len() as u64);
     println!("Prepared {ok} shaders ahead of play ({failed} could not be translated; the game translates those when it needs them).");
+    if let Some(t) = title {
+        let added = add_known_pipelines(t, &s.out);
+        if added > 0 {
+            println!("Added {added} graphics pipelines from our own play to build in the background from the first minute you play.");
+        }
+    }
     Ok(())
+}
+
+/// The pipelines (graphics state and shader fingerprints, no game content)
+/// our own runs of each game built: put in the game's warm-up list, the
+/// runtime builds them in the background from the start of the first play
+/// instead of the first time each effect shows (a hitch each).
+const KNOWN_PIPELINES: &[(&str, &[u8])] = &[
+    ("0100000000010000", include_bytes!("../../../games/pipelines/0100000000010000.list.gz")),
+    ("01001f5010dfa000", include_bytes!("../../../games/pipelines/01001f5010dfa000.list.gz")),
+    ("010028600ebda000", include_bytes!("../../../games/pipelines/010028600ebda000.list.gz")),
+    ("01004d300c5ae000", include_bytes!("../../../games/pipelines/01004d300c5ae000.list.gz")),
+    ("010069401adb8000", include_bytes!("../../../games/pipelines/010069401adb8000.list.gz")),
+    ("01006a800016e000", include_bytes!("../../../games/pipelines/01006a800016e000.list.gz")),
+    ("01006bb00c6f0000", include_bytes!("../../../games/pipelines/01006bb00c6f0000.list.gz")),
+    ("01006f8002326000", include_bytes!("../../../games/pipelines/01006f8002326000.list.gz")),
+    ("01007ef00011e000", include_bytes!("../../../games/pipelines/01007ef00011e000.list.gz")),
+    ("01008cf01baac000", include_bytes!("../../../games/pipelines/01008cf01baac000.list.gz")),
+    ("01008db008c2c000", include_bytes!("../../../games/pipelines/01008db008c2c000.list.gz")),
+    ("01008f6008c5e000", include_bytes!("../../../games/pipelines/01008f6008c5e000.list.gz")),
+    ("010093801237c000", include_bytes!("../../../games/pipelines/010093801237c000.list.gz")),
+    ("0100a3d008c5c000", include_bytes!("../../../games/pipelines/0100a3d008c5c000.list.gz")),
+    ("0100bde00862a000", include_bytes!("../../../games/pipelines/0100bde00862a000.list.gz")),
+    ("0100c3601518c000", include_bytes!("../../../games/pipelines/0100c3601518c000.list.gz")),
+    ("0100c9c00e25c000", include_bytes!("../../../games/pipelines/0100c9c00e25c000.list.gz")),
+];
+
+/// Adds the known pipelines of `title` to `cache`'s warm-up list
+/// (pipelines.list), leaving out those already there. Returns how many.
+fn add_known_pipelines(title: u64, cache: &Path) -> usize {
+    use std::io::{Read, Write};
+    let id = format!("{title:016x}");
+    let Some((_, gz)) = KNOWN_PIPELINES.iter().find(|(t, _)| *t == id) else { return 0 };
+    let mut text = String::new();
+    if flate2::read::GzDecoder::new(*gz).read_to_string(&mut text).is_err() {
+        return 0;
+    }
+    let path = cache.join("pipelines.list");
+    let old = fs::read_to_string(&path).unwrap_or_default();
+    let have: std::collections::HashSet<&str> = old.lines().collect();
+    let new: Vec<&str> = text.lines().filter(|l| !l.is_empty() && !have.contains(*l)).collect();
+    if new.is_empty() {
+        return 0;
+    }
+    let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) else { return 0 };
+    // A list cut off mid-line (a game closed while writing) ends without a
+    // newline: start on a line of our own.
+    let mut out = if old.is_empty() || old.ends_with('\n') { String::new() } else { "\n".to_string() };
+    out.push_str(&new.join("\n"));
+    out.push('\n');
+    if f.write_all(out.as_bytes()).is_err() {
+        return 0;
+    }
+    new.len()
 }
 
 /// The control NCA's RomFS (control.nacp and the icons) into `dir`.
@@ -1790,8 +1935,11 @@ fn run_module(r: &Run) -> Result<i32> {
     // The window for a System (the current one: setting up replaces it).
     let open_window = |system: &std::sync::Arc<swrc_runtime::services::System>| {
         eprintln!("{}", swrc_runtime::input::KEYBOARD_HELP);
-        if let Some(icon) = &r.icon {
-            swrc_runtime::display::set_icon(std::path::absolute(icon).unwrap_or_else(|_| icon.clone()));
+        // Without --icon: the game folder's own (GAME/control/icon.ico, made
+        // by Homeport), so a window started any way shows the game's icon.
+        let found = r.module.parent().and_then(Path::parent).map(|g| g.join("control").join("icon.ico")).filter(|p| p.is_file());
+        if let Some(icon) = r.icon.clone().or(found) {
+            swrc_runtime::display::set_icon(std::path::absolute(&icon).unwrap_or(icon));
         }
         swrc_runtime::display::Window::open(system.clone(), &r.title.clone().unwrap_or_else(|| format!("swrc - {name}")))
     };
@@ -1961,6 +2109,18 @@ fn run_module(r: &Run) -> Result<i32> {
             eprint!("{}", swrc_runtime::crash::all_backtraces_text());
         });
     }
+    // SWRC_NOTICE=<text>: something Homeport wants the player to know (which
+    // version a game plays with), once the game shows pictures.
+    if let Some(text) = std::env::var("SWRC_NOTICE").ok().filter(|t| !t.trim().is_empty()) {
+        eprintln!("swrc: notice: {text}");
+        let sys = system.clone();
+        std::thread::spawn(move || {
+            while sys.display.frames.load(std::sync::atomic::Ordering::Relaxed) < 60 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            swrc_runtime::menu_ui::notify(&text);
+        });
+    }
     let exit = rt.exit_handle();
     if let Some(n) = r.exit_after_frames {
         let sys = system.clone();
@@ -1974,6 +2134,7 @@ fn run_module(r: &Run) -> Result<i32> {
             // Games that ignore the exit request (Animal Crossing) stop 5 s
             // later, as closing the window does; the capture is kept.
             std::thread::sleep(std::time::Duration::from_secs(5));
+            swrc_runtime::saveinfo::finish(std::time::Duration::from_secs(10));
             eprintln!("swrc: {n} frames: the game did not exit when asked; stopping it");
             if let Some(path) = &capture {
                 write_capture(&sys, path);
@@ -2022,8 +2183,14 @@ fn run_module(r: &Run) -> Result<i32> {
         }
     }
     if let Some(f) = &out.fatal {
-        eprintln!("swrc: program stopped: {f}");
-        exit.exit(101);
+        // Asked to exit, some games trip over their own checks on the way
+        // out (Metroid Dread: a file still open). That is no crash: Homeport
+        // would offer an older version after every game.
+        if !(system.exit_requested.load(std::sync::atomic::Ordering::SeqCst) && f.starts_with("svcBreak")) {
+            eprintln!("swrc: program stopped: {f}");
+            exit.exit(101);
+        }
+        eprintln!("swrc: the game stopped itself while closing: {f}");
     }
     // Asked to exit (window closed, --exit-after-frames): a clean stop,
     // whatever the main thread left in its result register (Shield leaves
@@ -2043,9 +2210,13 @@ fn run_module(r: &Run) -> Result<i32> {
 /// when none are given: switches the analysis misses, library functions
 /// the runtime takes over.
 const BUILTIN_CONFIGS: &[(&str, &str)] = &[
+    ("01001f5010dfa000", include_str!("../../../games/01001f5010dfa000.recomp.toml")),
+    ("010069401adb8000", include_str!("../../../games/010069401adb8000.recomp.toml")),
     ("01006a800016e000", include_str!("../../../games/01006a800016e000.recomp.toml")),
     ("01008f6008c5e000", include_str!("../../../games/01008f6008c5e000.recomp.toml")),
+    ("010093801237c000", include_str!("../../../games/010093801237c000.recomp.toml")),
     ("0100c9c00e25c000", include_str!("../../../games/0100c9c00e25c000.recomp.toml")),
+    ("0100c3601518c000", include_str!("../../../games/0100c3601518c000.recomp.toml")),
     ("0100bde00862a000", include_str!("../../../games/0100bde00862a000.recomp.toml")),
     // Scarlet 4.0.0's code is Violet 4.0.0's at the same addresses (one
     // version flag and the build ID differ): Violet's settings.
@@ -2196,6 +2367,40 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A SARC holding `files`, without names.
+    fn sarc(files: &[&[u8]]) -> Vec<u8> {
+        let data = 0x14 + 12 + 16 * files.len();
+        let mut b = [b"SARC\x14\0\xff\xfe\0\0\0\0".as_slice(), &(data as u32).to_le_bytes(), &[0; 4]].concat();
+        b.extend([b"SFAT\x0c\0".as_slice(), &(files.len() as u16).to_le_bytes(), &[0; 4]].concat());
+        let mut at = 0u32;
+        for f in files {
+            b.extend([0, 0, at, at + f.len() as u32].map(u32::to_le_bytes).concat());
+            at += f.len() as u32;
+        }
+        b.extend(files.concat());
+        b
+    }
+
+    /// A Yaz0 stream of literals only.
+    fn yaz(b: &[u8]) -> Vec<u8> {
+        let mut o = [b"Yaz0".as_slice(), &(b.len() as u32).to_be_bytes(), &[0; 8]].concat();
+        for c in b.chunks(8) {
+            o.push(0xff);
+            o.extend(c);
+        }
+        o
+    }
+
+    #[test]
+    fn shader_files_are_found_in_nested_archives() {
+        let inner = yaz(&sarc(&[b"BAHS-one", b"FRES-not"]));
+        let pack = sarc(&[&inner, &yaz(b"FSHA-two"), b"BNSH-three", &yaz(b"FRES-not"), b"abc"]);
+        let mut got = Vec::new();
+        shader_files(&pack, 0, &mut |b: &[u8]| got.push(b.to_vec()));
+        assert_eq!(got, [b"BAHS-one".to_vec(), b"FSHA-two".to_vec(), b"BNSH-three".to_vec()]);
+        shader_files(b"Yaz0", 0, &mut |_: &[u8]| panic!("cut short"));
+    }
 
     #[test]
     fn profile_ids_match_the_runtime_users() {

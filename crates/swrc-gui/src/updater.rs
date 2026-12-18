@@ -2,7 +2,7 @@
 //! at start, and on the player's say-so downloads the new files, checks
 //! each against its SHA-256, and puts them in place (the old ones are kept
 //! as `.old` until the next start). The new version runs from the next
-//! start.
+//! start. The outgoing `swrc` is kept for games that need it (runtimes.rs).
 //!
 //! The feed is a small JSON file (tools/release_feed.py writes it):
 //!
@@ -148,7 +148,7 @@ pub fn check(feed: &str) -> Result<Option<Release>, String> {
     Ok(newer(&release.version, VERSION).then_some(release))
 }
 
-fn sha256_of(path: &Path) -> Result<String, String> {
+pub fn sha256_of(path: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut h = Sha256::new();
@@ -164,6 +164,9 @@ pub fn install_dir() -> Result<PathBuf, String> {
         .map(Path::to_path_buf)
         .ok_or_else(|| "Homeport's folder is unknown".to_owned())
 }
+
+/// The program that plays games, in Homeport's folder.
+const SWRC: &str = if cfg!(windows) { "swrc.exe" } else { "swrc" };
 
 /// Downloads every file into `dir/.update`, verifies them all, then swaps
 /// them in (each old file kept as `<name>.old`). `progress` gets
@@ -195,6 +198,16 @@ pub fn install(release: &Release, dir: &Path, mut progress: impl FnMut(usize, us
         }
     }
     progress(n, n);
+    put_in_place(release, &staging, dir)?;
+    let _ = std::fs::remove_dir_all(&staging);
+    Ok(())
+}
+
+/// Swaps the checked files in `staging` for the ones in `dir`.
+fn put_in_place(release: &Release, staging: &Path, dir: &Path) -> Result<(), String> {
+    // The outgoing swrc, for a game the new one breaks. Without a copy
+    // (a full disk) the update still goes on, and clean_up tries again.
+    let _ = crate::runtimes::keep(dir, &dir.join(SWRC));
     for f in &release.files {
         let (dest, old) = (dir.join(&f.name), dir.join(format!("{}.old", f.name)));
         let _ = std::fs::remove_file(&old);
@@ -214,12 +227,20 @@ pub fn install(release: &Release, dir: &Path, mut progress: impl FnMut(usize, us
             let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode));
         }
     }
-    let _ = std::fs::remove_dir_all(&staging);
     Ok(())
 }
 
-/// At start: removes files an earlier update set aside.
-pub fn clean_up(dir: &Path) {
+/// At start: removes files an earlier update set aside. The old `swrc` is
+/// kept in runtimes/ first (updates made by Homeport 0.2.1 and before
+/// didn't do that), and kept versions that no game in `games` needs go.
+pub fn clean_up(dir: &Path, games: &[PathBuf]) {
+    let swrc = dir.join(format!("{SWRC}.old"));
+    if swrc.is_file() {
+        if crate::runtimes::keep(dir, &swrc).is_err() {
+            return; // no room now: all of it waits for the next start
+        }
+        crate::runtimes::prune(dir, games);
+    }
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         if e.path().extension().is_some_and(|x| x == "old") {
             let _ = std::fs::remove_file(e.path());
@@ -274,14 +295,36 @@ mod tests {
     fn installs_verified_files() {
         // A file:// feed can't be used (HTTPS only), so the swap is tested
         // directly: staged files replace the old ones, kept as .old.
+        // HOMEPORT_TEST_SWRC=<old>;<new>: two real swrc programs, to see
+        // the old one kept in runtimes/ too.
         let dir = std::env::temp_dir().join(format!("homeport_update_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".update")).unwrap();
         std::fs::write(dir.join("a.txt"), b"old").unwrap();
         std::fs::write(dir.join(".update").join("a.txt"), b"new").unwrap();
         assert_eq!(sha256_of(&dir.join("a.txt")).unwrap().len(), 64);
-        clean_up(&dir);
-        assert!(dir.join("a.txt").exists());
+        let file = |name: &str| ReleaseFile { name: name.into(), url: String::new(), sha256: String::new() };
+        let mut release = Release { version: "9".into(), notes: String::new(), files: vec![file("a.txt")] };
+        let real = std::env::var("HOMEPORT_TEST_SWRC").ok();
+        if let Some((old, new)) = real.as_deref().and_then(|r| r.split_once(';')) {
+            std::fs::copy(old, dir.join(SWRC)).unwrap();
+            std::fs::copy(new, dir.join(".update").join(SWRC)).unwrap();
+            release.files.push(file(SWRC));
+        }
+        put_in_place(&release, &dir.join(".update"), &dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dir.join("a.txt.old")).unwrap(), b"old");
+        let kept = || std::fs::read_dir(dir.join("runtimes")).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+        assert_eq!(kept().len(), real.is_some() as usize);
+        // An update by a Homeport that didn't keep it: the next start does.
+        let _ = std::fs::remove_dir_all(dir.join("runtimes"));
+        clean_up(&dir, &[]);
+        assert!(dir.join("a.txt").exists() && !dir.join("a.txt.old").exists() && !dir.join(format!("{SWRC}.old")).exists());
+        assert_eq!(kept().len(), real.is_some() as usize);
+        if let Some((old, _)) = real.as_deref().and_then(|r| r.split_once(';')) {
+            println!("kept {:?}", kept());
+            assert_eq!(sha256_of(&kept()[0]), sha256_of(Path::new(old)));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -295,8 +295,8 @@ fn key_by_name(name: &str) -> Option<minifb::Key> {
 /// How a controller's face buttons map to the Switch's.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Layout {
-    /// Standard for Xbox-style and PlayStation pads, positions for
-    /// Nintendo pads.
+    /// Labels for Xbox-style and PlayStation pads (the letters the game
+    /// shows are the ones on the pad), positions for Nintendo pads.
     #[default]
     Auto,
     /// The PC convention: the bottom button confirms (Switch A), the right
@@ -339,7 +339,7 @@ pub fn is_nintendo_pad(name: &str) -> bool {
 pub fn resolve_layout(layout: Layout, name: &str) -> Layout {
     match layout {
         Layout::Auto if is_nintendo_pad(name) => Layout::Positions,
-        Layout::Auto => Layout::Standard,
+        Layout::Auto => Layout::Labels,
         l => l,
     }
 }
@@ -584,7 +584,9 @@ impl InputSettings {
         Some(base.join("swrc").join("input.toml"))
     }
     pub fn load(path: &std::path::Path) -> Self {
-        std::fs::read_to_string(path).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
+        let mut s: Self = std::fs::read_to_string(path).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default();
+        s.graphics.upgrade();
+        s
     }
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
@@ -2321,9 +2323,13 @@ mouse_sensitivity = 1.0
             bindings: Default::default(),
         };
         let get = |s: &GamepadSetting, bit: u64| s.mapping().iter().find(|(b, _)| *b == bit).unwrap().1;
-        // Xbox pad, auto: standard (bottom confirms, top opens the menu).
+        // Xbox pad, auto: by label (the letters the game shows are the pad's).
         assert_eq!(get(&s, b::A), G::South);
         assert_eq!(get(&s, b::B), G::East);
+        assert_eq!(get(&s, b::X), G::West);
+        assert_eq!(get(&s, b::Y), G::North);
+        // Standard: the top button is Switch X.
+        s.layout = Layout::Standard;
         assert_eq!(get(&s, b::X), G::North);
         assert_eq!(get(&s, b::Y), G::West);
         // By label.

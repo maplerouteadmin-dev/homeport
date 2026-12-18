@@ -66,6 +66,21 @@ const LA_FRAME_JOB_VTABLE: u64 = 0x1c51308;
 const SMO_V100: &[Site] = &[site(0x743fa4, 0x7901b66a, "smo:heap_lock"), site(0xa2b86c, 0x1b155b09, "smo:fog_read")];
 const SMO_V130: &[Site] = &[site(0x954ea8, 0x7901b66a, "smo:heap_lock"), site(0x7ac640, 0x1b155b09, "smo:fog_read")];
 
+/// Metroid Dread 2.1.0: its movie player's decoders, after each is queued
+/// for (or out of) the thread that waits on their events, that thread about
+/// to park, the messages of the thread that feeds them, and the player's stop
+/// (swrc-runtime/src/dread.rs).
+const DREAD_V210: &[Site] = &[
+    site(0x2247a4, 0x910022d6, "dread:decoder_added"),
+    site(0x2248e4, 0x910022d6, "dread:decoder_removed"),
+    site(0x222b9c, 0xa9437bfd, "dread:movie_thread_parks"),
+    site(0x222f80, 0xaa1303e1, "dread:feeder_sent"),
+    site(0x222fe0, 0xaa1303e1, "dread:feeder_sent"),
+    site(0x223c0c, 0xf9401900, "dread:feeder_took"),
+    site(0x223bd4, 0x91079268, "dread:feeder_done"),
+    site(0x21ec34, 0xa9437bfd, "dread:player_stopped"),
+];
+
 /// (main module build ID, sites, data addresses: (offset, name)).
 type Table = (&'static str, &'static [Site], &'static [(u64, &'static str)]);
 const TABLES: &[Table] = &[
@@ -80,6 +95,7 @@ const TABLES: &[Table] = &[
         &[(LA_FRAME_JOB_VTABLE, "data:la:frame_job_vtable")],
     ),
     ("FF1D1C05670DB6021C85B624A710B96300000000", ACNH_V303, &[]),
+    ("646761F643AFEBB379EDD5E6A5151AF2CEF93DC1", DREAD_V210, &[]),
     ("3CA12DFAAF9C82DA064D1698DF79CDA100000000", SMO_V100, &[]),
     ("B424BE150A8E7D78701CBE7A439D9EBF00000000", SMO_V130, &[]),
 ];
@@ -128,8 +144,57 @@ const VIOLET_4_0_0_PATCHES: &[Patch] = &[
     (0x2d00120, 0x39083109, 0xd5033bbf), // -> dmb ish, before ldrb / ldar of the state word
 ];
 
+/// Pokémon Legends: Arceus 1.1.1 has the same rendezvous (its completer at
+/// main+0x2973068), with the same plain store before the load-acquire: the
+/// same barrier.
+///
+/// And its start-up allocator (main+0x2b4fac0) reserves 32 GB of address
+/// space, which the console's 64 GB alias region holds and our whole 64 GB
+/// guest reservation doesn't beside everything else. It gets 16 GB: the
+/// application pool bounds what it commits.
+const ARCEUS_1_1_1_PATCHES: &[Patch] = &[
+    (0x2973070, 0x910043fd, 0xf9410808), // add x29, sp, #0x10 -> ldr x8, [x0, #0x210]
+    (0x2973074, 0xf9410808, 0x52800029), // -> mov w9, #1
+    (0x2973078, 0x52800029, 0x39083109), // -> strb w9, [x8, #0x20c] (the release flag)
+    (0x297307c, 0x39083109, 0xd5033bbf), // -> dmb ish, before ldrb / ldar of the state word
+    (0x2b4faec, 0xd2c00102, 0xd2c00082), // mov x2, #0x800000000 -> #0x400000000
+];
+
+/// Unicorn Overlord 1.05: the memory of its seven NVN pools comes from
+/// malloc, rounded up to 4 KB. It divides each pool by GPU address into
+/// pieces at multiples of 64 KB, and sizes the pool for a start at such a
+/// multiple, as a pool's GPU address is on the console. Ours is the memory's
+/// own address: the last 32 MB piece of one pool missed by 28 KB, and the
+/// first thing loaded into it (a new game) wrote near address 0. The memory
+/// is rounded up to 64 KB here, with that much more asked for.
+const UNICORN_1_05_PATCHES: &[Patch] = &[
+    (0x5e2758, 0x5283ffe8, 0x52a00048), // mov w8, #0x1fff -> #0x20000
+    (0x5e2768, 0x913ffc08, 0x91404008), // add x8, x0, #0xfff -> #0x10000
+    (0x5e2774, 0x9274cd08, 0x9270bd08), // and x8, x8, #~0xfff -> #~0xffff
+    (0x5e286c, 0x5283ffe8, 0x52a00048), // mov w8, #0x1fff -> #0x20000
+    (0x5e287c, 0x913ffc08, 0x91404008), // add x8, x0, #0xfff -> #0x10000
+    (0x5e2888, 0x9274cd08, 0x9270bd08), // and x8, x8, #~0xfff -> #~0xffff
+    (0x5e2970, 0x113ffd16, 0x11404116), // add w22, w8, #0xfff -> #0x10000
+    (0x5e297c, 0x913ffc08, 0x91404008), // add x8, x0, #0xfff -> #0x10000
+    (0x5e2988, 0x9274cd08, 0x9270bd08), // and x8, x8, #~0xfff -> #~0xffff
+    (0x5e2a6c, 0x72a00400, 0x72a00420), // movk w0, #0x20, lsl 16 -> #0x21
+    (0x5e2a7c, 0x913ffea8, 0x914042a8), // add x8, x21, #0xfff -> #0x10000
+    (0x5e2a84, 0x9274cd08, 0x9270bd08), // and x8, x8, #~0xfff -> #~0xffff
+    (0x5e2b50, 0x5283ffe8, 0x52a00048), // mov w8, #0x1fff -> #0x20000
+    (0x5e2b60, 0x913ffc08, 0x91404008), // add x8, x0, #0xfff -> #0x10000
+    (0x5e2b6c, 0x9274cd08, 0x9270bd08), // and x8, x8, #~0xfff -> #~0xffff
+    (0x5e2c94, 0x5283ffe8, 0x52a00048), // mov w8, #0x1fff -> #0x20000
+    (0x5e2ce4, 0x913ffc08, 0x91404008), // add x8, x0, #0xfff -> #0x10000
+    (0x5e2ce8, 0x9274cd08, 0x9270bd08), // and x8, x8, #~0xfff -> #~0xffff
+    (0x5e2dd0, 0x321402c0, 0x114042c0), // orr w0, w22, #0x1000 -> add w0, w22, #0x10000
+    (0x5e2de0, 0x913ffea8, 0x914042a8), // add x8, x21, #0xfff -> #0x10000
+    (0x5e2de8, 0x9274cd08, 0x9270bd08), // and x8, x8, #~0xfff -> #~0xffff
+];
+
 /// (main module build ID, patches): applied whole or not at all.
 const PATCH_TABLES: &[(&str, &[Patch])] = &[
+    ("AEE8F150DDA1B5A838806E1A5EA6827AD9F3C51E", ARCEUS_1_1_1_PATCHES),
+    ("C841FFE2717FF03A13990480C51DA73F091C04FA", UNICORN_1_05_PATCHES),
     ("21450C647B8C5940ED5B68218EA128FD3C5D597D", SSBU_13_0_5_PATCHES),
     ("709BFD66115298640155FCC4979DBA151C7CC79A", VIOLET_4_0_0_PATCHES),
     // Scarlet 4.0.0: the same code as Violet 4.0.0 but for one version

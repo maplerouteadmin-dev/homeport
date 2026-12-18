@@ -156,9 +156,9 @@ wrong. "Ten hours in, no problems" helps just as much as a bug.
 | Game | Title ID | Version | Status | Notes |
 |---|---|---|---|---|
 | Pokémon Shield | `01008DB008C2C000` | 1.0.0 (base) | ✅ Playable | Steady 30 fps on Windows and a Steam Deck; tested through Postwick, the Slumbering Weald, wild and trainer battles, menus, saving; a two-hour soak test passes. Resolution up to 6K. |
-| Animal Crossing: New Horizons | `01006F8002326000` | 1.0.0 (base), 3.0.3 | ✅ Playable | Steady 30 fps on Windows and a Steam Deck (handheld, 1x resolution); tested from the opening and the character creator through the first day on the island: the tent, Resident Services, the phone, the campfire, saving. With the 3.0.3 update: the opening, the island and its sound. |
+| Animal Crossing: New Horizons | `01006F8002326000` | 1.0.0 (base), 3.0.3 | ✅ Playable | Steady 30 fps on Windows and a Steam Deck (handheld, 720p); tested from the opening and the character creator through the first day on the island: the tent, Resident Services, the phone, the campfire, saving. With the 3.0.3 update: the opening, the island and its sound. |
 | The Legend of Zelda: Link's Awakening | `01006BB00C6F0000` | 1.1.0 (and the base game) | 🟡 In progress | Runs at 60 fps on Windows and a Steam Deck; the opening movie, the title (press L+R), file select, name entry and Marin's house. The long-session crash has LAS Recomp's fix (a 40,000-frame run passes); longer runs and the rest of the island are still being tested. |
-| Super Mario Odyssey | `0100000000010000` | 1.3.0 (and the base game) | 🟡 In progress | 60 fps on Windows and a Steam Deck (on the Deck it runs docked at 0.75x resolution; a few seconds after arriving in a kingdom run slower). Tested: the opening on Bowser's airship, the Cap Kingdom, Cappy and the first controls, the guide videos, Two-Player Mode (PC). The rest of the game is still being tested. |
+| Super Mario Odyssey | `0100000000010000` | 1.3.0 (and the base game) | 🟡 In progress | 60 fps on Windows and a Steam Deck (on the Deck it runs docked, drawn at 675p; a few seconds after arriving in a kingdom run slower). Tested: the opening on Bowser's airship, the Cap Kingdom, Cappy and the first controls, the guide videos, Two-Player Mode (PC). The rest of the game is still being tested. |
 | Super Smash Bros. Ultimate | `01006A800016E000` | 13.0.5 | ✅ Playable | 60 fps on Windows: the opening, menus, matches against the CPU on every stage tried, four players with four controllers, saving; a two-hour run of matches back to back passes. On a Steam Deck: menus at 60 fps, matches mostly 52-60. Preparing it on a Deck alone takes most of a night; a linked PC can do the compiling (see [docs/steam-deck.md](docs/steam-deck.md)). |
 | Pokémon Sword | `0100ABF008968000` | 1.3.2, The Isle of Armor, The Crown Tundra | ✅ Playable | Shield's engine and fixes. 30 fps on Windows and a Steam Deck; tested: the opening, the Slumbering Weald, wild battles, saving and reloading. |
 | Pokémon Scarlet and Violet | `0100A3D008C5C000`, `01008F6008C5E000` | 4.0.0 (update needed) | 🟡 In progress | 30 fps on Windows and a Steam Deck; tested: a new game through the opening and the house, the first walks in the open world, saving and reloading. Battles and the rest of the game are still being tested. |
@@ -167,6 +167,11 @@ wrong. "Ten hours in, no problems" helps just as much as a bug.
 | The Legend of Zelda: Echoes of Wisdom | `01008CF01BAAC000` | 1.1.0 | 🟡 In progress | 30 fps in play and 60 in cutscenes, as on the console; tested: a new game up to Zelda's first echo, saving and reloading. The rest of the game is still being tested. |
 | Mario Tennis Aces | `0100BDE00862A000` | 3.1.0 | 🟡 In progress | 60 fps on Windows and a Steam Deck, the adventure map 30 as on the console; tested: a new game through the opening to the first adventure match, full Free Play matches on several courts, saving and reloading. The rest of the adventure is still being tested. Online play is not supported. |
 | Mario Golf: Super Rush | `0100C9C00E25C000` | 4.0.0 | 🟡 In progress | 60 fps on Windows, mostly 50–60 on a Steam Deck (handheld); tested: the opening, Standard Golf on the Rookie Course against the computer, whole holes played out. The other courses and modes are still being tested. Online play is not supported. |
+| The Legend of Zelda: Breath of the Wild | `01007EF00011E000` | 1.9.0 with its DLC | 🟡 In progress | 30 fps on Windows. On a Steam Deck (handheld, 720p), tested from an outdoor save on the Great Plateau: 30 fps standing, 28.4–29.9 walking and 25–26 while turning the camera. A 22-minute run passed. The rest of the game is untested. |
+| Metroid Dread | `010093801237C000` | 2.1.0 | 🟡 In progress | Mostly 60 fps on Windows and a Steam Deck; tested: the title, file menu and first area. The rest of the game are untested. |
+| Unicorn Overlord | `010069401ADB8000` | 1.05 with its two add-ons | 🟡 In progress | On a PC, tested through the prologue and first stage, saving and loading. On a Steam Deck, the title and first map run at 60 fps, 30 with a unit picked and 30–58 in battle. The later overworld, recruiting, shops, colosseum, add-ons, online play and a two-hour run are untested. |
+| Pokémon Legends: Arceus | `01001F5010DFA000` | 1.1.1 | 🟡 In progress | 30 fps on a PC through Jubilife Village. On a Steam Deck (handheld, 720p), mostly 30 fps in Jubilife Village and the Obsidian Fieldlands. Tested: the opening, beach, first catches, village, first and wild battles, Fieldlands, saving and reloading. The rest of the game, the base version, 1440p, a windowed Steam Deck and a two-hour run are untested. |
+| Sid Meier's Civilization VII | `0100C3601518C000` | 1.5.1.1 with its DLC | 🟡 In progress | Mostly 55–60 fps on Windows; tested: a new game to turn 15, saving and reloading, a half-hour session, and a local wireless match between two copies. 2K's online play isn't available: leave out signing in. Local wireless also tested with three players, a 40-turn game and rejoining after a drop. On a Steam Deck (handheld) 55–60 fps on the map, but some rivers and lakes show square patches. Later ages are untested. |
 
 ✅ Playable: through what was tested without crashes or blocking glitches.
 🟡 In progress: starts and runs, but hasn't been played enough yet; testers
@@ -191,6 +196,9 @@ and the Homeport version.
 - **Updates and DLC** can be added below the game. Changing either list means
   preparing the game again. **Homeport updates itself** when a new version is
   out (a banner; **Update now**).
+- **If an update breaks a game**, that game can stay on the version that
+  worked: **More > Homeport version**. Homeport also offers it after a crash.
+  Homeport and your other games keep updating.
 - **If the game stops with an error**, Homeport shows the last log lines and
   saves a report in `crash_reports/`; the first line says which build.
 - Save sync between computers is encrypted once both run this version.
@@ -207,8 +215,9 @@ and the Homeport version.
 | Prepare game stops at "Compiling" or "C compiler" | Windows: press Prepare game again and choose **Yes** when Windows asks to allow the installer; or install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with "Desktop development with C++" yourself. SteamOS or a `string.h` error: stay online and press Prepare game again so Homeport can set up its compiler box, or set **Compile on** to **My PC**. |
 | The game window is black or closes | Homeport shows the last log lines (**Show log** has everything); update your GPU driver. |
 | "is an update, not the base game" | Choose the base game as the game, and add the update to the Updates and DLC list. |
+| A game stopped working after an update | More > Homeport version: choose the one it last worked with, and please report the problem. |
 | Buttons feel swapped | Menu → Controllers → your pad → Layout. |
-| It's not smooth | Menu → Performance shows where time goes; lower Resolution if the GPU is busy (0.67x on a Steam Deck in busy areas). |
+| It's not smooth | Menu → Performance shows where time goes; lower Resolution if the GPU is busy (480p on a Steam Deck in busy areas). |
 | The game keeps running after I closed it | It shouldn't any more; if it does, the log in `crash_reports/` helps. |
 | Something else, or you're stuck | Ask in #help on [Discord](https://discord.gg/J3yEhxJBUa), or [report it](https://github.com/maplerouteadmin-dev/homeport/issues/new/choose). |
 
@@ -224,5 +233,6 @@ Thanks to [LAS Recomp](https://github.com/peiikai/LASRecomp) (MIT), whose
 work on Link's Awakening's frame jobs is ported in `la_jobs.rs`, to
 [Super Odyssey PC Recomp](https://github.com/Simon3Sarkis/super-odyssey-pc-recomp)
 and Power Moon Recomp (MIT), whose finding about Super Mario Odyssey's
-heap locks is used in `smo.rs`, and to Ryujinx (MIT), whose audio renderer
-layouts the audio code follows.
+heap locks is used in `smo.rs`, to Ryujinx (MIT), whose audio renderer
+layouts the audio code follows, and to Savage Wind Recomp (MIT), whose use of
+feedback loops on AMD GPUs is followed in `vk/mod.rs`.

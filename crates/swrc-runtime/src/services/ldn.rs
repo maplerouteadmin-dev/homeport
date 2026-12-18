@@ -141,7 +141,7 @@ impl LdnUser {
         let address = local_ipv4(s);
         let cfg = LanConfig {
             address,
-            bind: s.ip.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED),
+            bind: crate::net::vsock::alias_real(s.ip.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED)),
             port: s.port,
             peers: s.peers.clone(),
             loopback: s.loopback(),

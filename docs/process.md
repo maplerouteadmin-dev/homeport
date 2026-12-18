@@ -157,7 +157,7 @@ runs over SSH. Differences to expect: no page write tracking (geometry
 read in place, textures compared whole), 32-bit depth, a signal handler
 for crashes, 1280x800 and the handheld crop, and about half the CPU
 headroom, so `SWRC_SLOWFRAMES` again. Draw preparation is the Deck's long
-pole; 0.67x resolution is the relief valve.
+pole; 480p is the relief valve.
 
 ## 7. Homeport (half a day)
 
