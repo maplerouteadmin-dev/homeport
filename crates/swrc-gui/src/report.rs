@@ -48,6 +48,9 @@ pub fn contents(folder: &Path, include_save: bool) -> Vec<String> {
     if folder.join("last_run.log").is_file() {
         v.push("The log of the last time you played".to_owned());
     }
+    if folder.join("prepare.log").is_file() {
+        v.push("The log of the last time it was prepared".to_owned());
+    }
     let crashes = newest(&folder.join("crash_reports"), |p| p.is_file()).len().min(3);
     if crashes > 0 {
         v.push(format!("The last {crashes} crash report{}", if crashes == 1 { "" } else { "s" }));
@@ -146,6 +149,9 @@ fn build_zip(folder: &Path, described: &str, homeport_log: &str, include_save: b
     // was opened) and its end (what went wrong).
     if !log.is_empty() {
         zip.add("last_run.log", scrub(&ends(&log, 400 << 10, 1600 << 10)).as_bytes());
+    }
+    if let Some(prepared) = read(&folder.join("prepare.log")).filter(|l| !l.trim().is_empty()) {
+        zip.add("prepare.log", scrub(&ends(&prepared, 200 << 10, 800 << 10)).as_bytes());
     }
     if !homeport_log.trim().is_empty() {
         zip.add("homeport_log.txt", scrub(&ends(homeport_log, 100 << 10, 400 << 10)).as_bytes());

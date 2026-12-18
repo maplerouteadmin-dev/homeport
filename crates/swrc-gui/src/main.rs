@@ -174,6 +174,10 @@ fn phase_text(phase: &str) -> (&'static str, &'static [&'static str]) {
             &["Teaching your PC to speak Switch…", "Rewriting each instruction as portable C…"],
         ),
         "write" => ("Writing the C files", &["Saving the translation to disk…"]),
+        "compiler.setup" if cfg!(windows) => (
+            "Installing Microsoft's C++ Build Tools (once, 10 to 20 minutes, needs the internet)",
+            &["Windows will ask you to allow it: choose Yes.", "Getting the compiler, linker and Windows SDK from Microsoft…"],
+        ),
         "compiler.setup" => (
             "Setting up the compiler (once, about 5 minutes, needs the internet)",
             &["Making a small Ubuntu compiler box for Homeport..."],
@@ -303,6 +307,10 @@ struct SwrcApp {
     saved: String,
     saved_at: Instant,
     log: String,
+    /// While a Prepare (or another step) runs: its log file in the game's
+    /// folder, and how much of `log` is in it. Written as lines arrive, so
+    /// the log is there to send us even if Homeport itself closes.
+    job_log: Option<(std::fs::File, usize)>,
     running: bool,
     receiver: Option<Receiver<JobEvent>>,
     job_started: Instant,
@@ -451,6 +459,7 @@ impl Default for SwrcApp {
             log: "Welcome to Homeport. Choose your keys and your game, then Prepare game and Play.\n\
                   No key contents are shown or stored by this interface."
                 .to_owned(),
+            job_log: None,
             running: false,
             receiver: None,
             job_started: Instant::now(),
@@ -591,7 +600,16 @@ impl SwrcApp {
                 if !blockers.is_empty() {
                     return Err(format!("Not ready to prepare yet:\n{}", blockers.join("\n")));
                 }
-                let mut c = vec![archive("extract")?];
+                let mut c = Vec::new();
+                // A working C compiler first (set up if missing: SteamOS's
+                // box, Windows' Build Tools), so a missing one shows in
+                // seconds rather than after the long steps. Not needed when
+                // a linked PC compiles.
+                let remote = !self.compile_on.is_empty() && net::peers().iter().any(|p| p.id == self.compile_on);
+                if !remote {
+                    c.push(vec!["check-compiler".into()]);
+                }
+                c.push(archive("extract")?);
                 c.extend(self.fonts_step(&output)?);
                 // The game's shaders, translated now rather than mid-game.
                 c.push(vec![
@@ -1579,6 +1597,17 @@ impl SwrcApp {
         };
 
         self.action = Some(action);
+        self.job_log = None;
+        if action != Action::Play && action != Action::Info {
+            let folder = PathBuf::from(self.output.trim());
+            if !self.output.trim().is_empty() && std::fs::create_dir_all(&folder).is_ok()
+                && let Ok(mut f) = std::fs::File::create(folder.join("prepare.log"))
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "Homeport {} ({})\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+                self.job_log = Some((f, 0));
+            }
+        }
         if action == Action::Prepare {
             self.carry_over_cache(&PathBuf::from(self.output.trim()));
         }
@@ -1645,6 +1674,7 @@ impl SwrcApp {
                         "recomp" => "Recompile",
                         "build" => "Build",
                         "fonts" => "Console fonts",
+                        "check-compiler" => "C compiler",
                         "shaders" => "Shaders",
                         "nros" => "Code modules",
                         "run" => "Play",
@@ -1710,12 +1740,25 @@ impl SwrcApp {
                 }
             }
         }
+        if let Some((f, saved)) = &mut self.job_log {
+            use std::io::Write;
+            if let Some(new) = self.log.get(*saved..).filter(|n| !n.is_empty()) {
+                let _ = f.write_all(new.as_bytes());
+            }
+            *saved = self.log.len();
+        }
+        if !self.running {
+            self.job_log = None;
+        }
         // Keep the log from growing without bound on very chatty runs.
         const MAX_LOG: usize = 400_000;
         if self.log.len() > MAX_LOG {
             let cut = self.log.len() - MAX_LOG;
             let cut = (cut..self.log.len()).find(|i| self.log.is_char_boundary(*i)).unwrap_or(0);
             self.log.drain(..cut);
+            if let Some((_, saved)) = &mut self.job_log {
+                *saved = saved.saturating_sub(cut);
+            }
         }
         if !self.running {
             self.receiver = None;
@@ -4059,6 +4102,21 @@ fn default_output() -> PathBuf {
         .join("out")
 }
 
+/// Where a crash is noted (beside the settings), shown at the next start.
+fn crash_note_path() -> Option<PathBuf> {
+    Some(settings_path()?.parent()?.join("homeport_crash.log"))
+}
+
+/// Notes `what` (with the time and version) for the next start.
+fn note_crash(what: &str) {
+    use std::io::Write;
+    let Some(path) = crash_note_path() else { return };
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "Homeport {} on {}, at {secs} (Unix time):\n{what}\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+    }
+}
+
 fn main() -> eframe::Result {
     // `swrc-gui --add-to-steam [--name NAME]`: Add to Steam with the saved
     // settings, no window (for scripts, or over SSH on a Steam Deck). NAME
@@ -4233,6 +4291,13 @@ fn main() -> eframe::Result {
     }
     // `swrc-gui --full-screen`: opens for a controller (couch.rs).
     let full = args.iter().any(|a| a == "--full-screen");
+    // A window with no console closes without a word when something goes
+    // wrong: note what happened, to show the next time it opens.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        note_crash(&format!("{info}\n{}", std::backtrace::Backtrace::force_capture()));
+        default_hook(info);
+    }));
     // Profiles: made from the players of earlier versions the first time.
     let profiles = swrc_profiles::Store::load_default();
     let options = eframe::NativeOptions {
@@ -4247,7 +4312,7 @@ fn main() -> eframe::Result {
         wgpu_options: directx(),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Homeport",
         options,
         Box::new(move |context| {
@@ -4255,6 +4320,16 @@ fn main() -> eframe::Result {
             let mut app = SwrcApp::default();
             app.load_settings();
             app.profiles = profiles;
+            if let Some(path) = crash_note_path()
+                && let Ok(text) = std::fs::read_to_string(&path)
+            {
+                let _ = std::fs::rename(&path, path.with_extension("seen.log"));
+                app.log = format!(
+                    "Homeport closed unexpectedly last time. This is what it noted; please send it to us \
+                     (Discord #help or a GitHub issue), it tells us what went wrong:\n\n{}",
+                    text.chars().take(6000).collect::<String>()
+                );
+            }
             // Full screen: asked for, as it was left, or in Steam's Game
             // Mode, where a window has no place.
             if full || app.full || game_mode() {
@@ -4274,7 +4349,11 @@ fn main() -> eframe::Result {
             app.check_for_updates();
             Ok(Box::new(app))
         }),
-    )
+    );
+    if let Err(e) = &result {
+        note_crash(&format!("The window could not run: {e}"));
+    }
+    result
 }
 
 /// DirectX 12 for the window (Cargo.toml says why). WGPU_BACKEND picks
@@ -4619,11 +4698,11 @@ mod tests {
         };
         let names = |s: &[Vec<OsString>]| s.iter().map(|c| c[0].to_string_lossy().into_owned()).collect::<Vec<_>>();
         let golf = steps("0100C9C00E25C000");
-        assert_eq!(names(&golf), ["extract", "shaders", "nros", "recomp", "build"]);
+        assert_eq!(names(&golf), ["check-compiler", "extract", "shaders", "nros", "recomp", "build"]);
         // Recompiling looks for them in `nro` beside the ExeFS.
-        let to: &OsString = golf[2].last().unwrap();
+        let to: &OsString = golf[3].last().unwrap();
         assert_eq!(Path::new(to), out.join("nro"));
-        assert_eq!(names(&steps("01008DB008C2C000")), ["extract", "shaders", "recomp", "build"]);
+        assert_eq!(names(&steps("01008DB008C2C000")), ["check-compiler", "extract", "shaders", "recomp", "build"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

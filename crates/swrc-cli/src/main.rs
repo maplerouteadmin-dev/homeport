@@ -34,6 +34,9 @@ enum Command {
     Recomp(Recomp),
     /// Compile `recomp` output into a module that `run` can load
     Build(Build),
+    /// Check that a working C compiler is there (Prepare does this first,
+    /// so a missing one is found in seconds, not after the long steps)
+    CheckCompiler,
     /// Run a built module on the Horizon runtime
     Run(Run),
     /// Extract the system shared fonts (.bfttf) from your console's firmware
@@ -991,6 +994,11 @@ fn run() -> Result<()> {
         }
         Command::Recomp(r) => recomp(&r)?,
         Command::Build(b) => build(&b)?,
+        Command::CheckCompiler => {
+            let mut report = reporter();
+            let path = swrc_recomp::compile::ensure_compiler(&mut report)?;
+            println!("C compiler ready: {}", path.display());
+        }
         Command::Run(r) => std::process::exit(run_module(&r)?),
         Command::Fonts(f) => fonts(&f)?,
         Command::Shaders(s) => shaders(&s)?,

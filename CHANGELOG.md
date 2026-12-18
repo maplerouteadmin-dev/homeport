@@ -4,6 +4,21 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.2.3 (17 December 2026)
+
+- **Windows: Prepare game sets up its own compiler.** Homeport now checks
+  for a working C compiler before anything else, in a second. If there
+  isn't one, it installs Microsoft's free C++ Build Tools itself (once,
+  10 to 20 minutes, needs the internet); Windows asks you to allow it, so
+  choose **Yes**. You no longer need to install LLVM or Visual Studio
+  yourself, and a missing compiler no longer shows up only after the long
+  steps. Anyone who already has a compiler sees no change.
+- **If Homeport ever closes by itself, it says why the next time it opens**
+  (the note is in the log, ready to send us). Before, it closed without a word.
+- **Prepare keeps its log** in `prepare.log` in the game's folder, written as
+  it goes, so it's there to send us even if Homeport closes partway through.
+  Report a problem includes it.
+
 ## 0.2.2 (17 December 2026)
 
 - **Steam Deck: Prepare game works with one click.** SteamOS has no

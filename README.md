@@ -25,7 +25,7 @@ Questions, or a game you'd like to see next?
 | **Your game** | Your own dump of it: an `.xci` from your cartridge, or an `.nsp` from your account (nxdumptool). Add any updates and DLC you want, each dumped as its own `.nsp` from your console; a cartridge dump that carries its update is used as is. |
 | **Console firmware** | For the console's fonts. If you have ever installed firmware in Ryujinx or a yuzu-family emulator, Homeport finds it there. |
 | **A PC** | Windows 10 or 11, a Vulkan GPU (any GeForce/Radeon from the last ~8 years), 16 GB RAM, about 20 GB of free disk. Or Linux, including a Steam Deck: see [docs/steam-deck.md](docs/steam-deck.md). |
-| **Build tools** | Visual Studio Build Tools (C++), and for faster results LLVM (clang). The first conversion compiles the game. |
+| **Build tools** | None to install yourself: the first time you press Prepare game, Homeport installs Microsoft's free C++ Build Tools if they're missing (Windows asks you to allow it), or on a Steam Deck sets up its own compiler. LLVM (clang) is optional and compiles faster. |
 
 ## Getting started
 
@@ -204,7 +204,7 @@ and the Homeport version.
 |---|---|
 | "No prod.keys in the usual places" | Browse to your `prod.keys`. It must come from your console. |
 | "Console fonts: not found" | Install your console's firmware in Ryujinx or a yuzu-family emulator, or choose its folder in Troubleshooting tools. |
-| Prepare game stops at "Compiling" | Windows: install Visual Studio Build Tools with "Desktop development with C++". SteamOS or a `string.h` error: stay online and press Prepare game again so Homeport can set up its compiler box, or set **Compile on** to **My PC**. |
+| Prepare game stops at "Compiling" or "C compiler" | Windows: press Prepare game again and choose **Yes** when Windows asks to allow the installer; or install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with "Desktop development with C++" yourself. SteamOS or a `string.h` error: stay online and press Prepare game again so Homeport can set up its compiler box, or set **Compile on** to **My PC**. |
 | The game window is black or closes | Homeport shows the last log lines (**Show log** has everything); update your GPU driver. |
 | "is an update, not the base game" | Choose the base game as the game, and add the update to the Updates and DLC list. |
 | Buttons feel swapped | Menu → Controllers → your pad → Layout. |

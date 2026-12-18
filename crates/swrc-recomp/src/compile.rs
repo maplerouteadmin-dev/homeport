@@ -379,9 +379,20 @@ fn check_compiler(tool: &cc::Tool, kind: Kind, opt_level: u32, gcc_flags: &[&str
     result
 }
 
+/// Makes sure a working C compiler is there before any long work starts
+/// (on SteamOS, sets up the compiler box): the same check a build makes.
+/// Returns the compiler's path.
+pub fn ensure_compiler(progress: crate::Progress) -> Result<PathBuf> {
+    Ok(working_compiler(Kind::SharedLibrary, 2, &[], progress)?.path().to_path_buf())
+}
+
 fn working_compiler(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: crate::Progress) -> Result<cc::Tool> {
     let selected = compiler_tool(opt_level, None);
+    // SWRC_TEST_NO_COMPILER=1: act as if no compiler works, to test the
+    // automatic set-up on a machine that has one.
+    let pretend = std::env::var("SWRC_TEST_NO_COMPILER").is_ok_and(|v| v == "1");
     let (compiler_works, failure) = match selected.as_ref() {
+        _ if pretend => (false, "SWRC_TEST_NO_COMPILER=1".to_string()),
         Ok(tool) => match check_compiler(tool, kind, opt_level, gcc_flags, false) {
             Ok(()) => (true, String::new()),
             Err(e) => (false, e),
@@ -400,6 +411,8 @@ fn working_compiler(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: cr
         CompilerBoxChoice::UseBox => distrobox_compiler(kind, opt_level, gcc_flags, progress),
         #[cfg(not(target_os = "linux"))]
         CompilerBoxChoice::UseBox => unreachable!(),
+        #[cfg(windows)]
+        CompilerBoxChoice::NoBox if !user_chose && !disabled => install_build_tools(kind, opt_level, gcc_flags, progress, &failure),
         CompilerBoxChoice::NoBox if cfg!(windows) => Err(Error::Compile(
             "Homeport's C compiler can't find its system files. Install Visual Studio Build Tools with \"Desktop development with C++\" (keep the Windows SDK ticked), then press Prepare game again."
                 .to_string(),
@@ -420,6 +433,96 @@ fn working_compiler(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: cr
             "Homeport's C compiler can't find its system files. Install a working C compiler and its system headers, then try again.\n\nCompiler check: {failure}"
         ))),
     }
+}
+
+/// Windows with no working C compiler: installs Microsoft's free C++ Build
+/// Tools (the compiler, linker and Windows SDK) with Windows' own package
+/// manager, or adds the C++ part to Build Tools that lack it. Windows asks
+/// the player to allow it. SWRC_NO_BOX=1 turns this off.
+#[cfg(windows)]
+fn install_build_tools(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: crate::Progress, failure: &str) -> Result<cc::Tool> {
+    const WORKLOAD: &str = "Microsoft.VisualStudio.Workload.VCTools";
+    progress("compiler.setup", 0, 0);
+    eprintln!(
+        "Installing Microsoft's C++ Build Tools (once, 10 to 20 minutes, needs the internet). Windows will ask you to allow it."
+    );
+    let fail = |what: String| {
+        Error::Compile(format!(
+            "Homeport couldn't install Microsoft's C++ Build Tools: {what}. Install them yourself from https://visualstudio.microsoft.com/visual-cpp-build-tools/ (tick \"Desktop development with C++\"), then press Prepare game again.\n\nCompiler check: {failure}"
+        ))
+    };
+    let installer = PathBuf::from(std::env::var_os("ProgramFiles(x86)").unwrap_or_else(|| "C:\\Program Files (x86)".into()))
+        .join("Microsoft Visual Studio")
+        .join("Installer");
+    // Build Tools already there without the C++ part: add it to that copy.
+    // (Visual Studio itself names it differently; Build Tools go beside it.)
+    let existing: Vec<PathBuf> = quiet(Command::new(installer.join("vswhere.exe")))
+        .args(["-products", "Microsoft.VisualStudio.Product.BuildTools", "-property", "installationPath"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).collect())
+        .unwrap_or_default();
+    // The installers must run with the administrator rights Windows asks
+    // the player for ("Do you want to allow…"); PowerShell's Start-Process
+    // -Verb RunAs shows that prompt and waits.
+    let (program, args): (PathBuf, Vec<String>) = if let Some(path) = existing.first() {
+        (
+            installer.join("setup.exe"),
+            vec![
+                "modify".into(),
+                "--installPath".into(),
+                path.display().to_string(),
+                "--add".into(),
+                WORKLOAD.into(),
+                "--includeRecommended".into(),
+                "--passive".into(),
+                "--norestart".into(),
+            ],
+        )
+    } else {
+        (
+            PathBuf::from("winget"),
+            [
+                "install",
+                "--id",
+                "Microsoft.VisualStudio.2022.BuildTools",
+                "--exact",
+                "--source",
+                "winget",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+                "--disable-interactivity",
+                "--override",
+            ]
+            .map(String::from)
+            .into_iter()
+            .chain([format!("--add {WORKLOAD} --includeRecommended --passive --wait --norestart")])
+            .collect(),
+        )
+    };
+    let quote = |a: &str| format!("'{}'", a.replace('\'', "''"));
+    let arg_list = args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ");
+    let script = format!(
+        "try {{ $p = Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode }} catch {{ exit 1223 }}",
+        quote(&program.display().to_string()),
+        quote(&arg_list)
+    );
+    let status = quiet(Command::new("powershell"))
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .status()
+        .map_err(|e| fail(format!("the installer didn't start ({e})")))?;
+    // 1223: Windows' prompt was answered No (or closed).
+    if status.code() == Some(1223) {
+        return Err(fail("Windows' prompt wasn't allowed: press Prepare game again and choose Yes".into()));
+    }
+    // 3010: installed, a restart is suggested (the compiler works without).
+    if !status.success() && status.code() != Some(3010) {
+        return Err(fail(format!("the installer stopped ({status}); if Windows asked to allow it, it needs a Yes")));
+    }
+    let tool = compiler_tool(opt_level, None).map_err(|e| fail(format!("the compiler wasn't found after installing ({e})")))?;
+    check_compiler(&tool, kind, opt_level, gcc_flags, true).map_err(|e| fail(format!("the compiler didn't work after installing ({})", cap_error_text(&e, 1))))?;
+    progress("compiler.setup", 1, 1);
+    Ok(tool)
 }
 
 #[cfg(target_os = "linux")]
