@@ -235,12 +235,23 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // to nothing (vk::shader::set_bindless_predicated).
         crate::vk::shader::set_bindless_predicated(true);
         k.log_line("[quirks] 0100606026F12000: bindless handles through predicated moves (SWRC_NO_BINDLESS_PREDICATED=1: off)".to_string());
-        // Reversed depth: its base pass draws over the depth its velocity
-        // pass laid down with EQUAL, loosened to LESS_OR_EQUAL, which threw
-        // away the fire boards in the burning village's pits (they write
-        // their own depth, a little nearer). GREATER_OR_EQUAL keeps them.
-        crate::nvn::follow_depth_direction();
-        k.log_line("[quirks] 0100606026F12000: depth-equal passes follow reversed depth".to_string());
+        // Its base pass draws over the depth its velocity pass laid down
+        // with EQUAL, and leaves the cut-out to that test: the fire boards
+        // in the burning village are cut into flame shapes (an alpha test
+        // over scrolling noise) in the velocity pass only. Loosened to
+        // GREATER_OR_EQUAL, every whole board in front of the ground was
+        // drawn: blocky squares and red-orange slabs that flickered, and
+        // round glowing blobs in the far pits. The two passes' depths are
+        // the same here (LESS_OR_EQUAL had dropped the boards only because
+        // depth is reversed), so EQUAL stays EQUAL.
+        crate::nvn::exact_depth_equal();
+        k.log_line("[quirks] 0100606026F12000: depth EQUAL kept exact".to_string());
+        // Niagara writes the fire boards' draw arguments on the GPU each
+        // frame, in slots handed out again every frame. Read when the draws
+        // were recorded, they were another emitter's from a frame before:
+        // a fire drew part of its mesh, or nothing (a third of the frames).
+        crate::vk::set_gpu_indirect(true);
+        k.log_line("[quirks] 0100606026F12000: indirect draws counted on the GPU (SWRC_NO_GPU_INDIRECT=1: off)".to_string());
         k.log_line("[quirks] 0100606026F12000: texture copies to memory, command buffer fences, GPU buffer copies, layered targets (SWRC_NO_LAYERED=1: off), pool arrays from separate slot 0 (SWRC_NO_POOL_SEPARATE=1: off)".to_string());
     }
     if matches!(k.program_id, SWORD | SHIELD) {

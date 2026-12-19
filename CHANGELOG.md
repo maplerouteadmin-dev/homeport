@@ -4,6 +4,13 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.3.3 (18 December 2026)
+
+- **Final Fantasy Resonance: the village fires burn steadily.** In 0.3.2
+  they flashed and flickered, with fires vanishing for a frame and square
+  patches around them; the far fire pits showed round orange blobs. Tested
+  on Windows; not yet on a Steam Deck.
+
 ## 0.3.2 (18 December 2026)
 
 - **Final Fantasy Resonance starts and plays, and is looking for testers**
