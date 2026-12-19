@@ -1,0 +1,103 @@
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/AstOptimizer.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/AstOptimizer.cs
+@@ -27,7 +27,13 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+                         // use, and removing the assignment removed the operation itself (the reduction kernel c7830fac
+                         // lost its atomicMin on 2026-10-13; every translation ran in DebugMode since, to avoid this).
+                         bool sideEffects = HasSideEffects(assignment.Source);
+-                        bool isWorthPropagating = !sideEffects && (propVar.Uses.Count == 1 || IsWorthPropagating(assignment.Source));
++                        // Homeport (Final Fantasy Resonance, 2026-12-18): a load from memory the shader also writes,
++                        // folded into its use, moved past the stores between them. Niagara's particle compaction scans
++                        // alive flags in shared memory (load s[i + 1], store s[i + 1] = s[i], ...); the load then read
++                        // the value just stored, the particles got wrong slots and the fires were not drawn. Per game:
++                        // TranslationFlags.KeepMemoryLoads.
++                        bool keptLoad = context.KeepMemoryLoads && IsMemoryLoad(assignment.Source);
++                        bool isWorthPropagating = !sideEffects && !keptLoad && (propVar.Uses.Count == 1 || IsWorthPropagating(assignment.Source));
+ 
+                         // TOTK: SPIR-V passes call arguments by pointer to a variable (StructuredProgram copies them
+                         // into temporaries); folding an expression into a call argument breaks GenerateCall.
+@@ -76,6 +82,31 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+             return false;
+         }
+ 
++        private static bool IsMemoryLoad(IAstNode source)
++        {
++            if (source is not AstOperation op)
++            {
++                return false;
++            }
++
++            if ((op.Inst & Instruction.Mask) == Instruction.ImageLoad)
++            {
++                return true;
++            }
++
++            return (op.Inst & Instruction.Mask) == Instruction.Load && op.StorageKind is
++                StorageKind.StorageBuffer or
++                StorageKind.LocalMemory or
++                StorageKind.SharedMemory or
++                StorageKind.SharedMemory8 or
++                StorageKind.SharedMemory16 or
++                StorageKind.GlobalMemory or
++                StorageKind.GlobalMemoryS8 or
++                StorageKind.GlobalMemoryS16 or
++                StorageKind.GlobalMemoryU8 or
++                StorageKind.GlobalMemoryU16;
++        }
++
+         private static bool IsWorthPropagating(IAstNode source)
+         {
+             if (source is not AstOperation srcOp)
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgram.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgram.cs
+@@ -18,9 +18,13 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+             ShaderDefinitions definitions,
+             ResourceManager resourceManager,
+             TargetLanguage targetLanguage,
+-            bool debugMode)
++            bool debugMode,
++            bool keepMemoryLoads = false)
+         {
+-            StructuredProgramContext context = new(attributeUsage, definitions, resourceManager, debugMode);
++            StructuredProgramContext context = new(attributeUsage, definitions, resourceManager, debugMode)
++            {
++                KeepMemoryLoads = keepMemoryLoads,
++            };
+ 
+             for (int funcIndex = 0; funcIndex < functions.Count; funcIndex++)
+             {
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgramContext.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgramContext.cs
+@@ -32,6 +32,9 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+         public ResourceManager ResourceManager { get; }
+         public bool DebugMode { get; }
+ 
++        // Homeport: see TranslationFlags.KeepMemoryLoads.
++        public bool KeepMemoryLoads { get; init; }
++
+         public StructuredProgramContext(
+             AttributeUsage attributeUsage,
+             ShaderDefinitions definitions,
+--- a/src/Ryujinx.Graphics.Shader/Translation/TranslationFlags.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/TranslationFlags.cs
+@@ -10,5 +10,9 @@ namespace Ryujinx.Graphics.Shader.Translation
+         VertexA = 1 << 0,
+         Compute = 1 << 1,
+         DebugMode = 1 << 2,
++
++        // Homeport: loads from memory a shader can write (shared, local, storage, global memory, images) stay where
++        // they are, not folded into their use (see AstOptimizer).
++        KeepMemoryLoads = 1 << 3,
+     }
+ }
+--- a/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
+@@ -331,7 +331,8 @@ namespace Ryujinx.Graphics.Shader.Translation
+                 definitions,
+                 resourceManager,
+                 Options.TargetLanguage,
+-                Options.Flags.HasFlag(TranslationFlags.DebugMode));
++                Options.Flags.HasFlag(TranslationFlags.DebugMode),
++                Options.Flags.HasFlag(TranslationFlags.KeepMemoryLoads));
+ 
+             int geometryVerticesPerPrimitive = Definitions.OutputTopology switch
+             {

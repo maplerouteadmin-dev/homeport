@@ -205,9 +205,11 @@ impl SwrcApp {
         let names: Vec<String> = self.profiles.visible().iter().map(|p| p.name.clone()).collect();
         let quiet = if names.is_empty() { "Add who plays".to_owned() } else { names.join(", ") };
         let who = row(ui, if names.is_empty() { "☺" } else { "" }, "Profiles", &quiet);
-        if let Some((avatar, colour)) = self.profiles.visible().first().map(|p| (p.avatar, p.colour)) {
+        if let Some((avatar, colour, look)) = self.profiles.visible().first().map(|p| (p.avatar, p.colour, p.look)) {
             let r = Rect::from_center_size(pos2(who.rect.left() + 20.0, who.rect.center().y), Vec2::splat(26.0));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(r).sense(egui::Sense::empty()), |ui| profile_pic(ui, avatar, colour, 13.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r).sense(egui::Sense::empty()), |ui| {
+                profile_pic(ui, avatar, colour, look, 13.0)
+            });
         }
         if who.clicked() {
             self.carry_out(ui.ctx(), Do::Profiles);

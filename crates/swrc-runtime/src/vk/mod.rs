@@ -32,6 +32,23 @@ pub fn copies_guest() -> bool {
     COPIES_GUEST.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static WARP32: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WARP32_STAGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Per game: compute and fragment shaders run in groups of 32 invocations,
+/// a Maxwell warp, where the GPU would pick another size (AMD: 64). The
+/// translated shaders' shuffles and ballots assume 32 lanes; in groups of
+/// 64, Civilization VII's water mask came out wrong in squares on a Steam
+/// Deck. Set before the device is made. SWRC_NO_WARP32=1: off.
+pub fn set_warp32(on: bool) {
+    WARP32.store(on && !crate::env_flag!("SWRC_NO_WARP32"), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The stages whose pipelines ask for subgroups of 32 (`set_warp32`).
+pub fn warp32_stages() -> vk::ShaderStageFlags {
+    vk::ShaderStageFlags::from_raw(WARP32_STAGES.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 static IMPORT_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Where guest memory is copied to the GPU (AMD on Linux), the pools the
@@ -43,6 +60,20 @@ pub fn set_import_written(on: bool) {
 
 fn import_written_wanted() -> bool {
     IMPORT_WRITTEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static WRITES_IMPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game, with `set_import_written`: GPU buffer copies and fills, and
+/// image-to-buffer copies, into guest memory that is copied to the GPU
+/// import the target's pool and run on the GPU in order, instead of
+/// falling back to a CPU copy at record time (Backend::written_in_place).
+pub fn set_writes_imported(on: bool) {
+    WRITES_IMPORTED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn writes_imported() -> bool {
+    WRITES_IMPORTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static LAYERED_TARGETS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -76,6 +107,21 @@ pub fn set_storage_images(on: bool) {
 
 pub fn storage_images() -> bool {
     (STORAGE_IMAGES.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_STORAGE_IMAGES")) && !crate::env_flag!("SWRC_NO_STORAGE_IMAGES")
+}
+
+static TEXEL_BUFFERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Texel buffers: textures and images of buffer type (HLSL Buffer<> and
+/// RWBuffer<>) are bound as views of their guest memory. Off, draws and
+/// dispatches using them are skipped. Per game for now (quirks.rs: Unreal
+/// Engine titles); SWRC_TEXEL_BUFFERS=1 turns it on for any game,
+/// SWRC_NO_TEXEL_BUFFERS=1 off.
+pub fn set_texel_buffers(on: bool) {
+    TEXEL_BUFFERS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn texel_buffers() -> bool {
+    (TEXEL_BUFFERS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_TEXEL_BUFFERS")) && !crate::env_flag!("SWRC_NO_TEXEL_BUFFERS")
 }
 
 static VIEW_LEVELS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -519,9 +565,30 @@ impl Device {
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
         let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
         let mut push_props = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
-        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut host_props).push_next(&mut push_props);
+        let mut v11_props = vk::PhysicalDeviceVulkan11Properties::default();
+        let mut v13_props = vk::PhysicalDeviceVulkan13Properties::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut host_props)
+            .push_next(&mut push_props)
+            .push_next(&mut v11_props)
+            .push_next(&mut v13_props);
         unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
         let limits = props2.properties.limits;
+        // Subgroups of 32 for the titles that need them (`set_warp32`), where
+        // the GPU can be asked for them and wouldn't use 32 by itself.
+        let warp32 = if WARP32.load(std::sync::atomic::Ordering::Relaxed)
+            && v13.subgroup_size_control != 0
+            && v11_props.subgroup_size != 32
+            && (v13_props.min_subgroup_size..=v13_props.max_subgroup_size).contains(&32)
+        {
+            v13_props.required_subgroup_size_stages & (vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT)
+        } else {
+            vk::ShaderStageFlags::empty()
+        };
+        WARP32_STAGES.store(warp32.as_raw(), std::sync::atomic::Ordering::Relaxed);
+        if !warp32.is_empty() {
+            eprintln!("[vk] subgroups of 32 for {warp32:?} (the GPU's own size: {})", v11_props.subgroup_size);
+        }
         let host_pointer_align = host_props.min_imported_host_pointer_alignment.max(0x1000);
         let host_memory = host_memory.then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
         #[cfg(target_os = "linux")]

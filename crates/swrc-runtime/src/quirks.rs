@@ -162,6 +162,87 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // one thread at a time (emit.rs SERIALIZED). Emulated core
         // scheduling, the first fix, made frames of 50-130 ms on the island.
     }
+    if k.program_id == UE5_0100606026F12000 {
+        // Unreal Engine's compute passes write images and texel buffers
+        // (RWBuffer<>), and the CPU reads some results back (a count read
+        // back after "New Game" went below zero and the game crashed
+        // loading the opening; the copy order and fences below fixed that).
+        crate::vk::set_storage_images(true);
+        crate::vk::set_storage_on_demand(true);
+        crate::vk::set_texel_buffers(true);
+        crate::vk::set_import_written(true);
+        // Copied guest memory (a Steam Deck): buffer copies the GPU should
+        // do in order, after the passes before them, were done by the CPU
+        // at once. The game read a value not written yet and crashed in
+        // its own code (function 0x9653350, a read at guest 0x104) a few
+        // hundred frames in; SWRC_NO_HOST_IMPORT=1 on a PC did the same.
+        crate::vk::set_writes_imported(true);
+        k.log_line("[quirks] 0100606026F12000: storage images and texel buffers (SWRC_NO_STORAGE_IMAGES=1, SWRC_NO_TEXEL_BUFFERS=1: off)".to_string());
+        // Its font atlas is filled by buffer-to-texture copies. Done on the
+        // GPU only, the texels never reached guest memory, and an image made
+        // again from there later (after its first was parked and dropped)
+        // showed the menu text as grey blocks.
+        crate::nvn::set_texture_copies_to_memory(true);
+        // It waits on syncs fenced inside its command buffers before reusing
+        // its uniform ring: unsignalled, the ring was rewritten before the
+        // queued work read it (a light grid shader looped ~1e9 times on
+        // another shader's constants and the GPU was lost).
+        crate::nvn::set_command_fences(true);
+        // Buffer copies in GPU order: the CPU read back a copy of a compute
+        // shader's results made before the shader ran.
+        crate::vk::set_gpu_copies(true);
+        // Its colour grading table (32x32x32) is drawn in one layered draw;
+        // with layer 0 only, the picture in game came out grey and inverted
+        // (dark where the scene was bright).
+        crate::vk::set_layered_targets(true);
+        crate::nvn::set_zero_layer_views_whole(true);
+        // Its screen-space ray march (cs_b6871050) reads its texture
+        // through a handle the translator could not trace, a 32-entry pool
+        // array; bound empty, it drew hard-edged black blocks over the sky
+        // and walls. The handle is separate texture and sampler slot 0.
+        crate::vk::pipeline::set_pool_arrays_from_separate(!crate::env_flag!("SWRC_NO_POOL_SEPARATE"));
+        // Its half-resolution scene colour (3 levels), which that ray march
+        // samples, gets its smaller levels written by a compute shader
+        // through views of one level each. Taken as the whole texture, every
+        // view wrote level 0 and levels 1-2 stayed black.
+        crate::vk::set_view_levels(!crate::env_flag!("SWRC_NO_VIEW_LEVELS"));
+        // Compute shaders that fill 3D images query their size through the
+        // image's own handle, which no table types: translated as 2D, the
+        // Steam Deck's driver crashed on the 2D view of a 3D image bound for
+        // it (vk::shader::set_tex_from_images).
+        crate::vk::shader::set_tex_from_images(true);
+        // Its GPU particles (Niagara) find each living particle's slot with
+        // a scan over shared memory that loads four words and then stores
+        // over them. The translator folded the later loads into their uses,
+        // after the stores: the scan read its own results, the particles
+        // landed in the wrong slots and the fires in the ground were not
+        // drawn (vk::shader::set_keep_memory_loads).
+        crate::vk::shader::set_keep_memory_loads(true);
+        // It reads back what its compute passes write (a list of requests,
+        // count first). Skipped while their shaders were translated in the
+        // background (a first launch, no shaders cached), the list was never
+        // written and the game crashed in its own code (function 0x9653350,
+        // a read at guest 0x104) around frame 400 of loading a save:
+        // compute dispatches wait for their shader (vk::shader::set_compute_waits).
+        crate::vk::shader::set_compute_waits(true);
+        k.log_line("[quirks] 0100606026F12000: compute dispatches wait for their shader (SWRC_NO_COMPUTE_WAITS=1: off)".to_string());
+        k.log_line("[quirks] 0100606026F12000: shader memory loads kept in place (SWRC_NO_KEEP_MEMORY_LOADS=1: off)".to_string());
+        // Niagara's mesh particles (the fire boards in the burning village's
+        // pits) read their scale with bindless fetches whose handle is set
+        // by predicated moves (float or half data). The translator dropped
+        // those fetches (scale 0): in the depth pass every board was a
+        // point, and the base pass, drawn where depth is equal, showed next
+        // to nothing (vk::shader::set_bindless_predicated).
+        crate::vk::shader::set_bindless_predicated(true);
+        k.log_line("[quirks] 0100606026F12000: bindless handles through predicated moves (SWRC_NO_BINDLESS_PREDICATED=1: off)".to_string());
+        // Reversed depth: its base pass draws over the depth its velocity
+        // pass laid down with EQUAL, loosened to LESS_OR_EQUAL, which threw
+        // away the fire boards in the burning village's pits (they write
+        // their own depth, a little nearer). GREATER_OR_EQUAL keeps them.
+        crate::nvn::follow_depth_direction();
+        k.log_line("[quirks] 0100606026F12000: depth-equal passes follow reversed depth".to_string());
+        k.log_line("[quirks] 0100606026F12000: texture copies to memory, command buffer fences, GPU buffer copies, layered targets (SWRC_NO_LAYERED=1: off), pool arrays from separate slot 0 (SWRC_NO_POOL_SEPARATE=1: off)".to_string());
+    }
     if matches!(k.program_id, SWORD | SHIELD) {
         // Worked before npad style-set update events existed: keep them
         // quiet, so a module built before 2 December still starts (the
@@ -252,6 +333,11 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::vk::set_srgb_storage(!crate::env_flag!("SWRC_NO_SRGB_STORAGE"));
         // ... through views of one mip level, also to make the next levels.
         crate::vk::set_view_levels(!crate::env_flag!("SWRC_NO_VIEW_LEVELS"));
+        // Compute shaders that fill 3D images query their size through the
+        // image's own handle, which no table types: translated as 2D, the
+        // Steam Deck's driver crashed on the 2D view of a 3D image bound for
+        // it (vk::shader::set_tex_from_images).
+        crate::vk::shader::set_tex_from_images(true);
         crate::vk::set_storage_on_demand(!crate::env_flag!("SWRC_NO_STORAGE_ON_DEMAND"));
         k.log_line("[quirks] Civilization VII: storage images".to_string());
         // It copies every object's place and look into one buffer at the
@@ -265,6 +351,11 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // and the graphics driver hung.
         crate::vk::set_import_written(true);
         k.log_line("[quirks] Civilization VII: pools the GPU writes imported where memory is copied".to_string());
+        // Two of its compute shaders shuffle and vote across a warp: run
+        // in groups of 64 (AMD, a Steam Deck), rivers and lakes showed sand-
+        // coloured squares. SWRC_NO_WARP32=1: off.
+        crate::vk::set_warp32(true);
+        k.log_line("[quirks] Civilization VII: shaders run in subgroups of 32 (SWRC_NO_WARP32=1: off)".to_string());
     }
     if matches!(k.program_id, SCARLET | VIOLET | ARCEUS) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
         // They skin characters on the GPU with transform feedback: a

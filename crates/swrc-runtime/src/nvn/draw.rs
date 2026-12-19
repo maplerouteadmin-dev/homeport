@@ -2037,8 +2037,10 @@ fn draw_on(
                 let (addr, size) = if addr != 0 { storage_range(c, (addr, size), cb) } else { (addr, size) };
                 if addr != 0 { Res::Guest { addr, size } } else { Res::Null }
             }
-            Kind::Texture { slot, .. } => {
+            Kind::Texture { slot, part, .. } => {
                 resources.extend((0..b.count).map(|j| {
+                    // (A pool array: the same texture in every element.)
+                    let j = if part != 0 { 0 } else { j };
                     let handle = st.texture_handle(ns, slot, j);
                     let snap = st.samplers.as_ref().and_then(|s| s[ns].get((slot + j) as usize).copied());
                     match texture(c, st, handle, snap) {
@@ -2084,7 +2086,9 @@ fn draw_on(
                 }));
                 continue;
             }
-            Kind::Image { slot, buffer: false, .. } => image_res(c, st, st.images[ns].get(image_slot(slot).unwrap_or(IMAGE_SLOTS)).copied()),
+            Kind::Image { slot, buffer, .. } if !buffer || crate::vk::texel_buffers() => {
+                image_res(c, st, st.images[ns].get(image_slot(slot).unwrap_or(IMAGE_SLOTS)).copied())
+            }
             Kind::Image { .. } => Res::Null,
             // A transform feedback buffer, whole: the shader writes at the
             // offsets in its support buffer.
@@ -2692,9 +2696,18 @@ fn dispatch(c: &mut Exec, g: &mut Backend, st: &DrawState, groups: [u32; 3], ind
                 let (addr, size) = if addr != 0 { storage_range(c, (addr, size), cb) } else { (addr, size) };
                 if addr != 0 { Res::Guest { addr, size } } else { Res::Null }
             }
-            Kind::Texture { slot, .. } => {
+            Kind::Texture { slot, part, .. } => {
                 resources.extend((0..b.count).map(|j| {
-                    let handle = st.texture_handle(ns, slot, j);
+                    let j = if part != 0 { 0 } else { j };
+                    let mut handle = st.texture_handle(ns, slot, j);
+                    // Per game: a texture handle in the images' words of the
+                    // driver bank is the image's (a size query or fetch on an
+                    // image the shader writes; vk::shader::set_tex_from_images).
+                    if handle == 0 && slot & SEPARATE == 0 && crate::vk::shader::tex_from_images() {
+                        if let Some(h) = image_slot(slot + j).and_then(|i| st.images[ns].get(i).copied()) {
+                            handle = h & 0xF_FFFF;
+                        }
+                    }
                     let snap = st.samplers.as_ref().and_then(|s| s[ns].get((slot + j) as usize).copied());
                     match texture(c, st, handle, snap) {
                         Some((surface, sampler, _, swizzle)) => Res::Texture { surface, sampler, swizzle },
@@ -2703,7 +2716,9 @@ fn dispatch(c: &mut Exec, g: &mut Backend, st: &DrawState, groups: [u32; 3], ind
                 }));
                 continue;
             }
-            Kind::Image { slot, buffer: false, .. } => image_res(c, st, st.images[ns].get(image_slot(slot).unwrap_or(IMAGE_SLOTS)).copied()),
+            Kind::Image { slot, buffer, .. } if !buffer || crate::vk::texel_buffers() => {
+                image_res(c, st, st.images[ns].get(image_slot(slot).unwrap_or(IMAGE_SLOTS)).copied())
+            }
             Kind::Image { .. } | Kind::Feedback(_) => Res::Null,
         };
         push_binding(&mut resources, b.count, r);
@@ -2726,7 +2741,13 @@ fn dispatch(c: &mut Exec, g: &mut Backend, st: &DrawState, groups: [u32; 3], ind
             if let Some(Res::Guest { addr, size }) = r {
                 let n = (*size as usize).min(0x10000);
                 let nz = mem.read_vec(*addr, n).map(|v| v.iter().filter(|x| **x != 0).count()).unwrap_or(0);
-                parts.push(format!("{:?}=0x{addr:x}+0x{size:x} nz{nz}/{n}", b.kind));
+                // Small uniform blocks: their first words too.
+                let words = if matches!(b.kind, Kind::Uniform(_)) && *size <= 0x100 {
+                    mem.read_vec(*addr, (*size as usize).min(0x20)).map(|v| format!(" {}", v.iter().map(|x| format!("{x:02x}")).collect::<String>())).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                parts.push(format!("{:?}=0x{addr:x}+0x{size:x} nz{nz}/{n}{words}", b.kind));
             }
         }
         eprintln!("[dispatch] frame {} {} groups {groups:?} {}", super::cmd::PRESENTS.load(Ordering::Relaxed), s.key, parts.join(" "));

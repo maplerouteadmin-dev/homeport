@@ -13,6 +13,7 @@
 //          "tex": {slot: type}, "img": {slot: {type, fmt}}, "attr": {loc: float|sint|uint}, "fout": {idx: ...},
 //          "local": [x, y, z], "shared": bytes, "debug": bool, "reduced": bool, "softfloat64": bool,
 //          "early_fragment_tests": bool, "sbuf_align": int, "subgroup": int, "gather_bias": int,
+//          "tex_from_images": bool, "keep_memory_loads": bool, "bindless_predicated": bool,
 //          "tess": [domain 0 lines|1 triangles|2 quads, spacing 0 equal|1 odd|2 even, clockwise 0|1],
 //          "tfb": {"strides": [4 ints], "locs": [4 hex strings: 128 output word indices each, 0xff unused]} }
 //   Output: <out>/<key>.spv and <out>/<key>.res.json (resource bindings, queried slots, notes).
@@ -42,6 +43,9 @@ static class SwrcXlate
         int _binding = 1;
         public readonly List<string> Notes = new();
         public readonly SortedSet<int> TexQueried = new(), ImgQueried = new();
+        // "tex_from_images": types of texture handles found on no table, taken from image operations on the same
+        // handle in the same shader (a first translation finds them; see Translate).
+        public readonly Dictionary<int, SamplerType> HandleTypes = new();
 
         public Accessor(byte[] code, JsonObject job)
         {
@@ -102,6 +106,11 @@ static class SwrcXlate
             int slot = TexSlot(handle, cbufSlot);
             if (slot >= 0) TexQueried.Add(slot);
             string t = slot >= 0 ? Get("tex", slot) ?? Get("img", slot) : null;
+            if (t == null && HandleTypes.TryGetValue(handle, out SamplerType ht))
+            {
+                Notes.Add($"texture handle {handle:X} (bank {cbufSlot}, slot {slot}): type {ht} of the image on that handle");
+                return ht;
+            }
             if (t == null) { Notes.Add($"texture handle {handle:X} (bank {cbufSlot}, slot {slot}) has no type; using 2D"); return SamplerType.Texture2D; }
             if (t.EndsWith("_depth")) t = t[..^6];
             return t switch
@@ -178,6 +187,9 @@ static class SwrcXlate
         public bool QueryHostSupportsShaderFloat64() => _job["softfloat64"] is not JsonValue v || !(v.TryGetValue<bool>(out bool b) && b);
         public bool QueryHostSupportsTextureShadowLod() => true;
         public int QueryHostGatherBiasPrecision() => _job["gather_bias"] is JsonNode n ? (int)n : 0;
+        // "bindless_predicated" (per game): bindless texture handles followed through predicated moves (see
+        // FollowPredicatedHandle in the vendored translator).
+        public bool QueryBindlessHandleThroughPredicates() => _job["bindless_predicated"] is JsonNode n && (bool)n;
         public bool QueryHostReducedPrecision() => _job["reduced"] is JsonNode n && (bool)n;
         public bool QueryHasUnalignedStorageBuffer() => _job["sbuf_align"] is JsonNode;
         public int QueryHostStorageBufferOffsetAlignment() => _job["sbuf_align"] is JsonNode n ? (int)n : 16;
@@ -194,8 +206,35 @@ static class SwrcXlate
             byte[] code = File.ReadAllBytes((string)job["code"]);
             var acc = new Accessor(code, job);
             var flags = (job["debug"] is JsonNode dbg && !(bool)dbg ? 0 : TranslationFlags.DebugMode) | StageFlags((string)job["stage"]);
+            // "keep_memory_loads" (per game): loads from memory the shader writes stay in place (see
+            // TranslationFlags.KeepMemoryLoads in the vendored translator).
+            if (job["keep_memory_loads"] is JsonNode kml && (bool)kml)
+            {
+                flags |= TranslationFlags.KeepMemoryLoads;
+            }
             var ctx = Translator.CreateContext(0, acc, new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags));
             ShaderProgram p = ctx.Translate();
+            // "tex_from_images" (per game): a texture handle on no table (a size query or fetch on the handle of an
+            // image the shader also writes) took the 2D default; when the shader's image operations on that handle
+            // give its type, translate again with it. Final Fantasy Resonance's compute shaders query the size of
+            // the 3D images they fill; as 2D the query bound a 2D view of a 3D image (the Deck's driver crashed).
+            if (job["tex_from_images"] is JsonNode tfi && (bool)tfi)
+            {
+                var types = new Dictionary<int, SamplerType>();
+                foreach (var img in p.Info.Images)
+                    if (img.CbufSlot == -1 || (img.CbufSlot & 0xffff) == 2) types[img.HandleIndex] = img.Type & ~SamplerType.Shadow;
+                bool again = false;
+                foreach (var tex in p.Info.Textures)
+                    if ((tex.CbufSlot == -1 || (tex.CbufSlot & 0xffff) == 2) && types.TryGetValue(tex.HandleIndex, out SamplerType it) && it != tex.Type)
+                        again = true;
+                if (again)
+                {
+                    acc = new Accessor(code, job);
+                    foreach (var kv in types) acc.HandleTypes[kv.Key] = kv.Value;
+                    ctx = Translator.CreateContext(0, acc, new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags));
+                    p = ctx.Translate();
+                }
+            }
             File.WriteAllBytes(Path.Combine(outDir, key + ".spv"), p.BinaryCode);
             // SWRC_XLATE_GLSL=1: also write the shader as GLSL (reading what a shader does).
             if (Environment.GetEnvironmentVariable("SWRC_XLATE_GLSL") != null)

@@ -97,6 +97,9 @@ pub enum K {
     PauseTransformFeedback,
     ResumeTransformFeedback,
     DrawTransformFeedback,
+    /// FenceSync(cmd, sync, condition, flags): signalled with its submission
+    /// (`set_command_fences`).
+    FenceSync,
     Other,
 }
 
@@ -132,6 +135,7 @@ impl K {
             "BindVertexBuffers" => K::BindVertexBuffers,
             "BindVertexStreamState" => K::BindVertexStreamState,
             "CallCommands" => K::CallCommands,
+            "FenceSync" => K::FenceSync,
             "ClearColor" => K::ClearColor,
             "ClearColori" => K::ClearColori,
             "ClearColorui" => K::ClearColorui,

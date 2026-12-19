@@ -40,6 +40,18 @@ fn stage_flags(s: Stage) -> vk::ShaderStageFlags {
     }
 }
 
+/// `stage`, asking for subgroups of 32 where the title needs them
+/// (super::set_warp32). `warp` is shared by the stages: nothing follows it.
+fn with_warp32<'a>(
+    mut stage: vk::PipelineShaderStageCreateInfo<'a>,
+    warp: &'a vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'a>,
+) -> vk::PipelineShaderStageCreateInfo<'a> {
+    if super::warp32_stages().contains(stage.stage) {
+        stage.p_next = (warp as *const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo).cast();
+    }
+    stage
+}
+
 /// Adds `base` to every Binding decoration.
 pub fn rebase_bindings(spirv: &[u32], base: u32) -> Vec<u32> {
     const OP_DECORATE: u32 = 71;
@@ -174,7 +186,9 @@ pub enum Kind {
     /// A combined texture: its NVN texture slot (or, bound apart, see
     /// `SEPARATE`), whether it is a texel buffer, and its Ryujinx SamplerType
     /// (dimension, array, shadow bits).
-    Texture { slot: u32, buffer: bool, ty: u32 },
+    /// `part`: 0 a combined image and sampler; for a pool array (see
+    /// `POOL_HANDLE`) 1 the images alone, 2 the samplers alone.
+    Texture { slot: u32, buffer: bool, ty: u32, part: u8 },
     /// A storage image slot (the translator's texture slot: 32 + the NVN
     /// image slot), whether it is a texel buffer, and its SamplerType.
     Image { slot: u32, buffer: bool, ty: u32 },
@@ -213,6 +227,8 @@ impl Binding {
         match self.kind {
             Kind::Support | Kind::Uniform(_) => vk::DescriptorType::UNIFORM_BUFFER,
             Kind::Storage { .. } | Kind::Feedback(_) => vk::DescriptorType::STORAGE_BUFFER,
+            Kind::Texture { buffer: false, part: 1, .. } => vk::DescriptorType::SAMPLED_IMAGE,
+            Kind::Texture { buffer: false, part: 2, .. } => vk::DescriptorType::SAMPLER,
             Kind::Texture { buffer: false, .. } => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
             Kind::Texture { buffer: true, .. } => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
             Kind::Image { buffer: false, .. } => vk::DescriptorType::STORAGE_IMAGE,
@@ -230,6 +246,22 @@ pub const SEPARATE: u32 = 1 << 31;
 /// Their first words in the driver bank, and how many of each there can be.
 const SEPARATE_TEXTURE_WORD: i64 = 0x168 / 4;
 const SEPARATE_SAMPLER_WORD: i64 = 0x568 / 4;
+
+/// The translator's handle of a texture (or sampler) array indexed by pool
+/// id, for a handle it could not trace to the driver bank (fully bindless).
+pub const POOL_HANDLE: i64 = 0x4000_0000;
+
+static POOL_FROM_SEPARATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game: pool arrays (`POOL_HANDLE`) bind, in every element, the texture
+/// of separate texture slot 0 with separate sampler slot 0. Final Fantasy
+/// Resonance's screen-space ray march (cs_b6871050) joins exactly those two
+/// driver bank words on every path, but through branches the translator does
+/// not follow, so it made a 32-entry pool array; bound empty, it sampled
+/// black in hard-edged blocks over the sky and walls.
+pub fn set_pool_arrays_from_separate(on: bool) {
+    POOL_FROM_SEPARATE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// The image slot of a translator's handle: 32 + the NVN image slot.
 fn image_slot(handle: i64) -> u32 {
@@ -301,13 +333,21 @@ pub fn bindings(stage: Stage, t: &Translated) -> Vec<Binding> {
     }
     for b in &t.textures {
         let buffer = b.kind & 0xFF == SAMPLER_BUFFER;
+        let pool = b.slot == POOL_HANDLE && !buffer && POOL_FROM_SEPARATE.load(std::sync::atomic::Ordering::Relaxed);
+        let part = match (pool, b.kind & 0xFF, b.separate) {
+            (false, ..) => 0,
+            (true, 0, _) => 2,
+            (true, _, true) => 1,
+            _ => 0,
+        };
         out.push(Binding {
             binding: base + b.binding,
             stage,
             kind: Kind::Texture {
-                slot: texture_slot(b.slot),
+                slot: if pool { SEPARATE } else { texture_slot(b.slot) },
                 buffer,
                 ty: b.kind,
+                part,
             },
             count: b.count.max(1),
             reach: u32::MAX,
@@ -492,9 +532,10 @@ fn build(
     layout: vk::PipelineLayout,
     flags: vk::PipelineCreateFlags,
 ) -> Result<vk::Pipeline, String> {
+    let warp = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
     let infos: Vec<vk::PipelineShaderStageCreateInfo> = stages
         .iter()
-        .map(|(f, m)| vk::PipelineShaderStageCreateInfo::default().stage(*f).module(*m).name(c"main"))
+        .map(|(f, m)| with_warp32(vk::PipelineShaderStageCreateInfo::default().stage(*f).module(*m).name(c"main"), &warp))
         .collect();
     let vb: Vec<vk::VertexInputBindingDescription> = key
         .streams
@@ -1124,10 +1165,8 @@ impl Cache {
             list.sort_by_key(|b| b.binding);
             let (set_layout, layout, push) = self.layout(dev, &list)?;
             let m = self.module(dev, s.key, s.stage, s.t)?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(m)
-                .name(c"main");
+            let warp = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
+            let stage = with_warp32(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main"), &warp);
             let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
             let pipeline =
                 unsafe { dev.device.create_compute_pipelines(pc, &[info], None) }.map_err(|(_, e)| format!("vkCreateComputePipelines ({}): {e}", s.key))?[0];

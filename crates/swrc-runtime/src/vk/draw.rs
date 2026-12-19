@@ -276,6 +276,7 @@ struct SlotRes {
     pool_index: usize,
     blocks: Vec<Block>,
     blocks_used: usize,
+    texel_views: Vec<vk::BufferView>,
 }
 
 /// A whole uniform block's room in GPU memory, kept by its slot: all zero
@@ -311,6 +312,9 @@ fn no_copies() -> [(u64, u64, vk::Buffer, u64, u64); RECENT_COPIES] {
 
 pub struct Resources {
     chunks: Vec<Chunk>,
+    /// The active slot's texel buffer views (destroyed when its submission
+    /// has completed).
+    texel_views: Vec<vk::BufferView>,
     /// The active slot's whole uniform blocks (`block_copy`), and every
     /// slot's memory for them.
     blocks: Vec<Block>,
@@ -505,6 +509,7 @@ impl Resources {
             last_sampler: [None; 4],
             last_sampler_next: 0,
             descriptor_pools: Vec::new(),
+            texel_views: Vec::new(),
             pool_index: 0,
             dummy_buffer: None,
             dummy_storage: None,
@@ -537,6 +542,7 @@ impl Resources {
         std::mem::swap(&mut self.pool_index, &mut o.pool_index);
         std::mem::swap(&mut self.blocks, &mut o.blocks);
         std::mem::swap(&mut self.blocks_used, &mut o.blocks_used);
+        std::mem::swap(&mut self.texel_views, &mut o.texel_views);
     }
 
     /// Stores the active slot `from`'s memory and pools and makes slot
@@ -580,6 +586,9 @@ impl Resources {
         }
         for c in &mut self.chunks {
             c.used = 0;
+        }
+        for v in self.texel_views.drain(..) {
+            unsafe { d.destroy_buffer_view(v, None) };
         }
         self.current = 0;
         for p in &self.descriptor_pools {
@@ -1127,6 +1136,18 @@ impl Resources {
         Ok(self.dummy_storage.unwrap().0)
     }
 
+    /// A texel buffer view of `range` bytes of `buffer` at `offset`, kept
+    /// until the active slot's submission has completed.
+    fn texel_view(&mut self, dev: &Device, buffer: vk::Buffer, offset: u64, range: u64, format: vk::Format) -> Result<vk::BufferView, String> {
+        let v = unsafe {
+            dev.device
+                .create_buffer_view(&vk::BufferViewCreateInfo::default().buffer(buffer).format(format).offset(offset).range(range), None)
+        }
+        .map_err(|e| format!("vkCreateBufferView: {e}"))?;
+        self.texel_views.push(v);
+        Ok(v)
+    }
+
     /// A 1x1 (x6 for cubes) transparent black image of the given view type.
     pub fn dummy_image(&mut self, dev: &Device, cb: vk::CommandBuffer, ty: vk::ImageViewType) -> Result<vk::ImageView, String> {
         if let Some((_, _, v)) = self.dummy_images.get(&ty) {
@@ -1302,6 +1323,14 @@ impl Resources {
                     ty: vk::DescriptorType::STORAGE_TEXEL_BUFFER,
                     descriptor_count: 512,
                 },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::SAMPLED_IMAGE,
+                    descriptor_count: 256,
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::SAMPLER,
+                    descriptor_count: 256,
+                },
             ];
             let p = unsafe {
                 dev.device
@@ -1325,6 +1354,9 @@ impl Resources {
 
     fn destroy_active(&mut self, d: &ash::Device) {
         unsafe {
+            for v in self.texel_views.drain(..) {
+                d.destroy_buffer_view(v, None);
+            }
             for c in self.chunks.drain(..) {
                 d.destroy_buffer(c.buffer, None);
                 d.free_memory(c.memory, None);
@@ -1449,12 +1481,22 @@ pub(crate) fn record_descriptors(
     {
         return;
     }
+    // Texel buffer views (carried in `buffer_infos`), as the array Vulkan
+    // reads: room for all made first, so the pointers stay valid.
+    let mut texel: Vec<vk::BufferView> = Vec::new();
+    let texel_types = [vk::DescriptorType::UNIFORM_TEXEL_BUFFER, vk::DescriptorType::STORAGE_TEXEL_BUFFER];
+    let spans: Vec<_> = spans.collect();
+    texel.reserve(spans.iter().filter(|s| texel_types.contains(&s.1)).map(|s| s.4).sum());
     for (binding, ty, buffer, start, n) in spans {
         // `WriteDescriptorSet` only carries raw pointers. They remain valid
         // through the Vulkan call below; the info lists are not changed.
         let mut w: vk::WriteDescriptorSet<'static> = vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding).descriptor_type(ty);
         w.descriptor_count = n as u32;
-        if buffer {
+        if texel_types.contains(&ty) {
+            let at = texel.len();
+            texel.extend(buffer_infos[start..start + n].iter().map(|i| <vk::BufferView as vk::Handle>::from_raw(vk::Handle::as_raw(i.buffer))));
+            w.p_texel_buffer_view = texel[at..].as_ptr();
+        } else if buffer {
             w.p_buffer_info = buffer_infos[start..start + n].as_ptr();
         } else {
             w.p_image_info = image_infos[start..start + n].as_ptr();
@@ -1919,13 +1961,20 @@ impl Backend {
                     }
                     spans.push((true, start, n));
                 }
-                vk::DescriptorType::COMBINED_IMAGE_SAMPLER => {
+                // (Images and samplers apart: a pool array, see
+                // `pipeline::POOL_HANDLE`.)
+                ty @ (vk::DescriptorType::COMBINED_IMAGE_SAMPLER | vk::DescriptorType::SAMPLED_IMAGE | vk::DescriptorType::SAMPLER) => {
                     let start = image_infos.len();
                     for j in 0..n {
                         let (view, sampler) = views.get(&(i, j)).copied().unwrap_or((vk::ImageView::null(), self.res.dummy_sampler));
                         if view == vk::ImageView::null() {
                             return Err("texture binding without a view".into());
                         }
+                        let (view, sampler) = match ty {
+                            vk::DescriptorType::SAMPLED_IMAGE => (view, vk::Sampler::null()),
+                            vk::DescriptorType::SAMPLER => (vk::ImageView::null(), sampler),
+                            _ => (view, sampler),
+                        };
                         image_infos.push(vk::DescriptorImageInfo {
                             sampler,
                             image_view: view,
@@ -1951,6 +2000,52 @@ impl Backend {
                         });
                     }
                     spans.push((false, start, n));
+                }
+                // Texel buffers (storage or sampled): views of the guest
+                // memory, imported so the writes land there (per game:
+                // super::texel_buffers). The views ride in `buffer_infos`
+                // (record_descriptors turns them back).
+                ty @ (vk::DescriptorType::UNIFORM_TEXEL_BUFFER | vk::DescriptorType::STORAGE_TEXEL_BUFFER) if super::texel_buffers() => {
+                    let storage = ty == vk::DescriptorType::STORAGE_TEXEL_BUFFER;
+                    let start = buffer_infos.len();
+                    for j in 0..n {
+                        let surface = match rs.get(j) {
+                            Some(Res::Texture { surface, .. } | Res::Image { surface, .. }) => Some(*surface),
+                            _ => None,
+                        };
+                        let max_elems = self.dev.limits.max_texel_buffer_elements as u64;
+                        let found = surface.and_then(|s| {
+                            let (format, bpp) = super::target::vk_format(s.format)?;
+                            let elems = (s.width as u64).min(max_elems);
+                            (s.addr != 0 && elems > 0).then_some((s.addr, format, elems * bpp as u64, bpp as u64))
+                        });
+                        let view = match found {
+                            Some((addr, format, size, bpp)) => {
+                                let align = texel_offset_align(&self.dev, storage, bpp);
+                                if storage {
+                                    self.gpu_writes(addr, size);
+                                }
+                                let (buf, off) = self.res.guest_written(&self.dev, mem, addr, size)?;
+                                if crate::env_flag!("SWRC_TEXELLOG") {
+                                    eprintln!("[vk] texel buffer {ty:?} 0x{addr:x}+0x{size:x} {format:?} (offset 0x{off:x}) {:?}", surface);
+                                }
+                                if !off.is_multiple_of(align) {
+                                    return Err(format!("texel buffer 0x{addr:x} at offset 0x{off:x}: not aligned to {align}"));
+                                }
+                                self.res.texel_view(&self.dev, buf, off, size, format)?
+                            }
+                            None => {
+                                let buf = if storage { self.res.dummy_storage(&self.dev)? } else { self.res.dummy_buffer(&self.dev)? };
+                                self.res.texel_view(&self.dev, buf, 0, 0x10000, vk::Format::R32_UINT)?
+                            }
+                        };
+                        buffer_infos.push(vk::DescriptorBufferInfo {
+                            buffer: <vk::Buffer as vk::Handle>::from_raw(vk::Handle::as_raw(view)),
+                            offset: 0,
+                            range: 0,
+                        });
+                    }
+                    spans.push((true, start, n));
                 }
                 // Texel buffers (storage or sampled) are not bound yet.
                 _ => return Err(format!("{:?} bindings are not supported yet", b.kind)),
@@ -2150,4 +2245,29 @@ impl Backend {
         }
         Ok(())
     }
+}
+
+/// The offset alignment a texel buffer view of `bpp`-byte texels needs.
+/// Vulkan 1.3 relaxes minTexelBufferOffsetAlignment (16 on NVIDIA) to one
+/// texel where the device says so: Unreal Engine binds buffers at 8-byte
+/// offsets, and Final Fantasy Resonance's draws and dispatches there were
+/// skipped ("not aligned to 16"). (Texel buffers are per game: quirks.rs.)
+fn texel_offset_align(dev: &super::Device, storage: bool, bpp: u64) -> u64 {
+    static PROPS: std::sync::OnceLock<(u64, bool, u64, bool)> = std::sync::OnceLock::new();
+    let &(sb, ss, ub, us) = PROPS.get_or_init(|| {
+        let mut t = vk::PhysicalDeviceTexelBufferAlignmentProperties::default();
+        let mut p = vk::PhysicalDeviceProperties2::default().push_next(&mut t);
+        unsafe { dev.instance.get_physical_device_properties2(dev.physical, &mut p) };
+        (
+            t.storage_texel_buffer_offset_alignment_bytes,
+            t.storage_texel_buffer_offset_single_texel_alignment == vk::TRUE,
+            t.uniform_texel_buffer_offset_alignment_bytes,
+            t.uniform_texel_buffer_offset_single_texel_alignment == vk::TRUE,
+        )
+    });
+    let (bytes, single) = if storage { (sb, ss) } else { (ub, us) };
+    let bytes = if bytes == 0 { dev.limits.min_texel_buffer_offset_alignment } else { bytes };
+    // (A 3-component format's texel is aligned to one component.)
+    let texel = if bpp == 12 || bpp == 6 || bpp == 3 { bpp / 3 } else { bpp };
+    (if single { bytes.min(texel.max(1)) } else { bytes }).max(1)
 }

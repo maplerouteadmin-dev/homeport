@@ -149,6 +149,17 @@ namespace Ryujinx.Graphics.Shader
         }
 
         /// <summary>
+        /// Homeport: queries whether bindless elimination may follow a texture handle through a chain of predicated
+        /// moves (each a phi of the value set under the predicate and the older one) when the texture instruction is
+        /// under the same predicate.
+        /// </summary>
+        /// <returns>True to follow such chains, false otherwise</returns>
+        bool QueryBindlessHandleThroughPredicates()
+        {
+            return false;
+        }
+
+        /// <summary>
         /// Queries whenever the current draw has written the base vertex and base instance into Constant Buffer 0.
         /// </summary>
         /// <returns>True if the shader translator can assume that the constant buffer contains the base IDs, false otherwise</returns>

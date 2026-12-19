@@ -180,6 +180,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 bindlessHandle = Utils.FindLastOperation(bindlessHandle, block);
 
+                bool throughPredicates = gpuAccessor.QueryBindlessHandleThroughPredicates();
+
+                if (throughPredicates)
+                {
+                    bindlessHandle = FollowPredicatedHandle(bindlessHandle, block);
+                }
+
                 // Some instructions do not encode an accurate sampler type:
                 // - Most instructions uses the same type for 1D and Buffer.
                 // - Query instructions may not have any type.
@@ -216,6 +223,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 Operand src0 = Utils.FindLastOperation(handleCombineOp.GetSource(0), block);
                 Operand src1 = Utils.FindLastOperation(handleCombineOp.GetSource(1), block);
+
+                if (throughPredicates)
+                {
+                    src0 = FollowPredicatedHandle(src0, block);
+                    src1 = FollowPredicatedHandle(src1, block);
+                }
 
                 // For cases where we have a constant, ensure that the constant is always
                 // the second operand.
@@ -351,6 +364,57 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             return false;
+        }
+
+        // Homeport (Final Fantasy Resonance, 2026-12-18): Niagara's mesh vertex shaders read a particle attribute from
+        // the float or the half data buffer, both under one predicate:
+        //   @P0 MOV R40, c2[0x170]; @P0 LOP.OR R52, R40, c2[0x578]; @P0 IADD R58, RZ, R52; @P0 TLD.B R52, R20, R58
+        //   @!P0 MOV R40, c2[0x168]; ...; @!P0 TLD.B ...
+        // Every predicated instruction is a block of its own, so each register is a phi of the value set under P0
+        // and the older one. FindLastOperation picks the source whose block has the texture's condition, but only
+        // one phi deep: the handle stayed a phi, the fetch was dropped and read 0 (the particles' scale: the fire
+        // boards in the depth pass were points, and the base pass, testing for equal depth, drew next to nothing).
+        // Here the handle is followed through copies, additions of zero and further phis.
+        private static Operand FollowPredicatedHandle(Operand handle, BasicBlock block)
+        {
+            for (int depth = 0; depth < 16; depth++)
+            {
+                Operand next = handle;
+
+                if (handle.AsgOp is PhiNode)
+                {
+                    next = Utils.FindLastOperation(handle, block);
+                }
+                else if (handle.AsgOp is Operation op)
+                {
+                    if (op.Inst == Instruction.Copy)
+                    {
+                        next = op.GetSource(0);
+                    }
+                    else if (op.Inst == Instruction.Add && IsZero(op.GetSource(0)))
+                    {
+                        next = op.GetSource(1);
+                    }
+                    else if (op.Inst == Instruction.Add && IsZero(op.GetSource(1)))
+                    {
+                        next = op.GetSource(0);
+                    }
+                }
+
+                if (next == handle)
+                {
+                    break;
+                }
+
+                handle = next;
+            }
+
+            return handle;
+        }
+
+        private static bool IsZero(Operand operand)
+        {
+            return operand.Type == OperandType.Constant && operand.Value == 0;
         }
 
         private static bool TryGetOperation(INode asgOp, out Operation outOperation)

@@ -18,9 +18,13 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             ShaderDefinitions definitions,
             ResourceManager resourceManager,
             TargetLanguage targetLanguage,
-            bool debugMode)
+            bool debugMode,
+            bool keepMemoryLoads = false)
         {
-            StructuredProgramContext context = new(attributeUsage, definitions, resourceManager, debugMode);
+            StructuredProgramContext context = new(attributeUsage, definitions, resourceManager, debugMode)
+            {
+                KeepMemoryLoads = keepMemoryLoads,
+            };
 
             for (int funcIndex = 0; funcIndex < functions.Count; funcIndex++)
             {

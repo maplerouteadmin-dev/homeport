@@ -87,6 +87,9 @@ fn parse_script(text: &str, base: u64) -> Vec<Press> {
                 "ZR" => button::ZR,
                 "PLUS" => button::PLUS,
                 "MINUS" => button::MINUS,
+                // The sticks pressed in.
+                "L3" => button::STICK_L,
+                "R3" => button::STICK_R,
                 "UP" => button::UP | button::STICK_L_UP,
                 "DOWN" => button::DOWN | button::STICK_L_DOWN,
                 "LEFT" => button::LEFT | button::STICK_L_LEFT,

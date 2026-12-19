@@ -238,6 +238,15 @@ impl Program {
     /// The translation job's fields that come from the program itself.
     fn job_fields(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut job = serde_json::Map::new();
+        if self.stage == Stage::Compute && tex_from_images() {
+            job.insert("tex_from_images".into(), true.into());
+        }
+        if keep_memory_loads() {
+            job.insert("keep_memory_loads".into(), true.into());
+        }
+        if bindless_predicated() {
+            job.insert("bindless_predicated".into(), true.into());
+        }
         if let Some((strides, locs)) = self.tfb_layout() {
             let hex = |l: &[u8; 128]| l.iter().map(|b| format!("{b:02x}")).collect::<String>();
             job.insert(
@@ -269,6 +278,18 @@ impl Program {
         if self.stage == Stage::Compute {
             "shared memory sized".hash(&mut h);
         }
+        // Compute translations with texture types from their images (per
+        // game) are kept apart.
+        if self.stage == Stage::Compute && tex_from_images() {
+            "texture types from images".hash(&mut h);
+        }
+        // Translations with memory loads kept in place (per game) too.
+        if keep_memory_loads() {
+            "memory loads kept in place".hash(&mut h);
+        }
+        if bindless_predicated() {
+            "bindless handles through predicated moves".hash(&mut h);
+        }
         // Translations that store captured outputs are kept apart.
         if self.tfb_layout().is_some() {
             "transform feedback".hash(&mut h);
@@ -280,6 +301,71 @@ impl Program {
         self.code.len().hash(&mut h);
         format!("{}_{a:016x}{:08x}", self.stage.name(), h.finish() as u32)
     }
+}
+
+static TEX_FROM_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game (quirks.rs): a compute shader's texture handle that is on no
+/// table takes the type of the image the shader uses on that handle (the
+/// translator's "tex_from_images"), not 2D. SWRC_NO_TEX_FROM_IMAGES=1: off.
+pub fn set_tex_from_images(on: bool) {
+    TEX_FROM_IMAGES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn tex_from_images() -> bool {
+    TEX_FROM_IMAGES.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_TEX_FROM_IMAGES")
+}
+
+static KEEP_MEMORY_LOADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game (quirks.rs): loads from memory a shader can also write (shared,
+/// local, storage and global memory, images) stay where the Maxwell code
+/// has them, not folded into their one use (the translator's
+/// "keep_memory_loads"). Folded, a load moved past stores to the same
+/// place and read what they wrote. SWRC_NO_KEEP_MEMORY_LOADS=1: off.
+pub fn set_keep_memory_loads(on: bool) {
+    KEEP_MEMORY_LOADS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn keep_memory_loads() -> bool {
+    KEEP_MEMORY_LOADS.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_KEEP_MEMORY_LOADS")
+}
+
+static COMPUTE_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game: compute shaders are translated when first dispatched, the
+/// dispatch waiting, instead of being skipped while a background translator
+/// has them. Final Fantasy Resonance reads back what its compute passes
+/// write (a list of requests, count first); with a dispatch left out on a
+/// first launch (no shaders cached), the CPU read a list never written and
+/// crashed in game code (function 0x9653350, a read at guest 0x104) a few
+/// hundred frames in. SWRC_NO_COMPUTE_WAITS=1: off.
+pub fn set_compute_waits(on: bool) {
+    COMPUTE_WAITS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn compute_waits() -> bool {
+    COMPUTE_WAITS.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_COMPUTE_WAITS")
+}
+
+/// Whether `p` may be left to the background translators.
+fn may_wait_in_background(p: &Program) -> bool {
+    !super::pipeline::draws_wait() && !(p.stage == Stage::Compute && compute_waits())
+}
+
+static BINDLESS_PREDICATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game (quirks.rs): a bindless texture handle set by predicated moves
+/// (one per predicate, the texture instruction under the same one) is
+/// followed to its constant buffer words (the translator's
+/// "bindless_predicated"). Otherwise the fetch is dropped and reads 0.
+/// SWRC_NO_BINDLESS_PREDICATED=1: off.
+pub fn set_bindless_predicated(on: bool) {
+    BINDLESS_PREDICATED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn bindless_predicated() -> bool {
+    BINDLESS_PREDICATED.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_BINDLESS_PREDICATED")
 }
 
 /// A resource the SPIR-V binds (from res.json).
@@ -294,6 +380,8 @@ pub struct Binding {
     /// Storage buffers: byte offset of their {address, size} descriptor in
     /// the driver constant bank (c0), or -1.
     pub cb_offset: i64,
+    /// Textures: an image without its sampler (a separate texture).
+    pub separate: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -327,6 +415,7 @@ fn parse_res(json: &[u8]) -> Result<Translated, String> {
                             .filter(|_| e["cb_slot"].as_i64() == Some(0))
                             .map(|w| w * 4)
                             .unwrap_or(-1),
+                        separate: e["separate"].as_bool().unwrap_or(false),
                     })
                     .collect()
             })
@@ -535,7 +624,7 @@ impl Translator {
         }
         // Still translating in the background: answered before any file
         // check (draws ask again every time).
-        if self.background && !super::pipeline::draws_wait() && IN_FLIGHT.lock().unwrap().as_ref().is_some_and(|f| f.contains(&key)) {
+        if self.background && may_wait_in_background(p) && IN_FLIGHT.lock().unwrap().as_ref().is_some_and(|f| f.contains(&key)) {
             return Err(PENDING.to_string());
         }
         crate::stats::span("shader load/translate", || self.translate_new(p, extra, key))
@@ -551,7 +640,7 @@ impl Translator {
             if let Some(e) = FAILED.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()) {
                 return Err(e);
             }
-            if self.background && !super::pipeline::draws_wait() && self.tool.is_some() {
+            if self.background && may_wait_in_background(p) && self.tool.is_some() {
                 translate_in_background(&self.dir, (key, p.clone(), extra.clone()));
                 return Err(PENDING.to_string());
             }
@@ -753,7 +842,8 @@ mod tests {
                 slot: 3,
                 kind: 0,
                 count: 1,
-                cb_offset: -1
+                cb_offset: -1,
+                separate: false
             }]
         );
         assert_eq!(t.textures[0].slot, 45);

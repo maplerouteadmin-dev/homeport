@@ -159,6 +159,23 @@ fn cli_extracts_synthetic_nsp() {
         .unwrap();
     assert!(info.status.success(), "{}", String::from_utf8_lossy(&info.stderr));
     assert!(String::from_utf8_lossy(&info.stdout).contains("0102030405060708"));
+    // Not a game Homeport supports: Prepare's first long step refuses it
+    // before writing anything...
+    let refused = Command::new(bin)
+        .args(["extract", "--keys"])
+        .arg(&keys_path)
+        .arg("--nsp")
+        .arg(&nsp_path)
+        .arg("--out")
+        .arg(&out)
+        .env_remove("SWRC_ALLOW_UNSUPPORTED")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(err.contains("isn't supported by Homeport yet") && err.contains("only prepares the games"), "{err}");
+    assert!(!out.join("exefs").exists());
+    // ...unless the developer override is set.
     let status = Command::new(bin)
         .args(["extract", "--keys"])
         .arg(&keys_path)
@@ -166,6 +183,7 @@ fn cli_extracts_synthetic_nsp() {
         .arg(&nsp_path)
         .arg("--out")
         .arg(&out)
+        .env("SWRC_ALLOW_UNSUPPORTED", "1")
         .status()
         .unwrap();
     assert!(status.success());
@@ -246,6 +264,7 @@ fn cli_extracts_synthetic_xci() {
         .arg(&xci_path)
         .arg("--out")
         .arg(&out)
+        .env("SWRC_ALLOW_UNSUPPORTED", "1")
         .status()
         .unwrap();
     assert!(status.success());

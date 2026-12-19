@@ -882,11 +882,17 @@ impl SwrcApp {
             };
             x = p.text(pos2(x, y), Align2::RIGHT_CENTER, words, plain(14.0), WHITE.gamma_multiply(0.8)).left() - 22.0;
         }
-        let who: Vec<(u8, u32)> = self.profiles.visible().into_iter().map(|p| (p.avatar, p.colour)).take(5).collect();
-        for (avatar, colour) in who.into_iter().rev() {
+        let who: Vec<(u8, u32, Option<u32>)> = self
+            .profiles
+            .visible()
+            .into_iter()
+            .map(|p| (p.avatar, p.colour, p.look))
+            .take(5)
+            .collect();
+        for (avatar, colour, look) in who.into_iter().rev() {
             let r = Rect::from_center_size(pos2(x - 18.0, y), Vec2::splat(36.0));
             p.circle_filled(r.center(), 20.0, WHITE.gamma_multiply(0.9));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| profile_pic(ui, avatar, colour, 18.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| profile_pic(ui, avatar, colour, look, 18.0));
             x -= 46.0;
         }
     }

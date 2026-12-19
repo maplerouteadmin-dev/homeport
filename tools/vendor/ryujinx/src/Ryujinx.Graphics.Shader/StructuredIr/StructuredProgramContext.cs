@@ -32,6 +32,9 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
         public ResourceManager ResourceManager { get; }
         public bool DebugMode { get; }
 
+        // Homeport: see TranslationFlags.KeepMemoryLoads.
+        public bool KeepMemoryLoads { get; init; }
+
         public StructuredProgramContext(
             AttributeUsage attributeUsage,
             ShaderDefinitions definitions,

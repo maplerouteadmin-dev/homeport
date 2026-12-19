@@ -2027,7 +2027,18 @@ impl Backend {
         if w == 0 || h == 0 {
             return Ok(true);
         }
-        let Some((buf, off)) = self.res.guest_in_place(&self.dev, mem, addr, size) else {
+        let (kind, aspect) = (img.kind, img.aspect());
+        // A mip chain holding the guest's bytes as they are, one layer: see
+        // `copy_source`.
+        let chain = img.levels > 1
+            && img.surface.layer_count() == 1
+            && r.d <= 1
+            && !img.depth
+            && super::target::vk_format(img.surface.format).is_some_and(|(v, _)| v == img.format);
+        // (Into guest memory: its pool imported where memory is copied, as
+        // for buffer copies.)
+        let target = if to_image { self.copy_source(mem, addr, size, chain) } else { self.written_in_place(mem, addr, size) };
+        let Some((buf, off)) = target else {
             return Ok(false);
         };
         let copy = vk::BufferImageCopy::default()
@@ -2035,20 +2046,20 @@ impl Backend {
             .buffer_row_length(if row_stride != 0 { (row_blocks * bw as u64) as u32 } else { 0 })
             .image_subresource(
                 vk::ImageSubresourceLayers::default()
-                    .aspect_mask(img.aspect())
+                    .aspect_mask(aspect)
                     .mip_level(level)
-                    .base_array_layer(if img.kind == Kind::Tex3D { 0 } else { r.z.max(0) as u32 })
-                    .layer_count(if img.kind == Kind::Tex3D { 1 } else { r.d.max(1) as u32 }),
+                    .base_array_layer(if kind == Kind::Tex3D { 0 } else { r.z.max(0) as u32 })
+                    .layer_count(if kind == Kind::Tex3D { 1 } else { r.d.max(1) as u32 }),
             )
             .image_offset(vk::Offset3D {
                 x: r.x,
                 y: r.y,
-                z: if img.kind == Kind::Tex3D { r.z.max(0) } else { 0 },
+                z: if kind == Kind::Tex3D { r.z.max(0) } else { 0 },
             })
             .image_extent(vk::Extent3D {
                 width: w,
                 height: h,
-                depth: if img.kind == Kind::Tex3D { r.d.max(1) as u32 } else { 1 },
+                depth: if kind == Kind::Tex3D { r.d.max(1) as u32 } else { 1 },
             });
         if !to_image {
             self.gpu_writes(addr, size);
@@ -2471,6 +2482,49 @@ impl Backend {
         std::mem::take(&mut self.updates)
     }
 
+    /// The imported buffer over [addr, addr + size), for a GPU copy or fill
+    /// into it. Where guest memory is copied to the GPU (a Steam Deck) and
+    /// the pools the GPU writes are imported (`super::set_import_written`),
+    /// the target's pool is imported for it: copied by the CPU instead, at
+    /// record time, Final Fantasy Resonance read back a count its compute
+    /// shaders had not written yet (-1) and crashed in game code
+    /// (guest 0x9653350); SWRC_NO_HOST_IMPORT=1 shows it on a PC. Per game
+    /// (`super::set_writes_imported`).
+    fn written_in_place(&mut self, mem: &GuestMemory, addr: u64, size: u64) -> Option<(vk::Buffer, u64)> {
+        if let Some(r) = self.res.guest_in_place(&self.dev, mem, addr, size) {
+            return Some(r);
+        }
+        if !super::writes_imported() || self.dev.host_memory.is_none() || self.dev.import_all {
+            return None;
+        }
+        let r = self.res.guest_written(&self.dev, mem, addr, size).ok()?;
+        self.gpu_writes(addr, size);
+        Some(r)
+    }
+
+    /// The buffer a GPU copy into an image reads [addr, addr + size) from:
+    /// imported guest memory in place, else (per game, where guest memory
+    /// is copied: `super::set_writes_imported`; `chain`: a one-layer mip
+    /// chain stored as the guest stores it) a copy of it made now. On the
+    /// CPU instead, the texels go to guest memory and the whole image is
+    /// loaded again from there, losing what only the GPU had put in its
+    /// other levels: Final Fantasy Resonance (which fills its streamed
+    /// textures' mips one by one) showed red, green and blue garbage on
+    /// distant ground, stairs and the horizon, different every run, on a
+    /// Steam Deck and with SWRC_NO_HOST_IMPORT=1. (Cube maps, layered
+    /// copies and single-level images stay on the CPU path: through here
+    /// the hero's colours came out wrong, blue and green.)
+    /// SWRC_NO_GPU_UPLOADS=1: off.
+    fn copy_source(&mut self, mem: &GuestMemory, addr: u64, size: u64, chain: bool) -> Option<(vk::Buffer, u64)> {
+        if let Some(r) = self.res.guest_in_place(&self.dev, mem, addr, size) {
+            return Some(r);
+        }
+        if !chain || !super::writes_imported() || self.dev.import_all || crate::env_flag!("SWRC_NO_GPU_UPLOADS") {
+            return None;
+        }
+        self.res.guest(&self.dev, mem, addr, size).ok()
+    }
+
     /// nvnCommandBufferCopyBufferToBuffer in GPU order (`super::gpu_copies`).
     /// False when the target isn't imported guest memory, or the ranges
     /// meet: the caller copies.
@@ -2478,7 +2532,7 @@ impl Backend {
         if size == 0 || (src < dst + size && dst < src + size) {
             return false;
         }
-        let Some((to, to_off)) = self.res.guest_in_place(&self.dev, mem, dst, size) else { return false };
+        let Some((to, to_off)) = self.written_in_place(mem, dst, size) else { return false };
         let Ok((from, from_off)) = self.res.guest(&self.dev, mem, src, size) else { return false };
         let mut open = self.begin_buffer_write(dst, size, Some((src, size)));
         let region = vk::BufferCopy::default().src_offset(from_off).dst_offset(to_off).size(size);
@@ -2494,7 +2548,7 @@ impl Backend {
         if size == 0 || !size.is_multiple_of(4) || !addr.is_multiple_of(4) {
             return false;
         }
-        let Some((buf, off)) = self.res.guest_in_place(&self.dev, mem, addr, size) else { return false };
+        let Some((buf, off)) = self.written_in_place(mem, addr, size) else { return false };
         let mut open = self.begin_buffer_write(addr, size, None);
         let cb = self.cmd();
         unsafe { self.d().cmd_fill_buffer(cb, buf, off, size, value) };

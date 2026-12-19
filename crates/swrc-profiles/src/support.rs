@@ -1,0 +1,508 @@
+//! The games Homeport supports and the versions of each it can prepare: the
+//! one table both Homeport (the list, Prepare game) and `swrc extract` (the
+//! first long step of Prepare) read. A game or version not in it isn't
+//! prepared: the recompiled code and its fixes are made for one build of a
+//! game's code, and another build stops a moment after it starts.
+//!
+//! Games prepared before stay playable: only preparing is checked.
+//! Developers: SWRC_ALLOW_UNSUPPORTED=1 skips the check.
+
+/// The games Homeport supports (title id, name): always in the list, grey
+/// until they're set up here.
+pub const SUPPORTED: &[(&str, &str)] = &[
+    ("01008db008c2c000", "Pokémon Shield"),
+    ("01006f8002326000", "Animal Crossing: New Horizons"),
+    ("01006bb00c6f0000", "The Legend of Zelda: Link's Awakening"),
+    ("0100000000010000", "Super Mario Odyssey"),
+    ("01006a800016e000", "Super Smash Bros. Ultimate"),
+    ("0100abf008968000", "Pokémon Sword"),
+    ("0100a3d008c5c000", "Pokémon Scarlet"),
+    ("01008f6008c5e000", "Pokémon Violet"),
+    ("01004d300c5ae000", "Kirby and the Forgotten Land"),
+    ("010028600ebda000", "Super Mario 3D World + Bowser's Fury"),
+    ("01008cf01baac000", "The Legend of Zelda: Echoes of Wisdom"),
+    ("0100bde00862a000", "Mario Tennis Aces"),
+    ("0100c9c00e25c000", "Mario Golf: Super Rush"),
+    ("01007ef00011e000", "The Legend of Zelda: Breath of the Wild"),
+    ("010093801237c000", "Metroid Dread"),
+    ("010069401adb8000", "Unicorn Overlord"),
+    ("01001f5010dfa000", "Pokémon Legends: Arceus"),
+    ("0100c3601518c000", "Sid Meier's Civilization VII"),
+    ("0100606026f12000", "Final Fantasy Resonance"),
+];
+
+/// Whether a game (title id) is one Homeport supports.
+pub fn is_supported(title_id: u64) -> bool {
+    let t = format!("{title_id:016x}");
+    SUPPORTED.iter().any(|(id, _)| *id == t)
+}
+
+/// A supported game's name, as SUPPORTED spells it.
+pub fn name(title_id: u64) -> Option<&'static str> {
+    let t = format!("{title_id:016x}");
+    SUPPORTED.iter().find(|(id, _)| *id == t).map(|(_, n)| *n)
+}
+
+/// What has been tested for a game, and so what Homeport prepares: the base
+/// game on its own (`base`), the update (its version number and the version
+/// players see), other updates that also work (`also`), and DLC played with
+/// it. The update with every DLC listed here, together, is a tested setup;
+/// so is the base game on its own where `base` says so. DLC is never
+/// required to prepare.
+pub struct Tested {
+    pub title_id: u64,
+    pub base: bool,
+    pub update: Option<(u32, &'static str)>,
+    /// More updates Homeport prepares (version number, the version players
+    /// see), not the tested setup.
+    pub also: &'static [(u32, &'static str)],
+    pub dlc: &'static [(u64, &'static str)],
+    /// The main module's build ID for each version (the start of the NSO
+    /// header's 0x40..0x60, upper-case hex), where known: the recompiled
+    /// code is made for that build.
+    pub builds: &'static [(u32, &'static str)],
+}
+
+/// Every game in SUPPORTED has an entry (a test checks).
+pub const TESTED: &[Tested] = &[
+    Tested {
+        title_id: 0x01008db008c2c000,
+        base: true,
+        update: Some((458752, "1.3.2")),
+        also: &[],
+        dlc: &[(0x01008db008c2d001, "The Isle of Armor"), (0x01008db008c2d002, "The Crown Tundra")],
+        builds: &[(0, "B56CA071216570E8943206F10C3F3F2FC9EEE918"), (458752, "A16802625E7826BF83B6F9708E475B912A9AB7DF")],
+    },
+    Tested {
+        title_id: 0x01006f8002326000,
+        base: true,
+        update: Some((2228224, "3.0.3")),
+        // "Update 28" in Homeport's list: played on a Steam Deck.
+        also: &[(1835008, "2.0.6")],
+        dlc: &[
+            (0x01006f80023273e8, "Happy Home Paradise"),
+            (0x01006f800232712d, "Nintendo Switch Online items"),
+            (0x01006f800232712c, "Special Order Ticket"),
+        ],
+        builds: &[(0, "7FC1BAFF976AECA414520CB89F4616CB"), (2228224, "FF1D1C05670DB6021C85B624A710B963")],
+    },
+    Tested {
+        title_id: 0x01006bb00c6f0000,
+        base: true,
+        update: Some((131072, "1.1.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "AE16F71E002AF8CB059A9A74C4D90F34BA984892"), (131072, "909E904AF78AC1B8DEEFE97AB2CCDB51968F0EC7")],
+    },
+    Tested {
+        title_id: 0x0100000000010000,
+        base: true,
+        update: Some((262144, "1.3.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "3CA12DFAAF9C82DA064D1698DF79CDA1"), (262144, "B424BE150A8E7D78701CBE7A439D9EBF")],
+    },
+    Tested {
+        title_id: 0x01006a800016e000,
+        // The base game on its own was never played (13.0.5 is what the
+        // fixes and online play are made for).
+        base: false,
+        update: Some((2031616, "13.0.5")),
+        also: &[],
+        dlc: &[],
+        builds: &[(2031616, "21450C647B8C5940ED5B68218EA128FD3C5D597D")],
+    },
+    Tested {
+        title_id: 0x0100abf008968000,
+        base: false,
+        update: Some((458752, "1.3.2")),
+        also: &[],
+        dlc: &[(0x0100abf008969001, "The Isle of Armor"), (0x0100abf008969002, "The Crown Tundra")],
+        builds: &[(458752, "A3B75BCD3311385AEED67FBEEB79CBB7BF02F471")],
+    },
+    Tested {
+        title_id: 0x0100a3d008c5c000,
+        base: false,
+        update: Some((786432, "4.0.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(786432, "421C5411B487EB4D049DD065FEC9547773E8E598")],
+    },
+    Tested {
+        title_id: 0x01008f6008c5e000,
+        base: false,
+        update: Some((786432, "4.0.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(786432, "709BFD66115298640155FCC4979DBA151C7CC79A")],
+    },
+    Tested {
+        title_id: 0x01004d300c5ae000,
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "D9BA7DB72FFAFECD07F5F5535DEC05734E59BCE1")],
+    },
+    Tested {
+        title_id: 0x010028600ebda000,
+        base: false,
+        update: Some((262144, "1.2.2")),
+        also: &[],
+        dlc: &[],
+        builds: &[(262144, "635FE25C7CB69847F41B49F19CD9AA8942BF1B50")],
+    },
+    Tested {
+        title_id: 0x01008cf01baac000,
+        base: false,
+        update: Some((196608, "1.1.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(196608, "9F221E1AFA65BA5443E955158AB97DA871E5E41F")],
+    },
+    Tested {
+        title_id: 0x0100bde00862a000,
+        base: false,
+        update: Some((786432, "3.1.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(786432, "32487E7E3D94954E6EB824ABE489B2FC")],
+    },
+    Tested {
+        title_id: 0x0100c9c00e25c000,
+        base: false,
+        update: Some((262144, "4.0.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(262144, "C83882F4352BC4D9BBA8E0907A414C46A2DAD23E")],
+    },
+    Tested {
+        title_id: 0x01007ef00011e000,
+        base: false,
+        update: Some((1114112, "1.9.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(1114112, "CD57B23FA4BBAD65803D9788C01821EE")],
+    },
+    Tested {
+        title_id: 0x010093801237c000,
+        base: false,
+        update: Some((327680, "2.1.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(327680, "646761F643AFEBB379EDD5E6A5151AF2CEF93DC1")],
+    },
+    Tested {
+        title_id: 0x010069401adb8000,
+        base: false,
+        update: Some((262144, "1.05")),
+        also: &[],
+        dlc: &[],
+        builds: &[(262144, "C841FFE2717FF03A13990480C51DA73F091C04FA")],
+    },
+    Tested {
+        title_id: 0x01001f5010dfa000,
+        base: false,
+        update: Some((262144, "1.1.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(262144, "AEE8F150DDA1B5A838806E1A5EA6827AD9F3C51E")],
+    },
+    Tested {
+        title_id: 0x0100c3601518c000,
+        base: false,
+        update: Some((1769472, "1.5.1.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(1769472, "5308BB031E15A89EF8223B5F0F8431FA75CCE6FE")],
+    },
+    Tested {
+        title_id: 0x0100606026f12000,
+        // Played with its 1.0.1 update only.
+        base: false,
+        update: Some((65536, "1.0.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(65536, "84E182F72EE1DA4F477804BD05B54C15")],
+    },
+];
+
+/// The table's entry for a game.
+pub fn tested(title_id: u64) -> Option<&'static Tested> {
+    TESTED.iter().find(|t| t.title_id == title_id)
+}
+
+impl Tested {
+    /// The versions Homeport prepares, oldest first: (version number, the
+    /// version players see; 0 = the game without an update).
+    pub fn allowed(&self) -> Vec<(u32, &'static str)> {
+        let mut v: Vec<(u32, &'static str)> = Vec::new();
+        if self.base {
+            v.push((0, "1.0.0"));
+        }
+        v.extend(self.update);
+        v.extend(self.also.iter().copied());
+        v.sort_by_key(|(n, _)| *n);
+        v.dedup_by_key(|(n, _)| *n);
+        v
+    }
+
+    /// The version players see for a version number Homeport knows.
+    pub fn shown(&self, version: u32) -> Option<&'static str> {
+        self.allowed().into_iter().find(|(n, _)| *n == version).map(|(_, s)| s)
+    }
+}
+
+/// The environment variable that lets developers prepare anything.
+pub const OVERRIDE: &str = "SWRC_ALLOW_UNSUPPORTED";
+
+/// Whether SWRC_ALLOW_UNSUPPORTED is set (to anything but empty or 0).
+pub fn override_set() -> bool {
+    std::env::var(OVERRIDE).is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0")
+}
+
+/// Why a game can't be prepared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The game isn't one Homeport supports.
+    NotSupported { title_id: u64 },
+    /// A supported game, but not a version Homeport prepares. `have` is the
+    /// player's version in words.
+    WrongVersion { title_id: u64, have: String },
+    /// The right version number, but the game's code is another build.
+    WrongBuild { title_id: u64, have: String, found: String, expected: &'static str },
+}
+
+/// The version players see in an update's file name ("Game [v262144][1.1.1].nsp"
+/// gives "1.1.1"), if it says.
+pub fn version_in_name(file_name: &str) -> Option<String> {
+    file_name
+        .split('[')
+        .skip(1)
+        .filter_map(|p| p.split(']').next())
+        .find(|p| {
+            let parts: Vec<&str> = p.split('.').collect();
+            parts.len() >= 2 && parts.iter().all(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit()))
+        })
+        .map(str::to_owned)
+}
+
+/// A version in words: the table's name for it, else `hint` (from the
+/// update's file name), else its number.
+pub fn describe(title_id: u64, version: u32, hint: Option<&str>) -> String {
+    if version == 0 {
+        return "1.0.0 (no update)".to_owned();
+    }
+    if let Some(s) = tested(title_id).and_then(|t| t.shown(version)) {
+        return format!("update {s}");
+    }
+    match hint {
+        Some(h) => format!("update {h}"),
+        None => format!("update {} (version number {version})", version >> 16),
+    }
+}
+
+/// Whether Homeport prepares this game at this version (`version`: the
+/// update's version number, 0 without one; `build_id`: the main module's,
+/// as hex, when known; `hint`: the version from the update's file name).
+pub fn check(title_id: u64, version: u32, build_id: Option<&str>, hint: Option<&str>) -> Result<(), Refusal> {
+    let Some(t) = tested(title_id).filter(|_| is_supported(title_id)) else {
+        return Err(Refusal::NotSupported { title_id });
+    };
+    let have = describe(title_id, version, hint);
+    if !t.allowed().iter().any(|(n, _)| *n == version) {
+        return Err(Refusal::WrongVersion { title_id, have });
+    }
+    if let (Some(found), Some((_, expected))) = (build_id, t.builds.iter().find(|(n, _)| *n == version)) {
+        let found = found.to_ascii_uppercase();
+        if !found.starts_with(expected) {
+            return Err(Refusal::WrongBuild { title_id, have, found, expected });
+        }
+    }
+    Ok(())
+}
+
+/// `check`, unless the developer override is set (`allow`).
+pub fn gate(allow: bool, title_id: u64, version: u32, build_id: Option<&str>, hint: Option<&str>) -> Result<(), Refusal> {
+    if allow { Ok(()) } else { check(title_id, version, build_id, hint) }
+}
+
+/// The versions a game needs, in words: "update 1.3.2", "1.0.0 (no
+/// update) or update 1.3.2", "1.0.0 (no update), update 2.0.6 or update 3.0.3".
+pub fn needs(t: &Tested) -> String {
+    let parts: Vec<String> = t
+        .allowed()
+        .iter()
+        .map(|(n, s)| if *n == 0 { "1.0.0 (no update)".to_owned() } else { format!("update {s}") })
+        .collect();
+    match parts.len() {
+        0 => String::new(),
+        1 => parts[0].clone(),
+        n => format!("{} or {}", parts[..n - 1].join(", "), parts[n - 1]),
+    }
+}
+
+/// What to do about a wrong version, in words.
+fn what_to_do(t: &Tested) -> String {
+    let updates: Vec<&str> = t.allowed().iter().filter(|(n, _)| *n != 0).map(|(_, s)| *s).collect();
+    match (t.base, updates.as_slice()) {
+        (true, []) => "Remove the update file and press Prepare game again.".to_owned(),
+        (_, [u]) if !t.base => format!("Add the {u} update file and press Prepare game again."),
+        (_, [u]) => format!("Add the {u} update file (or remove the update) and press Prepare game again."),
+        (base, _) => {
+            let rec = t.update.map(|(_, s)| s).unwrap_or(updates[updates.len() - 1]);
+            if base {
+                format!("Add one of those update files (best: {rec}), or remove the update, and press Prepare game again.")
+            } else {
+                format!("Add one of those update files (best: {rec}) and press Prepare game again.")
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::NotSupported { title_id } => write!(
+                f,
+                "This game ({title_id:016X}) isn't supported by Homeport yet, so it can't be prepared. \
+                 Every game needs its own work before it plays. \
+                 You can vote for the games you want next on our Discord, in #vote-next-game."
+            ),
+            Refusal::WrongVersion { title_id, have } => {
+                let t = tested(*title_id).expect("a supported game");
+                let game = name(*title_id).unwrap_or("This game");
+                let need = needs(t);
+                let verb = if t.allowed().len() == 1 { "needs" } else { "needs one of" };
+                write!(f, "{game} {verb} {need}; your files are {have}. {}", what_to_do(t))
+            }
+            Refusal::WrongBuild { title_id, have, found, expected } => {
+                let game = name(*title_id).unwrap_or("This game");
+                write!(
+                    f,
+                    "Your {game} files say {have}, but the game's code isn't the build Homeport supports \
+                     (its build ID starts {}, Homeport's starts {}). The files may be damaged or changed: \
+                     dump the game and its update from your console again and press Prepare game again.",
+                    &found[..found.len().min(8)],
+                    &expected[..expected.len().min(8)]
+                )
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHIELD: u64 = 0x01008db008c2c000;
+    const SWORD: u64 = 0x0100abf008968000;
+    const ACNH: u64 = 0x01006f8002326000;
+    const KIRBY: u64 = 0x01004d300c5ae000;
+    const ARCEUS: u64 = 0x01001f5010dfa000;
+    const FFR: u64 = 0x0100606026f12000;
+
+    #[test]
+    fn every_supported_game_has_versions() {
+        for (id, name) in SUPPORTED {
+            let tid = u64::from_str_radix(id, 16).unwrap();
+            let t = tested(tid).unwrap_or_else(|| panic!("{name} has no entry in TESTED"));
+            assert!(!t.allowed().is_empty(), "{name}");
+            for (v, b) in t.builds {
+                assert!(t.allowed().iter().any(|(n, _)| n == v), "{name}: build for a version not allowed");
+                assert!(b.len() >= 32 && b.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()), "{name}: {b}");
+            }
+        }
+        assert_eq!(TESTED.len(), SUPPORTED.len());
+    }
+
+    #[test]
+    fn unsupported_games_are_refused() {
+        let mk8 = 0x0100152000022000;
+        assert_eq!(check(mk8, 0, None, None), Err(Refusal::NotSupported { title_id: mk8 }));
+        let m = check(mk8, 1507328, None, None).unwrap_err().to_string();
+        assert!(m.contains("isn't supported") && m.contains("#vote-next-game"), "{m}");
+        assert!(!m.contains(OVERRIDE));
+        // The override lets it through.
+        assert_eq!(gate(true, mk8, 0, None, None), Ok(()));
+    }
+
+    #[test]
+    fn the_right_version_passes() {
+        assert_eq!(check(SWORD, 458752, None, None), Ok(()));
+        assert_eq!(check(SWORD, 458752, Some("a3b75bcd3311385aeed67fbeeb79cbb7bf02f471000000000000000000000000"), None), Ok(()));
+        assert_eq!(check(SHIELD, 0, None, None), Ok(()));
+        assert_eq!(check(SHIELD, 458752, Some("A16802625E7826BF83B6F9708E475B912A9AB7DF000000"), None), Ok(()));
+        assert_eq!(check(KIRBY, 0, None, None), Ok(()));
+        // Smash needs its update.
+        assert!(matches!(check(0x01006a800016e000, 0, None, None), Err(Refusal::WrongVersion { .. })));
+        assert_eq!(check(0x01006a800016e000, 2031616, None, None), Ok(()));
+    }
+
+    #[test]
+    fn final_fantasy_resonance_needs_its_1_0_1_update() {
+        assert_eq!(name(FFR), Some("Final Fantasy Resonance"));
+        assert_eq!(check(FFR, 65536, None, Some("1.0.1")), Ok(()));
+        // The main module's build ID as the 1.0.1 update's NSO header has it.
+        assert_eq!(check(FFR, 65536, Some("84e182f72ee1da4f477804bd05b54c1500000000000000000000000000000000"), None), Ok(()));
+        assert!(matches!(check(FFR, 65536, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        let m = check(FFR, 0, None, None).unwrap_err().to_string();
+        assert_eq!(
+            m,
+            "Final Fantasy Resonance needs update 1.0.1; your files are 1.0.0 (no update). \
+             Add the 1.0.1 update file and press Prepare game again."
+        );
+        assert_eq!(version_in_name("FINAL FANTASY RESONANCE [0100606026F12800][v65536][1.0.1][UPD].nsp").as_deref(), Some("1.0.1"));
+    }
+
+    #[test]
+    fn animal_crossing_takes_all_its_versions() {
+        for v in [0, 1835008, 2228224] {
+            assert_eq!(check(ACNH, v, None, None), Ok(()), "{v}");
+        }
+        let m = check(ACNH, 2097152, None, Some("3.0.1")).unwrap_err().to_string();
+        assert_eq!(
+            m,
+            "Animal Crossing: New Horizons needs one of 1.0.0 (no update), update 2.0.6 or update 3.0.3; \
+             your files are update 3.0.1. Add one of those update files (best: 3.0.3), or remove the update, \
+             and press Prepare game again."
+        );
+    }
+
+    #[test]
+    fn a_wrong_version_names_both() {
+        let m = check(ARCEUS, 0, None, None).unwrap_err().to_string();
+        assert_eq!(
+            m,
+            "Pokémon Legends: Arceus needs update 1.1.1; your files are 1.0.0 (no update). \
+             Add the 1.1.1 update file and press Prepare game again."
+        );
+        let m = check(ARCEUS, 327680, None, Some("1.2.0")).unwrap_err().to_string();
+        assert!(m.contains("your files are update 1.2.0."), "{m}");
+        let m = check(ARCEUS, 327680, None, None).unwrap_err().to_string();
+        assert!(m.contains("your files are update 5 (version number 327680)."), "{m}");
+        let m = check(SHIELD, 393216, None, None).unwrap_err().to_string();
+        assert!(m.contains("needs one of 1.0.0 (no update) or update 1.3.2;") && m.contains("(or remove the update)"), "{m}");
+        let m = check(KIRBY, 65536, None, Some("1.1.0")).unwrap_err().to_string();
+        assert!(m.contains("needs 1.0.0 (no update); your files are update 1.1.0. Remove the update file"), "{m}");
+        assert_eq!(gate(true, ARCEUS, 0, None, None), Ok(()));
+    }
+
+    #[test]
+    fn another_build_of_the_right_version_is_refused() {
+        // Scarlet's code under Violet's title: same version number.
+        let e = check(0x01008f6008c5e000, 786432, Some("421C5411B487EB4D049DD065FEC9547773E8E598"), None).unwrap_err();
+        assert!(matches!(e, Refusal::WrongBuild { .. }));
+        assert!(e.to_string().contains("starts 421C5411, Homeport's starts 709BFD66"), "{e}");
+        // Each of the pair passes with its own.
+        assert_eq!(check(0x0100a3d008c5c000, 786432, Some("421c5411b487eb4d049dd065fec9547773e8e598"), None), Ok(()));
+    }
+
+    #[test]
+    fn versions_from_file_names() {
+        assert_eq!(version_in_name("Pokémon Legends Arceus [01001F5010DFA800][v262144][1.1.1][UPD].nsp").as_deref(), Some("1.1.1"));
+        assert_eq!(version_in_name("Animal Crossing New Horizons[3.0.1].nsp").as_deref(), Some("3.0.1"));
+        assert_eq!(version_in_name("Super Mario Odyssey [0100000000010800][v1.3.0][v262144].nsp"), None);
+        assert_eq!(version_in_name("Game [0100ABCD12345000][v0].nsp"), None);
+    }
+}

@@ -4,6 +4,28 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.3.2 (18 December 2026)
+
+- **Final Fantasy Resonance starts and plays, and is looking for testers**
+  (with its 1.0.1 update). Tested on Windows: the opening and the village
+  with its fires. It hasn't been tested on a Steam Deck yet.
+- **Metroid Dread: cutscenes no longer skip frames** on a PC: they play
+  smoothly at 60 fps.
+- **Civilization VII on the Steam Deck: rivers and lakes no longer show
+  square patches.**
+- **Rounder, softer profile pictures**, and a new one: an **adventurer you
+  can customise** (boy or girl, three hair styles, six hair colours, five
+  skin tones), with buttons beside the picture in the list of profiles.
+- **Homeport now only prepares the games and versions it supports.**
+  Prepare game checks your game and its update before the long steps. A
+  game that isn't on the list isn't prepared (vote for it in
+  #vote-next-game on our Discord), and the "Try anyway" button is gone. A
+  supported game with another update is told which update it needs, for
+  example: "Pokémon Legends: Arceus needs update 1.1.1; your files are 1.0.0
+  (no update). Add the 1.1.1 update file and press Prepare game again." This
+  replaces a crash a second after Play. The versions are in the README's
+  list of games. Games you already prepared keep playing as before.
+
 ## 0.3.1 (18 December 2026)
 
 - **Steam Deck: games no longer close a few seconds after Play** when the

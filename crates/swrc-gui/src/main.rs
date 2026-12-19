@@ -109,6 +109,7 @@ mod sync;
 mod updater;
 mod window;
 
+use swrc_profiles::support;
 use window::Page;
 
 /// What the drive picker is choosing.
@@ -416,7 +417,9 @@ struct SwrcApp {
     link_open: bool,
     /// Prepare was pressed for a game Homeport doesn't support yet: the
     /// warning shown before it starts (its title id).
-    unsupported_ask: Option<u64>,
+    /// Why Prepare game won't prepare the chosen game (not supported, or
+    /// not a version Homeport prepares), shown until closed.
+    prepare_refusal: Option<String>,
     /// The Play online with friends window, and its servers found on this
     /// network (None: still looking), the address typed, and a note.
     online_open: bool,
@@ -538,7 +541,7 @@ impl Default for SwrcApp {
             sync_open: false,
             sync_note: String::new(),
             link_open: false,
-            unsupported_ask: None,
+            prepare_refusal: None,
             online_open: false,
             online_found: Default::default(),
             online_addr: String::new(),
@@ -653,6 +656,7 @@ impl SwrcApp {
                 if !blockers.is_empty() {
                     return Err(format!("Not ready to prepare yet:\n{}", blockers.join("\n")));
                 }
+                self.prepare_check()?;
                 let mut c = Vec::new();
                 // A working C compiler first (set up if missing: SteamOS's
                 // box, Windows' Build Tools), so a missing one shows in
@@ -709,6 +713,23 @@ impl SwrcApp {
                 vec![games::play_args(&self.play_target, &slot)?]
             }
         })
+    }
+
+    /// Whether Homeport prepares the chosen game with the chosen update
+    /// (games::prepare_check). Err: why not, in plain words.
+    fn prepare_check(&self) -> Result<(), String> {
+        let nsp = Path::new(self.nsp.trim());
+        let updates: Vec<(Option<u32>, Option<String>)> = self
+            .extras
+            .iter()
+            .map(|e| Path::new(e.trim()))
+            .filter(|p| dump_kind(p) == DumpKind::Update)
+            .map(|p| (peek_version(p), p.file_name().and_then(|n| n.to_str()).and_then(support::version_in_name)))
+            .collect();
+        // The base game's own version, from an .nsp's content list (a game
+        // card image may hold an update: `swrc extract` checks those).
+        let base = nsp.extension().is_some_and(|x| x.eq_ignore_ascii_case("nsp")).then(|| peek_version(nsp)).flatten();
+        games::prepare_check(peek_title_id(nsp), base, &updates, support::override_set())
     }
 
     /// The tested setups for the chosen game, and what the chosen updates
@@ -1235,7 +1256,7 @@ impl SwrcApp {
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.label(egui::RichText::new("Played by").color(brand::MUTED));
                                                 for p in players {
-                                                    profile_pic(ui, p.avatar, p.colour, 9.0);
+                                                    profile_pic(ui, p.avatar, p.colour, p.look, 9.0);
                                                     ui.label(egui::RichText::new(&p.name).color(brand::TEXT));
                                                 }
                                             });
@@ -2305,6 +2326,7 @@ impl SwrcApp {
         enum Op {
             Colour(swrc_profiles::Uid, u32),
             Avatar(swrc_profiles::Uid, u8),
+            Look(swrc_profiles::Uid, u32),
             Rename(swrc_profiles::Uid, String),
             Hide(swrc_profiles::Uid),
             Show(swrc_profiles::Uid, String),
@@ -2343,7 +2365,7 @@ impl SwrcApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                let pic = profile_pic(ui, p.avatar, p.colour, 26.0).on_hover_text(format!(
+                                let pic = profile_pic(ui, p.avatar, p.colour, p.look, 26.0).on_hover_text(format!(
                                     "{}: click for the next picture",
                                     swrc_profiles::avatar::NAMES[p.avatar as usize % swrc_profiles::avatar::NAMES.len()]
                                 ));
@@ -2386,6 +2408,52 @@ impl SwrcApp {
                                     });
                                 }
                             });
+                            if p.avatar == swrc_profiles::avatar::HERO {
+                                let look = p.look.unwrap_or(swrc_profiles::avatar::DEFAULT_LOOK);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add_space(54.0);
+                                    ui.label(egui::RichText::new("Customise").size(11.0).color(brand::MUTED));
+                                    let body = swrc_profiles::avatar::look_body(look);
+                                    if ui
+                                        .small_button(egui::RichText::new(swrc_profiles::avatar::BODY_NAMES[body as usize]).color(brand::TEAL))
+                                        .on_hover_text("Switch between boy and girl")
+                                        .clicked()
+                                    {
+                                        ops.push(Op::Look(p.id, swrc_profiles::avatar::with_look_body(look, body + 1)));
+                                    }
+                                    let hair = swrc_profiles::avatar::look_hair(look);
+                                    if ui
+                                        .small_button(egui::RichText::new(format!("Hair {}", hair + 1)).color(brand::TEAL))
+                                        .on_hover_text("Next hair style")
+                                        .clicked()
+                                    {
+                                        ops.push(Op::Look(p.id, swrc_profiles::avatar::with_look_hair(look, hair + 1)));
+                                    }
+                                    let hair_colour = swrc_profiles::avatar::look_hair_colour(look);
+                                    if ui
+                                        .small_button(
+                                            egui::RichText::new(swrc_profiles::avatar::HAIR_COLOUR_NAMES[hair_colour as usize]).color(brand::TEAL),
+                                        )
+                                        .on_hover_text("Next hair colour")
+                                        .clicked()
+                                    {
+                                        ops.push(Op::Look(
+                                            p.id,
+                                            swrc_profiles::avatar::with_look_hair_colour(look, hair_colour + 1),
+                                        ));
+                                    }
+                                    let skin = swrc_profiles::avatar::look_skin(look);
+                                    if ui
+                                        .small_button(
+                                            egui::RichText::new(swrc_profiles::avatar::SKIN_NAMES[skin as usize]).color(brand::TEAL),
+                                        )
+                                        .on_hover_text("Next skin tone")
+                                        .clicked()
+                                    {
+                                        ops.push(Op::Look(p.id, swrc_profiles::avatar::with_look_skin(look, skin + 1)));
+                                    }
+                                });
+                            }
                         });
                     ui.add_space(4.0);
                 }
@@ -2399,7 +2467,7 @@ impl SwrcApp {
                     ui.label(egui::RichText::new("Removed from this computer").size(12.0).color(brand::MUTED));
                     for p in removed {
                         ui.horizontal(|ui| {
-                            profile_pic(ui, p.avatar, p.colour, 9.0);
+                            profile_pic(ui, p.avatar, p.colour, p.look, 9.0);
                             ui.label(egui::RichText::new(&p.name).size(12.0).color(brand::MUTED));
                             if shown.len() < swrc_profiles::MAX && ui.small_button("Bring back").clicked() {
                                 ops.push(Op::Show(p.id, p.name.clone()));
@@ -2422,6 +2490,7 @@ impl SwrcApp {
                 match op {
                     Op::Colour(id, c) => s.set_colour(&id, c),
                     Op::Avatar(id, a) => s.set_avatar(&id, a),
+                    Op::Look(id, look) => s.set_look(&id, look),
                     Op::Rename(id, name) => s.rename(&id, &name),
                     Op::Hide(id) => s.hide(&id),
                     Op::Show(id, name) => {
@@ -3668,47 +3737,43 @@ impl SwrcApp {
             if open_link {
                 self.link_open = true;
             }
-            if let Some(t) = self.unsupported_ask {
-                let mut answer = None;
-                egui::Window::new("This game isn't supported yet")
+            if let Some(message) = self.prepare_refusal.clone() {
+                let mut close = false;
+                let mut discord = false;
+                egui::Window::new("Homeport can't prepare this game")
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                     .show(ui.ctx(), |ui| {
                         ui.set_max_width(460.0);
-                        ui.label(format!(
-                            "Homeport only plays the games on its list so far, and this one ({t:016X}) isn't on it. Every game needs its own work, so it will most likely stop during Prepare game or when you play."
-                        ));
-                        ui.add_space(6.0);
-                        ui.label("You can vote for the games you want next on our Discord, in #vote-next-game.");
+                        ui.label(&message);
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            if ui.add(Self::big("Cancel", brand::TEAL)).clicked() {
-                                answer = Some(false);
+                            if ui.add(Self::big("OK", brand::TEAL)).clicked() {
+                                close = true;
                             }
-                            if ui
-                                .add(Self::big("Try anyway (experimental)", brand::MUTED))
-                                .on_hover_text("Prepare it anyway: it takes a while and will most likely not work")
-                                .clicked()
+                            if message.contains("#vote-next-game")
+                                && discord::address().is_some()
+                                && ui.add(Self::big("Vote on Discord", brand::MUTED)).clicked()
                             {
-                                answer = Some(true);
+                                discord = true;
                             }
                         });
                     });
-                match answer {
-                    Some(true) => {
-                        self.unsupported_ask = None;
-                        self.start(Action::Prepare);
-                    }
-                    Some(false) => self.unsupported_ask = None,
-                    None => {}
+                if discord {
+                    self.open_discord(ui.ctx());
+                }
+                if close || discord {
+                    self.prepare_refusal = None;
                 }
             }
             match clicked {
-                // A game that isn't supported yet: warn first (it can still be tried).
-                Some(0) => match peek_title_id(Path::new(self.nsp.trim())) {
-                    Some(t) if !games::is_supported(t) => self.unsupported_ask = Some(t),
-                    _ => self.start(Action::Prepare),
+                // A game or version Homeport doesn't prepare: say why, and
+                // don't start (`swrc extract` checks again, with the code's
+                // build ID).
+                Some(0) => match self.prepare_check() {
+                    Err(message) => self.prepare_refusal = Some(message),
+                    Ok(()) => self.start(Action::Prepare),
                 },
                 Some(1) => self.play(output.clone()),
                 Some(2) => self.add_to_steam(&output),
@@ -4064,15 +4129,16 @@ fn emulator_game_dirs_in(roaming: &Path, dirs: &mut Vec<PathBuf>) {
 }
 
 /// A profile's picture, `radius` points across half (clickable).
-fn profile_pic(ui: &mut egui::Ui, avatar: u8, colour: u32, radius: f32) -> egui::Response {
+fn profile_pic(ui: &mut egui::Ui, avatar: u8, colour: u32, look: Option<u32>, radius: f32) -> egui::Response {
     let d = radius * 2.0;
     let px = ((d * ui.ctx().pixels_per_point()).ceil() as usize).clamp(16, 256);
-    let id = egui::Id::new(("profile_pic", avatar, colour, px));
+    let look = look.unwrap_or(swrc_profiles::avatar::DEFAULT_LOOK);
+    let id = egui::Id::new(("profile_pic", avatar, colour, look, px));
     let tex = ui.ctx().data(|m| m.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
-        let rgb = swrc_profiles::avatar::render(avatar, colour, px, px);
+        let rgb = swrc_profiles::avatar::render_look(avatar, colour, look, px, px);
         let pixels = rgb.iter().map(|p| egui::Color32::from_rgb((p >> 16) as u8, (p >> 8) as u8, *p as u8)).collect();
         let tex = ui.ctx().load_texture(
-            format!("profile_pic_{avatar}_{colour:06x}_{px}"),
+            format!("profile_pic_{avatar}_{colour:06x}_{look}_{px}"),
             egui::ColorImage::new([px, px], pixels),
             egui::TextureOptions::LINEAR,
         );

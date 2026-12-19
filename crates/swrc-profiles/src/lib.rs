@@ -10,6 +10,7 @@
 //! profile's saves) and by Homeport (the Profiles window, save sync).
 
 pub mod avatar;
+pub mod support;
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -32,7 +33,9 @@ pub struct Profile {
     pub colour: u32,
     /// The picture (avatar::NAMES).
     pub avatar: u8,
-    /// When the name, colour or picture last changed (the newer one wins in
+    /// Packed character options; absent profiles use avatar::DEFAULT_LOOK.
+    pub look: Option<u32>,
+    /// When the name, colour, picture or character look last changed (the newer one wins in
     /// sync).
     pub modified: u64,
     /// Removed here: hidden, never deleted (sync doesn't carry removals,
@@ -158,11 +161,13 @@ fn profile_from_json(v: &Value) -> Option<Profile> {
         .and_then(|x| x.as_u64())
         .map(|a| a as u8 % avatar::COUNT)
         .unwrap_or_else(|| COLOURS.iter().position(|c| *c == colour).unwrap_or(0) as u8 % avatar::COUNT);
+    let look = v.get("look").and_then(|x| x.as_u64()).map(|x| avatar::normalise_look(x as u32));
     Some(Profile {
         id: parse(text("id"))?,
         name: if name.is_empty() { "Player".into() } else { name },
         colour,
         avatar,
+        look,
         modified: num("modified"),
         hidden: v.get("hidden").and_then(|x| x.as_bool()).unwrap_or(false),
         last_game: text("last_game").chars().take(80).collect(),
@@ -182,6 +187,9 @@ fn profile_to_json(p: &Profile, with_hidden: bool) -> Value {
     });
     if with_hidden && p.hidden {
         v["hidden"] = true.into();
+    }
+    if let Some(look) = p.look {
+        v["look"] = avatar::normalise_look(look).into();
     }
     v
 }
@@ -311,6 +319,7 @@ impl Store {
             name: if name.is_empty() { "Player".into() } else { name },
             colour,
             avatar,
+            look: None,
             modified: now_secs(),
             hidden: false,
             last_game: String::new(),
@@ -397,6 +406,16 @@ impl Store {
         }
     }
 
+    pub fn set_look(&mut self, id: &Uid, look: u32) {
+        let look = avatar::normalise_look(look);
+        if let Some(p) = self.get_mut(id)
+            && p.look != Some(look)
+        {
+            p.look = Some(look);
+            p.modified = now_secs();
+        }
+    }
+
     /// Removes a profile here: hidden, never deleted (its saves stay, and
     /// another machine keeps it).
     pub fn hide(&mut self, id: &Uid) {
@@ -421,7 +440,7 @@ impl Store {
     }
 
     /// Takes in another machine's profiles: new ones are added, the same
-    /// id takes the newer name, colour and picture and the latest game played. One
+    /// id takes the newer name, colour, picture and look and the latest game played. One
     /// removed here stays removed here. Whether anything changed.
     pub fn merge(&mut self, theirs: &[Profile]) -> bool {
         let mut changed = false;
@@ -429,7 +448,8 @@ impl Store {
             match self.get_mut(&t.id) {
                 Some(p) => {
                     if t.modified > p.modified {
-                        (p.name, p.colour, p.avatar, p.modified) = (t.name.clone(), t.colour, t.avatar, t.modified);
+                        (p.name, p.colour, p.avatar, p.look, p.modified) =
+                            (t.name.clone(), t.colour, t.avatar, t.look, t.modified);
                         changed = true;
                     }
                     if t.last_played > p.last_played {
@@ -631,6 +651,21 @@ mod tests {
     }
 
     #[test]
+    fn old_json_uses_default_look() {
+        let v = json!([{
+            "id": hex(&local_user_id(1)),
+            "name": "Old player",
+            "colour": "#2f7fd8",
+            "avatar": avatar::HERO,
+            "modified": 7
+        }]);
+        let profiles = from_list(&v);
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].look, None);
+        assert_eq!(profiles[0].look.unwrap_or(avatar::DEFAULT_LOOK), avatar::DEFAULT_LOOK);
+    }
+
+    #[test]
     fn add_and_count() {
         let mut s = Store::default();
         s.ensure_one();
@@ -652,6 +687,8 @@ mod tests {
         let mut b = a.clone();
         // Renamed there later; a new one there; removed here.
         b.profiles[0].name = "Annie".into();
+        let newer_look = avatar::with_look_hair_colour(avatar::DEFAULT_LOOK, 5);
+        b.profiles[0].look = Some(newer_look);
         b.profiles[0].modified = a.profiles[0].modified + 10;
         let c_id = b.add();
         a.hide(&b_id);
@@ -660,6 +697,7 @@ mod tests {
         let theirs = from_list(&b.export());
         assert!(a.merge(&theirs));
         assert_eq!(a.get(&local_user_id(1)).unwrap().name, "Annie");
+        assert_eq!(a.get(&local_user_id(1)).unwrap().look, Some(newer_look));
         assert_eq!(a.get(&local_user_id(1)).unwrap().last_game, "Game");
         assert!(a.get(&b_id).unwrap().hidden);
         assert!(a.get(&c_id).is_some());
@@ -695,11 +733,16 @@ mod tests {
         let id = s.add();
         s.rename(&id, "  A very long name that goes on and on beyond the limit ");
         s.set_colour(&id, 0x123456);
+        s.set_avatar(&id, avatar::HERO);
+        let look = avatar::with_look_skin(avatar::with_look_body(avatar::DEFAULT_LOOK, 1), 4);
+        s.set_look(&id, look);
         s.played(&id, "Some game");
         s.hide(&s.profiles[0].id.clone());
         s.migrated = true;
         s.save(&path).unwrap();
         assert_eq!(Store::load(&path), s);
+        assert_eq!(Store::load(&path).get(&id).unwrap().look, Some(look));
+        assert_eq!(Store::load(&path).to_json()["profiles"][1]["look"], look);
         assert!(s.get(&id).unwrap().name.len() <= 32);
         let _ = std::fs::remove_dir_all(&dir);
     }

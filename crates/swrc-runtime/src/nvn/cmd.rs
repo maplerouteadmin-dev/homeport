@@ -228,6 +228,61 @@ pub fn set_count_small_blocks(on: bool) {
     COUNT_SMALL_BLOCKS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static COMMAND_FENCES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// nvnCommandBufferFenceSync: the sync gets the job number of the submission
+/// holding it, so a wait on it lasts until the GPU queue has run that far.
+/// Off, it is never written: a wait on it returns at once, and a title
+/// that reuses memory once the sync is reached (Unreal Engine's uniform
+/// ring) overwrote what queued work had yet to read. Per game (quirks.rs);
+/// SWRC_CMD_FENCES=1 for any.
+pub fn set_command_fences(on: bool) {
+    COMMAND_FENCES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn command_fences() -> bool {
+    COMMAND_FENCES.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_CMD_FENCES")
+}
+
+/// The syncs fenced in `ops` and the lists they call (to `depth` 8).
+fn fence_syncs(st: &mut State, ops: &[Op], out: &mut Vec<u64>, depth: u32) {
+    for op in ops {
+        match op.kind {
+            K::FenceSync => out.push(op.x[1]),
+            K::CallCommands | K::CopyCommands if depth < 8 => {
+                for h in op.data.as_chunks::<8>().0 {
+                    let h = st.current(u64::from_le_bytes(*h));
+                    if let Some(called) = st.lists.get(&h).map(|e| e.0.clone()) {
+                        fence_syncs(st, &called, out, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+static ZERO_LAYER_VIEWS_WHOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// With layered targets on: a render-target view that sets layers 0 and a
+/// count of 0 binds the whole texture (Unreal Engine sets the layer flag on
+/// every view; its 32x32x32 colour grading table, drawn in one 32-instance
+/// draw, otherwise kept only the last instance's slice in layer 0). Per game
+/// (quirks.rs).
+pub fn set_zero_layer_views_whole(on: bool) {
+    ZERO_LAYER_VIEWS_WHOLE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+static COPIES_TO_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A buffer-to-texture copy done on the GPU also puts the texels in the
+/// texture's guest memory, as on the console: an image made again from that
+/// memory later (its first one parked and dropped while another surface
+/// used the address) has them. Per game (quirks.rs): it costs a CPU copy.
+pub fn set_texture_copies_to_memory(on: bool) {
+    COPIES_TO_MEMORY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl MemUse {
     fn record(&mut self) {
         let exact = COUNT_SMALL_BLOCKS.load(std::sync::atomic::Ordering::Relaxed);
@@ -818,6 +873,11 @@ fn frame_time_histogram() {
         v.push(us);
     }
     if v.len() >= 300 {
+        // SWRC_FRAMETIMES=2: each frame's time too, in milliseconds.
+        if crate::envs::var("SWRC_FRAMETIMES").is_some_and(|v| v == "2") {
+            let list: Vec<String> = v.iter().map(|u| format!("{:.1}", *u as f64 / 1000.0)).collect();
+            eprintln!("[frametimes] each: {}", list.join(" "));
+        }
         v.sort_unstable();
         let p = |q: f64| v[((v.len() - 1) as f64 * q) as usize] as f64 / 1000.0;
         let over = v.iter().filter(|&&u| u > 34_500).count();
@@ -1113,8 +1173,19 @@ pub fn handler(name: &str) -> Option<Handler> {
                     })
                     .collect()
             };
+            let mut syncs = Vec::new();
+            if command_fences() {
+                let mut st = state().lock().unwrap();
+                for l in &lists {
+                    fence_syncs(&mut st, l, &mut syncs, 0);
+                }
+            }
             let count = lists.len();
             let n = enqueue(Job::Submit(Exec::from_call(c), lists));
+            for sync in syncs {
+                c.w32(sync + 4, 1);
+                c.w64(sync + 8, n);
+            }
             if oplog_now() {
                 eprintln!("[op] submit of {count} lists: job {n} (done {}) from {:x}", done_job(), c.cpu.x[30]);
             }
@@ -1333,10 +1404,12 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                 // Layered targets bound whole (no layer chosen by the view):
                 // the pass renders all their layers (the fewest of them).
                 let layers = if crate::vk::layered_targets() {
+                    let zero_whole = ZERO_LAYER_VIEWS_WHOLE.load(std::sync::atomic::Ordering::Relaxed);
                     let whole = |i: usize, t: &Target| {
                         let v = op.data.get(i * ENTRY + TEXTURE_CAPTURE..(i + 1) * ENTRY).unwrap_or(&[]);
                         let w = u32::from_le_bytes(v.get(0..4).and_then(|b| b.try_into().ok()).unwrap_or([0; 4]));
-                        (w & 2 == 0 && t.depth > 1).then_some(t.depth)
+                        let layers = u32::from_le_bytes(v.get(4..8).and_then(|b| b.try_into().ok()).unwrap_or([0; 4]));
+                        ((w & 2 == 0 || (zero_whole && layers == 0)) && t.depth > 1).then_some(t.depth)
                     };
                     let all: Vec<Option<u32>> = colors
                         .iter()
@@ -1659,7 +1732,13 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                         Ok(direct)
                     });
                     match done {
-                        Ok(true) => continue,
+                        Ok(true) => {
+                            if !to_buffer && COPIES_TO_MEMORY.load(std::sync::atomic::Ordering::Relaxed) {
+                                let image_stride = state().lock().unwrap().copy_strides.1;
+                                let _ = copy_texels_into(c, t, r, level, buffer, true, row_stride, image_stride, false);
+                            }
+                            continue;
+                        }
                         Ok(false) => {}
                         Err(e) => {
                             gpu_error(c, "texture/buffer copy", e);
@@ -1764,6 +1843,8 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
             // Other counters are not counted (they report 0, or the clock
             // for timestamps): nothing to reset.
             K::ResetCounter => {}
+            // (Its sync was given the submission's job when submitted.)
+            K::FenceSync if command_fences() => {}
             _ if {
                 let mut g = gpu();
                 super::draw::execute(c, op, g.as_deref_mut())
@@ -3128,6 +3209,15 @@ fn show_on(system: &crate::services::System, n: u64, frame: crate::display::Fram
         for (p, buttons) in held.iter().enumerate().take(crate::input::scripted_players()) {
             system.input.set_player(p, Some((*buttons, left(*buttons), right(*buttons))));
         }
+    }
+    // SWRC_FRAME_HASH=1: a hash of each frame shown (how long each picture
+    // of a movie stays on screen).
+    if crate::env_flag!("SWRC_FRAME_HASH") {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in frame.rgba.iter().step_by(61) {
+            h = (h ^ *b as u64).wrapping_mul(0x100000001b3);
+        }
+        eprintln!("[framehash] {n} {h:016x}");
     }
     // Live scripted runs keep the newest frame in live.bmp (every 15th).
     if crate::env_flag!("SWRC_PRESS_LIVE") && n.is_multiple_of(15) {

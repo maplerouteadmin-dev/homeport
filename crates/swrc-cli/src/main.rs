@@ -256,6 +256,8 @@ struct Loaded {
     meta: Metadata,
     /// The update's file and NCAs, when one was given.
     update: Option<(File, Vec<(Entry, Nca)>)>,
+    /// The version players see, from the chosen update's file name.
+    update_hint: Option<String>,
     /// DLC: the file each came from, and its add-on content NCAs.
     dlc: Vec<(PathBuf, File, NcaList)>,
 }
@@ -349,6 +351,7 @@ fn load(common: &Common) -> Result<Loaded> {
         loaded.meta.contents.extend(contents);
         println!("Update v{} found ({}).", version >> 16, up.display());
         loaded.update = Some((file, ncas));
+        loaded.update_hint = up.file_name().and_then(|n| n.to_str()).and_then(swrc_profiles::support::version_in_name);
     }
     // DLC: every add-on content NCA in each file (a file may hold several).
     let mut seen = std::collections::HashSet::new();
@@ -412,6 +415,7 @@ fn load_base(common: &Common, keys: &KeySet) -> Result<Loaded> {
         ncas,
         meta,
         update: None,
+        update_hint: None,
         dlc: Vec::new(),
     };
     if let Some((_, up)) = update_ncas.iter().find(|(_, n)| n.content_type == ContentType::Program) {
@@ -716,6 +720,51 @@ fn extract(mut loaded: Loaded, out: &Path) -> Result<Metadata> {
     let json = serde_json::to_vec_pretty(&loaded.meta)?;
     fs::write(out.join("meta.json"), json)?;
     Ok(loaded.meta)
+}
+
+/// The main module's build ID (NSO header 0x40..0x60, hex) in the code
+/// the game runs: the update's, else the base game's.
+fn main_build_id(loaded: &mut Loaded) -> Result<String> {
+    let update_program = loaded
+        .update
+        .as_ref()
+        .and_then(|(_, ncas)| ncas.iter().find(|(_, n)| n.content_type == ContentType::Program).map(|(_, n)| n.clone()));
+    let (file, nca) = match (update_program, loaded.update.as_mut()) {
+        (Some(n), Some((f, _))) => (f, n),
+        _ => {
+            let n = loaded.ncas.iter().find(|(_, n)| n.content_type == ContentType::Program).map(|(_, n)| n.clone()).context("no program")?;
+            (&mut loaded.file, n)
+        }
+    };
+    let idx = exefs_index(&nca)?;
+    let (mut r, p) = pfs0_for_section(file, &nca, idx)?;
+    let e = p.entries.iter().find(|e| e.name == "main").context("no main module")?;
+    let mut h = [0u8; 0x60];
+    r.seek(SeekFrom::Start(e.offset))?;
+    r.read_exact(&mut h)?;
+    if &h[..4] != b"NSO0" {
+        bail!("main is not an NSO");
+    }
+    Ok(hex::encode(&h[0x40..0x60]))
+}
+
+/// Prepare's gate: Homeport only prepares the games it supports, at the
+/// versions it supports (swrc_profiles::support), checked here before the
+/// long steps so no way of preparing gets past it. Developers:
+/// SWRC_ALLOW_UNSUPPORTED=1.
+fn check_supported(loaded: &mut Loaded) -> Result<()> {
+    use swrc_profiles::support;
+    let title = u64::from_str_radix(&loaded.meta.title_id, 16).context("reading the title id")?;
+    let build = main_build_id(loaded).ok();
+    let verdict = support::check(title, loaded.meta.version, build.as_deref(), loaded.update_hint.as_deref());
+    match verdict {
+        Ok(()) => Ok(()),
+        Err(r) if support::override_set() => {
+            println!("{} is set: preparing anyway ({r})", support::OVERRIDE);
+            Ok(())
+        }
+        Err(r) => bail!("{r}\n(Homeport only prepares the games and game versions it supports.)"),
+    }
 }
 
 /// The NVN programs in a BNSH shader file: each record holds the control
@@ -1112,7 +1161,8 @@ fn run() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&loaded.meta)?);
         }
         Command::Extract(e) => {
-            let loaded = load(&e.common)?;
+            let mut loaded = load(&e.common)?;
+            check_supported(&mut loaded)?;
             let meta = extract(loaded, &e.out)?;
             println!("extracted title {} to {}", meta.title_id, e.out.display());
         }
@@ -1730,7 +1780,17 @@ fn choose_profile(store: &mut swrc_profiles::Store, title: &str, ask: bool, mult
                     } else {
                         format!("Last played {}: {}", p.last_game, swrc_runtime::saveinfo::date_text(p.last_played))
                     }],
-                    thumb: Some((160, 90, swrc_profiles::avatar::render(p.avatar, p.colour, 160, 90))),
+                    thumb: Some((
+                        160,
+                        90,
+                        swrc_profiles::avatar::render_look(
+                            p.avatar,
+                            p.colour,
+                            p.look.unwrap_or(swrc_profiles::avatar::DEFAULT_LOOK),
+                            160,
+                            90,
+                        ),
+                    )),
                     last: p.id == current,
                 })
                 .collect();
@@ -1829,7 +1889,11 @@ fn set_console_users(store: &swrc_profiles::Store, who: &swrc_profiles::Uid) {
             .map(|p| User {
                 uid: p.id,
                 name: p.name.clone(),
-                picture: std::sync::Arc::new(swrc_profiles::avatar::jpeg(p.avatar, p.colour)),
+                picture: std::sync::Arc::new(swrc_profiles::avatar::jpeg_look(
+                    p.avatar,
+                    p.colour,
+                    p.look.unwrap_or(swrc_profiles::avatar::DEFAULT_LOOK),
+                )),
             })
             .collect(),
         index,

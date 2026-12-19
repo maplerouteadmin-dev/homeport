@@ -7,33 +7,36 @@ use std::process::Command;
 
 use crate::runtimes;
 
-/// The games Homeport supports (title id, name): always in the list, grey
-/// until they're set up here.
-pub const SUPPORTED: &[(&str, &str)] = &[
-    ("01008db008c2c000", "Pokémon Shield"),
-    ("01006f8002326000", "Animal Crossing: New Horizons"),
-    ("01006bb00c6f0000", "The Legend of Zelda: Link's Awakening"),
-    ("0100000000010000", "Super Mario Odyssey"),
-    ("01006a800016e000", "Super Smash Bros. Ultimate"),
-    ("0100abf008968000", "Pokémon Sword"),
-    ("0100a3d008c5c000", "Pokémon Scarlet"),
-    ("01008f6008c5e000", "Pokémon Violet"),
-    ("01004d300c5ae000", "Kirby and the Forgotten Land"),
-    ("010028600ebda000", "Super Mario 3D World + Bowser's Fury"),
-    ("01008cf01baac000", "The Legend of Zelda: Echoes of Wisdom"),
-    ("0100bde00862a000", "Mario Tennis Aces"),
-    ("0100c9c00e25c000", "Mario Golf: Super Rush"),
-    ("01007ef00011e000", "The Legend of Zelda: Breath of the Wild"),
-    ("010093801237c000", "Metroid Dread"),
-    ("010069401adb8000", "Unicorn Overlord"),
-    ("01001f5010dfa000", "Pokémon Legends: Arceus"),
-    ("0100c3601518c000", "Sid Meier's Civilization VII"),
-];
+/// The games Homeport supports, and the versions of each it prepares: one
+/// table, shared with `swrc extract` (swrc_profiles::support).
+pub use swrc_profiles::support::{SUPPORTED, TESTED, Tested, is_supported};
+use swrc_profiles::support;
 
-/// Whether a game (title id) is one Homeport supports.
-pub fn is_supported(title_id: u64) -> bool {
-    let t = format!("{title_id:016x}");
-    SUPPORTED.iter().any(|(id, _)| *id == t)
+/// Whether Prepare game may start: Homeport only prepares the games in
+/// SUPPORTED, at the versions in TESTED. `title`: the game's title id when
+/// the dump says; `base`: the base dump's own version, if it could be read;
+/// `updates`: each chosen update's version (if it could be read) and the
+/// version in its file name. Whatever can't be read here is left to
+/// `swrc extract`, which checks again with the game's code (and its build
+/// ID) before the long steps. `allow`: the developer override
+/// (SWRC_ALLOW_UNSUPPORTED). Err: why not, in plain words.
+pub fn prepare_check(title: Option<u64>, base: Option<u32>, updates: &[(Option<u32>, Option<String>)], allow: bool) -> Result<(), String> {
+    let Some(title) = title.filter(|_| !allow) else { return Ok(()) };
+    if !is_supported(title) {
+        return Err(support::Refusal::NotSupported { title_id: title }.to_string());
+    }
+    // The newest update is the one used (as `swrc extract` does).
+    let (version, hint) = if updates.is_empty() {
+        match base {
+            Some(v) => (v, None),
+            None => return Ok(()),
+        }
+    } else if updates.iter().any(|(v, _)| v.is_none()) {
+        return Ok(());
+    } else {
+        updates.iter().filter_map(|(v, h)| Some(((*v)?, h.clone()))).max_by_key(|(v, _)| *v).unwrap()
+    };
+    support::check(title, version, None, hint.as_deref()).map_err(|r| r.to_string())
 }
 
 /// Games sold as two versions: they share one block in the list (title ids,
@@ -58,102 +61,6 @@ pub fn pair_of(title_id: &str) -> Option<&'static ([&'static str; 2], &'static s
 /// Games that load code modules (NROs) of their own as they play:
 /// Prepare extracts them (`swrc nros`) and converts them with the game.
 pub const LOADS_NROS: &[u64] = &[0x01006a800016e000, 0x0100c9c00e25c000, 0x0100c3601518c000];
-
-/// What has been tested for a game beyond its base game: the update (its
-/// version number and the version players see) and DLC played with it.
-/// The update with every DLC listed here, together, is a tested setup; so is
-/// the base game on its own where `base` says so.
-pub struct Tested {
-    pub title_id: u64,
-    pub base: bool,
-    pub update: Option<(u32, &'static str)>,
-    pub dlc: &'static [(u64, &'static str)],
-}
-
-pub const TESTED: &[Tested] = &[
-    Tested {
-        title_id: 0x01008db008c2c000,
-        base: true,
-        update: Some((458752, "1.3.2")),
-        dlc: &[(0x01008db008c2d001, "The Isle of Armor"), (0x01008db008c2d002, "The Crown Tundra")],
-    },
-    Tested {
-        title_id: 0x01006f8002326000,
-        base: true,
-        update: Some((2228224, "3.0.3")),
-        dlc: &[
-            (0x01006f80023273e8, "Happy Home Paradise"),
-            (0x01006f800232712d, "Nintendo Switch Online items"),
-            (0x01006f800232712c, "Special Order Ticket"),
-        ],
-    },
-    Tested {
-        title_id: 0x01006bb00c6f0000,
-        base: true,
-        update: Some((131072, "1.1.0")),
-        dlc: &[],
-    },
-    Tested {
-        title_id: 0x0100000000010000,
-        base: true,
-        update: Some((262144, "1.3.0")),
-        dlc: &[],
-    },
-    Tested {
-        title_id: 0x01006a800016e000,
-        base: true,
-        update: Some((2031616, "13.0.5")),
-        dlc: &[],
-    },
-    Tested {
-        title_id: 0x0100abf008968000,
-        base: false,
-        update: Some((458752, "1.3.2")),
-        dlc: &[(0x0100abf008969001, "The Isle of Armor"), (0x0100abf008969002, "The Crown Tundra")],
-    },
-    Tested {
-        title_id: 0x0100a3d008c5c000,
-        base: false,
-        update: Some((786432, "4.0.0")),
-        dlc: &[],
-    },
-    Tested {
-        title_id: 0x01008f6008c5e000,
-        base: false,
-        update: Some((786432, "4.0.0")),
-        dlc: &[],
-    },
-    Tested {
-        title_id: 0x01004d300c5ae000,
-        base: true,
-        update: None,
-        dlc: &[],
-    },
-    Tested {
-        title_id: 0x010028600ebda000,
-        base: false,
-        update: Some((262144, "1.2.2")),
-        dlc: &[],
-    },
-    Tested {
-        title_id: 0x01008cf01baac000,
-        base: false,
-        update: Some((196608, "1.1.0")),
-        dlc: &[],
-    },
-    Tested {
-        title_id: 0x0100bde00862a000,
-        base: false,
-        update: Some((786432, "3.1.0")),
-        dlc: &[],
-    },
-    Tested {
-        title_id: 0x0100c9c00e25c000,
-        base: false,
-        update: Some((262144, "4.0.0")),
-        dlc: &[],
-    },
-];
 
 /// What Homeport says beside the Updates and DLC list for `game`: the
 /// tested setups, and what's missing from the chosen one. `update` is None
@@ -191,22 +98,20 @@ pub fn tested_note(game: u64, update: Option<Option<u32>>, dlc: &[u64]) -> Optio
         return Some(("Only the base game on its own has been tested; its updates and DLC may not work.".into(), false));
     }
     let mut missing = Vec::new();
-    let mut notes = Vec::new();
     if let Some((want, shown)) = t.update {
         match update {
             None => missing.push(format!("update {shown}")),
+            Some(Some(v)) if let Some((_, other)) = t.also.iter().find(|(n, _)| *n == v) => {
+                missing.push(format!("update {shown} (yours, {other}, works too)"))
+            }
             Some(Some(v)) if v < want => missing.push(format!("update {shown} (yours is older)")),
-            Some(Some(v)) if v > want => notes.push(format!("Your update is newer than the tested {shown}.")),
+            Some(Some(v)) if v > want => missing.push(format!("update {shown} (yours is newer, and Homeport can't prepare it yet)")),
             _ => {}
         }
     }
     missing.extend(t.dlc.iter().filter(|(id, _)| !dlc.contains(id)).map(|(_, n)| n.to_string()));
     if missing.is_empty() {
-        let mut s = format!("Tested setup: {}.", full(t));
-        for n in notes {
-            s = format!("{s} {n}");
-        }
-        return Some((s, true));
+        return Some((format!("Tested setup: {}.", full(t)), true));
     }
     Some((format!("Tested with {} together. Missing: {}.", full(t), missing.join(", ")), false))
 }
@@ -1111,6 +1016,37 @@ mod tests {
         assert!(tested_note(0x01004d300c5ae000, None, &[]).unwrap().1);
         assert_eq!(file_name_for("A: B/C?"), "A B C");
         assert_eq!(file_name_for("  "), "Game");
+    }
+
+    #[test]
+    fn prepare_is_gated() {
+        let (arceus, mk8) = (0x01001f5010dfa000, 0x0100152000022000);
+        let upd = |v: u32, h: &str| (Some(v), Some(h.to_owned()));
+        // Supported, the right update: prepares.
+        assert_eq!(prepare_check(Some(arceus), Some(0), &[upd(262144, "1.1.1")], false), Ok(()));
+        // The base game alone where an update is needed.
+        let e = prepare_check(Some(arceus), Some(0), &[], false).unwrap_err();
+        assert!(e.contains("needs update 1.1.1; your files are 1.0.0 (no update)"), "{e}");
+        // Another update; the newest of two counts.
+        let e = prepare_check(Some(arceus), Some(0), &[upd(262144, "1.1.1"), upd(327680, "1.2.0")], false).unwrap_err();
+        assert!(e.contains("your files are update 1.2.0."), "{e}");
+        // Not supported: refused, whatever the version.
+        let e = prepare_check(Some(mk8), Some(0), &[], false).unwrap_err();
+        assert!(e.contains("isn't supported by Homeport yet") && e.contains("#vote-next-game"), "{e}");
+        // What can't be read here is left to `swrc extract`.
+        assert_eq!(prepare_check(None, None, &[], false), Ok(()));
+        assert_eq!(prepare_check(Some(arceus), None, &[], false), Ok(()));
+        assert_eq!(prepare_check(Some(arceus), Some(0), &[(None, None)], false), Ok(()));
+        assert!(prepare_check(Some(mk8), None, &[], false).is_err());
+        // The developer override.
+        assert_eq!(prepare_check(Some(mk8), Some(0), &[], true), Ok(()));
+        assert_eq!(prepare_check(Some(arceus), Some(0), &[], true), Ok(()));
+        // Animal Crossing: the game as released, 2.0.6 and 3.0.3.
+        let acnh = Some(0x01006f8002326000);
+        assert_eq!(prepare_check(acnh, Some(0), &[], false), Ok(()));
+        assert_eq!(prepare_check(acnh, Some(0), &[upd(1835008, "2.0.6")], false), Ok(()));
+        assert_eq!(prepare_check(acnh, Some(0), &[upd(2228224, "3.0.3")], false), Ok(()));
+        assert!(prepare_check(acnh, Some(0), &[upd(2097152, "3.0.1")], false).is_err());
     }
 
     #[test]

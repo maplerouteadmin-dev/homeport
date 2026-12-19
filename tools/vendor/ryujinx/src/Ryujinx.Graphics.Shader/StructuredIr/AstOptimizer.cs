@@ -27,7 +27,13 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                         // use, and removing the assignment removed the operation itself (the reduction kernel c7830fac
                         // lost its atomicMin on 2026-10-13; every translation ran in DebugMode since, to avoid this).
                         bool sideEffects = HasSideEffects(assignment.Source);
-                        bool isWorthPropagating = !sideEffects && (propVar.Uses.Count == 1 || IsWorthPropagating(assignment.Source));
+                        // Homeport (Final Fantasy Resonance, 2026-12-18): a load from memory the shader also writes,
+                        // folded into its use, moved past the stores between them. Niagara's particle compaction scans
+                        // alive flags in shared memory (load s[i + 1], store s[i + 1] = s[i], ...); the load then read
+                        // the value just stored, the particles got wrong slots and the fires were not drawn. Per game:
+                        // TranslationFlags.KeepMemoryLoads.
+                        bool keptLoad = context.KeepMemoryLoads && IsMemoryLoad(assignment.Source);
+                        bool isWorthPropagating = !sideEffects && !keptLoad && (propVar.Uses.Count == 1 || IsWorthPropagating(assignment.Source));
 
                         // TOTK: SPIR-V passes call arguments by pointer to a variable (StructuredProgram copies them
                         // into temporaries); folding an expression into a call argument breaks GenerateCall.
@@ -74,6 +80,31 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             }
 
             return false;
+        }
+
+        private static bool IsMemoryLoad(IAstNode source)
+        {
+            if (source is not AstOperation op)
+            {
+                return false;
+            }
+
+            if ((op.Inst & Instruction.Mask) == Instruction.ImageLoad)
+            {
+                return true;
+            }
+
+            return (op.Inst & Instruction.Mask) == Instruction.Load && op.StorageKind is
+                StorageKind.StorageBuffer or
+                StorageKind.LocalMemory or
+                StorageKind.SharedMemory or
+                StorageKind.SharedMemory8 or
+                StorageKind.SharedMemory16 or
+                StorageKind.GlobalMemory or
+                StorageKind.GlobalMemoryS8 or
+                StorageKind.GlobalMemoryS16 or
+                StorageKind.GlobalMemoryU8 or
+                StorageKind.GlobalMemoryU16;
         }
 
         private static bool IsWorthPropagating(IAstNode source)

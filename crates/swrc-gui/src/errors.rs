@@ -29,6 +29,14 @@ const DUMP: Explanation = Explanation {
     reason: "It may be incomplete, an update instead of the base game, or a game version Homeport does not support yet.",
     suggestions: &["Check that the base game dump and its updates belong together.", "Use the supported game version, then press Prepare game again."],
 };
+const NOT_SUPPORTED: Explanation = Explanation {
+    what: "Homeport doesn't prepare this game, or this version of it.",
+    reason: "Each game, and each update of it, needs its own work before it plays. The details say which version it needs.",
+    suggestions: &[
+        "If the details name an update, add that update file and press Prepare game again.",
+        "For a game Homeport doesn't support yet, vote for it in #vote-next-game on our Discord.",
+    ],
+};
 const COMPILER_MISSING: Explanation = Explanation {
     what: "Homeport could not find the tools it needs to build the game.",
     reason: "The compiler setup may not have finished or may have been removed.",
@@ -67,6 +75,8 @@ pub fn classify(step: &str, exit_code: Option<i32>, log: &str) -> Explanation {
         || matches!(code, Some(137 | 0xC000_0017))
     {
         MEMORY
+    } else if has(&["only prepares the games"]) {
+        NOT_SUPPORTED
     } else if has(&[
         "prod.keys",
         "missing key",
@@ -403,6 +413,8 @@ mod tests {
         assert_eq!(classify("Build", Some(1), "linker stopped"), COMPILER_FAILED);
         assert_eq!(classify("Play", Some(1), ""), GAME_CRASH);
         assert_eq!(classify("Shaders", Some(7), "surprise"), UNKNOWN);
+        let refused = "error: Pokémon Sword needs update 1.3.2; your files are 1.0.0 (no update). Add the 1.3.2 update file and press Prepare game again.\n(Homeport only prepares the games and game versions it supports.)";
+        assert_eq!(classify("Prepare", Some(1), refused), NOT_SUPPORTED);
     }
 
     #[test]

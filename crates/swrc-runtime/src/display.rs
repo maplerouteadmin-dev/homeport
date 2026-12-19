@@ -601,6 +601,8 @@ fn run_window(
     crate::vsync::start();
     // SWRC_FRAMETIMES: how evenly frames reach the screen.
     let log_shown = crate::env_flag!("SWRC_FRAMETIMES");
+    let mut draw_us: Vec<u32> = Vec::new();
+    let mut resample_us: Vec<u32> = Vec::new();
     // SWRC_REPORT_AFTER=<seconds>: marks a problem by itself that long
     // after the window opens (testing Report a problem here unattended).
     let mut marked_until: Option<std::time::Instant> = None;
@@ -679,6 +681,11 @@ fn run_window(
                 }
                 shown_at = Some(now);
                 if shown_gaps.len() >= 300 {
+                    // SWRC_FRAMETIMES=2: each gap too, in milliseconds.
+                    if crate::envs::var("SWRC_FRAMETIMES").is_some_and(|v| v == "2") {
+                        let list: Vec<String> = shown_gaps.iter().map(|u| format!("{:.1}", *u as f64 / 1000.0)).collect();
+                        eprintln!("[shown] each: {}", list.join(" "));
+                    }
                     shown_gaps.sort_unstable();
                     let q = |f: f64| shown_gaps[((shown_gaps.len() - 1) as f64 * f) as usize] as f64 / 1000.0;
                     eprintln!(
@@ -778,6 +785,7 @@ fn run_window(
         }
         overlay_was = overlay;
         last_size = (ww, wh);
+        let draw_t0 = Instant::now();
         buf.clear();
         buf.extend_from_slice(&base);
         // F1 > Debug > Save a screenshot: the game's picture, without the menu.
@@ -886,6 +894,7 @@ fn run_window(
                 crate::graphics::fit(w, h, ww, wh)
             };
             crate::graphics::set_shown_size(fw, fh);
+            let rs_t0 = Instant::now();
             if (fw, fh) == (ww, wh) {
                 resample(&buf, w, h, &mut scaled, ww, wh);
             } else {
@@ -898,10 +907,26 @@ fn run_window(
                     scaled[at..at + fw].copy_from_slice(src);
                 }
             }
+            if log_shown {
+                resample_us.push(rs_t0.elapsed().as_micros() as u32);
+            }
             win.update_with_buffer(&scaled, ww, wh)
         } else {
             win.update_with_buffer(&buf, w, h)
         };
+        // SWRC_FRAMETIMES=2: how long the window takes to draw a picture.
+        if log_shown {
+            draw_us.push(draw_t0.elapsed().as_micros() as u32);
+            if draw_us.len() >= 300 {
+                draw_us.sort_unstable();
+                let q = |f: f64| draw_us[((draw_us.len() - 1) as f64 * f) as usize] as f64 / 1000.0;
+                resample_us.sort_unstable();
+                let r = resample_us.get(resample_us.len() / 2).map_or(0.0, |&v| v as f64 / 1000.0);
+                eprintln!("[window] drawing {w}x{h} into {ww}x{wh}: median {:.1} ms (scaling {r:.1}), p95 {:.1}, max {:.1}", q(0.5), q(0.95), q(1.0));
+                draw_us.clear();
+                resample_us.clear();
+            }
+        }
         if r.is_err() {
             break;
         }
@@ -946,45 +971,164 @@ fn taps(src: usize, dst: usize) -> Vec<(usize, Vec<u32>)> {
         .collect()
 }
 
+/// One axis's taps, flat: output `o` reads `n[o]` source pixels from
+/// `first[o]`, weighted by `w[o * stride..]`.
+struct Axis {
+    first: Vec<usize>,
+    n: Vec<usize>,
+    w: Vec<u32>,
+    stride: usize,
+}
+
+impl Axis {
+    fn new(src: usize, dst: usize) -> Axis {
+        let t = taps(src, dst);
+        let stride = t.iter().map(|x| x.1.len()).max().unwrap_or(1).max(1);
+        let mut w = vec![0u32; stride * t.len()];
+        for (o, (_, q)) in t.iter().enumerate() {
+            w[o * stride..o * stride + q.len()].copy_from_slice(q);
+        }
+        Axis {
+            first: t.iter().map(|x| x.0).collect(),
+            n: t.iter().map(|x| x.1.len()).collect(),
+            w,
+            stride,
+        }
+    }
+    fn of(&self, o: usize) -> (usize, &[u32]) {
+        (self.first[o], &self.w[o * self.stride..o * self.stride + self.n[o]])
+    }
+}
+
+/// What scaling keeps from one picture to the next of the same sizes: the
+/// taps, and the image between the two passes. Made again for every
+/// picture (37 MB allocated and zeroed for 2133x1200 into 2560x1440), the
+/// window thread took 15-18 ms to scale one while a game ran: more than a
+/// 60 fps frame, so a 180 Hz screen showed only 45 of a game's 60 frames a
+/// second (Metroid Dread's movies, 30 pictures a second, stuttered).
+struct Scaler {
+    sizes: (usize, usize, usize, usize),
+    x: Axis,
+    y: Axis,
+    mid: Vec<[u32; 3]>,
+}
+
+thread_local! {
+    static SCALER: std::cell::RefCell<Option<Scaler>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Scales a 0RGB image to `dw` x `dh` (separable area / linear filter).
 fn resample(src: &[u32], sw: usize, sh: usize, dst: &mut Vec<u32>, dw: usize, dh: usize) {
     dst.resize(dw * dh, 0);
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
         return;
     }
-    let (tx, ty) = (taps(sw, dw), taps(sh, dh));
-    // Horizontal pass: sh rows of dw pixels, 3 channels in 8.14 fixed point.
-    let mut mid = vec![[0u32; 3]; dw * sh];
+    SCALER.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let sizes = (sw, sh, dw, dh);
+        if cell.as_ref().is_none_or(|s| s.sizes != sizes) {
+            *cell = Some(Scaler {
+                sizes,
+                x: Axis::new(sw, dw),
+                y: Axis::new(sh, dh),
+                mid: Vec::new(),
+            });
+        }
+        let s = cell.as_mut().unwrap();
+        scale_with(s, src, dst);
+    });
+}
+
+/// One source row scaled across: `dw` pixels, 3 channels in 8.14 fixed point.
+fn scale_row(tx: &Axis, row: &[u32], out: &mut [[u32; 3]]) {
+    if tx.stride == 2 {
+        // Enlarging: two pixels each (one at the edge).
+        for (o, px) in out.iter_mut().enumerate() {
+            let (first, n) = (tx.first[o], tx.n[o]);
+            let (w0, w1) = (tx.w[2 * o], tx.w[2 * o + 1]);
+            let p0 = row[first];
+            let p1 = if n == 2 { row[first + 1] } else { 0 };
+            *px = [
+                (p0 >> 16 & 0xFF) * w0 + (p1 >> 16 & 0xFF) * w1,
+                (p0 >> 8 & 0xFF) * w0 + (p1 >> 8 & 0xFF) * w1,
+                (p0 & 0xFF) * w0 + (p1 & 0xFF) * w1,
+            ];
+        }
+        return;
+    }
+    for (o, px) in out.iter_mut().enumerate() {
+        let (first, w) = tx.of(o);
+        let mut a = [0u32; 3];
+        for (&p, &wt) in row[first..first + w.len()].iter().zip(w) {
+            a[0] += (p >> 16 & 0xFF) * wt;
+            a[1] += (p >> 8 & 0xFF) * wt;
+            a[2] += (p & 0xFF) * wt;
+        }
+        *px = a;
+    }
+}
+
+fn scale_with(s: &mut Scaler, src: &[u32], dst: &mut [u32]) {
+    let (sw, sh, dw, dh) = s.sizes;
+    let (tx, ty) = (&s.x, &s.y);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    let px = |v: u64| ((v + (1 << 27)) >> 28).min(255) as u32;
+    if ty.stride == 2 {
+        // Enlarging: each band of output rows scales the two source rows
+        // each needs as it goes, kept in two rows of its own (in cache)
+        // rather than a whole image between the passes.
+        let rows = dh.div_ceil(threads);
+        std::thread::scope(|sc| {
+            for (k, chunk) in dst.chunks_mut(rows * dw).enumerate() {
+                sc.spawn(move || {
+                    let mut have = [usize::MAX; 2];
+                    let mut buf = [vec![[0u32; 3]; dw], vec![[0u32; 3]; dw]];
+                    for (r, out) in chunk.chunks_mut(dw).enumerate() {
+                        let (first, w) = ty.of(k * rows + r);
+                        // The row after is the next output row's first.
+                        if have[0] != first && have[1] == first {
+                            buf.swap(0, 1);
+                            have.swap(0, 1);
+                        }
+                        for (i, y) in [first, (first + 1).min(sh - 1)].into_iter().enumerate() {
+                            if have[i] != y {
+                                scale_row(tx, &src[y * sw..][..sw], &mut buf[i]);
+                                have[i] = y;
+                            }
+                        }
+                        let (w0, w1) = (w[0] as u64, w.get(1).map_or(0, |&v| v as u64));
+                        for ((o, a), b) in out.iter_mut().zip(&buf[0]).zip(&buf[1]) {
+                            let c = |i: usize| px(a[i] as u64 * w0 + b[i] as u64 * w1);
+                            *o = c(0) << 16 | c(1) << 8 | c(2);
+                        }
+                    }
+                });
+            }
+        });
+        return;
+    }
+    // Horizontal pass: sh rows of dw pixels.
+    if s.mid.len() != dw * sh {
+        s.mid = vec![[0u32; 3]; dw * sh];
+    }
     let rows = sh.div_ceil(threads);
     std::thread::scope(|sc| {
-        for (k, chunk) in mid.chunks_mut(rows * dw).enumerate() {
-            let tx = &tx;
+        for (k, chunk) in s.mid.chunks_mut(rows * dw).enumerate() {
             sc.spawn(move || {
                 for (r, out) in chunk.chunks_mut(dw).enumerate() {
-                    let row = &src[(k * rows + r) * sw..][..sw];
-                    for (o, (first, w)) in out.iter_mut().zip(tx) {
-                        let mut a = [0u32; 3];
-                        for (i, &wt) in w.iter().enumerate() {
-                            let p = row[first + i];
-                            a[0] += (p >> 16 & 0xFF) * wt;
-                            a[1] += (p >> 8 & 0xFF) * wt;
-                            a[2] += (p & 0xFF) * wt;
-                        }
-                        *o = a;
-                    }
+                    scale_row(tx, &src[(k * rows + r) * sw..][..sw], out);
                 }
             });
         }
     });
     // Vertical pass.
+    let mid = &s.mid;
     let rows = dh.div_ceil(threads);
     std::thread::scope(|sc| {
         for (k, chunk) in dst.chunks_mut(rows * dw).enumerate() {
-            let (ty, mid) = (&ty, &mid);
             sc.spawn(move || {
                 for (r, out) in chunk.chunks_mut(dw).enumerate() {
-                    let (first, w) = &ty[k * rows + r];
+                    let (first, w) = ty.of(k * rows + r);
                     for (x, o) in out.iter_mut().enumerate() {
                         let mut a = [0u64; 3];
                         for (i, &wt) in w.iter().enumerate() {
@@ -993,7 +1137,6 @@ fn resample(src: &[u32], sw: usize, sh: usize, dst: &mut Vec<u32>, dw: usize, dh
                                 a[c] += m[c] as u64 * wt as u64;
                             }
                         }
-                        let px = |v: u64| ((v + (1 << 27)) >> 28).min(255) as u32;
                         *o = px(a[0]) << 16 | px(a[1]) << 8 | px(a[2]);
                     }
                 }
@@ -1027,7 +1170,101 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path, limit: u64) -> std::i
 
 #[cfg(test)]
 mod tests {
+    /// The scaling as it was (each picture from scratch), to compare with.
+    fn resample_reference(src: &[u32], sw: usize, sh: usize, dst: &mut Vec<u32>, dw: usize, dh: usize) {
+        dst.resize(dw * dh, 0);
+        if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+            return;
+        }
+        let (tx, ty) = (taps(sw, dw), taps(sh, dh));
+        // Horizontal pass: sh rows of dw pixels, 3 channels in 8.14 fixed point.
+        let mut mid = vec![[0u32; 3]; dw * sh];
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+        let rows = sh.div_ceil(threads);
+        std::thread::scope(|sc| {
+            for (k, chunk) in mid.chunks_mut(rows * dw).enumerate() {
+                let tx = &tx;
+                sc.spawn(move || {
+                    for (r, out) in chunk.chunks_mut(dw).enumerate() {
+                        let row = &src[(k * rows + r) * sw..][..sw];
+                        for (o, (first, w)) in out.iter_mut().zip(tx) {
+                            let mut a = [0u32; 3];
+                            for (i, &wt) in w.iter().enumerate() {
+                                let p = row[first + i];
+                                a[0] += (p >> 16 & 0xFF) * wt;
+                                a[1] += (p >> 8 & 0xFF) * wt;
+                                a[2] += (p & 0xFF) * wt;
+                            }
+                            *o = a;
+                        }
+                    }
+                });
+            }
+        });
+        // Vertical pass.
+        let rows = dh.div_ceil(threads);
+        std::thread::scope(|sc| {
+            for (k, chunk) in dst.chunks_mut(rows * dw).enumerate() {
+                let (ty, mid) = (&ty, &mid);
+                sc.spawn(move || {
+                    for (r, out) in chunk.chunks_mut(dw).enumerate() {
+                        let (first, w) = &ty[k * rows + r];
+                        for (x, o) in out.iter_mut().enumerate() {
+                            let mut a = [0u64; 3];
+                            for (i, &wt) in w.iter().enumerate() {
+                                let m = mid[(first + i) * dw + x];
+                                for c in 0..3 {
+                                    a[c] += m[c] as u64 * wt as u64;
+                                }
+                            }
+                            let px = |v: u64| ((v + (1 << 27)) >> 28).min(255) as u32;
+                            *o = px(a[0]) << 16 | px(a[1]) << 8 | px(a[2]);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     use super::*;
+
+    #[test]
+    fn resample_matches_the_reference() {
+        let mut seed = 12345u32;
+        for &(sw, sh, dw, dh) in &[(2133, 1200, 2560, 1440), (1920, 1080, 1264, 704), (1280, 720, 1281, 1440), (64, 48, 64, 48)] {
+            let src: Vec<u32> = (0..sw * sh)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    seed >> 8
+                })
+                .collect();
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            resample(&src, sw, sh, &mut a, dw, dh);
+            resample(&src, sw, sh, &mut a, dw, dh);
+            resample_reference(&src, sw, sh, &mut b, dw, dh);
+            assert!(a == b, "{sw}x{sh} -> {dw}x{dh}");
+        }
+    }
+
+    /// cargo test --release -p swrc-runtime resample_speed -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn resample_speed() {
+        for (sw, sh, dw, dh) in [(2133, 1200, 2560, 1440), (2133, 1200, 3840, 2160), (1280, 720, 3840, 2160)] {
+            let src = vec![0x00_40_80_C0u32; sw * sh];
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            let t = std::time::Instant::now();
+            for _ in 0..30 {
+                resample_reference(&src, sw, sh, &mut b, dw, dh);
+            }
+            let old = t.elapsed() / 30;
+            let t = std::time::Instant::now();
+            for _ in 0..30 {
+                resample(&src, sw, sh, &mut a, dw, dh);
+            }
+            eprintln!("{sw}x{sh} -> {dw}x{dh}: before {old:?}, now {:?}", t.elapsed() / 30);
+        }
+    }
 
     #[test]
     fn resample_keeps_flat_colours() {
