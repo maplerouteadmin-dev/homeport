@@ -4,6 +4,65 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.3.4 (19 December 2026)
+
+New games and versions, tested on Windows. **None of this release has been
+tested on a Steam Deck yet**: tell us how it goes.
+
+- **Paper Mario: The Origami King** plays, base 1.0.0 or with its 1.0.1
+  update: the prologue, the first ring battle and on into Whispering Woods,
+  at 30 fps. The right stick aims the 1,000-Fold Arms (no motion controls
+  needed).
+- **Fire Emblem: Three Houses** (with its 1.2.0 update) is in, but **it hasn't been tested much**:
+  we've played the prologue, picked a house and started the first battles,
+  plus the Cindered Shadows side story. Please try it and tell us what you
+  find.
+- **Luigi's Mansion 3** works with its 1.4.0 update.
+- **Kirby and the Forgotten Land** now also works with its 1.1.0 update
+  (or the base game, as before). Picking "Use" at "connect online?" now
+  shows a box explaining online isn't available, instead of seeming stuck.
+- **Preparing games is much faster and lighter.** Every generated code file
+  used to read a list of every function in the game; Smash's was 192 MB.
+  Now each file reads only what it needs: Smash compiles in about half the
+  time, and each compiler uses a few hundred MB instead of 3 GB. The first
+  Prepare after updating rebuilds a game once.
+- **Prepare can't use up all your memory any more:** it waits before
+  starting another compiler when RAM runs low.
+- **A busy PC no longer builds slower games.** The time limit for slow
+  files now counts the compiler's own work, not the clock, and the build
+  log lists any file that had to be built with lighter optimisation.
+- **Mario Golf: Super Rush:** players and courses stay sharp (the game was
+  dropping to a very low resolution); Golf Adventure gets a Mii made from
+  your Homeport profile and no longer stays black; courses hold 60 fps.
+- **Super Mario 3D World:** less work per frame, aimed at the dips on the
+  world map. Local wireless play tested between two copies.
+- **Metroid Dread:** a shorter wait before the profile picker when starting
+  from Steam.
+- **Steam Deck:** the game window shows every frame as it arrives, which
+  should make cutscenes and 30 fps games smoother.
+- **Zelda: Breath of the Wild:** starts faster, with a "Starting" screen
+  instead of a long black one, and fewer stutters. To be honest: on a Steam
+  Deck it still drops into the teens when things get busy (spinning the
+  camera, jumping), and we're working on making it smoother there.
+- Hidden games stay hidden when you move or rename their folder, and the
+  hidden count counts each card once.
+- **Prepare several games in a row and let them finish overnight.** Tick
+  the games in Prepare several... (or use Add to queue / Prepare after this
+  one) and Homeport prepares them one at a time. A game that can't be
+  prepared is skipped with the reason, and a card at the end says how it
+  went. Cancel all stops the current one and empties the queue. Windows
+  stays awake while the queue runs.
+- **A taller build log.** Show log now uses about a third of the window
+  (at least 12 lines) instead of two or three lines.
+- Homeport notices when you replace a game's update file, without a
+  restart.
+- A clearer message when the selected update is the wrong one.
+- Steam Deck: one more Wayland case that could crash a game at start is
+  handled.
+- **Final Fantasy Resonance:** a texture upload could copy old bytes while
+  the graphics card was still writing them; Homeport now waits for the card
+  first.
+
 ## 0.3.3 (18 December 2026)
 
 - **Final Fantasy Resonance: the village fires burn steadily.** In 0.3.2

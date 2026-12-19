@@ -6,7 +6,11 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::Command,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -31,6 +35,8 @@ enum JobEvent {
         code: Option<i32>,
     },
     Failed(String),
+    /// Stopped by Cancel all (no error to show).
+    Cancelled,
 }
 
 /// Progress of the current phase of the current step.
@@ -100,6 +106,7 @@ mod online;
 mod pad;
 #[cfg(all(test, windows))]
 mod pictures;
+mod queue;
 mod ready;
 mod report;
 mod runtimes;
@@ -219,7 +226,7 @@ fn duration_text(d: Duration) -> String {
 }
 
 /// Runs `swrc` with `args`, forwarding its output and progress lines.
-fn run_step(cli: &Path, args: &[OsString], play: bool, env: &[(String, String)], sender: &Sender<JobEvent>) -> Result<std::process::ExitStatus, String> {
+fn run_step(cli: &Path, args: &[OsString], play: bool, env: &[(String, String)], sender: &Sender<JobEvent>, child_id: &Mutex<Option<u32>>) -> Result<std::process::ExitStatus, String> {
     use std::io::BufRead;
     use std::process::Stdio;
     let mut command = Command::new(cli);
@@ -251,6 +258,7 @@ fn run_step(cli: &Path, args: &[OsString], play: bool, env: &[(String, String)],
     }
     let _ = play;
     let mut child = command.spawn().map_err(|e| format!("Could not start swrc: {e}"))?;
+    *child_id.lock().unwrap() = Some(child.id());
     let forward = |stream: Box<dyn std::io::Read + Send>, sender: Sender<JobEvent>| {
         thread::spawn(move || {
             for line in std::io::BufReader::new(stream).lines().map_while(Result::ok) {
@@ -278,7 +286,9 @@ fn run_step(cli: &Path, args: &[OsString], play: bool, env: &[(String, String)],
         child.stdout.take().map(|s| forward(Box::new(s), sender.clone())),
         child.stderr.take().map(|s| forward(Box::new(s), sender.clone())),
     ];
-    let status = child.wait().map_err(|e| format!("swrc did not finish: {e}"))?;
+    let status = child.wait().map_err(|e| format!("swrc did not finish: {e}"));
+    *child_id.lock().unwrap() = None;
+    let status = status?;
     for r in readers.into_iter().flatten() {
         let _ = r.join();
     }
@@ -303,6 +313,9 @@ struct ErrorNotice {
     gpu: Option<String>,
     include_details: bool,
     note: Option<&'static str>,
+    /// The game it is about (its folder and dump), as when it happened.
+    folder: PathBuf,
+    nsp: String,
 }
 
 struct SwrcApp {
@@ -337,6 +350,20 @@ struct SwrcApp {
     playing_with: String,
     receiver: Option<Receiver<JobEvent>>,
     job_started: Instant,
+    /// The game folder and dump the running job is for (the steps may show
+    /// another game meanwhile), and how to stop it: a flag its thread
+    /// checks between steps, and the swrc it runs now.
+    job_folder: PathBuf,
+    job_nsp: String,
+    job_stop: Arc<AtomicBool>,
+    job_child: Arc<Mutex<Option<u32>>>,
+    /// Games to prepare one after another (queue.rs); the Prepare several
+    /// games window (games not prepared yet, and which are ticked).
+    queue: queue::Queue,
+    several: Option<Vec<(PathBuf, bool)>>,
+    several_note: String,
+    /// The computer is being kept from sleeping (while games prepare).
+    awake: bool,
     step: (usize, usize, String),
     phase: Option<PhaseState>,
     /// Files compiled and to compile, while compiling.
@@ -369,6 +396,10 @@ struct SwrcApp {
     /// games they were read (refresh_blocks).
     blocks: Vec<Vec<games::Entry>>,
     have: Vec<String>,
+    /// Games hidden from the list and the full-screen shelf (title ids, or
+    /// folders), and which games the list shows.
+    hidden: std::collections::BTreeSet<String>,
+    list_filter: games::ListFilter,
     blocks_of: Vec<String>,
     blocks_at: Option<Instant>,
     /// Where each game gets its own folder.
@@ -499,6 +530,14 @@ impl Default for SwrcApp {
             playing_with: String::new(),
             receiver: None,
             job_started: Instant::now(),
+            job_folder: PathBuf::new(),
+            job_nsp: String::new(),
+            job_stop: Default::default(),
+            job_child: Default::default(),
+            queue: Default::default(),
+            several: None,
+            several_note: String::new(),
+            awake: false,
             step: (0, 0, String::new()),
             phase: None,
             files: None,
@@ -517,6 +556,8 @@ impl Default for SwrcApp {
             icons: Default::default(),
             blocks: Vec::new(),
             have: Vec::new(),
+            hidden: Default::default(),
+            list_filter: games::ListFilter::All,
             blocks_of: Vec::new(),
             blocks_at: None,
             anchor: None,
@@ -595,6 +636,8 @@ impl SwrcApp {
             log: errors::last_lines(&log, 40),
             include_details: false,
             note: None,
+            folder: PathBuf::from(self.output.trim()),
+            nsp: self.nsp.clone(),
         });
     }
 
@@ -903,9 +946,10 @@ impl SwrcApp {
             .find(|p| dump_kind(Path::new(p.trim())) == DumpKind::Update)
             .cloned()
             .unwrap_or_default();
+        let title_id = peek_title_id(Path::new(self.nsp.trim())).map(|id| format!("{id:016x}"));
         let _ = std::fs::write(
             folder.join("homeport_game.json"),
-            serde_json::json!({ "nsp": self.nsp.trim(), "update": update, "extras": self.extras }).to_string(),
+            serde_json::json!({ "nsp": self.nsp.trim(), "update": update, "extras": self.extras, "title_id": title_id }).to_string(),
         );
     }
 
@@ -1008,6 +1052,285 @@ impl SwrcApp {
             b.push("• Step 2: your game (click Find automatically, then click your game).".to_owned());
         }
         b
+    }
+
+    /// Whether the game set up in `folder` can be prepared now: the checks
+    /// Prepare game makes (keys, fonts, the dump, the supported versions),
+    /// without changing the game the steps show.
+    fn check_game(&mut self, folder: &Path) -> Result<(), String> {
+        let Some(file) = games::GameFile::read(folder) else {
+            return Err("Homeport doesn't know which game file this is: set the game up again (Add a game).".to_owned());
+        };
+        if !Path::new(file.nsp.trim()).is_file() {
+            return Err(format!("Its game file isn't there any more ({}). Is its drive connected?", file.nsp.trim()));
+        }
+        // The console firmware (for the fonts) is otherwise looked for only
+        // while the steps show; a queue runs whatever is on screen.
+        if self.firmware_found.is_none() {
+            self.firmware_found = if self.firmware.trim().is_empty() {
+                games::find_firmware()
+            } else {
+                Some(PathBuf::from(self.firmware.trim())).filter(|p| p.is_dir())
+            };
+        }
+        let stash = self.stash_choice();
+        self.select_game(folder);
+        let checked = self.commands(Action::Prepare).map(|_| ());
+        self.restore_choice(stash);
+        checked
+    }
+
+    fn stash_choice(&self) -> (String, String, Vec<String>, String, Vec<String>) {
+        (self.output.clone(), self.nsp.clone(), self.extras.clone(), self.seen_nsp.clone(), self.seen_extras.clone())
+    }
+
+    fn restore_choice(&mut self, (output, nsp, extras, seen_nsp, seen_extras): (String, String, Vec<String>, String, Vec<String>)) {
+        (self.output, self.nsp, self.extras, self.seen_nsp, self.seen_extras) = (output, nsp, extras, seen_nsp, seen_extras);
+    }
+
+    /// The running job failed: its error is about its own game, and a
+    /// queued Prepare is noted as failed (the queue goes on).
+    fn job_error(&mut self) {
+        let (folder, nsp) = (self.job_folder.clone(), self.job_nsp.clone());
+        if let Some(notice) = &mut self.error_notice
+            && notice.step != "Play"
+        {
+            (notice.folder, notice.nsp) = (folder.clone(), nsp);
+        }
+        if self.action == Some(Action::Prepare) {
+            let what = self.error_notice.as_ref().map_or("It stopped with an error.", |n| n.explanation.what);
+            self.queue.finished(&folder, queue::Outcome::Failed(what.to_owned()));
+        }
+    }
+
+    /// Puts the game in `folder` on the Prepare queue, after checking it
+    /// can be prepared. Ok: what to tell the player.
+    fn queue_add(&mut self, folder: &Path) -> Result<String, String> {
+        let name = games::name(folder);
+        if self.queue.has(folder) || (self.running && self.action == Some(Action::Prepare) && self.job_folder == folder) {
+            return Err(format!("{name} is already being prepared or waiting."));
+        }
+        self.check_game(folder).map_err(|why| format!("{name} can't be prepared:
+{why}"))?;
+        if self.running && self.action == Some(Action::Prepare) {
+            self.queue.adopt(self.job_folder.clone(), games::name(&self.job_folder));
+        }
+        self.queue.add(folder.to_path_buf(), name.clone());
+        Ok(match self.queue.waiting.len() {
+            _ if !self.running => format!("Preparing {name} now."),
+            1 => format!("{name} will be prepared next."),
+            2 => format!("{name} is in the queue, after one other game."),
+            n => format!("{name} is in the queue, after {} other games.", n - 1),
+        })
+    }
+
+    /// Starts the next game on the queue when nothing else runs (checked
+    /// again first; one that fails is skipped and the next one tried).
+    fn run_queue(&mut self) {
+        if self.running {
+            return;
+        }
+        // A queued Prepare that ended without saying how (never expected).
+        if let Some(item) = self.queue.current.clone() {
+            self.queue.finished(&item.folder, queue::Outcome::Failed("It stopped.".to_owned()));
+        }
+        if self.queue.waiting.is_empty() || self.moving.is_some() {
+            return;
+        }
+        let mut q = std::mem::take(&mut self.queue);
+        let next = q.next(|item| self.check_game(&item.folder));
+        self.queue = q;
+        let Some(item) = next else { return };
+        let stash = self.stash_choice();
+        self.select_game(&item.folder);
+        self.start(Action::Prepare);
+        self.restore_choice(stash);
+        if !self.running {
+            let why = self.error_notice.as_ref().map_or("It didn't start.".to_owned(), |n| n.explanation.what.to_owned());
+            self.queue.finished(&item.folder, queue::Outcome::Failed(why));
+        }
+    }
+
+    /// Cancel all: the waiting games come off the queue and the one being
+    /// prepared stops (its folder stays; Prepare game starts it again).
+    fn cancel_queue(&mut self) {
+        let had = self.queue.current.is_some();
+        self.queue.cancel();
+        if had && self.running && self.action == Some(Action::Prepare) {
+            self.job_stop.store(true, Ordering::SeqCst);
+            if let Some(pid) = *self.job_child.lock().unwrap() {
+                stop_process_tree(pid);
+            }
+        }
+    }
+
+    /// Keeps the computer from going to sleep while games prepare.
+    fn keep_awake(&mut self) {
+        let want = self.queue.busy() || (self.running && self.action == Some(Action::Prepare));
+        if want != self.awake {
+            self.awake = want;
+            set_keep_awake(want);
+        }
+    }
+
+    /// Games set up here but not prepared yet (for Prepare several games).
+    fn unprepared_games(&self) -> Vec<PathBuf> {
+        self.games
+            .iter()
+            .map(PathBuf::from)
+            .filter(|g| !games::is_prepared(g) && games::GameFile::read(g).is_some())
+            .collect()
+    }
+
+    /// The queue: the game being prepared, the ones waiting, and at the
+    /// end how they all went.
+    fn queue_ui(&mut self, ui: &mut egui::Ui) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let busy = self.queue.busy();
+        let mut remove = None;
+        let (mut cancel, mut more, mut ok) = (false, false, false);
+        egui::Frame::new()
+            .fill(brand::CARD)
+            .stroke(egui::Stroke::new(2.0_f32, if busy { brand::TEAL } else { brand::SAND }))
+            .corner_radius(egui::CornerRadius::same(18))
+            .inner_margin(egui::Margin::same(18))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let title = if busy { "Preparing games one after another" } else { "The queue is done" };
+                ui.label(look::strong(title, 19.0).color(if busy { brand::TEXT } else { brand::SAND }));
+                ui.add_space(4.0);
+                let row = |ui: &mut egui::Ui, mark: &str, name: &str, words: &str, colour: egui::Color32| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(mark).size(15.0).color(colour));
+                        ui.label(egui::RichText::new(name).size(15.0).strong().color(brand::TEXT));
+                        ui.label(egui::RichText::new(words).size(15.0).color(brand::MUTED));
+                    });
+                };
+                for (item, outcome) in &self.queue.done {
+                    let (mark, words, colour) = match outcome {
+                        queue::Outcome::Ready => ("✔", "ready to play".to_owned(), brand::TEAL),
+                        queue::Outcome::Failed(why) => ("×", format!("didn't finish: {why}"), brand::WARN),
+                        queue::Outcome::Skipped(why) => ("–", format!("skipped: {}", queue::plain(why)), brand::WARN),
+                        queue::Outcome::Stopped => ("–", "stopped (Cancel all)".to_owned(), brand::MUTED),
+                    };
+                    row(ui, mark, &item.name, &words, colour);
+                }
+                if let Some(item) = &self.queue.current {
+                    row(ui, "▶", &item.name, "being prepared now", brand::SAND);
+                }
+                for (i, item) in self.queue.waiting.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("{}.", i + 1)).size(15.0).color(brand::MUTED));
+                        ui.label(egui::RichText::new(&item.name).size(15.0).strong().color(brand::TEXT));
+                        ui.label(egui::RichText::new("waiting").size(15.0).color(brand::MUTED));
+                        if ui.small_button("Remove").on_hover_text("Take it off the queue").clicked() {
+                            remove = Some(item.folder.clone());
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+                if busy {
+                    if cfg!(windows) {
+                        ui.label(egui::RichText::new("This computer stays awake until they're done. Homeport has to stay open.").size(13.0).color(brand::MUTED));
+                    } else {
+                        ui.label(egui::RichText::new("Homeport has to stay open, and the computer awake, until they're done.").size(13.0).color(brand::MUTED));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        more = ui.button("Add games…").on_hover_text("Prepare more games after these").clicked();
+                        cancel = ui
+                            .button("Cancel all")
+                            .on_hover_text("Stops the game being prepared now and takes the others off the queue. Their saves and folders stay.")
+                            .clicked();
+                    });
+                } else {
+                    ui.label(look::strong(&format!("Done: {}.", self.queue.counts()), 15.0).color(brand::TEXT));
+                    ui.add_space(6.0);
+                    ok = ui.add(Self::big("OK", brand::SAND)).clicked();
+                }
+            });
+        ui.add_space(12.0);
+        if let Some(folder) = remove {
+            self.queue.remove(&folder);
+        }
+        if cancel {
+            self.cancel_queue();
+        }
+        if more {
+            self.open_several();
+        }
+        if ok {
+            self.queue.clear_done();
+        }
+    }
+
+    fn open_several(&mut self) {
+        let list = self
+            .unprepared_games()
+            .into_iter()
+            .filter(|g| !self.queue.has(g) && !(self.running && self.job_folder == *g))
+            .map(|g| (g, true))
+            .collect();
+        self.several = Some(list);
+        self.several_note.clear();
+    }
+
+    /// Prepare several games: tick the ones to prepare, one after another.
+    fn several_window(&mut self, ctx: &egui::Context) {
+        let Some(list) = &mut self.several else { return };
+        let mut open = true;
+        let mut go = false;
+        let note = self.several_note.clone();
+        egui::Window::new(look::strong("Prepare several games", 19.0))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(18)))
+            .show(ctx, |ui| {
+                ui.set_width(480.0_f32.min(ctx.content_rect().width() - 60.0));
+                ui.label("Homeport prepares them one after another, never two at once. Start it before bed: they're ready in the morning.");
+                ui.add_space(8.0);
+                if list.is_empty() {
+                    ui.label(egui::RichText::new("Every game set up here is prepared already. To add another, use Add a game and choose its file.").color(brand::MUTED));
+                }
+                for (folder, on) in list.iter_mut() {
+                    ui.checkbox(on, games::name(folder));
+                }
+                if !note.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(&note).color(brand::WARN));
+                }
+                ui.add_space(10.0);
+                let n = list.iter().filter(|(_, on)| *on).count();
+                let words = match n {
+                    1 => "Prepare 1 game".to_owned(),
+                    n => format!("Prepare {n} games"),
+                };
+                go = ui.add_enabled(n > 0, Self::big(&words, brand::TEAL)).clicked();
+            });
+        if go {
+            let chosen: Vec<PathBuf> = list.iter().filter(|(_, on)| *on).map(|(f, _)| f.clone()).collect();
+            let mut troubles = Vec::new();
+            for folder in &chosen {
+                if let Err(why) = self.queue_add(folder) {
+                    troubles.push(why);
+                }
+            }
+            if troubles.is_empty() {
+                self.several = None;
+            } else {
+                // The ones that can't be prepared stay, with why.
+                if let Some(list) = &mut self.several {
+                    list.retain(|(f, _)| !self.queue.has(f));
+                }
+                self.several_note = troubles.join("\n\n");
+            }
+        } else if !open {
+            self.several = None;
+        }
     }
 
     /// Adds a game's folder to the list on the left.
@@ -1700,6 +2023,11 @@ impl SwrcApp {
 
         self.action = Some(action);
         self.job_log = None;
+        self.job_folder = if play { self.play_target.clone() } else { PathBuf::from(self.output.trim()) };
+        self.job_nsp = self.nsp.clone();
+        self.job_stop = Default::default();
+        self.job_child = Default::default();
+        let (stop, child_id) = (self.job_stop.clone(), self.job_child.clone());
         if action != Action::Play && action != Action::Info {
             let folder = PathBuf::from(self.output.trim());
             if !self.output.trim().is_empty() && std::fs::create_dir_all(&folder).is_ok()
@@ -1720,6 +2048,10 @@ impl SwrcApp {
         thread::spawn(move || {
             let count = commands.len();
             for (index, args) in commands.iter().enumerate() {
+                if stop.load(Ordering::SeqCst) {
+                    let _ = sender.send(JobEvent::Cancelled);
+                    return;
+                }
                 let name = args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
                 let _ = sender.send(JobEvent::Step {
                     index,
@@ -1740,8 +2072,12 @@ impl SwrcApp {
                     },
                     _ => Vec::new(),
                 };
-                match run_step(&cli, args, play, &env, &sender) {
+                match run_step(&cli, args, play, &env, &sender, &child_id) {
                     Ok(s) if s.success() => {}
+                    _ if stop.load(Ordering::SeqCst) => {
+                        let _ = sender.send(JobEvent::Cancelled);
+                        return;
+                    }
                     Ok(s) => {
                         let code = s.code();
                         let _ = sender.send(JobEvent::Finished {
@@ -1832,14 +2168,16 @@ impl SwrcApp {
                             self.log.push_str(&format!("\nSave sync: {e}\n"));
                         }
                     }
+                    let folder = self.job_folder.clone();
                     if success && self.action == Some(Action::Prepare) {
-                        self.remember_game(PathBuf::from(self.output.trim()));
-                        self.icons.remove(&PathBuf::from(self.output.trim()));
+                        self.remember_game(folder.clone());
+                        self.icons.remove(&folder);
                         // The game's window and taskbar icon, made now.
-                        let _ = games::game_ico(&PathBuf::from(self.output.trim()));
+                        let _ = games::game_ico(&folder);
                         self.guide = None;
-                        self.prepared(PathBuf::from(self.output.trim()));
+                        self.prepared(folder.clone());
                         self.log.push_str("\nThe game is ready: press Play.\n");
+                        self.queue.finished(&folder, queue::Outcome::Ready);
                     }
                     let took = duration_text(self.job_started.elapsed());
                     self.log.push_str(&if success {
@@ -1850,6 +2188,7 @@ impl SwrcApp {
                     if !success {
                         let step = self.step.2.clone();
                         self.show_error(step, code, "");
+                        self.job_error();
                         self.problem = self.error_notice.as_ref().map(|notice| errors::text(notice.explanation));
                     }
                 }
@@ -1859,6 +2198,13 @@ impl SwrcApp {
                     self.log.push_str(&format!("\n✘ {message}\n"));
                     let step = self.step.2.clone();
                     self.show_error(step, None, &message);
+                    self.job_error();
+                }
+                JobEvent::Cancelled => {
+                    self.running = false;
+                    self.phase = None;
+                    let took = duration_text(self.job_started.elapsed());
+                    self.log.push_str(&format!("\n■ Stopped after {took}: you pressed Cancel all.\n"));
                 }
             }
         }
@@ -1947,6 +2293,7 @@ impl SwrcApp {
             "firmware": self.firmware, "games": self.games, "games_root": self.games_root,
             "sync_folder": self.sync_folder, "library_chosen": self.library_chosen,
             "compile_on": self.compile_on, "full_screen": self.full,
+            "hidden_games": self.hidden, "list_filter": self.list_filter.key(),
         })
         .to_string()
     }
@@ -1975,6 +2322,10 @@ impl SwrcApp {
             self.update_feed = f;
         }
         self.full = v.get("full_screen").and_then(|x| x.as_bool()).unwrap_or(false);
+        if let Some(list) = v.get("hidden_games").and_then(|x| x.as_array()) {
+            self.hidden = list.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect();
+        }
+        self.list_filter = get("list_filter").map_or(games::ListFilter::All, |k| games::ListFilter::from_key(&k));
         self.library_chosen = v.get("library_chosen").and_then(|x| x.as_bool()).unwrap_or(false);
         if let Some(list) = v.get("games").and_then(|g| g.as_array()) {
             self.games = list.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect();
@@ -2875,19 +3226,9 @@ impl SwrcApp {
             ctx.request_repaint_after(left + Duration::from_millis(25));
             return;
         }
+        games::migrate_hidden(&mut self.hidden, &self.games);
         self.blocks = games::blocks(&self.games);
-        self.have = self
-            .games
-            .iter()
-            .filter_map(|g| {
-                let g = PathBuf::from(g);
-                games::title_id(&g).or_else(|| {
-                    games::GameFile::read(&g)
-                        .and_then(|f| name_title_id(Path::new(&f.nsp)))
-                        .map(|id| format!("{id:016x}"))
-                })
-            })
-            .collect();
+        self.have = self.games.iter().filter_map(|g| games::title_id(Path::new(g))).collect();
         // One started from Steam or the desktop may have stopped early, and
         // the question may have been answered there.
         if !self.running {
@@ -3034,15 +3375,15 @@ impl SwrcApp {
     }
 
     fn error_report_text(&self, notice: &ErrorNotice) -> String {
-        let folder = if notice.step == "Play" { &self.play_target } else { Path::new(self.output.trim()) };
+        let folder = if notice.step == "Play" { &self.play_target } else { &notice.folder };
         let prepared_id = games::title_id(folder);
         let title_id = prepared_id
             .clone()
-            .or_else(|| peek_title_id(Path::new(self.nsp.trim())).map(|id| format!("{id:016x}")));
+            .or_else(|| peek_title_id(Path::new(notice.nsp.trim())).map(|id| format!("{id:016x}")));
         let game_version = if prepared_id.is_some() {
             Some(games::version_name(folder))
         } else {
-            peek_version(Path::new(self.nsp.trim())).map(|version| format!("{version}"))
+            peek_version(Path::new(notice.nsp.trim())).map(|version| format!("{version}"))
         };
         let details = notice.include_details.then_some(errors::Details {
             title_id: title_id.as_deref(),
@@ -3391,6 +3732,7 @@ impl SwrcApp {
     /// game, Steam's shortcut and the desktop shortcut follow it.
     fn moved(&mut self, from: &Path, to: &Path) {
         let same = |g: &str| Path::new(g) == from || std::path::absolute(g).is_ok_and(|a| a == from);
+        games::move_hidden(&mut self.hidden, from, to);
         for g in self.games.iter_mut().filter(|g| same(g)) {
             *g = to.display().to_string();
         }
@@ -3460,6 +3802,8 @@ impl SwrcApp {
     /// One frame of the window.
     fn frame(&mut self, context: &egui::Context) {
         self.poll(context);
+        self.run_queue();
+        self.keep_awake();
         self.poll_updates();
         self.poll_sync(context);
         self.notice_choice();
@@ -3490,6 +3834,7 @@ impl SwrcApp {
         self.versions_window(context);
         self.report_window(context);
         self.error_window(context);
+        self.several_window(context);
         self.poll_move(context);
         self.library_pick_window(context);
     }
@@ -3662,6 +4007,7 @@ impl SwrcApp {
             let running = self.running;
             let steam_found = self.steam_found;
             let blockers = self.prepare_blockers();
+            let several = self.unprepared_games().len() >= 2;
             let mut clicked = None;
             Self::step_card(ui, 5, "Prepare, then play", hint, |ui| {
                 if !cfg!(windows) {
@@ -3706,6 +4052,14 @@ impl SwrcApp {
                         .clicked()
                     {
                         clicked = Some(0);
+                    }
+                    if several
+                        && ui
+                            .add(Self::big("Prepare several…", brand::MUTED))
+                            .on_hover_text("Choose a few games set up here and prepare them one after another (overnight, say)")
+                            .clicked()
+                    {
+                        clicked = Some(4);
                     }
                     if ui.add_enabled(prepared, Self::big("▶  Play", brand::SAND)).on_disabled_hover_text("Prepare the game first").clicked() {
                         clicked = Some(1);
@@ -3778,6 +4132,7 @@ impl SwrcApp {
                 Some(1) => self.play(output.clone()),
                 Some(2) => self.add_to_steam(&output),
                 Some(3) => self.desktop_shortcut(&output),
+                Some(4) => self.open_several(),
                 _ => {}
             }
 
@@ -3825,6 +4180,39 @@ impl SwrcApp {
             });
         });
 
+        // Another game is being prepared: this one can wait its turn.
+        let chosen = PathBuf::from(self.output.trim());
+        if self.running
+            && self.action == Some(Action::Prepare)
+            && !self.output.trim().is_empty()
+            && chosen != self.job_folder
+            && !self.queue.has(&chosen)
+            && games::GameFile::read(&chosen).is_some()
+        {
+            ui.add_space(10.0);
+            let mut add = false;
+            egui::Frame::new()
+                .fill(brand::CARD)
+                .stroke(egui::Stroke::new(2.0_f32, brand::TEAL))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(format!(
+                        "Homeport is preparing {} now. {} can be prepared right after it, by itself.",
+                        games::name(&self.job_folder),
+                        games::name(&chosen)
+                    ));
+                    ui.add_space(6.0);
+                    add = ui.add(Self::big("Add to queue", brand::TEAL)).on_hover_text("Prepares it when the game before it is done").clicked();
+                });
+            if add {
+                match self.queue_add(&chosen) {
+                    Ok(words) => self.say(words),
+                    Err(why) => self.prepare_refusal = Some(why),
+                }
+            }
+        }
         if self.running {
             ui.add_space(10.0);
             egui::Frame::new()
@@ -3839,11 +4227,23 @@ impl SwrcApp {
 
         ui.add_space(10.0);
         egui::CollapsingHeader::new(egui::RichText::new("Show log").color(brand::MUTED)).default_open(false).show(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt("log").max_height(260.0).stick_to_bottom(true).show(ui, |ui| {
-                // Read-only (selectable for copying), cheap to draw.
-                let resp = ui.add(egui::TextEdit::multiline(&mut self.log.as_str()).code_editor().desired_width(f32::INFINITY).desired_rows(12));
-                read_only_menu(&resp, &self.log);
-            });
+            // Its height from the window's, not from the room left below it
+            // on the page: inside the page's own scrolling that is often
+            // none, which left two or three lines. About a third of the
+            // window, so a taller window shows more.
+            let row = ui.text_style_height(&egui::TextStyle::Monospace);
+            let height = (ui.ctx().content_rect().height() * 0.3).clamp(row * 12.0, 700.0);
+            let rows = ((height / row) as usize).saturating_sub(1).max(12);
+            egui::ScrollArea::vertical()
+                .id_salt("log")
+                .min_scrolled_height(height)
+                .max_height(height)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    // Read-only (selectable for copying), cheap to draw.
+                    let resp = ui.add(egui::TextEdit::multiline(&mut self.log.as_str()).code_editor().desired_width(f32::INFINITY).desired_rows(rows));
+                    read_only_menu(&resp, &self.log);
+                });
         });
     }
 }
@@ -3921,6 +4321,47 @@ fn read_only_menu(resp: &egui::Response, text: &str) {
             ui.close();
         }
     });
+}
+
+/// Keeps Windows from sleeping while games prepare (the screen may still
+/// turn off). Other systems: nothing yet (a Steam Deck should stay plugged
+/// in, with its sleep settings off, while it prepares).
+fn set_keep_awake(on: bool) {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetThreadExecutionState(flags: u32) -> u32;
+        }
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        // Called on the window's thread, which lives as long as Homeport.
+        unsafe { SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS }) };
+    }
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
+/// Stops a process and everything it started (Cancel all: swrc and its
+/// compilers).
+fn stop_process_tree(pid: u32) {
+    let mut c = if cfg!(windows) {
+        let mut c = Command::new("taskkill");
+        c.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        c
+    } else {
+        // Its children first (the compilers), then swrc.
+        let _ = Command::new("pkill").args(["-TERM", "-P", &pid.to_string()]).status();
+        let mut c = Command::new("kill");
+        c.args(["-TERM", &pid.to_string()]);
+        c
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    let _ = c.status();
 }
 
 /// The window icon: Homeport's anchor (icon.rs; the .exe has it too).
@@ -4198,16 +4639,34 @@ fn peek_version(p: &Path) -> Option<u32> {
     peek_nsp(p).1
 }
 
-/// An NSP's title ID and version, read once per file (the list is drawn
-/// every frame, and dumps may be on a network drive).
+/// An NSP's title ID and version, read once per unchanged file (the list is
+/// drawn every frame, and dumps may be on a network drive).
 fn peek_nsp(p: &Path) -> (Option<u64>, Option<u32>) {
-    type Seen = std::collections::HashMap<PathBuf, (Option<u64>, Option<u32>)>;
+    type Key = (PathBuf, u64, std::time::SystemTime);
+    type Seen = std::collections::HashMap<Key, (Option<u64>, Option<u32>)>;
     static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
-    if let Some(v) = SEEN.lock().unwrap().get_or_insert_with(Default::default).get(p) {
-        return *v;
+    let key = std::fs::metadata(p)
+        .ok()
+        .and_then(|m| Some((p.to_path_buf(), m.len(), m.modified().ok()?)));
+    if let Some(key) = &key {
+        if let Some(v) = SEEN.lock().unwrap().get_or_insert_with(Default::default).get(key) {
+            return *v;
+        }
     }
+    // A failed read is remembered too (an unreadable file would otherwise be
+    // read again every frame), but only for this size and time: a file that
+    // is replaced or finishes copying gets a new key and is read again. A
+    // missing file has no key and is never remembered.
     let v = read_nsp_ids(p).unwrap_or_default();
-    SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(p.to_path_buf(), v);
+    // Do not cache bytes read while the file was being replaced.
+    let current_key = std::fs::metadata(p)
+        .ok()
+        .and_then(|m| Some((p.to_path_buf(), m.len(), m.modified().ok()?)));
+    if key == current_key {
+        if let Some(key) = key {
+            SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(key, v);
+        }
+    }
     v
 }
 
@@ -4769,6 +5228,242 @@ fn directx() -> eframe::egui_wgpu::WgpuConfiguration {
 mod tests {
     use super::*;
 
+    /// The window drawn without a window (pictures.rs), driven by clicks
+    /// on its widgets found by their words, as a player would.
+    #[cfg(windows)]
+    struct Drive {
+        stage: pictures::Stage,
+        out: PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl Drive {
+        fn new(size: (u32, u32)) -> Drive {
+            let stage = pictures::Stage::new(size, 1.0);
+            look::install(&stage.ctx);
+            stage.ctx.enable_accesskit();
+            let out = PathBuf::from(std::env::var_os("HOMEPORT_PICTURES").expect("HOMEPORT_PICTURES=folder"));
+            Drive { stage, out }
+        }
+
+        fn frames(&mut self, app: &mut SwrcApp, n: usize) {
+            for _ in 0..n {
+                let keys = std::mem::take(&mut app.couch.keys);
+                self.stage.frame(keys, false, &mut |ctx| app.frame(ctx));
+            }
+        }
+
+        /// Clicks the widget labelled `label` (the one in line with the
+        /// widget labelled `row`, when given).
+        fn click(&mut self, app: &mut SwrcApp, label: &str, row: Option<&str>) {
+            let at = self.reveal(app, label, row);
+            for events in pictures::Stage::click_events(at.center()) {
+                self.stage.frame(events, false, &mut |ctx| app.frame(ctx));
+            }
+            self.frames(app, 3);
+        }
+
+        /// Scrolls the widget labelled `label` into sight, as a player would.
+        fn reveal(&mut self, app: &mut SwrcApp, label: &str, row: Option<&str>) -> egui::Rect {
+            self.frames(app, 3);
+            let (w, h) = self.stage.size();
+            let mut at = None;
+            // Scrolled into sight first, as a player would.
+            for _ in 0..30 {
+                let y = row.and_then(|r| self.stage.find(r, None)).map(|r| r.center().y);
+                let Some(r) = self.stage.find(label, y) else { break };
+                let off = if r.center().y > h as f32 - 30.0 {
+                    300.0
+                } else if r.center().y < 30.0 {
+                    -300.0
+                } else {
+                    at = Some(r);
+                    break;
+                };
+                // Over the page (or a window), not the list on the left.
+                self.scroll(app, egui::pos2(r.center().x.clamp(w as f32 * 0.5, w as f32 - 40.0), h as f32 / 2.0), off);
+            }
+            at.unwrap_or_else(|| panic!("no {label:?} to click; there are {:?}", self.stage.nodes.iter().map(|n| &n.0).collect::<Vec<_>>()))
+        }
+
+        /// Turns the mouse wheel over the page (down: positive).
+        fn scroll(&mut self, app: &mut SwrcApp, at: egui::Pos2, down: f32) {
+            for _ in 0..10 {
+                let e = vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -down / 10.0), modifiers: Default::default() },
+                ];
+                self.stage.frame(e, false, &mut |ctx| app.frame(ctx));
+            }
+            self.frames(app, 20);
+        }
+
+        fn shot(&mut self, app: &mut SwrcApp, name: &str) {
+            self.frames(app, 30);
+            let p = self.stage.frame(vec![], true, &mut |ctx| app.frame(ctx)).1.unwrap();
+            let path = self.out.join(format!("{name}.png"));
+            p.save(&path).unwrap();
+            println!("picture: {}", path.display());
+        }
+
+        /// Frames (about 20 a second) until `done`, or false after `secs`.
+        fn wait(&mut self, app: &mut SwrcApp, secs: u64, done: impl Fn(&SwrcApp) -> bool) -> bool {
+            let until = Instant::now() + Duration::from_secs(secs);
+            while Instant::now() < until {
+                if done(app) {
+                    return true;
+                }
+                self.frames(app, 1);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done(app)
+        }
+    }
+
+    #[cfg(windows)]
+    fn test_game(app: &SwrcApp, ends: &str) -> PathBuf {
+        app.games.iter().map(PathBuf::from).find(|g| g.ends_with(ends)).unwrap_or_else(|| panic!("no game folder {ends}"))
+    }
+
+    /// Run by hand, with APPDATA on a test folder and swrc
+    /// beside the test program: the log while a game prepares, at the
+    /// window's first size and a Steam Deck's. HOMEPORT_TAG names the
+    /// pictures (before / after a change).
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn log_while_preparing() {
+        let tag = std::env::var("HOMEPORT_TAG").unwrap_or_else(|_| "now".into());
+        let mut d = Drive::new((1080, 880));
+        let mut app = SwrcApp::default();
+        app.load_settings();
+        let game = test_game(&app, "Links Awakening");
+        app.carry_out(&d.stage.ctx.clone(), couch::Do::SetUp(game));
+        app.guide = None;
+        // The console firmware chosen in the settings is looked at every few seconds.
+        assert!(d.wait(&mut app, 10, |a| a.prepare_blockers().is_empty()));
+        d.click(&mut app, "Prepare game", None);
+        assert!(app.running, "{}", app.log);
+        // Some way into its extraction, with a log to read.
+        d.wait(&mut app, 240, |a| a.log.lines().count() > 60 || !a.running);
+        assert!(app.running, "{}", app.log);
+        d.scroll(&mut app, egui::pos2(700.0, 500.0), 5000.0);
+        d.click(&mut app, "Show log", None);
+        for (w, h) in [(1080, 880), (1280, 800)] {
+            d.stage.set_size((w, h));
+            d.scroll(&mut app, egui::pos2(w as f32 - 300.0, h as f32 / 2.0), 5000.0);
+            d.shot(&mut app, &format!("log_{tag}_{w}x{h}"));
+        }
+        app.job_stop.store(true, Ordering::SeqCst);
+        if let Some(pid) = *app.job_child.lock().unwrap() {
+            stop_process_tree(pid);
+        }
+        assert!(d.wait(&mut app, 60, |a| !a.running));
+    }
+
+    /// Run by hand, like prepare_queue_for_real (after it): Cancel all stops
+    /// the game being prepared (swrc and its compilers) and empties the queue.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn cancel_all_for_real() {
+        let mut d = Drive::new((1080, 880));
+        let ctx = d.stage.ctx.clone();
+        let mut app = SwrcApp::default();
+        app.load_settings();
+        let real = test_game(&app, "Links Awakening");
+        let golf = test_game(&app, "Mario Golf broken copy");
+        app.carry_out(&ctx, couch::Do::SetUp(real.clone()));
+        app.guide = None;
+        app.carry_out(&ctx, couch::Do::Queue(real.clone()));
+        app.carry_out(&ctx, couch::Do::Queue(golf.clone()));
+        assert!(d.wait(&mut app, 30, |a| a.running && a.job_folder == real), "{}", app.log);
+        // Into its recompiling, with swrc running.
+        assert!(d.wait(&mut app, 600, |a| a.step.2 == "Recompile" || !a.running), "{}", app.log);
+        let pid = app.job_child.lock().unwrap().expect("swrc running");
+        d.click(&mut app, "Cancel all", None);
+        assert!(d.wait(&mut app, 60, |a| !a.running), "{}", app.log);
+        d.frames(&mut app, 30);
+        assert!(!app.queue.busy());
+        assert_eq!(app.queue.counts(), "0 ready, 1 stopped");
+        assert!(app.error_notice.is_none(), "Cancel all isn't an error");
+        assert!(app.log.contains("you pressed Cancel all"), "{}", app.log);
+        let alive = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().unwrap();
+        assert!(!String::from_utf8_lossy(&alive.stdout).contains(&pid.to_string()), "swrc still running");
+        d.scroll(&mut app, egui::pos2(700.0, 400.0), -5000.0);
+        d.shot(&mut app, "q8_cancelled");
+    }
+
+    /// Run by hand, with APPDATA on a test folder (with a setup.py
+    /// there) and swrc beside the test program: several games prepared one
+    /// after another, for real. A broken copy fails, a game whose file went
+    /// missing is skipped, a game Homeport doesn't support is refused, one
+    /// game really prepares, one is taken off the queue.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn prepare_queue_for_real() {
+        let mut d = Drive::new((1080, 880));
+        let ctx = d.stage.ctx.clone();
+        let mut app = SwrcApp::default();
+        app.load_settings();
+        let real = test_game(&app, "Links Awakening");
+        let missing = test_game(&app, "Kirby test copy");
+        let (shield, golf) = (test_game(&app, "Shield broken copy"), test_game(&app, "Mario Golf broken copy"));
+        app.carry_out(&ctx, couch::Do::SetUp(real.clone()));
+        app.guide = None;
+        assert!(d.wait(&mut app, 10, |a| a.prepare_blockers().is_empty()));
+        d.click(&mut app, "Prepare several…", None);
+        // All ticked; these two are added later, while the others prepare.
+        d.click(&mut app, "Shield broken copy", None);
+        d.click(&mut app, "Mario Golf broken copy", None);
+        d.shot(&mut app, "q1_choose_several");
+        d.click(&mut app, "Prepare 4 games", None);
+        // Groove Coaster isn't supported: refused at once, with why.
+        assert!(app.several_note.contains("Groove Coaster"), "{}", app.several_note);
+        d.shot(&mut app, "q2_refused_unsupported");
+        app.several = None;
+        // The file of a game waiting its turn goes missing.
+        let gone = games::GameFile::read(&missing).unwrap().nsp;
+        std::fs::remove_file(&gone).unwrap();
+        // The broken copy fails in its extraction; the error shows as ever.
+        assert!(d.wait(&mut app, 600, |a| a.error_notice.is_some()), "{}", app.log);
+        d.shot(&mut app, "q3_failed_error");
+        app.error_notice = None;
+        app.problem = None;
+        assert!(d.wait(&mut app, 60, |a| a.running && a.job_folder == real), "{}", app.log);
+        assert!(matches!(&app.queue.done[..], [(_, queue::Outcome::Failed(_)), (_, queue::Outcome::Skipped(_))]), "{:?}", app.queue.done);
+        // While it prepares: Add to queue on another game's page, and Prepare
+        // after this one from a game's menu.
+        app.carry_out(&ctx, couch::Do::SetUp(shield.clone()));
+        app.guide = None;
+        d.reveal(&mut app, "Add to queue", None);
+        d.shot(&mut app, "q4_add_to_queue_offer");
+        d.click(&mut app, "Add to queue", None);
+        app.carry_out(&ctx, couch::Do::Queue(golf.clone()));
+        assert_eq!(app.queue.waiting.len(), 2);
+        app.carry_out(&ctx, couch::Do::SetUp(real.clone()));
+        app.guide = None;
+        d.scroll(&mut app, egui::pos2(700.0, 400.0), -5000.0);
+        d.shot(&mut app, "q5_running_and_waiting");
+        d.click(&mut app, "Remove", Some("Mario Golf broken copy"));
+        assert_eq!(app.queue.waiting.iter().map(|i| &i.folder).collect::<Vec<_>>(), [&shield]);
+        d.shot(&mut app, "q6_after_remove");
+        // Several hours at most; one after another.
+        let done = d.wait(&mut app, 4 * 3600, |a| !a.queue.busy());
+        assert!(done, "{}", app.log);
+        app.error_notice = None;
+        app.problem = None;
+        d.shot(&mut app, "q7_all_done");
+        println!("summary: {}", app.queue.summary());
+        assert!(games::is_prepared(&real), "{}", app.log);
+        assert!(matches!(app.queue.done.last(), Some((_, queue::Outcome::Failed(_)))));
+        d.stage.set_size((1280, 800));
+        d.shot(&mut app, "q7_all_done_1280x800");
+        d.click(&mut app, "OK", None);
+        assert!(app.queue.is_empty());
+    }
+
     /// Right-clicking a pair's block offers both games to play, and each
     /// game's own menu.
     #[test]
@@ -5233,6 +5928,55 @@ mod tests {
         std::fs::write(&path, pfs).unwrap();
         assert_eq!(peek_title_id(&path), Some(0x01008db008c2c000));
         assert_eq!(dump_kind(&path), DumpKind::Game);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn peeking_retries_failures_and_replaced_files() {
+        fn nsp(version: u32, padding: &str) -> Vec<u8> {
+            let name = b"meta.cnmt.xml\0";
+            let xml = format!("<ContentMeta><Version>{version}</Version></ContentMeta>{padding}");
+            let mut pfs = Vec::new();
+            pfs.extend_from_slice(b"PFS0");
+            pfs.extend_from_slice(&1u32.to_le_bytes());
+            pfs.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            pfs.extend_from_slice(&0u32.to_le_bytes());
+            pfs.extend_from_slice(&0u64.to_le_bytes());
+            pfs.extend_from_slice(&(xml.len() as u64).to_le_bytes());
+            pfs.extend_from_slice(&0u32.to_le_bytes());
+            pfs.extend_from_slice(&0u32.to_le_bytes());
+            pfs.extend_from_slice(name);
+            pfs.extend_from_slice(xml.as_bytes());
+            pfs
+        }
+
+        let path = std::env::temp_dir().join(format!("homeport_cache_test_{}.nsp", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // A failed read must not hide a file that appears at the same path.
+        assert_eq!(peek_version(&path), None);
+
+        let first_time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        std::fs::write(&path, nsp(327680, "")).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(first_time).unwrap();
+        let first = std::fs::metadata(&path).unwrap();
+        assert_eq!(peek_version(&path), Some(327680));
+
+        // Modification time invalidates same-sized replacements.
+        let second_time = first_time + Duration::from_secs(2);
+        std::fs::write(&path, nsp(262144, "")).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(second_time).unwrap();
+        let second = std::fs::metadata(&path).unwrap();
+        assert_eq!(second.len(), first.len());
+        assert_ne!(second.modified().unwrap(), first.modified().unwrap());
+        assert_eq!(peek_version(&path), Some(262144));
+
+        // Size also invalidates a replacement even with the same time.
+        std::fs::write(&path, nsp(393216, " ")).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(second_time).unwrap();
+        let third = std::fs::metadata(&path).unwrap();
+        assert_ne!(third.len(), second.len());
+        assert_eq!(third.modified().unwrap(), second.modified().unwrap());
+        assert_eq!(peek_version(&path), Some(393216));
         let _ = std::fs::remove_file(path);
     }
 

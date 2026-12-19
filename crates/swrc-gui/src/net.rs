@@ -951,9 +951,9 @@ pub fn pair_with_code(code: &str) -> Result<String, String> {
     Err("That code didn't match. Check the numbers on the other computer and try again.".into())
 }
 
-/// Opens a connection to a linked machine at `to`.
-fn open_sync(my_id: &str, peer: &Peer, to: SocketAddr) -> std::io::Result<Conn> {
-    let s = connect(to)?;
+/// Opens a connection to a linked machine at `to`, trying for `wait`.
+fn open_sync(my_id: &str, peer: &Peer, to: SocketAddr, wait: Duration) -> std::io::Result<Conn> {
+    let s = TcpStream::connect_timeout(&to, wait)?;
     // Another machine may be at an old address, and say nothing.
     s.set_read_timeout(Some(Duration::from_secs(6)))?;
     let c = ask_handshake(s, my_id, peer)?;
@@ -976,6 +976,29 @@ pub struct Outcome {
 /// Syncs every game with every linked machine reachable now: each save
 /// goes whichever way is newer. Quick and quiet when nothing is linked.
 pub fn sync_now() -> Outcome {
+    sync_with(None)
+}
+
+/// Before a game starts from Steam (`swrc-gui --launch`): only that game's
+/// saves, and a short wait for a linked machine that isn't there. Syncing
+/// every game, with 3 s to connect and 1.5 s to look on the network, kept a
+/// Steam Deck away from its PC about 5 s before the game window opened.
+/// The other games sync after the game, as before.
+pub fn sync_before_play(folder: &Path) -> Outcome {
+    sync_with(Some(folder))
+}
+
+/// How long to try a linked machine's address: briefer before a game.
+fn connect_wait(only: Option<&Path>) -> Duration {
+    if only.is_some() { Duration::from_millis(1500) } else { Duration::from_secs(3) }
+}
+
+/// Whether game folders `a` and `b` are the same folder.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    a == b || std::fs::canonicalize(a).ok().is_some_and(|x| std::fs::canonicalize(b).ok().is_some_and(|y| x == y))
+}
+
+fn sync_with(only: Option<&Path>) -> Outcome {
     static BUSY: Mutex<()> = Mutex::new(());
     let mut out = Outcome::default();
     let links = peers();
@@ -990,12 +1013,14 @@ pub fn sync_now() -> Outcome {
     for peer in links {
         // Where it was last or may be, else ask the network.
         let (id, p) = (my_id.clone(), peer.clone());
-        let mut conn = first_of(peer.places(), move |at| open_sync(&id, &p, at));
+        let wait = connect_wait(only);
+        let mut conn = first_of(peer.places(), move |at| open_sync(&id, &p, at, wait));
         if conn.is_err() {
-            let found = seen.get_or_insert_with(|| discover(Duration::from_millis(1500)));
+            let look = if only.is_some() { Duration::from_millis(500) } else { Duration::from_millis(1500) };
+            let found = seen.get_or_insert_with(|| discover(look));
             if let Some(d) = found.iter().find(|d| d.0 == peer.id) {
                 let at = SocketAddr::new(d.2, ports().1);
-                if let Ok(c) = open_sync(&my_id, &peer, at) {
+                if let Ok(c) = open_sync(&my_id, &peer, at, wait) {
                     conn = Ok((at, c));
                 }
             }
@@ -1024,6 +1049,11 @@ pub fn sync_now() -> Outcome {
         for (tid, game) in local_games() {
             if !ok {
                 break;
+            }
+            // Only the game about to start: the others aren't all matched.
+            if only.is_some_and(|f| !same_folder(f, &game)) {
+                all = false;
+                continue;
             }
             if playing(&game) {
                 all = false;

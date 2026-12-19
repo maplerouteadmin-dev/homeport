@@ -29,8 +29,18 @@
 
 use crate::hle::{GuestCall, Hle};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Video clocks start at the second output taken, not the first picture
+/// copied: for a title that drops frames without copying them until their
+/// times move on (Mario Golf's Golf Adventure opening). A quirk.
+static CLOCK_ON_ACQUIRE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_clock_on_acquire(on: bool) {
+    CLOCK_ON_ACQUIRE.store(on, Ordering::Relaxed);
+}
 
 const CTORS: [&str; 4] = [
     "_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi",
@@ -1027,6 +1037,32 @@ fn acquire_output_buffer_index(c: &mut GuestCall) {
             c.w32(pf, FLAG_EOS);
             c.w32(pr, 0);
             return c.ret(OK);
+        }
+        // A title that takes frames without copying them (Mario Golf's
+        // Golf Adventure opening movie: it starts at 131.7 s into its file
+        // and drops what it is handed until the times move on) starts the
+        // clock here (a quirk, set_clock_on_acquire); others start it at
+        // their first copy.
+        if CLOCK_ON_ACQUIRE.load(Ordering::Relaxed)
+            && g.play_start.is_none()
+            && g.last_copy.is_none()
+            && g.acquired >= 2
+        {
+            g.play_start = Some(Instant::now());
+            if g.decoded.front().is_some_and(|f| f.flags & FLAG_EOS == 0) {
+                let f = g.decoded.pop_front().unwrap();
+                g.first_pts = f.pts;
+                g.current = f;
+            } else {
+                g.first_pts = g.current.pts;
+            }
+        }
+        if g.play_start.is_some() && g.last_copy.is_none() {
+            let at = g.elapsed_us().unwrap_or(0);
+            while g.decoded.front().is_some_and(|f| f.flags & FLAG_EOS == 0 && f.pts <= at) {
+                g.current = g.decoded.pop_front().unwrap();
+            }
+            input_back = g.return_inputs() && g.started && !g.eos;
         }
         idx = g.free_outputs.pop_front().unwrap();
         pts = g.current.pts.max(g.elapsed_us().unwrap_or(i64::MIN));

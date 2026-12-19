@@ -143,6 +143,31 @@ pub fn scripted_players() -> usize {
     })
 }
 
+/// The presented frame a live "STEP" script holds at (0: none).
+static STEP_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Set when a held step is released: the live file is read at once.
+static STEP_WOKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a live "STEP" script holds the game at presented frame `n`.
+pub fn step_held(n: u64) -> bool {
+    let u = STEP_UNTIL.load(std::sync::atomic::Ordering::Relaxed);
+    u != 0 && n >= u
+}
+
+/// Waits until the live script file changes (a held step released).
+pub fn wait_live_change() {
+    let Some(path) = std::env::var_os("SWRC_PRESS_LIVE") else { return };
+    let m0 = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        if std::fs::metadata(&path).and_then(|m| m.modified()).ok() != m0 {
+            break;
+        }
+    }
+    STEP_UNTIL.store(0, std::sync::atomic::Ordering::Relaxed);
+    STEP_WOKE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Buttons a test script holds at presented frame `frame`, from
 /// SWRC_PRESS="A:600-6000/90;PLUS:300-301/1": button, frame range, period
 /// (each press lasts a few frames). With SWRC_PRESS_LIVE=<file>, the file is
@@ -161,7 +186,7 @@ pub fn scripted(frame: u64) -> Option<Held> {
     let mut held = held_by(script, frame);
     if let Some(path) = live {
         let mut l = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        if frame.is_multiple_of(5)
+        if (frame.is_multiple_of(5) || STEP_WOKE.swap(false, std::sync::atomic::Ordering::Relaxed))
             && let Ok(m) = std::fs::metadata(&path).and_then(|m| m.modified())
             && l.0 != Some(m)
         {
@@ -217,6 +242,10 @@ pub fn scripted(frame: u64) -> Option<Held> {
             if text.lines().any(|l| l.trim() == "DIFF") {
                 crate::diff::arm(crate::envs::var("SWRC_DIFF_FRAMES").and_then(|v| v.parse().ok()).unwrap_or(4));
             }
+            // A line "STEP <frames>": run that many frames, then hold the
+            // picture until the file changes again (playing step by step).
+            let step = text.lines().find_map(|l| l.trim().strip_prefix("STEP ").and_then(|n| n.trim().parse::<u64>().ok()));
+            STEP_UNTIL.store(step.map_or(0, |n| frame + n.max(1)), std::sync::atomic::Ordering::Relaxed);
             l.1 = parse_script(&text, frame);
             eprintln!("swrc: live script at frame {frame}");
         }
@@ -362,6 +391,14 @@ const STORAGE_SIZE: u64 = 0x30;
 /// NpadInternalState: the two-Joy-Con and system lifos.
 const JOY_DUAL_LIFO: u64 = 0x6C8;
 const SYSTEM_EXT_LIFO: u64 = 0x1408;
+/// NpadInternalState: the six-axis sensor lifos (17 SixAxisSensorStates
+/// of 0x60 bytes, each behind its sampling word) of the Full Key style, the
+/// console's own controls and the two halves of a Joy-Con pair.
+const SIXAXIS_FULL_KEY: u64 = 0x1758;
+const SIXAXIS_HANDHELD: u64 = 0x1E60;
+const SIXAXIS_DUAL_LEFT: u64 = 0x2568;
+const SIXAXIS_DUAL_RIGHT: u64 = 0x2C70;
+const SIXAXIS_STORAGE: u64 = 0x68;
 /// Joy assignment mode (0: dual) and the colour block's attribute word.
 const JOY_ASSIGNMENT: u64 = 0x4;
 const FULL_KEY_COLOR: u64 = 0x8;
@@ -441,6 +478,15 @@ pub fn single_style() {
 static HANDHELD_DOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn handheld_when_docked() {
     HANDHELD_DOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The right stick turns the controller like a gyroscope (quirks.rs): the
+/// six-axis sensor lifos get the orientation the stick's deflection, taken
+/// as an angular velocity, has turned it to. For titles that aim by tilting
+/// the controller, on a PC with a keyboard or a pad without one.
+static STICK_GYRO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn stick_gyro() {
+    STICK_GYRO.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn quiet_style_events() {
@@ -553,6 +599,9 @@ pub struct HidWriter {
     players: [LifoCursor; MAX_PLAYERS],
     handheld: LifoCursor,
     touch: LifoCursor,
+    /// Six-axis samples (stick_gyro): player 1's controller and the
+    /// console's own controls.
+    motion: [Motion; 2],
     last: Option<Instant>,
     last_generation: u64,
 }
@@ -620,6 +669,19 @@ impl HidWriter {
                 signal_style(&cfg.events[player]);
             }
             cfg.connected[player] = self.players[player].connected;
+            if player == 0
+                && let Some((_, _, r)) = full
+                && STICK_GYRO.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let mut six = Vec::new();
+                if st & STYLE_FULL_KEY != 0 {
+                    six.push(SIXAXIS_FULL_KEY);
+                }
+                if st & STYLE_JOY_DUAL != 0 {
+                    six.extend([SIXAXIS_DUAL_LEFT, SIXAXIS_DUAL_RIGHT]);
+                }
+                self.motion[0].write(mem, npad, r, &six);
+            }
             // Player 1 is also the console's own controls (handheld mode):
             // many titles read only the Handheld npad.
             if player == 0 {
@@ -646,7 +708,113 @@ impl HidWriter {
                     signal_style(&cfg.events[HANDHELD_INDEX as usize]);
                 }
                 cfg.connected[HANDHELD_INDEX as usize] = self.handheld.connected;
+                if let Some((_, _, r)) = sample
+                    && STICK_GYRO.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    self.motion[1].write(mem, handheld, r, &[SIXAXIS_HANDHELD]);
+                }
             }
+        }
+    }
+}
+
+/// A controller turned by the right stick (stick_gyro): its axes in the
+/// world (x right, y forward, z up when it lies flat), the angle turned
+/// about each of its own axes (in turns, as the sensor counts) and the
+/// lifo's cursor.
+struct Motion {
+    axes: [[f32; 3]; 3],
+    turned: [f32; 3],
+    cur: LifoCursor,
+    last: Option<Instant>,
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Motion {
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            turned: [0.0; 3],
+            cur: LifoCursor::default(),
+            last: None,
+        }
+    }
+}
+
+/// Turns per second at full deflection (SWRC_STICK_GYRO_SPEED overrides).
+const STICK_GYRO_SPEED: f32 = 0.35;
+
+impl Motion {
+    /// Turns the controller by the stick's deflection over the time since
+    /// the last sample, then appends a sample to each of `lifos`.
+    fn write(&mut self, mem: &mut GuestMemory, npad: u64, stick: [i32; 2], lifos: &[u64]) {
+        let now = Instant::now();
+        let dt = self.last.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
+        self.last = Some(now);
+        let speed = crate::envs::var("SWRC_STICK_GYRO_SPEED").and_then(|v| v.parse::<f32>().ok()).unwrap_or(STICK_GYRO_SPEED);
+        let (sx, sy) = (stick[0] as f32 / STICK_MAX as f32, stick[1] as f32 / STICK_MAX as f32);
+        // Right turns the front to the right (about z, clockwise seen from
+        // above), up tips it up (about x).
+        let rate = [sy * speed, 0.0, -sx * speed];
+        for (t, w) in self.turned.iter_mut().zip(rate) {
+            *t += w * dt;
+        }
+        // The turn about the controller's own axes, as one about a world axis.
+        let mut k = [0.0f32; 3];
+        for (i, w) in rate.iter().enumerate() {
+            for (kj, aj) in k.iter_mut().zip(self.axes[i]) {
+                *kj += w * aj;
+            }
+        }
+        let len = (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]).sqrt();
+        if len > 0.0 {
+            let angle = len * dt * std::f32::consts::TAU;
+            let k = [k[0] / len, k[1] / len, k[2] / len];
+            let (sn, cs) = angle.sin_cos();
+            for v in self.axes.iter_mut() {
+                let dot = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+                let cross = [k[1] * v[2] - k[2] * v[1], k[2] * v[0] - k[0] * v[2], k[0] * v[1] - k[1] * v[0]];
+                *v = std::array::from_fn(|j| v[j] * cs + cross[j] * sn + k[j] * dot * (1.0 - cs));
+            }
+            // Keep the axes square to each other (rounding drifts).
+            let n = |v: [f32; 3]| {
+                let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+                [v[0] / l, v[1] / l, v[2] / l]
+            };
+            let x = n(self.axes[0]);
+            let y0 = self.axes[1];
+            let d = x[0] * y0[0] + x[1] * y0[1] + x[2] * y0[2];
+            let y = n([y0[0] - d * x[0], y0[1] - d * x[1], y0[2] - d * x[2]]);
+            let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+            self.axes = [x, y, z];
+        }
+        // Gravity as the controller feels it, in G.
+        let accel = [-self.axes[0][2], -self.axes[1][2], -self.axes[2][2]];
+        let cur = &mut self.cur;
+        if !cur.connected {
+            for &off in lifos {
+                let _ = mem.write_u64(npad + off + 8, LIFO_ENTRIES);
+            }
+            cur.connected = true;
+        }
+        cur.sampling += 1;
+        let idx = if cur.count == 0 { 0 } else { (cur.tail + 1) % LIFO_ENTRIES };
+        let mut state = Vec::with_capacity(SIXAXIS_STORAGE as usize);
+        state.extend_from_slice(&(cur.sampling * 2).to_le_bytes());
+        state.extend_from_slice(&((dt * 1e9) as i64).to_le_bytes());
+        state.extend_from_slice(&cur.sampling.to_le_bytes());
+        for f in accel.iter().chain(&rate).chain(&self.turned).chain(self.axes.iter().flatten()) {
+            state.extend_from_slice(&f.to_le_bytes());
+        }
+        // Attributes: connected.
+        state.extend_from_slice(&1u32.to_le_bytes());
+        state.extend_from_slice(&0u32.to_le_bytes());
+        cur.tail = idx;
+        cur.count = (cur.count + 1).min(LIFO_ENTRIES - 1);
+        for &off in lifos {
+            let lifo = npad + off;
+            let _ = mem.write(lifo + LIFO_STORAGE + idx * SIXAXIS_STORAGE, &state);
+            let _ = mem.write_u64(lifo + 16, cur.tail);
+            let _ = mem.write_u64(lifo + 24, cur.count);
         }
     }
 }

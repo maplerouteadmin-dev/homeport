@@ -286,7 +286,22 @@ impl Surface {
     pub fn aliases(&self, o: &Surface) -> bool {
         let colour = |s: &Surface| !is_depth(s.format) && !is_compressed(s.format);
         let bytes = |s: &Surface| vk_format(s.format).map(|(_, b)| b);
-        Surface { format: o.format, ..*self } == *o && self.format != o.format && colour(self) && colour(o) && bytes(self) == bytes(o)
+        if (Surface { format: o.format, ..*self }) == *o && self.format != o.format && colour(self) && colour(o) && bytes(self) == bytes(o) {
+            return true;
+        }
+        // A compressed texture and a colour target of one texel per block
+        // over the same memory, declared at the same size: the GPU
+        // compressing a picture it drew. Mario Golf's Mii faces: a 512x512
+        // mask drawn as RGBA8 is packed into BC3 by drawing the top-left
+        // 128x128 texels of the BC3 texture viewed as RGBA32UI; the face then
+        // samples the BC3 texture.
+        let plain = |s: &Surface| !is_depth(s.format) && !is_astc(s.format) && s.kind == Kind::Tex2D && s.layer_count() == 1 && s.level_count() == 1;
+        is_compressed(self.format) != is_compressed(o.format)
+            && plain(self)
+            && plain(o)
+            && bytes(self).is_some()
+            && bytes(self) == bytes(o)
+            && (Surface { format: o.format, ..*self }) == *o
     }
 
     /// A texture as NVN describes it: `target` an NVNtextureTarget, `depth`
@@ -312,6 +327,16 @@ impl Surface {
             8 => (Kind::Cube, 6),
             9 => (Kind::CubeArray, depth.max(6) / 6 * 6),
             _ => (Kind::Tex2D, 1),
+        };
+        // A buffer texture (NVN_TEXTURE_TARGET_BUFFER) is its texels in a
+        // row, not tiled: per game, one linear row (super::buffer_textures).
+        let (stride, height) = if target == 10 && super::buffer_textures() {
+            if crate::env_flag!("SWRC_BUFTEXLOG") {
+                eprintln!("[texture] buffer texture at 0x{addr:x}: {width} texels, format {format:x}");
+            }
+            (width.max(1) * vk_format(format).map_or(4, |f| f.1.max(1)), 1)
+        } else {
+            (stride, height)
         };
         let linear = stride != 0;
         let levels = if linear { 1 } else { levels.clamp(1, 16) };
@@ -1322,6 +1347,24 @@ pub fn copy_all(d: &ash::Device, cb: vk::CommandBuffer, src: &Image, dst: &Image
         })
         .collect();
     unsafe { d.cmd_copy_image(cb, src.image, vk::ImageLayout::GENERAL, dst.image, vk::ImageLayout::GENERAL, &regions) };
+}
+
+/// Copies a compressed image into an uncompressed one of one texel per
+/// block or back (`Surface::aliases`): the uncompressed one holds the
+/// blocks in its top-left texels.
+pub fn copy_blocks(d: &ash::Device, cb: vk::CommandBuffer, src: &Image, dst: &Image) {
+    let compressed = if is_compressed(src.surface.format) { src } else { dst };
+    let (bw, bh) = block_dims(compressed.surface.format);
+    let (w, h) = compressed.dims(0);
+    // The extent is in the source's texels.
+    let (ew, eh) = if is_compressed(src.surface.format) { (w, h) } else { (w.div_ceil(bw), h.div_ceil(bh)) };
+    let sub = |img: &Image| vk::ImageSubresourceLayers::default().aspect_mask(img.aspect()).mip_level(0).layer_count(1);
+    let region = vk::ImageCopy::default().src_subresource(sub(src)).dst_subresource(sub(dst)).extent(vk::Extent3D {
+        width: ew,
+        height: eh,
+        depth: 1,
+    });
+    unsafe { d.cmd_copy_image(cb, src.image, vk::ImageLayout::GENERAL, dst.image, vk::ImageLayout::GENERAL, &[region]) };
 }
 
 /// Blits every level and layer of `src` into `dst` (images of one surface

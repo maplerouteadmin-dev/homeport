@@ -350,6 +350,87 @@ fn ret_f32_field(c: &mut Call, field: u64) {
     c.cpu.q[0].d = [bits as u64, 0];
 }
 
+/// The memory pool getters and the sampler builder's procs, without the
+/// kernel lock: they only read and write the objects, as the title's own
+/// code would (Super Mario 3D World's map builds about 60 samplers a frame,
+/// 14 calls each, and compares about 80).
+pub fn fast_handler(name: &str) -> Option<crate::hle::FastFn> {
+    use crate::hle::guest::{ok, r32, r64, w32, w64};
+    let f: fn(&mut crate::cpu::Cpu, *mut u8) = match name {
+        "nvnMemoryPoolMap" | "nvnMemoryPoolGetBufferAddress" => |c, m| c.x[0] = r64(m, c.x[0] + mp::MEM),
+        "nvnMemoryPoolGetSize" => |c, m| c.x[0] = r64(m, c.x[0] + mp::SIZE),
+        "nvnMemoryPoolGetFlags" => |c, m| c.x[0] = r32(m, c.x[0] + mp::FLAGS) as u64,
+        "nvnSamplerBuilderSetDefaults" => |c, m| {
+            let b = c.x[0];
+            if ok(b, smp::MAGIC) {
+                unsafe { std::ptr::write_bytes(m.add(b as usize), 0, smp::MAGIC as usize) };
+            }
+            w32(m, b + smp::LOD_MAX, 1000.0f32.to_bits());
+            w32(m, b + smp::ANISO, 1.0f32.to_bits());
+            for i in 0..3 {
+                w32(m, b + smp::WRAP + 4 * i, 1);
+            }
+        },
+        "nvnSamplerBuilderSetDevice" => |c, m| w64(m, c.x[0], c.x[1]),
+        "nvnSamplerBuilderSetMinMagFilter" => |c, m| {
+            w32(m, c.x[0] + smp::MIN, c.x[1] as u32);
+            w32(m, c.x[0] + smp::MAG, c.x[2] as u32);
+        },
+        "nvnSamplerBuilderSetWrapMode" => |c, m| {
+            for i in 0..3 {
+                w32(m, c.x[0] + smp::WRAP + 4 * i, c.x[1 + i as usize] as u32);
+            }
+        },
+        "nvnSamplerBuilderSetLodClamp" => |c, m| {
+            let farg = |i: usize| unsafe { c.q[i].d[0] } as u32;
+            w32(m, c.x[0] + smp::LOD_MIN, farg(0));
+            w32(m, c.x[0] + smp::LOD_MAX, farg(1));
+        },
+        "nvnSamplerBuilderSetLodBias" => |c, m| w32(m, c.x[0] + smp::LOD_BIAS, unsafe { c.q[0].d[0] } as u32),
+        "nvnSamplerBuilderSetMaxAnisotropy" => |c, m| w32(m, c.x[0] + smp::ANISO, unsafe { c.q[0].d[0] } as u32),
+        "nvnSamplerBuilderSetCompare" => |c, m| {
+            let (b, mode_, func) = (c.x[0], c.x[1] as u32, c.x[2] as u32);
+            for (byte, v) in [(smp::CMP_MODE, mode_), (smp::CMP_FUNC, func)] {
+                let w = r32(m, b + smp::MODES) & !(0xFF << (8 * byte));
+                w32(m, b + smp::MODES, w | (v & 0xFF) << (8 * byte));
+            }
+        },
+        "nvnSamplerBuilderSetReductionFilter" => |c, m| {
+            let (b, v, byte) = (c.x[0], c.x[1] as u32, smp::REDUCTION);
+            let w = r32(m, b + smp::MODES) & !(0xFF << (8 * byte));
+            w32(m, b + smp::MODES, w | (v & 0xFF) << (8 * byte));
+        },
+        "nvnSamplerBuilderSetBorderColor" | "nvnSamplerBuilderSetBorderColori" | "nvnSamplerBuilderSetBorderColorui" => |c, m| {
+            let (dst, src) = (c.x[0] + smp::BORDER, c.x[1]);
+            if ok(dst, 16) && ok(src, 16) {
+                unsafe { std::ptr::copy(m.add(src as usize), m.add(dst as usize), 16) };
+            }
+        },
+        "nvnSamplerInitialize" => |c, m| {
+            let (s, b, n) = (c.x[0], c.x[1], smp::MAGIC);
+            if ok(s, n) && ok(b, n) {
+                unsafe { std::ptr::copy(m.add(b as usize), m.add(s as usize), n as usize) };
+            }
+            c.x[0] = 1;
+        },
+        "nvnSamplerFinalize" | "nvnSamplerSetDebugLabel" => |_, _| {},
+        "nvnSamplerCompare" => |c, m| {
+            let (a, b) = (c.x[0], c.x[1]);
+            let n = smp::MAGIC - smp::MIN;
+            let same = a == b
+                || (ok(a + smp::MIN, n)
+                    && ok(b + smp::MIN, n)
+                    && unsafe {
+                        std::slice::from_raw_parts(m.add((a + smp::MIN) as usize), n as usize)
+                            == std::slice::from_raw_parts(m.add((b + smp::MIN) as usize), n as usize)
+                    });
+            c.x[0] = same as u64;
+        },
+        _ => return None,
+    };
+    Some(Box::new(f))
+}
+
 /// Handlers for the object procs.
 pub fn handler(name: &str) -> Option<Handler> {
     Some(match name {
@@ -979,6 +1060,16 @@ pub fn handler(name: &str) -> Option<Handler> {
             if sync != 0 {
                 c.w32(sync + 4, 1);
             }
+            c.ret(0);
+        }),
+        // QueueAcquireTexture(queue, window, int *index): the older form
+        // (NVN 53, SDK 4: Mario Kart 8 Deluxe), with no sync to signal.
+        "nvnQueueAcquireTexture" => h(|c| {
+            let (w, out) = (c.arg(1), c.arg(2));
+            let n = c.r32(w + win::ACTIVE).max(1);
+            let i = c.r32(w + win::NEXT) % n;
+            c.w32(w + win::NEXT, (i + 1) % n);
+            c.w32(out, i);
             c.ret(0);
         }),
         "nvnWindowSetPresentInterval" => h(|c| c.w32(c.arg(0) + win::INTERVAL, forced_interval(c.arg(1) as u32))),

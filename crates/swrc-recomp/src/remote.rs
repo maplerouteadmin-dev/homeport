@@ -219,11 +219,11 @@ impl Helper {
 /// Compiles one preprocessed file there with `flags`: Some((succeeded,
 /// compiler output, object file)), or None when it was still compiling
 /// after `limit`.
-pub fn compile(c: &mut Conn, flags: &[String], source: &[u8], limit: Option<Duration>) -> std::io::Result<Option<(bool, String, Vec<u8>)>> {
+pub fn compile(c: &mut Conn, flags: &[String], source: &[u8], limit: Option<crate::compile::Limit>) -> std::io::Result<Option<(bool, String, Vec<u8>)>> {
     // Generous: a big file can take minutes, and the limit runs there.
-    let wait = limit.map_or(Duration::from_secs(3 * 3600), |l| l + Duration::from_secs(120));
+    let wait = limit.map_or(Duration::from_secs(3 * 3600), |l| l.wall + Duration::from_secs(120));
     c.s.set_read_timeout(Some(wait))?;
-    c.send_json(serde_json::json!({ "flags": flags, "limit": limit.map(|l| l.as_secs()) }))?;
+    c.send_json(job_message(flags, limit))?;
     c.send(&pack(source))?;
     let r = c.recv_json()?;
     if r.get("timed_out").and_then(|v| v.as_bool()) == Some(true) {
@@ -233,6 +233,27 @@ pub fn compile(c: &mut Conn, flags: &[String], source: &[u8], limit: Option<Dura
     let out = r.get("out").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
     let obj = unpack(&c.recv()?)?;
     Ok(Some((ok, out, obj)))
+}
+
+/// The request for one file. "limit" is the time on the clock (all a
+/// helper from before CPU limits looks at), "cpu_limit" the compiler's own
+/// time (see compile::over_limit).
+fn job_message(flags: &[String], limit: Option<crate::compile::Limit>) -> serde_json::Value {
+    serde_json::json!({
+        "flags": flags,
+        "limit": limit.map(|l| l.wall.as_secs()),
+        "cpu_limit": limit.map(|l| l.cpu.as_secs()),
+    })
+}
+
+/// The limit a request asks for; a build from before CPU limits sends only
+/// the clock, and gets the clock.
+fn job_limit(job: &serde_json::Value) -> Option<crate::compile::Limit> {
+    let wall = Duration::from_secs(job.get("limit")?.as_u64()?);
+    Some(match job.get("cpu_limit").and_then(|v| v.as_u64()) {
+        Some(cpu) => crate::compile::Limit { cpu: Duration::from_secs(cpu), wall },
+        None => crate::compile::Limit::wall(wall),
+    })
 }
 
 // --- The machine that helps (the PC) ------------------------------------------------------
@@ -375,7 +396,7 @@ pub fn serve(mut s: TcpStream, secret: Option<&[u8]>) -> std::io::Result<()> {
                 .flatten()
                 .filter_map(|f| f.as_str().map(str::to_owned))
                 .collect();
-            let limit = job.get("limit").and_then(|v| v.as_u64()).map(Duration::from_secs);
+            let limit = job_limit(&job);
             let source = unpack(&c.recv()?)?;
             if let Some(bad) = flags.iter().find(|f| !allowed(f)) {
                 c.send_json(serde_json::json!({ "ok": false, "out": format!("the helper doesn't take the flag {bad}") }))?;
@@ -388,6 +409,9 @@ pub fn serve(mut s: TcpStream, secret: Option<&[u8]>) -> std::io::Result<()> {
             std::fs::write(&src, &source)?;
             let mut cmd = crate::compile::quiet(std::process::Command::new(&clang));
             cmd.current_dir(&dir).args(&flags).args(["-x", "cpp-output", "-o"]).arg(&obj).arg(&src);
+            // This PC's memory too (its own builds share the check).
+            let gate = crate::compile::mem_gate();
+            let _room = gate.acquire("a linked machine's file", gate.estimate(source.len() as u64));
             match crate::compile::run_limited(cmd, limit)? {
                 None => c.send_json(serde_json::json!({ "timed_out": true }))?,
                 Some((ok, out)) => {
@@ -405,6 +429,19 @@ pub fn serve(mut s: TcpStream, secret: Option<&[u8]>) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The CPU limit goes to the helper beside the clock; an older build's
+    /// request (the clock only) keeps meaning the clock.
+    #[test]
+    fn limits_travel_to_the_helper() {
+        let l = crate::compile::Limit::cpu(Duration::from_secs(300));
+        let msg = job_message(&["-O2".to_string()], Some(l));
+        assert_eq!(msg["limit"], 1200);
+        assert_eq!(job_limit(&msg), Some(l));
+        assert_eq!(job_limit(&job_message(&[], None)), None);
+        let old = serde_json::json!({ "flags": [], "limit": 300 });
+        assert_eq!(job_limit(&old), Some(crate::compile::Limit::wall(Duration::from_secs(300))));
+    }
 
     /// A helper on this machine compiles a preprocessed file for Linux and
     /// sends the object back; a flag it doesn't take is refused.

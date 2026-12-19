@@ -332,11 +332,12 @@ fn apply_icon(_win: &minifb::Window) {}
 
 /// Linux: games open their window on X11 (XWayland on a Wayland desktop,
 /// and in a Steam Deck's Game Mode when gamescope also offers Wayland): minifb
-/// picks Wayland whenever WAYLAND_DISPLAY is set, and its Wayland window has
-/// no Vulkan presentation, full screen or mouse look and stopped games at
-/// once with a crash (Homeport 0.3.0 on a Steam Deck). So WAYLAND_DISPLAY is
-/// taken out of this process's environment when an X display is there too.
-/// SWRC_WAYLAND keeps it (minifb's Wayland window, for testing).
+/// picks Wayland whenever WAYLAND_DISPLAY or WAYLAND_SOCKET is set, and its
+/// Wayland window has no Vulkan presentation, full screen or mouse look and
+/// stopped games at once with a crash (Homeport 0.3.0 on a Steam Deck). So
+/// both Wayland variables are taken out of this process's environment when
+/// an X display is there too. SWRC_WAYLAND keeps them (minifb's Wayland
+/// window, for testing).
 ///
 /// Call first thing in `main`, before any thread starts: changing the
 /// environment is not safe while other threads may read it.
@@ -344,9 +345,12 @@ pub fn prefer_x11() {
     #[cfg(target_os = "linux")]
     {
         let x11 = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
-        if x11 && std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("SWRC_WAYLAND").is_none() {
+        if x11 && std::env::var_os("SWRC_WAYLAND").is_none() {
             // SAFETY: called before other threads exist (see above).
-            unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+            unsafe {
+                std::env::remove_var("WAYLAND_DISPLAY");
+                std::env::remove_var("WAYLAND_SOCKET");
+            }
         }
     }
 }
@@ -621,10 +625,17 @@ fn run_window(
     let mut overlay_was = false;
     let mut modes_seen = crate::graphics::mode_changes();
     let mut last_size = (0usize, 0usize);
+    // Until the game shows a picture that is not all black, a start-up
+    // picture instead (`menu_ui::draw_loading`), redrawn a few times a
+    // second; given up after three minutes of black.
+    let mut loading: Option<Instant> = Some(Instant::now());
+    let mut loading_drawn: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         if let Some(n) = rebind.lock().unwrap().take() {
             rx = n.display.subscribe();
             sys = n;
+            // The game starts now (after Choose a save): its picture again.
+            loading = Some(Instant::now());
         }
         if !win.is_open() || devices.take_quit() {
             quit(&sys);
@@ -638,7 +649,18 @@ fn run_window(
             sys.applet_event.signal();
         }
         // Right after a refresh: frames are composed on the next one.
-        crate::vsync::wait_next(Duration::from_millis(16));
+        // Without a refresh clock (Linux, a Steam Deck; SWRC_NO_VSYNC): as
+        // soon as a frame comes (or 16 ms, for input and the menus). A
+        // fixed 16 ms sleep plus the drawing came to more than a 60 fps
+        // frame: frames were dropped (on a Steam Deck about one in four),
+        // and each picture of a 30 fps scene stayed on screen for a
+        // different time (jerky cutscenes).
+        if crate::vsync::running() {
+            crate::vsync::wait_next(Duration::from_millis(16));
+        } else if let Ok(f) = rx.recv_timeout(Duration::from_millis(16)) {
+            stats.frame();
+            pending.push_back(f);
+        }
         // Frames that arrived, oldest first (at most two waiting: a backlog
         // is dropped to stay current).
         while let Ok(f) = rx.try_recv() {
@@ -704,11 +726,31 @@ fn run_window(
             for (d, p) in base.iter_mut().zip(frame.rgba.as_chunks::<4>().0) {
                 *d = ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32;
             }
+            if let Some(t) = loading {
+                let black = base.iter().step_by(31).all(|p| (p >> 16) & 0xff < 8 && (p >> 8) & 0xff < 8 && p & 0xff < 8);
+                if black && t.elapsed() < Duration::from_secs(180) {
+                    crate::menu_ui::draw_loading(&mut base, w, h, title, t.elapsed().as_secs_f32());
+                    loading_drawn = Some(Instant::now());
+                } else {
+                    loading = None;
+                }
+            }
+            redraw = true;
+        }
+        // No picture from the game yet: the start-up picture, its dots moving.
+        if !redraw
+            && let Some(t) = loading
+            && loading_drawn.is_none_or(|d| d.elapsed() >= Duration::from_millis(250))
+            && t.elapsed() < Duration::from_secs(180)
+        {
+            base.resize(w * h, 0);
+            crate::menu_ui::draw_loading(&mut base, w, h, title, t.elapsed().as_secs_f32());
+            loading_drawn = Some(Instant::now());
             redraw = true;
         }
         // A small picture a second, the last eight: games save on a black
         // or "Saving..." screen, and the save should show the game.
-        if redraw && w > 0 && base.len() == w * h && recent_at.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(1)) {
+        if redraw && loading.is_none() && w > 0 && base.len() == w * h && recent_at.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(1)) {
             recent_at = Some(Instant::now());
             if recent.len() == 8 {
                 recent.pop_front();

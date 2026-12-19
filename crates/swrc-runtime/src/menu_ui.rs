@@ -332,6 +332,27 @@ pub fn draw_hint(buf: &mut [u32], w: usize, h: usize, controller: bool, fade: f3
     text_at(&mut c, f, x + 6.0 * s, cy - size * 0.62, size, tail, TEXT);
 }
 
+/// Before the game's first picture: its name, "Starting" and three dots
+/// lit in turn, so that a long start (Breath of the Wild's took 15 s and
+/// more on a Steam Deck) does not look like a hang on a black screen.
+pub fn draw_loading(buf: &mut [u32], w: usize, h: usize, title: &str, secs: f32) {
+    buf.fill(0x101418);
+    let mut c = Canvas { buf, w, h };
+    let s = (h as f32 / 720.0).clamp(0.75, 2.2);
+    let f = font();
+    let y = h as f32 * 0.4;
+    let size = 34.0 * s;
+    let title = if title.trim().is_empty() || title == "swrc" { "Homeport" } else { title };
+    text_at(&mut c, f, (w as f32 - text_width(f, size, title)) / 2.0, y, size, title, TEXT);
+    let sub = 20.0 * s;
+    text_at(&mut c, f, (w as f32 - text_width(f, sub, "Starting")) / 2.0, y + 56.0 * s, sub, "Starting", MUTED);
+    let lit = (secs * 2.0) as usize % 3;
+    for i in 0..3 {
+        let x = w as f32 / 2.0 + (i as f32 - 1.0) * 24.0 * s;
+        rect(&mut c, x - 5.0 * s, y + 100.0 * s, 10.0 * s, 10.0 * s, if i == lit { CYAN } else { LINE }, 1.0, 5.0 * s);
+    }
+}
+
 /// A short message on the picture, and when it goes.
 static NOTICE: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
 
@@ -362,6 +383,66 @@ pub fn draw_notice(buf: &mut [u32], w: usize, h: usize, text: &str) {
         let x = (w as f32 - text_width(f, size, l)) / 2.0;
         text_at(&mut c, f, x, by + (14.0 + i as f32 * 30.0) * s, size, l, TEXT);
     }
+}
+
+/// A message the player closes (A or B): the text, and what to do then.
+type Closed = Box<dyn FnOnce() + Send>;
+static MESSAGE: std::sync::Mutex<Option<(String, Closed, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+/// Shows `text` in a box over the game until the player closes it, then
+/// runs `closed`. The game goes on behind it (a library applet it waits
+/// for, say). Without a window (headless) nobody can close it: `closed` is
+/// handed back.
+pub fn message(text: &str, closed: Closed) -> Result<(), Closed> {
+    if !crate::swkbd::window_open() {
+        return Err(closed);
+    }
+    let old = MESSAGE.lock().unwrap_or_else(|e| e.into_inner()).replace((text.to_owned(), closed, std::time::Instant::now()));
+    if let Some((_, f, _)) = old {
+        f();
+    }
+    Ok(())
+}
+
+/// The message showing, if any.
+pub fn message_text() -> Option<String> {
+    MESSAGE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|m| m.0.clone())
+}
+
+/// How long the message has shown, in seconds.
+pub fn message_age() -> Option<f32> {
+    MESSAGE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|m| m.2.elapsed().as_secs_f32())
+}
+
+/// The player closed the message.
+pub fn close_message() {
+    let m = MESSAGE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((_, f, _)) = m {
+        f();
+    }
+}
+
+/// Draws `message`'s box in the middle of the screen, the game dimmed.
+pub fn draw_message(buf: &mut [u32], w: usize, h: usize, text: &str) {
+    let mut c = Canvas { buf, w, h };
+    rect(&mut c, 0.0, 0.0, w as f32, h as f32, 0x000000, 0.55, 0.0);
+    let s = (h as f32 / 720.0).clamp(0.75, 2.2);
+    let f = font();
+    let size = 24.0 * s;
+    let bw = (720.0 * s).min(w as f32 - 32.0 * s);
+    let lines = wrap(text, size, bw - 80.0 * s);
+    let bh = lines.len() as f32 * 34.0 * s + 120.0 * s;
+    let (bx, by) = ((w as f32 - bw) / 2.0, (h as f32 - bh) / 2.0);
+    rect(&mut c, bx, by, bw, bh, PANEL, 0.97, 14.0 * s);
+    for (i, l) in lines.iter().enumerate() {
+        let x = (w as f32 - text_width(f, size, l)) / 2.0;
+        text_at(&mut c, f, x, by + (32.0 + i as f32 * 34.0) * s, size, l, TEXT);
+    }
+    let ly = by + bh - 64.0 * s;
+    rect(&mut c, bx + 24.0 * s, ly - 12.0 * s, bw - 48.0 * s, 1.0 * s.max(1.0), LINE, 1.0, 0.0);
+    let ok = "(A)  OK";
+    let osz = 22.0 * s;
+    text_at(&mut c, f, (w as f32 - text_width(f, osz, ok)) / 2.0, ly + 4.0 * s, osz, ok, CYAN);
 }
 
 /// "Connect controllers" (the game asks for players, party play): a box per
@@ -504,6 +585,7 @@ mod tests {
             draw(&mut buf, w, h, 3, &lines, true, 0);
             draw_hint(&mut buf, w, h, false, 1.0);
             draw_notice(&mut buf, w, h, &"A message of some length. ".repeat(8));
+            draw_message(&mut buf, w, h, &"A message of some length. ".repeat(8));
         }
     }
 }

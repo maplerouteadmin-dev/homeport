@@ -43,6 +43,22 @@ settings file (`input.toml` in `%APPDATA%\swrc` on Windows,
 `peers` (or `--ldn-peer`) is for networks that carry no broadcasts, such
 as some VPNs (Tailscale): searches also go to those addresses directly.
 
+## Super Mario 3D World
+
+On the map, press **R** (Local/Online) > **Local Wireless Play**. One
+player chooses **Create Room**, the others **Join Game** and pick the room
+from the list. Everyone chooses a character; the host presses A to start.
+The host's save file is used, and progress is saved only to it.
+
+- Everyone needs their own copy with update 1.2.2.
+- Bowser's Fury has no local wireless play (two players share one
+  machine there).
+
+Tested in December 2026 with two copies on one PC: room found, joined, both
+on the World 1 map as Mario and Luigi, World 1-1 played together with both
+pictures matching, 60 fps on both. Not tested yet: two real machines, three
+or four players, a whole level to the flag.
+
 ## Civilization VII
 
 Choose **Multiplayer > Wireless**. No 2K account is needed.

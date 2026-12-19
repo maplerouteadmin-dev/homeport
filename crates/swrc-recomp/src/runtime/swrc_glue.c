@@ -6,7 +6,7 @@
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
-#include "swrc_funcs.h"
+#include "swrc_image.h"
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>

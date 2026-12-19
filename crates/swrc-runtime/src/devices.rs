@@ -1360,6 +1360,28 @@ impl Devices {
         }
         // Per-thread CPU figures only while the Performance page shows.
         crate::stats::want_threads(self.panel == Some(Panel::Performance));
+        // A message over the game (menu_ui::message): A or B closes it,
+        // and it takes all input until then (the menu, when open, first).
+        if self.panel.is_none() && crate::menu_ui::message_text().is_some() {
+            let pad = |b: gilrs::Button| pad_presses.iter().any(|(_, x)| *x == b);
+            let down_now = win.get_mouse_down(MouseButton::Left);
+            let click = down_now && !self.picker_mouse;
+            self.picker_mouse = down_now;
+            if pressed.iter().any(|k| matches!(k, Key::Enter | Key::Space | Key::Escape | Key::Backspace))
+                || pad(gilrs::Button::South)
+                || pad(gilrs::Button::East)
+                || click
+                // Tests: SWRC_MESSAGE_SECS=<n> closes it after n seconds.
+                || crate::menu_ui::message_age().is_some_and(|t| {
+                    crate::envs::var("SWRC_MESSAGE_SECS").and_then(|v| v.parse::<f32>().ok()).is_some_and(|n| t >= n)
+                })
+            {
+                crate::menu_ui::close_message();
+            }
+            // The game doesn't see the button that closed it.
+            self.hold_until_release = true;
+            return;
+        }
         // Choose a save (before the game starts): it takes all input.
         if crate::savepicker::active() {
             let stick = self.stick_menu_key();
@@ -1860,6 +1882,7 @@ impl Devices {
             || self.joining.is_some()
             || self.hint_until.is_some_and(|t| std::time::Instant::now() < t)
             || crate::menu_ui::notice().is_some()
+            || crate::menu_ui::message_text().is_some()
             || crate::savepicker::active()
     }
 
@@ -1911,6 +1934,10 @@ impl Devices {
             return;
         }
         let Some(panel) = self.panel else {
+            if let Some(text) = crate::menu_ui::message_text() {
+                crate::menu_ui::draw_message(buf, w, h, &text);
+                return;
+            }
             if let Some(text) = crate::menu_ui::notice() {
                 crate::menu_ui::draw_notice(buf, w, h, &text);
                 return;

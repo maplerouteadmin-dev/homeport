@@ -16,7 +16,7 @@
 //! calls).
 
 mod cmd;
-pub use cmd::{download_image, download_image_late, land_linear_targets, occlusion_on, set_command_fences, set_count_small_blocks, set_texture_copies_to_memory, set_zero_layer_views_whole, set_linear_read_back, set_occlusion, set_whole_window};
+pub use cmd::{download_image, download_image_late, land_linear_targets, occlusion_on, set_command_fences, set_command_memory_wraps, set_count_small_blocks, set_texture_copies_to_memory, set_zero_layer_views_whole, set_linear_read_back, set_occlusion, set_whole_window};
 pub use draw::set_sampler_snapshot;
 pub use draw::{exact_depth_equal, follow_depth_direction, set_capture_runs};
 pub use cmd::{after_unlock, last_job, texture_info, write_texture_rows};
@@ -212,7 +212,7 @@ pub fn fast_handler(name: &str) -> Option<crate::hle::FastFn> {
         "nvnVertexStreamStateSetDivisor" => |c, m| w32(m, c.x[0] + 4, c.x[1] as u32),
         "nvnVertexStreamStateGetDivisor" => |c, m| c.x[0] = r32(m, c.x[0] + 4) as u64,
         "nvnVertexAttribStateSetDefaults" => |c, m| w32(m, c.x[0], 0),
-        _ => return cmd::fast_handler(name),
+        _ => return state::fast_handler(name).or_else(|| objects::fast_handler(name)).or_else(|| cmd::fast_handler(name)),
     };
     Some(Box::new(f))
 }

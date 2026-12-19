@@ -3,6 +3,7 @@
 //! presented frames <from> and <to>, unwinds its stack and, at <to>, prints
 //! the hottest functions (with their inlined callees) as [prof] lines.
 //! (Spans add a clock read and a lock each; this shows the costs between.)
+//! SWRC_SAMPLER_GUEST=1 samples the title's main thread instead.
 
 #[cfg(windows)]
 mod imp {
@@ -11,7 +12,7 @@ mod imp {
     use windows_sys::Win32::System::Diagnostics::Debug::*;
     use windows_sys::Win32::System::Threading::*;
 
-    const DEPTH: usize = 32;
+    const DEPTH: usize = 96;
 
     #[repr(C, align(16))]
     struct Ctx(CONTEXT);
@@ -22,8 +23,24 @@ mod imp {
         Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
     }
 
-    /// Registers the calling thread as the one sampled (once).
+    /// Registers the calling thread as the one sampled (once): the GPU
+    /// queue thread, or with SWRC_SAMPLER_GUEST=1 the first guest thread
+    /// (the title's main thread) instead.
     pub fn register_current() {
+        if crate::env_flag!("SWRC_SAMPLER_GUEST") {
+            return;
+        }
+        register();
+    }
+
+    /// The guest thread's call (see [`register_current`]).
+    pub fn register_guest() {
+        if crate::env_flag!("SWRC_SAMPLER_GUEST") {
+            register();
+        }
+    }
+
+    fn register() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         let Some((from, to)) = range() else { return };
         ONCE.call_once(|| {
@@ -228,7 +245,10 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::register_current;
+pub use imp::{register_current, register_guest};
 
 #[cfg(not(windows))]
 pub fn register_current() {}
+
+#[cfg(not(windows))]
+pub fn register_guest() {}

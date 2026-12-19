@@ -1,0 +1,35 @@
+# Fire Emblem: Three Houses: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status: bring-up started
+# 18 December 2026 on update 1.2.0; in SUPPORTED (update 1.2.0 only).
+
+title_id = "010055D009F78000"
+name = "Fire Emblem: Three Houses"
+versions = ["1.2.0"]
+tested_version = "1.2.0"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "Boot to the title screen"
+status = "pass"
+
+[[checkpoint]]
+name = "New game: the opening and the prologue battle"
+status = "pass"
+note = "Opening movie, Sothis, name entry, the lords, saving; the prologue battle played to turn 8 (attacks, crits, level-up, enemy phases), not won"
+
+[[checkpoint]]
+name = "The monastery: free roam"
+status = "open"
+
+[[checkpoint]]
+name = "A chapter battle"
+status = "open"
+
+[[checkpoint]]
+name = "DLC: Cindered Shadows"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

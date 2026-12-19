@@ -35,6 +35,15 @@ pub const ARCEUS: u64 = 0x0100_1F50_10DF_A000;
 
 /// Sid Meier's Civilization VII.
 pub const CIVILIZATION_7: u64 = 0x0100_c360_1518_c000;
+/// Mario Kart 8 Deluxe.
+const MARIO_KART_8_DELUXE: u64 = 0x0100_1520_0002_2000;
+/// Groove Coaster: Wai Wai Party!!!!
+const GROOVE_COASTER: u64 = 0x0100_EB50_0D92_E000;
+const LUIGIS_MANSION_3: u64 = 0x0100_DCA0_064A_6000;
+/// Fire Emblem: Three Houses (update 1.2.0).
+const FIRE_EMBLEM_THREE_HOUSES: u64 = 0x0100_55D0_09F7_8000;
+/// Paper Mario: The Origami King.
+const PAPER_MARIO_ORIGAMI_KING: u64 = 0x0100_A390_0C3E_2000;
 /// An Unreal Engine 5 title (NintendoSDK 20.5).
 const UE5_0100606026F12000: u64 = 0x0100_6060_26F1_2000;
 
@@ -60,10 +69,27 @@ pub fn completes_friend_calls(program_id: u64) -> bool {
 /// console. nn::os::TryWaitSystemEvent asks nothing else of an event that
 /// clears itself, so without it such an event always looks signalled:
 /// Civilization VII saw the screen change size every frame, and takes no
-/// controller for five seconds after that. Other games were all brought up
-/// on the old answer.
+/// controller for five seconds after that. Mario Kart 8 Deluxe saw its
+/// add-on content list change every frame, so its start-up check of the
+/// contents key began again every frame and the boot sequence, which waits
+/// for one check to finish, mostly never saw it finish (title in ~1 start
+/// in 5). Groove Coaster likewise saw its add-on list change, and asked
+/// "DLC downloaded. Re-enter SELECT MUSIC?" each time its song list came
+/// up. Other games were all brought up on the old answer.
 pub fn tells_unsignaled_resets(program_id: u64) -> bool {
-    program_id == CIVILIZATION_7
+    matches!(program_id, CIVILIZATION_7 | MARIO_KART_8_DELUXE | GROOVE_COASTER)
+}
+
+/// Whether an offline network request has no applet to show (nifm
+/// IRequest GetAppletInfo fails with "network not available"). The old
+/// answer (success with no values) left the reply buffer's leftover words as
+/// the applet ID, so nn::nifm created a library applet with a junk ID each
+/// time; Groove Coaster's Records screen asks the network on every visit and
+/// never closes those applets, so the SDK's table of eight library applet
+/// handles filled up and the ninth visit aborted (nn::applet assertion).
+/// Other games keep the old answer.
+pub fn nifm_has_no_applet(program_id: u64) -> bool {
+    matches!(program_id, GROOVE_COASTER)
 }
 
 /// Whether continuing a save presses A past the title by itself (input.rs,
@@ -97,6 +123,13 @@ pub fn vamm_alias_size(program_id: u64) -> u64 {
     // file. A console's alias region is 64 GB; so is this one (32 to 96 GB,
     // inside the 128 GB host reservation).
     if program_id == UE5_0100606026F12000 {
+        return 0x10_0000_0000;
+    }
+    // Paper Mario: The Origami King: nninitStartup starts a
+    // StandardAllocator with no address and 0xF_8000_0000 bytes, which
+    // reserves 62 GB of address space; in 8 GB the SDK's assertion stopped
+    // the game before any service was used (StandardAllocator::Initialize).
+    if program_id == PAPER_MARIO_ORIGAMI_KING {
         return 0x10_0000_0000;
     }
     // Mario Golf: Super Rush: nninitStartup sets up such an allocator too.
@@ -287,6 +320,14 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // the GPU writes are imported there (vk/mod.rs).
         crate::vk::set_import_written(true);
     }
+    if k.program_id == LUIGIS_MANSION_3 {
+        // Dynamic resolution: its temporal anti-aliasing draws into a
+        // 1920x1080 target and reads it back next frame as a smaller
+        // texture at the same address. Made from guest memory, that texture
+        // held no picture: the image went dark, then black for good.
+        crate::vk::set_view_carry(true);
+        k.log_line("[quirks] Luigi's Mansion 3: smaller textures of a target get its corner (SWRC_NO_VIEW_CARRY=1: off)".to_string());
+    }
     if k.program_id == KIRBY_FORGOTTEN_LAND {
         // It too passes GetNpadStyleSet's result to
         // GetVibrationDeviceHandles, which aborts unless it is one style.
@@ -310,7 +351,7 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // a page only the player can accept. Closed, the game asks again.
         crate::services::applet::set_page_notice(
             "agreement.htdocs/",
-            "Kirby's online features aren't available in Homeport. Choose Do Not Use.",
+            "Kirby's online features aren't available in Homeport: its online agreement can't be shown here. Choose Do Not Use to play.",
         );
     }
     if matches!(k.program_id, SCARLET | VIOLET | ARCEUS) {
@@ -528,6 +569,59 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::nvn::set_linear_read_back(320 * 480);
         crate::vk::draw::set_storage_past_size(0x20);
         k.log_line("[quirks] Mario Golf: draws wait for their shaders and pipelines, small command memory is counted whole, linear targets are written back".to_string());
+        // It draws the course at a resolution it chooses from its GPU time
+        // (two time stamps a frame): with the queue thread's clock that was
+        // our recording time, 12 to 20 ms, and the course was drawn at as
+        // little as 512x288 in handheld mode (SWRC_SIZESTATS), the players
+        // blurred and grainy. With the GPU's own times it stays at 1280x720
+        // where the GPU keeps up.
+        crate::vk::counters::set(true);
+        k.log_line("[quirks] Mario Golf: counters are the GPU's (SWRC_NO_GPU_COUNTERS=1: off)".to_string());
+        // Golf Adventure needs a Mii of the player's own, made in the Mii
+        // editor (an applet there is none of here): the console's Mii
+        // database holds one made from the Homeport profile playing.
+        crate::services::mii::set_profile_mii(true);
+        k.log_line("[quirks] Mario Golf: the Mii database holds the player's Mii, made from their profile".to_string());
+        // Golf Adventure's opening movie starts 131.7 s into its file and
+        // the game takes frames without copying them until their times move
+        // on: with the clock waiting for a copy, the screen stayed black
+        // for good on a new adventure.
+        crate::movie::set_clock_on_acquire(true);
+        k.log_line("[quirks] Mario Golf: movie clocks start when frames are taken".to_string());
+    }
+    if k.program_id == FIRE_EMBLEM_THREE_HOUSES {
+        // Its 3D picture is tone-mapped into the window texture through an
+        // sRGB view, and the menus are then drawn into the same texture as
+        // plain RGBA8. As two images the menus never saw the 3D picture (a
+        // black screen behind Sothis's talk) and nothing cleared them: every
+        // menu stayed on screen as a trail of copies.
+        crate::vk::set_format_aliases(true);
+        k.log_line("[quirks] Fire Emblem: Three Houses: targets keep their texels across formats (SWRC_NO_FORMAT_ALIASES=1: off)".to_string());
+        // Its textures reach the GPU only by buffer-to-texture copies: their
+        // guest memory stayed zero, and each image made again from there
+        // (the CPU wrote elsewhere in the same pages, or the image was
+        // parked) lost its texels. The ground and every unit drew a black
+        // albedo, so scenes were black with only rim lights.
+        crate::nvn::set_texture_copies_to_memory(true);
+        // It adds its 16 MB of command memory once and records 2.5 MB of
+        // lists a frame into it: they were all kept (the process grew by
+        // 75 MB a second and ran the PC out of memory in the first battle).
+        crate::nvn::set_command_memory_wraps(true);
+        // Its skinning and battle effects fetch from buffer textures (bone
+        // matrices, particle data). Read as block-linear 2D textures their
+        // texels came out scrambled, and the effects when a unit falls in
+        // battle hung the GPU (device lost) on the garbage.
+        crate::vk::set_buffer_textures(true);
+    }
+    if k.program_id == PAPER_MARIO_ORIGAMI_KING {
+        // Its deferred lighting is a compute pass that stores the lit scene
+        // into an image: skipped, every scene but the title's sky was black.
+        crate::vk::set_storage_images(true);
+        crate::vk::set_storage_on_demand(true);
+        // The 1,000-Fold Arms are aimed by tilting the controller: the right
+        // stick turns it (input.rs stick_gyro); the game's R puts them back.
+        crate::input::stick_gyro();
+        k.log_line("[quirks] Paper Mario: The Origami King: storage images, the right stick tilts the controller".to_string());
     }
     if matches!(k.program_id, TENNIS_ACES | GOLF_SUPER_RUSH) {
         // (One engine: what goes for Tennis goes for Golf.)
@@ -555,9 +649,10 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::vk::pipeline::set_draws_wait(true);
         k.log_line("[quirks] Super Mario Odyssey: draws wait for their shaders and pipelines (SWRC_SMO_ASYNC=1: off)".to_string());
     }
-    if k.program_id == ODYSSEY {
+    if matches!(k.program_id, ODYSSEY | BREATH_OF_THE_WILD) {
         // Its shaders' cache keys match the ones `swrc shaders` prepares
-        // (which sets this for the title too).
+        // (which sets this for the title too). Breath of the Wild's were
+        // also different in every run for the shaders it streams in.
         crate::vk::shader::set_trim_control(true);
     }
     if k.program_id == ODYSSEY && !crate::env_flag!("SWRC_SMO_LATE_SAMPLERS") {

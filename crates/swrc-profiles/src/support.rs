@@ -29,6 +29,9 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("01001f5010dfa000", "Pokémon Legends: Arceus"),
     ("0100c3601518c000", "Sid Meier's Civilization VII"),
     ("0100606026f12000", "Final Fantasy Resonance"),
+    ("0100dca0064a6000", "Luigi's Mansion 3"),
+    ("010055d009f78000", "Fire Emblem: Three Houses"),
+    ("0100a3900c3e2000", "Paper Mario: The Origami King"),
 ];
 
 /// Whether a game (title id) is one Homeport supports.
@@ -138,11 +141,12 @@ pub const TESTED: &[Tested] = &[
     },
     Tested {
         title_id: 0x01004d300c5ae000,
+        // Played without an update and with its 1.1.0 update.
         base: true,
-        update: None,
+        update: Some((65536, "1.1.0")),
         also: &[],
         dlc: &[],
-        builds: &[(0, "D9BA7DB72FFAFECD07F5F5535DEC05734E59BCE1")],
+        builds: &[(0, "D9BA7DB72FFAFECD07F5F5535DEC05734E59BCE1"), (65536, "A6CE40DC3AEDB1BECACD2F1FF4515307C7F2E630")],
     },
     Tested {
         title_id: 0x010028600ebda000,
@@ -224,6 +228,34 @@ pub const TESTED: &[Tested] = &[
         also: &[],
         dlc: &[],
         builds: &[(65536, "84E182F72EE1DA4F477804BD05B54C15")],
+    },
+    Tested {
+        title_id: 0x0100dca0064a6000,
+        // Played with its 1.4.0 update only (the Multiplayer Pack DLC
+        // untested).
+        base: false,
+        update: Some((327680, "1.4.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(327680, "79E5950FFA85ACF63E28C9AEC051EAC27D6F7F8D")],
+    },
+    Tested {
+        title_id: 0x010055d009f78000,
+        // Played with its 1.2.0 update only.
+        base: false,
+        update: Some((327680, "1.2.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(327680, "89048449BA238C8CF565518B83BF02D3")],
+    },
+    Tested {
+        title_id: 0x0100a3900c3e2000,
+        // Played without an update and with its 1.0.1 update.
+        base: true,
+        update: Some((65536, "1.0.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "BDD6DC7DA7A69290B443DB41243319D6547C3D24"), (65536, "E74395F066FD8CCB51EC17B39B3DA2C8CF520089")],
     },
 ];
 
@@ -343,8 +375,21 @@ pub fn needs(t: &Tested) -> String {
 }
 
 /// What to do about a wrong version, in words.
-fn what_to_do(t: &Tested) -> String {
+fn what_to_do(t: &Tested, have: &str) -> String {
     let updates: Vec<&str> = t.allowed().iter().filter(|(n, _)| *n != 0).map(|(_, s)| *s).collect();
+    if have.starts_with("update ") {
+        // Adding an older supported update can leave a newer selected update
+        // in use, so tell the player to remove or replace the wrong one.
+        return match updates.as_slice() {
+            [] => format!("Remove the {have} file and press Prepare game again."),
+            [u] if !t.base => format!("Replace the {have} file with the {u} update file and press Prepare game again."),
+            [u] => format!("Remove the {have} file or replace it with the {u} update file and press Prepare game again."),
+            _ => {
+                let rec = t.update.map(|(_, s)| s).unwrap_or(updates[updates.len() - 1]);
+                format!("Remove the {have} file or replace it with one of those update files (best: {rec}), and press Prepare game again.")
+            }
+        };
+    }
     match (t.base, updates.as_slice()) {
         (true, []) => "Remove the update file and press Prepare game again.".to_owned(),
         (_, [u]) if !t.base => format!("Add the {u} update file and press Prepare game again."),
@@ -374,7 +419,7 @@ impl std::fmt::Display for Refusal {
                 let game = name(*title_id).unwrap_or("This game");
                 let need = needs(t);
                 let verb = if t.allowed().len() == 1 { "needs" } else { "needs one of" };
-                write!(f, "{game} {verb} {need}; your files are {have}. {}", what_to_do(t))
+                write!(f, "{game} {verb} {need}; your files are {have}. {}", what_to_do(t, have))
             }
             Refusal::WrongBuild { title_id, have, found, expected } => {
                 let game = name(*title_id).unwrap_or("This game");
@@ -401,6 +446,7 @@ mod tests {
     const KIRBY: u64 = 0x01004d300c5ae000;
     const ARCEUS: u64 = 0x01001f5010dfa000;
     const FFR: u64 = 0x0100606026f12000;
+    const LM3: u64 = 0x0100dca0064a6000;
 
     #[test]
     fn every_supported_game_has_versions() {
@@ -456,6 +502,16 @@ mod tests {
     }
 
     #[test]
+    fn luigis_mansion_3_needs_its_1_4_0_update() {
+        assert_eq!(name(LM3), Some("Luigi's Mansion 3"));
+        assert_eq!(check(LM3, 327680, None, Some("1.4.0")), Ok(()));
+        // The main module's build ID as the 1.4.0 update's NSO header has it.
+        assert_eq!(check(LM3, 327680, Some("79e5950ffa85acf63e28c9aec051eac27d6f7f8d000000000000000000000000"), None), Ok(()));
+        assert!(matches!(check(LM3, 327680, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(matches!(check(LM3, 0, None, None), Err(Refusal::WrongVersion { .. })));
+    }
+
+    #[test]
     fn animal_crossing_takes_all_its_versions() {
         for v in [0, 1835008, 2228224] {
             assert_eq!(check(ACNH, v, None, None), Ok(()), "{v}");
@@ -464,7 +520,7 @@ mod tests {
         assert_eq!(
             m,
             "Animal Crossing: New Horizons needs one of 1.0.0 (no update), update 2.0.6 or update 3.0.3; \
-             your files are update 3.0.1. Add one of those update files (best: 3.0.3), or remove the update, \
+             your files are update 3.0.1. Remove the update 3.0.1 file or replace it with one of those update files (best: 3.0.3), \
              and press Prepare game again."
         );
     }
@@ -478,13 +534,17 @@ mod tests {
              Add the 1.1.1 update file and press Prepare game again."
         );
         let m = check(ARCEUS, 327680, None, Some("1.2.0")).unwrap_err().to_string();
-        assert!(m.contains("your files are update 1.2.0."), "{m}");
+        assert_eq!(
+            m,
+            "Pokémon Legends: Arceus needs update 1.1.1; your files are update 1.2.0. \
+             Replace the update 1.2.0 file with the 1.1.1 update file and press Prepare game again."
+        );
         let m = check(ARCEUS, 327680, None, None).unwrap_err().to_string();
-        assert!(m.contains("your files are update 5 (version number 327680)."), "{m}");
+        assert!(m.contains("your files are update 5 (version number 327680). Replace the update 5 (version number 327680) file"), "{m}");
         let m = check(SHIELD, 393216, None, None).unwrap_err().to_string();
-        assert!(m.contains("needs one of 1.0.0 (no update) or update 1.3.2;") && m.contains("(or remove the update)"), "{m}");
-        let m = check(KIRBY, 65536, None, Some("1.1.0")).unwrap_err().to_string();
-        assert!(m.contains("needs 1.0.0 (no update); your files are update 1.1.0. Remove the update file"), "{m}");
+        assert!(m.contains("needs one of 1.0.0 (no update) or update 1.3.2;") && m.contains("or replace it with the 1.3.2 update file"), "{m}");
+        let m = check(KIRBY, 131072, None, Some("1.2.0")).unwrap_err().to_string();
+        assert!(m.contains("needs one of 1.0.0 (no update) or update 1.1.0; your files are update 1.2.0. Remove the update 1.2.0 file or replace it with the 1.1.0 update file"), "{m}");
         assert_eq!(gate(true, ARCEUS, 0, None, None), Ok(()));
     }
 
@@ -496,6 +556,54 @@ mod tests {
         assert!(e.to_string().contains("starts 421C5411, Homeport's starts 709BFD66"), "{e}");
         // Each of the pair passes with its own.
         assert_eq!(check(0x0100a3d008c5c000, 786432, Some("421c5411b487eb4d049dd065fec9547773e8e598"), None), Ok(()));
+    }
+
+    #[test]
+    fn fire_emblem_three_houses_needs_its_1_2_0_update() {
+        const FE3H: u64 = 0x010055d009f78000;
+        assert_eq!(name(FE3H), Some("Fire Emblem: Three Houses"));
+        assert_eq!(check(FE3H, 327680, None, Some("1.2.0")), Ok(()));
+        // The main module's build ID as the 1.2.0 update's NSO header has it.
+        assert_eq!(check(FE3H, 327680, Some("89048449ba238c8cf565518b83bf02d300000000"), None), Ok(()));
+        assert!(matches!(check(FE3H, 327680, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(matches!(check(FE3H, 0, None, None), Err(Refusal::WrongVersion { .. })));
+        assert_eq!(version_in_name("Fire Emblem Three Houses [010055D009F78800][v327680][1.2.0][UPD].nsp").as_deref(), Some("1.2.0"));
+    }
+
+    #[test]
+    fn kirby_takes_the_game_and_its_1_1_0_update() {
+        assert_eq!(name(KIRBY), Some("Kirby and the Forgotten Land"));
+        assert_eq!(check(KIRBY, 0, None, None), Ok(()));
+        assert_eq!(check(KIRBY, 65536, None, Some("1.1.0")), Ok(()));
+        // The main module's build ID as each version's NSO header has it.
+        assert_eq!(check(KIRBY, 0, Some("d9ba7db72ffafecd07f5f5535dec05734e59bce1000000000000000000000000"), None), Ok(()));
+        assert_eq!(check(KIRBY, 65536, Some("a6ce40dc3aedb1becacd2f1ff4515307c7f2e630000000000000000000000000"), None), Ok(()));
+        // Each version's code is its own: the other's build ID is refused.
+        assert!(matches!(check(KIRBY, 65536, Some("D9BA7DB72FFAFECD07F5F5535DEC05734E59BCE1"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(matches!(check(KIRBY, 0, Some("A6CE40DC3AEDB1BECACD2F1FF4515307C7F2E630"), None), Err(Refusal::WrongBuild { .. })));
+        assert_eq!(tested(KIRBY).unwrap().shown(0), Some("1.0.0"));
+        assert_eq!(tested(KIRBY).unwrap().shown(65536), Some("1.1.0"));
+        // The dump's name ("...[v65536][US][Update v1.1.0].nsp") gives no
+        // hint (a "v" version isn't read); the table names 1.1.0.
+        assert_eq!(describe(KIRBY, 65536, None), "update 1.1.0");
+    }
+
+    #[test]
+    fn paper_mario_origami_king_takes_the_game_and_its_1_0_1_update() {
+        const PMOK: u64 = 0x0100a3900c3e2000;
+        assert_eq!(name(PMOK), Some("Paper Mario: The Origami King"));
+        assert_eq!(check(PMOK, 0, None, None), Ok(()));
+        assert_eq!(check(PMOK, 65536, None, Some("1.0.1")), Ok(()));
+        // The main module's build ID as each version's NSO header has it.
+        assert_eq!(check(PMOK, 0, Some("bdd6dc7da7a69290b443db41243319d6547c3d24000000000000000000000000"), None), Ok(()));
+        assert_eq!(check(PMOK, 65536, Some("e74395f066fd8ccb51ec17b39b3da2c8cf520089000000000000000000000000"), None), Ok(()));
+        // Each version's code is its own: the other's build ID is refused.
+        assert!(matches!(check(PMOK, 65536, Some("BDD6DC7DA7A69290B443DB41243319D6547C3D24"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(matches!(check(PMOK, 0, Some("E74395F066FD8CCB51EC17B39B3DA2C8CF520089"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(matches!(check(PMOK, 131072, None, Some("1.0.2")), Err(Refusal::WrongVersion { .. })));
+        assert_eq!(tested(PMOK).unwrap().shown(0), Some("1.0.0"));
+        assert_eq!(tested(PMOK).unwrap().shown(65536), Some("1.0.1"));
+        assert_eq!(version_in_name("Paper Mario™꞉ The Origami King [0100A3900C3E2800][v65536][1.0.1].nsp").as_deref(), Some("1.0.1"));
     }
 
     #[test]

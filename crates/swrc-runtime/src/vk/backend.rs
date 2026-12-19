@@ -118,6 +118,79 @@ struct Mirror {
 
 const MIRROR_CHANGES: u8 = 4;
 
+/// Unions spans closer than `gap`.
+fn merge_spans(mut spans: Vec<(u64, u64)>, gap: u64) -> Vec<(u64, u64)> {
+    spans.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    for (s, e) in spans {
+        match merged.last_mut() {
+            Some((_, end)) if s <= *end + gap => *end = (*end).max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    merged
+}
+
+/// The CPU-written images' memory, made again only when they change: a
+/// golf course keeps some 22,000 small textures, and listing and sorting
+/// them for each poll took 1 to 2 ms (several polls a frame).
+#[derive(Default)]
+struct PollCache {
+    /// Of the images it was made from (address, surface, bpp, kind).
+    signature: u64,
+    /// Their page spans, merged as polled.
+    spans: Vec<(u64, u64)>,
+    /// (start, end, key) by start ...
+    images: Vec<(u64, u64, u64)>,
+    /// ... and the greatest end up to each.
+    reach: Vec<u64>,
+}
+
+impl PollCache {
+    fn refresh(&mut self, images: &crate::fasthash::FastMap<u64, Image>, gap: u64) {
+        use std::hash::{Hash, Hasher};
+        let mut signature = images.len() as u64;
+        for (k, i) in images {
+            if i.rendered || i.depth {
+                continue;
+            }
+            let mut h = crate::fasthash::Fx::default();
+            k.hash(&mut h);
+            i.surface.hash(&mut h);
+            i.bpp.hash(&mut h);
+            // Summed: the same for any order.
+            signature = signature.wrapping_add(h.finish() | 1);
+        }
+        if signature == self.signature && !self.images.is_empty() {
+            return;
+        }
+        self.signature = signature;
+        let page = crate::memory::PAGE;
+        self.images = images
+            .iter()
+            .filter(|(_, i)| !i.rendered && !i.depth)
+            .map(|(k, i)| (i.surface.addr, i.surface.addr + i.surface.total_size(i.bpp), *k))
+            .collect();
+        self.images.sort_unstable();
+        let mut reach = 0;
+        self.reach = self
+            .images
+            .iter()
+            .map(|(_, e, _)| {
+                reach = reach.max(*e);
+                reach
+            })
+            .collect();
+        self.spans = merge_spans(
+            self.images
+                .iter()
+                .map(|(s, e, _)| (s & !(page - 1), e.next_multiple_of(page)))
+                .collect(),
+            gap,
+        );
+    }
+}
+
 /// Bound render targets: colours, depth, and each one's (layer, level).
 pub type Bound = (Vec<Option<u64>>, Option<u64>, Vec<(u32, u32)>);
 
@@ -416,6 +489,8 @@ pub struct Backend {
     pending_reads: Vec<PendingRead>,
     /// Pool base -> its GPU copy (None: could not be made).
     mirrors: crate::fasthash::FastMap<u64, Option<Mirror>>,
+    /// The CPU-written images' spans as of the last poll (`poll_writes`).
+    poll_cache: PollCache,
     /// Pool pages written by the GPU before the pool was mirrored.
     gpu_written: Vec<(u64, u64)>,
     /// (address, size) -> mirror version when the range was last all valid.
@@ -625,6 +700,18 @@ impl TexWatch {
         self.gpu.insert((addr, len), submit);
     }
 
+    /// Whether an overlapping GPU write may still be in flight. This uses
+    /// the same conservative completion horizon as `unwritten`.
+    fn gpu_write_pending(&self, addr: u64, len: u64, submit: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let end = addr.saturating_add(len);
+        self.gpu.iter().any(|(&(a, n), &s)| {
+            a < end && addr < a.saturating_add(n) && s.saturating_add(SLOTS as u64 + 1) > submit
+        })
+    }
+
     /// Takes in what was decommitted since the last scan. Before each scan:
     /// what is decommitted later shows at the next check.
     fn take_decommits(&mut self) {
@@ -809,6 +896,7 @@ impl Backend {
             chunk_draws: 0,
             chunk_frame: (0, 0),
             mirrors: Default::default(),
+            poll_cache: PollCache::default(),
             gpu_written: Vec::new(),
             ranges: Default::default(),
             pending: Vec::new(),
@@ -1165,6 +1253,7 @@ impl Backend {
     }
 
     fn image_inner(&mut self, mem: &GuestMemory, s: Surface) -> Result<u64, String> {
+        let mut carry: Option<(vk::Image, (u32, u32), f32)> = None;
         let submit = self.stats.submits;
         let tracked = self.write_tracking;
         if let Some(img) = self.images.get_mut(&s.addr) {
@@ -1332,6 +1421,22 @@ impl Backend {
             self.end_rendering();
             let old = self.images.remove(&s.addr).unwrap();
             self.pass_extent = None;
+            // Dynamic resolution (super::view_carry): the target's newer
+            // texels, copied into the smaller texture made or unparked below.
+            if super::view_carry()
+                && old.dirty
+                && old.rendered
+                && !old.depth
+                && old.surface.kind == Kind::Tex2D
+                && s.kind == Kind::Tex2D
+                && old.surface.format == s.format
+                && old.surface.layer_count() == 1
+                && s.layer_count() == 1
+                && s.width <= old.surface.width
+                && s.height <= old.surface.height
+            {
+                carry = Some((old.image, old.dims(0), old.scale));
+            }
             // Rendered targets are parked (their contents were the GPU's
             // anyway); CPU-written textures are retired as before.
             if (old.rendered || old.depth) && !crate::env_flag!("SWRC_NO_PARK") {
@@ -1351,6 +1456,9 @@ impl Backend {
                 self.images.insert(s.addr, img);
                 self.pass_extent = None;
                 self.stats.unparked += 1;
+                if let Some(c) = carry {
+                    self.carry_corner(c, s.addr);
+                }
                 return Ok(s.addr);
             }
         }
@@ -1367,10 +1475,40 @@ impl Backend {
         img.transition(&self.dev.device, cb, vk::ImageLayout::GENERAL);
         self.images.insert(s.addr, img);
         self.pass_extent = None;
-        if !self.images[&s.addr].depth {
+        if let Some(c) = carry
+            && self.images[&s.addr].scale == c.2
+        {
+            self.carry_corner(c, s.addr);
+        } else if !self.images[&s.addr].depth {
             self.upload(mem, s.addr)?;
         }
         Ok(s.addr)
+    }
+
+    /// Copies the top-left corner of `src` (an image, its size and scale:
+    /// a rendered target just set aside) into image `key`, which is made
+    /// the GPU's (see `view_carry`).
+    fn carry_corner(&mut self, src: (vk::Image, (u32, u32), f32), key: u64) {
+        let Some(dst) = self.images.get(&key) else { return };
+        let (dw, dh) = dst.dims(0);
+        if dst.scale != src.2 || dst.depth {
+            return;
+        }
+        let (aspect, image) = (dst.aspect(), dst.image);
+        let sub = vk::ImageSubresourceLayers::default().aspect_mask(aspect).mip_level(0).layer_count(1);
+        let region = vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D {
+            width: dw.min(src.1.0),
+            height: dh.min(src.1.1),
+            depth: 1,
+        });
+        self.end_pass();
+        self.barrier();
+        let cb = self.cmd();
+        unsafe { self.d().cmd_copy_image(cb, src.0, vk::ImageLayout::GENERAL, image, vk::ImageLayout::GENERAL, &[region]) };
+        self.barrier();
+        if let Some(i) = self.images.get_mut(&key) {
+            i.rendered = true;
+        }
     }
 
     /// A view of image `key` as `want` (the shader's sampler type) with the
@@ -1528,17 +1666,12 @@ impl Backend {
         // polled (whole pools can be hundreds of megabytes): their page
         // spans, merged when close.
         let page = crate::memory::PAGE;
-        let mut spans: Vec<(u64, u64)> = self
-            .images
-            .values()
-            .filter(|i| !i.rendered && !i.depth)
-            .map(|i| {
-                (
-                    i.surface.addr & !(page - 1),
-                    (i.surface.addr + i.surface.total_size(i.bpp)).next_multiple_of(page),
-                )
-            })
-            .collect();
+        // Close spans are polled together (each poll is a system call). On
+        // Linux only touching ones: memory between textures is protected
+        // too while polled, and the game's writes there cost a fault each.
+        let gap = if cfg!(windows) { 0x10_0000 } else { 0 };
+        self.poll_cache.refresh(&self.images, gap);
+        let mut spans: Vec<(u64, u64)> = self.poll_cache.spans.clone();
         for m in self.mirrors.values().flatten() {
             let mut p = 0;
             while p < m.valid.len() {
@@ -1553,18 +1686,7 @@ impl Backend {
                 spans.push((m.base + s as u64 * page, m.base + p as u64 * page));
             }
         }
-        spans.sort();
-        let mut merged: Vec<(u64, u64)> = Vec::new();
-        // Close spans are polled together (each poll is a system call). On
-        // Linux only touching ones: memory between textures is protected
-        // too while polled, and the game's writes there cost a fault each.
-        let gap = if cfg!(windows) { 0x10_0000 } else { 0 };
-        for (s, e) in spans {
-            match merged.last_mut() {
-                Some((_, end)) if s <= *end + gap => *end = (*end).max(e),
-                _ => merged.push((s, e)),
-            }
-        }
+        let merged = merge_spans(spans, gap);
         let mut ranges: Vec<(u64, u64)> = Vec::new();
         for (base, end) in merged {
             let size = end - base;
@@ -1617,14 +1739,18 @@ impl Backend {
                 m.version += 1;
             }
         }
-        for img in self.images.values_mut() {
-            if img.rendered || img.depth {
-                continue;
-            }
-            let (start, end) = (img.surface.addr, img.surface.addr + img.surface.total_size(img.bpp));
-            let i = ranges.partition_point(|(_, e)| *e <= start);
-            if ranges.get(i).is_some_and(|(s, _)| *s < end) {
-                img.stale = true;
+        // The images any written range overlaps.
+        let c = &self.poll_cache;
+        for &(s, e) in &ranges {
+            let mut j = c.images.partition_point(|(start, _, _)| *start < e);
+            while j > 0 && c.reach[j - 1] > s {
+                j -= 1;
+                let (_, end, key) = c.images[j];
+                if end > s
+                    && let Some(img) = self.images.get_mut(&key)
+                {
+                    img.stale = true;
+                }
             }
         }
     }
@@ -2012,7 +2138,17 @@ impl Backend {
     /// guest memory at `addr` on the GPU, rows `row_stride` bytes apart (0:
     /// packed). False when that memory is not imported (copy on the CPU).
     #[allow(clippy::too_many_arguments)]
-    pub fn copy_guest(&mut self, mem: &GuestMemory, key: u64, r: Region, level: u32, addr: u64, row_stride: u64, to_image: bool) -> Result<bool, String> {
+    pub fn copy_guest(
+        &mut self,
+        mem: &GuestMemory,
+        key: u64,
+        r: Region,
+        level: u32,
+        addr: u64,
+        row_stride: u64,
+        image_stride: u64,
+        to_image: bool,
+    ) -> Result<bool, String> {
         let Some(img) = self.images.get(&key) else { return Ok(false) };
         let level = level.min(img.levels.saturating_sub(1));
         // A decoded ASTC image no longer has the guest's block layout.
@@ -2023,7 +2159,22 @@ impl Backend {
         let bpp = img.bpp as u64;
         let (w, h) = (r.w.max(0) as u32, r.h.max(0) as u32);
         let row_blocks = if row_stride != 0 { row_stride / bpp } else { w.div_ceil(bw) as u64 };
-        let size = row_blocks * bpp * (h.div_ceil(bh).max(1) as u64 - 1) + w.div_ceil(bw) as u64 * bpp;
+        // Every slice (3D) or layer the region holds, packed one after
+        // another: sized for one, a 3D colour table copied in one go
+        // (Luigi's Mansion 3, 32 slices) read past the imported range.
+        // (SetCopyImageStride: slices that far apart, in whole rows.)
+        let rows = h.div_ceil(bh).max(1) as u64;
+        let slices = r.d.max(1) as u64;
+        let row_bytes = row_blocks * bpp;
+        let slice_rows = if image_stride != 0 && slices > 1 {
+            if !image_stride.is_multiple_of(row_bytes) || image_stride / row_bytes < rows {
+                return Ok(false);
+            }
+            image_stride / row_bytes
+        } else {
+            rows
+        };
+        let size = row_bytes * (slice_rows * (slices - 1) + rows - 1) + w.div_ceil(bw) as u64 * bpp;
         if w == 0 || h == 0 {
             return Ok(true);
         }
@@ -2044,6 +2195,7 @@ impl Backend {
         let copy = vk::BufferImageCopy::default()
             .buffer_offset(off)
             .buffer_row_length(if row_stride != 0 { (row_blocks * bw as u64) as u32 } else { 0 })
+            .buffer_image_height(if slice_rows != rows { (slice_rows * bh as u64) as u32 } else { 0 })
             .image_subresource(
                 vk::ImageSubresourceLayers::default()
                     .aspect_mask(aspect)
@@ -2570,6 +2722,11 @@ impl Backend {
         }
     }
 
+    /// Whether the GPU may still be writing any byte in this guest range.
+    pub fn guest_write_pending(&self, addr: u64, size: u64) -> bool {
+        self.watch.gpu_write_pending(addr, size, self.stats.submits)
+    }
+
     /// Records the pending page copies into the pools' GPU copies (outside
     /// a render pass).
     fn copy_pending(&mut self, mem: &GuestMemory) -> Result<(), String> {
@@ -2913,7 +3070,11 @@ impl Backend {
         new.transition(&d, cb, vk::ImageLayout::GENERAL);
         let old = self.images.remove(&s.addr).unwrap();
         self.pass_extent = None;
-        super::target::copy_all(&d, cb, &old, &new);
+        if super::target::is_compressed(old.surface.format) != super::target::is_compressed(s.format) {
+            super::target::copy_blocks(&d, cb, &old, &new);
+        } else {
+            super::target::copy_all(&d, cb, &old, &new);
+        }
         (new.dirty, new.rendered) = (old.dirty, true);
         self.images.insert(s.addr, new);
         self.pass_extent = None;
@@ -3671,6 +3832,17 @@ impl Drop for Backend {
 mod tests {
     use super::*;
     use crate::memory::{perm, state};
+
+    #[test]
+    fn pending_gpu_writes_use_range_overlap_and_the_slot_horizon() {
+        let mut watch = TexWatch::new();
+        watch.gpu_wrote(0x1000, 0x100, 7);
+        assert!(watch.gpu_write_pending(0x1080, 1, 7));
+        assert!(!watch.gpu_write_pending(0x1100, 1, 7));
+        assert!(!watch.gpu_write_pending(0x1080, 0, 7));
+        assert!(watch.gpu_write_pending(0x1080, 1, 7 + SLOTS as u64));
+        assert!(!watch.gpu_write_pending(0x1080, 1, 7 + SLOTS as u64 + 1));
+    }
 
     #[test]
     fn reinitialised_textures_are_handed_over_once() {

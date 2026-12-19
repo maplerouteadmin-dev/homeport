@@ -24,6 +24,8 @@ pub enum Do {
     AskRemoveSave(PathBuf, String, String),
     RemoveSave(PathBuf, String),
     SetUp(PathBuf),
+    /// Prepare it when the game being prepared now is done.
+    Queue(PathBuf),
     AddGame,
     Steam(PathBuf),
     Shortcut(PathBuf),
@@ -46,6 +48,9 @@ pub enum Do {
     ForgetProblem,
     Leave,
     Quit,
+    /// Hides games from the list (their ids), or shows them again.
+    Hide(Vec<String>),
+    Unhide(Vec<String>),
     /// The More button: the chosen game's menu.
     More,
     /// Closes the menu.
@@ -285,6 +290,9 @@ impl SwrcApp {
         v.push(MenuItem::new("Desktop shortcut", Do::Shortcut(f.clone())).only_if(e.ready));
         let prepare = if e.ready { "Updates, DLC, prepare again" } else { "Set up and prepare" };
         v.push(MenuItem::new(prepare, Do::SetUp(f.clone())).only_if(!self.running));
+        if self.running && self.action == Some(Action::Prepare) && self.job_folder != *f && !self.queue.has(f) {
+            v.push(MenuItem::new("Prepare when the current game is done", Do::Queue(f.clone())).hint("Waits its turn: games are prepared one after another"));
+        }
         v.push(MenuItem::new("Open its folder", Do::OpenFolder(f.clone())));
         v.push(
             MenuItem::new("Homeport version…", Do::Versions(f.clone()))
@@ -368,6 +376,9 @@ impl SwrcApp {
                 self.guide = (!games::is_prepared(&f)).then(|| self.what_to_do(&f));
                 self.show_set_up();
             }
+            Do::Queue(f) => match self.queue_add(&f) {
+                Ok(words) | Err(words) => self.say(words),
+            },
             Do::AddGame => {
                 self.guide = None;
                 self.start_fresh();
@@ -429,6 +440,16 @@ impl SwrcApp {
                 }
             }
             Do::ForgetProblem => self.problem = None,
+            Do::Hide(ids) => {
+                self.hidden.extend(ids);
+                self.couch.order.clear();
+            }
+            Do::Unhide(ids) => {
+                for i in &ids {
+                    self.hidden.remove(i);
+                }
+                self.couch.order.clear();
+            }
             Do::Leave => self.full_screen(ctx, false),
             Do::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Do::More | Do::Back => {}
@@ -512,6 +533,9 @@ impl SwrcApp {
     fn tiles(&mut self) -> Vec<Tile> {
         let mut here: Vec<(u64, Tile)> = Vec::new();
         for block in &self.blocks {
+            if games::is_hidden(&self.hidden, &games::block_ids(block)) {
+                continue;
+            }
             let first = &block[0];
             let mut entries = block.clone();
             entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -533,6 +557,9 @@ impl SwrcApp {
         v.sort_by_key(|t| order.iter().position(|k| *k == t.key).unwrap_or(usize::MAX));
         for (tid, title) in games::SUPPORTED {
             let pair = games::pair_of(tid);
+            if games::is_hidden(&self.hidden, &games::supported_ids(tid)) {
+                continue;
+            }
             if !games::pair_listed_before(tid) && !self.have.iter().any(|h| h == tid || pair.is_some_and(|(ids, _)| ids.contains(&h.as_str()))) {
                 let name = pair.map_or(*title, |p| p.1).to_owned();
                 v.push(Tile { key: (*tid).to_owned(), name, entries: Vec::new(), at: 0, add: false });
@@ -565,11 +592,18 @@ impl SwrcApp {
         let several = t.entries.len() > 1 || !e.older.is_empty();
         let mut items = if several { self.play_items(&t.entries) } else { Vec::new() };
         items.extend(self.game_items(e));
+        items.push(
+            MenuItem::new("Hide from the list", Do::Hide(games::block_ids(&t.entries)))
+                .hint("Show it again from the window's list: choose Hidden above it"),
+        );
         self.couch.menus.push(Menu::new(e.name.clone(), items));
     }
 
     fn open_main(&mut self) {
         let mut v = Vec::new();
+        if !self.hidden.is_empty() {
+            v.push(MenuItem::new(format!("Show hidden games ({})", self.hidden.len()), Do::Unhide(self.hidden.iter().cloned().collect())));
+        }
         if self.problem.is_some() {
             v.push(MenuItem::new("Report what went wrong…", Do::Report(self.play_target.clone())));
             v.push(MenuItem::new("Never mind the problem", Do::ForgetProblem));
@@ -1092,6 +1126,11 @@ impl SwrcApp {
             words.push_str(&format!("   ·   {:.0}%", done * 100.0));
         }
         words.push_str(&format!("   ·   {}", duration_text(self.job_started.elapsed())));
+        match self.queue.waiting.len() {
+            0 => {}
+            1 => words.push_str("   ·   1 more game waiting"),
+            n => words.push_str(&format!("   ·   {n} more games waiting")),
+        }
         (words, done)
     }
 

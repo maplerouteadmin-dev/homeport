@@ -272,6 +272,10 @@ impl Service for Simple {
             ("ISelfController", _) => Reply::ok(),
             // IApplicationFunctions::GetDesiredLanguage -> LanguageCode
             ("IApplicationFunctions", 21) => Reply::ok().u64(u64::from_le_bytes(*b"en-US\0\0\0")),
+            // IApplicationFunctions::GetDisplayVersion -> char[0x10], the
+            // version the game shows (Mario Kart 8 Deluxe on its title
+            // screen; it read the reply's header there before).
+            ("IApplicationFunctions", 23) => Reply::ok().with_data(&display_version()),
             // IApplicationFunctions::NotifyRunning -> bool
             ("IApplicationFunctions", 40) => Reply::ok().u32(0),
             // IApplicationFunctions::GetPseudoDeviceId -> Uuid
@@ -332,17 +336,19 @@ const APPLET_CONTROLLER: u32 = 0x0C;
 const APPLET_ERROR: u32 = 0x0E;
 const APPLET_PLAYER_SELECT: u32 = 0x10;
 const APPLET_SWKBD: u32 = 0x11;
+const APPLET_MII_EDIT: u32 = 0x12;
 /// The web pages: web, shop, offline (HTML in the game), login, wifi.
 const APPLET_WEB: [u32; 5] = [0x13, 0x14, 0x17, 0x18, 0x1A];
 
 /// What to tell the player when a page (HTML in the game) can't be shown:
-/// the start of the page's path, and the message.
+/// the start of the page's path, and the message (menu_ui::message).
 static PAGE_NOTICES: Mutex<Vec<(&str, &str)>> = Mutex::new(Vec::new());
 
 /// Web pages can't be shown, so they close at once, as if the player had
-/// left them. For the pages starting with `path`, `text` says so on the
-/// picture (quirks.rs). Only for pages listed: some titles open one unasked
-/// (Super Smash Bros. Ultimate at its first menu).
+/// left them. For the pages starting with `path`, `text` says so in a box
+/// the player closes, and the page closes then (quirks.rs). Only for pages
+/// listed: some titles open one unasked (Super Smash Bros. Ultimate at its
+/// first menu).
 pub fn set_page_notice(path: &'static str, text: &'static str) {
     PAGE_NOTICES.lock().unwrap_or_else(|e| e.into_inner()).push((path, text));
 }
@@ -425,6 +431,17 @@ fn keyboard_config() -> Option<Vec<u8>> {
     recent.iter().rev().find_map(|d| {
         let d = d.lock().unwrap_or_else(|e| e.into_inner());
         ((0x3D4..=0x600).contains(&d.len()) && d.iter().any(|b| *b != 0)).then(|| d.clone())
+    })
+}
+
+/// The mode of the newest Mii editor input pushed (AppletInput: 0x100
+/// bytes, version 3 or 4, then the mode).
+fn mii_edit_mode() -> Option<u32> {
+    let recent = RECENT_STORAGES.lock().unwrap_or_else(|e| e.into_inner());
+    recent.iter().rev().find_map(|d| {
+        let d = d.lock().unwrap_or_else(|e| e.into_inner());
+        let w = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+        (d.len() == 0x100 && matches!(w(0), 3 | 4)).then(|| w(4))
     })
 }
 
@@ -588,6 +605,28 @@ impl LibraryApplet {
                 out
             }
             APPLET_ERROR => Vec::new(),
+            // The Mii editor (MiiEdit; AppletInput 0x100 bytes: version,
+            // mode). There is no editor: where the database holds the
+            // player's Mii (services::mii), "add a Mii" answers with it, at
+            // index 0; making or editing one (modes 4 and 5) gives it back
+            // (AppletOutputForCharInfoEditing). Else: cancelled.
+            APPLET_MII_EDIT => {
+                let mode = mii_edit_mode();
+                let mine = super::mii::profile_mii();
+                if matches!(mode, Some(4 | 5)) {
+                    let mut out = vec![0u8; 0x80];
+                    if mine {
+                        out[4..0x5c].copy_from_slice(&super::mii::profile_char_info());
+                    } else {
+                        out[0] = 1;
+                    }
+                    out
+                } else {
+                    let mut out = vec![0u8; 0x20];
+                    out[0] = (!mine) as u8;
+                    out
+                }
+            }
             // A web page closed at once: WebCommonReturnValue (exit reason
             // 0, the end button; last URL 0x1000 bytes; its size), as
             // nn::web's JoinAndFinishLibraryApplet expects (Super Smash
@@ -638,8 +677,20 @@ impl Service for LibraryApplet {
                     drop(recent);
                     if let Some(page) = args.filter(|a| a.len() == 0x2000).and_then(|a| page_path(&a)) {
                         ctx.log.push(format!("[swrc] applet: the page \"{page}\" can't be shown: closed"));
+                        // A page listed in quirks.rs: the player is told, in
+                        // a box over the game, and the page closes when they
+                        // close it (as if they had left it), so the game
+                        // doesn't seem to ignore the choice that opened it.
                         if let Some(text) = page_notice(&page) {
-                            crate::menu_ui::notify(text);
+                            let (output, out, finished) = (self.output.clone(), self.out.clone(), self.finished.clone());
+                            let closed = Box::new(move || {
+                                output.lock().unwrap_or_else(|e| e.into_inner()).push_back(vec![0u8; 0x1010]);
+                                out.signal();
+                                finished.signal();
+                            });
+                            if crate::menu_ui::message(text, closed).is_ok() {
+                                return Reply::ok();
+                            }
                         }
                     }
                 }
@@ -701,6 +752,13 @@ impl Service for LibraryApplet {
                 }
                 if self.id == APPLET_SWKBD {
                     ctx.log.push(format!("[swrc] applet: software keyboard answers \"{}\"", keyboard_text()));
+                }
+                if self.id == APPLET_MII_EDIT {
+                    ctx.log.push(format!(
+                        "[swrc] applet: Mii editor, mode {:?}: {}",
+                        mii_edit_mode(),
+                        if super::mii::profile_mii() { "the player's Mii" } else { "cancelled (no Mii)" }
+                    ));
                 }
                 self.out.signal();
                 self.finished.signal();
@@ -791,4 +849,23 @@ mod keyboard_tests {
         assert_eq!(keyboard_result(None, false)[0], 1);
         assert_eq!(&keyboard_result(Some("Bé"), true)[4..8], &[b'B', 0xC3, 0xA9, 0]);
     }
+}
+
+/// The game's display version (its control.nacp at 0x3060, in the control
+/// folder beside the RomFS image, as `swrc extract` writes it).
+// Set again when the kernel gets its real config (the first registry is a
+// default one, with no RomFS).
+static DISPLAY_VERSION: std::sync::Mutex<[u8; 16]> = std::sync::Mutex::new([0; 16]);
+
+pub fn set_display_version(romfs: Option<&std::path::Path>) {
+    let nacp = romfs.and_then(|r| std::fs::read(r.parent()?.join("control").join("control.nacp")).ok());
+    let mut v = [0u8; 16];
+    if let Some(src) = nacp.as_ref().and_then(|d| d.get(0x3060..0x3070)) {
+        v.copy_from_slice(src);
+    }
+    *DISPLAY_VERSION.lock().unwrap_or_else(|e| e.into_inner()) = v;
+}
+
+fn display_version() -> [u8; 16] {
+    *DISPLAY_VERSION.lock().unwrap_or_else(|e| e.into_inner())
 }

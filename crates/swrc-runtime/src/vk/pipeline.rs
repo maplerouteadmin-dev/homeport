@@ -780,6 +780,43 @@ impl RecentTargets {
 /// Pipelines finished by the workers, for `Cache::collect`.
 static BUILT: std::sync::Mutex<Vec<(Key, Result<Pipeline, String>)>> = std::sync::Mutex::new(Vec::new());
 
+/// Warm-up pipelines finished outside the GPU lock, for `Cache::collect`
+/// (already in the warm-up list and in the driver's cache: not counted).
+static WARMED: std::sync::Mutex<Vec<(Key, Result<Pipeline, String>)>> = std::sync::Mutex::new(Vec::new());
+
+/// A warm-up pipeline's inputs (`Cache::warm_prepare`).
+pub struct WarmJob {
+    key: Key,
+    device: ash::Device,
+    dcc: bool,
+    pc: vk::PipelineCache,
+    modules: Vec<(vk::ShaderStageFlags, vk::ShaderModule)>,
+    layout: vk::PipelineLayout,
+    set_layout: vk::DescriptorSetLayout,
+    bindings: Vec<Binding>,
+    push: bool,
+    again: Option<Arc<Again>>,
+}
+
+impl WarmJob {
+    /// The driver's compile (the pipeline cache is synchronized by the
+    /// driver); the result goes to the next `Cache::collect`. Whether it
+    /// was built.
+    pub fn build(self) -> bool {
+        let r = build(&self.device, self.dcc, self.pc, &self.key, &self.modules, self.layout, vk::PipelineCreateFlags::empty()).map(|pipeline| Pipeline {
+            pipeline,
+            layout: self.layout,
+            set_layout: self.set_layout,
+            bindings: self.bindings,
+            push: self.push,
+            again: self.again,
+        });
+        let ok = r.is_ok();
+        WARMED.lock().unwrap().push((self.key, r));
+        ok
+    }
+}
+
 /// Feedback loop variants finished by the workers: (ordinary, variant).
 static LOOPS_BUILT: std::sync::Mutex<Vec<(vk::Pipeline, vk::Pipeline)>> = std::sync::Mutex::new(Vec::new());
 
@@ -1114,6 +1151,14 @@ impl Cache {
 
     /// Takes in the pipelines the workers finished.
     fn collect(&mut self, dev: &Device) {
+        // Warm-up pipelines: kept when built; one that failed is left to
+        // its first draw to try again (and report).
+        for (key, r) in std::mem::take(&mut *WARMED.lock().unwrap()) {
+            self.building.remove(&key);
+            if let Ok(p) = r {
+                self.pipelines.insert(key, Arc::new(p));
+            }
+        }
         let done = std::mem::take(&mut *BUILT.lock().unwrap());
         for (key, r) in done {
             self.building.remove(&key);
@@ -1133,25 +1178,39 @@ impl Cache {
         }
     }
 
-    /// Builds a pipeline from the warm-up list ahead of its first draw (its
-    /// driver code is normally in the on-disk cache already). False when it
-    /// was there or could not be built.
-    pub fn warm(&mut self, dev: &Device, key: &Key, stages: &[StageInput]) -> bool {
-        if self.pipelines.contains_key(key) || self.failed.contains_key(key) {
-            return false;
+    /// Gets a pipeline from the warm-up list ready to be built ahead of its
+    /// first draw: its layout and modules are made here, under the GPU lock;
+    /// the driver's part (`WarmJob::build`) runs after the lock is let go.
+    /// Building whole pipelines under the lock made every submission of the
+    /// game wait for one: Breath of the Wild's 8,400 held its start-up 7 s
+    /// on a PC, its Nintendo logo coming that much later than with no cache.
+    /// None when it is there, failed, is being built, or cannot be made.
+    pub fn warm_prepare(&mut self, dev: &Device, key: &Key, stages: &[StageInput]) -> Option<WarmJob> {
+        if self.pipelines.contains_key(key) || self.failed.contains_key(key) || self.building.contains(key) {
+            return None;
         }
-        // Not counted towards saving the driver cache (it already has them).
-        let unsaved = self.unsaved;
-        self.unsaved = 0;
-        let ok = match self.create_inner(dev, key, stages) {
-            Ok(p) => {
-                self.pipelines.insert(key.clone(), p);
-                true
-            }
-            Err(_) => false,
-        };
-        self.unsaved = unsaved;
-        ok
+        let mut bindings: Vec<Binding> = stages.iter().flat_map(|s| bindings(s.stage, s.t)).collect();
+        bindings.sort_by_key(|b| b.binding);
+        let (set_layout, layout, push) = self.layout(dev, &bindings).ok()?;
+        let mut modules = Vec::new();
+        for s in stages {
+            modules.push((stage_flags(s.stage), self.module(dev, s.key, s.stage, s.t).ok()?));
+        }
+        let pc = self.vk_cache(dev);
+        self.building.insert(key.clone());
+        let again = Again::of(dev, key, &modules);
+        Some(WarmJob {
+            key: key.clone(),
+            device: dev.device.clone(),
+            dcc: dev.depth_clip_control,
+            pc,
+            modules,
+            layout,
+            set_layout,
+            bindings,
+            push,
+            again,
+        })
     }
 
     /// The compute pipeline of a translated compute stage.

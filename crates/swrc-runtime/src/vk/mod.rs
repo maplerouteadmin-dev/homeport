@@ -166,6 +166,34 @@ pub fn gpu_copies() -> bool {
     GPU_COPIES.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_GPU_COPIES")
 }
 
+static BUFFER_TEXTURES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game (quirks.rs): a buffer texture sampled through a texture handle
+/// (texelFetch on NVN_TEXTURE_TARGET_BUFFER) is read as one linear row of
+/// texels, not as a block-linear 2D texture (which scrambled every texel past
+/// the 16th). SWRC_BUFFER_TEXTURES=1: on for any game, SWRC_NO_BUFFER_TEXTURES=1: off.
+pub fn set_buffer_textures(on: bool) {
+    BUFFER_TEXTURES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn buffer_textures() -> bool {
+    (BUFFER_TEXTURES.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_BUFFER_TEXTURES")) && !crate::env_flag!("SWRC_NO_BUFFER_TEXTURES")
+}
+
+static VIEW_CARRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A texture at a rendered target's address, of its format but smaller
+/// (dynamic resolution: drawn into at 1920x1080, sampled as 1600x900), gets
+/// the target's top-left corner copied in on the GPU instead of the guest
+/// memory's stale texels. Per game (quirks.rs); SWRC_NO_VIEW_CARRY=1 off.
+pub fn set_view_carry(on: bool) {
+    VIEW_CARRY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn view_carry() -> bool {
+    VIEW_CARRY.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_VIEW_CARRY")
+}
+
 static SELF_READS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Draws that sample a colour target they render into read a copy of it

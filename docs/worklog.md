@@ -2323,6 +2323,34 @@ once a second.
 - The minimap was empty: 16 bytes of a 32-byte block are bound, the rest is
   read all the same (set_storage_past_size).
 
+## Mario Golf on the Steam Deck: blur, Golf Adventure, polls (19 December)
+
+- Players blurred and grainy in handheld mode: the game picks its render
+  size from two GPU time stamps a frame, and those held the queue thread's
+  clock (our recording, 12 to 20 ms). The course went down to 512x288
+  (SWRC_SIZESTATS); with the GPU's own times (vk::counters, a Golf quirk now)
+  it stays at 1280x720.
+- Golf Adventure needs a Mii of the player's own, made in the Mii editor
+  applet (0x12). The Mii database now holds one made from the Homeport
+  profile playing (name, colour, look; services/mii.rs, a quirk), and the
+  editor applet answers with it. Its face was black: the game compresses Mii
+  masks to BC3 on the GPU by drawing into an RGBA32UI view of the same
+  declared size (a quarter of it, one texel a block). Such views alias now
+  and are copied block for block (target.rs `aliases`, `copy_blocks`).
+- A new adventure stayed black after the Mii: its opening movie starts
+  131.7 s into the file and the game takes frames without copying them,
+  while our clock waited for a copy. For Golf the clock starts at the second
+  frame taken (movie.rs, a quirk).
+- Write polls took 11 to 15 ms a frame on a course (8.5 on the Deck): some
+  22,000 small CPU textures (40x40 pairs) were listed and sorted for each
+  of several polls a frame. Their spans are kept now and made again only
+  when the images change (a signature of them): 4 ms a frame, the course at
+  60 fps on the PC where it was 50 to 55.
+- Course load ("Road ..." screen) on the Deck: 46 s at 2.6 fps in the
+  user's log, the time in draw recording (shaders and pipelines made while
+  draws wait) and texture loads (ASTC decoded on the CPU). On the PC with an
+  empty shader cache the same load is about 9 s.
+
 # Unicorn Overlord (010069401ADB8000)
 
 - 1.05 with its two add-ons. No NROs; 72,731 functions, 447 MB of C. The
@@ -2446,6 +2474,37 @@ the same memory later.
 - SWRC_DUMP_MIPS on a render target shows black smaller levels: only level 0
   is read back for the dump. Not a fault of the game's picture.
 
+# Breath of the Wild: the long black start and the hitches when turning (19 December)
+
+Measured on the PC, headless, from the outdoor save (time from start to the
+first picture that is not black, the Nintendo logo):
+
+- With a warm shader cache it came 5 s later than with none (15.3 s against
+  10.2 s). The warm-up rebuilt the 8,400 pipelines of earlier runs, each under
+  the GPU lock, and every submission of the game's first frames waited for one
+  (130 to 530 ms a frame). Only the layout and modules are made under the lock
+  now; the driver compile runs outside it, below the game in priority. Warm:
+  8.0 s, the warm-up 2.0 s instead of 7.2 s.
+- Until the game shows a picture that is not all black, the window shows the
+  game's name and "Starting" with three dots lit in turn (display.rs,
+  menu_ui::draw_loading), instead of a black window.
+- Its shader control sections are 0x7d1 bytes; the bytes read after them
+  are the next record, with addresses that differ from run to run for the
+  shaders it streams in. Their keys changed every run: 35 to 70 shaders were
+  translated again in each run, the draw waiting (it waits for its shaders:
+  `set_draws_wait`), 30 to 130 ms each on a PC, most of them while the camera
+  turned. They are trimmed for it as for Odyssey; a translation cached under
+  the old key is taken over (renamed). A second run of the same spin
+  translated nothing; slow frames (over 45 ms) in frames 1300-2200 of the
+  spin: 77-183 before, 17 after.
+- Left: after three frames over 31.7 ms it asks for a present interval of 3
+  (20 frames a second) for a while, and its step per frame follows the
+  interval. Capping the interval alone would run it fast; the decision in its
+  code would have to change. Not done.
+- Homeport's `--launch` (Steam) syncs saves with linked machines before it
+  starts the game: 5 s on the Steam Deck in one launch seen, with nothing on
+  screen.
+
 # Pokémon Legends: Arceus (01001F5010DFA000)
 
 - 1.1.1, Scarlet and Violet's engine on SDK 11.4.0; it starts from their
@@ -2568,3 +2627,373 @@ the same memory later.
   with the same import setting. Not cured by RADV_DEBUG=nodcc,nohiz,nofastclears
   or SWRC_NO_POOL_EXPORT=1. The ground is made by compute shaders writing
   images (storage images, views of one level): the place to look next.
+
+# Groove Coaster: Wai Wai Party!!!! (0100EB500D92E000)
+
+18 December. Version 1.0.21 (base + update; the 50 DLC packs were not
+used). Own engine (Taito), sound through nn::audio + nn::codec Opus,
+shaders shipped as .bnsh; subsdk0 is the GLSL compiler. Recompiled as is:
+68,203 functions, 99.99% supported, 577 MB of C, game.dll built in 4.5
+minutes; no recompile settings needed.
+
+First boot, empty shader cache: warnings, Taito/Zuntata logos, strap
+notice, title, then the tutorial on a new save, the main menu and song
+choice, all at 60 fps. Two whole songs (Lemon, POP TEAM EPIC, Easy) played
+to CLEAR and the result screen at 60.0 fps; the sound dump runs at real
+time (20.2 s of audio in 20.2 s, 1,215 frames) with no gaps in the music.
+The narrow play field between two wallpaper panels is the game's own
+vertical ("tate") layout (2d_boost/game/game_tate16_9.bntx).
+
+One bug: "DLC downloaded. Re-enter SELECT MUSIC?" each time the song list
+came up. Same cause as Mario Kart 8 Deluxe: the add-on content list event
+clears itself and is polled with TryWaitSystemEvent, and ResetSignal
+always succeeding made it look signalled. Fixed by adding the game to
+quirks::tells_unsignaled_resets (only this title's behaviour changes).
+
+Untested: harder difficulties (locked on a new save), DLC, online and
+local multiplayer, the Steam Deck, a long session.
+
+## Groove Coaster: fully playable check (18 December, branch groove2)
+
+DLC: all 49 packs (0100EB500D92F001-F032; there is no F009), copied from the
+library with checksums, given to `swrc extract --dlc` (every block matched
+the dumps' hashes) and served from dlc/ beside romfs.bin (2.1 GB). The song
+list's DLC tab lights up with one folder per pack, songs carry NEW tags, and
+every pack's first song was played on Easy for 40 s by a script (Touhou,
+VOCALOID, UNDERTALE, Muse Dash, Arcaea, hololive, CHUNITHM...): no crash,
+no missing graphics, 60 fps. 61 more songs (A-E, base and DLC) played for
+45 s each in an hour-long run.
+
+Difficulties: Easy, Normal and Hard can be chosen from the start; Hard and
+Normal played to the end (failed: a script pressing A cannot follow slides
+and holds). Master stays locked until a Hard clear, which needs a person.
+Scores, FAILED marks and the chosen avatar survive restarts.
+
+Modes: Play With Others (SWRC_PLAYERS=4) splits the screen four ways, each
+player picks their own difficulty with their own controller, Wai Wai Star
+effects (MIRROR, CHAIN BOOST) show, and the match result waits for every
+player. Local Matching makes a room; Online Multiplayer ranked/private end
+in the game's "A communication error has occurred"; News is empty, eShop
+closes at once. Collections (all six tabs), Missions, Challenge, Records,
+Tutorial, Help and every Config tab open. Config > Judgment has the game's
+own audio/video and input offsets and an "Adjust While Playing" stage,
+which runs. The game has no touch play: its Controls offer Standard and
+Active (motion) controls, in docked and handheld alike.
+
+One crash, fixed: Records asks the network on every visit; offline,
+nn::nifm's GetAppletInfo answered success with no values, so the applet ID
+was the reply buffer's leftover word (0x49434653) and a library applet was
+created that the game never closes. The SDK keeps eight such handles; the
+ninth Records visit hit an nn::applet assertion (svcBreak). For this title
+GetAppletInfo now fails with "network not available" offline
+(quirks::nifm_has_no_applet): Records opened 12 times in a row.
+
+Hour run (62 songs): 60 fps apart from short dips at song loads, memory
+flat at 3.7 GB. Sound runs at real time while a song plays (30 s of audio
+in 30 s); some 3,200 renderer frames (about 16 s) were dropped as "output
+full" over the hour, in bursts around song loads.
+
+# Fire Emblem: Three Houses (010055D009F78000)
+
+18-19 December. Update 1.2.0 (version 327680; main module build ID
+89048449BA238C8CF565518B83BF02D3), base and the six DLC extracted (every
+block matched the dumps' hashes; the DLC was left out of the runs so far).
+Recompiled as is: 93,680 functions, 99.99% supported, game.dll (300 MB) in
+16 minutes. First boot: logos, the attract movie and the title at 30 fps.
+
+A new game runs through the update notices, difficulty, the opening movie,
+Sothis, the form and birthday choices, the keyboard applet (name entry),
+Jeralt and the three lords, the first save, and into the prologue battle.
+Four bugs, each fixed per game (quirks.rs):
+
+- Menus over black, with trails of every earlier menu: the 3D picture is
+  tone-mapped into the window texture through an sRGB view and the menus
+  drawn into it as RGBA8. Format aliases (one image for both) fix it.
+- Black scenes with only rim lights: its textures reach the GPU only by
+  buffer-to-texture copies (DUMP showed the albedo targets black and the
+  textures all zero in guest memory, PEEK agreed). Texture copies to memory
+  fix it.
+- The PC ran out of memory in the battle (75 MB a second): it adds 16 MB of
+  command memory once and records 2.5 MB of lists a frame into it, never
+  adding more (the out-of-memory callback never comes). Every list was kept.
+  New: nvn::set_command_memory_wraps; used-up command memory wraps to its
+  start and the lists recorded over go (the Rust heap stays at ~500 MB).
+- The GPU was lost (device lost, fault kind 4 = shader instruction pointer)
+  in about five of six runs when a unit fell in battle. Its compute shaders
+  and skinning fetch from buffer textures (NVN_TEXTURE_TARGET_BUFFER,
+  R32_UINT and RGBA32F) through texture handles; these were made as
+  block-linear 2D textures one row high, which scrambles every texel past
+  the first 64 bytes. New: vk::set_buffer_textures reads them as one linear
+  row (SWRC_BUFFER_TEXTURES / SWRC_NO_BUFFER_TEXTURES). Five runs out of
+  five then passed. SWRC_TEXEL_BUFFERS, tried first, had passed once by
+  luck.
+
+Byleth's arm looking "not attached" in the attack scene: the same before
+and after the buffer-texture fix. The coat is worn over the shoulders; its
+empty sleeve swings with the motion and its open end shows black (the
+inside of the outline hull), so the gauntleted arm seems to come out of
+nowhere. Not confirmed against the console.
+
+Sound: the dump of the opening (468 s) is continuous with sensible levels
+and no clipping. Memory: ~10.3 GB private, 6.4 GB working set. Mostly 30
+fps; 20-24 at times while the PC was busy with other work.
+
+Untested: winning the prologue (a script ended eight turns without
+reaching the enemy), the monastery, later chapters, the DLC, the Steam
+Deck, a long session. Animal Crossing and Shield boot-tested with the
+fe3h build.
+
+# Super Mario 3D World on the Steam Deck: the map's frame rate (19 December)
+
+The user saw 45-47 fps on the World 1 map in handheld mode on the Deck. The
+Deck's own log of that session: 60 fps in most stretches, 42-50 in about one
+in thirty (the map among them), with the GPU thread's submissions up from
+3 to 8-12 ms in those stretches. The PC (5600X, memory copied as on the
+Deck with SWRC_NO_HOST_IMPORT=1) runs the map at 135 fps unpaced; four cores
+change nothing, so it is the speed of single threads. The game's main
+thread is the busiest: 65% recompiled game code, 17% runtime, 18% waiting.
+
+- About 2,700 NVN calls a frame took the kernel lock: blend, channel mask
+  and depth-stencil state setters (~1,100), the sampler builder (60
+  samplers a frame, 14 calls each), sampler compares, memory pool getters.
+  Each locked call also checked for a guest handler under the lock first
+  and copied the function's name (an allocation). These only write the
+  title's own structs: they run without the lock now, in every title (state
+  procs through one implementation for both paths, nvn/state.rs `Acc`;
+  objects.rs fast_handler). Host functions without a guest handler skip
+  that check (hle::maybe_guest), and names are shared, not copied. About
+  300 locked calls a frame are left. SWRC_NO_FAST_HLE=1 turns all fast
+  calls off.
+- PC, map, paced at 60, CPU time per frame of the main thread (the PC was
+  shared with other jobs, so ranges): 5.8-6.8 ms before, 4.65-5.4 after;
+  the three busiest threads together 15.6-15.8 ms before, 12.0-13.2 after.
+- Not measured on the Deck yet (it was away); its build is ready to try.
+- SWRC_SAMPLER_GUEST=1: the sampling profiler on the main thread.
+
+Animal Crossing (NOO-6) and Shield boot-tested with pictures, both with an
+empty shader cache, and 3D World with an empty cache to World 1-1.
+
+# Kirby's online question, Metroid Dread on a Steam Deck (19 December)
+
+- Kirby, "Use" at "Would you like to connect online?": still not a hang
+  and not nifm. The game opens its agreement page (nn::web::
+  ShowOfflineHtmlPage, agreement.htdocs) and goes on only when the page
+  leaves for http://localhost/?ret=Yes; a failed call, another exit reason,
+  ret=No and ret=Cancel all ask the question again (the code after the call
+  at 0x869f884 writes "Cancel" for each of them; ret=No tried: asked
+  again). There is no network answer to give earlier. The page closed at
+  once and the question came straight back, so "Use" seemed to do nothing:
+  the five-second line at the bottom was easy to miss. Now a box over the
+  game says that the online features aren't available and to choose Do Not
+  Use; the page stays "open" (the game waits, as on the console) until the
+  player presses A or B (menu_ui::message; headless runs close the page at
+  once as before). Do Not Use then goes on as before. SWRC_MESSAGE_SECS=<n>
+  closes the box by itself (tests).
+- Dread, the wait before Who's playing? on a Steam Deck: on the PC the
+  window opens 0.8 s after start (game code loaded), so the runtime is not
+  it. Started from Steam, swrc-gui --launch first synced every game with
+  every linked machine: with the PC away or asleep that was 3 s trying to
+  connect plus 1.5 s looking on the network, every time (4.7 s measured
+  with a linked machine that isn't there). Now only the game being started
+  is synced, with 1.5 s to connect and 0.5 s to look (2.2 s); the rest sync
+  after the game as before. The log says how long it took ([start] lines:
+  saves, game code loaded, window opens).
+- Dread's opening, jerky on a Steam Deck: the real game's real-time
+  cutscenes run at 30 fps and play at 60 (Digital Foundry), and the
+  opening's movie pictures (VP9, 30 fps) are even on the PC: SWRC_FRAME_HASH
+  shows each picture for two frames. The window was the cause. Linux has no
+  refresh clock (vsync.rs is Windows only), so the window slept 16 ms, then
+  drew: more than a 60 fps frame, and the newest frame won. On the PC with
+  SWRC_NO_VSYNC=1 (the same path) frames reached the screen a median 34 ms
+  apart (about half of them dropped); now the window wakes when a frame
+  comes and shows each: median 16.7 ms. With a refresh clock (Windows)
+  nothing changes.
+- Tried and left out: picking movie pictures half a frame ahead. Dread's
+  movie thread copies a picture about every 8 ms, not once a frame, and
+  the cadence on the PC was even with and without it.
+
+# Paper Mario: The Origami King (0100A3900C3E2000)
+
+18-19 December. Base game 1.0.0 only, no update (main module build ID
+BDD6DC7DA7A69290B443DB41243319D6547C3D24). Recompiled as is: 75,653
+functions, 99.99% supported. Three fixes, each for this game only:
+
+- It stopped at startup on an SDK assertion: nninitStartup starts a
+  StandardAllocator with no address and 0xF_8000_0000 bytes, more than the
+  default 8 GB alias region. quirks::vamm_alias_size gives it 64 GB.
+- Every scene but the title's sky was black: its deferred lighting is a
+  compute pass that stores the lit scene into an image. Storage images
+  (vk::set_storage_images, on demand) fix it.
+- The 1,000-Fold Arms are aimed by tilting the controller. New:
+  input::stick_gyro; with it on, the right stick turns player 0's
+  controller (the six-axis lifos of every style get an integrated
+  orientation; SWRC_STICK_GYRO_SPEED sets turns per second at full tilt,
+  default 0.35). It integrates real time, not frames. R in the game puts
+  the arms back. No other game turns it on.
+
+Played from a new game: the drive through the forest, Toad Town, the
+castle, Origami Peach, the dungeon, freeing Olivia (arms aimed with the
+right stick, then pulled with ZL+ZR and the stick), the hammer, Bowser
+pulled out of the wall, the second magic circle, the secret stairs, the
+first save block (saving works), the spiral stairwell, King Olly on the
+ramparts and the first ring battle. The ring system works and looks
+right: rings are picked and turned with the left stick, the "Great
+Lineup!" bonus comes up, the boots jump down a line and the hammer hits
+a 2x2 block. The castle is lifted, the game saves, and Mario lands in
+Whispering Woods (stuck in a tree: mash A to free him; not a bug).
+
+Frame rate: 30 fps paced, as on the console; 93-97 fps unpaced in play
+(about 140 in quiet scenes). The grey noisy strip at the top seen in
+earlier uncapped pictures did not come back with this build, paced or
+unpaced (every capture checked had no grey rows). Draws without a vertex
+program are skipped for a few frames while a scene loads; nothing visible.
+
+Animal Crossing (daytime) and Shield boot-tested with this build: both
+reach play at 30 fps.
+
+Untested: past the start of Whispering Woods, the Steam Deck, a long
+session, a careful listen to the sound (a dump was recorded; the title
+music plays at sensible levels).
+
+# Preparing Smash faster: no more 192 MB header in every file (19 December)
+
+A player reported about three hours to prepare Smash; the PC's last full
+build took 3 h 35 min with 12 compilers. Every one of its 1,799 generated
+C files included swrc_funcs.h, which declares every recompiled function:
+192 MB, 4.17 million lines.
+
+- Measured with Homeport's own compiler (clang-cl 22.1.8, found through
+  the LLVM registry key): a file that only includes swrc_funcs.h takes
+  21 s and 3.0 GB at /O2 (24 s at /O1). A 1 MB generated file: 26.4 s and
+  3.1 GB before, 4.9 s and 142 MB now; 4 MB: 31.9 s to 11.2 s; 8 MB at
+  /O2: 53.5 s to 34.2 s (3.3 GB to 417 MB). -ftime-trace on the 8 MB file:
+  front end 23.9 of 49 s, 20.9 s of it reading declarations.
+- Now each file includes swrc_runtime.h and declares only the swrc_f_
+  names in its own text (emit::with_declarations). The object code is the
+  same (disassembly compared on three Smash files; game.map lists the
+  same 168,093 + 4,004,755 functions). swrc_funcs.h is still written, for
+  tools and the e2e test; SWRC_IMAGE_BASE/SIZE/ENTRY moved to
+  swrc_image.h, which the glue includes (rebuilt when it changes).
+- 60 files picked evenly by size (3% of the C), two compilers: 1,388 s
+  before, 593 s after; compiler time 2,769 s to 1,177 s.
+- Full Smash build, six compilers (C converted from the installed copy):
+  2 h 04 min (main 87 min, late 37 min). Before, with six it would be
+  about 4 h 50 by the sample's ratio. Memory stayed low enough to keep
+  14 GB free; before, each compiler needed 3 GB just for the header.
+- The late function table (4 million entries) still takes 130 s and
+  7.6 GB in one file: it needs every declaration either way, and runs
+  beside the big files. Not split.
+- Slow tail: 11 files still hit the 5-minute limit and finish at /O1, and
+  swrc_funcs_380.c (functions of 50,000 instructions) at /Od after 20
+  minutes, as in the installed build. All were done in the first 45
+  minutes (largest first), so the wasted ~70 compiler-minutes cost about
+  12 minutes at six compilers. Building those at /O1 from the start would
+  save that; left as it is.
+- Smash with the new build: a match on Kongo Falls (Mario against a CPU)
+  played to the results at 60 fps (dips to 48-52 only while menus load).
+  Link's Awakening 1.0.0 recompiled and built from scratch with the new
+  code (280 files, 13.7 min with six compilers; its header was 9 MB) and
+  runs its opening on the beach at 59-60 fps with an empty shader cache.
+## Paper Mario: The Origami King 1.0.1 (19 December)
+
+The 1.0.1 update (version number 65536, a 30 MB NSP) only replaces the main
+program and patches a little of the RomFS: the main module has a new build
+ID, E74395F066FD8CCB51EC17B39B3DA2C8CF520089 (same size as 1.0.0's); sdk,
+subsdk0 and rtld are byte for byte the same. Prepared the way Homeport does
+with an update (extract --update: the update's code in place of the base
+game's, its RomFS patch applied and every block checked) and recompiled:
+75,652 functions, 99.99% supported, built in about 12 minutes.
+
+Nothing had to change in the runtime. The game's quirks (64 GB alias
+region, storage images, right stick as gyro) are keyed by title ID and none
+of them patches or hooks a code address, so they apply to 1.0.1 as is (the
+quirks line is in the log).
+
+Played with 1.0.1: the title screen; the Whispering Woods save made on
+1.0.0 loads (Mario freed from the tree, walked the first clearings); the
+first save block's save loads, then the secret stairs, the spiral
+stairwell, the ramparts with Peach and King Olly, and the first ring
+battle: rings picked and turned, the "Great Lineup!" bonus, the boots
+taking out all four Goombas in one jump, then the second wave (Shy Guys).
+Lighting, colours and text look the same as on 1.0.0. 30.0 fps in play
+(paced, as on the console); one dip to about 16 fps for the few seconds
+the ramparts first load (its textures loading). No errors in the logs.
+
+support.rs now prepares both 1.0.0 and 1.0.1 (each with its own build ID);
+1.0.1 is the recommended setup. Untested with 1.0.1: the 1,000-Fold Arms
+(the right-stick gyro is not tied to the game's code) and the Steam Deck.
+
+## Prepare never takes all the memory (19 December, branch memcap)
+
+A player's 32 GB PC froze near the end of a Smash build (old build): nine
+clang processes on the largest files took all 32 GB and it had to be
+restarted. Even after fastbuild a few files are big: Smash's late function
+table needs 7.6 GB, its 60 MB function files about 3 GB at /O2.
+
+- compile.rs: before each compiler starts, the free physical memory is
+  read (GlobalMemoryStatusEx; MemAvailable on Linux). It starts only when
+  what is free covers a margin (10% of memory, at least 2 GB), what the
+  running compilers are still expected to take (their estimates less the
+  memory already gone since the first of them started), and this file's
+  estimate: 100 MB + 50 bytes per byte of C (fastbuild's measurements: 1 MB
+  of C 142 MB, 8 MB 417 MB, the 152 MB table 7.6 GB), at most half of the
+  machine's memory. One compiler always runs; waiting ones start in queue
+  order, so the largest still go first and a big file isn't passed by
+  small ones forever. Retries (/O1, /Od, the crash retries) pass the check
+  again. The log shows `waiting for memory: X GB free, N compilers running,
+  FILE needs about Y GB (keeping Z GB free)`, at most every 30 s.
+- Default compilers: one per thread, at most one per 2 GB of memory.
+- The helper that compiles for a linked machine (remote.rs) passes the
+  same check. SWRC_BUILD_MEM_MARGIN_MB changes the margin,
+  SWRC_BUILD_MEM_BUDGET_MB caps the estimates of the running compilers
+  (testing, or a machine to keep free), SWRC_BUILD_MEM_CHECK=0 turns the
+  check off.
+- Link's Awakening 1.0.0 recompiled and built from scratch with it while
+  two other builds ran (9 GB free at the start, 12 threads): 18 min, free
+  memory never under 4.6 GB, 7-12 compilers depending on what was free.
+  The new module runs 3,300 frames headless, the same draws per frame as
+  the installed module. With SWRC_BUILD_MEM_BUDGET_MB=1200 the 24 largest
+  files rebuilt one or two at a time (never more), 528 s.
+# Kirby and the Forgotten Land 1.1.0 (19 December)
+
+The 1.1.0 update (version number 65536, a 51 MB NSP) replaces only the main
+program: the main module has a new build ID,
+A6CE40DC3AEDB1BECACD2F1FF4515307C7F2E630 (1.0.0: D9BA7DB7...). sdk,
+subsdk0 and rtld are byte for byte the same. Prepared the way Homeport does
+with an update (extract --update: every block of the patched RomFS checked)
+and recompiled: 83,887 functions (1.0.0: 83,835), 6.82 million
+instructions, 99.98% supported, 135 C files.
+
+What 1.1.0 adds to the RomFS: 13 new message files (UpgradeDlc.msbt, one
+per language) and changes to 22 files (the title menu's layout, the
+scripts in basil/App, Scn and Seq, the word filters, three heap-size
+tables). The new text is a shop prompt: "Would you like to visit Nintendo
+eShop and upgrade ... to the Nintendo Switch 2 Edition + Star-Crossed
+World?" (button TopBtnUpgrade). Star-Crossed World itself is not in the
+update: it comes with the Switch 2 Edition, a separate purchase. No
+upgrade button showed on the title screen or in the pause menu here, so
+it couldn't be pressed; were it to open the shop (applet 0x14), that page
+would close at once like the other web pages (not seen). Nothing needed.
+
+Nothing had to change in the runtime. The Kirby quirks (one npad style,
+storage images, self-reads, missing vertex inputs reading 0, 0, 0, 1, the
+online-agreement box) are keyed by title ID, and none patches or hooks a
+code address, so they apply to 1.1.0 as is (the quirks lines are in the
+log). The online-agreement box matches the page's path
+(agreement.htdocs/), not an address.
+
+Played with 1.1.0 on the PC: an empty shader cache and a new game: "Would
+you like to connect online?", "Use" shows our box (windowed run; headless
+runs close the page at once), Do Not Use, the difficulty, the opening movie
+and the beach at Point of Arrival. A copy of a 1.0.0 save loads (file
+select, Continue) into Waddle Dee Town and saves there; the world map with
+green trees (the Dec 15 fix holds); Downtown Grassland, played a while
+(enemies, inhaling, the first cages). 30.0 fps throughout. The first build
+dipped to 26-29 fps in places: it was made while the PC was busy, and two
+large C files ran past the compile time limit, so one (swrc_funcs_42.c) was
+built without optimisation. Rebuilt with the PC quieter (both at /O2), the
+same places ran at 30.0. Not tested with 1.1.0: the Steam Deck, later
+stages.
+
+support.rs now prepares both 1.0.0 and 1.1.0 (each with its own build ID);
+1.1.0 is the recommended setup.

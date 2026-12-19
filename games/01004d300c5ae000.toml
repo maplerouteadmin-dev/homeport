@@ -5,7 +5,7 @@
 
 title_id = "01004D300C5AE000"
 name = "Kirby and the Forgotten Land"
-versions = ["1.0.0"]
+versions = ["1.0.0", "1.1.0"]  # 1.1.0: played on Windows, 19 December
 tested_version = "1.0.0"
 
 # Checkpoints: the scenes the game must reach and pass. status: pass /
@@ -15,8 +15,8 @@ name = "New game: the prompts, the opening movie and the beach"
 status = "pass"
 
 [[checkpoint]]
-# "Use" opens an online agreement, which can't be shown here: a message says
-# to choose Do Not Use, and the game asks again (quirks.rs).
+# "Use" opens an online agreement, which can't be shown here: a box says to
+# choose Do Not Use, and after A or B the game asks again (quirks.rs).
 name = "First start, no shaders cached: every button has its label, and Do Not Use goes on"
 status = "pass"
 

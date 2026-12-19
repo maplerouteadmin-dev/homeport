@@ -1,0 +1,49 @@
+# Groove Coaster: Wai Wai Party!!!!: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 18 December 2026:
+# boots, menus and whole songs at 60 fps with sound on the PC, with all 49
+# DLC packs; local party play for 4; Steam Deck untested; not in
+# SUPPORTED. The narrow play field between wallpaper panels is the game's
+# own layout (Config > Screen > Gameplay Aspect Ratio 1:1), not a bug.
+
+title_id = "0100EB500D92E000"
+name = "GROOVE COASTER WAI WAI PARTY!!!!"
+versions = ["1.0.21"]
+tested_version = "1.0.21"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "Boot to the title screen"
+status = "pass"
+
+[[checkpoint]]
+name = "The menus and song choice"
+status = "pass"
+
+[[checkpoint]]
+name = "A whole song at full speed, with sound"
+status = "pass"
+
+[[checkpoint]]
+name = "The tutorial on a new save, and the result screen"
+status = "pass"
+
+[[checkpoint]]
+name = "DLC songs (49 packs), Normal and Hard, party play for 4, online fails cleanly"
+status = "pass"
+
+[[checkpoint]]
+name = "Master difficulty (unlocked by a Hard clear: needs a person)"
+status = "open"
+
+[[checkpoint]]
+name = "Soak: one hour of songs"
+status = "pass"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"
+
+[[checkpoint]]
+name = "Soak: two hours unattended"
+status = "open"

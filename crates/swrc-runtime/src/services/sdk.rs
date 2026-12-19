@@ -295,6 +295,10 @@ pub struct User {
     pub name: String,
     /// The user's picture (a JPEG; empty: the plain default one).
     pub picture: std::sync::Arc<Vec<u8>>,
+    /// The profile's colour (0RGB) and character look (swrc-profiles
+    /// avatar.rs), for the Mii made from it (services::mii).
+    pub colour: u32,
+    pub look: u32,
 }
 
 /// The id of local user `n` (1-based): "swrc-local-user1", ...2 and so on
@@ -336,6 +340,8 @@ pub fn users() -> Vec<User> {
                 uid: USER_ID,
                 name: USER_NAME.to_string(),
                 picture: Default::default(),
+                colour: 0x3c78dc,
+                look: 0,
             }]
         })
 }
@@ -662,7 +668,7 @@ impl Service for NifmRequest {
     fn name(&self) -> &str {
         "nifm IRequest"
     }
-    fn call(&mut self, _ctx: &mut Ctx, req: &Request) -> Reply {
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
         match req.cmd {
             // GetRequestState: Accepted when online, else Free.
             0 => Reply::ok().u32(if online() { 3 } else { 1 }),
@@ -684,6 +690,9 @@ impl Service for NifmRequest {
                 }
                 Reply::ok()
             }
+            // GetAppletInfo(theme colour, buffer) -> (applet ID, mode,
+            // size): offline there is no applet to show (quirks).
+            21 if !online() && crate::quirks::nifm_has_no_applet(ctx.program_id) => Reply::err(NOT_CONNECTED),
             // Cancel and the requirement setters.
             _ => Reply::ok(),
         }

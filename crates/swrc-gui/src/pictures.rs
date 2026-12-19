@@ -13,6 +13,9 @@ pub struct Stage {
     /// Pixels, and pixels a point.
     size: (u32, u32),
     scale: f32,
+    /// What the last frame showed (with accesskit on): each labelled
+    /// widget's words, place, and whether it can be used.
+    pub nodes: Vec<(String, egui::Rect, bool)>,
 }
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -23,7 +26,32 @@ impl Stage {
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("a GPU");
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("a device");
         let renderer = egui_wgpu::Renderer::new(&device, FORMAT, Default::default());
-        Stage { device, queue, renderer, ctx: egui::Context::default(), time: 0.0, size, scale }
+        Stage { device, queue, renderer, ctx: egui::Context::default(), time: 0.0, size, scale, nodes: Vec::new() }
+    }
+
+    /// A different window size from the next frame on.
+    pub fn set_size(&mut self, size: (u32, u32)) {
+        self.size = size;
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Where the usable widget labelled `label` is (the one nearest `near`
+    /// when there are several), from the last frame.
+    pub fn find(&self, label: &str, near: Option<f32>) -> Option<egui::Rect> {
+        let mut found: Vec<egui::Rect> = self.nodes.iter().filter(|(l, _, on)| l == label && *on).map(|(_, r, _)| *r).collect();
+        if let Some(y) = near {
+            found.sort_by(|a, b| (a.center().y - y).abs().total_cmp(&(b.center().y - y).abs()));
+        }
+        found.first().copied()
+    }
+
+    /// A mouse click there, as the events of two frames.
+    pub fn click_events(at: egui::Pos2) -> [Vec<egui::Event>; 2] {
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        [vec![egui::Event::PointerMoved(at), button(true)], vec![button(false)]]
     }
 
     /// One frame: how long until the next one it asked for, and its pixels
@@ -42,6 +70,18 @@ impl Stage {
         };
         input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(self.scale);
         let out = self.ctx.run(input, |ctx| ui(ctx));
+        if let Some(tree) = &out.platform_output.accesskit_update {
+            self.nodes = tree
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| {
+                    let label = n.label().or(n.value())?.to_owned();
+                    let b = n.bounds()?;
+                    let r = egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
+                    Some((label, r, !n.is_disabled()))
+                })
+                .collect();
+        }
         let delay = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(std::time::Duration::MAX);
         for (id, d) in &out.textures_delta.set {
             self.renderer.update_texture(&self.device, &self.queue, *id, d);

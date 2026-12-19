@@ -66,6 +66,7 @@ pub fn set_current(cpu: *const crate::cpu::Cpu) {
 /// Records the CPU state the calling thread is about to run guest code on.
 pub fn enter(cpu: *const crate::cpu::Cpu) {
     CURRENT.with(|c| c.set(cpu as usize));
+    crate::sampler::register_guest();
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME};

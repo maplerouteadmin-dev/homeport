@@ -65,7 +65,12 @@ static TRIM_CONTROL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// read past a section's end are zeroed. They are the shader file's next
 /// record, which holds addresses once the file is loaded, so a shader's
 /// cache key differed from the one `swrc shaders` prepared. Not for every
-/// title: it changes the keys of caches in use.
+/// title: it changes the keys of caches in use. Breath of the Wild's
+/// sections are 0x7d1 bytes, and what follows held addresses that differed
+/// from run to run for the shaders it streams in: 35 to 70 of them were
+/// translated again in every run, each draw waiting for its shader (30 to
+/// 130 ms on a PC, a hitch while the camera turned). Translations cached
+/// under the old key are taken over (`Translator::adopt`).
 pub fn set_trim_control(on: bool) {
     TRIM_CONTROL.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -95,6 +100,9 @@ pub struct Program {
     pub code: Vec<u8>,
     /// Shared: every draw binds the same bytes (uploaded once per slot).
     pub c1: Arc<[u8]>,
+    /// The whole control section, when trimming (`set_trim_control`)
+    /// zeroed some of it: for the key translations were cached under before.
+    pub untrimmed: Option<Arc<[u8]>>,
 }
 
 impl Program {
@@ -136,7 +144,9 @@ impl Program {
         // The section's own size, when it says less than we read (see
         // `set_trim_control`): what follows belongs to something else.
         let own = rd(0x20);
-        if TRIM_CONTROL.load(std::sync::atomic::Ordering::Relaxed) && (0x760..CONTROL_SIZE).contains(&own) {
+        let mut untrimmed = None;
+        if TRIM_CONTROL.load(std::sync::atomic::Ordering::Relaxed) && (0x760..CONTROL_SIZE).contains(&own) && control[own..].iter().any(|b| *b != 0) {
+            untrimmed = Some(Arc::from(control.as_slice()));
             control[own..].fill(0);
         }
         Ok(Program {
@@ -144,6 +154,7 @@ impl Program {
             control,
             code: code[start..length].to_vec(),
             c1: code[c1_off..length].into(),
+            untrimmed,
         })
     }
 
@@ -271,6 +282,15 @@ impl Program {
 
     /// Cache key: everything translation depends on.
     pub fn key(&self) -> String {
+        self.key_with(&self.control)
+    }
+
+    /// The key before the control section was trimmed, if it was.
+    pub fn untrimmed_key(&self) -> Option<String> {
+        self.untrimmed.as_deref().map(|c| self.key_with(c))
+    }
+
+    fn key_with(&self, control: &[u8]) -> String {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.stage.hash(&mut h);
         // Compute translations cached before their shared memory was sized
@@ -294,7 +314,7 @@ impl Program {
         if self.tfb_layout().is_some() {
             "transform feedback".hash(&mut h);
         }
-        self.control.hash(&mut h);
+        control.hash(&mut h);
         self.code.hash(&mut h);
         self.c1.hash(&mut h);
         let a = h.finish();
@@ -607,12 +627,37 @@ impl Translator {
 
     /// The cache key of `p` translated with `extra` job fields.
     pub fn variant_key(p: &Program, extra: &serde_json::Map<String, serde_json::Value>) -> String {
+        Self::variant_of(p.key(), extra)
+    }
+
+    fn variant_of(key: String, extra: &serde_json::Map<String, serde_json::Value>) -> String {
         if extra.is_empty() {
-            return p.key();
+            return key;
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         serde_json::Value::Object(extra.clone()).to_string().hash(&mut h);
-        format!("{}_v{:08x}", p.key(), h.finish() as u32)
+        format!("{key}_v{:08x}", h.finish() as u32)
+    }
+
+    /// A translation cached under `old` (the key before trimming), taken
+    /// over as `key`: its files renamed, so that later runs find it under
+    /// the new key and leave the old one's pipelines out of the warm-up.
+    fn adopt(&mut self, old: &str, key: &str) -> Option<Arc<Translated>> {
+        let (spv, res) = (self.dir.join(format!("{old}.spv")), self.dir.join(format!("{old}.res.json")));
+        let preloaded = PRELOADED.lock().unwrap().as_ref().and_then(|m| m.get(old).cloned());
+        let t = match preloaded {
+            Some(t) => t,
+            None => Arc::new(load(&spv, &res).ok()?),
+        };
+        for (from, ext) in [(&spv, "spv"), (&res, "res.json")] {
+            let to = self.dir.join(format!("{key}.{ext}"));
+            if std::fs::rename(from, &to).is_err() {
+                let _ = std::fs::copy(from, &to);
+            }
+        }
+        PRELOADED.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.to_string(), t.clone());
+        self.cache.insert(key.to_string(), t.clone());
+        Some(t)
     }
 
     /// Translates `p` with extra job fields (vertex attribute types "attr",
@@ -636,6 +681,12 @@ impl Translator {
             return Ok(t);
         }
         let (spv, res) = (self.dir.join(format!("{key}.spv")), self.dir.join(format!("{key}.res.json")));
+        if !(spv.is_file() && res.is_file())
+            && let Some(old) = p.untrimmed_key().map(|k| Self::variant_of(k, extra))
+            && let Some(t) = self.adopt(&old, &key)
+        {
+            return Ok(t);
+        }
         if !(spv.is_file() && res.is_file()) {
             if let Some(e) = FAILED.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()) {
                 return Err(e);

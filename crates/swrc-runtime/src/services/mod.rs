@@ -292,6 +292,7 @@ impl Registry {
         }
     }
     pub fn with_defaults(cfg: &HostConfig) -> Self {
+        applet::set_display_version(cfg.romfs.as_deref());
         let dlc = dlc_files(cfg.romfs.as_deref());
         let net = crate::net::Net::new(
             crate::net::NetSettings::from_env(),

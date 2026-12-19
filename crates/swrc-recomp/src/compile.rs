@@ -153,6 +153,7 @@ pub fn build_with_flags(
                 let src = std::fs::metadata(dir.join(s)).and_then(|m| m.modified()).ok();
                 let obj = std::fs::metadata(dir.join(s).with_extension("obj")).and_then(|m| m.modified()).ok();
                 !same_opt || obj.is_none() || matches!((src, obj), (Some(a), Some(b)) if b < a) || matches!((runtime_h, obj), (Some(h), Some(b)) if b < h)
+                    || matches!((image_h(dir, s), obj), (Some(h), Some(b)) if b < h)
             })
             .cloned()
             .collect();
@@ -224,6 +225,7 @@ pub fn build_with_flags(
                 let src = std::fs::metadata(dir.join(s)).and_then(|m| m.modified()).ok();
                 let obj = std::fs::metadata(dir.join(s).with_extension("o")).and_then(|m| m.modified()).ok();
                 !same || obj.is_none() || matches!((src, obj), (Some(a), Some(b)) if b < a) || matches!((runtime_h, obj), (Some(h), Some(b)) if b < h)
+                    || matches!((image_h(dir, s), obj), (Some(h), Some(b)) if b < h)
             })
             .cloned()
             .collect();
@@ -254,6 +256,14 @@ pub fn build_with_flags(
         }
         Ok(())
     }
+}
+
+/// For the glue: when swrc_image.h (where the image sits) last changed.
+fn image_h(dir: &Path, src: &str) -> Option<std::time::SystemTime> {
+    if src != "swrc_glue.c" {
+        return None;
+    }
+    std::fs::metadata(dir.join("swrc_image.h")).and_then(|m| m.modified()).ok()
 }
 
 /// Writes the object file names of `sources` to `swrc_link.rsp` in `dir`
@@ -692,10 +702,13 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
     let files_done = AtomicUsize::new(0);
     let errors = Mutex::new(String::new());
     let retry_alone: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+    // The files built with less optimisation than asked for (see LIGHT_LIST).
+    let lighter_files: Mutex<Vec<LightFile>> = Mutex::new(Vec::new());
     let mut threads = std::env::var("SWRC_BUILD_JOBS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+        .unwrap_or_else(|| default_jobs(std::thread::available_parallelism().map_or(4, |n| n.get()), mem_gate().total));
+    let gate = mem_gate();
     // A linked PC that compiles for this machine (Homeport's "Prepare on my
     // PC"): one connection per file it compiles at once. Only for gcc-style
     // compilers (a Linux build); a helper that doesn't answer is skipped.
@@ -734,7 +747,8 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
     std::thread::scope(|sc| {
         let workers: Vec<Option<crate::remote::Conn>> = remotes.into_iter().map(Some).chain((0..threads.max(1)).map(|_| None)).collect();
         for mut remote in workers {
-            let (queue, done, files_done, errors, retry_alone, light, tool_args) = (&queue, &done, &files_done, &errors, &retry_alone, &light, &tool_args);
+            let (queue, done, files_done, errors, retry_alone, light, tool_args, lighter_files) =
+                (&queue, &done, &files_done, &errors, &retry_alone, &light, &tool_args, &lighter_files);
             sc.spawn(move || {
                 loop {
                     let job = {
@@ -744,7 +758,7 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
                     let Some((src, size)) = job else { break };
                     let (src, size) = (&src, &size);
                     let mut preprocessed: Option<(Vec<String>, Vec<u8>)> = None;
-                    let mut run = |flags: &[&str], limit: Option<std::time::Duration>| {
+                    let mut run = |flags: &[&str], limit: Option<Limit>| {
                         if let Some(c) = remote.as_mut() {
                             match remote_compile(c, tool, dir, src, flags, tool_args, limit, &mut preprocessed) {
                                 Ok(r) => return Ok(r),
@@ -754,6 +768,8 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
                                 }
                             }
                         }
+                        // Not before there is memory for it (see MemGate).
+                        let _room = gate.acquire(src, gate.estimate(*size));
                         let mut c = quiet(tool.to_command());
                         c.current_dir(dir).args(flags).arg(src);
                         run_limited(c, limit)
@@ -761,26 +777,37 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
                     // A file still compiling after the limit is built again
                     // with lighter optimisation: a few of Animal Crossing's
                     // (dozens of 10,000-line functions) took over 25 minutes
-                    // at /O2 and 80 seconds at /O1.
-                    let mut result = run(flags, light.as_ref().map(|_| slow));
+                    // at /O2 and 80 seconds at /O1. The limit is the
+                    // compiler's own CPU time (see over_limit): on a busy PC
+                    // every file takes longer on the clock, and Kirby 1.1.0
+                    // built so had a normal file go lighter and the game dip
+                    // below 30 fps.
+                    let mut result = run(flags, light.as_ref().map(|_| Limit::cpu(slow)));
+                    let mut level = None;
                     if matches!(result, Ok(None))
                         && let Some(light) = &light
                     {
                         eprintln!(
-                            "{src}: still compiling after {} min: building it with lighter optimisation instead",
-                            slow.as_secs() / 60
+                            "{src}: past {} of compiler time (or {} on the clock): built with lighter optimisation: game may run slower; rebuild when the PC is quiet",
+                            minutes(slow),
+                            minutes(slow * WALL_BACKSTOP)
                         );
                         let lighter: Vec<&str> = light.iter().map(String::as_str).collect();
                         // Still going after three times as long (Animal
                         // Crossing 3.0.3's two largest files, 200-290 MB of C,
                         // ran for over an hour at /O1): no optimisation, which
                         // finishes in minutes. Only those functions run slower.
-                        result = run(&lighter, Some(slow * 3));
+                        result = run(&lighter, Some(Limit::cpu(slow * 3)));
+                        level = Some(LightLevel::Light);
                         if matches!(result, Ok(None)) {
-                            eprintln!("{src}: still compiling after {} min: building it without optimisation", slow.as_secs() * 4 / 60);
+                            eprintln!(
+                                "{src}: still compiling after {} more of compiler time: built without optimisation: game may run slower there",
+                                minutes(slow * 3)
+                            );
                             let none = if flags.contains(&"/c") { "/Od" } else { "-O0" };
                             let flags: Vec<&str> = flags.iter().copied().chain([none]).collect();
                             result = run(&flags, None);
+                            level = Some(LightLevel::None);
                         }
                     }
                     // The compiler itself crashed (clang 18's instruction
@@ -804,6 +831,9 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
                         eprintln!("{src}: the compiler crashed: building it again with {}", more.join(" "));
                         let again: Vec<&str> = flags.iter().chain(more.iter()).copied().collect();
                         result = run(&again, None);
+                        if n == 1 {
+                            level = Some(LightLevel::None);
+                        }
                     }
                     // Out of memory again: once more on its own, when the
                     // other compilers have finished (the largest files go
@@ -816,7 +846,11 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
                         continue;
                     }
                     match result {
-                        Ok(Some((true, _))) => {}
+                        Ok(Some((true, _))) => {
+                            if let Some(level) = level {
+                                lighter_files.lock().unwrap().push(LightFile { src: src.clone(), level });
+                            }
+                        }
                         Ok(Some((false, out))) => errors.lock().unwrap().push_str(&out),
                         Ok(None) => errors.lock().unwrap().push_str(&format!(
                             "{src}: timed out
@@ -845,6 +879,7 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
         }
     });
     let mut e = errors.into_inner().unwrap();
+    let mut lighter_files = lighter_files.into_inner().unwrap();
     // The files that ran out of memory, one at a time with nothing else
     // compiling, lighter optimisation first and none if that fails too.
     for (src, _) in retry_alone.into_inner().unwrap() {
@@ -855,16 +890,18 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
             .map(|f| f.to_string())
             .chain([if flags.contains(&"/c") { "/Od" } else { "-O0" }.to_string()])
             .collect();
-        for f in [lighter, none] {
+        let mut level = LightLevel::Light;
+        for (n, f) in [lighter, none].into_iter().enumerate() {
             let mut c = quiet(tool.to_command());
             c.current_dir(dir).args(&f).arg(&src);
             result = run_limited(c, None);
+            level = if n == 0 && light.is_some() { LightLevel::Light } else { LightLevel::None };
             if matches!(result, Ok(Some((true, _)))) {
                 break;
             }
         }
         match result {
-            Ok(Some((true, _))) => {}
+            Ok(Some((true, _))) => lighter_files.push(LightFile { src: src.clone(), level }),
             Ok(Some((false, out))) => e.push_str(&format!(
                 "{src}: {out}
 "
@@ -879,7 +916,87 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
             )),
         }
     }
+    // Recorded beside the objects, so the list outlives this build: the
+    // files compiled now replace their old lines.
+    lighter_files.sort_by(|a, b| a.src.cmp(&b.src));
+    let compiled: std::collections::HashSet<&str> = jobs.iter().map(|j| j.0.as_str()).collect();
+    let kept: Vec<LightFile> = read_light_list(dir).into_iter().filter(|f| !compiled.contains(f.src.as_str())).collect();
+    let all: Vec<&LightFile> = kept.iter().chain(&lighter_files).collect();
+    let list = dir.join(LIGHT_LIST);
+    if all.is_empty() {
+        let _ = std::fs::remove_file(&list);
+    } else {
+        let _ = std::fs::write(&list, all.iter().map(|f| format!("{}\t{}\n", f.src, f.level.name())).collect::<String>());
+    }
+    // Each file said so above; the summary is the caller's (swrc build).
     if e.is_empty() { Ok(()) } else { Err(compiler_output_error(e)) }
+}
+
+/// The list of the files built with less optimisation than asked for, in
+/// the folder of the C files: `<file>\t<O1|O0>` a line. A busy or squeezed
+/// PC (or a file too big to optimise) puts them there; rebuilding them
+/// when the PC is quiet (delete their object files) brings them back.
+pub const LIGHT_LIST: &str = "swrc_light_files.txt";
+
+/// How much optimisation a file got in the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LightLevel {
+    /// /O1 (-O1), the runtime's helpers not forced inline.
+    Light,
+    /// None (/Od, -O0).
+    None,
+}
+
+impl LightLevel {
+    fn name(self) -> &'static str {
+        match self {
+            LightLevel::Light => "O1",
+            LightLevel::None => "O0",
+        }
+    }
+}
+
+/// A file built with less optimisation than asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LightFile {
+    pub src: String,
+    pub level: LightLevel,
+}
+
+/// The files of the last builds in `dir` that got less optimisation (see
+/// LIGHT_LIST); empty when none did.
+pub fn read_light_list(dir: &Path) -> Vec<LightFile> {
+    std::fs::read_to_string(dir.join(LIGHT_LIST)).map(|t| parse_light_list(&t)).unwrap_or_default()
+}
+
+fn parse_light_list(text: &str) -> Vec<LightFile> {
+    text.lines()
+        .filter_map(|l| {
+            let (src, level) = l.trim_end().split_once('\t')?;
+            let level = match level {
+                "O1" => LightLevel::Light,
+                "O0" => LightLevel::None,
+                _ => return None,
+            };
+            Some(LightFile { src: src.to_string(), level })
+        })
+        .collect()
+}
+
+/// One line for a build's summary: which files got less optimisation.
+pub fn light_summary(files: &[LightFile]) -> String {
+    let names: Vec<String> = files.iter().map(|f| format!("{} ({})", f.src, f.level.name())).collect();
+    format!(
+        "{} file{} built with lighter optimisation: game may run slower; rebuild when the PC is quiet: {}",
+        files.len(),
+        if files.len() == 1 { "" } else { "s" },
+        names.join(", ")
+    )
+}
+
+/// "5 min", "90 s".
+fn minutes(d: std::time::Duration) -> String {
+    if d.as_secs() >= 60 && d.as_secs().is_multiple_of(60) { format!("{} min", d.as_secs() / 60) } else { format!("{} s", d.as_secs()) }
 }
 
 /// Compiles `src` on the helper behind `c`: preprocessed here (kept in `pre`
@@ -894,7 +1011,7 @@ fn remote_compile(
     src: &str,
     flags: &[&str],
     tool_args: &[String],
-    limit: Option<std::time::Duration>,
+    limit: Option<Limit>,
     pre: &mut Option<(Vec<String>, Vec<u8>)>,
 ) -> std::io::Result<Option<(bool, String)>> {
     if pre.as_ref().is_none_or(|(with, _)| with.iter().ne(flags.iter())) {
@@ -1001,7 +1118,7 @@ fn compiler_output_error(text: String) -> Error {
 
 /// Runs `cmd`, collecting its output; None when it was still running after
 /// `limit` (it is stopped). Some((succeeded, stdout + stderr)) otherwise.
-pub(crate) fn run_limited(mut cmd: Command, limit: Option<std::time::Duration>) -> std::io::Result<Option<(bool, String)>> {
+pub(crate) fn run_limited(mut cmd: Command, limit: Option<Limit>) -> std::io::Result<Option<(bool, String)>> {
     use std::io::Read;
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     // Its own process group, so stopping it reaches everything it started:
@@ -1017,7 +1134,7 @@ pub(crate) fn run_limited(mut cmd: Command, limit: Option<std::time::Duration>) 
     // For the Deck's container launcher: the same limit inside the box (a
     // few seconds later, so the stop here comes first).
     if let Some(l) = limit {
-        cmd.env("SWRC_CC_LIMIT", (l.as_secs() + 10).to_string());
+        cmd.env("SWRC_CC_LIMIT", (l.wall.as_secs() + 10).to_string());
     }
     let mut child = cmd.spawn()?;
     // Drain both pipes while it runs, so a chatty compiler can't block.
@@ -1039,14 +1156,37 @@ pub(crate) fn run_limited(mut cmd: Command, limit: Option<std::time::Duration>) 
             s
         }),
     ];
+    // For the log: the file (the last argument).
+    let name = cmd.get_args().last().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
     let started = std::time::Instant::now();
+    let mut cpu = None;
+    let mut polls = 0u32;
+    let mut said_busy = false;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        if limit.is_some_and(|l| started.elapsed() > l) {
-            stop_tree(&mut child);
-            break None;
+        if let Some(l) = limit {
+            // The compiler's own time, about once a second.
+            if polls.is_multiple_of(5) {
+                cpu = cpu_time(&child);
+            }
+            polls += 1;
+            let wall = started.elapsed();
+            if over_limit(l, wall, cpu) {
+                let used = cpu.map_or("unknown".to_string(), |c| format!("{:.0} s", c.as_secs_f64()));
+                eprintln!("{name}: stopped after {used} of compiler time, {:.0} s on the clock", wall.as_secs_f64());
+                stop_tree(&mut child);
+                break None;
+            }
+            if !said_busy && wall >= l.cpu && l.wall > l.cpu {
+                said_busy = true;
+                let used = cpu.map_or(0.0, |c| c.as_secs_f64());
+                eprintln!(
+                    "{name}: {:.0} s on the clock but {used:.0} s of compiler time: the PC is busy, it keeps its optimisation",
+                    wall.as_secs_f64()
+                );
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     };
@@ -1066,6 +1206,112 @@ pub(crate) fn run_limited(mut cmd: Command, limit: Option<std::time::Duration>) 
         text = format!("the compiler stopped without a message ({s}): probably out of memory");
     }
     Ok(status.map(|s| (s.success(), text)))
+}
+
+/// How long a compile may run before it is stopped (see over_limit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limit {
+    /// The compiler's own CPU time.
+    pub cpu: std::time::Duration,
+    /// Time on the clock, whatever the compiler got of the machine: only
+    /// for a compile that is stuck.
+    pub wall: std::time::Duration,
+}
+
+/// How many times the CPU limit a compile may take on the clock: a busy
+/// PC (a game running, other builds, compilers waiting for memory) slows
+/// every file down, and that alone must not make one lighter.
+const WALL_BACKSTOP: u32 = 4;
+
+impl Limit {
+    /// `cpu` of the compiler's own time, four times that on the clock.
+    pub fn cpu(cpu: std::time::Duration) -> Limit {
+        Limit { cpu, wall: cpu * WALL_BACKSTOP }
+    }
+
+    /// The clock only (what a build from before CPU limits asks a helper for).
+    pub fn wall(wall: std::time::Duration) -> Limit {
+        Limit { cpu: wall, wall }
+    }
+}
+
+/// Whether a compile that has run `wall` on the clock, `cpu` of it its own
+/// time (None: not measurable here), is past `limit`. Busy-machine slowness
+/// doesn't count: the CPU time decides, the clock only past the backstop.
+/// A compiler whose time can't be seen (none measured, or hardly any: on a
+/// Steam Deck it runs in the build container, no child of this process)
+/// goes by the clock as before.
+fn over_limit(limit: Limit, wall: std::time::Duration, cpu: Option<std::time::Duration>) -> bool {
+    if wall >= limit.wall {
+        return true;
+    }
+    match cpu {
+        Some(c) if c >= limit.cpu => true,
+        // Under 5% of one core all along: not the compiler's real time.
+        Some(c) if c * 20 < wall => wall >= limit.cpu,
+        Some(_) => false,
+        None => wall >= limit.cpu,
+    }
+}
+
+/// The CPU time (user and kernel) a running compiler has used so far.
+#[cfg(windows)]
+fn cpu_time(child: &std::process::Child) -> Option<std::time::Duration> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+    // SAFETY: the handle is the child's, open while `child` lives.
+    if unsafe { GetProcessTimes(child.as_raw_handle() as _, &mut c, &mut e, &mut k, &mut u) } == 0 {
+        return None;
+    }
+    let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    Some(std::time::Duration::from_nanos((t(k) + t(u)) * 100))
+}
+
+/// Linux: every process of the compiler's process group (its own, see
+/// run_limited: gcc runs cc1 as a child), with their finished children.
+#[cfg(target_os = "linux")]
+fn cpu_time(child: &std::process::Child) -> Option<std::time::Duration> {
+    let group = child.id() as u64;
+    // SAFETY: sysconf has no preconditions.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let hz = if hz > 0 { hz as u64 } else { 100 };
+    let mut ticks = 0u64;
+    let mut seen = false;
+    for e in std::fs::read_dir("/proc").ok()?.flatten() {
+        let name = e.file_name();
+        if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else { continue };
+        if let Some((pgrp, t)) = parse_proc_stat(&stat)
+            && pgrp == group
+        {
+            ticks += t;
+            seen = true;
+        }
+    }
+    seen.then(|| std::time::Duration::from_millis(ticks * 1000 / hz))
+}
+
+/// From /proc/<pid>/stat: the process group and the clock ticks of CPU
+/// time (utime + stime + cutime + cstime).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_stat(stat: &str) -> Option<(u64, u64)> {
+    // The command name, in parentheses, may hold spaces: fields after it.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    // f[0] is field 3 (state): pgrp is field 5, utime..cstime 14..17.
+    let pgrp = f.get(2)?.parse().ok()?;
+    let t: u64 = f.get(11..15)?.iter().map(|v| v.parse::<i64>().unwrap_or(0).max(0) as u64).sum();
+    Some((pgrp, t))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn cpu_time(_child: &std::process::Child) -> Option<std::time::Duration> {
+    None
 }
 
 /// Stops a compiler run by run_limited and what it started: its process
@@ -1237,9 +1483,291 @@ fn stop_children_with_us() {
     });
 }
 
+// ---------------------------------------------------------------------------
+// Memory-aware scheduling. A player's PC (32 GB) froze near the end of a
+// Smash build: nine compilers on the largest files took all of its memory.
+// Before each compiler starts, the free physical memory is checked; a new
+// one starts only when what is free covers a safety margin, what the
+// running compilers are still expected to take, and this file's estimate.
+// One compiler always runs, so a build never stalls.
+
+const MB: u64 = 1 << 20;
+const GB: u64 = 1 << 30;
+
+/// Physical memory of this machine: (total, available) in bytes; None
+/// where it can't be read (then only SWRC_BUILD_MEM_BUDGET_MB applies).
+pub(crate) fn memory_status() -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+            return Some((m.ullTotalPhys, m.ullAvailPhys));
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// MemTotal and MemAvailable from /proc/meminfo's text, in bytes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+            .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
+            .map(|kb| kb * 1024)
+    };
+    Some((field("MemTotal")?, field("MemAvailable")?))
+}
+
+/// About how much memory the compiler takes for a C file of `size` bytes:
+/// clang-cl 22 at /O2 since every file declares only what it uses
+/// (fastbuild): 1 MB of C took 142 MB, 8 MB 417 MB, Smash's 152 MB late
+/// function table 7.6 GB, its 60 MB function files around 3 GB. That is
+/// about 50 bytes per byte of C over a base of 100 MB. Capped at half of
+/// the machine's memory (`total`), so a giant file (Animal Crossing 3.0.3
+/// has a 370 MB one) runs beside a few small ones rather than alone.
+fn compile_estimate(size: u64, total: Option<u64>) -> u64 {
+    let est = 100 * MB + size.saturating_mul(50);
+    match total {
+        Some(t) => est.min(t / 2),
+        None => est,
+    }
+}
+
+/// Free memory kept for the rest of the machine: 10% of it, at least 2 GB
+/// (SWRC_BUILD_MEM_MARGIN_MB to change it).
+fn memory_margin(total: Option<u64>) -> u64 {
+    if let Some(mb) = std::env::var("SWRC_BUILD_MEM_MARGIN_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return mb * MB;
+    }
+    (2 * GB).max(total.unwrap_or(0) / 10)
+}
+
+/// How many compilers by default: one per thread, but no more than one
+/// per 2 GB of memory (a 8 GB machine with 16 threads runs four).
+fn default_jobs(threads: usize, total: Option<u64>) -> usize {
+    match total {
+        Some(t) => threads.min((t / (2 * GB)) as usize).max(1),
+        None => threads.max(1),
+    }
+}
+
+/// Whether a compiler expected to take `est` bytes may start now.
+/// `running` compilers already run with `reserved` bytes of estimates
+/// between them; `avail` is the free memory now and `baseline` what was
+/// free when the first of them started, so `baseline - avail` is about
+/// what they already take (and no longer counted twice). `budget` is a
+/// fixed cap on the estimates (SWRC_BUILD_MEM_BUDGET_MB).
+fn may_start(running: usize, reserved: u64, est: u64, avail: Option<u64>, baseline: Option<u64>, margin: u64, budget: Option<u64>) -> bool {
+    if running == 0 {
+        return true;
+    }
+    if let Some(b) = budget
+        && reserved.saturating_add(est) > b
+    {
+        return false;
+    }
+    if let Some(a) = avail {
+        let taken = baseline.map_or(0, |b| b.saturating_sub(a));
+        let still_coming = reserved.saturating_sub(taken);
+        return a >= margin.saturating_add(still_coming).saturating_add(est);
+    }
+    true
+}
+
+struct GateState {
+    running: usize,
+    reserved: u64,
+    baseline: Option<u64>,
+    /// Tickets of the compilers waiting, served in order (largest first,
+    /// as the queue hands them out): a big file isn't passed forever by
+    /// small ones that fit.
+    waiting: std::collections::BTreeSet<u64>,
+    next_ticket: u64,
+    last_log: Option<std::time::Instant>,
+}
+
+/// The memory check every compiler of this process passes before it starts
+/// (the builds here and the files compiled for a linked machine).
+pub(crate) struct MemGate {
+    state: Mutex<GateState>,
+    wake: std::sync::Condvar,
+    total: Option<u64>,
+    margin: u64,
+    budget: Option<u64>,
+    check: bool,
+}
+
+pub(crate) struct MemTicket<'a> {
+    gate: &'a MemGate,
+    est: u64,
+}
+
+impl Drop for MemTicket<'_> {
+    fn drop(&mut self) {
+        let mut s = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.running -= 1;
+        s.reserved = s.reserved.saturating_sub(self.est);
+        drop(s);
+        self.gate.wake.notify_all();
+    }
+}
+
+pub(crate) fn mem_gate() -> &'static MemGate {
+    static GATE: OnceLock<MemGate> = OnceLock::new();
+    GATE.get_or_init(|| {
+        // SWRC_BUILD_MEM_CHECK=0: no look at the free memory.
+        let check = std::env::var("SWRC_BUILD_MEM_CHECK").map_or(true, |v| v != "0");
+        let total = memory_status().map(|m| m.0);
+        MemGate {
+            state: Mutex::new(GateState {
+                running: 0,
+                reserved: 0,
+                baseline: None,
+                waiting: Default::default(),
+                next_ticket: 0,
+                last_log: None,
+            }),
+            wake: std::sync::Condvar::new(),
+            total,
+            margin: memory_margin(total),
+            budget: std::env::var("SWRC_BUILD_MEM_BUDGET_MB").ok().and_then(|v| v.parse::<u64>().ok()).map(|mb| mb * MB),
+            check,
+        }
+    })
+}
+
+impl MemGate {
+    pub(crate) fn estimate(&self, size: u64) -> u64 {
+        compile_estimate(size, self.total)
+    }
+
+    /// Waits until a compiler for `name` (expected to take `est` bytes) may
+    /// start; it counts as running until the ticket is dropped.
+    pub(crate) fn acquire(&self, name: &str, est: u64) -> MemTicket<'_> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = s.next_ticket;
+        s.next_ticket += 1;
+        s.waiting.insert(ticket);
+        loop {
+            let avail = if self.check { memory_status().map(|m| m.1) } else { None };
+            if s.running == 0 {
+                s.baseline = avail;
+            }
+            let first = s.waiting.first() == Some(&ticket);
+            if first && may_start(s.running, s.reserved, est, avail, s.baseline, self.margin, self.budget) {
+                s.waiting.remove(&ticket);
+                s.running += 1;
+                s.reserved += est;
+                drop(s);
+                // The next in line may fit too.
+                self.wake.notify_all();
+                return MemTicket { gate: self, est };
+            }
+            if first && s.last_log.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30)) {
+                s.last_log = Some(std::time::Instant::now());
+                let gb = |b: u64| b as f64 / GB as f64;
+                let free = avail.map_or("unknown".to_string(), |a| format!("{:.1} GB", gb(a)));
+                eprintln!(
+                    "waiting for memory: {free} free, {} compilers running, {name} needs about {:.1} GB (keeping {:.1} GB free)",
+                    s.running,
+                    gb(est),
+                    gb(self.margin)
+                );
+            }
+            s = self.wake.wait_timeout(s, std::time::Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod slow_tests {
-    use super::{CompilerBoxChoice, cap_error_text, compiler_box_choice, light_flags};
+    use super::*;
+
+    #[test]
+    fn slow_files_go_by_compiler_time() {
+        use std::time::Duration;
+        let m = |n: u64| Duration::from_secs(n * 60);
+        let l = Limit::cpu(m(5));
+        assert_eq!(l.wall, m(20));
+        // A busy PC: 12 minutes on the clock, 4 of them the compiler's own.
+        assert!(!over_limit(l, m(12), Some(m(4))));
+        // A file that really needs more than 5 minutes (Smash's largest).
+        assert!(over_limit(l, m(6), Some(m(5))));
+        assert!(over_limit(l, m(5), Some(m(5) + Duration::from_secs(1))));
+        // Stuck, or squeezed to a trickle: the clock's backstop still ends it.
+        assert!(over_limit(l, m(20), Some(m(3))));
+        assert!(!over_limit(l, m(19), Some(m(3))));
+        // Its time unseen (another OS; the Deck's build container): the clock.
+        assert!(!over_limit(l, m(4), None));
+        assert!(over_limit(l, m(5), None));
+        assert!(over_limit(l, m(6), Some(Duration::from_secs(2))));
+        assert!(!over_limit(l, m(4), Some(Duration::from_secs(2))));
+        // An older build's request to a helper: the clock only, as before.
+        let w = Limit::wall(m(5));
+        assert!(over_limit(w, m(5), Some(m(1))));
+        assert!(!over_limit(w, m(4), Some(m(1))));
+    }
+
+    #[test]
+    fn proc_stat_is_read() {
+        let stat = "4242 (clang (cc1) x) R 4200 4242 4200 0 -1 4194304 100 0 0 0 1500 250 40 10 20 0 1 0 1 1 1";
+        assert_eq!(parse_proc_stat(stat), Some((4242, 1500 + 250 + 40 + 10)));
+        assert_eq!(parse_proc_stat("garbage"), None);
+    }
+
+    /// A running compiler's own time is seen (Windows and Linux).
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn compiler_time_is_measured() {
+        let mut c = if cfg!(windows) {
+            let mut c = Command::new("powershell");
+            c.args(["-NoProfile", "-Command", "$e=(Get-Date).AddSeconds(2); while((Get-Date) -lt $e){}"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "i=0; while [ $i -lt 2000000 ]; do i=$((i+1)); done"]);
+            c
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            c.process_group(0);
+        }
+        let mut child = c.spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let t = cpu_time(&child);
+        let _ = child.wait();
+        assert!(t.is_some_and(|t| t >= std::time::Duration::from_millis(300)), "{t:?}");
+    }
+
+    #[test]
+    fn lighter_files_are_listed() {
+        let text = "swrc_funcs_42.c\tO1\nswrc_funcs_7.c\tO0\nbad line\nx.c\tO9\n";
+        let files = parse_light_list(text);
+        assert_eq!(
+            files,
+            [
+                LightFile { src: "swrc_funcs_42.c".into(), level: LightLevel::Light },
+                LightFile { src: "swrc_funcs_7.c".into(), level: LightLevel::None }
+            ]
+        );
+        let s = light_summary(&files);
+        assert!(s.starts_with("2 files built with lighter optimisation: game may run slower; rebuild when the PC is quiet"), "{s}");
+        assert!(s.ends_with("swrc_funcs_42.c (O1), swrc_funcs_7.c (O0)"), "{s}");
+        assert_eq!(minutes(std::time::Duration::from_secs(300)), "5 min");
+        assert_eq!(minutes(std::time::Duration::from_secs(90)), "90 s");
+    }
 
     #[test]
     fn lighter_optimisation_flags() {
@@ -1267,5 +1795,61 @@ mod slow_tests {
         assert!(capped.starts_with("line 1\nline 2\n"));
         assert!(capped.contains("line 30\n5 more lines in the log"));
         assert!(!capped.contains("line 31"));
+    }
+
+    #[test]
+    fn memory_estimates_follow_measured_compiles() {
+        // 1 MB of C took 142 MB, 8 MB 417 MB, the 152 MB table 7.6 GB.
+        let near = |got: u64, want: u64| got.abs_diff(want) * 4 < want;
+        assert!(near(compile_estimate(MB, None), 142 * MB));
+        assert!(near(compile_estimate(8 * MB, None), 417 * MB));
+        assert!(near(compile_estimate(152 * MB, None), 7_600 * MB));
+        // A giant file asks for half the machine at most.
+        assert_eq!(compile_estimate(370 * MB, Some(32 * GB)), 16 * GB);
+    }
+
+    #[test]
+    fn compilers_start_only_with_memory_for_them() {
+        let m = 3 * GB;
+        // Nothing running: always one, however little is free.
+        assert!(may_start(0, 0, 8 * GB, Some(GB), Some(GB), m, None));
+        assert!(may_start(0, 0, 8 * GB, None, None, m, Some(MB)));
+        // 12 GB free, 1 GB reserved by one just started: room for 0.5 GB, not for 9.
+        assert!(may_start(1, GB, GB / 2, Some(12 * GB), Some(12 * GB), m, None));
+        assert!(!may_start(1, GB, 9 * GB, Some(12 * GB), Some(12 * GB), m, None));
+        // The table file (7.6 GB) already took 7 GB of what was free: only
+        // its last 0.6 GB still counts against the next one.
+        assert!(may_start(1, 7_600 * MB, 2 * GB, Some(6 * GB), Some(13 * GB), m, None));
+        assert!(!may_start(1, 7_600 * MB, 3 * GB, Some(6 * GB), Some(13 * GB), m, None));
+        // Less free than the margin: wait.
+        assert!(!may_start(2, 0, MB, Some(2 * GB), Some(2 * GB), m, None));
+        // A fixed budget, whatever is free.
+        assert!(may_start(2, GB, GB, Some(100 * GB), Some(100 * GB), m, Some(2 * GB)));
+        assert!(!may_start(2, GB, GB + 1, Some(100 * GB), Some(100 * GB), m, Some(2 * GB)));
+        // Free memory unknown and no budget: no limit.
+        assert!(may_start(9, 50 * GB, GB, None, None, m, None));
+    }
+
+    #[test]
+    fn fewer_default_compilers_on_small_machines() {
+        assert_eq!(default_jobs(16, Some(32 * GB)), 16);
+        assert_eq!(default_jobs(16, Some(8 * GB)), 4);
+        assert_eq!(default_jobs(8, Some(GB)), 1);
+        assert_eq!(default_jobs(12, None), 12);
+    }
+
+    #[test]
+    fn meminfo_is_read() {
+        let text = "MemTotal:       16123456 kB\nMemFree:          100000 kB\nMemAvailable:    8000000 kB\n";
+        assert_eq!(parse_meminfo(text), Some((16123456 * 1024, 8000000 * 1024)));
+        assert_eq!(parse_meminfo("MemTotal: 5 kB\n"), None);
+    }
+
+    #[test]
+    fn this_machine_reports_its_memory() {
+        if cfg!(any(windows, target_os = "linux")) {
+            let (total, avail) = super::memory_status().unwrap();
+            assert!(total > GB && avail <= total);
+        }
     }
 }

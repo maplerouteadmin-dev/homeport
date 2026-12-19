@@ -13,6 +13,7 @@ fn half(h: u16) -> f32 {
     let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 0x1F) as i32, (h & 0x3FF) as f32);
     let v = match e {
         0 => m / 1024.0 * 2f32.powi(-14),
+        31 if m != 0.0 => f32::NAN,
         31 => f32::INFINITY,
         _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
     };
@@ -25,6 +26,7 @@ fn small_float(v: u32, mbits: u32) -> f32 {
     let one = (1u32 << mbits) as f32;
     match e {
         0 => m / one * 2f32.powi(-14),
+        31 if m != 0.0 => f32::NAN,
         31 => f32::INFINITY,
         _ => (1.0 + m / one) * 2f32.powi(e - 15),
     }
@@ -79,7 +81,10 @@ impl Backend {
             // Read into host memory: writing it back to guest memory (as a
             // download does) overwrote data the game had since put there
             // (Animal Crossing crashed after a dump).
-            let Ok(Some(guest)) = self.read_back(mem, k) else { continue };
+            let Ok(Some(guest)) = self.read_back(mem, k) else {
+                eprintln!("[dump] 0x{k:x}: not read back");
+                continue;
+            };
             let Some(img) = self.get(k) else { continue };
             let (s0, bpp) = (img.surface, img.bpp);
             // Every mip level (SWRC_DUMP_MIPS=1), else level 0.
@@ -92,6 +97,12 @@ impl Backend {
                 // float data a picture clips).
                 if crate::env_flag!("SWRC_DUMP_RAW") && s.width * s.height <= 512 * 512 {
                     let _ = std::fs::write(dir.join(format!("{:x}_{}x{}_f{:x}_mip{level}.raw", s0.addr, s.width, s.height, s.format)), &rows);
+                }
+                // Texels that are not numbers (NaN or infinity): one in a
+                // feedback loop (a temporal pass's history) stays forever.
+                let bad = rows.chunks_exact(bpp as usize).filter(|px| texel(s.format, px).is_some_and(|c| c.iter().any(|v| !v.is_finite()))).count();
+                if bad > 0 {
+                    eprintln!("[dump] 0x{:x} {}x{} f{:x}: {bad} texels not finite", s0.addr, s.width, s.height, s.format);
                 }
                 let mut rgba = Vec::with_capacity((s.width * s.height * 4) as usize);
                 let mut ok = true;

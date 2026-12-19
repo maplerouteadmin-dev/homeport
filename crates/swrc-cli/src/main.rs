@@ -992,14 +992,14 @@ fn shaders(s: &Shaders) -> Result<()> {
             }
         }
     }
-    // Super Mario Odyssey's keys leave out what follows a control section
-    // (as the runtime does for it: quirks.rs); the title is in meta.json
+    // Super Mario Odyssey's and Breath of the Wild's keys leave out what
+    // follows a control section (as the runtime does for them: quirks.rs); the title is in meta.json
     // beside the RomFS folder.
     let meta = s.romfs.parent().map(|d| d.join("meta.json")).and_then(|f| fs::read(f).ok());
     let title = meta
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .and_then(|v| u64::from_str_radix(v["title_id"].as_str()?, 16).ok());
-    if title == Some(swrc_runtime::quirks::ODYSSEY) {
+    if matches!(title, Some(swrc_runtime::quirks::ODYSSEY | swrc_runtime::quirks::BREATH_OF_THE_WILD)) {
         swrc_runtime::vk::shader::set_trim_control(true);
     }
     let (mut files, mut archives, mut nested) = (Vec::new(), Vec::new(), Vec::new());
@@ -1451,6 +1451,12 @@ fn build(b: &Build) -> Result<()> {
         let size = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
         println!("Built {} ({}) in {:.0}s.", out.display(), megabytes(size), started.elapsed().as_secs_f64());
     }
+    // Files a busy PC (or their size) left with less optimisation, from
+    // this build or an earlier one whose objects are still used.
+    let light = compile::read_light_list(&b.recomp);
+    if !light.is_empty() {
+        println!("{}", compile::light_summary(&light));
+    }
     Ok(())
 }
 
@@ -1894,6 +1900,8 @@ fn set_console_users(store: &swrc_profiles::Store, who: &swrc_profiles::Uid) {
                     p.colour,
                     p.look.unwrap_or(swrc_profiles::avatar::DEFAULT_LOOK),
                 )),
+                colour: p.colour,
+                look: p.look.unwrap_or(swrc_profiles::avatar::DEFAULT_LOOK),
             })
             .collect(),
         index,
@@ -1959,10 +1967,15 @@ pub fn build_id() -> String {
 }
 
 fn run_module(r: &Run) -> Result<i32> {
+    let started = std::time::Instant::now();
     if let Some(log) = &r.log {
         swrc_runtime::logfile::log_to_file(log).with_context(|| format!("opening the log file {}", log.display()))?;
     }
     eprintln!("{}", build_id());
+    // Started from Steam: how long Homeport took first (the saves).
+    if let Ok(ms) = std::env::var("SWRC_LAUNCH_WAIT_MS") {
+        eprintln!("[start] Homeport brought the saves in first: {ms} ms");
+    }
     // Shaders and pipelines are kept in the game's folder (the one holding
     // recomp/), not wherever the game was started from, so every way of
     // starting it (Homeport, a shortcut, Steam) shares one warm cache.
@@ -1994,10 +2007,12 @@ fn run_module(r: &Run) -> Result<i32> {
         .unwrap_or_else(|| r.module.parent().unwrap_or(Path::new(".")).join("swrc_image.bin"));
     let name = r.module.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "app".into());
     let rt = swrc_runtime::Runtime::load(&r.module, &image)?;
+    eprintln!("[start] game code loaded: {} ms", started.elapsed().as_millis());
     let system = rt.kernel().registry.system.clone();
     // The window opens first when a save is to be chosen in it.
     // The window for a System (the current one: setting up replaces it).
     let open_window = |system: &std::sync::Arc<swrc_runtime::services::System>| {
+        eprintln!("[start] window opens: {} ms", started.elapsed().as_millis());
         eprintln!("{}", swrc_runtime::input::KEYBOARD_HELP);
         // Without --icon: the game folder's own (GAME/control/icon.ico, made
         // by Homeport), so a window started any way shows the game's icon.
@@ -2282,6 +2297,7 @@ const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     ("0100c9c00e25c000", include_str!("../../../games/0100c9c00e25c000.recomp.toml")),
     ("0100c3601518c000", include_str!("../../../games/0100c3601518c000.recomp.toml")),
     ("0100bde00862a000", include_str!("../../../games/0100bde00862a000.recomp.toml")),
+    ("0100152000022000", include_str!("../../../games/0100152000022000.recomp.toml")),
     // Scarlet 4.0.0's code is Violet 4.0.0's at the same addresses (one
     // version flag and the build ID differ): Violet's settings.
     ("0100a3d008c5c000", include_str!("../../../games/01008f6008c5e000.recomp.toml")),

@@ -167,6 +167,7 @@ pub fn delete_build(folder: &Path) -> Result<String, String> {
 pub struct GameFile {
     pub nsp: String,
     pub update: String,
+    pub title_id: Option<String>,
 }
 
 impl GameFile {
@@ -178,6 +179,7 @@ impl GameFile {
         Some(GameFile {
             nsp: get("nsp"),
             update: get("update"),
+            title_id: v.get("title_id").and_then(|x| x.as_str()).and_then(clean_title_id),
         })
     }
 }
@@ -286,6 +288,119 @@ pub struct Entry {
     pub older: Vec<(PathBuf, String, bool)>,
 }
 
+/// Which games the list shows. Hidden games show only under Hidden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListFilter {
+    All,
+    Ready,
+    NotReady,
+    NotSetUp,
+    Hidden,
+}
+
+impl ListFilter {
+    pub const ALL: [ListFilter; 5] = [ListFilter::All, ListFilter::Ready, ListFilter::NotReady, ListFilter::NotSetUp, ListFilter::Hidden];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ListFilter::All => "All games",
+            ListFilter::Ready => "Ready to play",
+            ListFilter::NotReady => "Not prepared yet",
+            ListFilter::NotSetUp => "Not set up",
+            ListFilter::Hidden => "Hidden",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            ListFilter::All => "all",
+            ListFilter::Ready => "ready",
+            ListFilter::NotReady => "not_ready",
+            ListFilter::NotSetUp => "not_set_up",
+            ListFilter::Hidden => "hidden",
+        }
+    }
+
+    pub fn from_key(k: &str) -> ListFilter {
+        ListFilter::ALL.into_iter().find(|f| f.key() == k).unwrap_or(ListFilter::All)
+    }
+
+    /// Whether a game shows: `set_up` false for the supported games not set
+    /// up here yet ("Also works with").
+    pub fn shows(self, hidden: bool, set_up: bool, ready: bool) -> bool {
+        match self {
+            ListFilter::Hidden => hidden,
+            _ if hidden => false,
+            ListFilter::All => true,
+            ListFilter::Ready => set_up && ready,
+            ListFilter::NotReady => set_up && !ready,
+            ListFilter::NotSetUp => !set_up,
+        }
+    }
+}
+
+/// The name a game is hidden by: its title id, or its folder until the id is
+/// known.
+pub fn hide_id(e: &Entry) -> String {
+    e.title_id.clone().unwrap_or_else(|| e.folder.display().to_string())
+}
+
+/// The ids a list block (one game, or both of a pair) is hidden by.
+pub fn block_ids(block: &[Entry]) -> Vec<String> {
+    block.iter().map(hide_id).collect()
+}
+
+/// The ids a supported game not set up yet is hidden by (both of a pair).
+pub fn supported_ids(tid: &str) -> Vec<String> {
+    pair_of(tid).map_or_else(|| vec![tid.to_owned()], |(ids, _)| ids.iter().map(|s| (*s).to_owned()).collect())
+}
+
+pub fn is_hidden(hidden: &std::collections::BTreeSet<String>, ids: &[String]) -> bool {
+    ids.iter().any(|i| hidden.contains(i))
+}
+
+/// Replaces old folder names in `hidden` once their stable title ids can be
+/// read. This keeps settings made before title ids were saved working.
+pub fn migrate_hidden(hidden: &mut std::collections::BTreeSet<String>, games: &[String]) {
+    for game in games {
+        let folder = Path::new(game);
+        if let Some(id) = title_id(folder)
+            && let Some(old) = hidden.iter().find(|key| same_folder(key, folder)).cloned()
+        {
+            hidden.remove(&old);
+            hidden.insert(id);
+        }
+    }
+}
+
+/// Makes a folder-based hidden key follow a game that was moved. If its title
+/// id is known now, this also replaces the old key with the stable one.
+pub fn move_hidden(hidden: &mut std::collections::BTreeSet<String>, from: &Path, to: &Path) {
+    if let Some(old) = hidden.iter().find(|key| same_folder(key, from)).cloned() {
+        hidden.remove(&old);
+        hidden.insert(title_id(to).unwrap_or_else(|| to.display().to_string()));
+    }
+}
+
+fn same_folder(key: &str, folder: &Path) -> bool {
+    Path::new(key) == folder || std::path::absolute(key).is_ok_and(|p| p == folder)
+}
+
+/// Hidden cards in the list, including supported games not set up here yet.
+pub fn hidden_card_count(hidden: &std::collections::BTreeSet<String>, blocks: &[Vec<Entry>], have: &[String]) -> usize {
+    let set_up = blocks.iter().filter(|b| is_hidden(hidden, &block_ids(b))).count();
+    let not_set_up = SUPPORTED
+        .iter()
+        .filter(|(tid, _)| {
+            let pair = pair_of(tid);
+            !pair_listed_before(tid)
+                && !have.iter().any(|h| h == tid || pair.is_some_and(|(ids, _)| ids.contains(&h.as_str())))
+                && is_hidden(hidden, &supported_ids(tid))
+        })
+        .count();
+    set_up + not_set_up
+}
+
 /// The list's blocks: one game each, or both versions of a pair, the one to
 /// play on a click first (ready, then last played). A block stands where its
 /// first game does.
@@ -324,10 +439,21 @@ pub fn blocks(games: &[String]) -> Vec<Vec<Entry>> {
     out
 }
 
-/// The game's title id (from meta.json, written when it was prepared).
+/// The game's title id: from prepared metadata, or the source recorded when
+/// the game was added.
 pub fn title_id(folder: &Path) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(folder.join("meta.json")).ok()?).ok()?;
-    let tid = v.get("title_id")?.as_str()?.to_ascii_lowercase();
+    let prepared = || {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(folder.join("meta.json")).ok()?).ok()?;
+        clean_title_id(v.get("title_id")?.as_str()?)
+    };
+    prepared().or_else(|| {
+        let f = GameFile::read(folder)?;
+        f.title_id.or_else(|| crate::peek_title_id(Path::new(&f.nsp)).map(|id| format!("{id:016x}")))
+    })
+}
+
+fn clean_title_id(tid: &str) -> Option<String> {
+    let tid = tid.to_ascii_lowercase();
     (tid.len() == 16 && tid.chars().all(|c| c.is_ascii_hexdigit())).then_some(tid)
 }
 
@@ -716,8 +842,10 @@ pub fn play_args(folder: &Path, slot: &Slot) -> Result<Vec<OsString>, String> {
 /// Returns the game's exit code.
 pub fn launch(folder: &Path) -> Result<i32, String> {
     let folder = std::path::absolute(folder).map_err(|e| e.to_string())?;
-    // Saves played more recently on another machine come in first.
-    crate::net::sync_now();
+    // Saves played more recently on another machine come in first (this
+    // game's only: the window waits for it).
+    let t0 = std::time::Instant::now();
+    crate::net::sync_before_play(&folder);
     let sync = crate::sync::folder();
     if let Some(root) = &sync {
         crate::sync::pull(&folder, root);
@@ -734,6 +862,8 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     let started = std::time::Instant::now();
     let mut cmd = Command::new(&picked.exe);
     cmd.args(&picked.args).current_dir(&folder).envs(crate::online::game_env()).envs(picked.env.iter().cloned());
+    // How long the saves took to come in: said in the game's log.
+    cmd.env("SWRC_LAUNCH_WAIT_MS", t0.elapsed().as_millis().to_string());
     // A version from before --log: its words go to the file all the same.
     if !picked.args.iter().any(|a| a == "--log")
         && let Ok(f) = std::fs::File::create(&log)
@@ -926,6 +1056,25 @@ fn shortcut(name: &str, exe: &Path, folder: &Path) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn list_filters() {
+        use super::ListFilter as F;
+        // (hidden, set_up, ready)
+        assert!(F::All.shows(false, true, true) && F::All.shows(false, false, false));
+        assert!(!F::All.shows(true, true, true));
+        assert!(F::Ready.shows(false, true, true) && !F::Ready.shows(false, true, false) && !F::Ready.shows(false, false, false));
+        assert!(F::NotReady.shows(false, true, false) && !F::NotReady.shows(false, true, true));
+        assert!(F::NotSetUp.shows(false, false, false) && !F::NotSetUp.shows(false, true, false));
+        assert!(F::Hidden.shows(true, false, false) && !F::Hidden.shows(false, true, true));
+        for f in F::ALL {
+            assert_eq!(F::from_key(f.key()), f);
+        }
+        assert_eq!(F::from_key("nonsense"), F::All);
+        let hidden: std::collections::BTreeSet<String> = ["0100A".to_owned()].into();
+        assert!(super::is_hidden(&hidden, &["0100B".into(), "0100A".into()]));
+        assert!(!super::is_hidden(&hidden, &["0100B".into()]));
+    }
+
     use super::*;
 
     /// Scarlet and Violet share a block, the one last played first; a game
@@ -958,6 +1107,62 @@ mod tests {
         );
         assert_eq!(names(&[violet.clone(), shield.clone()]), vec![vec![violet], vec![shield]]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hide_ids_stay_with_the_game() {
+        let root = std::env::temp_dir().join(format!("hp_hide_ids_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = root.join("New game");
+        std::fs::create_dir_all(&game).unwrap();
+        // Older homeport_game.json files have no title_id, so read it from
+        // the recorded source dump instead.
+        let source = root.join("Game [01008DB008C2C000].xci");
+        std::fs::write(
+            game.join("homeport_game.json"),
+            serde_json::json!({ "nsp": source, "update": "" }).to_string(),
+        )
+        .unwrap();
+        let tid = "01008db008c2c000";
+        assert_eq!(title_id(&game).as_deref(), Some(tid));
+        assert_eq!(hide_id(&blocks(&[game.display().to_string()])[0][0]), tid);
+
+        // A folder key from an older settings file becomes the stable id and
+        // remains valid after preparation.
+        let mut hidden: std::collections::BTreeSet<String> = [game.display().to_string()].into();
+        migrate_hidden(&mut hidden, &[game.display().to_string()]);
+        assert_eq!(hidden, [tid.to_owned()].into());
+        std::fs::write(game.join("meta.json"), format!(r#"{{"title_id":"{tid}"}}"#)).unwrap();
+        assert_eq!(title_id(&game).as_deref(), Some(tid));
+
+        // A game whose id is still unknown keeps following its folder.
+        let unknown = root.join("Unknown");
+        let moved = root.join("Moved");
+        std::fs::create_dir_all(&unknown).unwrap();
+        let mut by_folder: std::collections::BTreeSet<String> = [unknown.display().to_string()].into();
+        std::fs::rename(&unknown, &moved).unwrap();
+        move_hidden(&mut by_folder, &unknown, &moved);
+        assert_eq!(by_folder, [moved.display().to_string()].into());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hidden_count_is_cards_not_ids() {
+        let entry = |name: &str, tid: &str| Entry {
+            folder: PathBuf::from(name),
+            title_id: Some(tid.to_owned()),
+            name: name.to_owned(),
+            version: "1.0".to_owned(),
+            ready: false,
+            last_played: 0,
+            older: Vec::new(),
+        };
+        let sword = "0100abf008968000";
+        let shield = "01008db008c2c000";
+        let hidden: std::collections::BTreeSet<String> = [sword.to_owned(), shield.to_owned(), "old folder".to_owned()].into();
+        let paired = vec![vec![entry("Sword", sword), entry("Shield", shield)]];
+        assert_eq!(hidden_card_count(&hidden, &paired, &[sword.to_owned(), shield.to_owned()]), 1);
+        assert_eq!(hidden_card_count(&hidden, &[], &[]), 1);
     }
 
     #[test]

@@ -228,6 +228,23 @@ pub fn set_count_small_blocks(on: bool) {
     COUNT_SMALL_BLOCKS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Command memory used up wraps to its start, and the lists recorded where
+/// newer commands now are go. A title that adds its command memory once and
+/// leaves the rest to the out-of-memory callback (which never comes here: we
+/// don't run out) otherwise kept every list it ever recorded: Fire Emblem:
+/// Three Houses (2.5 MB of lists a frame) ran the PC out of memory in its
+/// first battle.
+/// Per game (quirks.rs); SWRC_NO_COMMAND_WRAPS=1: off.
+static COMMAND_MEMORY_WRAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_command_memory_wraps(on: bool) {
+    COMMAND_MEMORY_WRAPS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn command_memory_wraps() -> bool {
+    COMMAND_MEMORY_WRAPS.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_COMMAND_WRAPS")
+}
+
 static COMMAND_FENCES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// nvnCommandBufferFenceSync: the sync gets the job number of the submission
@@ -291,6 +308,9 @@ impl MemUse {
             0 => DEFAULT_MEMORY - 0x100,
             _ => size.saturating_sub(0x100),
         };
+        if self.command_size > SMALL_BLOCK && self.command_used + COMMAND_BYTES > cap(self.command_size) && command_memory_wraps() {
+            self.command_used = 0;
+        }
         self.command_used = (self.command_used + COMMAND_BYTES).min(cap(self.command_size));
         self.control_used = (self.control_used + CONTROL_BYTES).min(cap(self.control_size));
     }
@@ -1198,6 +1218,11 @@ pub fn handler(name: &str) -> Option<Handler> {
         // PresentTexture(queue, window, index)
         // Queued too; the title runs at most one frame ahead of the display.
         "nvnQueuePresentTexture" => h(|c| {
+            // A live "STEP" script that has run its frames: the game waits
+            // here for the next script (playing step by step).
+            if crate::input::step_held(crate::input::presented()) {
+                crate::input::wait_live_change();
+            }
             pace(c.r32(c.arg(1) + win::INTERVAL));
             let n = enqueue(Job::Present(Exec::from_call(c), c.arg(1), c.arg(2) as u32));
             let mut p = queue().presents.lock().unwrap();
@@ -1711,7 +1736,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                 let (vlayer, level) = view_sub(op.data.get(TEXTURE_CAPTURE + REGION..).unwrap_or(&[]));
                 r.z += vlayer as i32;
                 let buffer = if to_buffer { op.x[4] } else { op.x[1] };
-                let row_stride = state().lock().unwrap().copy_strides.0;
+                let (row_stride, image_stride) = state().lock().unwrap().copy_strides;
                 if crate::env_flag!("SWRC_COPYLOG") && c.k.hle.first_report(&format!("copylog:{:x}:{:x}:{level}", t.addr, buffer)) {
                     c.k.log_line(format!(
                         "[copy] {} tex 0x{:x} fmt 0x{:x} {}x{} tgt {} level {level} region {:?} buffer 0x{buffer:x} row stride {row_stride}",
@@ -1723,7 +1748,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                 // written to guest memory before the next other op.
                 if let Some(mut g) = gpu() {
                     let done = g.image(&c.k.mem, t.surface()).and_then(|k| {
-                        let direct = g.copy_guest(&c.k.mem, k, r, level, buffer, row_stride, !to_buffer)?;
+                        let direct = g.copy_guest(&c.k.mem, k, r, level, buffer, row_stride, image_stride, !to_buffer)?;
                         if !direct && to_buffer {
                             let read = g.read_region(k, r, level, buffer, row_stride)?;
                             READS_PENDING.store(g.reads_pending(), std::sync::atomic::Ordering::Relaxed);
@@ -1735,6 +1760,18 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                         Ok(true) => {
                             if !to_buffer && COPIES_TO_MEMORY.load(std::sync::atomic::Ordering::Relaxed) {
                                 let image_stride = state().lock().unwrap().copy_strides.1;
+                                let span = texel_copy_source_span(t, r, row_stride, image_stride).unwrap_or(0);
+                                if span != 0 && g.guest_write_pending(buffer, span) {
+                                    if c.k.hle.first_report("texture-copy-memory-wait") {
+                                        c.k.log_line(format!(
+                                            "[nvn] waiting for a pending GPU write before mirroring texture-copy source 0x{buffer:x}..0x{:x}",
+                                            buffer.saturating_add(span)
+                                        ));
+                                    }
+                                    g.wait_idle();
+                                }
+                                // Keep the GPU lock out of the CPU guest-memory copy.
+                                drop(g);
                                 let _ = copy_texels_into(c, t, r, level, buffer, true, row_stride, image_stride, false);
                             }
                             continue;
@@ -2087,6 +2124,35 @@ fn copy_texels_strided(c: &mut Exec, t: Target, r: Region, level: u32, data: u64
     copy_texels_into(c, t, r, level, data, write, row_stride, image_stride, true)
 }
 
+/// The byte envelope read from linear memory by `copy_texels_into`.
+fn texel_copy_source_span(t: Target, r: Region, row_stride: u64, image_stride: u64) -> Option<u64> {
+    let (_, bpp) = crate::vk::target::vk_format(t.format)?;
+    let (bw, bh) = crate::vk::target::block_dims(t.format);
+    let (rw, rh) = ((r.w.max(0) as u32).div_ceil(bw), (r.h.max(0) as u32).div_ceil(bh));
+    let row_bytes = u64::from(rw) * u64::from(bpp);
+    let row = if row_stride != 0 { row_stride } else { row_bytes };
+    let span = row.saturating_mul(u64::from(rh.saturating_sub(1))).saturating_add(row_bytes);
+    if span == 0 {
+        return Some(0);
+    }
+    let layer_bytes = if image_stride != 0 {
+        image_stride
+    } else {
+        row.saturating_mul(u64::from(rh))
+    };
+    let requested = r.d.max(1) as u32;
+    let layers = t.surface().layer_count();
+    let copied = if layers > 1 {
+        requested.min(layers.saturating_sub(r.z.max(0) as u32))
+    } else {
+        requested
+    };
+    if copied == 0 {
+        return Some(0);
+    }
+    Some(layer_bytes.saturating_mul(u64::from(copied.saturating_sub(1))).saturating_add(span))
+}
+
 /// As `copy_texels_strided`; a write uploads the texture only if `upload`.
 #[allow(clippy::too_many_arguments)]
 fn copy_texels_into(c: &mut Exec, t: Target, r: Region, level: u32, data: u64, write: bool, row_stride: u64, image_stride: u64, upload: bool) -> Result<(), String> {
@@ -2149,6 +2215,31 @@ fn copy_texels_into(c: &mut Exec, t: Target, r: Region, level: u32, data: u64, w
     Ok(())
 }
 
+#[cfg(test)]
+mod texel_copy_span_tests {
+    use super::{Region, Target, texel_copy_source_span};
+
+    #[test]
+    fn source_span_matches_packing_strides_blocks_and_layers() {
+        let rgba = Target { format: 0x25, target: 1, depth: 1, ..Default::default() };
+        let rect = Region { w: 5, h: 3, d: 1, ..Default::default() };
+        assert_eq!(texel_copy_source_span(rgba, rect, 0, 0), Some(60));
+        assert_eq!(texel_copy_source_span(rgba, rect, 32, 0), Some(84));
+
+        let array = Target { target: 4, depth: 4, ..rgba };
+        let layers = Region { d: 3, ..rect };
+        assert_eq!(texel_copy_source_span(array, layers, 0, 128), Some(316));
+        assert_eq!(texel_copy_source_span(array, layers, 0, 0), Some(180));
+
+        let bc1 = Target { format: 0x42, ..rgba };
+        let blocks = Region { w: 7, h: 5, d: 1, ..Default::default() };
+        assert_eq!(texel_copy_source_span(bc1, blocks, 0, 0), Some(32));
+
+        // Only the last available layer is read when the request runs past it.
+        assert_eq!(texel_copy_source_span(array, Region { z: 3, ..layers }, 0, 0), Some(60));
+    }
+}
+
 /// The render-target format (gpu::rt_format) of an NVN colour format.
 fn rt_format(f: u32) -> Option<u32> {
     use crate::gpu::rt_format::*;
@@ -2203,11 +2294,22 @@ impl Drop for Timed {
 }
 
 /// Builds the pipelines of earlier runs (the warm-up list) in the
-/// background, one per GPU lock, so area changes and battle starts find them
-/// ready instead of building dozens in one frame.
+/// background, so area changes and battle starts find them ready instead of
+/// building dozens in one frame. Only the layout and modules are made under
+/// the GPU lock; the driver compile runs outside it, below the game's
+/// threads in priority.
 fn warm_pipelines() {
     use crate::vk::pipeline::StageInput;
     use crate::vk::shader::Stage;
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10);
+    }
     let keys = crate::vk::pipeline::warm_list();
     let started = std::time::Instant::now();
     let mut built = 0;
@@ -2222,14 +2324,17 @@ fn warm_pipelines() {
             continue;
         };
         let inputs: Vec<StageInput> = ts.iter().map(|(stage, k, t)| StageInput { stage: *stage, key: k, t }).collect();
-        let Some(mut g) = gpu() else { return };
-        let g = &mut *g;
-        if g.res.pipelines.warm(&g.dev, key, &inputs) {
+        let job = {
+            let Some(mut g) = gpu() else { return };
+            let g = &mut *g;
+            g.res.pipelines.warm_prepare(&g.dev, key, &inputs)
+        };
+        drop(inputs);
+        if let Some(job) = job
+            && job.build()
+        {
             built += 1;
         }
-        drop(inputs);
-        // Let the GPU queue thread have the lock between pipelines.
-        std::thread::sleep(std::time::Duration::from_micros(300));
     }
     if crate::env_flag!("SWRC_SLOWFRAMES") {
         eprintln!("[pipelines] {built} of {} warmed in {:.1} s", keys.len(), started.elapsed().as_secs_f64());
@@ -2583,8 +2688,10 @@ fn end_recording(s: &mut State, cmdbuf: u64) -> u64 {
     static MOST_UNSWEPT: std::sync::LazyLock<usize> =
         std::sync::LazyLock::new(|| crate::envs::var("SWRC_LISTS").and_then(|v| v.parse().ok()).unwrap_or(MAX_LISTS));
     // (A few at a time: all at once stopped the picture for a second.)
-    for _ in 0..4 {
-        if s.lists.len() <= *MOST_UNSWEPT {
+    // (Wrapping command memory: lists recorded over go at once.)
+    let sweep = if command_memory_wraps() { 64 } else { 4 };
+    for _ in 0..sweep {
+        if s.lists.len() <= *MOST_UNSWEPT && !command_memory_wraps() {
             break;
         }
         let Some(h) = s.spans.over.pop_front() else { break };
@@ -3219,11 +3326,21 @@ fn show_on(system: &crate::services::System, n: u64, frame: crate::display::Fram
         }
         eprintln!("[framehash] {n} {h:016x}");
     }
-    // Live scripted runs keep the newest frame in live.bmp (every 15th).
-    if crate::env_flag!("SWRC_PRESS_LIVE") && n.is_multiple_of(15) {
+    // Live scripted runs keep the newest frame in live.bmp (every 15th, or
+    // every SWRC_LIVE_EVERY frames: bots that react to the picture).
+    let every = crate::envs::var("SWRC_LIVE_EVERY").and_then(|v| v.parse::<u64>().ok()).unwrap_or(15).max(1);
+    if crate::env_flag!("SWRC_PRESS_LIVE") && n.is_multiple_of(every) {
         let _ = frame.write_bmp(std::path::Path::new("live.tmp.bmp"));
         let _ = std::fs::rename("live.tmp.bmp", "live.bmp");
         let _ = std::fs::write("live_frame.txt", n.to_string());
+    }
+    // A live "STEP" script's last frames (the game waits in its next
+    // present): their pictures.
+    if crate::env_flag!("SWRC_PRESS_LIVE") && crate::input::step_held(n) {
+        let _ = frame.write_bmp(std::path::Path::new("live.tmp.bmp"));
+        let _ = std::fs::rename("live.tmp.bmp", "live.bmp");
+        let _ = std::fs::write("live_frame.txt", n.to_string());
+        let _ = std::fs::write("live_held.txt", n.to_string());
     }
     // SWRC_SCALE_AT=frame:scale changes the resolution scale at that frame
     // (testing the in-game menu's live change).
@@ -3250,10 +3367,15 @@ fn show_on(system: &crate::services::System, n: u64, frame: crate::display::Fram
             let _ = std::fs::create_dir_all("shots");
             let path = format!("shots/frame_{n:05}.bmp");
             // A message to the player is drawn by the window: shown here too.
-            if let Some(text) = crate::menu_ui::notice() {
+            let message = crate::menu_ui::message_text();
+            if let Some(text) = message.clone().or_else(crate::menu_ui::notice) {
                 let (w, h) = (frame.width as usize, frame.height as usize);
                 let mut buf: Vec<u32> = frame.rgba.chunks_exact(4).map(|p| u32::from_be_bytes([0, p[0], p[1], p[2]])).collect();
-                crate::menu_ui::draw_notice(&mut buf, w, h, &text);
+                if message.is_some() {
+                    crate::menu_ui::draw_message(&mut buf, w, h, &text);
+                } else {
+                    crate::menu_ui::draw_notice(&mut buf, w, h, &text);
+                }
                 let rgba = buf.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
                 let (width, height) = (frame.width, frame.height);
                 let _ = crate::display::Frame { width, height, rgba }.write_bmp(std::path::Path::new(&path));

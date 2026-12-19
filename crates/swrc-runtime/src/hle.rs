@@ -199,6 +199,17 @@ pub fn fast(addr: u64) -> Option<&'static FastFn> {
     (f != 0).then(|| unsafe { &*(f as *const FastFn) })
 }
 
+/// Host function slots that have a guest handler (`Hle::guest_fn`): the
+/// others are looked up without the kernel lock first.
+static GUEST_SLOTS: [std::sync::atomic::AtomicBool; FAST_SLOTS] = [const { std::sync::atomic::AtomicBool::new(false) }; FAST_SLOTS];
+
+/// Whether host function `addr` may have a guest handler (false: only a
+/// host handler, or none).
+pub fn maybe_guest(addr: u64) -> bool {
+    let Some(i) = addr.checked_sub(HOST_FN_BASE).map(|d| (d / HOST_FN_STRIDE) as usize) else { return true };
+    GUEST_SLOTS.get(i).is_none_or(|s| s.load(std::sync::atomic::Ordering::Acquire))
+}
+
 /// Guest memory accessors for fast functions (unaligned, like the guest's).
 /// `m` is the base of the guest address space reservation, which covers
 /// every address `ok` accepts; the guest's own loads and stores use it the
@@ -304,7 +315,7 @@ pub struct Hle {
     /// Handlers of replaced SDK functions, by symbol name.
     by_name: HashMap<String, Handler>,
     /// Host functions: address -> (name, handler), and name -> address.
-    host_fns: BTreeMap<u64, (String, Handler)>,
+    host_fns: BTreeMap<u64, (Arc<str>, Handler)>,
     host_addr: HashMap<String, u64>,
     /// Guest handlers: of replaced or tried SDK functions by name, and host
     /// functions by address (sharing the host function addresses).
@@ -373,7 +384,7 @@ impl Hle {
         {
             FAST[i].store(Box::into_raw(Box::new(fast)) as usize, std::sync::atomic::Ordering::Release);
         }
-        self.host_fns.insert(addr, (name.to_string(), f()));
+        self.host_fns.insert(addr, (Arc::from(name), f()));
         self.host_addr.insert(name.to_string(), addr);
         addr
     }
@@ -390,6 +401,9 @@ impl Hle {
             return *a;
         }
         let addr = HOST_FN_BASE + HOST_FN_STRIDE * self.fn_count;
+        if let Some(slot) = GUEST_SLOTS.get(self.fn_count as usize) {
+            slot.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.fn_count += 1;
         self.guest_fns.insert(addr, (name.to_string(), Arc::new(f)));
         self.host_addr.insert(name.to_string(), addr);
@@ -417,13 +431,13 @@ impl Hle {
     }
 
     /// The replaced SDK function at `addr`: its name and handler (if any).
-    pub fn replaced(&self, addr: u64) -> Option<(String, Option<Handler>)> {
+    pub fn replaced(&self, addr: u64) -> Option<(Arc<str>, Option<Handler>)> {
         let name = self.symbols.get(&addr)?;
-        Some((name.clone(), self.by_name.get(name).cloned()))
+        Some((Arc::from(name.as_str()), self.by_name.get(name).cloned()))
     }
 
     /// The host function at `addr`.
-    pub fn host(&self, addr: u64) -> Option<(String, Handler)> {
+    pub fn host(&self, addr: u64) -> Option<(Arc<str>, Handler)> {
         self.host_fns.get(&addr).map(|(n, h)| (n.clone(), h.clone()))
     }
 
@@ -461,7 +475,7 @@ impl Drop for LockProf {
 /// Runs a replaced SDK function or host function for `addr` with the kernel
 /// locked. Returns false when `addr` is neither.
 pub fn dispatch(k: &mut Kernel, cpu: &mut Cpu, addr: u64) -> bool {
-    let (name, handler) = if let Some((name, h)) = k.hle.host(addr) {
+    let (name, handler): (Arc<str>, _) = if let Some((name, h)) = k.hle.host(addr) {
         (name, Some(h))
     } else if let Some((name, h)) = k.hle.replaced(addr) {
         (name, h)
@@ -485,8 +499,8 @@ pub fn dispatch(k: &mut Kernel, cpu: &mut Cpu, addr: u64) -> bool {
     }
     // SWRC_LOCKPROF: time spent in each host function (the kernel lock is held).
     let started = crate::env_flag!("SWRC_LOCKPROF").then(std::time::Instant::now);
-    let _prof = started.map(|t| LockProf(name.clone(), t));
-    let slow = crate::env_flag!("SWRC_SLOW_READS").then(|| (std::time::Instant::now(), name.clone()));
+    let _prof = started.map(|t| LockProf(name.to_string(), t));
+    let slow = crate::env_flag!("SWRC_SLOW_READS").then(|| (std::time::Instant::now(), name.to_string()));
     let _slow = SlowCall(slow);
     match handler {
         Some(h) => h(&mut Call { k, cpu, name: &name }),
@@ -510,7 +524,7 @@ mod tests {
         assert_eq!(h.host_fn("one", || unreachable!()), a);
         assert_ne!(a, b);
         assert!(a >= HOST_FN_BASE);
-        assert_eq!(h.host(b).map(|x| x.0), Some("two".to_string()));
+        assert_eq!(h.host(b).map(|x| x.0.to_string()), Some("two".to_string()));
         assert!(h.host(a + 1).is_none());
     }
 

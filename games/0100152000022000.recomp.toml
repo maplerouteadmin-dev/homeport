@@ -1,0 +1,19 @@
+# Mario Kart 8 Deluxe (update v23, SDK 4.4.0): recompile settings, used by
+# `swrc recomp` for this title id.
+
+# Its SDK module has functions that end in a call that never returns, right
+# before the next function, as in Mario Tennis Aces: lifted with everything
+# after them they made one 379 MB C file (1.0 GB in all; 573 MB with this).
+end_at_starts = true
+
+# The two switches the analysis missed (suspect_jump_tables).
+# main: a five-way switch (x8 <= 4), table at 0x8f732c8.
+[[jump_tables]]
+branch = 0x868322c
+targets = [0x8683230, 0x8683430, 0x8683438, 0x8683440, 0x8683448]
+
+# subsdk0: a seven-way switch (x8 <= 6), table at 0x9877f5c; the same
+# library code as Mario Tennis Aces' 0xae45b90.
+[[jump_tables]]
+branch = 0x94d2b90
+targets = [0x94d2bdc, 0x94d2d68, 0x94d2c34, 0x94d2b94, 0x94d2b94, 0x94d2b94, 0x94d2cd8]

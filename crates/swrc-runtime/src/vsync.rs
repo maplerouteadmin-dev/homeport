@@ -186,6 +186,11 @@ pub fn period() -> Option<f64> {
 /// the window shows frames on the same cadence.
 pub static FRAME_REFRESHES: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the refresh clock runs (Windows with desktop composition).
+pub fn running() -> bool {
+    RUNNING.load(Ordering::SeqCst)
+}
+
 /// Refreshes so far.
 pub fn count() -> u64 {
     COUNT.load(Ordering::SeqCst)

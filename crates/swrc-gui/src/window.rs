@@ -21,6 +21,19 @@ pub enum Page {
 const WHITE: Color32 = Color32::WHITE;
 
 /// Menu entries as egui draws them; the one clicked.
+/// Hide from the list, or show again (a hidden game in the Hidden view).
+fn hide_button(ui: &mut egui::Ui, hidden: bool, ids: Vec<String>, what: &mut Option<Do>) {
+    let (label, hint, d) = if hidden {
+        ("Show in the list", "It comes back to the list and the full-screen shelf", Do::Unhide(ids))
+    } else {
+        ("Hide from the list", "Also hides it in full screen. Choose Hidden above the list to bring it back", Do::Hide(ids))
+    };
+    if ui.button(label).on_hover_text(hint).clicked() {
+        *what = Some(d);
+        ui.close();
+    }
+}
+
 fn menu_buttons(ui: &mut egui::Ui, items: Vec<MenuItem>, what: &mut Option<Do>) {
     for i in items {
         let mut r = ui.add_enabled(i.on, egui::Button::new(&i.label));
@@ -291,10 +304,35 @@ impl SwrcApp {
         let blocks = self.blocks.clone();
         let current = self.shown_game().filter(|_| self.page == Page::Game).map(|(b, i)| b[i].folder.clone());
         let mut what: Option<Do> = None;
+        let filter = self.list_filter;
+        // Which games show: all, ready, not prepared, not set up, hidden.
+        let hidden_count = games::hidden_card_count(&self.hidden, &blocks, &self.have);
+        egui::ComboBox::from_id_salt("list_filter")
+            .width(ui.available_width() - 8.0)
+            .selected_text(match filter {
+                games::ListFilter::Hidden => format!("Hidden ({hidden_count})"),
+                f => f.label().to_owned(),
+            })
+            .show_ui(ui, |ui| {
+                for f in games::ListFilter::ALL {
+                    let label = match f {
+                        games::ListFilter::Hidden => format!("Hidden ({hidden_count})"),
+                        f => f.label().to_owned(),
+                    };
+                    ui.selectable_value(&mut self.list_filter, f, label);
+                }
+            });
+        let mut shown_any = false;
         // One block per game: its newest version plays on a click, older ones
         // are in the right-click menu. Both versions of a pair (Pokémon Sword
         // and Shield) share a block: it plays the one last played.
         for block in &blocks {
+            let ids = games::block_ids(block);
+            let hidden = games::is_hidden(&self.hidden, &ids);
+            if !filter.shows(hidden, true, block.iter().any(|e| e.ready)) {
+                continue;
+            }
+            shown_any = true;
             let first = &block[0];
             let ready = first.ready;
             let pair = block.len() > 1;
@@ -335,6 +373,8 @@ impl SwrcApp {
                 } else {
                     menu_buttons(ui, self.game_items(first), &mut what);
                 }
+                ui.separator();
+                hide_button(ui, hidden, ids.clone(), &mut what);
             });
         }
         // Supported games not set up here yet.
@@ -344,16 +384,35 @@ impl SwrcApp {
             if games::pair_listed_before(tid) || self.have.iter().any(|h| h == tid || pair.is_some_and(|(ids, _)| ids.contains(&h.as_str()))) {
                 continue;
             }
-            if std::mem::take(&mut first) {
+            let ids = games::supported_ids(tid);
+            let hidden = games::is_hidden(&self.hidden, &ids);
+            if !filter.shows(hidden, false, false) {
+                continue;
+            }
+            shown_any = true;
+            if std::mem::take(&mut first) && filter != games::ListFilter::Hidden {
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("Also works with").size(12.0).color(brand::MUTED));
             }
             let title = pair.map_or(*title, |(_, name)| *name);
             let tex = self.anchor_texture(ui.ctx());
-            if card(ui, &[tex], title, "Not set up yet", false, false, brand::TEAL).0.clicked() {
+            let c = card(ui, &[tex], title, "Not set up yet", false, false, brand::TEAL).0;
+            if c.clicked() {
                 what = Some(Do::AddGame);
                 self.want = Some(title.to_owned());
             }
+            c.context_menu(|ui| hide_button(ui, hidden, ids.clone(), &mut what));
+        }
+        if !shown_any {
+            ui.add_space(8.0);
+            let hint = match filter {
+                games::ListFilter::Hidden => "Nothing hidden. Right-click a game to hide it from the list.",
+                games::ListFilter::Ready => "No game is ready to play yet.",
+                games::ListFilter::NotReady => "Every game here is prepared.",
+                games::ListFilter::NotSetUp => "Every supported game is set up here.",
+                games::ListFilter::All => "No games to show.",
+            };
+            ui.label(egui::RichText::new(hint).size(12.0).color(brand::MUTED));
         }
         if let Some(d) = what {
             self.carry_out(ui.ctx(), d);
@@ -369,6 +428,7 @@ impl SwrcApp {
     /// that stopped.
     pub fn notices(&mut self, ui: &mut egui::Ui) {
         self.update_banner(ui);
+        self.queue_ui(ui);
         if let Some(text) = self.guide.clone() {
             egui::Frame::new()
                 .fill(brand::CARD)
