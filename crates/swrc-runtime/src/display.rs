@@ -330,6 +330,27 @@ fn apply_icon(win: &minifb::Window) {
 #[cfg(not(windows))]
 fn apply_icon(_win: &minifb::Window) {}
 
+/// Linux: games open their window on X11 (XWayland on a Wayland desktop,
+/// and in a Steam Deck's Game Mode when gamescope also offers Wayland): minifb
+/// picks Wayland whenever WAYLAND_DISPLAY is set, and its Wayland window has
+/// no Vulkan presentation, full screen or mouse look and stopped games at
+/// once with a crash (Homeport 0.3.0 on a Steam Deck). So WAYLAND_DISPLAY is
+/// taken out of this process's environment when an X display is there too.
+/// SWRC_WAYLAND keeps it (minifb's Wayland window, for testing).
+///
+/// Call first thing in `main`, before any thread starts: changing the
+/// environment is not safe while other threads may read it.
+pub fn prefer_x11() {
+    #[cfg(target_os = "linux")]
+    {
+        let x11 = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
+        if x11 && std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("SWRC_WAYLAND").is_none() {
+            // SAFETY: called before other threads exist (see above).
+            unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+        }
+    }
+}
+
 /// Brings the game's window to the front with the keyboard focus, so a
 /// controller works at once (Windows hands controller input only to the
 /// window in front). Started from Homeport the window can open behind it;
@@ -428,12 +449,30 @@ mod fullscreen {
 
     pub struct Saved;
 
+    /// The game's window, on X11 (see `prefer_x11`): Vulkan presentation,
+    /// full screen and mouse look are X11 only, and minifb's Wayland window
+    /// stopped games at once (a host crash at address 0, Steam Deck). With
+    /// SWRC_WAYLAND a Wayland window is accepted anyway.
     pub fn make(title: &str, _full: bool, _near: Option<&minifb::Window>) -> Result<minifb::Window, minifb::Error> {
+        use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+        let wayland_ok = crate::envs::flag("SWRC_WAYLAND");
+        if !wayland_ok && std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+            return Err(minifb::Error::WindowCreate(
+                "no X11 display (DISPLAY is not set). Homeport needs X11 or XWayland: \
+                 on a Wayland desktop, turn on or install XWayland"
+                    .into(),
+            ));
+        }
         let opts = minifb::WindowOptions {
             resize: true,
             ..Default::default()
         };
-        minifb::Window::new(title, super::WIDTH as usize, super::HEIGHT as usize, opts)
+        let win = minifb::Window::new(title, super::WIDTH as usize, super::HEIGHT as usize, opts)?;
+        let x11 = matches!(win.display_handle().map(|h| h.as_raw()), Ok(RawDisplayHandle::Xlib(_)));
+        if !x11 && !wayland_ok {
+            return Err(minifb::Error::WindowCreate("the window opened on Wayland, not X11 (WAYLAND_DISPLAY is set)".into()));
+        }
+        Ok(win)
     }
 
     /// Asks the window manager (EWMH _NET_WM_STATE_FULLSCREEN).
@@ -519,6 +558,11 @@ fn run_window(
         Ok(w) => w,
         Err(e) => {
             eprintln!("swrc: could not open a window: {e}");
+            // Linux: without a window the game cannot be played; stop with
+            // that message rather than run on unseen.
+            #[cfg(target_os = "linux")]
+            crate::host::exit_process(1);
+            #[cfg(not(target_os = "linux"))]
             return;
         }
     };

@@ -2359,6 +2359,8 @@ fn recomp(r: &Recomp) -> Result<()> {
 static ALLOC: swrc_runtime::memlog::Counting = swrc_runtime::memlog::Counting;
 
 fn main() {
+    // Before any thread: Linux game windows on X11 (see prefer_x11).
+    swrc_runtime::display::prefer_x11();
     if let Err(e) = run() {
         eprintln!("error: {e:#}");
         std::process::exit(1);

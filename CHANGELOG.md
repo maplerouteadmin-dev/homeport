@@ -4,6 +4,13 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.3.1 (18 December 2026)
+
+- **Steam Deck: games no longer close a few seconds after Play** when the
+  system offers Wayland windows (Desktop Mode on a Wayland session, or newer
+  Game Mode). Homeport now opens game windows with X11 (XWayland), the way
+  it was tested, and says so clearly if no X11 display is available.
+
 ## 0.3.0 (18 December 2026)
 
 - **Less stutter the first time you play.** Prepare now adds the graphics
