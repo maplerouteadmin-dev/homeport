@@ -1,0 +1,38 @@
+# The Legend of Zelda: Skyward Sword HD: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 19 December 2026:
+# with the 1.0.1 update, the opening movie, title, Quest Logs, options, a new
+# game with name entry and the opening (the dream, the Skyloft flyover,
+# Link's room, the Knight Academy) at 60 fps with sound on the PC. With a Pro
+# Controller the game forces Button-Only Controls; set "Use Motion Controls
+# for Aiming" Off in Options (there is no gyro). Steam Deck untested.
+
+title_id = "01002DA013484000"
+name = "The Legend of Zelda: Skyward Sword HD"
+versions = ["1.0.1"]
+tested_version = "1.0.1"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "Boot: the controller screen, the opening movie, the title"
+status = "pass"
+
+[[checkpoint]]
+name = "Quest Logs, Options (Button-Only Controls), a new game with name entry"
+status = "pass"
+
+[[checkpoint]]
+name = "The opening: the dream, the flyover, Link's room, the Knight Academy"
+status = "pass"
+
+[[checkpoint]]
+name = "Skyloft outdoors, the loftwing, the Wing Ceremony"
+status = "open"
+
+[[checkpoint]]
+name = "Sword play and item aiming with buttons only"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

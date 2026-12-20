@@ -190,8 +190,35 @@ fn cli_extracts_synthetic_nsp() {
     assert_eq!(fs::read(out.join("exefs/main.npdm")).unwrap(), b"NPDM");
     assert_eq!(&fs::read(out.join("exefs/main.nso")).unwrap()[..4], b"NSO0");
     assert_eq!(&fs::read(out.join("exefs/main.elf")).unwrap()[..4], b"\x7fELF");
-    assert_eq!(fs::read(out.join("romfs/a.txt")).unwrap(), b"hello");
+    // The game runs from romfs.bin: no browsable copy unless asked for.
+    assert!(out.join("romfs.bin").is_file());
+    assert!(!out.join("romfs").exists());
     assert!(out.join("meta.json").is_file());
+    let run = |args: &[&str], extra: &[&std::ffi::OsStr]| {
+        Command::new(bin).args(args).args(extra).env("SWRC_ALLOW_UNSUPPORTED", "1").output().unwrap()
+    };
+    let game: [&std::ffi::OsStr; 6] = ["--keys".as_ref(), keys_path.as_os_str(), "--nsp".as_ref(), nsp_path.as_os_str(), "--out".as_ref(), out.as_os_str()];
+    // The space check says what it needs, and writes nothing.
+    let check = run(&["check-space"], &game);
+    assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
+    assert!(String::from_utf8_lossy(&check.stdout).contains("Disk space: this game needs about"));
+    // --browse: the copy too.
+    assert!(run(&["extract", "--browse"], &game).status.success());
+    assert_eq!(fs::read(out.join("romfs/a.txt")).unwrap(), b"hello");
+    // The shaders step reads the image in place.
+    let shaders = run(&["shaders", "--check", "--romfs"], &[out.join("romfs.bin").as_os_str(), "--out".as_ref(), out.join("shader_cache").as_os_str()]);
+    assert!(shaders.status.success(), "{}", String::from_utf8_lossy(&shaders.stderr));
+    assert!(String::from_utf8_lossy(&shaders.stdout).contains("0 shader files"));
+    // The cleanup: a dry run leaves it, the real one removes only the copy.
+    let dry = run(&["remove-romfs-folder", "--dry-run", "--game"], &[out.as_os_str()]);
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("would free"));
+    assert!(out.join("romfs/a.txt").is_file());
+    assert!(run(&["remove-romfs-folder", "--game"], &[out.as_os_str()]).status.success());
+    assert!(!out.join("romfs").exists() && out.join("romfs.bin").is_file());
+    // A new extract removes an earlier one's copy.
+    assert!(run(&["extract", "--browse"], &game).status.success());
+    assert!(run(&["extract"], &game).status.success());
+    assert!(!out.join("romfs").exists());
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -269,6 +296,6 @@ fn cli_extracts_synthetic_xci() {
         .unwrap();
     assert!(status.success());
     assert_eq!(fs::read(out.join("exefs/main.npdm")).unwrap(), b"NPDM");
-    assert_eq!(fs::read(out.join("romfs/a.txt")).unwrap(), b"hello");
+    assert!(out.join("romfs.bin").is_file() && !out.join("romfs").exists());
     fs::remove_dir_all(root).unwrap();
 }

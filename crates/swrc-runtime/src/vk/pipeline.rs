@@ -15,6 +15,9 @@ use ash::vk;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub mod library;
+pub use library::FRAGMENT_BASE;
+
 /// Bindings reserved per stage.
 pub const STAGE_BINDINGS: u32 = 64;
 
@@ -504,6 +507,25 @@ pub fn warm_list() -> Vec<Key> {
         .collect()
 }
 
+/// The warm-up list's file (for shared lists: `crate::warmshare`).
+pub fn warm_list_file() -> std::path::PathBuf {
+    warm_list_path()
+}
+
+/// Adds keys from elsewhere (a shared list) to the warm-up list, after the
+/// ones already in it; returns how many were new.
+pub fn merge_into_warm_list(keys: &[Key]) -> usize {
+    let mut have: std::collections::HashSet<Key> = warm_list().into_iter().collect();
+    let mut added = 0;
+    for k in keys {
+        if have.insert(k.clone()) {
+            remember(k);
+            added += 1;
+        }
+    }
+    added
+}
+
 /// Adds a new pipeline's key to the warm-up list.
 fn remember(key: &Key) {
     static FILE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
@@ -537,38 +559,11 @@ fn build(
         .iter()
         .map(|(f, m)| with_warp32(vk::PipelineShaderStageCreateInfo::default().stage(*f).module(*m).name(c"main"), &warp))
         .collect();
-    let vb: Vec<vk::VertexInputBindingDescription> = key
-        .streams
-        .iter()
-        .map(|(i, inst)| {
-            vk::VertexInputBindingDescription::default().binding(*i).stride(0).input_rate(if *inst {
-                vk::VertexInputRate::INSTANCE
-            } else {
-                vk::VertexInputRate::VERTEX
-            })
-        })
-        .collect();
-    let va: Vec<vk::VertexInputAttributeDescription> = key
-        .attribs
-        .iter()
-        .map(|a| {
-            vk::VertexInputAttributeDescription::default()
-                .location(a.location)
-                .binding(a.stream)
-                .format(a.format)
-                .offset(a.offset)
-        })
-        .collect();
+    let (vb, va) = vertex_descriptions(key);
     let vertex = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&vb)
         .vertex_attribute_descriptions(&va);
-    let topology = match key.topology_class {
-        0 => vk::PrimitiveTopology::POINT_LIST,
-        1 => vk::PrimitiveTopology::LINE_LIST,
-        3 => vk::PrimitiveTopology::PATCH_LIST,
-        _ => vk::PrimitiveTopology::TRIANGLE_LIST,
-    };
-    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology(key));
     let tess = vk::PipelineTessellationStateCreateInfo::default().patch_control_points(key.patch_points.max(1));
     let mut clip = vk::PipelineViewportDepthClipControlCreateInfoEXT::default().negative_one_to_one(key.depth_minus_one);
     let mut viewport = vk::PipelineViewportStateCreateInfo::default();
@@ -583,23 +578,7 @@ fn build(
         .rasterization_samples(vk::SampleCountFlags::TYPE_1)
         .alpha_to_coverage_enable(key.alpha_to_coverage);
     let ds = vk::PipelineDepthStencilStateCreateInfo::default();
-    let attachments: Vec<vk::PipelineColorBlendAttachmentState> = (0..key.colors.len())
-        .map(|i| {
-            let b = key.blends.get(i).copied().unwrap_or(Blend {
-                mask: 0xF,
-                ..Default::default()
-            });
-            vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(b.enable)
-                .src_color_blend_factor(blend_factor(b.src_rgb))
-                .dst_color_blend_factor(blend_factor(b.dst_rgb))
-                .color_blend_op(blend_op(b.op_rgb))
-                .src_alpha_blend_factor(blend_factor(b.src_a))
-                .dst_alpha_blend_factor(blend_factor(b.dst_a))
-                .alpha_blend_op(blend_op(b.op_a))
-                .color_write_mask(vk::ColorComponentFlags::from_raw(b.mask & 0xF))
-        })
-        .collect();
+    let attachments = blend_attachments(key);
     let mut blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
     if let Some(op) = key.logic_op {
         blend = blend.logic_op_enable(true).logic_op(vk::LogicOp::from_raw(op as i32));
@@ -630,6 +609,62 @@ fn build(
     Ok(pipeline)
 }
 
+/// A key's vertex streams and attributes (strides are dynamic).
+fn vertex_descriptions(key: &Key) -> (Vec<vk::VertexInputBindingDescription>, Vec<vk::VertexInputAttributeDescription>) {
+    let vb: Vec<vk::VertexInputBindingDescription> = key
+        .streams
+        .iter()
+        .map(|(i, inst)| {
+            vk::VertexInputBindingDescription::default().binding(*i).stride(0).input_rate(if *inst {
+                vk::VertexInputRate::INSTANCE
+            } else {
+                vk::VertexInputRate::VERTEX
+            })
+        })
+        .collect();
+    let va: Vec<vk::VertexInputAttributeDescription> = key
+        .attribs
+        .iter()
+        .map(|a| {
+            vk::VertexInputAttributeDescription::default()
+                .location(a.location)
+                .binding(a.stream)
+                .format(a.format)
+                .offset(a.offset)
+        })
+        .collect();
+    (vb, va)
+}
+
+fn topology(key: &Key) -> vk::PrimitiveTopology {
+    match key.topology_class {
+        0 => vk::PrimitiveTopology::POINT_LIST,
+        1 => vk::PrimitiveTopology::LINE_LIST,
+        3 => vk::PrimitiveTopology::PATCH_LIST,
+        _ => vk::PrimitiveTopology::TRIANGLE_LIST,
+    }
+}
+
+fn blend_attachments(key: &Key) -> Vec<vk::PipelineColorBlendAttachmentState> {
+    (0..key.colors.len())
+        .map(|i| {
+            let b = key.blends.get(i).copied().unwrap_or(Blend {
+                mask: 0xF,
+                ..Default::default()
+            });
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(b.enable)
+                .src_color_blend_factor(blend_factor(b.src_rgb))
+                .dst_color_blend_factor(blend_factor(b.dst_rgb))
+                .color_blend_op(blend_op(b.op_rgb))
+                .src_alpha_blend_factor(blend_factor(b.src_a))
+                .dst_alpha_blend_factor(blend_factor(b.dst_a))
+                .alpha_blend_op(blend_op(b.op_a))
+                .color_write_mask(vk::ColorComponentFlags::from_raw(b.mask & 0xF))
+        })
+        .collect()
+}
+
 pub struct Pipeline {
     pub pipeline: vk::Pipeline,
     pub layout: vk::PipelineLayout,
@@ -639,6 +674,11 @@ pub struct Pipeline {
     pub push: bool,
     /// What `Cache::loop_variant` makes it again from (feedback loops only).
     again: Option<Arc<Again>>,
+    /// Linked from libraries (library.rs), drawn with until the optimised
+    /// pipeline is built: its bindings from FRAGMENT_BASE on are in a second
+    /// set, of this layout (null: one set).
+    pub frag_set_layout: vk::DescriptorSetLayout,
+    pub linked: bool,
 }
 
 /// A graphics pipeline's key and shaders.
@@ -681,6 +721,11 @@ pub struct Cache {
     vk_cache: vk::PipelineCache,
     /// Pipelines created since the cache was last saved.
     unsaved: u32,
+    /// Pipeline libraries (library.rs).
+    libs: library::Libraries,
+    /// Linked pipelines replaced by their optimised ones, destroyed after
+    /// this many more submissions have completed (`tick`).
+    retired: Vec<(vk::Pipeline, usize)>,
 }
 
 /// Where the pipeline cache lives: next to the translated shaders.
@@ -810,6 +855,8 @@ impl WarmJob {
             bindings: self.bindings,
             push: self.push,
             again: self.again,
+            frag_set_layout: vk::DescriptorSetLayout::null(),
+            linked: false,
         });
         let ok = r.is_ok();
         WARMED.lock().unwrap().push((self.key, r));
@@ -820,28 +867,49 @@ impl WarmJob {
 /// Feedback loop variants finished by the workers: (ordinary, variant).
 static LOOPS_BUILT: std::sync::Mutex<Vec<(vk::Pipeline, vk::Pipeline)>> = std::sync::Mutex::new(Vec::new());
 
-/// Runs `job` on one of the pipeline workers (three).
+/// Runs `job` on one of the pipeline workers (three), after the jobs
+/// already waiting.
 fn background(job: Box<dyn FnOnce() + Send>) {
-    type Tx = std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>;
-    static TX: std::sync::OnceLock<std::sync::Mutex<Tx>> = std::sync::OnceLock::new();
-    let tx = TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
-        let rx = Arc::new(std::sync::Mutex::new(rx));
+    queue(job, false);
+}
+
+/// Runs `job` on a pipeline worker before the jobs waiting: a shader library
+/// a draw is waiting for, which links in a fraction of the time of the
+/// optimised pipelines queued with it.
+fn background_first(job: Box<dyn FnOnce() + Send>) {
+    queue(job, true);
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The workers' jobs: those to run first, then the rest, each in order.
+type Queues = (std::sync::Mutex<[std::collections::VecDeque<Job>; 2]>, std::sync::Condvar);
+
+fn queue(job: Job, first: bool) {
+    static Q: std::sync::OnceLock<Arc<Queues>> = std::sync::OnceLock::new();
+    let q = Q.get_or_init(|| {
+        let q: Arc<Queues> = Arc::new(Default::default());
         for i in 0..3 {
-            let rx = rx.clone();
+            let q = q.clone();
             let _ = std::thread::Builder::new().name(format!("swrc-pipeline-{i}")).spawn(move || {
                 loop {
-                    let job = rx.lock().unwrap().recv();
-                    match job {
-                        Ok(j) => j(),
-                        Err(_) => return,
-                    }
+                    let job = {
+                        let mut jobs = q.0.lock().unwrap();
+                        loop {
+                            match jobs[0].pop_front().or_else(|| jobs[1].pop_front()) {
+                                Some(j) => break j,
+                                None => jobs = q.1.wait(jobs).unwrap(),
+                            }
+                        }
+                    };
+                    job();
                 }
             });
         }
-        std::sync::Mutex::new(tx)
+        q
     });
-    let _ = tx.lock().unwrap().send(job);
+    q.0.lock().unwrap()[if first { 0 } else { 1 }].push_back(job);
+    q.1.notify_one();
 }
 
 /// Saves after this many new pipelines (and when the device goes away).
@@ -920,6 +988,8 @@ impl Cache {
             building: Default::default(),
             vk_cache: vk::PipelineCache::null(),
             unsaved: 0,
+            libs: Default::default(),
+            retired: Vec::new(),
         }
     }
 
@@ -1050,7 +1120,9 @@ impl Cache {
 
     /// The pipeline for `key` (created on first use).
     pub fn get(&mut self, dev: &Device, key: &Key, stages: &[StageInput]) -> Result<Arc<Pipeline>, String> {
-        if let Some(p) = self.pipelines.get(key) {
+        if let Some(p) = self.pipelines.get(key)
+            && !p.linked
+        {
             return Ok(p.clone());
         }
         self.collect(dev);
@@ -1060,7 +1132,14 @@ impl Cache {
         if let Some(e) = self.failed.get(key) {
             return Err(e.clone());
         }
+        let sync = crate::env_flag!("SWRC_SYNC_PIPELINES");
         if self.building.contains(key) {
+            // Its shader libraries may be ready by now.
+            if !sync
+                && let Some(p) = self.link(dev, key, stages, false)
+            {
+                return Ok(p);
+            }
             // A draw that must wait waits for the worker that has it.
             let from = std::time::Instant::now();
             while draws_wait() && self.building.contains(key) && from.elapsed().as_secs() < 10 {
@@ -1073,8 +1152,23 @@ impl Cache {
                 (None, None) => Err(PENDING.into()),
             };
         }
-        if !crate::env_flag!("SWRC_SYNC_PIPELINES") && !draws_wait() {
-            return self.build_in_background(dev, key, stages);
+        // Linked from libraries for now (or skipped while they compile, or
+        // made here for a draw that waits when they cannot be had); the
+        // optimised pipeline is built in the background in either case.
+        // A draw that waits compiles the libraries it lacks: each is about
+        // half the optimised pipeline's compile, and the next pipeline with
+        // either stage needs no compile here at all.
+        let linked = if sync { None } else { self.link(dev, key, stages, draws_wait()) };
+        // SWRC_GPL_ONLY=1 (debugging): linked pipelines are kept, no
+        // optimised ones are built for them.
+        if let Some(p) = &linked
+            && crate::env_flag!("SWRC_GPL_ONLY")
+        {
+            return Ok(p.clone());
+        }
+        if !sync && (linked.is_some() || !draws_wait()) {
+            let r = self.build_in_background(dev, key, stages);
+            return linked.map_or(r, Ok);
         }
         let r = self.create(dev, key, stages);
         match &r {
@@ -1112,6 +1206,8 @@ impl Cache {
                 bindings,
                 push,
                 again,
+                frag_set_layout: vk::DescriptorSetLayout::null(),
+                linked: false,
             });
             CREATE_US.fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1151,12 +1247,13 @@ impl Cache {
 
     /// Takes in the pipelines the workers finished.
     fn collect(&mut self, dev: &Device) {
+        self.collect_libs();
         // Warm-up pipelines: kept when built; one that failed is left to
         // its first draw to try again (and report).
         for (key, r) in std::mem::take(&mut *WARMED.lock().unwrap()) {
             self.building.remove(&key);
             if let Ok(p) = r {
-                self.pipelines.insert(key, Arc::new(p));
+                self.install(key, p);
             }
         }
         let done = std::mem::take(&mut *BUILT.lock().unwrap());
@@ -1166,8 +1263,10 @@ impl Cache {
                 Ok(p) => {
                     remember(&key);
                     self.unsaved += 1;
-                    self.pipelines.insert(key, Arc::new(p));
+                    self.install(key, p);
                 }
+                // A linked pipeline stands in for good.
+                Err(e) if self.pipelines.contains_key(&key) => eprintln!("[vk] kept the linked pipeline: {e}"),
                 Err(e) => {
                     self.failed.insert(key, e);
                 }
@@ -1175,6 +1274,31 @@ impl Cache {
         }
         if self.unsaved >= SAVE_EVERY {
             self.save_in_background(&dev.device);
+        }
+    }
+
+    /// Puts a finished pipeline in place; a linked one it replaces is
+    /// destroyed once the submissions that may use it are done.
+    fn install(&mut self, key: Key, p: Pipeline) {
+        if let Some(old) = self.pipelines.insert(key, Arc::new(p))
+            && old.linked
+        {
+            self.loops.remove(&old.pipeline);
+            self.retired.push((old.pipeline, super::backend::SLOTS * 2));
+        }
+    }
+
+    /// After a submission completed: destroys the replaced linked pipelines
+    /// whose time is up (command buffers in flight are fewer than the count).
+    pub fn tick(&mut self, d: &ash::Device) {
+        if self.retired.is_empty() {
+            return;
+        }
+        for (_, left) in &mut self.retired {
+            *left -= 1;
+        }
+        for (p, _) in self.retired.extract_if(.., |(_, left)| *left == 0) {
+            unsafe { d.destroy_pipeline(p, None) };
         }
     }
 
@@ -1236,6 +1360,8 @@ impl Cache {
                 bindings: list,
                 push,
                 again: None,
+                frag_set_layout: vk::DescriptorSetLayout::null(),
+                linked: false,
             }))
         })();
         if r.is_ok() {
@@ -1271,6 +1397,8 @@ impl Cache {
             bindings,
             push,
             again: Again::of(dev, key, &infos),
+            frag_set_layout: vk::DescriptorSetLayout::null(),
+            linked: false,
         }))
     }
 
@@ -1287,6 +1415,9 @@ impl Cache {
             for p in self.loops.drain().filter_map(|(_, v)| v) {
                 d.destroy_pipeline(p, None);
             }
+            for (p, _) in self.retired.drain(..) {
+                d.destroy_pipeline(p, None);
+            }
             for (s, l, _) in self.layouts.values() {
                 d.destroy_pipeline_layout(*l, None);
                 d.destroy_descriptor_set_layout(*s, None);
@@ -1295,6 +1426,7 @@ impl Cache {
                 d.destroy_shader_module(*m, None);
             }
         }
+        self.destroy_libs(d);
         self.pipelines.clear();
         self.compute.clear();
         self.layouts.clear();

@@ -1072,7 +1072,10 @@ pub fn handler(name: &str) -> Option<Handler> {
             c.w32(out, i);
             c.ret(0);
         }),
-        "nvnWindowSetPresentInterval" => h(|c| c.w32(c.arg(0) + win::INTERVAL, forced_interval(c.arg(1) as u32))),
+        "nvnWindowSetPresentInterval" => h(|c| {
+            hold_thirty(c);
+            c.w32(c.arg(0) + win::INTERVAL, forced_interval(c.arg(1) as u32))
+        }),
         "nvnWindowGetPresentInterval" => h(|c| c.ret(c.r32(c.arg(0) + win::INTERVAL) as u64)),
         "nvnWindowSetCrop" => h(|c| {
             let w = c.arg(0);
@@ -1092,6 +1095,153 @@ pub fn handler(name: &str) -> Option<Handler> {
 }
 
 /// The present interval to use instead of the title's (SWRC_FORCE_INTERVAL).
+static HOLD_THIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Breath of the Wild (1.9.0): 20 fps only when the game is slow for a
+/// while (quirks.rs). Its frame loop (sead GameFrameworkNx) times each frame
+/// (framework + 0x250, ticks of 19.2 MHz) and after three frames in a row
+/// over 1.9 refreshes goes from a present interval of 2 to 3, capped by the
+/// highest interval it may pick (framework + 0x234, 3); its time step
+/// follows the interval. One burst of new shaders or streamed textures
+/// held it at 20 fps for a while, which on a Steam Deck is most of the
+/// time spent turning the camera. The cap is kept at 2 unless most frames
+/// of the last stretch were slow; then the game's own rule decides again
+/// (it goes back to 2 by itself, and the cap returns to 2 once fewer than
+/// half as many frames are slow). Read from Savage Wind Recomp's
+/// `nvnWindowSetPresentInterval` (MIT).
+pub fn set_hold_thirty(on: bool) {
+    HOLD_THIRTY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The frame loop's return address from setting the interval in 1.9.0
+/// (main + 0x11267c4), and the words before it (ldr x8, [x19];
+/// mov x0, x19; ldr x8, [x8, #0x130]; blr x8).
+const FRAME_LOOP_LR: u64 = 0x912_c7c4;
+const FRAME_LOOP_CODE: [u32; 4] = [0xf940_0268, 0xaa13_03e0, 0xf940_9908, 0xd63f_0100];
+
+struct Hold {
+    /// (when, slow) of the frames of the last stretch.
+    frames: std::collections::VecDeque<(std::time::Instant, bool)>,
+    /// The game's own highest interval (3).
+    own_max: u32,
+    open: bool,
+    checked: Option<bool>,
+    // Figures for the log: frames at 3, bursts kept at 30, times opened.
+    at_three: u64,
+    held: u64,
+    opened: u64,
+    run: u32,
+    frames_seen: u64,
+    last: Option<std::time::Instant>,
+}
+
+fn hold_thirty(c: &mut Call) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !HOLD_THIRTY.load(Relaxed) || c.cpu.x[30] != FRAME_LOOP_LR {
+        return;
+    }
+    static S: std::sync::Mutex<Option<Hold>> = std::sync::Mutex::new(None);
+    static SETTINGS: std::sync::OnceLock<(std::time::Duration, f64)> = std::sync::OnceLock::new();
+    // SWRC_BOTW_HOLD30=<ms>: the stretch (default 1500); 0: the game's own
+    // rule. SWRC_BOTW_HOLD30_SHARE=<percent> of its frames slow (default 70).
+    let (span, share) = *SETTINGS.get_or_init(|| {
+        let ms = crate::envs::var("SWRC_BOTW_HOLD30").and_then(|v| v.parse::<u64>().ok()).unwrap_or(1500);
+        let share = crate::envs::var("SWRC_BOTW_HOLD30_SHARE").and_then(|v| v.parse::<f64>().ok()).unwrap_or(70.0);
+        (std::time::Duration::from_millis(ms), (share / 100.0).clamp(0.05, 1.0))
+    });
+    if span.is_zero() {
+        return;
+    }
+    let mut g = S.lock().unwrap();
+    let s = g.get_or_insert_with(|| Hold {
+        frames: Default::default(),
+        own_max: 0,
+        open: false,
+        checked: None,
+        at_three: 0,
+        held: 0,
+        opened: 0,
+        run: 0,
+        frames_seen: 0,
+        last: None,
+    });
+    let ok = *s.checked.get_or_insert_with(|| {
+        let ok = (0..4).all(|i| c.r32(FRAME_LOOP_LR - 16 + 4 * i) == FRAME_LOOP_CODE[i as usize]);
+        if !ok {
+            c.k.log_line("[hold30] not the frame loop of 1.9.0: the game's own rule for 20 fps".to_string());
+        }
+        ok
+    });
+    if !ok {
+        return;
+    }
+    let fw = c.cpu.x[19];
+    let game_ms = c.r64(fw + 0x250) as f64 / 19_200.0;
+    let now = std::time::Instant::now();
+    let interval = c.r32(fw + 0x270);
+    // Slow for 30 fps by the game's own measure, or (at 30 fps) by the time
+    // the frame took: with the CPU busy elsewhere its measure stayed under
+    // 1.9 refreshes while frames took 50 ms (slow motion at 30 fps).
+    let wall_ms = s.last.map_or(0.0, |t| now.duration_since(t).as_secs_f64() * 1000.0);
+    s.last = Some(now);
+    let slow = game_ms > 1.9 * 16.667 || (interval < 3 && wall_ms > 36.0);
+    s.frames.push_back((now, slow));
+    while s.frames.front().is_some_and(|(t, _)| now.duration_since(*t) > span) {
+        s.frames.pop_front();
+    }
+    // A stretch, not a few frames around a pause (a load): at least one
+    // frame per 100 ms of it.
+    let full = s.frames.front().is_some_and(|(t, _)| now.duration_since(*t) * 10 >= span * 9)
+        && s.frames.len() as u128 * 100 >= span.as_millis();
+    let n = s.frames.len().max(1) as f64;
+    let part = s.frames.iter().filter(|f| f.1).count() as f64 / n;
+    if s.own_max == 0 {
+        s.own_max = c.r32(fw + 0x234);
+        c.k.log_line(format!(
+            "[hold30] Breath of the Wild: 20 fps only after {} ms with {:.0}% of frames slow (its highest interval {})",
+            span.as_millis(),
+            share * 100.0,
+            s.own_max
+        ));
+    }
+    if s.own_max <= 2 {
+        return;
+    }
+    let was = s.open;
+    if !s.open && full && part >= share {
+        s.open = true;
+        s.opened += 1;
+    } else if s.open && part < share / 2.0 {
+        s.open = false;
+    }
+    // Three slow frames in a row the game would have gone to 20 fps for.
+    s.run = if slow { s.run + 1 } else { 0 };
+    if s.run == 3 && !s.open {
+        s.held += 1;
+    }
+    if interval >= 3 {
+        s.at_three += 1;
+    }
+    s.frames_seen += 1;
+    let log = crate::env_flag!("SWRC_LOG_INTERVAL");
+    if log && was != s.open {
+        eprintln!(
+            "[hold30] frame {}: {} ({:.0}% of the last {} frames slow, this one {game_ms:.1} ms)",
+            super::cmd::PRESENTS.load(Relaxed),
+            if s.open { "20 fps allowed" } else { "held at 30 fps" },
+            part * 100.0,
+            s.frames.len()
+        );
+    }
+    if s.frames_seen.is_multiple_of(1800) {
+        c.k.log_line(format!(
+            "[hold30] {} frames: {} at 20 fps, {} slow bursts kept at 30, 20 fps allowed {} times",
+            s.frames_seen, s.at_three, s.held, s.opened
+        ));
+    }
+    c.w32(fw + 0x234, if s.open { s.own_max } else { 2 });
+}
+
 fn forced_interval(asked: u32) -> u32 {
     // SWRC_LOG_INTERVAL: log each change of the interval the title asks for
     // (a title that switches between 2 and 3 runs at an uneven 20-30 fps).

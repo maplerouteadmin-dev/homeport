@@ -1,10 +1,19 @@
-# Mario Kart 8 Deluxe (update v23, SDK 4.4.0): recompile settings, used by
-# `swrc recomp` for this title id.
+# Mario Kart 8 Deluxe (update 4.0.1, v23, SDK 4.4.0): recompile settings, used
+# by `swrc recomp` for this title id.
 
 # Its SDK module has functions that end in a call that never returns, right
 # before the next function, as in Mario Tennis Aces: lifted with everything
 # after them they made one 379 MB C file (1.0 GB in all; 573 MB with this).
 end_at_starts = true
+
+# The menus' preview clips (UI/cmn/movie/MovieMenu.mp4, H.264) go through an
+# SDK 4 movie::Decoder (no priority argument, as in Mario Tennis Aces): its
+# constructor is taken over (movie.rs) so the host's H.264 decoder plays
+# them. Without it the preview panel stayed black.
+hle_try = [
+    "_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeE",
+    "_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeE",
+]
 
 # The two switches the analysis missed (suspect_jump_tables).
 # main: a five-way switch (x8 <= 4), table at 0x8f732c8.

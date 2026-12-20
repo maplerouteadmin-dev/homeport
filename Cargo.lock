@@ -3652,7 +3652,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swrc-cli"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "aes",
  "anyhow",
@@ -3673,7 +3673,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-formats"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "aes",
  "cipher",
@@ -3688,7 +3688,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-gui"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "arboard",
  "eframe",
@@ -3708,7 +3708,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-profiles"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "image",
  "jpeg-encoder",
@@ -3717,7 +3717,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-recomp"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "cc",
  "flate2",
@@ -3733,7 +3733,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-runtime"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "ab_glyph",
  "ash",
@@ -3753,6 +3753,7 @@ dependencies = [
  "serde",
  "serde_json",
  "swrc-formats",
+ "swrc-profiles",
  "swrc-recomp",
  "swrc-vpx",
  "thiserror 2.0.21",
@@ -3764,20 +3765,22 @@ dependencies = [
 
 [[package]]
 name = "swrc-server"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
+ "flate2",
  "rcgen",
  "ring",
  "rmpv",
  "rustls",
  "serde",
  "serde_json",
+ "swrc-profiles",
 ]
 
 [[package]]
 name = "swrc-vpx"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "cc",
 ]

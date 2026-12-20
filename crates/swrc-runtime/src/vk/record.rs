@@ -67,6 +67,8 @@ pub struct RecDraw {
     pub push: bool,
     /// The set to write and bind otherwise.
     pub set: vk::DescriptorSet,
+    /// A linked pipeline's second set (fragment bindings), or null.
+    pub frag_set: vk::DescriptorSet,
     pub spans: (u32, u32),
     pub buffers: (u32, u32),
     pub images: (u32, u32),
@@ -399,13 +401,20 @@ impl Drop for Worker {
     }
 }
 
+/// How many times the recording thread looks for its next list before it
+/// sleeps (SWRC_RECORD_SPINS, default 2000).
+fn spins() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| crate::envs::var("SWRC_RECORD_SPINS").and_then(|v| v.parse().ok()).unwrap_or(2000))
+}
+
 impl Worker {
     fn run(&mut self, rx: mpsc::Receiver<Msg>, back: mpsc::Sender<Box<Batch>>) {
         loop {
             // The next list usually follows within microseconds: look for
             // it a little before sleeping (a sleep costs the sender a wake).
             let mut msg = None;
-            for _ in 0..2000 {
+            for _ in 0..spins() {
                 match rx.try_recv() {
                     Ok(m) => {
                         msg = Some(m);
@@ -620,6 +629,7 @@ impl Worker {
                     r.layout,
                     r.push,
                     r.set,
+                    r.frag_set,
                     buffers,
                     images,
                     spans

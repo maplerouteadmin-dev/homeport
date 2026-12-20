@@ -55,7 +55,7 @@ them together, with `swrc_xlate` beside them (`tools/package.ps1` and
 ```text
 swrc extract --keys prod.keys --nsp game.nsp|game.xci [--update update.nsp] --out game
 swrc fonts   --keys prod.keys --firmware <emulator's firmware folder> --out game/fonts
-swrc shaders --romfs game/romfs --out game/shader_cache
+swrc shaders --romfs game/romfs.bin --out game/shader_cache
 swrc recomp  --input game/exefs --out game/recomp [--config game.toml]
 swrc build   --recomp game/recomp                     # -> recomp/game.dll (.so)
 swrc run     --module game/recomp/game.dll --romfs game/romfs.bin --shared-fonts game/fonts --saves game/save
@@ -68,8 +68,14 @@ Homeport runs the same commands (`crates/swrc-gui/src/main.rs`,
   game card image: `swrc_formats::xci` reads the secure partition's NCAs;
   an update carried on the card is used as the update).
 - `extract` writes `meta.json`, the ExeFS (raw NSOs, `main.npdm`, and an
-  ELF per NSO for Ghidra), the RomFS tree and image, and `control/` (the
-  game's name and icons). With `--update`, the update's ExeFS replaces the
+  ELF per NSO for Ghidra), the RomFS image (`romfs.bin`), and `control/`
+  (the game's name and icons). `--browse` (or `SWRC_BROWSE=1`) also
+  unpacks every RomFS file into `romfs/` to look through: as much space
+  again, and nothing in Homeport needs it (`shaders` and `nros` read
+  `romfs.bin` in place). Before writing anything it checks that the drive
+  has room (`swrc check-space` takes the same arguments and only checks;
+  `SWRC_NO_SPACE_CHECK=1` skips it). `swrc remove-romfs-folder --game
+  <folder> [--dry-run]` removes the `romfs/` copy earlier versions left. With `--update`, the update's ExeFS replaces the
   base one and its RomFS is the base RomFS patched through BKTR.
 - `recomp` writes one C function per guest function (`swrc_funcs_N.c`), the
   address table for indirect calls, the module image, `swrc_modules.json`,

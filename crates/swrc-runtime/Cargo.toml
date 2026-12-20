@@ -1,6 +1,6 @@
 [package]
 name = "swrc-runtime"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2024"
 
 [dependencies]
@@ -8,6 +8,7 @@ edition = "2024"
 opus1 = "0.3"
 # nn::movie: VP8/VP9 (vendored libvpx) and Vorbis (pure Rust).
 swrc-vpx = { path = "../swrc-vpx" }
+swrc-profiles = { path = "../swrc-profiles" }
 lewton = "0.10"
 libloading = "0.8"
 minifb = "0.28"

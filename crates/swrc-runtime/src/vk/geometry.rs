@@ -236,8 +236,9 @@ impl Backend {
         if (r.addr, r.size, r.submit) == (addr, size, submit) && crate::memory::unwritten_since(addr, size, r.writes) {
             return Some((r.buffer, r.off));
         }
-        let (buffer, off) = self.look_up(mem, addr, size, submit)?;
-        let writes = self.geo.meshes.get(&(addr, size))?.writes;
+        // (The count comes back with it: a second look in the big table
+        // missed the caches again.)
+        let (buffer, off, writes) = self.look_up(mem, addr, size, submit)?;
         self.geo.recent[i] = Recent {
             addr,
             size,
@@ -249,7 +250,7 @@ impl Backend {
         Some((buffer, off))
     }
 
-    fn look_up(&mut self, mem: &GuestMemory, addr: u64, size: u64, submit: u64) -> Option<(vk::Buffer, u64)> {
+    fn look_up(&mut self, mem: &GuestMemory, addr: u64, size: u64, submit: u64) -> Option<(vk::Buffer, u64, u64)> {
         use std::sync::atomic::Ordering::Relaxed;
         let g = &mut self.geo;
         if submit > g.swept + 512 {
@@ -268,14 +269,15 @@ impl Backend {
         if m.checked == submit {
             let (a, off) = m.at?;
             if crate::memory::unwritten_since(addr, size, m.writes) {
-                return Some((g.arenas[a as usize].buffer, off));
+                return Some((g.arenas[a as usize].buffer, off, m.writes));
             }
         }
         if submit < m.skip_until {
             return None;
         }
         m.checked = submit;
-        m.writes = crate::memory::write_count();
+        let writes = crate::memory::write_count();
+        m.writes = writes;
         STATS[0].fetch_add(1, Relaxed);
         g.ask(&mut self.watch, mem, addr, size, submit)?;
         let m = g.meshes.get_mut(&(addr, size))?;
@@ -285,7 +287,7 @@ impl Backend {
         if unwritten {
             STATS[1].fetch_add(1, Relaxed);
             if let Some((a, off)) = m.at {
-                return Some((g.arenas[a as usize].buffer, off));
+                return Some((g.arenas[a as usize].buffer, off, writes));
             }
             // Read after the pages were asked about: a write during the
             // copy shows the next time.
@@ -299,7 +301,7 @@ impl Backend {
             let buffer = arena.buffer;
             g.meshes.get_mut(&(addr, size))?.at = Some((a, off));
             STATS[2].fetch_add(1, Relaxed);
-            return Some((buffer, off));
+            return Some((buffer, off, writes));
         }
         let at = m.at.take();
         // (A new epoch says nothing about this mesh.)

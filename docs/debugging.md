@@ -120,7 +120,7 @@ repeatable runs, and `--saves <copy>` so a test never touches a real save.
 | `SWRC_GPU_INDIRECT=1`, `SWRC_NO_GPU_INDIRECT=1` | Indirect draws take their instance count on the GPU, after the compute shader that counts what is in view (on for Echoes of Wisdom, whose trees flickered and had no leaves), or from guest memory when the draw is recorded. `SWRC_INDIRECTLOG=1` prints the counts read there, and once a frame how many of the last frame's had changed since (were read too early). |
 | `SWRC_SKIPLOG=1` | Every draw and dispatch left out, with the frame and the reason (a shader or pipeline not ready, transform feedback). |
 | `SWRC_BATCHES=1` | When each instanced draw (indices x instances) comes into the picture and when it goes: tells in which frame plants or rocks appear without looking at pictures. |
-| `SWRC_DRAW_BT=<indices>x<instances>[x<how many>]` | The guest call stack and registers the first times (default 4) the title records that instanced draw. |
+| `SWRC_DRAW_BT=<indices>x<instances>[x<how many>]` | The guest call stack and registers the first times (default 4) the title records that instanced draw; `<count>x0` catches a plain DrawArrays of that many vertices. |
 | `SWRC_SLOW_SHADERS=ms[:from-to[:key]]`, `SWRC_DELAY_READS=ms[:MB/s]` | Delays each shader translation (in those frames, of keys holding that text) or each file read of 64 KB and more, to make loading races frequent. Limiting the process to two CPU cores does more. |
 | `SWRC_GPU_INDIRECT_ALL=1` | The same also for draws that start at a later index or instance, which the switch above leaves alone (all of Scarlet's and Violet's; off in every game). |
 | `SWRC_LOSE_DISPATCHES=<key>:<n>` | Leave out the first n dispatches of a compute program, to see what they are for. |

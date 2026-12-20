@@ -615,9 +615,13 @@ pub fn unwritten_since(addr: u64, len: u64, n: u64) -> bool {
 static MAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 thread_local! {
-    /// The last region that held a whole checked range: (MAP_GEN, the
-    /// region map's address, start, end).
-    static LAST_MAPPED: std::cell::Cell<(u64, usize, u64, u64)> = const { std::cell::Cell::new((0, 0, 0, 0)) };
+    /// The last regions that held a whole checked range: (MAP_GEN, the
+    /// region map's address, start, end). Several: a draw reads a texture
+    /// pool, uniform buffers and meshes, often in different regions, and
+    /// with one entry most checks missed and walked the B-tree.
+    static LAST_MAPPED: [std::cell::Cell<(u64, usize, u64, u64)>; 4] = const { [const { std::cell::Cell::new((0, 0, 0, 0)) }; 4] };
+    /// The entry of `LAST_MAPPED` replaced next.
+    static LAST_MAPPED_NEXT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The owning memory's mappings, published on every change, for code that
@@ -817,8 +821,13 @@ impl GuestMemory {
         // frame; two B-tree walks each were ~10% of its time).
         let cur_gen = MAP_GEN.load(std::sync::atomic::Ordering::Relaxed);
         let me = std::sync::Arc::as_ptr(&self.regions) as usize;
-        let (g, m, s, e) = LAST_MAPPED.get();
-        if g == cur_gen && m == me && addr >= s && end <= e {
+        let hit = LAST_MAPPED.with(|l| {
+            l.iter().any(|c| {
+                let (g, m, s, e) = c.get();
+                g == cur_gen && m == me && addr >= s && end <= e
+            })
+        });
+        if hit {
             return true;
         }
         let ok = fully_mapped_in(&self.regions, addr, end);
@@ -826,7 +835,9 @@ impl GuestMemory {
             && let Some((&s, r)) = self.regions.range(..=addr).next_back()
             && end <= s + r.size
         {
-            LAST_MAPPED.set((cur_gen, me, s, s + r.size));
+            let n = LAST_MAPPED_NEXT.get();
+            LAST_MAPPED.with(|l| l[n].set((cur_gen, me, s, s + r.size)));
+            LAST_MAPPED_NEXT.set((n + 1) % 4);
         }
         ok
     }

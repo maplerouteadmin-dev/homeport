@@ -352,6 +352,11 @@ pub struct Device {
     /// colour target it writes, each pixel what earlier draws left there.
     /// Only made use of by titles with `self_reads`.
     pub feedback_loop: bool,
+    /// VK_EXT_graphics_pipeline_library with fast linking: a new pipeline is
+    /// linked on the spot from shader libraries compiled ahead (see
+    /// pipeline::Libraries) while the optimised one is built in the
+    /// background. SWRC_NO_GPL=1: off.
+    pub gpl: bool,
 }
 
 impl Device {
@@ -478,6 +483,23 @@ impl Device {
                 unsafe { instance.get_physical_device_features2(physical, &mut f2) };
                 l.attachment_feedback_loop_layout != 0 && r.dynamic_rendering_local_read != 0
             };
+        // Pipeline libraries, where linking them is fast and the vertex
+        // outputs need not repeat the fragment inputs' interpolation (the
+        // translator decorates the fragment side only).
+        let gpl = !crate::env_flag!("SWRC_NO_GPL")
+            && has(c"VK_EXT_graphics_pipeline_library")
+            && has(c"VK_KHR_pipeline_library")
+            && {
+                let mut f = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+                unsafe { instance.get_physical_device_features2(physical, &mut f2) };
+                let mut p = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p);
+                unsafe { instance.get_physical_device_properties2(physical, &mut p2) };
+                f.graphics_pipeline_library != 0
+                    && p.graphics_pipeline_library_fast_linking != 0
+                    && p.graphics_pipeline_library_independent_interpolation_decoration != 0
+            };
         // What the GPU choked on, told when it is lost (fault.rs).
         let device_fault = has(c"VK_EXT_device_fault") && {
             let mut f = vk::PhysicalDeviceFaultFeaturesEXT::default();
@@ -502,6 +524,8 @@ impl Device {
             (feedback_loop, c"VK_EXT_attachment_feedback_loop_layout"),
             (feedback_loop, c"VK_KHR_dynamic_rendering_local_read"),
             (device_fault, c"VK_EXT_device_fault"),
+            (gpl, c"VK_KHR_pipeline_library"),
+            (gpl, c"VK_EXT_graphics_pipeline_library"),
         ] {
             if on {
                 enabled.push(n.as_ptr());
@@ -562,6 +586,7 @@ impl Device {
         let mut fbl = vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::default().attachment_feedback_loop_layout(true);
         let mut lr = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default().dynamic_rendering_local_read(true);
         let mut flt = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+        let mut gplf = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&enabled)
@@ -586,6 +611,9 @@ impl Device {
         }
         if device_fault {
             info = info.push_next(&mut flt);
+        }
+        if gpl {
+            info = info.push_next(&mut gplf);
         }
         let device = unsafe { instance.create_device(physical, &info, None) }.map_err(|e| format!("vkCreateDevice on {name}: {e}"))?;
         fault::init(device_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device)));
@@ -621,6 +649,9 @@ impl Device {
         let host_memory = host_memory.then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
         #[cfg(target_os = "linux")]
         let export = export.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
+        if gpl {
+            eprintln!("[vk] new pipelines are linked from shader libraries first (SWRC_NO_GPL=1: off)");
+        }
         let max_push = push_props.max_push_descriptors;
         let push = push.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
         COPIES_GUEST.store(!(host_memory.is_some() && import_wanted), std::sync::atomic::Ordering::Relaxed);
@@ -646,6 +677,7 @@ impl Device {
             anisotropy: core.sampler_anisotropy != 0,
             precise_queries: core.occlusion_query_precise != 0,
             feedback_loop,
+            gpl,
         })
     }
 

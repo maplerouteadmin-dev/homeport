@@ -42,6 +42,20 @@ pub fn set_clock_on_acquire(on: bool) {
     CLOCK_ON_ACQUIRE.store(on, Ordering::Relaxed);
 }
 
+/// Video pictures handed out one by one, in order, each with its own time
+/// (as audio is), not paced by the wall clock: for a title that keeps its
+/// own clock and wants the picture whose time is exactly its next one,
+/// dropping the others (Mario Kart 8 Deluxe's menu clips). A quirk.
+static TITLE_PACED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_title_paced(on: bool) {
+    TITLE_PACED.store(on, Ordering::Relaxed);
+}
+
+fn title_paced() -> bool {
+    TITLE_PACED.load(Ordering::Relaxed)
+}
+
 const CTORS: [&str; 4] = [
     "_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi",
     "_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi",
@@ -319,6 +333,7 @@ fn spawn_worker(d: &Shared, make: Box<dyn FnOnce() -> VideoDec + Send>) -> Optio
         }
         let mut dec = make();
         let mut generation = 0;
+        let mut times = std::collections::BTreeSet::<i64>::new();
         loop {
             let job = {
                 let mut j = worker.jobs.lock().unwrap();
@@ -335,6 +350,14 @@ fn spawn_worker(d: &Shared, make: Box<dyn FnOnce() -> VideoDec + Send>) -> Optio
             if job.generation != generation {
                 generation = job.generation;
                 dec.flush();
+                times.clear();
+            }
+            // A title that keeps its own clock (title_paced) needs each
+            // picture's own time: with B-frames, pictures come out in
+            // display order, a few inputs late, so a picture takes the
+            // earliest time not yet given out, not its input's.
+            if title_paced() && !job.data.is_empty() {
+                times.insert(job.pts);
             }
             let mut pictures = dec.decode(&job.data, job.pts);
             if job.flags & FLAG_EOS != 0 {
@@ -359,9 +382,10 @@ fn spawn_worker(d: &Shared, make: Box<dyn FnOnce() -> VideoDec + Send>) -> Optio
                 if g.width == 0 {
                     (g.width, g.height) = (w, h);
                 }
+                let pts = if title_paced() { times.pop_first().unwrap_or(job.pts) } else { job.pts };
                 g.push(Frame {
                     data: nv12,
-                    pts: job.pts,
+                    pts,
                     flags: 0,
                     rgba,
                 });
@@ -994,7 +1018,7 @@ fn acquire_output_buffer_index(c: &mut GuestCall) {
     }
     let (idx, pts, flags, remaining);
     let mut input_back = false;
-    if g.audio() {
+    if g.audio() || title_paced() {
         let Some(front) = g.decoded.front() else { return c.ret(NO_OUTPUT_BUFFER) };
         if front.flags & FLAG_EOS != 0 {
             // The end only once every earlier buffer is back.
@@ -1193,7 +1217,20 @@ fn get_output_buffer(c: &mut GuestCall) {
         } else {
             let now = Instant::now();
             g.last_copy = Some(now);
-            if g.play_start.is_none() {
+            if title_paced() {
+                // The picture handed out with this buffer.
+                if let Some(f) = g.active.get(&i) {
+                    let f = Frame {
+                        data: f.data.clone(),
+                        pts: f.pts,
+                        flags: f.flags,
+                        rgba: f.rgba.clone(),
+                    };
+                    if !f.data.is_empty() {
+                        g.current = f;
+                    }
+                }
+            } else if g.play_start.is_none() {
                 g.play_start = Some(now);
                 if g.decoded.front().is_some_and(|f| f.flags & FLAG_EOS == 0) {
                     let f = g.decoded.pop_front().unwrap();
@@ -1213,7 +1250,7 @@ fn get_output_buffer(c: &mut GuestCall) {
             }
             // The converted picture (texture rows) when the decode thread
             // made one; the NV12 picture is not copied then.
-            if cap == 8 && g.current.rgba.is_some() {
+            if (cap == 8 || g.out_format == 3) && g.current.rgba.is_some() {
                 rgba = g.current.rgba.clone();
                 Vec::new()
             } else {
@@ -1223,9 +1260,12 @@ fn get_output_buffer(c: &mut GuestCall) {
         // Output format 3 (Link's Awakening): the title's Buffer wraps an
         // NVNtexture (8 bytes: its address); the decoder blits the picture
         // into that texture. Format 4 (Animal Crossing): the picture is
-        // copied into the title's buffer.
+        // copied into the title's buffer. Skyward Sword HD's texture Buffer
+        // says its capacity is the texture's size (1920x1080x4): copied
+        // there, the NV12 picture overwrote the extractor thread's
+        // ThreadType, and its next allocation crashed.
         let len = if g.audio() { data.len() } else { g.current.data.len() };
-        let to_texture = !g.audio() && cap == 8 && len > 8;
+        let to_texture = !g.audio() && (cap == 8 || g.out_format == 3) && len > 8;
         let (pw, ph) = (g.width.max(0) as usize, g.height.max(0) as usize);
         let n = if to_texture || cap == 0 { len } else { len.min(cap) };
         if g.copied.is_multiple_of(300) {
@@ -1316,7 +1356,7 @@ fn release_output_buffer_index(c: &mut GuestCall) {
         if !g.started {
             return c.ret(OK);
         }
-        let avail = if g.audio() {
+        let avail = if g.audio() || title_paced() {
             !g.eos_sent
                 && !g.free_outputs.is_empty()
                 && g.decoded

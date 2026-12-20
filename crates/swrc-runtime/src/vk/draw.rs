@@ -38,6 +38,15 @@ pub fn set_storage_past_size(bytes: u64) {
     STORAGE_PAST_SIZE.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The same for uniform buffers: Groove Coaster binds 0x15c bytes of its
+/// score's block and its vertex shader reads the score's digits up to 0x174;
+/// Vulkan's zeros past 0x160 drew 232,197 as "0,000,197" (quirks.rs). 0: off.
+static UNIFORM_PAST_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_uniform_past_size(bytes: u64) {
+    UNIFORM_PAST_SIZE.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Pools imported ahead of first use by a background thread: importing a
 /// large pool takes tens of milliseconds, which used to land in the middle
 /// of a frame the first time the GPU read from it.
@@ -294,6 +303,9 @@ const BLOCK: usize = 0x1_0000;
 const BLOCKS: usize = 16;
 const MAX_BLOCKS: usize = 256;
 
+/// Entries of `Resources::import_free`.
+const IMPORT_FREE: usize = 4096;
+
 /// The bytes of `b` up to its last that isn't zero.
 fn used_bytes(b: &[u8]) -> usize {
     let (chunks, rest) = b.as_chunks::<64>();
@@ -335,6 +347,15 @@ pub struct Resources {
     last_pool_next: usize,
     /// Base, size and buffer of the last imported range used.
     last_imported: Option<(u64, u64, vk::Buffer)>,
+    /// `imported` as a sorted list for `imported_at` (made again after a
+    /// change): (base, end, buffer, the largest end up to here). A range in
+    /// no import (most of a draw's buffers, where memory is copied) was a
+    /// walk over every import below it, a twentieth of the queue thread on
+    /// a Steam Deck.
+    import_list: Option<Vec<(u64, u64, vk::Buffer, u64)>>,
+    /// 64 KiB granules no import touches (granule + 1, by granule modulo
+    /// the size; cleared with `import_list`): where most look-ups end.
+    import_free: Box<[u64]>,
     /// (descriptor, depth compare, anisotropy) -> sampler.
     samplers: crate::fasthash::FastMap<SamplerKey, vk::Sampler>,
     /// The last few sampler lookups (a draw's textures usually have
@@ -505,6 +526,8 @@ impl Resources {
             last_pool: [(u64::MAX, 0, 0); 4],
             last_pool_next: 0,
             last_imported: None,
+            import_list: None,
+            import_free: vec![0; IMPORT_FREE].into_boxed_slice(),
             samplers: Default::default(),
             last_sampler: [None; 4],
             last_sampler_next: 0,
@@ -569,6 +592,7 @@ impl Resources {
     /// After the active slot's submission completed: transient memory and
     /// descriptors are free.
     pub fn reset(&mut self, d: &ash::Device) {
+        self.pipelines.tick(d);
         self.shared.clear();
         self.copies.clear();
         *self.recent_copies = no_copies();
@@ -861,15 +885,45 @@ impl Resources {
         // it, was bound as a copy and the compute shader's writes were lost
         // (stage models drawn from stale vertices as giant slabs).
         // Chunks are at most 1 GiB; a pool imported by itself can be larger.
-        for (&base, i) in self.imported.range(..=addr).rev() {
-            if addr - base > 1 << 36 {
+        let granule = addr >> 16;
+        let one_granule = (end.max(addr + 1) - 1) >> 16 == granule;
+        let slot = granule as usize % IMPORT_FREE;
+        if self.import_list.is_none() {
+            self.import_free.fill(0);
+        } else if one_granule && self.import_free[slot] == granule + 1 {
+            return None;
+        }
+        // (The same walk, nearest first, over a list that says when no
+        // import further down reaches `end`.)
+        let list = self.import_list.get_or_insert_with(|| {
+            let mut reach = 0;
+            self.imported
+                .iter()
+                .filter_map(|(&base, i)| i.as_ref().map(|i| (base, i)))
+                .map(|(base, i)| {
+                    reach = reach.max(base + i.size);
+                    (base, base + i.size, i.buffer, reach)
+                })
+                .collect()
+        });
+        let mut n = list.partition_point(|e| e.0 <= addr);
+        while n > 0 {
+            n -= 1;
+            let (base, top, buffer, reach) = list[n];
+            if reach < end || addr - base > 1 << 36 {
                 break;
             }
-            if let Some(i) = i
-                && end <= base + i.size
-            {
-                self.last_imported = Some((base, i.size, i.buffer));
-                return Some((i.buffer, addr - base));
+            if end <= top {
+                self.last_imported = Some((base, top - base, buffer));
+                return Some((buffer, addr - base));
+            }
+        }
+        // Remembered when no import starts in its granule or reaches into it.
+        if one_granule {
+            let (start, stop) = (granule << 16, (granule + 1) << 16);
+            let below = list.partition_point(|e| e.0 < stop);
+            if below == 0 || list[below - 1].3 <= start {
+                self.import_free[slot] = granule + 1;
             }
         }
         None
@@ -911,6 +965,7 @@ impl Resources {
             {
                 self.outgrown.push(old);
                 self.last_imported = None;
+                self.import_list = None;
             }
             #[cfg(target_os = "linux")]
             if dev.export.is_some() && !self.imported.contains_key(&cbase) {
@@ -945,6 +1000,7 @@ impl Resources {
                     None => cbase,
                 };
                 self.imported.insert(key, r);
+                self.import_list = None;
             } else if cbase != base
                 && !crate::env_flag!("SWRC_NO_SELF_IMPORT")
                 && !self.imported.contains_key(&base)
@@ -960,6 +1016,7 @@ impl Resources {
                     eprintln!("[import] pool 0x{base:x}+0x{psize:x} by itself (chunk 0x{cbase:x} taken)");
                 }
                 self.imported.insert(base, r);
+                self.import_list = None;
             }
             if let Some(r) = self.imported_at(addr, end) {
                 return Ok(r);
@@ -1008,6 +1065,7 @@ impl Resources {
             }
             if !old.is_empty() {
                 self.last_imported = None;
+                self.import_list = None;
             }
             !old.is_empty()
         }
@@ -1376,6 +1434,8 @@ impl Resources {
             }
             #[cfg(target_os = "linux")]
             self.outgrown.extend(self.retired.drain(..).map(|(i, _)| i));
+            self.import_list = None;
+            self.last_imported = None;
             for i in std::mem::take(&mut self.imported).into_values().flatten().chain(self.outgrown.drain(..)) {
                 d.destroy_buffer(i.buffer, None);
                 d.free_memory(i.memory, None);
@@ -1465,6 +1525,7 @@ pub(crate) fn record_descriptors(
     layout: vk::PipelineLayout,
     push: bool,
     set: vk::DescriptorSet,
+    frag_set: vk::DescriptorSet,
     buffer_infos: &[vk::DescriptorBufferInfo],
     image_infos: &[vk::DescriptorImageInfo],
     spans: impl Iterator<Item = (u32, vk::DescriptorType, bool, usize, usize)>,
@@ -1490,7 +1551,13 @@ pub(crate) fn record_descriptors(
     for (binding, ty, buffer, start, n) in spans {
         // `WriteDescriptorSet` only carries raw pointers. They remain valid
         // through the Vulkan call below; the info lists are not changed.
-        let mut w: vk::WriteDescriptorSet<'static> = vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding).descriptor_type(ty);
+        // A linked pipeline's fragment bindings are in a set of their own.
+        let dst = if frag_set != vk::DescriptorSet::null() && binding >= super::pipeline::FRAGMENT_BASE {
+            frag_set
+        } else {
+            set
+        };
+        let mut w: vk::WriteDescriptorSet<'static> = vk::WriteDescriptorSet::default().dst_set(dst).dst_binding(binding).descriptor_type(ty);
         w.descriptor_count = n as u32;
         if texel_types.contains(&ty) {
             let at = texel.len();
@@ -1520,7 +1587,11 @@ pub(crate) fn record_descriptors(
             _ => {
                 k.push = None;
                 dv.update_descriptor_sets(writes, &[]);
-                dv.cmd_bind_descriptor_sets(cb, point, layout, 0, &[set], &[]);
+                if frag_set != vk::DescriptorSet::null() {
+                    dv.cmd_bind_descriptor_sets(cb, point, layout, 0, &[set, frag_set], &[]);
+                } else {
+                    dv.cmd_bind_descriptor_sets(cb, point, layout, 0, &[set], &[]);
+                }
             }
         }
     }
@@ -1531,6 +1602,7 @@ pub(crate) struct RecDescriptors {
     layout: vk::PipelineLayout,
     push: bool,
     set: vk::DescriptorSet,
+    frag_set: vk::DescriptorSet,
     spans: (u32, u32),
     buffers: (u32, u32),
     images: (u32, u32),
@@ -1910,6 +1982,11 @@ impl Backend {
                                 if ty == vk::DescriptorType::UNIFORM_BUFFER && !self.dev.import_all && !crate::env_flag!("SWRC_WHOLE_UNIFORMS") {
                                     size = size.min(b.reach as u64);
                                 }
+                                // (See UNIFORM_PAST_SIZE.)
+                                let past = UNIFORM_PAST_SIZE.load(std::sync::atomic::Ordering::Relaxed).min(b.reach as u64).min(limit);
+                                if ty == vk::DescriptorType::UNIFORM_BUFFER && size < past && mem.is_mapped(*addr, past) {
+                                    size = past;
+                                }
                                 if ty == vk::DescriptorType::STORAGE_BUFFER {
                                     self.gpu_writes(*addr, size);
                                 }
@@ -2056,6 +2133,11 @@ impl Backend {
         } else {
             self.res.descriptor_set(&self.dev, p.set_layout)?
         };
+        let frag_set = if p.frag_set_layout != vk::DescriptorSetLayout::null() {
+            self.res.descriptor_set(&self.dev, p.frag_set_layout)?
+        } else {
+            vk::DescriptorSet::null()
+        };
         // Two GPU threads: the pass's descriptors are recorded by the other.
         if point == vk::PipelineBindPoint::GRAPHICS
             && let Some(rec) = self.rec.as_mut()
@@ -2076,6 +2158,7 @@ impl Backend {
                 layout: p.layout,
                 push: p.push,
                 set,
+                frag_set,
                 spans: (s0, bt.spans.len() as u32),
                 buffers: (b0, bt.buffers.len() as u32),
                 images: (i0, bt.images.len() as u32),
@@ -2092,6 +2175,7 @@ impl Backend {
             p.layout,
             p.push,
             set,
+            frag_set,
             buffer_infos,
             image_infos,
             p.bindings
@@ -2203,6 +2287,7 @@ impl Backend {
                 layout: ds.layout,
                 push: ds.push,
                 set: ds.set,
+                frag_set: ds.frag_set,
                 spans: ds.spans,
                 buffers: ds.buffers,
                 images: ds.images,

@@ -18,6 +18,7 @@ pub mod natcheck;
 pub mod outside;
 pub mod store;
 pub mod tls;
+pub mod warmshare;
 
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;

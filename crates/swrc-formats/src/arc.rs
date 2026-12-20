@@ -35,6 +35,8 @@ pub struct ArcEntry {
 /// A lazy reader for `data.arc`. Only the file-system table is held in memory.
 pub struct Arc {
     file: Mutex<File>,
+    /// Where the archive starts in `file` (a RomFS image holds it).
+    base: u64,
     entries: Vec<ArcEntry>,
     by_hash: HashMap<u64, usize>,
 }
@@ -42,8 +44,23 @@ pub struct Arc {
 impl Arc {
     /// Opens an archive and reads its compressed file-system table.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let mut file = File::open(path)?;
-        let file_len = file.metadata()?.len();
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Self::from_file(file, 0, len)
+    }
+
+    /// Opens the archive held in `path` at `base`, `len` bytes long: a
+    /// RomFS image's data.arc, read in place.
+    pub fn open_at(path: impl AsRef<Path>, base: u64, len: u64) -> Result<Self> {
+        let file = File::open(path)?;
+        if base.checked_add(len).is_none_or(|end| end > file.metadata().map(|m| m.len()).unwrap_or(0)) {
+            return Err(invalid("data.arc", "the archive is outside the image"));
+        }
+        Self::from_file(file, base, len)
+    }
+
+    fn from_file(mut file: File, base: u64, file_len: u64) -> Result<Self> {
+        file.seek(SeekFrom::Start(base))?;
         if file_len < 0x38 {
             return Err(invalid("data.arc", "header is truncated"));
         }
@@ -60,7 +77,7 @@ impl Arc {
             return Err(invalid("data.arc", "file-system section header is outside the archive"));
         }
 
-        file.seek(SeekFrom::Start(fs_offset))?;
+        file.seek(SeekFrom::Start(base + fs_offset))?;
         let mut compressed_header = [0u8; 16];
         file.read_exact(&mut compressed_header)?;
         if le_u32(&compressed_header, 0)? != 0x10 {
@@ -83,6 +100,7 @@ impl Arc {
 
         Ok(Self {
             file: Mutex::new(file),
+            base,
             entries,
             by_hash,
         })
@@ -107,7 +125,7 @@ impl Arc {
     /// [`Arc::list_paths_with_ext`].
     pub fn read_entry(&self, entry: &ArcEntry) -> Result<Vec<u8>> {
         let mut file = self.file.lock().map_err(|_| invalid("data.arc", "file lock was poisoned"))?;
-        file.seek(SeekFrom::Start(entry.offset))?;
+        file.seek(SeekFrom::Start(self.base + entry.offset))?;
         let mut stored = vec![0u8; entry.stored_size as usize];
         file.read_exact(&mut stored)?;
         if stored.starts_with(&ZSTD_MAGIC) {

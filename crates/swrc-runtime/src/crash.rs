@@ -585,6 +585,52 @@ pub fn all_backtraces_text() -> String {
             .map(|a| format!("0x{a:x}{}", symbol(&info.map, *a)))
             .collect();
         out += &format!("  thread {i}: {}\n", trace.join(" <- "));
+        // SWRC_STALL_REGS=1: the registers as last stored, and the word at
+        // x1 (a mutex a thread waits for: its owner's handle).
+        if crate::env_flag!("SWRC_STALL_REGS") {
+            let x = unsafe { std::ptr::addr_of!((*(*cpu as *const crate::cpu::Cpu)).x).read() };
+            let at = |a: u64| -> u32 {
+                if !(0x1000..1 << 39).contains(&a) {
+                    return 0;
+                }
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+                    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+                    let mut v = 0u32;
+                    let mut got = 0usize;
+                    let p = (info.mem_base + a as usize) as *const _;
+                    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), p, &mut v as *mut u32 as *mut _, 4, &mut got) };
+                    if ok != 0 && got == 4 { v } else { 0 }
+                }
+                #[cfg(not(windows))]
+                0
+            };
+            out += &format!("    x0 {:x} x1 {:x} x2 {:x} x3 {:x} x19 {:x} x20 {:x} [x1] {:x} [x0] {:x}\n", x[0], x[1], x[2], x[3], x[19], x[20], at(x[1]), at(x[0]));
+        }
+    }
+    // SWRC_STALL_WALK=<hex address>: follow the linked list headed there
+    // (first word = next) for 24 steps (a thread going round a list).
+    #[cfg(windows)]
+    if let Some(head) = crate::envs::var("SWRC_STALL_WALK").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let rd = |a: u64| -> u64 {
+            let mut v = 0u64;
+            let mut got = 0usize;
+            let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), (info.mem_base + a as usize) as *const _, &mut v as *mut u64 as *mut _, 8, &mut got) };
+            if ok != 0 && got == 8 { v } else { 0 }
+        };
+        let mut n = rd(head);
+        out += &format!("  list at {head:x}:");
+        for _ in 0..24 {
+            out += &format!(" {n:x}(prev {:x})", rd(n + 8));
+            if n == head || n == 0 {
+                break;
+            }
+            n = rd(n);
+        }
+        out += "\n";
     }
     if out.is_empty() {
         out = "  (no guest thread list on this system)\n".into();

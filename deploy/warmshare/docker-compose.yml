@@ -1,0 +1,15 @@
+services:
+  warmshare:
+    build:
+      context: ../..
+      dockerfile: deploy/warmshare/Dockerfile
+    image: swrc-warmshare:local
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    volumes:
+      - ./data:/data
+    # Behind an HTTPS proxy in another container: believe its X-Forwarded-For
+    # by naming the proxy's address (fixed here with a static network address).
+    # command: ["--listen", "0.0.0.0:8787", "--data", "/data", "--min-uploaders", "2",
+    #           "--behind-proxy", "--trusted-proxy", "172.30.0.10"]

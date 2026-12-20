@@ -656,10 +656,17 @@ pub struct TexWatch {
     epoch: u64,
     /// The count when each page was last seen written.
     cpu: Box<[u64]>,
+    /// The latest of `cpu` in each run of 64 slots: a texture or mesh of
+    /// many pages is mostly answered from these (looping over every page of
+    /// the large ones was 3% of the queue thread on a Steam Deck).
+    groups: Box<[u64]>,
     /// Guest ranges the GPU writes (storage buffers, copies into guest
     /// memory) and the last submission that wrote each, kept for
-    /// `GPU_HORIZON` submissions.
-    gpu: std::collections::HashMap<(u64, u64), u64>,
+    /// `GPU_HORIZON` submissions. In address order, with the longest
+    /// range's length: a check looks only at those that can overlap it (it
+    /// went through all of them, thousands, for every texture checked).
+    gpu: std::collections::BTreeMap<(u64, u64), u64>,
+    gpu_longest: u64,
 }
 
 /// Submissions a GPU write is remembered for: a slice last hashed longer
@@ -681,7 +688,9 @@ impl TexWatch {
             decommits: 0,
             epoch: 0,
             cpu: vec![0; WATCH_SLOTS].into_boxed_slice(),
-            gpu: std::collections::HashMap::new(),
+            groups: vec![0; WATCH_SLOTS / 64].into_boxed_slice(),
+            gpu: std::collections::BTreeMap::new(),
+            gpu_longest: 0,
         }
     }
 
@@ -692,12 +701,52 @@ impl TexWatch {
         (first..first + n).map(|p| p as usize % WATCH_SLOTS)
     }
 
+    /// Notes the pages of [addr, addr + len) written now (at `count`).
+    fn mark(&mut self, addr: u64, len: u64) {
+        for i in Self::pages(addr, len) {
+            self.cpu[i] = self.count;
+            self.groups[i / 64] = self.count;
+        }
+    }
+
+    /// Whether no page of [addr, addr + len) was seen written after `count`
+    /// (`pages(addr, len).all(|i| cpu[i] <= count)`, a run of 64 at a time
+    /// where it can).
+    fn clean_since(&self, addr: u64, len: u64, count: u64) -> bool {
+        let page = crate::memory::PAGE;
+        let (first, last) = (addr / page, (addr + len.max(1) - 1) / page);
+        let mut left = (last - first + 1).min(WATCH_SLOTS as u64) as usize;
+        let mut i = first as usize % WATCH_SLOTS;
+        while left > 0 {
+            if i % 64 == 0 && left >= 64 && self.groups[i / 64] <= count {
+                i = (i + 64) % WATCH_SLOTS;
+                left -= 64;
+                continue;
+            }
+            if self.cpu[i] > count {
+                return false;
+            }
+            i = (i + 1) % WATCH_SLOTS;
+            left -= 1;
+        }
+        true
+    }
+
     /// The GPU writes [addr, addr + len) in submission `submit`.
     fn gpu_wrote(&mut self, addr: u64, len: u64, submit: u64) {
         if self.gpu.len() >= 4096 {
             self.gpu.retain(|_, s| *s + GPU_HORIZON > submit);
+            self.gpu_longest = self.gpu.keys().map(|k| k.1).max().unwrap_or(0);
         }
         self.gpu.insert((addr, len), submit);
+        self.gpu_longest = self.gpu_longest.max(len);
+    }
+
+    /// The GPU writes remembered that may overlap [addr, end): those
+    /// starting below `end` and no further below `addr` than the longest.
+    fn gpu_near(&self, addr: u64, end: u64) -> std::collections::btree_map::Range<'_, (u64, u64), u64> {
+        let from = addr.saturating_sub(self.gpu_longest);
+        self.gpu.range((from, 0)..(end.max(from), 0))
     }
 
     /// Whether an overlapping GPU write may still be in flight. This uses
@@ -707,7 +756,7 @@ impl TexWatch {
             return false;
         }
         let end = addr.saturating_add(len);
-        self.gpu.iter().any(|(&(a, n), &s)| {
+        self.gpu_near(addr, end).any(|(&(a, n), &s)| {
             a < end && addr < a.saturating_add(n) && s.saturating_add(SLOTS as u64 + 1) > submit
         })
     }
@@ -720,9 +769,7 @@ impl TexWatch {
             Some(ranges) => {
                 self.count += 1;
                 for (a, e) in ranges {
-                    for i in Self::pages(a, e - a) {
-                        self.cpu[i] = self.count;
-                    }
+                    self.mark(a, e - a);
                 }
             }
             None => self.epoch += 1,
@@ -741,9 +788,7 @@ impl TexWatch {
         };
         self.count += 1;
         for p in pages {
-            for i in Self::pages(p, 1) {
-                self.cpu[i] = self.count;
-            }
+            self.mark(p, 1);
         }
         let r = &WHY;
         use std::sync::atomic::Ordering::Relaxed;
@@ -759,7 +804,7 @@ impl TexWatch {
             r[2].fetch_add(1, Relaxed);
             return false;
         }
-        if !Self::pages(addr, len).all(|i| self.cpu[i] <= w.count) {
+        if !self.clean_since(addr, len, w.count) {
             r[3].fetch_add(1, Relaxed);
             return false;
         }
@@ -767,8 +812,7 @@ impl TexWatch {
         // (a slot is waited for before it is reused, SLOTS submissions on).
         let end = addr + len;
         let ok = self
-            .gpu
-            .iter()
+            .gpu_near(addr, end)
             .all(|(&(a, n), &s)| a + n <= addr || a >= end || s + SLOTS as u64 + 1 <= w.submit);
         if !ok {
             r[4].fetch_add(1, Relaxed);
@@ -785,9 +829,7 @@ impl TexWatch {
         if !pages.is_empty() {
             self.count += 1;
             for p in pages {
-                for i in Self::pages(p, 1) {
-                    self.cpu[i] = self.count;
-                }
+                self.mark(p, 1);
             }
         }
         Some(())
@@ -797,7 +839,7 @@ impl TexWatch {
     /// (None: never asked) when its pages were last scanned, and the state
     /// to ask with the next time. For memory the GPU doesn't write.
     pub(super) fn cpu_unwritten(&self, addr: u64, len: u64, seen: Option<(u64, u64)>) -> (bool, (u64, u64)) {
-        let ok = seen.is_some_and(|(count, epoch)| epoch == self.epoch && Self::pages(addr, len).all(|i| self.cpu[i] <= count));
+        let ok = seen.is_some_and(|(count, epoch)| epoch == self.epoch && self.clean_since(addr, len, count));
         (ok, (self.count, self.epoch))
     }
 
@@ -1246,7 +1288,8 @@ impl Backend {
     /// The image for `s`, created (and loaded from guest memory) on first use.
     /// A surface at the same address with another shape replaces the old one.
     pub fn image(&mut self, mem: &GuestMemory, s: Surface) -> Result<u64, String> {
-        if self.images.get(&s.addr).is_some_and(|i| i.surface == s) {
+        // (Looked up twice only to time the slow case: once without.)
+        if !crate::env_flag!("SWRC_SLOWFRAMES") || self.images.get(&s.addr).is_some_and(|i| i.surface == s) {
             return self.image_inner(mem, s);
         }
         crate::stats::span("image create/reload", || self.image_inner(mem, s))
@@ -3842,6 +3885,40 @@ mod tests {
         assert!(!watch.gpu_write_pending(0x1080, 0, 7));
         assert!(watch.gpu_write_pending(0x1080, 1, 7 + SLOTS as u64));
         assert!(!watch.gpu_write_pending(0x1080, 1, 7 + SLOTS as u64 + 1));
+    }
+
+    #[test]
+    fn a_long_gpu_write_far_below_is_still_found() {
+        let mut watch = TexWatch::new();
+        watch.gpu_wrote(0x10_0000, 0x10, 3);
+        watch.gpu_wrote(0x1000, 0x100_0000, 3);
+        watch.gpu_wrote(0x80_0000, 0x10, 3);
+        assert!(watch.gpu_write_pending(0xF0_0000, 4, 3));
+        assert!(!watch.gpu_write_pending(0x200_0000, 4, 3));
+        assert!(!watch.gpu_write_pending(0x10, 4, 3));
+    }
+
+    #[test]
+    fn page_checks_by_group_agree_with_each_page() {
+        let mut watch = TexWatch::new();
+        let page = crate::memory::PAGE;
+        let mut x = 0x1234_5678_9abc_def1u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..200 {
+            watch.count += 1;
+            let addr = next() % (WATCH_SLOTS as u64 * page * 2);
+            watch.mark(addr, next() % (page * 200));
+        }
+        for _ in 0..2000 {
+            let (addr, len, count) = (next() % (WATCH_SLOTS as u64 * page * 2), next() % (page * 300), next() % 210);
+            let each = TexWatch::pages(addr, len).all(|i| watch.cpu[i] <= count);
+            assert_eq!(watch.clean_since(addr, len, count), each, "0x{addr:x}+0x{len:x} since {count}");
+        }
     }
 
     #[test]

@@ -1,0 +1,42 @@
+# Mario Kart 8 Deluxe: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 20 December 2026:
+# with the 4.0.1 update and the Booster Course Pass, the title (press L+R),
+# the Mii choice, the menus, a Grand Prix's first races and a VS race on a
+# Booster Course Pass course (Wii Rainbow Road), all at 60 fps with sound on
+# the PC. The recompile settings are in 0100152000022000.recomp.toml.
+# Steam Deck untested.
+
+title_id = "0100152000022000"
+name = "Mario Kart 8 Deluxe"
+versions = ["4.0.1"]
+tested_version = "4.0.1"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "Boot to the title screen (Ver. 4.0.1), L+R, the Mii choice, the main menu"
+status = "pass"
+
+[[checkpoint]]
+name = "Grand Prix 150cc: character, kart, cup, whole races to the results"
+status = "pass"
+
+[[checkpoint]]
+name = "Booster Course Pass: its characters and 12 cups show; a whole VS race on one of its courses"
+status = "pass"
+
+[[checkpoint]]
+name = "The menus' preview clips"
+status = "open"
+
+[[checkpoint]]
+name = "Battle mode, Time Trials, local multiplayer"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"
+
+[[checkpoint]]
+name = "Soak: two hours unattended"
+status = "open"

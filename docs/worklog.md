@@ -2693,6 +2693,47 @@ flat at 3.7 GB. Sound runs at real time while a song plays (30 s of audio
 in 30 s); some 3,200 renderer frames (about 16 s) were dropped as "output
 full" over the hour, in bursts around song loads.
 
+## Groove Coaster: in Homeport (19 December, branch groove)
+
+Added to support.rs: the 1.0.21 update (version 1376256, main module build
+ID 5B9F3169F8C113B534F67636C01652FB6969D872); the base game on its own was
+never played, so Prepare asks for the update. The DLC isn't listed (never
+needed; the list would name all 49 packs). Both earlier branches (groove,
+groove2) were already merged into botw; nothing was left over.
+
+Prepared fresh with the branch's swrc the way Homeport does it (support
+check, extract with SWRC_NO_BROWSE=1, fonts, shaders, recompile, build):
+extract 9 s, recompile 14 s, game.dll (126 MB) in 5 minutes, 3.0 GB in
+all. With no browsable RomFS copy the shaders step finds no shader files
+(0 prepared); the game translates them as it goes, with no hitches seen
+on an empty cache.
+
+One bug, fixed per game: the score shown during a song was wrong, only its
+last three digits right ("0,000,197" for 232,197; the earlier pictures had
+it too). The score is one mesh of nine characters; its vertex shader picks
+each character from an array at the end of a uniform block the game binds
+0x18 bytes short (0x15c of the 0x174 it fills). The console reads past the
+bound size; Vulkan gave zeros past 0x160 (characters 5-9 drew as "0", the
+comma as a squeezed "0"). quirks: uniform buffers bound short reach 0x200
+bytes for this title (vk::draw::set_uniform_past_size, like Mario Golf's
+storage buffers); other games are unchanged (Animal Crossing and Shield
+boot as before). Found with SWRC_DRAW_BT, which now also takes plain
+DrawArrays (<count>x0).
+
+Songs (headless, PC): U.S.A. (Easy), Lemon (Easy) and POP TEAM EPIC
+(Normal), played by a script pressing A, to their results: 60.0 fps the
+whole run (lowest 120-frame average 59.8), on an empty shader cache.
+Sound: 503 s of audio in a 515 s run (it starts ~12 s in), no dropped
+frames, no gaps. Latency added by the runtime: the output queue holds a
+steady 7 mixed frames (35 ms) plus the 10 ms device period, about 45 ms,
+the same all song long (no drift between the music and the notes). The
+game's Config > Judgment has its own audio/video offset for the rest.
+Judgments come out as GREAT/COOL/GOOD with FAST/SLOW as the presses fall.
+
+Pictures showing the player card (the profile name) are kept out of the
+public contact sheet: the song intro ("PLAYER <name>"), the main menu and
+the left panel during songs show it.
+
 # Fire Emblem: Three Houses (010055D009F78000)
 
 18-19 December. Update 1.2.0 (version 327680; main module build ID
@@ -2997,3 +3038,291 @@ stages.
 
 support.rs now prepares both 1.0.0 and 1.1.0 (each with its own build ID);
 1.1.0 is the recommended setup.
+
+## The Legend of Zelda: Skyward Sword HD (19 December, branch sshd)
+
+Prior work: Sky Recomp, a static AArch64-to-C port of this game for PC
+(license "Other": read for hints only, no code taken). Its notes point at
+the same areas that needed work here (controller styles, audio renderer
+details); zeldaret/ss is the Wii version and doesn't apply.
+
+Prepared base 1.0.0 with the 1.0.1 update (extract --update); main
+module build ID 5441AF3C89F97E1D25A8CCF14C742BF82336D8A8. 115,795
+functions, 99.99% supported; game.dll built in about 10 minutes (6 jobs).
+
+Fixes, in the order the game hit them:
+
+- svcBreak right after the controller screen: the game passes
+  GetNpadStyleSet's result to GetVibrationDeviceHandles, which asserts one
+  style, and player 1 reported Pro Controller and dual Joy-Con. Per-game
+  quirk: one npad style per controller (input::single_style, as other
+  games use).
+- The controller screen came back every 22 frames: each frame the game
+  reads the console's own controls (Handheld, unplugged) and takes any
+  pressed button as the player switching to them. Their sample ring was
+  empty, GetNpadState then left the caller's stack as it was, and the
+  leftovers read as buttons. Per-game quirk: idle handheld samples (zero
+  samples in the unplugged handheld ring; input::idle_handheld_samples).
+- Host crash on the movie thread (the allocator's thread value overwritten
+  with 0x10101010...): the movie player's video output is format 3 into a
+  1920x1080x4 buffer, which got the NV12 frame copied over the thread
+  object behind it. Format 3 now takes the texture path (movie.rs; shared,
+  only format 3 changes).
+- Froze a few frames into the opening after the name entry: the sound
+  thread spun inside its stream catch-up loop holding a lock the game
+  thread wanted. The game marks every wave buffer end-of-stream and reads
+  GetVoicePlayedSampleCount as the position in the current buffer; on the
+  console the count starts again at a stream's end, ours kept growing.
+  The renderer now resets the played count at an end-of-stream buffer and
+  honours DecodingBehaviourFlags (skip pitch and rate conversion; reset at
+  the loop point). Shared audio code: boot-tested Animal Crossing and
+  Shield.
+
+Played on the PC (headless, a Pro Controller layout): the opening movie
+with subtitles, A skips it; the title; Quest Logs; Options (Button-Only
+Controls is forced with a Pro Controller; "Use Motion Controls for Aiming"
+set Off, the camera one is Off by default); a new game with the keyboard
+applet; the dream (the voice calling the name); the flyover of
+Skyloft; Link's room with the loftwing at the window and Zelda's letter;
+walking around the Knight Academy and through a door. 60.0 fps throughout
+(1.4 ms of submits a frame). Sound plays all the way (checked in the
+sound dump: no voice ran dry). Faces, eyes and lighting look right in the
+pictures.
+
+Untested: Skyloft outdoors, the loftwing and the Wing Ceremony, sword play
+and item aiming with buttons only, saving at a statue, the Steam Deck.
+
+## Shared warm-up lists (20 December, branch warmshare)
+
+Homeport already keeps, per game, the pipeline keys it built
+(shader_cache/pipelines.list) and builds them again in the background at
+the next start. Now players can opt in to pool those lists per game build,
+so a first visit to an area is warmed with what other players' games
+built there.
+
+- What a key holds: the translated shaders' names (`vs_` + 24 hex digits:
+  a hash of the shader's code and translation settings, perhaps `_v` + 8
+  for a variant) and the render state as small numbers (attribute layout,
+  colour and depth formats, blending, a few switches). Checked against the
+  real lists of every game in the library: no paths, device names, times
+  or anything else. The shared form is checked field by field and written
+  again in one canonical form, so nothing else can ride along. Format,
+  limits and validation: swrc_profiles::warmshare (format version 1; per
+  title id + build id, the build id being the main NSO's, as the support
+  table spells it).
+- Setting: off by default, in Troubleshooting tools ("Share pipeline lists
+  with other players", one line saying what is sent), with the server
+  address; no server is built in. Kept in warmshare.json beside Homeport's
+  settings with a random secret; the uploader id sent with a game's keys
+  is a hash of the secret and the game build (players can be told apart,
+  not identified, and two games' ids don't match up).
+  `swrc-gui --warmshare on URL|off|status|upload FOLDER` does the same
+  from a command line.
+- Game start: Homeport passes SWRC_WARMSHARE_URL and SWRC_WARMSHARE_GAME
+  (title/build). The runtime's warm-up thread fetches the merged list
+  first (system curl, gzip, at most 10 s, on that thread: the game never
+  waits), drops keys whose formats or limits this GPU lacks (a key from an
+  NVIDIA machine can name D24S8, which AMD doesn't do), adds the rest to
+  pipelines.list and notes them in pipelines.shared so they aren't sent
+  back. Offline or no server: a line in the log, nothing else. Keys whose
+  shaders aren't in the shader cache are skipped by the warm-up as always
+  (Prepare translates every shader, so normally they are there).
+- Game exit: Homeport sends the keys in pipelines.list that aren't in
+  pipelines.shared (sent or received before), at most 50 000 a time.
+- Server: `swrc-warmshare` (crates/swrc-server/src/warmshare.rs), its own
+  program beside the online play server (that one runs in a player's home
+  with its own certificate; this is one service for everyone). Plain HTTP,
+  by default on 127.0.0.1:8787, meant to sit behind a web server with
+  HTTPS (`--behind-proxy` takes the address from X-Forwarded-For, only
+  from a proxy on the same machine). `POST /warm/v1/{title}/{build}`
+  takes an upload (16 MB at most, refused whole if any field or key is
+  off, title must be in the support table and the build one of its known
+  builds); `GET` hands out the merged list, gzip when asked. A key is
+  served once `--min-uploaders` (default 2) distinct uploaders sent it;
+  until then it waits with those uploaders' ids (64 bits of them), which
+  are dropped when it is confirmed. Caps per game build: 100 000 waiting
+  keys (the oldest go) and 100 000 confirmed. Rate limit per address (IPv6
+  per /64): 6 uploads and 60 downloads per 10 minutes, in memory only,
+  forgotten after the window; the log never names an address. Data: one
+  JSON file per game build in `--data`, written every 10 s when changed.
+  The threshold keeps one broken client's junk out; it doesn't stop
+  someone with several addresses and made-up ids (the GPU check on the
+  client side is what keeps a crafted key from reaching the driver).
+
+Tests: format, canonical form, validation, uploads and shared lists
+(swrc-profiles); pool, threshold, caps, restart, rate limiter, request
+checks, proxy address (swrc-server); the GPU check (swrc-runtime);
+uploader ids and no request when nothing is new (swrc-gui). End to end
+on the PC against a local swrc-warmshare (127.0.0.1 only), Shield
+headless for 2700 frames, each player a test folder with a copy of the
+game's translated shaders and no pipelines.list, its own settings folder:
+- Player A: shared list empty; built 195 pipelines; sent 195 (counted,
+  none served yet: one uploader). Sending again sent nothing.
+- Player B: the same 195; with the second uploader all 195 confirmed.
+  Served list 55 KB, 6 KB gzip.
+- Player C: "[warmshare] shared list: 195 keys, 195 new here",
+  "[pipelines] 195 of 195 warmed in 0.3 s"; in its slow frames 0
+  pipelines built mid-game (A: 167, 413 ms of them). Its send afterwards
+  sent nothing (they came from the server).
+- Server down: "shared list not fetched (server not reached)", the game
+  played on. Junk upload 400, unsupported game 404, the seventh upload in
+  the window 429; the server's log and data name no address.
+- Sharing off: Animal Crossing and Shield boot tests (2700 frames, empty
+  shader caches) as before: title, Tom Nook's talk, the island at 8 PM;
+  Shield's title, Crown Pass, the forest; 30 fps after the start.
+
+Untested: the settings window itself (built, not looked at), the
+`--launch` (Steam) path's send after exit, the Steam Deck, HTTPS behind a
+real proxy, a server under load. What hosting needs: a machine with the
+`swrc-warmshare` binary, a web server with a certificate in front of it
+(Caddy or nginx: proxy to 127.0.0.1:8787, pass X-Forwarded-For, start with
+`--behind-proxy`), a data folder, and the address put in the players'
+setting (no address is built in).
+
+# Pipeline libraries: no more first-visit pop-in (20 December, branch gpl)
+
+A pipeline seen for the first time was built on a worker and its draws
+skipped until it was ready: pop-in the first time an area is seen (a player
+saw it in Pokémon Sword entering a building, on a Radeon 780M). Titles whose
+draws wait (Breath of the Wild, Odyssey, 3D World, Golf, Tennis) built it on
+the GPU thread instead: a hitch.
+
+Now, where the GPU has VK_EXT_graphics_pipeline_library with fast linking
+(and independent interpolation decorations), it goes the way DXVK does
+(vk/pipeline/library.rs):
+
+- At start every vertex and fragment shader in the shader cache is compiled
+  by itself as a library (pre-rasterization or fragment shader part), newest
+  first, on two to four threads below the game in priority. Vertex shaders
+  get the state most draws have (filled polygons, no depth clamp, the
+  title's depth mode); other states, tessellation and geometry stages are
+  compiled when first needed, ahead of the optimised pipelines in the
+  workers' queue.
+- A new pipeline key is linked from its two shader libraries and the vertex
+  input and fragment output libraries (small; made on the spot) without
+  link-time optimisation, and drawn with on that frame. The optimised
+  pipeline is built in the background as before (same pipeline cache, same
+  warm-up list) and takes the linked one's place; the linked one is
+  destroyed 32 completed submissions later.
+- A draw that must wait compiles the libraries it lacks on the GPU thread
+  instead of the whole pipeline (or waits for the worker that has them):
+  the next pipeline with either stage then needs no compile there at all.
+- Stages compiled alone cannot know their partners, so linked pipelines use
+  two independent sets (INDEPENDENT_SETS): set 0 the pre-rasterization
+  stages' bindings, set 1 the fragment stage's (its module decorated for set
+  1). Their descriptors are allocated and written, not pushed (a layout
+  takes one pushed set); the optimised pipelines keep the one pushed set,
+  and their speed is unchanged. Draw state memoized per signature
+  (nvn/draw.rs `prepared`) is not kept for a linked pipeline, so the swap is
+  seen at the next draw.
+- SWRC_NO_GPL=1: off (today's behaviour). Off too without the extension or
+  without fast linking. SWRC_GPL_ONLY=1 (debugging): keeps the linked
+  pipelines and builds no optimised ones. SWRC_SLOWFRAMES prints `[gpl]`
+  lines: pipelines linked, time on the GPU thread, libraries compiled.
+
+Measured on the PC (RTX 5070, driver 621.14), headless, the shader cache's
+translations kept but no pipeline cache, no warm-up list, and a fresh driver
+cache per run (`__GL_SHADER_DISK_CACHE_PATH`); skipped draws counted with
+SWRC_SKIPLOG:
+
+| | before | after |
+|---|---|---|
+| Shield, 2,700 frames: draws skipped | 1,662 (pop-in for 27 frames on reaching the forest) | 17 (single frames) |
+| Animal Crossing, 2,700 frames: draws skipped | 24,058 (pop-ins of up to 25 frames, six times) | 195-966 (single frames but one of 17) |
+| Breath of the Wild, 1,800 frames (draws wait): frames over 45 ms | 145, 26.4 s in all, 5 over 1 s | 51-57, 8.2-9.2 s in all, 1-2 over 1 s |
+
+With an empty shader cache (everything translated as it is met, the usual
+boot test), Shield skipped 3,119 and 3,174 draws before, 2,754 and 2,157
+after; Animal Crossing 18,643 before, 7,212 and 8,241 after. Library jobs a
+draw waits for go first in the workers' queue, in order (taken newest first
+they held some pipelines back for 25 frames: 4,683 skips in one run).
+
+- The draws still skipped are those of the first seconds, before the
+  libraries are all compiled, and pipelines with a depth clamp (one frame:
+  their vertex library is compiled when first needed).
+- Linking costs 0.3-1 ms a pipeline on the GPU thread (with the interface
+  libraries it makes). Compiling the libraries ahead took 3-5 s (Shield,
+  437 shaders), 9-19 s (Animal Crossing, 890) and 16-39 s (Breath of the
+  Wild, 4,373), less once they are in the pipeline cache.
+- Breath of the Wild with its full warm-up list and pipeline cache: the
+  first picture came as before (7.7, 7.7 and 7.1 s before; 7.3 and 7.1 s
+  after, pictures every 15 frames); time in slow frames up to the outdoor
+  save's first frames 6.1, 6.1 and 6.0 s before, 6.4 and 6.3 s after. 1,100
+  of the pipelines it needed by then were not warmed yet and were linked.
+  Its pipeline cache file grows from 19 to 51 MB with the libraries.
+- With SWRC_GPL_ONLY=1 Shield drew the same pictures through 2,700 frames
+  (every draw with a linked pipeline). SWRC_NO_GPL=1 skips as before.
+- Boot tests (empty shader cache) of Animal Crossing and Shield: the same
+  pictures as before at every 300th frame, 30 fps.
+
+Not tried: AMD (RADV on the Steam Deck, AMD's Windows driver), Intel. The
+GPL path is taken only where the driver says linking is fast and
+interpolation decorations may differ; RADV should report both (not
+checked here), so the Deck would take it. Memory: the libraries add to
+the driver's memory (not measured). Odyssey, 3D World, Golf and Tennis wait for their
+draws as Breath of the Wild does and should hitch less; not run.
+
+## Mario Kart 8 Deluxe 4.0.1 with the Booster Course Pass (20 December, branch mk8u)
+
+The dumps: base, the 4.0.1 update (v1507328, "v23") and a 124 KB file
+named a "Wave 1-6 DLC Unlocker". Inside it: one add-on, 0100152000023001
+v1114112, with a ticket and a RomFS of two files, contents.dat (4 KB of
+signed-looking data the game checks) and version.txt ("10002"). That is
+how the real Booster Course Pass is shipped: the courses and characters
+are in the update, the add-on only unlocks them; every block matched the
+dump's own hashes. Used as DLC (extract --dlc). The Dec 18 bring-up had
+already used 4.0.1 (main build ID 158C0C7399AABD7BF83795C2EF3484C7);
+recompiled as is with its settings: 100,883 functions, 99.99% supported,
+no missed switches.
+
+Fixes, in the order met:
+
+- The test rig first had no system data (fonts copied without
+  sysdata/): svcBreak at the first Mii use (0100000000000802). Prepare
+  makes it; not a code change.
+- "Ver. 1.0.0" on the title: the update's control NCA carries the base
+  title id and no patched sections, so `load` dropped it with the base
+  game's NCAs and the base control.nacp was used. Update control NCAs are
+  kept now (swrc-cli; shared, Prepare only: a game shows the update's
+  name, icon and display version once prepared again).
+- Silent sound mix: the renderer is REV4 and its Aux effects use the older
+  parameter layout (capacity at +0x58, no frame count): read as the newer
+  one they had capacity 0, every frame returned silence and the six
+  buffers of mix 1 they replace stayed silent. Quirk (old Aux layout,
+  audren_engine.rs): capacity from +0x58, frame = the renderer's sample
+  count. The return data comes back now (misses only around loads).
+  Breath of the Wild has such effects too (total 0 in its logs); left as
+  it was until it is checked.
+- hid command 202 (GetActualVibrationValue) asked every frame, logged as
+  unknown 40,000 times a race: answered (no amplitude, 160/320 Hz;
+  shared, it only gave an empty reply before).
+- The menus' preview clips (UI/cmn/movie/MovieMenu.mp4, H.264 512x608)
+  were black: the SDK 4 movie::Decoder constructor (no priority) is not in
+  the built-in hle_try list; added to games/0100152000022000.recomp.toml
+  as Mario Tennis Aces does. Then the main menu stopped taking A: the
+  game keeps its own clock and takes only the picture whose time is
+  exactly its next one (0x8381ab8 compares), releasing the others
+  uncopied. Paced by the wall clock no time ever matched, and pictures
+  carried their input's time (decode order, B-frames). Quirk (movie.rs
+  title_paced): pictures handed out in order with their own times, each
+  taking the earliest input time not yet given out. Clips play.
+
+Played on the PC (headless, a Pro Controller layout, A held with a
+6-frame gap for menus): title (L+R as two quick taps; held from the first
+frame it was not taken), the Mii choice ("Player"), the main menu,
+Single Player; Grand Prix 150cc Mushroom Cup: Mario Kart Stadium to the
+results and on into Water Park; VS race on the Booster Course Pass's Spiny
+Cup, Wii Rainbow Road, to the results (its characters and the 12 cups of
+waves 1-6 show); Grand Prix Flower Cup: Mario Circuit, Toad Harbor and
+Twisted Mansion whole, Shy Guy Falls started (the script drove into a
+wall there). 60 fps in races and menus (Flower Cup: 280 windows of 120
+frames after the PC went quiet, two under 58, both race loads; 34-47 fps
+only while a cargo build ran beside it). Sound in the dump all the way, no
+voice ran dry; silences only at loads.
+
+Boot tests (empty shader cache) of Animal Crossing and Shield with this
+branch: the same scenes as the last ones at 30 fps (Animal Crossing at
+night now, its clock).
+
+Untested: Battle, Time Trials, 200cc/Mirror, local multiplayer, online,
+amiibo, the Steam Deck, a two-hour run.

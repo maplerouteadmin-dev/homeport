@@ -154,6 +154,18 @@ impl RomFs {
         })?;
         Ok(files)
     }
+    /// Every file: its path in the RomFS, where its data starts in the
+    /// image and its size (nothing is read but the tables).
+    pub fn files<R: Read + Seek>(&self, r: &mut R) -> Result<Vec<(PathBuf, u64, u64)>> {
+        let mut found = Vec::new();
+        self.walk(r, 0, Path::new(""), &mut HashSet::new(), &mut |_, path, file| {
+            if let Some((at, size)) = file {
+                found.push((path.to_owned(), at, size));
+            }
+            Ok(())
+        })?;
+        Ok(found)
+    }
     /// The files with this extension (any case), read into memory: path in
     /// the RomFS and contents.
     pub fn read_with_ext<R: Read + Seek>(&self, r: &mut R, ext: &str) -> Result<Vec<(PathBuf, Vec<u8>)>> {
@@ -203,6 +215,12 @@ mod tests {
         let fs = RomFs::parse(&mut c).unwrap();
         assert_eq!(fs.read_with_ext(&mut c, "nrr").unwrap(), [(PathBuf::from("list.NRR"), b"hey".to_vec())]);
         assert!(fs.read_with_ext(&mut c, "nro").unwrap().is_empty());
+    }
+    #[test]
+    fn lists_files_with_their_place() {
+        let mut c = tiny("shader.bnsh");
+        let fs = RomFs::parse(&mut c).unwrap();
+        assert_eq!(fs.files(&mut c).unwrap(), [(PathBuf::from("shader.bnsh"), 0x100, 3)]);
     }
     #[test]
     fn extracts_tiny_tree() {

@@ -1,0 +1,5 @@
+warm.example.org {
+    reverse_proxy warmshare:8787 {
+        header_up X-Forwarded-For {remote_host}
+    }
+}

@@ -18,6 +18,7 @@ use swrc_formats::{
 };
 
 mod nros;
+mod space;
 
 #[derive(Parser)]
 #[command(name = "swrc", version, about = "Inspect, extract and recompile user-supplied Nintendo Switch software")]
@@ -43,6 +44,12 @@ enum Command {
     Fonts(Fonts),
     /// Extract only the game's name and icons (control data) into OUT/control
     Control(Extract),
+    /// Check that OUT's drive has room for what `extract` (and the rest of
+    /// a Prepare) writes, without writing anything
+    CheckSpace(Extract),
+    /// Remove a prepared game's browsable romfs folder (the game runs from
+    /// romfs.bin; earlier versions left both)
+    RemoveRomfsFolder(RemoveRomfsFolder),
     /// Translate the shaders found in the game's files ahead of play (into
     /// the game's shader cache), so they don't hitch the first time
     Shaders(Shaders),
@@ -64,7 +71,8 @@ struct CompileHelper {
 }
 #[derive(Args)]
 struct Shaders {
-    /// The game's unpacked RomFS folder (romfs/ from `extract`)
+    /// The game's RomFS image (romfs.bin from `extract`), or an unpacked
+    /// RomFS folder (romfs/ from `extract --browse`)
     #[arg(long)]
     romfs: PathBuf,
     /// The shader cache to fill (the game folder's shader_cache)
@@ -231,6 +239,20 @@ struct Extract {
     common: Common,
     #[arg(long)]
     out: PathBuf,
+    /// Also unpack every RomFS file into OUT/romfs to browse (as much space
+    /// again as romfs.bin; nothing Homeport does needs it). SWRC_BROWSE=1
+    /// does the same.
+    #[arg(long)]
+    browse: bool,
+}
+#[derive(Args)]
+struct RemoveRomfsFolder {
+    /// The prepared game's folder (with romfs.bin and romfs)
+    #[arg(long)]
+    game: PathBuf,
+    /// Only say how much it would free
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -324,7 +346,12 @@ fn load(common: &Common) -> Result<Loaded> {
     // game card itself.
     for up in &common.update {
         let (mut file, ncas, contents) = open_archive(up, &keys)?;
-        let ncas: Vec<(Entry, Nca)> = ncas.into_iter().filter(|(_, n)| is_update_nca(n)).collect();
+        // Its control data too: that NCA carries the base title id and no
+        // patched sections, so the newer name, icon and display version
+        // were dropped and the base game's used (Mario Kart 8 Deluxe showed
+        // "Ver. 1.0.0" with update 4.0.1).
+        let ncas: Vec<(Entry, Nca)> =
+            ncas.into_iter().filter(|(_, n)| is_update_nca(n) || n.content_type == ContentType::Control).collect();
         let program = ncas
             .iter()
             .find(|(_, n)| n.content_type == ContentType::Program)
@@ -513,8 +540,15 @@ fn safe_name(name: &str) -> Result<&str> {
     }
     Ok(name)
 }
-fn extract(mut loaded: Loaded, out: &Path) -> Result<Metadata> {
+fn extract(mut loaded: Loaded, out: &Path, browse: bool) -> Result<Metadata> {
+    space::check(&mut loaded, out, browse)?;
     fs::create_dir_all(out)?;
+    // An earlier extract's browsable copy is out of date now (and as large
+    // as the game): gone first, so its room is there for the new image.
+    if fs::symlink_metadata(out.join("romfs")).is_ok_and(|m| m.is_dir()) {
+        println!("Removing the earlier browsable romfs folder...");
+        fs::remove_dir_all(out.join("romfs")).context("removing the earlier romfs folder")?;
+    }
     let program = loaded.ncas.iter().find(|(_, n)| n.content_type == ContentType::Program).unwrap().clone();
     let exedir = out.join("exefs");
     // A new conversion replaces the old code (an update's may differ).
@@ -616,11 +650,10 @@ fn extract(mut loaded: Loaded, out: &Path) -> Result<Metadata> {
         expand_romfs(&out.join("romfs.bin"), &u.1.sections[ui])?;
         let mut img = File::open(out.join("romfs.bin"))?;
         let rom = RomFs::parse(&mut img).context("the updated RomFS")?;
-        // SWRC_NO_BROWSE=1: leave out the browsable copy (a game runs from
+        // --browse (SWRC_BROWSE=1): a browsable copy too (a game runs from
         // the image alone, and the copy is as large again).
-        if !swrc_runtime::envs::flag("SWRC_NO_BROWSE") {
+        if browse {
             println!("Unpacking RomFS files into romfs\\ so you can browse them...");
-            let _ = fs::remove_dir_all(out.join("romfs"));
             let mut report = reporter();
             let mut done = 0u64;
             let files = rom.extract(&mut img, &out.join("romfs"), |_, path| {
@@ -659,9 +692,9 @@ fn extract(mut loaded: Loaded, out: &Path) -> Result<Metadata> {
         // be compressed.
         let mut sub = File::open(out.join("romfs.bin"))?;
         let rom = RomFs::parse(&mut sub)?;
-        // SWRC_NO_BROWSE=1: leave out the browsable copy (a game runs from
+        // --browse (SWRC_BROWSE=1): a browsable copy too (a game runs from
         // the image alone, and the copy is as large again).
-        if !swrc_runtime::envs::flag("SWRC_NO_BROWSE") {
+        if browse {
             println!("Unpacking RomFS files into romfs\\ so you can browse them...");
             let mut report = reporter();
             let mut done = 0u64;
@@ -977,24 +1010,34 @@ fn no_shab() -> bool {
 /// executable, translated into the shader
 /// cache (skipping those already there).
 fn shaders(s: &Shaders) -> Result<()> {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>, archives: &mut Vec<PathBuf>, nested: &mut Vec<PathBuf>) {
+    /// A file to look in: its path, and where it is in the RomFS image
+    /// (None: a file of its own on disk).
+    type Item = (PathBuf, Option<(u64, u64)>);
+    fn kind(p: &Path) -> u8 {
+        let ext = p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if ext.starts_with("bnsh") {
+            1
+        } else if ext == "szs" {
+            2
+        } else if matches!(ext.as_str(), "pack" | "sbeventpack" | "sesetlist" | "ssarc" | "sblarc" | "sbfarc" | "sbfsha") {
+            3
+        } else {
+            0
+        }
+    }
+    fn walk(dir: &Path, found: &mut Vec<Item>) {
         for e in fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
-            let ext = p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
             if p.is_dir() {
-                walk(&p, out, archives, nested);
-            } else if ext.starts_with("bnsh") {
-                out.push(p);
-            } else if ext == "szs" {
-                archives.push(p);
-            } else if matches!(ext.as_str(), "pack" | "sbeventpack" | "sesetlist" | "ssarc" | "sblarc" | "sbfarc" | "sbfsha") {
-                nested.push(p);
+                walk(&p, found);
+            } else {
+                found.push((p, None));
             }
         }
     }
     // Super Mario Odyssey's and Breath of the Wild's keys leave out what
     // follows a control section (as the runtime does for them: quirks.rs); the title is in meta.json
-    // beside the RomFS folder.
+    // beside the RomFS.
     let meta = s.romfs.parent().map(|d| d.join("meta.json")).and_then(|f| fs::read(f).ok());
     let title = meta
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
@@ -1002,18 +1045,51 @@ fn shaders(s: &Shaders) -> Result<()> {
     if matches!(title, Some(swrc_runtime::quirks::ODYSSEY | swrc_runtime::quirks::BREATH_OF_THE_WILD)) {
         swrc_runtime::vk::shader::set_trim_control(true);
     }
+    // The image (romfs.bin, what Prepare leaves) is read in place; an
+    // unpacked folder (extract --browse) file by file.
+    let mut image = None;
+    let mut all = Vec::new();
+    if s.romfs.is_file() {
+        let mut f = File::open(&s.romfs).with_context(|| format!("opening {}", s.romfs.display()))?;
+        let rom = RomFs::parse(&mut f).with_context(|| format!("reading {}", s.romfs.display()))?;
+        all = rom.files(&mut f)?.into_iter().map(|(p, at, size)| (p, Some((at, size)))).collect();
+        image = Some(f);
+    } else {
+        walk(&s.romfs, &mut all);
+    }
+    let mut read = |item: &Item| -> Result<Vec<u8>> {
+        match (item.1, image.as_mut()) {
+            (Some((at, size)), Some(f)) => {
+                let mut b = Vec::with_capacity(size as usize);
+                f.seek(SeekFrom::Start(at))?;
+                f.take(size).read_to_end(&mut b)?;
+                if b.len() as u64 != size {
+                    bail!("{} is cut short in {}", item.0.display(), s.romfs.display());
+                }
+                Ok(b)
+            }
+            _ => Ok(fs::read(&item.0)?),
+        }
+    };
     let (mut files, mut archives, mut nested) = (Vec::new(), Vec::new(), Vec::new());
-    walk(&s.romfs, &mut files, &mut archives, &mut nested);
+    for item in all {
+        match kind(&item.0) {
+            1 => files.push(item),
+            2 => archives.push(item),
+            3 => nested.push(item),
+            _ => {}
+        }
+    }
     // This game's executable has two shader files that no archive has.
     if title == Some(swrc_runtime::quirks::BREATH_OF_THE_WILD)
         && let Some(main) = s.romfs.parent().map(|d| d.join("exefs").join("main.elf")).filter(|f| f.is_file())
     {
-        nested.push(main);
+        nested.push((main, None));
     }
     let mut programs = Vec::new();
     let mut keys = std::collections::HashSet::new();
     for f in &files {
-        for p in bnsh_programs(&fs::read(f)?) {
+        for p in bnsh_programs(&read(f)?) {
             if keys.insert(p.key()) {
                 programs.push(p);
             }
@@ -1022,7 +1098,7 @@ fn shaders(s: &Shaders) -> Result<()> {
     let mut report = reporter();
     for (i, f) in archives.iter().enumerate() {
         report("shader archives", i as u64, archives.len() as u64);
-        let Some(sarc) = yaz0(&fs::read(f)?) else {
+        let Some(sarc) = yaz0(&read(f)?) else {
             continue;
         };
         let before = programs.len();
@@ -1041,7 +1117,7 @@ fn shaders(s: &Shaders) -> Result<()> {
     }
     for (i, f) in nested.iter().enumerate() {
         report("shader archives", i as u64, nested.len() as u64);
-        let b = fs::read(f)?;
+        let b = read(f)?;
         let before = programs.len();
         let mut add = |b: &[u8]| {
             let shab = if no_shab() { Vec::new() } else { bahs_programs(b) };
@@ -1051,7 +1127,7 @@ fn shaders(s: &Shaders) -> Result<()> {
                 }
             }
         };
-        if f.extension().is_some_and(|e| e == "elf") {
+        if f.0.extension().is_some_and(|e| e == "elf") {
             add(&b);
         } else {
             shader_files(&b, 0, &mut add);
@@ -1163,9 +1239,15 @@ fn run() -> Result<()> {
         Command::Extract(e) => {
             let mut loaded = load(&e.common)?;
             check_supported(&mut loaded)?;
-            let meta = extract(loaded, &e.out)?;
+            let browse = e.browse || swrc_runtime::envs::flag("SWRC_BROWSE");
+            let meta = extract(loaded, &e.out, browse)?;
             println!("extracted title {} to {}", meta.title_id, e.out.display());
         }
+        Command::CheckSpace(e) => {
+            let mut loaded = load(&e.common)?;
+            space::check(&mut loaded, &e.out, e.browse || swrc_runtime::envs::flag("SWRC_BROWSE"))?;
+        }
+        Command::RemoveRomfsFolder(r) => remove_romfs_folder(&r)?,
         Command::Control(e) => {
             let mut loaded = load(&e.common)?;
             let n = loaded
@@ -1318,6 +1400,37 @@ fn reporter() -> impl FnMut(&str, u64, u64) {
             eprintln!("@progress {phase} {done} {total}");
         }
     }
+}
+
+/// `swrc remove-romfs-folder`: a prepared game's romfs folder, the
+/// browsable copy of romfs.bin earlier versions left, removed. Only when
+/// romfs.bin is there and reads as a RomFS (it is what the game runs from).
+fn remove_romfs_folder(r: &RemoveRomfsFolder) -> Result<()> {
+    let tree = r.game.join("romfs");
+    let image = r.game.join("romfs.bin");
+    match fs::symlink_metadata(&tree) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => bail!("{} is not a folder (a link?): left alone", tree.display()),
+        Err(_) => {
+            println!("{} has no romfs folder: nothing to remove.", r.game.display());
+            return Ok(());
+        }
+    }
+    let mut f = File::open(&image).with_context(|| format!("{} is missing: the romfs folder is kept", image.display()))?;
+    let files = RomFs::parse(&mut f)
+        .and_then(|rom| rom.files(&mut f))
+        .with_context(|| format!("{} doesn't read as a RomFS: the romfs folder is kept", image.display()))?;
+    if files.is_empty() {
+        bail!("{} lists no files: the romfs folder is kept", image.display());
+    }
+    let size = space::size_of(&tree);
+    if r.dry_run {
+        println!("Removing {} would free {}.", tree.display(), megabytes(size));
+        return Ok(());
+    }
+    fs::remove_dir_all(&tree).with_context(|| format!("removing {}", tree.display()))?;
+    println!("Removed {}: {} freed.", tree.display(), megabytes(size));
+    Ok(())
 }
 
 fn megabytes(bytes: u64) -> String {

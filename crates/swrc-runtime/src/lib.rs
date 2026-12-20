@@ -54,6 +54,7 @@ pub mod swkbd;
 pub mod threads;
 pub mod vk;
 pub mod vsync;
+pub mod warmshare;
 
 pub use host::{Error, Outcome, Runtime};
 pub use loader::LaunchOptions;

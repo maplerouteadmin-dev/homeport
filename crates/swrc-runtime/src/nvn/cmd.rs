@@ -344,7 +344,7 @@ fn record_op(cb: u64, op: Op) {
             return;
         }
     }
-    if op.kind == K::DrawElementsInstanced {
+    if matches!(op.kind, K::DrawElementsInstanced | K::DrawArrays) {
         draw_origin(&op);
     }
     let mut s = rec().lock().unwrap();
@@ -353,7 +353,8 @@ fn record_op(cb: u64, op: Op) {
 }
 
 /// SWRC_DRAW_BT=<indices>x<instances>[x<how many>]: the guest call stack and
-/// registers the first times the title records that instanced draw.
+/// registers the first times the title records that instanced draw
+/// (`<count>x0`: a plain DrawArrays of that many vertices).
 fn draw_origin(op: &Op) {
     static WANT: std::sync::LazyLock<Option<(u64, u64, u64)>> = std::sync::LazyLock::new(|| {
         let n: Vec<u64> = crate::envs::var("SWRC_DRAW_BT")?.split('x').filter_map(|v| v.parse().ok()).collect();
@@ -537,6 +538,9 @@ pub(super) fn gpu() -> Option<MutexGuard<'static, Backend>> {
                 }
                 if !crate::env_flag!("SWRC_NO_WARM") {
                     let _ = std::thread::Builder::new().name("swrc-pipeline-warm".into()).spawn(warm_pipelines);
+                }
+                if b.dev.gpl {
+                    let _ = std::thread::Builder::new().name("swrc-pipeline-libs".into()).spawn(compile_libraries);
                 }
                 Some(Mutex::new(b))
             }
@@ -1336,11 +1340,61 @@ pub fn oplog_now() -> bool {
     from.is_some_and(|n| now >= n) || (live != 0 && now + 1 >= live && now + 1 < live + crate::input::LIVE_OPLOG_FRAMES.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Runs the recorded lists `hs` (up to 16) in turn, looked up together;
+/// after one marked in `ends`, what it left to read back lands first.
+fn call_lists(c: &mut Exec, hs: &[u64], ends: &[bool], depth: u32) {
+    let mut batch: [(u64, Option<Arc<Vec<Op>>>); 16] = Default::default();
+    let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+    let mut s = state().lock().unwrap();
+    let mut runs = [0; 16];
+    for (h, run) in hs.iter().zip(&mut runs) {
+        *run = *h;
+        if !s.lists.contains_key(run) {
+            // A list whose memory was recorded into again
+            // runs what is there now.
+            *run = s.current(*run);
+        }
+        if let Some(e) = s.lists.get_mut(run) {
+            e.1 = now;
+            crate::memory::prefetch(Arc::as_ptr(&e.0) as *const u8, 1);
+        }
+    }
+    for ((b, h), run) in batch.iter_mut().zip(hs).zip(&runs) {
+        *b = (*h, s.lists.get(run).map(|e| e.0.clone()));
+    }
+    drop(s);
+    for ops in batch[..hs.len()].iter().filter_map(|(_, o)| o.as_ref()) {
+        crate::memory::prefetch(ops.as_ptr() as *const u8, std::mem::size_of_val(ops.as_slice()));
+    }
+    for ((h, ops), end) in batch[..hs.len()].iter_mut().map(|(h, o)| (*h, o.take())).zip(ends) {
+        match ops {
+            Some(ops) if depth < 8 => execute_at(c, &ops, depth + 1),
+            Some(_) => gpu_error(c, "command calls", "nested more than 8 deep".into()),
+            None => {
+                if crate::env_flag!("SWRC_CMDSTATS") {
+                    let why = DROPPED.lock().unwrap().get(&h).copied();
+                    eprintln!("[cmdlist] f{} unknown handle 0x{h:x}: dropped {why:x?}", PRESENTS.load(std::sync::atomic::Ordering::Relaxed));
+                }
+                gpu_error(c, "command calls", format!("unknown command handle 0x{h:x}"))
+            }
+        }
+        if *end && READS_PENDING.load(std::sync::atomic::Ordering::Relaxed) {
+            flush_reads(c);
+        }
+    }
+}
+
 fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
     let oplog = oplog_now();
     static OPPROF: OnceLock<bool> = OnceLock::new();
     let prof = *OPPROF.get_or_init(|| crate::env_flag!("SWRC_OPPROF"));
+    // Calls already made with an earlier one's (see CallCommands).
+    let mut skip = 0;
     for (i, op) in ops.iter().enumerate() {
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
         // Regions read back for guest memory land before anything that
         // could look at it (a run of such copies waits for the GPU once).
         if READS_PENDING.load(std::sync::atomic::Ordering::Relaxed) && !matches!(op.kind, K::CopyTextureToBuffer | K::SetCopyRowStride | K::SetCopyImageStride)
@@ -1639,42 +1693,42 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                 // are looked up and fetched a batch at a time.
                 // (A batch on the stack: a Vec per call was an allocation
                 // per list called.)
-                for hs in op.data.as_chunks::<8>().0.chunks(16) {
-                    let mut batch: [(u64, Option<Arc<Vec<Op>>>); 16] = Default::default();
-                    let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
-                    let mut s = state().lock().unwrap();
-                    let mut runs = [0; 16];
-                    for (h, run) in hs.iter().zip(&mut runs) {
-                        *run = u64::from_le_bytes(*h);
-                        if !s.lists.contains_key(run) {
-                            // A list whose memory was recorded into again
-                            // runs what is there now.
-                            *run = s.current(*run);
-                        }
-                        if let Some(e) = s.lists.get_mut(run) {
-                            e.1 = now;
-                            crate::memory::prefetch(Arc::as_ptr(&e.0) as *const u8, 1);
-                        }
+                // Breath of the Wild calls one list at a time, a call per
+                // draw: calls in a row are batched together (up to 16
+                // lists), and what an earlier one leaves to read back lands
+                // before the next as it would between the calls.
+                let own = op.data.len() / 8;
+                let mut handles = [0u64; 16];
+                let mut ends = [false; 16];
+                let mut n = 0;
+                if !oplog && !prof && own <= 16 {
+                    for h in op.data.as_chunks::<8>().0 {
+                        handles[n] = u64::from_le_bytes(*h);
+                        n += 1;
                     }
-                    for ((b, h), run) in batch.iter_mut().zip(hs).zip(&runs) {
-                        *b = (u64::from_le_bytes(*h), s.lists.get(run).map(|e| e.0.clone()));
-                    }
-                    drop(s);
-                    for ops in batch[..hs.len()].iter().filter_map(|(_, o)| o.as_ref()) {
-                        crate::memory::prefetch(ops.as_ptr() as *const u8, std::mem::size_of_val(ops.as_slice()));
-                    }
-                    for (h, ops) in batch[..hs.len()].iter_mut().map(|(h, o)| (*h, o.take())) {
-                        match ops {
-                            Some(ops) if depth < 8 => execute_at(c, &ops, depth + 1),
-                            Some(_) => gpu_error(c, "command calls", "nested more than 8 deep".into()),
-                            None => {
-                                if crate::env_flag!("SWRC_CMDSTATS") {
-                                    let why = DROPPED.lock().unwrap().get(&h).copied();
-                                    eprintln!("[cmdlist] f{} unknown handle 0x{h:x}: dropped {why:x?}", PRESENTS.load(std::sync::atomic::Ordering::Relaxed));
-                                }
-                                gpu_error(c, "command calls", format!("unknown command handle 0x{h:x}"))
-                            }
+                    while let Some(next) = ops.get(i + 1 + skip)
+                        && matches!(next.kind, K::CallCommands | K::CopyCommands)
+                        && n + next.data.len() / 8 <= 16
+                    {
+                        if n > 0 {
+                            ends[n - 1] = true;
                         }
+                        for h in next.data.as_chunks::<8>().0 {
+                            handles[n] = u64::from_le_bytes(*h);
+                            n += 1;
+                        }
+                        skip += 1;
+                    }
+                }
+                if skip > 0 {
+                    call_lists(c, &handles[..n], &ends[..n], depth);
+                } else {
+                    for hs in op.data.as_chunks::<8>().0.chunks(16) {
+                        let mut handles = [0u64; 16];
+                        for (h, b) in handles.iter_mut().zip(hs) {
+                            *h = u64::from_le_bytes(*b);
+                        }
+                        call_lists(c, &handles[..hs.len()], &[false; 16][..hs.len()], depth);
                     }
                 }
             }
@@ -1882,9 +1936,13 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
             K::ResetCounter => {}
             // (Its sync was given the submission's job when submitted.)
             K::FenceSync if command_fences() => {}
-            _ if {
+            // (The back end is locked only for the commands that use it:
+            // a lock per binding was a few percent of the queue thread.)
+            _ if if super::draw::uses_backend(op.kind) {
                 let mut g = gpu();
                 super::draw::execute(c, op, g.as_deref_mut())
+            } else {
+                super::draw::execute(c, op, None)
             } => {}
             _ => {
                 let other = &*op.name;
@@ -2310,6 +2368,16 @@ fn warm_pipelines() {
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10);
     }
+    // Keys other players' games built for this game build first, when
+    // Homeport's sharing setting is on (crate::warmshare): they join this
+    // computer's list and are built below like its own.
+    crate::warmshare::merge(|keys| {
+        let caps = match gpu() {
+            Some(g) => crate::warmshare::Caps::of(&g.dev, &keys),
+            None => return Vec::new(),
+        };
+        keys.into_iter().filter(|k| caps.supported(k)).collect()
+    });
     let keys = crate::vk::pipeline::warm_list();
     let started = std::time::Instant::now();
     let mut built = 0;
@@ -2338,6 +2406,76 @@ fn warm_pipelines() {
     }
     if crate::env_flag!("SWRC_SLOWFRAMES") {
         eprintln!("[pipelines] {built} of {} warmed in {:.1} s", keys.len(), started.elapsed().as_secs_f64());
+    }
+}
+
+/// With pipeline libraries (vk/pipeline/library.rs): compiles every vertex
+/// and fragment shader in the shader cache as a library, newest first, so
+/// that a pipeline first needed later is linked on the spot instead of its
+/// draws being skipped while it compiles (pop-in on entering a new area).
+/// On two to four threads, below the game in priority, as the warm-up.
+fn compile_libraries() {
+    use crate::vk::pipeline::library::{LibId, PreRasterKey};
+    use crate::vk::shader::Stage;
+    let dir = std::env::var_os("SWRC_SHADER_CACHE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("shader_cache"));
+    let mut keys: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let key = name.strip_suffix(".res.json")?.to_string();
+            matches!(Stage::from_key(&key), Some(Stage::Vertex | Stage::Fragment)).then(|| (e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), key))
+        })
+        .collect();
+    keys.sort_by(|a, b| b.cmp(a));
+    let started = std::time::Instant::now();
+    let built = std::sync::atomic::AtomicUsize::new(0);
+    // A third of the CPU's threads, two to four (two on a Steam Deck).
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get() / 3).clamp(2, 4);
+    std::thread::scope(|s| {
+        for i in 0..threads {
+            let (keys, built) = (&keys, &built);
+            s.spawn(move || {
+                #[cfg(windows)]
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10);
+                }
+                for (_, key) in keys.iter().skip(i).step_by(threads) {
+                    let (Some(stage), Some(t)) = (Stage::from_key(key), crate::vk::shader::cached(key)) else {
+                        continue;
+                    };
+                    let id = match stage {
+                        Stage::Vertex => LibId::Pre(PreRasterKey::vertex(key, !super::DEPTH_ZERO_TO_ONE.load(std::sync::atomic::Ordering::Relaxed))),
+                        _ => LibId::Frag(key.clone()),
+                    };
+                    let job = {
+                        let Some(mut g) = gpu() else { return };
+                        let g = &mut *g;
+                        g.res.pipelines.lib_prepare(&g.dev, &id, &[(stage, key.as_str(), &t)])
+                    };
+                    if let Some(job) = job {
+                        job.build();
+                        built.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    if crate::env_flag!("SWRC_SLOWFRAMES") {
+        eprintln!(
+            "[pipelines] {} shader libraries of {} cached shaders compiled in {:.1} s",
+            built.into_inner(),
+            keys.len(),
+            started.elapsed().as_secs_f64()
+        );
     }
 }
 
@@ -2869,6 +3007,22 @@ fn present(c: &mut Exec, window: u64, index: u32) {
             }
         }
         *l = Some((now, wait, draw, poll, upload, sub, pc, pn));
+    }
+    // SWRC_SLOWFRAMES: pipelines linked from libraries so far, every 120
+    // frames when there are new ones.
+    if crate::env_flag!("SWRC_SLOWFRAMES") && n.is_multiple_of(120) {
+        use crate::vk::pipeline::library::{LIB_US, LIB_WAIT_US, LIBS, LINK_US, LINKED};
+        use std::sync::atomic::Ordering::Relaxed;
+        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let (linked, libs) = (LINKED.load(Relaxed), LIBS.load(Relaxed));
+        if SEEN.swap(linked + libs, Relaxed) != linked + libs {
+            c.k.log_line(format!(
+                "[gpl] frame {n}: {linked} pipelines linked ({:.1} ms on the GPU thread in all, {:.1} ms more waiting for libraries), {libs} shader libraries compiled ({:.1} s)",
+                LINK_US.load(Relaxed) as f64 / 1000.0,
+                LIB_WAIT_US.load(Relaxed) as f64 / 1000.0,
+                LIB_US.load(Relaxed) as f64 / 1e6
+            ));
+        }
     }
     // SWRC_SLOWFRAMES: also the span totals per frame every 120 frames.
     if crate::env_flag!("SWRC_SLOWFRAMES") && n.is_multiple_of(120) {

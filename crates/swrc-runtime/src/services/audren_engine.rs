@@ -68,6 +68,10 @@ pub struct Voice {
     /// Loops done of the current buffer.
     pub loops_done: i32,
     pub played_samples: u64,
+    /// DecodingBehaviourFlags: 1 = skip pitch and sample-rate conversion
+    /// (one source sample per output sample), 2 = the played sample count
+    /// starts again at a buffer's loop.
+    pub decoding: u32,
     pub consumed: u32,
     pub dropped: bool,
     /// When the voice's last buffer ran out before the title queued the
@@ -176,7 +180,7 @@ impl Voice {
         if !self.in_use || self.play_state != STARTED || self.sample_rate == 0 {
             return;
         }
-        let step = self.sample_rate as f64 * self.pitch.max(0.0) as f64 / out_rate as f64;
+        let step = self.step(out_rate);
         for i in 0..samples {
             // Past the end of the current buffer: loop or move on.
             let mut guard = 0;
@@ -187,6 +191,9 @@ impl Voice {
                     self.loops_done += 1;
                     self.offset = 0.0;
                     self.dec = None;
+                    if self.decoding & DECODE_RESET_PLAYED_AT_LOOP != 0 {
+                        self.played_samples = 0;
+                    }
                 } else {
                     // The last queued buffer ran out and wasn't the
                     // stream's end: the title was late with the next one.
@@ -225,7 +232,19 @@ impl Voice {
     }
 }
 
+/// DecodingBehaviourFlags (VoiceInParameter +0x15C).
+const DECODE_SKIP_PITCH_AND_RATE: u32 = 1;
+const DECODE_RESET_PLAYED_AT_LOOP: u32 = 2;
+
 impl Voice {
+    /// Source samples per output sample.
+    fn step(&self, out_rate: u32) -> f64 {
+        if self.decoding & DECODE_SKIP_PITCH_AND_RATE != 0 {
+            return 1.0;
+        }
+        self.sample_rate as f64 * self.pitch.max(0.0) as f64 / out_rate as f64
+    }
+
     /// The sample count of buffer `i` (end - start).
     fn length(&self, i: usize) -> u32 {
         let b = &self.buffers[i];
@@ -239,6 +258,12 @@ impl Voice {
             && i == self.current
         {
             self.dec = Some((usize::MAX, 0));
+        }
+        // A stream's end: the played sample count starts again (as the
+        // console's renderer; Skyward Sword HD marks every buffer so and
+        // reads the count as the position in the current one).
+        if self.buffers[self.current].end_of_stream {
+            self.played_samples = 0;
         }
         self.valid[self.current] = false;
         self.consumed = self.consumed.wrapping_add(1);
@@ -254,7 +279,7 @@ impl Voice {
         if !self.in_use || self.play_state != STARTED || self.sample_rate == 0 {
             return;
         }
-        let step = self.sample_rate as f64 * self.pitch.max(0.0) as f64 / out_rate as f64;
+        let step = self.step(out_rate);
         let mut left = out_samples as f64 * step;
         // At most a few buffers per frame (a buffer of 0 samples finishes at once).
         for _ in 0..16 {
@@ -277,6 +302,9 @@ impl Voice {
                 if b.looping && (b.loop_count < 0 || self.loops_done < b.loop_count) {
                     self.loops_done += 1;
                     self.offset = 0.0;
+                    if self.decoding & DECODE_RESET_PLAYED_AT_LOOP != 0 {
+                        self.played_samples = 0;
+                    }
                 } else {
                     self.finish_current();
                 }
@@ -297,6 +325,15 @@ impl Voice {
         self.loops_done = 0;
         self.played_samples = 0;
     }
+}
+
+/// Aux parameters may be in the older layout (quirks.rs): without it such
+/// effects had no capacity and every frame returned silence, muting the
+/// buffers they replace. Off for the others until each is checked (Breath
+/// of the Wild has such effects too).
+static OLD_AUX_LAYOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_old_aux_layout(on: bool) {
+    OLD_AUX_LAYOUT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// An Aux effect: each audio frame the renderer writes its input mix into a
@@ -330,7 +367,7 @@ pub struct Aux {
 impl Aux {
     /// From an Aux EffectInParameter (version 1; parameters from +0x20).
     pub fn parse(e: &[u8]) -> Aux {
-        Aux {
+        let a = Aux {
             enabled: r8(e, 0x02) != 0,
             channels: r32(e, 0x50).min(6),
             mix_id: r32(e, 0x04),
@@ -342,7 +379,14 @@ impl Aux {
             return_storage: r64(e, 0x78),
             total: r32(e, 0x84),
             frame: r32(e, 0x88),
+        };
+        // Older renderers (REV4: Mario Kart 8 Deluxe) leave +0x80..+0x8C
+        // empty: the capacity is the buffer storage size at +0x58, and a
+        // frame is the renderer's sample count (filled in when mixing).
+        if a.total == 0 && OLD_AUX_LAYOUT.load(std::sync::atomic::Ordering::Relaxed) {
+            return Aux { total: r32(e, 0x58), ..a };
         }
+        a
     }
 
     /// One audio frame (Ryujinx's AuxiliaryBufferCommand): `send` (planar,
@@ -733,6 +777,7 @@ impl Engine {
             v.data_source = (r64(p, 0x48), r64(p, 0x50));
             v.mix_id = r32(p, 0x58);
             v.splitter_id = r32(p, 0x5C);
+            v.decoding = r32(p, 0x15C);
             for (c, id) in v.channel_resources.iter_mut().enumerate() {
                 *id = r32(p, 0x140 + 4 * c);
             }
@@ -951,6 +996,9 @@ impl Engine {
         for m in ids.iter().copied().chain(std::iter::once(FINAL_MIX)) {
             let base = offsets[&m];
             for a in self.aux.iter().filter(|a| a.mix_id == m) {
+                // An older layout's frame: the renderer's sample count.
+                let old = a.frame == 0 && a.total != 0 && OLD_AUX_LAYOUT.load(std::sync::atomic::Ordering::Relaxed);
+                let a = &Aux { frame: if old { samples as u32 } else { a.frame }, ..*a };
                 let c = a.channels as usize;
                 if !a.enabled || bypass {
                     for k in 0..c {

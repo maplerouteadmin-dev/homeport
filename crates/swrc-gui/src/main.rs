@@ -114,6 +114,7 @@ mod seal;
 mod steam;
 mod sync;
 mod updater;
+mod warmshare;
 mod window;
 
 use swrc_profiles::support;
@@ -456,6 +457,8 @@ struct SwrcApp {
     online_open: bool,
     online_found: std::sync::Arc<std::sync::Mutex<Option<Vec<online::Found>>>>,
     online_addr: String,
+    /// Shared warm-up lists (warmshare.json).
+    warmshare: warmshare::Settings,
     online_note: String,
     online_mode: online::Mode,
     /// The address typed for friends in other homes, and this computer's
@@ -586,6 +589,7 @@ impl Default for SwrcApp {
             online_open: false,
             online_found: Default::default(),
             online_addr: String::new(),
+            warmshare: warmshare::load(),
             online_note: String::new(),
             online_mode: online::load(),
             online_host: String::new(),
@@ -701,6 +705,11 @@ impl SwrcApp {
                 }
                 self.prepare_check()?;
                 let mut c = Vec::new();
+                // Room on the games folder's drive for all of it, checked
+                // from the dump's own sizes before anything is written.
+                let mut space = archive("extract")?;
+                space[0] = "check-space".into();
+                c.push(space);
                 // A working C compiler first (set up if missing: SteamOS's
                 // box, Windows' Build Tools), so a missing one shows in
                 // seconds rather than after the long steps. Not needed when
@@ -715,7 +724,7 @@ impl SwrcApp {
                 c.push(vec![
                     "shaders".into(),
                     "--romfs".into(),
-                    output.join("romfs").into(),
+                    output.join("romfs.bin").into(),
                     "--out".into(),
                     output.join("shader_cache").into(),
                 ]);
@@ -725,7 +734,7 @@ impl SwrcApp {
                 // doesn't say which game it is (a cartridge's .xci).
                 let title = peek_title_id(Path::new(self.nsp.trim()));
                 if title.is_none_or(|t| games::LOADS_NROS.contains(&t)) {
-                    let mut n: Vec<OsString> = vec!["nros".into(), "--romfs".into(), output.join("romfs").into(), "--out".into(), output.join("nro").into()];
+                    let mut n: Vec<OsString> = vec!["nros".into(), "--romfs".into(), output.join("romfs.bin").into(), "--out".into(), output.join("nro").into()];
                     if title.is_none() {
                         n.push("--optional".into());
                     }
@@ -2045,6 +2054,7 @@ impl SwrcApp {
         self.step = (0, commands.len(), String::new());
         self.phase = None;
         let helper = Some(self.compile_on.clone()).filter(|id| !id.is_empty() && net::peers().iter().any(|p| &p.id == id));
+        let play_folder = self.play_target.clone();
         thread::spawn(move || {
             let count = commands.len();
             for (index, args) in commands.iter().enumerate() {
@@ -2062,7 +2072,11 @@ impl SwrcApp {
                 // build (the earlier steps can take a while). If it can't
                 // be reached, this machine compiles, as it would anyway.
                 let env = match (&helper, name.as_str()) {
-                    _ if play => online::game_env().into_iter().chain(version_env.iter().cloned()).collect(),
+                    _ if play => online::game_env()
+                        .into_iter()
+                        .chain(version_env.iter().cloned())
+                        .chain(warmshare::game_env(&play_folder))
+                        .collect(),
                     (Some(id), "build") => match net::compile_helper_env(id) {
                         Ok(env) => env,
                         Err(e) => {
@@ -2072,7 +2086,13 @@ impl SwrcApp {
                     },
                     _ => Vec::new(),
                 };
-                match run_step(&cli, args, play, &env, &sender, &child_id) {
+                let result = run_step(&cli, args, play, &env, &sender, &child_id);
+                // The pipelines it built, shared (when that's on), beside.
+                if play {
+                    let folder = play_folder.clone();
+                    thread::spawn(move || warmshare::after_play(&folder));
+                }
+                match result {
                     Ok(s) if s.success() => {}
                     _ if stop.load(Ordering::SeqCst) => {
                         let _ = sender.send(JobEvent::Cancelled);
@@ -2121,6 +2141,7 @@ impl SwrcApp {
                         "build" => "Build",
                         "fonts" => "Console fonts",
                         "check-compiler" => "C compiler",
+                        "check-space" => "Disk space",
                         "shaders" => "Shaders",
                         "nros" => "Code modules",
                         "run" => "Play",
@@ -2534,6 +2555,30 @@ impl SwrcApp {
         ui.add(if p.total == 0 || p.phase == "analyze" { bar.animate(true) } else { bar });
         let remark = remarks[(in_phase.as_secs() / 8) as usize % remarks.len()];
         ui.weak(remark);
+    }
+
+    /// Shared warm-up lists: the switch (off until the player turns it on)
+    /// and the server.
+    fn warmshare_ui(&mut self, ui: &mut egui::Ui) {
+        let before = self.warmshare.clone();
+        ui.checkbox(&mut self.warmshare.on, "Share pipeline lists with other players");
+        ui.label(
+            egui::RichText::new(
+                "Sends which graphics pipelines your games built (shader hashes and render settings only, nothing about you or your computer) and gets other players' lists, so new areas stutter less the first time.",
+            )
+            .size(12.0)
+            .color(brand::MUTED),
+        );
+        if self.warmshare.on {
+            ui.horizontal(|ui| {
+                ui.label("Server");
+                let r = ui.add(egui::TextEdit::singleline(&mut self.warmshare.server).hint_text("https://…").desired_width(330.0));
+                text_menu(&r, &mut self.warmshare.server);
+            });
+        }
+        if self.warmshare != before {
+            warmshare::save(&self.warmshare);
+        }
     }
 
     fn path_row(ui: &mut egui::Ui, label: &str, value: &mut String, browse: impl FnOnce(&mut String)) {
@@ -4162,6 +4207,8 @@ impl SwrcApp {
                 });
                 Self::path_row(ui, "Update feed (https address of Homeport's release feed)", &mut self.update_feed, |_| {});
                 ui.add_space(8.0);
+                self.warmshare_ui(ui);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label("Single steps:");
                     if ui.button("Inspect archive").clicked() {
@@ -4993,6 +5040,11 @@ fn main() -> eframe::Result {
     if args.get(1).map(String::as_str) == Some("--online") {
         std::process::exit(online::command(&args[2..]));
     }
+    // `swrc-gui --warmshare on URL|off|status|upload FOLDER`: shared
+    // warm-up lists, no window.
+    if args.get(1).map(String::as_str) == Some("--warmshare") {
+        std::process::exit(warmshare::command(&args[2..]));
+    }
     // `swrc-gui --sync-helper`: keeps saves in sync in the background.
     if args.get(1).map(String::as_str) == Some("--sync-helper") {
         net::helper();
@@ -5419,8 +5471,9 @@ mod tests {
         d.click(&mut app, "Mario Golf broken copy", None);
         d.shot(&mut app, "q1_choose_several");
         d.click(&mut app, "Prepare 4 games", None);
-        // Groove Coaster isn't supported: refused at once, with why.
-        assert!(app.several_note.contains("Groove Coaster"), "{}", app.several_note);
+        // A game Homeport doesn't support is refused at once, with why (the
+        // test folder needs one: it had Groove Coaster, supported since).
+        assert!(app.several_note.contains("isn't supported"), "{}", app.several_note);
         d.shot(&mut app, "q2_refused_unsupported");
         app.several = None;
         // The file of a game waiting its turn goes missing.
@@ -5877,11 +5930,16 @@ mod tests {
         };
         let names = |s: &[Vec<OsString>]| s.iter().map(|c| c[0].to_string_lossy().into_owned()).collect::<Vec<_>>();
         let golf = steps("0100C9C00E25C000");
-        assert_eq!(names(&golf), ["check-compiler", "extract", "shaders", "nros", "recomp", "build"]);
+        assert_eq!(names(&golf), ["check-space", "check-compiler", "extract", "shaders", "nros", "recomp", "build"]);
+        // The space check has the dump and the games folder, as extract does.
+        assert_eq!(golf[0][1..], golf[2][1..]);
+        // The later steps read the image (no browsable romfs folder).
+        assert_eq!(Path::new(&golf[3][2]), out.join("romfs.bin"));
+        assert_eq!(Path::new(&golf[4][2]), out.join("romfs.bin"));
         // Recompiling looks for them in `nro` beside the ExeFS.
-        let to: &OsString = golf[3].last().unwrap();
+        let to: &OsString = golf[4].last().unwrap();
         assert_eq!(Path::new(to), out.join("nro"));
-        assert_eq!(names(&steps("01008DB008C2C000")), ["check-compiler", "extract", "shaders", "recomp", "build"]);
+        assert_eq!(names(&steps("01008DB008C2C000")), ["check-space", "check-compiler", "extract", "shaders", "recomp", "build"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -126,6 +126,16 @@ impl Service for Hid {
             82 | 65 => Reply::ok().u32(1),
             // GetVibrationDeviceInfo -> {u32 type, u32 position}
             200 => Reply::ok().u32(0).u32(0),
+            // GetActualVibrationValue(handle, aruid) -> VibrationValue
+            // (four floats: low and high band amplitude and frequency). At
+            // rest: no amplitude, the bands' default 160 and 320 Hz. Mario
+            // Kart 8 Deluxe asks every frame.
+            202 => {
+                let mut v = [0u8; 0x10];
+                v[4..8].copy_from_slice(&160f32.to_le_bytes());
+                v[12..16].copy_from_slice(&320f32.to_le_bytes());
+                Reply::ok().with_data(&v)
+            }
             // CreateActiveVibrationDeviceList
             203 => Reply::ok().move_service(Box::new(VibrationList)),
             // GetActualVibrationValue -> 0x10 bytes

@@ -4,6 +4,62 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## Unreleased
+
+## 0.3.5 (20 December 2026)
+
+Three new games and much less pop-in. Each item says what we have tested
+and what we haven't: **the new games have not been tested on a Steam Deck
+yet**, so Deck players, please try them and tell us in #test-reports.
+
+**New games**
+- **Mario Kart 8 Deluxe** plays with its 4.0.1 update and the Booster
+  Course Pass: the menus, Grand Prix and VS races, the pass's courses and
+  characters, at 60 fps. *Tested on PC:* Grand Prix 150cc (Mushroom and
+  Flower Cups), a VS race on a Booster Course Pass course. *Not tested:*
+  Steam Deck, Battle, Time Trials, 200cc and Mirror, local multiplayer.
+- **The Legend of Zelda: Skyward Sword HD** plays with its 1.0.1 update,
+  with Button-Only Controls (no motion controls needed). *Tested on PC:*
+  the opening, Skyloft from the air, Link's room and walking around the
+  Knight Academy, at 60 fps. *Not tested:* Steam Deck, Skyloft outdoors,
+  the loftwing and Wing Ceremony, sword fights, saving at a statue.
+  Please tell us how far you get.
+- **Groove Coaster: Wai Wai Party!!!!** plays with its 1.0.21 update and
+  its DLC packs, at 60 fps with the full score shown. *Tested on PC:*
+  songs from the base game and DLC packs. *Not tested:* Steam Deck.
+
+**Less pop-in**
+- **New areas no longer pop in the first time you see them.** Homeport
+  now prepares every shader of a game in the background when it starts
+  and builds anything new on the spot from those pieces, instead of
+  leaving it out for a moment. *Tested on PC and Steam Deck:* in Pokémon
+  Shield the forest used to pop in for up to 27 frames, now at most one;
+  Animal Crossing and Breath of the Wild also have much less pop-in and
+  fewer hitches. Thanks to 2phenix9 for the report and videos. Needs a
+  recent graphics driver; older drivers work as before.
+
+**Steam Deck**
+- **Breath of the Wild** only drops to 20 fps when it has been slow for a
+  while, instead of switching back and forth. Deck players: tell us how
+  it feels.
+- **Every game spends about 10% less time on its graphics thread**,
+  which helps most on the Deck when the game is busy.
+
+**Preparing games**
+- With an update, a prepared game now shows the update's version where
+  the game displays it (Mario Kart 8 Deluxe said "Ver. 1.0.0"). Prepare
+  the game again to get it.
+- **Preparing a game needs about half the disk space.** Prepare used to
+  keep the game's files twice: the image the game runs from (romfs.bin)
+  and a folder with every file unpacked (romfs). Now only the image is
+  kept, so a 56 GB game needs about 60 GB, not 115. Games you prepared
+  before keep their romfs folder until you prepare them again; you can
+  remove it now with `swrc remove-romfs-folder --game "<game folder>"`
+  (add `--dry-run` to see how much it frees first).
+- **Prepare checks the free space first.** If the drive can't hold the
+  game, it stops at once and says how much it needs and how much is free,
+  instead of failing part way through a long copy.
+
 ## 0.3.4 (19 December 2026)
 
 New games and versions, tested on Windows. **None of this release has been

@@ -1,0 +1,11 @@
+.git
+.github
+target
+deploy/warmshare/data
+docs
+games
+tests
+third_party
+tools
+*.pdb
+*.log

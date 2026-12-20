@@ -1,8 +1,9 @@
 # Groove Coaster: Wai Wai Party!!!!: the game profile (docs/process.md).
 # Not read by the tools yet (see the roadmap). Status as of 18 December 2026:
 # boots, menus and whole songs at 60 fps with sound on the PC, with all 49
-# DLC packs; local party play for 4; Steam Deck untested; not in
-# SUPPORTED. The narrow play field between wallpaper panels is the game's
+# DLC packs; local party play for 4; Steam Deck untested. In SUPPORTED
+# (1.0.21) since 19 December; the score shown during a song needed a quirk
+# (uniform buffers bound short). The narrow play field between wallpaper panels is the game's
 # own layout (Config > Screen > Gameplay Aspect Ratio 1:1), not a bug.
 
 title_id = "0100EB500D92E000"
@@ -30,6 +31,10 @@ status = "pass"
 
 [[checkpoint]]
 name = "DLC songs (49 packs), Normal and Hard, party play for 4, online fails cleanly"
+status = "pass"
+
+[[checkpoint]]
+name = "The score during a song shows all its digits"
 status = "pass"
 
 [[checkpoint]]

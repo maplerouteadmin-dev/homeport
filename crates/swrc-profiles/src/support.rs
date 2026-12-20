@@ -32,6 +32,9 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("0100dca0064a6000", "Luigi's Mansion 3"),
     ("010055d009f78000", "Fire Emblem: Three Houses"),
     ("0100a3900c3e2000", "Paper Mario: The Origami King"),
+    ("0100eb500d92e000", "Groove Coaster: Wai Wai Party!!!!"),
+    ("01002da013484000", "The Legend of Zelda: Skyward Sword HD"),
+    ("0100152000022000", "Mario Kart 8 Deluxe"),
 ];
 
 /// Whether a game (title id) is one Homeport supports.
@@ -257,6 +260,36 @@ pub const TESTED: &[Tested] = &[
         dlc: &[],
         builds: &[(0, "BDD6DC7DA7A69290B443DB41243319D6547C3D24"), (65536, "E74395F066FD8CCB51EC17B39B3DA2C8CF520089")],
     },
+    Tested {
+        title_id: 0x0100eb500d92e000,
+        // Played with its 1.0.21 update only. Its 49 DLC packs were played
+        // too, but aren't listed: DLC is never needed, and the list would
+        // name every pack beside Updates and DLC.
+        base: false,
+        update: Some((1376256, "1.0.21")),
+        also: &[],
+        dlc: &[],
+        builds: &[(1376256, "5B9F3169F8C113B534F67636C01652FB6969D872")],
+    },
+    Tested {
+        title_id: 0x01002da013484000,
+        // Played with its 1.0.1 update only.
+        base: false,
+        update: Some((65536, "1.0.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(65536, "5441AF3C89F97E1D25A8CCF14C742BF82336D8A8")],
+    },
+    Tested {
+        title_id: 0x0100152000022000,
+        // Played with its 4.0.1 update and the Booster Course Pass (one
+        // add-on, waves 1-6; the courses themselves are in the update).
+        base: false,
+        update: Some((1507328, "4.0.1")),
+        also: &[],
+        dlc: &[(0x0100152000023001, "Booster Course Pass")],
+        builds: &[(1507328, "158C0C7399AABD7BF83795C2EF3484C700000000")],
+    },
 ];
 
 /// The table's entry for a game.
@@ -464,13 +497,14 @@ mod tests {
 
     #[test]
     fn unsupported_games_are_refused() {
-        let mk8 = 0x0100152000022000;
-        assert_eq!(check(mk8, 0, None, None), Err(Refusal::NotSupported { title_id: mk8 }));
-        let m = check(mk8, 1507328, None, None).unwrap_err().to_string();
+        // Splatoon 3.
+        let s3 = 0x0100c2500fc20000;
+        assert_eq!(check(s3, 0, None, None), Err(Refusal::NotSupported { title_id: s3 }));
+        let m = check(s3, 1507328, None, None).unwrap_err().to_string();
         assert!(m.contains("isn't supported") && m.contains("#vote-next-game"), "{m}");
         assert!(!m.contains(OVERRIDE));
         // The override lets it through.
-        assert_eq!(gate(true, mk8, 0, None, None), Ok(()));
+        assert_eq!(gate(true, s3, 0, None, None), Ok(()));
     }
 
     #[test]
@@ -604,6 +638,59 @@ mod tests {
         assert_eq!(tested(PMOK).unwrap().shown(0), Some("1.0.0"));
         assert_eq!(tested(PMOK).unwrap().shown(65536), Some("1.0.1"));
         assert_eq!(version_in_name("Paper Mario™꞉ The Origami King [0100A3900C3E2800][v65536][1.0.1].nsp").as_deref(), Some("1.0.1"));
+    }
+
+    #[test]
+    fn groove_coaster_needs_its_1_0_21_update() {
+        const GROOVE: u64 = 0x0100eb500d92e000;
+        assert_eq!(name(GROOVE), Some("Groove Coaster: Wai Wai Party!!!!"));
+        assert_eq!(check(GROOVE, 1376256, None, Some("1.0.21")), Ok(()));
+        // The main module's build ID as the 1.0.21 update's NSO header has it.
+        assert_eq!(check(GROOVE, 1376256, Some("5b9f3169f8c113b534f67636c01652fb6969d872000000000000000000000000"), None), Ok(()));
+        assert!(matches!(check(GROOVE, 1376256, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+        let m = check(GROOVE, 0, None, None).unwrap_err().to_string();
+        assert_eq!(
+            m,
+            "Groove Coaster: Wai Wai Party!!!! needs update 1.0.21; your files are 1.0.0 (no update). \
+             Add the 1.0.21 update file and press Prepare game again."
+        );
+        // The dump's name puts the version number without a "v".
+        assert_eq!(
+            version_in_name("GROOVE COASTER WAI WAI PARTY!!!! [0100EB500D92E800][1376256][1.0.21][UPD].nsp").as_deref(),
+            Some("1.0.21")
+        );
+    }
+
+    #[test]
+    fn mario_kart_8_deluxe_needs_its_4_0_1_update() {
+        const MK8D: u64 = 0x0100152000022000;
+        assert_eq!(name(MK8D), Some("Mario Kart 8 Deluxe"));
+        assert_eq!(check(MK8D, 1507328, None, Some("4.0.1")), Ok(()));
+        // The main module's build ID as the 4.0.1 update's NSO header has it.
+        assert_eq!(check(MK8D, 1507328, Some("158c0c7399aabd7bf83795c2ef3484c700000000000000000000000000000000"), None), Ok(()));
+        assert!(matches!(check(MK8D, 1507328, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+        let m = check(MK8D, 0, None, None).unwrap_err().to_string();
+        assert_eq!(
+            m,
+            "Mario Kart 8 Deluxe needs update 4.0.1; your files are 1.0.0 (no update). \
+             Add the 4.0.1 update file and press Prepare game again."
+        );
+        assert_eq!(tested(MK8D).unwrap().dlc, &[(0x0100152000023001, "Booster Course Pass")]);
+    }
+
+    #[test]
+    fn skyward_sword_hd_needs_its_1_0_1_update() {
+        const SSHD: u64 = 0x01002da013484000;
+        assert_eq!(name(SSHD), Some("The Legend of Zelda: Skyward Sword HD"));
+        assert_eq!(check(SSHD, 65536, None, Some("1.0.1")), Ok(()));
+        // The main module's build ID as the 1.0.1 update's NSO header has it.
+        assert_eq!(check(SSHD, 65536, Some("5441af3c89f97e1d25a8ccf14c742bf82336d8a8000000000000000000000000"), None), Ok(()));
+        assert!(matches!(check(SSHD, 65536, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(SSHD, 0, None, None).is_err());
+        assert_eq!(
+            version_in_name("The Legend of Zelda Skyward Sword HD [01002DA013484800][v65536][1.0.1].nsp").as_deref(),
+            Some("1.0.1")
+        );
     }
 
     #[test]

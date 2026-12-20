@@ -44,6 +44,8 @@ const LUIGIS_MANSION_3: u64 = 0x0100_DCA0_064A_6000;
 const FIRE_EMBLEM_THREE_HOUSES: u64 = 0x0100_55D0_09F7_8000;
 /// Paper Mario: The Origami King.
 const PAPER_MARIO_ORIGAMI_KING: u64 = 0x0100_A390_0C3E_2000;
+/// The Legend of Zelda: Skyward Sword HD (update 1.0.1).
+const SKYWARD_SWORD_HD: u64 = 0x0100_2DA0_1348_4000;
 /// An Unreal Engine 5 title (NintendoSDK 20.5).
 const UE5_0100606026F12000: u64 = 0x0100_6060_26F1_2000;
 
@@ -488,6 +490,15 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // clock gave it our recording time for the GPU's.
         crate::vk::counters::set(true);
         k.log_line("[quirks] Breath of the Wild: counters are the GPU's (SWRC_NO_GPU_COUNTERS=1: off)".to_string());
+        // On a Steam Deck one burst of new shaders or streamed textures put
+        // it at 20 fps for a while, most of the time spent turning the
+        // camera: 20 fps only once it has been slow for a stretch
+        // (nvn/objects.rs hold_thirty). SWRC_BOTW_HOLD30=<ms> sets the
+        // stretch (and turns it on elsewhere), 0 turns it off.
+        if crate::graphics::is_steam_deck() || crate::envs::var("SWRC_BOTW_HOLD30").is_some() {
+            crate::nvn::objects::set_hold_thirty(true);
+            k.log_line("[quirks] Breath of the Wild: 20 fps only when slow for a while (SWRC_BOTW_HOLD30=0: off)".to_string());
+        }
         // Some 400 uniform buffer updates a frame between passes: recorded
         // after the pass before them, in its command buffer (vk/record.rs).
         crate::vk::record::set_tails(true);
@@ -612,6 +623,38 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // texels came out scrambled, and the effects when a unit falls in
         // battle hung the GPU (device lost) on the garbage.
         crate::vk::set_buffer_textures(true);
+    }
+    if k.program_id == MARIO_KART_8_DELUXE {
+        // Its renderer (REV4) gives Aux effects in the older parameter
+        // layout: read as the newer one they had no buffer, and the six
+        // buffers of the sound mix they process stayed silent all game.
+        crate::services::audren_engine::set_old_aux_layout(true);
+        // The menus' preview clips: it keeps its own clock and takes the
+        // picture whose time is exactly its next one, giving back the
+        // others. Paced by the wall clock, no time ever matched: every
+        // picture went back uncopied and the main menu stopped taking A.
+        crate::movie::set_title_paced(true);
+        k.log_line("[quirks] Mario Kart 8 Deluxe: Aux effects in the older layout, movie pictures in order with their own times".to_string());
+    }
+    if k.program_id == GROOVE_COASTER {
+        // The score shown while a song plays is one mesh of nine characters
+        // whose digits its vertex shader reads from the end of a uniform
+        // block bound 0x18 bytes short (0x15c of 0x174). The console reads
+        // past the bound size; Vulkan gave zeros past 0x160, so the upper
+        // five characters drew as "0" and 232,197 showed as "0,000,197".
+        crate::vk::draw::set_uniform_past_size(0x200);
+        k.log_line("[quirks] Groove Coaster: uniform buffers bound short reach 0x200 bytes".to_string());
+    }
+    if k.program_id == SKYWARD_SWORD_HD {
+        // It passes GetNpadStyleSet's result to GetVibrationDeviceHandles,
+        // which aborts unless it is one style (right after its controller
+        // screen, before the title).
+        crate::input::single_style();
+        // Each frame it reads the console's controls (unplugged when
+        // docked) and takes any button there as the player switching to
+        // them: their lifo needs samples, or it read garbage.
+        crate::input::idle_handheld_samples();
+        k.log_line("[quirks] Skyward Sword HD: one npad style per controller, idle handheld samples".to_string());
     }
     if k.program_id == PAPER_MARIO_ORIGAMI_KING {
         // Its deferred lighting is a compute pass that stores the lit scene

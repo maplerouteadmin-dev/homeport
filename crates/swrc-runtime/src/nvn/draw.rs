@@ -528,6 +528,23 @@ fn indirect_log_late(c: &Exec, at: u64, instances: u32) {
 }
 
 /// Executes a draw-state op or a draw; false when `op` is not one.
+/// Whether `execute` needs the back end for `k` (draws and dispatches); the
+/// other commands only change the bound state.
+pub fn uses_backend(k: K) -> bool {
+    matches!(
+        k,
+        K::DrawArrays
+            | K::DrawArraysInstanced
+            | K::DrawElements
+            | K::DrawElementsBaseVertex
+            | K::DrawElementsInstanced
+            | K::DrawElementsIndirect
+            | K::DrawTransformFeedback
+            | K::DispatchCompute
+            | K::DispatchComputeIndirect
+    )
+}
+
 pub fn execute(c: &mut Exec, op: &Op, mut g: Option<&mut Backend>) -> bool {
     if crate::env_flag!("SWRC_NODRAW") {
         return false;
@@ -1592,6 +1609,9 @@ pub struct Prepared {
     /// None when skipped.
     pipeline: Option<Arc<pipeline::Pipeline>>,
     order: Vec<Stage>,
+    /// For each of the pipeline's bindings, its stage in `order` (looked
+    /// for per binding and draw, it was a read of every stage's program).
+    stage_of: Vec<usize>,
     streams: Vec<(u32, bool)>,
     key: Key,
     /// SWRC_SKIP matched.
@@ -1607,8 +1627,14 @@ impl std::hash::Hasher for WordHasher {
     fn finish(&self) -> u64 {
         self.0
     }
+    // A signature's words arrive here as one slice of bytes (integer slices
+    // hash that way): a word at a time, not a byte.
     fn write(&mut self, bytes: &[u8]) {
-        for b in bytes {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for w in words {
+            self.write_u64(u64::from_le_bytes(*w));
+        }
+        for b in rest {
             self.0 = (self.0 ^ *b as u64).wrapping_mul(0x100_0000_01b3);
         }
     }
@@ -1681,6 +1707,12 @@ fn prepared(
         Some(p) => p,
         None => {
             let p = prepare(c, g, st, class, colors, color_formats.to_vec(), depth_format, stencil_format)?;
+            // A pipeline linked from libraries is kept only until its
+            // optimised one is built: asked for again at every draw.
+            if p.pipeline.as_ref().is_some_and(|p| p.linked) {
+                SIG.set(sig);
+                return Ok(p);
+            }
             cache.lock().unwrap().insert(sig.clone(), p.clone());
             p
         }
@@ -1889,6 +1921,7 @@ fn prepare(
         return Ok(Arc::new(Prepared {
             pipeline: None,
             order: Vec::new(),
+            stage_of: Vec::new(),
             streams: Vec::new(),
             key,
             skip: true,
@@ -1908,9 +1941,15 @@ fn prepare(
         let cache = &mut g.res.pipelines;
         cache.get(dev, &key, &inputs)?
     };
+    let stage_of = pipeline
+        .bindings
+        .iter()
+        .map(|b| order.iter().position(|s| s.program.stage == b.stage).unwrap_or(usize::MAX))
+        .collect();
     Ok(Arc::new(Prepared {
         pipeline: Some(pipeline),
         order,
+        stage_of,
         streams,
         key,
         skip: false,
@@ -2016,8 +2055,8 @@ fn draw_on(
     // The per-texture log lines are only built for SWRC_DRAWLOG frames.
     let by_key = drawlog_key(st);
     let logging = drawlog_now() || by_key;
-    for b in &p.bindings {
-        let stage = order.iter().find(|s| s.program.stage == b.stage).unwrap();
+    for (b, &at) in p.bindings.iter().zip(&prep.stage_of) {
+        let stage = order.get(at).unwrap();
         let ns = nvn_stage(b.stage);
         let r = match b.kind {
             // Filled in below, once the textures are known.

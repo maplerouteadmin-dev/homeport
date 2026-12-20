@@ -473,6 +473,16 @@ pub fn single_style() {
     SINGLE_STYLE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The Handheld npad's lifo holds samples while it is unplugged too, as
+/// on a console, where the system writes every npad's lifo (quirks.rs).
+/// nn::hid's GetNpadState leaves the caller's state untouched when a lifo
+/// has no samples: Skyward Sword HD read its own stack garbage as buttons
+/// held on the console and asked for a controller again, forever.
+static IDLE_HANDHELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn idle_handheld_samples() {
+    IDLE_HANDHELD.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The console's own controls (the Handheld npad) stay connected when
 /// docked too, with player 1's input (quirks.rs).
 static HANDHELD_DOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -708,6 +718,9 @@ impl HidWriter {
                     signal_style(&cfg.events[HANDHELD_INDEX as usize]);
                 }
                 cfg.connected[HANDHELD_INDEX as usize] = self.handheld.connected;
+                if !self.handheld.connected && IDLE_HANDHELD.load(std::sync::atomic::Ordering::Relaxed) {
+                    push_idle(mem, handheld + HANDHELD_LIFO, &mut self.handheld);
+                }
                 if let Some((_, _, r)) = sample
                     && STICK_GYRO.load(std::sync::atomic::Ordering::Relaxed)
                 {
@@ -919,6 +932,22 @@ fn write_npad(
         let _ = mem.write_u64(lifo + 24, cur.count);
     }
     changed
+}
+
+/// Appends a sample of an unplugged npad (nothing held, no attributes)
+/// to one of its lifos.
+fn push_idle(mem: &mut GuestMemory, lifo: u64, cur: &mut LifoCursor) {
+    cur.sampling += 1;
+    let idx = if cur.count == 0 { 0 } else { (cur.tail + 1) % LIFO_ENTRIES };
+    let mut state = vec![0u8; STORAGE_SIZE as usize];
+    state[..8].copy_from_slice(&(cur.sampling * 2).to_le_bytes());
+    state[8..16].copy_from_slice(&cur.sampling.to_le_bytes());
+    cur.tail = idx;
+    cur.count = (cur.count + 1).min(LIFO_ENTRIES - 1);
+    let _ = mem.write_u64(lifo + 8, LIFO_ENTRIES);
+    let _ = mem.write(lifo + LIFO_STORAGE + idx * STORAGE_SIZE, &state);
+    let _ = mem.write_u64(lifo + 16, cur.tail);
+    let _ = mem.write_u64(lifo + 24, cur.count);
 }
 
 /// Default keyboard layout (also shown by `swrc run --help`).

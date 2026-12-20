@@ -11,6 +11,7 @@
 
 pub mod avatar;
 pub mod support;
+pub mod warmshare;
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};

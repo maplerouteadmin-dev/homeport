@@ -15,8 +15,8 @@ use swrc_formats::{
 
 #[derive(Args)]
 pub(crate) struct Nros {
-    /// The game's unpacked RomFS folder containing data.arc and .nrr files,
-    /// or its image (romfs.bin) for a game without a data.arc
+    /// The game's RomFS image (romfs.bin), or an unpacked RomFS folder
+    /// (romfs/ from `extract --browse`): its data.arc and .nrr files
     #[arg(long)]
     romfs: PathBuf,
     /// The game's ExeFS folder, for a game that keeps its NRO packed in
@@ -59,11 +59,23 @@ pub(crate) fn run(args: &Nros) -> Result<()> {
 }
 
 fn extract(args: &Nros) -> Result<()> {
-    let arc_path = args.romfs.join("data.arc");
-    if !arc_path.is_file() {
-        return run_packed(args);
-    }
-    let arc = Arc::open(&arc_path).with_context(|| format!("opening {}", arc_path.display()))?;
+    let arc = if args.romfs.is_file() {
+        // The image: its data.arc is read in place.
+        let mut image = fs::File::open(&args.romfs).with_context(|| format!("opening {}", args.romfs.display()))?;
+        let files = RomFs::parse(&mut image)
+            .and_then(|r| r.files(&mut image))
+            .with_context(|| format!("reading {}", args.romfs.display()))?;
+        let Some((_, at, size)) = files.into_iter().find(|(p, _, _)| p == Path::new("data.arc")) else {
+            return run_packed(args);
+        };
+        Arc::open_at(&args.romfs, at, size).with_context(|| format!("opening data.arc in {}", args.romfs.display()))?
+    } else {
+        let arc_path = args.romfs.join("data.arc");
+        if !arc_path.is_file() {
+            return run_packed(args);
+        }
+        Arc::open(&arc_path).with_context(|| format!("opening {}", arc_path.display()))?
+    };
 
     let mut nrrs = read_romfs_nrrs(&args.romfs)?;
     if nrrs.is_empty() {

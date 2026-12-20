@@ -861,7 +861,11 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     runtimes::starting(&folder, &picked);
     let started = std::time::Instant::now();
     let mut cmd = Command::new(&picked.exe);
-    cmd.args(&picked.args).current_dir(&folder).envs(crate::online::game_env()).envs(picked.env.iter().cloned());
+    cmd.args(&picked.args)
+        .current_dir(&folder)
+        .envs(crate::online::game_env())
+        .envs(crate::warmshare::game_env(&folder))
+        .envs(picked.env.iter().cloned());
     // How long the saves took to come in: said in the game's log.
     cmd.env("SWRC_LAUNCH_WAIT_MS", t0.elapsed().as_millis().to_string());
     // A version from before --log: its words go to the file all the same.
@@ -891,6 +895,8 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     if let Some(root) = &sync {
         let _ = crate::sync::push(&folder, root, &played);
     }
+    // The pipelines it built, shared (when that's on).
+    crate::warmshare::after_play(&folder);
     // After a crash, perhaps a question. Where there is no box to ask it
     // in, Homeport asks the next time it opens.
     let said = std::fs::read(&log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
@@ -1225,7 +1231,8 @@ mod tests {
 
     #[test]
     fn prepare_is_gated() {
-        let (arceus, mk8) = (0x01001f5010dfa000, 0x0100152000022000);
+        // Splatoon 3: a game Homeport doesn't support.
+        let (arceus, unsupported) = (0x01001f5010dfa000, 0x0100c3800049c000);
         let upd = |v: u32, h: &str| (Some(v), Some(h.to_owned()));
         // Supported, the right update: prepares.
         assert_eq!(prepare_check(Some(arceus), Some(0), &[upd(262144, "1.1.1")], false), Ok(()));
@@ -1236,15 +1243,15 @@ mod tests {
         let e = prepare_check(Some(arceus), Some(0), &[upd(262144, "1.1.1"), upd(327680, "1.2.0")], false).unwrap_err();
         assert!(e.contains("your files are update 1.2.0."), "{e}");
         // Not supported: refused, whatever the version.
-        let e = prepare_check(Some(mk8), Some(0), &[], false).unwrap_err();
+        let e = prepare_check(Some(unsupported), Some(0), &[], false).unwrap_err();
         assert!(e.contains("isn't supported by Homeport yet") && e.contains("#vote-next-game"), "{e}");
         // What can't be read here is left to `swrc extract`.
         assert_eq!(prepare_check(None, None, &[], false), Ok(()));
         assert_eq!(prepare_check(Some(arceus), None, &[], false), Ok(()));
         assert_eq!(prepare_check(Some(arceus), Some(0), &[(None, None)], false), Ok(()));
-        assert!(prepare_check(Some(mk8), None, &[], false).is_err());
+        assert!(prepare_check(Some(unsupported), None, &[], false).is_err());
         // The developer override.
-        assert_eq!(prepare_check(Some(mk8), Some(0), &[], true), Ok(()));
+        assert_eq!(prepare_check(Some(unsupported), Some(0), &[], true), Ok(()));
         assert_eq!(prepare_check(Some(arceus), Some(0), &[], true), Ok(()));
         // Animal Crossing: the game as released, 2.0.6 and 3.0.3.
         let acnh = Some(0x01006f8002326000);
