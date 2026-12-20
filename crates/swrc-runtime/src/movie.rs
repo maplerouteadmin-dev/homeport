@@ -28,6 +28,7 @@
 //! to the SDK's decoder as before (no pictures at all).
 
 use crate::hle::{GuestCall, Hle};
+use crate::kernel::{Event, Object};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -138,6 +139,9 @@ struct Dec {
     rate: i32,
     /// movie::DecoderEvents*: four os::EventType pointers.
     events: u64,
+    /// The kernel events behind DecoderEvents, for signals from the decode
+    /// thread after a title-paced submission's bounded wait has expired.
+    host_events: [Option<Arc<Event>>; 4],
     inputs: [u64; INPUTS],
     /// Guest memory for out-parameters of calls into the SDK.
     scratch: u64,
@@ -239,6 +243,46 @@ struct Job {
     pts: i64,
     flags: u32,
     generation: u64,
+    completion: Option<Arc<JobCompletion>>,
+}
+
+struct JobCompletion {
+    state: Mutex<JobCompletionState>,
+    wake: Condvar,
+}
+
+struct JobCompletionState {
+    done: bool,
+    caller_waiting: bool,
+}
+
+impl JobCompletion {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(JobCompletionState { done: false, caller_waiting: true }),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// True when this job finished in time for its submitting call to signal.
+    fn wait(&self, timeout: Duration) -> bool {
+        let state = self.state.lock().unwrap();
+        let (mut state, _) = self.wake.wait_timeout_while(state, timeout, |s| !s.done).unwrap();
+        if !state.done {
+            state.caller_waiting = false;
+        }
+        state.done
+    }
+
+    /// Finishes the job. True means the bounded caller wait already expired,
+    /// so the worker owns any resulting event signals.
+    fn finish(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.done = true;
+        let worker_signals = !state.caller_waiting;
+        self.wake.notify_all();
+        worker_signals
+    }
 }
 
 impl Dec {
@@ -299,7 +343,11 @@ impl Dec {
     /// Drops everything with the video thread.
     fn drop_pending(&mut self) {
         if let Some(w) = &self.worker {
-            w.jobs.lock().unwrap().queue.clear();
+            for job in w.jobs.lock().unwrap().queue.drain(..) {
+                if let Some(completion) = job.completion {
+                    completion.finish();
+                }
+            }
         }
         self.generation += 1;
         self.pending = 0;
@@ -375,9 +423,13 @@ fn spawn_worker(d: &Shared, make: Box<dyn FnOnce() -> VideoDec + Send>) -> Optio
                 .collect();
             let mut g = d.lock().unwrap();
             if g.generation != job.generation {
+                if let Some(completion) = &job.completion {
+                    completion.finish();
+                }
                 continue;
             }
             g.pending = g.pending.saturating_sub(1);
+            let decoded_before = g.decoded.len();
             for (w, h, nv12, rgba) in pictures {
                 if g.width == 0 {
                     (g.width, g.height) = (w, h);
@@ -393,6 +445,29 @@ fn spawn_worker(d: &Shared, make: Box<dyn FnOnce() -> VideoDec + Send>) -> Optio
             }
             if job.flags & FLAG_EOS != 0 {
                 g.push_eos(job.pts);
+            }
+            let worker_signals = job.completion.as_ref().is_some_and(|completion| completion.finish());
+            let (format_changed, output, input_back, host_events) = if worker_signals {
+                let output = g.decoded.len() > decoded_before && !g.free_outputs.is_empty() && !g.eos_sent;
+                let mut format_changed = false;
+                if output && !g.format_sent && (g.width != 0 || g.channels != 0) {
+                    g.format_sent = true;
+                    format_changed = true;
+                }
+                let input_back = g.return_inputs() && g.started && !g.eos;
+                (format_changed, output, input_back, g.host_events.clone())
+            } else {
+                (false, false, false, std::array::from_fn(|_| None))
+            };
+            drop(g);
+            if format_changed {
+                signal_host(&host_events[2], 2);
+            }
+            if output {
+                signal_host(&host_events[1], 1);
+            }
+            if input_back {
+                signal_host(&host_events[0], 0);
             }
         }
     });
@@ -506,6 +581,37 @@ fn signal(c: &mut GuestCall, events: u64, which: u64) {
         let f = sym(c, "_ZN2nn2os11SignalEventEPNS0_9EventTypeE");
         c.call(f, &[ev]);
     }
+}
+
+/// Finds the kernel event inside nn::os::EventType. SDK EventType keeps its
+/// readable and writable handles at +4 and +8; prefer the writable handle.
+fn host_event(c: &GuestCall, events: u64, which: usize) -> Option<Arc<Event>> {
+    let event_type = c.r64(events + 8 * which as u64);
+    if event_type == 0 {
+        return None;
+    }
+    let handles = [c.r32(event_type + 8), c.r32(event_type + 4)];
+    let mut found = None;
+    c.env.with_kernel(&mut |k| {
+        found = handles.iter().find_map(|h| match k.get(*h) {
+            Some(Object::Event(event)) => Some(event.clone()),
+            _ => None,
+        });
+    });
+    found
+}
+
+fn signal_host(event: &Option<Arc<Event>>, which: usize) {
+    let Some(event) = event else { return };
+    if trace() {
+        eprintln!("[movie] signal {which} from decode thread");
+    }
+    event.signal();
+    crate::host::wake();
+}
+
+fn title_paced_output_ready(d: &Dec, completed: bool) -> bool {
+    completed && !d.decoded.is_empty()
 }
 
 // ---- decoding ----
@@ -739,7 +845,11 @@ fn register_client_events(c: &mut GuestCall) {
     if c.arg(1) == 0 {
         return c.ret(INVALID);
     }
-    d.lock().unwrap().events = c.arg(1);
+    let events = c.arg(1);
+    let host_events = std::array::from_fn(|which| host_event(c, events, which));
+    let mut g = d.lock().unwrap();
+    g.events = events;
+    g.host_events = host_events;
     c.ret(OK);
 }
 
@@ -933,12 +1043,13 @@ fn send_input_buffer_for_decode(c: &mut GuestCall) {
         }
         let before = g.decoded.len();
         let worker = if g.audio() { None } else { g.worker.clone() };
+        let completion = if title_paced() && worker.is_some() { Some(Arc::new(JobCompletion::new())) } else { None };
         match &worker {
             // Video goes to its thread: the title's feeder carries on.
             Some(w) => {
                 g.pending += 1;
                 let generation = g.generation;
-                w.jobs.lock().unwrap().queue.push_back(Job { data, pts, flags, generation });
+                w.jobs.lock().unwrap().queue.push_back(Job { data, pts, flags, generation, completion: completion.clone() });
                 w.wake.notify_one();
             }
             None => decode(&mut g, &data, pts, flags),
@@ -953,8 +1064,19 @@ fn send_input_buffer_for_decode(c: &mut GuestCall) {
             );
         }
         g.sent += 1;
+        let mut completed = completion.is_none();
+        if let Some(completion) = &completion {
+            drop(g);
+            completed = completion.wait(Duration::from_millis(100));
+            if !completed {
+                eprintln!("[movie] title-paced decode at {pts} us did not finish within 100 ms; continuing asynchronously");
+            }
+            g = d.lock().unwrap();
+            if !g.started {
+                return c.ret(OK);
+            }
         // The first picture is waited for: the title takes none before it.
-        if worker.is_some() && g.current.data.is_empty() {
+        } else if worker.is_some() && g.current.data.is_empty() {
             drop(g);
             for _ in 0..200 {
                 std::thread::sleep(Duration::from_millis(2));
@@ -968,7 +1090,11 @@ fn send_input_buffer_for_decode(c: &mut GuestCall) {
                 return c.ret(OK);
             }
         }
-        let grew = g.decoded.len() > before || (worker.is_some() && !g.current.data.is_empty());
+        let grew = if title_paced() {
+            title_paced_output_ready(&g, completed)
+        } else {
+            g.decoded.len() > before || (worker.is_some() && !g.current.data.is_empty())
+        };
         let output = grew && !g.free_outputs.is_empty() && !g.eos_sent;
         let mut format_changed = false;
         if grew && !g.format_sent && (g.width != 0 || g.channels != 0) {
@@ -1558,5 +1684,54 @@ pub fn install(h: &mut Hle) {
         for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
             h.register_guest(name, observe);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_title_paced_job_signals_after_picture_exists() {
+        let decoder = Arc::new(Mutex::new(Dec::default()));
+        {
+            let mut d = decoder.lock().unwrap();
+            // This is the picture that made the old submission path claim a
+            // new output existed even though its decoded queue was empty.
+            d.current.data = vec![1];
+            d.free_outputs.push_back(0);
+        }
+        let completion = Arc::new(JobCompletion::new());
+        let worker_decoder = decoder.clone();
+        let worker_completion = completion.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            worker_decoder.lock().unwrap().push(Frame {
+                data: vec![2],
+                pts: 1_000,
+                flags: 0,
+                rgba: None,
+            });
+            assert!(!worker_completion.finish(), "the waiting caller owns the signal");
+        });
+
+        let output_event = Arc::new(Event::default());
+        let old_would_signal = {
+            let d = decoder.lock().unwrap();
+            d.decoded.is_empty() && !d.current.data.is_empty()
+        };
+        assert!(old_would_signal);
+        signal_host(&Some(output_event.clone()), 1);
+        assert!(decoder.lock().unwrap().decoded.pop_front().is_none(), "the premature signal has no buffer");
+        output_event.clear();
+
+        let completed = completion.wait(Duration::from_millis(100));
+        let output = title_paced_output_ready(&decoder.lock().unwrap(), completed);
+        if output {
+            signal_host(&Some(output_event.clone()), 1);
+        }
+        assert!(output_event.is_signaled(), "decode completion must produce a later signal");
+        assert_eq!(decoder.lock().unwrap().decoded.pop_front().unwrap().data, vec![2]);
+        worker.join().unwrap();
     }
 }

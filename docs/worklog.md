@@ -3366,3 +3366,12 @@ for minutes, then it went on): the sound thread is running a loop that
 byte-swaps big-endian 16-bit samples, called from its stream code, while
 three threads wait in LockMutex for it. Like the stream catch-up found
 on 19 December, but not fixed here.
+
+## Mario Kart 8 Deluxe: Linux menu movies (20 December)
+
+The title-paced movie path could signal output before its decode job had
+finished. The game then found no buffer, and a picture produced later had
+no event left to wake it. Each title-paced submission now waits up to 100
+ms for its own job; a late worker signals newly available output and
+returns zero-picture inputs. The Linux H.264 decoder also drains and
+retries when libavcodec returns EAGAIN instead of dropping that packet.

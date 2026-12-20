@@ -6,6 +6,21 @@ docs/releasing.md for how a release is made.
 
 ## Unreleased
 
+## 0.3.6 (20 December 2026)
+
+A quick fix for Mario Kart 8 Deluxe on Linux and the Steam Deck.
+
+- **Mario Kart 8 Deluxe's menus no longer hang on Linux and the Steam
+  Deck.** The menu preview clips were decoded wrongly there (green noise),
+  and the game could be told a new picture was ready before it was, so the
+  menu waited forever. *Tested:* on a Steam Deck, 9 of 9 runs played the
+  Grand Prix menu's clip and started a race (before: it hung in about half
+  the runs), with sound keeping up in a race; on Windows, 7 of 7 runs, as
+  before. *Not tested:* the Time Trials, VS and Battle menus, a finished
+  race on the Deck.
+- Still open: Skyward Sword HD's opening can stall for a few minutes
+  (waiting gets past it), and its sound can have gaps on the Steam Deck.
+
 ## 0.3.5 (20 December 2026)
 
 Three new games and much less pop-in. Each item says what we have tested
@@ -47,7 +62,7 @@ yet**, so Deck players, please try them and tell us in #test-reports.
   channels of a picture (as Skyward Sword does before its fog), Homeport
   cleared all of them. *Tested on PC* against footage of the real game;
   Animal Crossing, Pokémon Shield and Breath of the Wild look the same as
-  before. Luigi's Mansion 3 also uses this and may look better.
+  before. Luigi's Mansion 3 also uses this and looks the same in our test.
 
 **Steam Deck**
 - **Breath of the Wild** only drops to 20 fps when it has been slow for a

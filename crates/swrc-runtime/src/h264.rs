@@ -240,11 +240,11 @@ fn sps_size(nal: &[u8]) -> Option<(i32, i32)> {
     let map_h = b.ue()?.checked_add(1)?;
     let frame_mbs = b.one()?;
     if frame_mbs == 0 {
-        b.one()?;
+        b.one()?; // mb_adaptive_frame_field_flag
     }
-    b.one()?;
-    b.one()?;
+    b.one()?; // direct_8x8_inference_flag
     let (mut l, mut r, mut t, mut d) = (0, 0, 0, 0);
+    // frame_cropping_flag
     if b.one()? != 0 {
         l = b.ue()?;
         r = b.ue()?;
@@ -422,16 +422,26 @@ mod platform {
                 (*self.packet).data = packet_data.as_mut_ptr();
                 (*self.packet).size = packet_data.len() as c_int;
             }
-            let sent = unsafe { (self.send)(self.ctx, self.packet) };
-            unsafe {
-                (*self.packet).data = null_mut();
-                (*self.packet).size = 0;
+            let mut pictures = Vec::new();
+            loop {
+                let sent = unsafe { (self.send)(self.ctx, self.packet) };
+                if sent == -libc::EAGAIN {
+                    // The packet was not accepted. Make room by receiving
+                    // pending pictures, then retry this same packet.
+                    pictures.extend(self.receive_all());
+                    continue;
+                }
+                unsafe {
+                    (*self.packet).data = null_mut();
+                    (*self.packet).size = 0;
+                }
+                if sent < 0 {
+                    return pictures;
+                }
+                self.prefix_pending = false;
+                pictures.extend(self.receive_all());
+                return pictures;
             }
-            if sent < 0 {
-                return Vec::new();
-            }
-            self.prefix_pending = false;
-            self.receive_all()
         }
 
         pub fn drain(&mut self) -> Vec<(i32, i32, Vec<u8>)> {
@@ -829,6 +839,58 @@ mod tests {
         assert_eq!(out, [10, 11, 20, 21, 30, 31]);
         // A stride shorter than a row is refused.
         assert!(!unsafe { plane(down.as_ptr(), 1, 3, 2, &mut out) });
+    }
+
+    /// An SPS NAL (header byte included) written field by field.
+    fn sps(high: bool, mb_w: u32, map_h: u32, crop: Option<[u32; 4]>) -> Vec<u8> {
+        let mut bits: Vec<u8> = Vec::new();
+        let put = |bits: &mut Vec<u8>, v: u32, n: usize| (0..n).rev().for_each(|i| bits.push(((v >> i) & 1) as u8));
+        let ue = |bits: &mut Vec<u8>, v: u32| {
+            let n = 32 - (v + 1).leading_zeros() as usize;
+            put(bits, 0, n - 1);
+            put(bits, v + 1, n);
+        };
+        put(&mut bits, if high { 100 } else { 66 }, 8);
+        put(&mut bits, 0, 8);
+        put(&mut bits, 30, 8);
+        ue(&mut bits, 0); // seq_parameter_set_id
+        if high {
+            ue(&mut bits, 1); // chroma_format_idc 4:2:0
+            ue(&mut bits, 0);
+            ue(&mut bits, 0);
+            put(&mut bits, 0, 1);
+            put(&mut bits, 0, 1); // no scaling matrix
+        }
+        ue(&mut bits, 0); // log2_max_frame_num_minus4
+        ue(&mut bits, 2); // pic_order_cnt_type
+        ue(&mut bits, 1); // max_num_ref_frames
+        put(&mut bits, 0, 1);
+        ue(&mut bits, mb_w - 1);
+        ue(&mut bits, map_h - 1);
+        put(&mut bits, 1, 1); // frame_mbs_only_flag
+        put(&mut bits, 1, 1); // direct_8x8_inference_flag
+        put(&mut bits, crop.is_some() as u32, 1);
+        if let Some(c) = crop {
+            c.iter().for_each(|&v| ue(&mut bits, v));
+        }
+        put(&mut bits, 1, 1); // vui_parameters_present_flag
+        put(&mut bits, 0b1011_0110_0101, 12); // whatever follows
+        put(&mut bits, 1, 1);
+        while bits.len() % 8 != 0 {
+            bits.push(0);
+        }
+        let mut nal = vec![0x67];
+        nal.extend(bits.chunks(8).map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | b)));
+        nal
+    }
+
+    #[test]
+    fn sps_size_reads_the_cropping_flag_after_direct_8x8() {
+        // Mario Kart 8 Deluxe's menu clips: 512x608, no cropping, VUI present.
+        assert_eq!(sps_size(&sps(true, 32, 38, None)), Some((512, 608)));
+        assert_eq!(sps_size(&sps(false, 32, 38, None)), Some((512, 608)));
+        // 1920x1088 coded, 8 rows cropped at the bottom.
+        assert_eq!(sps_size(&sps(true, 120, 68, Some([0, 0, 0, 4]))), Some((1920, 1080)));
     }
 
     #[derive(Clone, Copy)]
