@@ -24,6 +24,9 @@ yet**, so Deck players, please try them and tell us in #test-reports.
   Knight Academy, at 60 fps. *Not tested:* Steam Deck, Skyloft outdoors,
   the loftwing and Wing Ceremony, sword fights, saving at a statue.
   Please tell us how far you get.
+  *Known issue:* the opening sometimes stalls for a few minutes (the
+  game is catching up on sound); waiting usually gets past it. We're
+  working on it.
 - **Groove Coaster: Wai Wai Party!!!!** plays with its 1.0.21 update and
   its DLC packs, at 60 fps with the full score shown. *Tested on PC:*
   songs from the base game and DLC packs. *Not tested:* Steam Deck.
@@ -37,6 +40,14 @@ yet**, so Deck players, please try them and tell us in #test-reports.
   Animal Crossing and Breath of the Wild also have much less pop-in and
   fewer hitches. Thanks to 2phenix9 for the report and videos. Needs a
   recent graphics driver; older drivers work as before.
+
+**Drawing fixes**
+- **Skyward Sword HD no longer looks brown and hazy**, and near objects
+  are no longer flat dark shapes. When a game cleared only some colour
+  channels of a picture (as Skyward Sword does before its fog), Homeport
+  cleared all of them. *Tested on PC* against footage of the real game;
+  Animal Crossing, Pokémon Shield and Breath of the Wild look the same as
+  before. Luigi's Mansion 3 also uses this and may look better.
 
 **Steam Deck**
 - **Breath of the Wild** only drops to 20 fps when it has been slow for a

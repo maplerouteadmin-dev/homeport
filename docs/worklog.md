@@ -3326,3 +3326,43 @@ night now, its clock).
 
 Untested: Battle, Time Trials, 200cc/Mirror, local multiplayer, online,
 amiibo, the Steam Deck, a two-hour run.
+
+## Skyward Sword HD: the brown haze (20 December, branch sshd-haze)
+
+The flyover of Skyloft after the legend was under a brown wash, with the
+near tower, cliff and loftwings flat dark-brown shapes; the console shows
+a blue sky (checked against a recording of the same shot). Quest Logs'
+background was brown too.
+
+Cause: a colour clear with a channel mask. Before its fog pass the game
+clears only the alpha of the finished picture (ClearColor, mask 0x8),
+then ORs each pixel's fog amount into the alpha (logic op OR, colour
+0x8700) for the composite after it. Vulkan's clears always clear every
+channel, and the runtime cleared all four (it said so in the log), so the
+picture went black under the fog: the composite then mixed the blurred
+copy over black by depth, which is the brown haze, and near objects (the
+least fog) showed the black most.
+
+Found by dumping every target after chosen draws (SWRC_DUMP_AFTER, in a
+DRAWLOG frame): the picture was right after the far scene, the near
+objects and the copy into the post chain, and black right after the fog
+draw, also with its logic op replaced by a MAX blend, so not the logic op.
+
+Fix (shared): a colour clear of some channels is drawn, a triangle over
+the scissor writing the value through a colour write mask of those
+channels (vk/masked_clear.rs, one small pipeline per pass layout; works
+with the second GPU thread). All-channel clears are as before; a layered
+pass still clears every channel. SWRC_NO_MASKED_CLEAR=1 goes back to
+clearing all channels (comparing). Of the games' logs on hand only Luigi's
+Mansion 3 also clears with a mask.
+
+Now the flyover, the statue, the plaza, the dream, Link's room, the
+Knight Academy and Quest Logs' background look like the console. Animal
+Crossing and Shield boot as before (same pictures; neither clears with a
+mask), and Breath of the Wild plays as before (no masked clears either).
+
+The freeze in the opening (seen three times, each near frame 4095, once
+for minutes, then it went on): the sound thread is running a loop that
+byte-swaps big-endian 16-bit samples, called from its stream code, while
+three threads wait in LockMutex for it. Like the stream catch-up found
+on 19 December, but not fixed here.

@@ -465,6 +465,9 @@ pub struct Backend {
     /// FXAA for presented frames (made on first use; Err: not available on
     /// this GPU).
     fxaa: Option<Result<super::fxaa::Fxaa, String>>,
+    /// Colour clears with a channel mask (masked_clear.rs; made on first
+    /// use, Err: could not be made).
+    masked_clear: Option<Result<super::masked_clear::MaskedClear, String>>,
     /// Dynamic state already set in the recording command buffer.
     pub dyn_cache: super::draw::DynCache,
     /// Lists `descriptors` fills on every draw, kept to skip allocating.
@@ -931,6 +934,7 @@ impl Backend {
             images: Default::default(),
             fsr: None,
             fxaa: None,
+            masked_clear: None,
             readbacks: Vec::new(),
             pending_reads: Vec::new(),
             dyn_cache: Default::default(),
@@ -3652,6 +3656,89 @@ impl Backend {
         }
     }
 
+    /// Clears the channels in `mask` (bit 0 red .. bit 3 alpha) of colour
+    /// target `index` within `rect`, leaving the others: drawn (Vulkan's
+    /// clears clear every channel; see masked_clear.rs). Where the draw
+    /// can't be made (a layered pass, no pipeline) every channel is cleared,
+    /// as before.
+    pub fn clear_masked(&mut self, index: usize, value: vk::ClearColorValue, mask: u32, rect: Rect) {
+        let mask = mask & 0xF;
+        if mask == 0 {
+            return;
+        }
+        if mask == 0xF || self.layers > 1 || crate::env_flag!("SWRC_NO_MASKED_CLEAR") {
+            return self.clear(Clear::Color { index, value }, rect);
+        }
+        let Some(target) = self.colors.get(index).copied().flatten() else { return };
+        if !self.images.contains_key(&target) {
+            return;
+        }
+        let Some(extent) = self.begin_rendering() else { return };
+        let r = rect.scaled(self.target_scale());
+        let Some(r) = r.clip(extent.width, extent.height) else { return };
+        let fmt = |k: Option<u64>| k.and_then(|k| self.images.get(&k)).map_or(vk::Format::UNDEFINED, |i| i.format);
+        let colors: Vec<vk::Format> = self.colors.iter().map(|c| fmt(*c)).collect();
+        let depth = fmt(self.depth);
+        let stencil = self
+            .depth
+            .and_then(|k| self.images.get(&k))
+            .filter(|i| i.aspect().contains(vk::ImageAspectFlags::STENCIL))
+            .map_or(vk::Format::UNDEFINED, |i| i.format);
+        let depth = if self.depth.and_then(|k| self.images.get(&k)).is_some_and(|i| i.aspect().contains(vk::ImageAspectFlags::DEPTH)) {
+            depth
+        } else {
+            vk::Format::UNDEFINED
+        };
+        let key = super::masked_clear::Key {
+            colors,
+            depth,
+            stencil,
+            index: index as u32,
+            mask,
+            looped: !self.loops.is_empty(),
+        };
+        if self.masked_clear.is_none() {
+            let m = super::masked_clear::MaskedClear::new(&self.dev);
+            if let Err(e) = &m {
+                eprintln!("[vk] {e}");
+            }
+            self.masked_clear = Some(m);
+        }
+        let made = match self.masked_clear.as_mut() {
+            Some(Ok(m)) => m.pipeline(&self.dev, &key).map(|p| (p, m.layout())),
+            _ => Err(String::new()),
+        };
+        let (pipeline, layout) = match made {
+            Ok(p) => p,
+            Err(e) => {
+                if !e.is_empty() {
+                    eprintln!("[vk] {e}");
+                }
+                return self.clear(Clear::Color { index, value }, rect);
+            }
+        };
+        // (The union's bits, whatever the format's type.)
+        let bits = unsafe { value.uint32 };
+        match self.rec.as_mut() {
+            Some(rec) => rec.push(super::record::Cmd::MaskedClear {
+                pipeline,
+                layout,
+                extent,
+                rect: r,
+                value: bits,
+            }),
+            None => {
+                let cb = self.cbs[self.slot];
+                super::masked_clear::record(self.d(), cb, pipeline, layout, extent, r, bits);
+                // The pipeline and its static state replaced the draws':
+                // the next draw sets everything again.
+                self.dyn_cache = super::draw::DynCache::default();
+            }
+        }
+        self.stats.clears += 1;
+        self.pass_drawn = true;
+    }
+
     /// Clears within `rect` (the scissor) of the bound targets.
     pub fn clear(&mut self, clear: Clear, rect: Rect) {
         let target = match clear {
@@ -3843,6 +3930,9 @@ impl Drop for Backend {
         }
         if let Some(Ok(f)) = self.fxaa.take() {
             f.destroy(&self.dev.device);
+        }
+        if let Some(Ok(m)) = self.masked_clear.take() {
+            m.destroy(&self.dev.device);
         }
         let d = &self.dev.device;
         unsafe {

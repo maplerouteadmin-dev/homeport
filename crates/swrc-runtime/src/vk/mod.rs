@@ -13,6 +13,7 @@ pub mod dump;
 pub mod fsr;
 pub mod fxaa;
 pub mod geometry;
+pub mod masked_clear;
 pub mod gpuprof;
 pub mod counters;
 mod fault;

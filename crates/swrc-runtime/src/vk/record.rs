@@ -106,6 +106,14 @@ pub enum Cmd {
     LoopBarrier,
     Draw(RecDraw),
     Clear(vk::ClearAttachment, vk::ClearRect),
+    /// A colour clear of some channels only, drawn (masked_clear.rs).
+    MaskedClear {
+        pipeline: vk::Pipeline,
+        layout: vk::PipelineLayout,
+        extent: vk::Extent2D,
+        rect: vk::Rect2D,
+        value: [u32; 4],
+    },
     /// Begins or ends an occlusion query in the pass (Odyssey's occlusion
     /// tests; the pool is reset by the queue thread before the pass).
     Query(super::occlusion::QueryCmd),
@@ -610,6 +618,19 @@ impl Worker {
             Cmd::Clear(att, rect) => {
                 if let Some(cb) = self.pass() {
                     unsafe { self.d.cmd_clear_attachments(cb, &[*att], &[*rect]) };
+                }
+            }
+            Cmd::MaskedClear {
+                pipeline,
+                layout,
+                extent,
+                rect,
+                value,
+            } => {
+                if let Some(cb) = self.pass() {
+                    super::masked_clear::record(&self.d, cb, *pipeline, *layout, *extent, *rect, *value);
+                    // Its pipeline replaced the draws' state.
+                    self.k = DynCache::default();
                 }
             }
             Cmd::Draw(r) => {

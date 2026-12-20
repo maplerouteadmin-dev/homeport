@@ -1630,12 +1630,14 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                         K::ClearColori => ashvk::ClearColorValue { int32: bits.map(|b| b as i32) },
                         _ => ashvk::ClearColorValue { uint32: bits },
                     };
+                    // Some channels only (Skyward Sword HD clears its
+                    // picture's alpha alone): drawn, see masked_clear.rs.
                     if mask != 0xF && mask != 0 && c.k.hle.first_report("clear-mask") {
-                        c.k.log_line(format!("[nvn] colour clear with channel mask 0x{mask:x} clears all channels"));
+                        c.k.log_line(format!("[nvn] colour clear with channel mask 0x{mask:x}: drawn through a write mask"));
                     }
                     if mask != 0 {
                         let rect = scissor_rect(g.guest_extent());
-                        g.clear(Clear::Color { index, value }, rect);
+                        g.clear_masked(index, value, mask, rect);
                     }
                 } else if op.kind == K::ClearColor {
                     let target = state().lock().unwrap().colors.get(index).copied().flatten();

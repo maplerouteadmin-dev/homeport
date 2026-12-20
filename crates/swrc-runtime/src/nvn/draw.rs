@@ -1413,10 +1413,11 @@ fn draw(
     });
     if by_size || drawlog_now() {
         eprintln!(
-            "[drawcall] frame {} mode {mode} count {count} first {first} inst {instances} idx {index:?} gpu {} extent {:?} stages {:?}",
+            "[drawcall] frame {} mode {mode} count {count} first {first} inst {instances} idx {index:?} gpu {} extent {:?} rts {:x?} stages {:?}",
             super::cmd::PRESENTS.load(Ordering::Relaxed),
             g.is_some(),
             g.as_ref().and_then(|g| g.target_extent()),
+            g.as_ref().map(|g| { let (c, d) = g.targets(); (c.to_vec(), d) }),
             st.stages.iter().map(|s| (s.program.stage, s.key.clone())).collect::<Vec<_>>()
         );
     }
@@ -1441,7 +1442,21 @@ fn draw(
     if count == 0 || instances == 0 {
         return;
     }
-    if let Err(e) = draw_on(c, g, st, mode, index, count, first, base_vertex, instances, base_instance) {
+    let r = draw_on(c, g, st, mode, index, count, first, base_vertex, instances, base_instance);
+    // SWRC_DUMP_AFTER=<shader key part>: in a DRAWLOG frame, every target
+    // written to targets_after/<n>/ right after each draw with that shader
+    // (debugging; reads back mid-frame).
+    if drawlog_now()
+        && let Some(k) = crate::envs::var("SWRC_DUMP_AFTER")
+        && let Some(hit) = st.stages.iter().find(|s| k.split(',').any(|k| s.key.contains(k)))
+    {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::path::PathBuf::from(format!("targets_after/{n}"));
+        let k = g.dump_targets(&mut c.k.mem, &dir);
+        eprintln!("[dump-after] {n}: {} {k} targets ({r:?}) rts {:x?}", hit.key, { let (c, d) = g.targets(); (c.to_vec(), d) });
+    }
+    if let Err(e) = r {
         skip_log("draw", &e, st, || {
             let feedback = if st.tfb.is_some() { " into transform feedback" } else { "" };
             format!("count {count} inst {instances}{feedback} extent {:?}", g.target_extent())
