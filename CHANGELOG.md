@@ -6,6 +6,24 @@ docs/releasing.md for how a release is made.
 
 ## Unreleased
 
+## 0.3.7 (21 December 2026)
+
+Two fixes: Skyward Sword HD's opening and Smash on the Steam Deck.
+
+- **Skyward Sword HD's opening no longer stalls.** Its sound code could aim
+  its catch-up one step past the end of its buffer, then go all the way
+  round the buffer while holding the sound lock, so the opening froze for
+  minutes on a busy PC (about 1 run in 5). Homeport now aims that catch-up
+  at the buffer's start, as the game meant. **Press Prepare again** for
+  Skyward Sword to get this fix. *Tested:* 40 opening runs on Windows with
+  the CPU fully loaded, no stall (before: about 1 in 5). *Not tested:* the
+  Steam Deck, and whether it also helps the Deck's sound gaps.
+- **Smash Bros. Ultimate on the Steam Deck: one controller is one player.**
+  In handheld mode Homeport also offered the console's own controls, which
+  Smash counted as a second player moving with the first. *Tested:* on a
+  Steam Deck, character select shows one player and a CPU.
+- Still open: Skyward Sword HD's sound can have gaps on the Steam Deck.
+
 ## 0.3.6 (20 December 2026)
 
 A quick fix for Mario Kart 8 Deluxe on Linux and the Steam Deck.

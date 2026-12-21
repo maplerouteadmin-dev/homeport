@@ -81,6 +81,17 @@ const DREAD_V210: &[Site] = &[
     site(0x21ec34, 0xa9437bfd, "dread:player_stopped"),
 ];
 
+/// The Legend of Zelda: Skyward Sword HD 1.0.1: after the software audio
+/// catch-up divides its sample position into a ring-frame target. The game
+/// reads two positions under separate locks; a host preemption between them
+/// can pair opposite sides of a wrap and make the unsigned subtraction huge.
+/// The runtime rejects a target outside the ring (quirks.rs).
+const SSHD_V101: &[Site] = &[site(
+    0x102f504,
+    0xb9414a68,
+    "sshd:audio_catchup_target",
+)];
+
 /// (main module build ID, sites, data addresses: (offset, name)).
 type Table = (&'static str, &'static [Site], &'static [(u64, &'static str)]);
 const TABLES: &[Table] = &[
@@ -98,6 +109,11 @@ const TABLES: &[Table] = &[
     ("646761F643AFEBB379EDD5E6A5151AF2CEF93DC1", DREAD_V210, &[]),
     ("3CA12DFAAF9C82DA064D1698DF79CDA100000000", SMO_V100, &[]),
     ("B424BE150A8E7D78701CBE7A439D9EBF00000000", SMO_V130, &[]),
+    (
+        "5441AF3C89F97E1D25A8CCF14C742BF82336D8A8",
+        SSHD_V101,
+        &[],
+    ),
 ];
 
 /// Instruction patches: (offset in main, word expected, word written).

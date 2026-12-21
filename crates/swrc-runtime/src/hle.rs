@@ -340,6 +340,7 @@ impl Hle {
         crate::acnh_miles::install(&mut h);
         crate::smo::install(&mut h);
         crate::fiber::install(&mut h);
+        crate::quirks::install_hooks(&mut h);
         h
     }
 

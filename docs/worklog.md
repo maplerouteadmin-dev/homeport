@@ -3375,3 +3375,19 @@ no event left to wake it. Each title-paced submission now waits up to 100
 ms for its own job; a late worker signals newly available output and
 returns zero-picture inputs. The Linux H.264 decoder also drains and
 retries when libavcodec returns EAGAIN instead of dropping that packet.
+
+## 0.3.7: Skyward Sword HD opening stall, Smash handheld players (21 December)
+
+Skyward Sword HD's software audio (0x9033500) divides a stream position by
+the frame size into a target ring frame, then advances [state+0x148] until
+it equals that target, wrapping at [state+0x144]. A target equal to the ring
+size never matches, so the loop went round the ring with the sound mutex
+held; with the CPU loaded that took minutes. A hook at main+0x102f504 (1.0.1
+build ID only) aims target == ring at frame 0 and replaces any larger
+target with the current frame. 19 of 20 busy runs hit target 9 of ring 9, 3-12
+times. 40 busy-CPU opening runs, no stall (before about 1 in 5). Emulated
+cores (1 stall in 6) and pausing the renderer (3 in 15) did not fix it.
+
+Smash counted the Handheld npad, which mirrors player 1 in handheld mode,
+as a second player. input::no_handheld() keeps it disconnected for Smash.
+

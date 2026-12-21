@@ -490,6 +490,14 @@ pub fn handheld_when_docked() {
     HANDHELD_DOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The console's own controls (the Handheld npad) stay disconnected in
+/// handheld mode too (quirks.rs): a title that takes every npad as its own
+/// player saw player 1's controller twice, as two players moving together.
+static NO_HANDHELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn no_handheld() {
+    NO_HANDHELD.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The right stick turns the controller like a gyroscope (quirks.rs): the
 /// six-axis sensor lifos get the orientation the stick's deflection, taken
 /// as an angular velocity, has turned it to. For titles that aim by tilting
@@ -647,7 +655,8 @@ impl HidWriter {
         // the Handheld npad stays disconnected, as on a console. (Link's
         // Awakening takes input on it as "the player picked up the console"
         // and switches to handheld assignment, over and over.)
-        let handheld_ok = (crate::graphics::handheld() || HANDHELD_DOCKED.load(std::sync::atomic::Ordering::Relaxed))
+        let handheld_ok = !NO_HANDHELD.load(std::sync::atomic::Ordering::Relaxed)
+            && (crate::graphics::handheld() || HANDHELD_DOCKED.load(std::sync::atomic::Ordering::Relaxed))
             && cfg.style_set.is_none_or(|s| s & STYLE_HANDHELD != 0) && cfg.ids.as_ref().is_none_or(|ids| ids.contains(&0x20));
         // `player` is the npad entry here; the controller driving it is
         // the host player assigned to it (swaps exchange them).

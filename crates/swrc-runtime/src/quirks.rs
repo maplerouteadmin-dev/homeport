@@ -4,6 +4,7 @@
 //! (and the log says so). These belong in the per-game profile
 //! (docs/roadmap.md); this is the code form until that exists.
 
+use crate::hle::{GuestCall, Hle};
 use crate::kernel::Kernel;
 use crate::loader::Layout;
 
@@ -48,6 +49,50 @@ const PAPER_MARIO_ORIGAMI_KING: u64 = 0x0100_A390_0C3E_2000;
 const SKYWARD_SWORD_HD: u64 = 0x0100_2DA0_1348_4000;
 /// An Unreal Engine 5 title (NintendoSDK 20.5).
 const UE5_0100606026F12000: u64 = 0x0100_6060_26F1_2000;
+
+/// Registers handlers for the build-specific sites in swrc-recomp's
+/// hooks.rs. A handler is inert unless that exact build supplied its site.
+pub fn install_hooks(h: &mut Hle) {
+    h.register_guest("sshd:audio_catchup_target", skyward_audio_catchup_target);
+}
+
+/// Skyward Sword HD has just divided a sample position into the target ring
+/// frame (w22). The current frame is [x19+0x148] and the ring has
+/// [x19+0x144] frames. Its normal target is therefore always below the ring
+/// size. If two separately locked stream-position reads straddle a wrap, an
+/// unsigned subtraction makes the target enormous and the loop at 0x903352c
+/// can never reach it because its current frame wraps at the ring size.
+fn skyward_audio_catchup_target(c: &mut GuestCall) {
+    c.decline(); // only adjust w22; the game's catch-up carries on
+    let state = c.arg(19);
+    if state == 0 {
+        return;
+    }
+    let target = c.arg(22) as u32;
+    let frames = c.r32(state + 0x144);
+    if frames != 0 && target < frames {
+        return;
+    }
+    let current = c.r32(state + 0x148);
+    // One past the end (seen many times a run) means the frame after the
+    // last one: the ring's first frame, which the loop reaches by wrapping.
+    // Taken literally it never matches, and the loop goes round the whole
+    // ring. Anything bigger is a torn read: drop that catch-up.
+    c.cpu.x[22] = if target == frames { 0 } else { current as u64 };
+    if target == frames {
+        static WRAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WRAPPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("[sshd] audio catch-up target {target} is one past the ring's end: aiming at frame 0 (shown once)");
+        }
+        return;
+    }
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+        eprintln!(
+            "[sshd] discarded impossible audio catch-up target {target} (current {current}, ring {frames})"
+        );
+    }
+}
 
 /// Whether the account service lists the player among the users a program
 /// left open for the one it starts next (nn::account::PopOpenUsers). The
@@ -314,7 +359,11 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // up as a Pro Controller only (not also a Joy-Con pair), as on
         // the console.
         crate::input::single_style();
-        k.log_line("[quirks] Super Smash Bros. Ultimate: one npad style per controller".to_string());
+        // It takes every connected npad as a player of its own: in handheld
+        // mode (a Steam Deck) player 1 written to the console's controls
+        // too showed up as a second player moving with the first.
+        crate::input::no_handheld();
+        k.log_line("[quirks] Super Smash Bros. Ultimate: one npad style per controller, no separate console controls".to_string());
         // Its skinning runs in compute shaders writing storage buffers its
         // vertex shaders then read. Where guest memory is copied to the GPU
         // (AMD on Linux: a Steam Deck), those writes went to the copy and
@@ -654,7 +703,12 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // docked) and takes any button there as the player switching to
         // them: their lifo needs samples, or it read garbage.
         crate::input::idle_handheld_samples();
-        k.log_line("[quirks] Skyward Sword HD: one npad style per controller, idle handheld samples".to_string());
+        // Its software audio reads the renderer and producer positions under
+        // separate locks. If a host preemption makes those reads straddle a
+        // ring wrap, the unsigned delta becomes huge and its catch-up holds
+        // the sound mutex for minutes. Prepared 1.0.1 builds reject only a
+        // target outside the catch-up ring (the hook is build-ID checked).
+        k.log_line("[quirks] Skyward Sword HD: one npad style per controller, idle handheld samples, invalid audio catch-up targets discarded when hooked".to_string());
     }
     if k.program_id == PAPER_MARIO_ORIGAMI_KING {
         // Its deferred lighting is a compute pass that stores the lit scene
