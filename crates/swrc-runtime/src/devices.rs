@@ -571,17 +571,14 @@ pub struct InputSettings {
 }
 
 impl InputSettings {
-    /// `%APPDATA%\swrc\input.toml`, `$XDG_CONFIG_HOME/swrc/input.toml` or `~/.config/swrc/input.toml`.
+    /// `input.toml` in Homeport's settings folder (`settings` beside Homeport
+    /// when portable, else `%APPDATA%\swrc`, `$XDG_CONFIG_HOME/swrc` or `~/.config/swrc`).
     pub fn default_path() -> Option<PathBuf> {
         // SWRC_SETTINGS=<file>: another settings file (benchmarks, tests).
         if let Some(p) = std::env::var_os("SWRC_SETTINGS") {
             return Some(PathBuf::from(p));
         }
-        let base = std::env::var_os("APPDATA")
-            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-        Some(base.join("swrc").join("input.toml"))
+        Some(swrc_profiles::config_dir()?.join("input.toml"))
     }
     pub fn load(path: &std::path::Path) -> Self {
         let mut s: Self = std::fs::read_to_string(path).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default();

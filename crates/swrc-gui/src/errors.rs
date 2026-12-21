@@ -1,6 +1,6 @@
 //! Plain-language child-process errors and the small clipboard report.
 
-pub const DISCORD_ERROR_CHANNEL_URL: &str = "https://discord.com/channels/1583139524119109725/1583363663354658856";
+pub const DISCORD_ERROR_CHANNEL_URL: &str = "https://discord.com/channels/1583139524119109725/1584604422930178279";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Explanation {

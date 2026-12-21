@@ -109,8 +109,28 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Homeport's settings folder (%APPDATA%\swrc, or ~/.config/swrc).
+/// Homeport's settings folder: `settings` beside Homeport when that folder
+/// exists (portable: Homeport, its games and its settings back up as one
+/// folder), else %APPDATA%\swrc or ~/.config/swrc.
 pub fn config_dir() -> Option<PathBuf> {
+    portable_dir().or_else(user_config_dir)
+}
+
+/// The portable settings folder, `settings` beside Homeport, if there is
+/// one. A runner kept in `runtimes/` uses the one beside its Homeport.
+pub fn portable_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent()?.to_path_buf();
+    if dir.file_name().is_some_and(|n| n == "runtimes") {
+        dir = dir.parent()?.to_path_buf();
+    }
+    let d = dir.join("settings");
+    d.is_dir().then_some(d)
+}
+
+/// The settings folder in the user's profile (%APPDATA%\swrc, or
+/// ~/.config/swrc), used when Homeport isn't portable.
+pub fn user_config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
         .map(PathBuf::from)
@@ -746,5 +766,25 @@ mod tests {
         assert_eq!(Store::load(&path).to_json()["profiles"][1]["look"], look);
         assert!(s.get(&id).unwrap().name.len() <= 32);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    /// A `settings` folder beside the program makes it the settings folder.
+    #[test]
+    fn settings_folder_beside_the_program_wins() {
+        let beside = std::env::current_exe().unwrap().parent().unwrap().join("settings");
+        let made = !beside.exists();
+        if made {
+            assert!(super::portable_dir().is_none());
+            assert_eq!(super::config_dir(), super::user_config_dir());
+            std::fs::create_dir(&beside).unwrap();
+        }
+        assert_eq!(super::config_dir().as_deref(), Some(beside.as_path()));
+        assert_eq!(super::store_path(), std::env::var_os("SWRC_PROFILES").map(Into::into).or(Some(beside.join("profiles.json"))));
+        if made {
+            std::fs::remove_dir(&beside).unwrap();
+        }
     }
 }

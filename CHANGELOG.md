@@ -4,6 +4,21 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.3.9 (21 December 2026)
+
+Backups, and a fixed Steam Deck guide.
+
+- **Backups and moved games.** **Add a prepared game…** brings back a
+  prepared game's folder (or a folder of them) without preparing again,
+  and Homeport finds the games in its games folder by itself after that
+  folder was renamed or moved. New option: **Keep Homeport's settings in
+  its own folder**, so one folder backs up everything (asked for by a
+  tester).
+- **Steam Deck guide** starts from the download; building from source moved
+  to the end. The first step used to be the source build, which failed for
+  players using the download.
+- **Report a problem** opens the new #error-reports forum on Discord.
+
 ## 0.3.8 (21 December 2026)
 
 Two fixes: Skyward Sword HD's sound and Groove Coaster's newest update.

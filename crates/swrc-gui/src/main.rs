@@ -1342,6 +1342,90 @@ impl SwrcApp {
         }
     }
 
+    /// Prepared games in the library folder (and in "games" beside
+    /// Homeport) join the list: a library that was moved, renamed or
+    /// restored from a backup is found again without preparing anything.
+    fn find_library_games(&mut self) {
+        let beside = default_games_root();
+        let mut roots = vec![PathBuf::from(self.games_root.trim()), beside.clone()];
+        // The library folder is gone (renamed with Homeport's): the one
+        // beside Homeport takes its place.
+        if !roots[0].is_dir() && beside.is_dir() {
+            self.games_root = beside.display().to_string();
+            roots.remove(0);
+        }
+        roots.dedup();
+        for root in roots {
+            let mut found: Vec<PathBuf> = std::fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| games::is_prepared(p)).collect();
+            found.sort();
+            for folder in found {
+                self.adopt_game(folder);
+            }
+        }
+    }
+
+    /// Adds a prepared game found on disk. A listed game of the same folder
+    /// name whose folder is gone moved here: its entry is updated.
+    fn adopt_game(&mut self, folder: PathBuf) {
+        let folder = std::path::absolute(&folder).unwrap_or(folder);
+        if self.games.iter().any(|g| Path::new(g) == folder) {
+            return;
+        }
+        if let Some(g) = self.games.iter_mut().find(|g| !Path::new(g.as_str()).exists() && Path::new(g.as_str()).file_name() == folder.file_name()) {
+            *g = folder.display().to_string();
+            return;
+        }
+        self.remember_game(folder);
+    }
+
+    /// "Add a prepared game…": a prepared game's folder, or a folder of them
+    /// (a library from a backup).
+    fn add_prepared_games(&mut self, picked: PathBuf) {
+        let before = self.games.len();
+        let gone_before = self.games.iter().filter(|g| !Path::new(g.as_str()).exists()).count();
+        if games::is_prepared(&picked) {
+            self.adopt_game(picked.clone());
+        } else {
+            let mut found: Vec<PathBuf> = std::fs::read_dir(&picked).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| games::is_prepared(p)).collect();
+            found.sort();
+            for folder in found {
+                self.adopt_game(folder);
+            }
+        }
+        let gone_after = self.games.iter().filter(|g| !Path::new(g.as_str()).exists()).count();
+        let n = self.games.len() - before + gone_before - gone_after;
+        self.game_note = match n {
+            0 if games::is_prepared(&picked) => "That game is already in your list.".to_owned(),
+            0 => "No prepared game in that folder. Choose a game's own folder (it has a recomp folder inside), or a folder of games.".to_owned(),
+            1 => "Added 1 prepared game to your list.".to_owned(),
+            n => format!("Added {n} prepared games to your list."),
+        };
+        self.save_settings();
+    }
+
+    /// Keep settings in Homeport's folder (portable) or in the user's
+    /// profile: the settings folder's files are copied across.
+    fn set_portable(&mut self, on: bool) -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let here = exe.parent().ok_or("no folder")?.join("settings");
+        let user = swrc_profiles::user_config_dir().ok_or("no settings folder")?;
+        if on {
+            if user.is_dir() {
+                copy_settings(&user, &here).map_err(|e| e.to_string())?;
+            } else {
+                std::fs::create_dir_all(&here).map_err(|e| e.to_string())?;
+            }
+        } else {
+            copy_settings(&here, &user).map_err(|e| e.to_string())?;
+            std::fs::remove_dir_all(&here).map_err(|e| e.to_string())?;
+        }
+        // Written to the new place at once.
+        self.saved.clear();
+        self.saved_at = Instant::now() - Duration::from_secs(2);
+        self.save_settings();
+        Ok(())
+    }
+
     /// Adds a game's folder to the list on the left.
     fn remember_game(&mut self, folder: PathBuf) {
         if folder.as_os_str().is_empty() {
@@ -2368,6 +2452,7 @@ impl SwrcApp {
             }
             self.remember_game(output);
         }
+        self.find_library_games();
         self.seen_nsp = self.nsp.clone();
         self.seen_extras = self.extras.clone();
         // What's on disk: anything added while loading (a game found in the
@@ -3490,7 +3575,7 @@ impl SwrcApp {
             }
             if let Some(notice) = &mut self.error_notice {
                 notice.note = Some(if report {
-                    "Start a private thread in #error-reports and paste it in. Only you and the team can see it."
+                    "Make a new post in #error-reports and paste it in. Posts are public: check pictures for anything personal."
                 } else {
                     "Error copied to the clipboard."
                 });
@@ -3989,7 +4074,24 @@ impl SwrcApp {
                     if ui.button("Change…").clicked() {
                         self.open_library_pick(PickFor::Library);
                     }
+                    if ui
+                        .button("Add a prepared game…")
+                        .on_hover_text("A game prepared before, for example restored from a backup or moved: no need to prepare it again")
+                        .clicked()
+                        && let Some(p) = rfd::FileDialog::new().set_title("Choose a prepared game's folder, or a folder of games").pick_folder()
+                    {
+                        self.add_prepared_games(p);
+                    }
                 });
+                let mut portable = swrc_profiles::portable_dir().is_some();
+                if ui
+                    .checkbox(&mut portable, "Keep Homeport's settings in its own folder")
+                    .on_hover_text("Settings, profiles and controls go in a settings folder beside Homeport, so backing up Homeport's folder backs up everything")
+                    .changed()
+                    && let Err(e) = self.set_portable(portable)
+                {
+                    self.game_note = format!("Couldn't move the settings: {e}");
+                }
                 if !self.output.trim().is_empty() {
                     ui.label(egui::RichText::new(format!("This game's folder: {}", self.output.trim())).size(12.0).color(brand::MUTED));
                 }
@@ -4648,14 +4750,26 @@ fn profile_dot(ui: &mut egui::Ui, colour: u32, radius: f32) -> egui::Response {
     resp
 }
 
-/// Homeport's settings file (%APPDATA%\\swrc\\homeport.json, or
-/// ~/.config/swrc/homeport.json).
+/// Homeport's settings file: homeport.json in its settings folder
+/// (`settings` beside Homeport when portable, else %APPDATA%\\swrc or
+/// ~/.config/swrc).
 fn settings_path() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("swrc").join("homeport.json"))
+    Some(swrc_profiles::config_dir()?.join("homeport.json"))
+}
+
+/// Copies a settings folder's files (and folders) into another.
+fn copy_settings(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let target = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_settings(&e.path(), &target)?;
+        } else {
+            std::fs::copy(e.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5279,6 +5393,46 @@ fn directx() -> eframe::egui_wgpu::WgpuConfiguration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A library that moved (its folder renamed) is found again: from the
+    /// library folder at start, or by "Add a prepared game…" on the folder.
+    #[test]
+    fn moved_library_is_found_again() {
+        let t = std::env::temp_dir().join(format!("swrc-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let new_lib = t.join("New").join("games");
+        for g in ["GameA", "GameB"] {
+            let m = games::module_path(&new_lib.join(g));
+            std::fs::create_dir_all(m.parent().unwrap()).unwrap();
+            std::fs::write(&m, b"x").unwrap();
+        }
+        std::fs::create_dir_all(new_lib.join("NotPrepared")).unwrap();
+        let old_a = t.join("Old").join("games").join("GameA").display().to_string();
+        let new_a = std::path::absolute(new_lib.join("GameA")).unwrap();
+        let new_b = std::path::absolute(new_lib.join("GameB")).unwrap();
+
+        // At start, with the library folder pointing at the new place.
+        let mut app = SwrcApp::default();
+        app.saved_at = Instant::now() + Duration::from_secs(3600);
+        app.games = vec![old_a.clone()];
+        app.games_root = new_lib.display().to_string();
+        app.find_library_games();
+        let listed: Vec<PathBuf> = app.games.iter().map(PathBuf::from).collect();
+        assert_eq!(listed, vec![new_a.clone(), new_b.clone()]);
+
+        // By the button, on the library folder; then again: nothing new.
+        let mut app = SwrcApp::default();
+        app.saved_at = Instant::now() + Duration::from_secs(3600);
+        app.games = vec![old_a];
+        app.add_prepared_games(new_lib.clone());
+        assert_eq!(app.games.iter().map(PathBuf::from).collect::<Vec<_>>(), vec![new_a.clone(), new_b]);
+        assert!(app.game_note.contains("2 prepared games"), "{}", app.game_note);
+        app.add_prepared_games(new_a);
+        assert!(app.game_note.contains("already"), "{}", app.game_note);
+        app.add_prepared_games(new_lib.join("NotPrepared"));
+        assert!(app.game_note.starts_with("No prepared game"), "{}", app.game_note);
+        let _ = std::fs::remove_dir_all(&t);
+    }
 
     /// The window drawn without a window (pictures.rs), driven by clicks
     /// on its widgets found by their words, as a player would.

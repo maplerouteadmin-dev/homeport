@@ -11,36 +11,20 @@ On a Steam Deck the game plays in Game Mode like any other Steam game.
 - A game prepared on Windows (`game.dll`) can't run on Linux: prepare it
   again on Linux (`game.so`). Saves, keys and the game dump carry over.
 
-## 1. Build Homeport (once per release)
+## 1. Get Homeport
 
-In Desktop Mode, open Konsole:
+In Desktop Mode, download `homeport-<version>-linux.tar.gz` from the
+releases page, right-click it and choose **Extract**. Then open Konsole:
 
 ```sh
-distrobox create --name homeport --image ubuntu:24.04
-distrobox enter homeport
-sudo apt update
-sudo apt install -y build-essential clang pkg-config libudev-dev libasound2-dev curl git
-curl --proto '=https' -sSf https://sh.rustup.rs | sh -s -- -y
-. ~/.cargo/env
-# .NET 10 SDK (for the shader translator), in a folder of its own:
-curl --proto '=https' -sSfL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0 --install-dir ~/.local/share/homeport-dotnet
-cd switch-recomp
-DOTNET=~/.local/share/homeport-dotnet/dotnet sh tools/build_linux.sh
+cd ~/Downloads/homeport-linux
+./swrc-gui
 ```
 
-This writes `dist/homeport-linux/` (`swrc-gui`, `swrc`, `swrc_xlate`).
-Preparing a game uses clang when it's installed (faster game code than
-gcc's in our tests on Windows); set `CC=gcc` to use gcc.
-Ubuntu 24.04 is older than SteamOS, so the programs also run outside the
-container.
+The programs are ready to run: no container or build step is needed.
+(Building Homeport from its source code yourself is described at the end.)
 
 ## 2. Prepare the game
-
-Still inside the container (it shares your home folder and screen):
-
-```sh
-./dist/homeport-linux/swrc-gui
-```
 
 Choose your keys and your game, then **Prepare game**. On SteamOS, Homeport
 creates its `homeport-build` Ubuntu 24.04 compiler box by itself the first
@@ -75,11 +59,10 @@ a Deck, then several more for the rest. You only do this once per game
 - **Stop the Deck from sleeping.** If it sleeps, the compile pauses until
   it wakes. Either:
   - start Homeport through `systemd-inhibit`, which keeps the Deck awake
-    only while it's open. In Konsole, outside the container:
+    only while it's open. In Konsole, in the `homeport-linux` folder:
 
     ```sh
-    systemd-inhibit --what=sleep:idle --why="Preparing a game" \
-      distrobox enter homeport -- ./dist/homeport-linux/swrc-gui
+    systemd-inhibit --what=sleep:idle --why="Preparing a game" ./swrc-gui
     ```
 
   - or turn sleep off while plugged in. In Desktop Mode: System Settings >
@@ -136,3 +119,26 @@ controls to the game as an Xbox controller.
 - Played from Steam, the game's log is `last_run.log` in the working
   folder (a crash adds `swrc: host crash in ...` with a guest backtrace).
   Played from Homeport, a crash is also saved in `crash_reports/`.
+
+## Building Homeport from source (optional)
+
+Only needed if you want to build Homeport yourself instead of using the
+download. In a checkout of the source code, in Konsole:
+
+```sh
+distrobox create --name homeport --image ubuntu:24.04
+distrobox enter homeport
+sudo apt update
+sudo apt install -y build-essential clang pkg-config libudev-dev libasound2-dev curl git
+curl --proto '=https' -sSf https://sh.rustup.rs | sh -s -- -y
+. ~/.cargo/env
+# .NET 10 SDK (for the shader translator), in a folder of its own:
+curl --proto '=https' -sSfL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0 --install-dir ~/.local/share/homeport-dotnet
+DOTNET=~/.local/share/homeport-dotnet/dotnet sh tools/build_linux.sh
+```
+
+This writes `dist/homeport-linux/` (`swrc-gui`, `swrc`, `swrc_xlate`).
+Preparing a game uses clang when it's installed (faster game code than
+gcc's in our tests on Windows); set `CC=gcc` to use gcc.
+Ubuntu 24.04 is older than SteamOS, so the programs also run outside the
+container.

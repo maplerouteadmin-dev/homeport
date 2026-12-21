@@ -199,6 +199,15 @@ and the Homeport version.
   folder: the converted game, `save/` and `saves/` (your saves),
   `save_backups/` (every copy Homeport replaced), `shader_cache/`,
   `crash_reports/`, `last_run.log` (when started from Steam or a shortcut).
+- **Backups.** A prepared game's folder is complete: copy it anywhere and
+  bring it back with **Add a prepared game…** (under "Where to keep your
+  games"), with no preparing again. Pick one game's folder or a folder of
+  games. Homeport also finds the games in its games folder by itself,
+  even after that folder was renamed or moved with Homeport. Tick **Keep
+  Homeport's settings in its own folder** to keep settings, profiles and
+  controls in a `settings` folder beside Homeport, so backing up Homeport's
+  folder backs up everything. After moving games, press Add to Steam again
+  so Steam's shortcut points at the new place.
 - **What Homeport changes on your PC.** Only when you ask: Add to Steam
   edits Steam's non-Steam game list (backed up first); Desktop shortcut
   writes one shortcut; linking computers starts a small sync helper with
