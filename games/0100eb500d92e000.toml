@@ -2,14 +2,14 @@
 # Not read by the tools yet (see the roadmap). Status as of 18 December 2026:
 # boots, menus and whole songs at 60 fps with sound on the PC, with all 49
 # DLC packs; local party play for 4; Steam Deck untested. In SUPPORTED
-# (1.0.21) since 19 December; the score shown during a song needed a quirk
+# (1.0.21) since 19 December, 1.0.22 since 21 December; the score shown during a song needed a quirk
 # (uniform buffers bound short). The narrow play field between wallpaper panels is the game's
 # own layout (Config > Screen > Gameplay Aspect Ratio 1:1), not a bug.
 
 title_id = "0100EB500D92E000"
 name = "GROOVE COASTER WAI WAI PARTY!!!!"
-versions = ["1.0.21"]
-tested_version = "1.0.21"
+versions = ["1.0.21", "1.0.22"]
+tested_version = "1.0.22"
 
 # Checkpoints: the scenes the game must reach and pass. status: pass /
 # fail / open (not yet checked).

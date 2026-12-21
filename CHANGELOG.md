@@ -4,7 +4,21 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
-## Unreleased
+## 0.3.8 (21 December 2026)
+
+Two fixes: Skyward Sword HD's sound and Groove Coaster's newest update.
+
+- **Skyward Sword HD's sound plays at the right speed.** The game mixes its
+  sound at 32 kHz and Homeport played that mix as if it were 48 kHz: music
+  and effects ran too fast, with gaps (most of all on the Steam Deck). It is
+  now converted to 48 kHz. Games that mix at 48 kHz (every other tested game)
+  are unchanged. No need to prepare Skyward Sword again for this one.
+  *Tested:* PC and Steam Deck (the Deck went from about 66% to 95% of
+  real-time sound in the same scene).
+- **Groove Coaster: Wai Wai Party!!!!** now also prepares with its newest
+  update, 1.0.22 (the one to use); 1.0.21 still works. *Tested on PC:*
+  the title, menus, a base-game song and a DLC song played through to the
+  result screen at 60 fps with sound. *Not tested:* Steam Deck.
 
 ## 0.3.7 (21 December 2026)
 

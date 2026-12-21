@@ -262,14 +262,18 @@ pub const TESTED: &[Tested] = &[
     },
     Tested {
         title_id: 0x0100eb500d92e000,
-        // Played with its 1.0.21 update only. Its 49 DLC packs were played
-        // too, but aren't listed: DLC is never needed, and the list would
-        // name every pack beside Updates and DLC.
+        // Played with its 1.0.21 and 1.0.22 updates (1.0.22, the newest, is
+        // the one to use). Its 49 DLC packs were played too, but aren't
+        // listed: DLC is never needed, and the list would name every pack
+        // beside Updates and DLC.
         base: false,
-        update: Some((1376256, "1.0.21")),
-        also: &[],
+        update: Some((1441792, "1.0.22")),
+        also: &[(1376256, "1.0.21")],
         dlc: &[],
-        builds: &[(1376256, "5B9F3169F8C113B534F67636C01652FB6969D872")],
+        builds: &[
+            (1376256, "5B9F3169F8C113B534F67636C01652FB6969D872"),
+            (1441792, "CFB78C2488245FF68DD4F34C498D708AAA48CB7E"),
+        ],
     },
     Tested {
         title_id: 0x01002da013484000,
@@ -641,18 +645,24 @@ mod tests {
     }
 
     #[test]
-    fn groove_coaster_needs_its_1_0_21_update() {
+    fn groove_coaster_needs_its_1_0_21_or_1_0_22_update() {
         const GROOVE: u64 = 0x0100eb500d92e000;
         assert_eq!(name(GROOVE), Some("Groove Coaster: Wai Wai Party!!!!"));
         assert_eq!(check(GROOVE, 1376256, None, Some("1.0.21")), Ok(()));
-        // The main module's build ID as the 1.0.21 update's NSO header has it.
+        assert_eq!(check(GROOVE, 1441792, None, Some("1.0.22")), Ok(()));
+        // The main module's build IDs as the updates' NSO headers have them.
         assert_eq!(check(GROOVE, 1376256, Some("5b9f3169f8c113b534f67636c01652fb6969d872000000000000000000000000"), None), Ok(()));
+        assert_eq!(check(GROOVE, 1441792, Some("cfb78c2488245ff68dd4f34c498d708aaa48cb7e000000000000000000000000"), None), Ok(()));
         assert!(matches!(check(GROOVE, 1376256, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+        // Each update's build ID is only right for its own version.
+        assert!(matches!(check(GROOVE, 1441792, Some("5B9F3169F8C113B534F67636C01652FB6969D872"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(matches!(check(GROOVE, 1310720, None, Some("1.0.20")), Err(Refusal::WrongVersion { .. })));
+        assert_eq!(tested(GROOVE).unwrap().shown(1441792), Some("1.0.22"));
         let m = check(GROOVE, 0, None, None).unwrap_err().to_string();
         assert_eq!(
             m,
-            "Groove Coaster: Wai Wai Party!!!! needs update 1.0.21; your files are 1.0.0 (no update). \
-             Add the 1.0.21 update file and press Prepare game again."
+            "Groove Coaster: Wai Wai Party!!!! needs one of update 1.0.21 or update 1.0.22; your files are 1.0.0 (no update). \
+             Add one of those update files (best: 1.0.22) and press Prepare game again."
         );
         // The dump's name puts the version number without a "v".
         assert_eq!(

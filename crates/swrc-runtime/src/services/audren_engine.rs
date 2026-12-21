@@ -480,6 +480,36 @@ pub struct Engine {
     pub output: Option<Arc<AudioOut>>,
     /// Opens the host output when first needed.
     pub open_output: Option<Box<dyn Fn() -> Arc<AudioOut> + Send>>,
+    /// A renderer at another rate than the output's 48 kHz (Skyward Sword
+    /// HD's is 32 kHz): where the next output sample falls, in input
+    /// samples after the last one kept here.
+    pub resample: (f64, [i16; 2]),
+}
+
+/// A renderer's stereo frame at `rate` as 48 kHz samples (linear), going
+/// on from the previous frame: `state` is the position of the next output
+/// sample (0 = the previous frame's last sample, 1 = this frame's first)
+/// and that last sample.
+fn to_48k(frame: &[i16], rate: u32, state: &mut (f64, [i16; 2])) -> Vec<i16> {
+    let n = frame.len() / 2;
+    if n == 0 {
+        return Vec::new();
+    }
+    let step = rate as f64 / crate::audio::SAMPLE_RATE as f64;
+    let at = |i: usize, c: usize, last: &[i16; 2]| -> f64 { if i == 0 { last[c] as f64 } else { frame[(i - 1) * 2 + c] as f64 } };
+    let mut out = Vec::with_capacity((n as f64 / step) as usize * 2 + 4);
+    let (mut pos, last) = (state.0, state.1);
+    while pos < n as f64 {
+        let i = pos as usize;
+        let f = pos - i as f64;
+        for c in 0..2 {
+            let (a, b) = (at(i, c, &last), at(i + 1, c, &last));
+            out.push((a + (b - a) * f).round().clamp(-32768.0, 32767.0) as i16);
+        }
+        pos += step;
+    }
+    *state = (pos - n as f64, [frame[(n - 1) * 2], frame[(n - 1) * 2 + 1]]);
+    out
 }
 
 pub type Shared = Arc<Mutex<Engine>>;
@@ -1091,6 +1121,9 @@ impl Engine {
         if self.output.is_none() && frame.iter().all(|x| *x == 0) {
             return;
         }
+        // The output plays 48 kHz: a renderer at another rate is converted
+        // (played as it was, 32 kHz sound ran 1.5 times fast with gaps).
+        let frame = if rate != crate::audio::SAMPLE_RATE { to_48k(&frame, rate, &mut self.resample) } else { frame };
         if self.output.is_none()
             && let Some(open) = &self.open_output
         {
@@ -1162,6 +1195,29 @@ mod gaps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 32 kHz frames come out as 48 kHz: 1.5 times the samples over a run
+    /// of frames, a ramp stays a ramp across frame edges.
+    #[test]
+    fn a_32k_renderer_plays_at_48k() {
+        let mut state = (0.0, [0i16; 2]);
+        let mut all = Vec::new();
+        for f in 0..100 {
+            let frame: Vec<i16> = (0..160).flat_map(|k| {
+                let v = ((f * 160 + k) % 30000) as i16;
+                [v, -v]
+            }).collect();
+            all.extend(to_48k(&frame, 32000, &mut state));
+        }
+        let n = all.len() / 2;
+        assert!((n as i64 - 24000).abs() <= 2, "{n} samples");
+        // Each output sample is 2/3 of an input sample further on.
+        for i in 10..2000 {
+            let d = all[i * 2] as f64 - all[(i - 1) * 2] as f64;
+            assert!((d - 2.0 / 3.0).abs() < 1.01, "step {d} at {i}");
+            assert_eq!(all[i * 2], -all[i * 2 + 1]);
+        }
+    }
 
     fn voice_in(is_new: bool, state: u8, rate: u32, buffers: &[(u32, bool)]) -> Vec<u8> {
         let mut p = vec![0u8; VOICE_IN];

@@ -3391,3 +3391,26 @@ cores (1 stall in 6) and pausing the renderer (3 in 15) did not fix it.
 Smash counted the Handheld npad, which mirrors player 1 in handheld mode,
 as a second player. input::no_handheld() keeps it disconnected for Smash.
 
+
+## Groove Coaster 1.0.22 (21 December, branch groove1022)
+
+The newest update, 1.0.22 (version 1441792), main build ID
+CFB78C2488245FF68DD4F34C498D708AAA48CB7E. Nothing in the runtime or the
+hooks is keyed to the old build (the quirks go by title id), so it only
+needed its row in the support table: 1.0.22 is now the recommended update
+and 1.0.21 stays allowed. Recompiled 68202 functions (1.0.21: 68203).
+Played on the PC from a 1.0.21 save: the title, the main menu, Solo Play,
+Lemon (Easy) to its clear, and a DLC song (Dempagumi.inc pack) to its
+result screen, at 60 fps (dips only while loading) with sound throughout.
+
+## Homeport 0.3.8 (21 December 2026, hotfix from 0.3.7)
+
+- Skyward Sword HD's sound: its audio renderer runs at 32 kHz (the only
+  tested game that does) and its 160-sample frames went to the 48 kHz output
+  as they were, so the sound ran 1.5 times fast and the output ran dry a
+  third of the time ("ran dry (320 of 480 frames)"). audren_engine.rs now
+  converts other rates to 48 kHz (linear, carried across frames). Deck,
+  Link's room cutscene: 66% -> 95% of real-time game sound; PC title music
+  66% -> 99% (measured from the sound dump, the movie player's own stream
+  left out).
+- Groove Coaster 1.0.22 (branch groove1022): see its own section.
