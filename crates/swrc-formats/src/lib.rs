@@ -11,6 +11,7 @@ pub mod nso;
 pub mod packed_nro;
 pub mod pfs0;
 pub mod romfs;
+pub mod romfs_layer;
 pub mod ticket;
 pub mod xci;
 

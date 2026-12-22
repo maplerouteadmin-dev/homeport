@@ -183,12 +183,38 @@ pub fn folder_size(p: &Path) -> u64 {
 /// every file is copied (`progress(done, total)` in bytes), the copy
 /// checked, and only then the original removed. Returns the new folder.
 pub fn move_game(from: &Path, to_library: &Path, name: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf, String> {
+    move_game_via(from, to_library, name, progress, same_drive(from, to_library))
+}
+
+/// As `move_game`; `rename` false copies as across drives (tests).
+fn move_game_via(from: &Path, to_library: &Path, name: &str, progress: &mut dyn FnMut(u64, u64), rename: bool) -> Result<PathBuf, String> {
     let to = to_library.join(name);
     if to.exists() {
         return Err(format!("{} already exists: move or rename it first.", to.display()));
     }
+    // Into a folder inside the game's own: it would copy itself until the
+    // drive filled.
+    let real = |p: &Path| {
+        let mut p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        let mut rest = Vec::new();
+        while std::fs::canonicalize(&p).is_err() {
+            match (p.file_name().map(|n| n.to_owned()), p.parent()) {
+                (Some(n), Some(up)) => {
+                    rest.push(n);
+                    p = up.to_path_buf();
+                }
+                _ => break,
+            }
+        }
+        let mut c = std::fs::canonicalize(&p).unwrap_or(p);
+        c.extend(rest.into_iter().rev());
+        c
+    };
+    if real(to_library).starts_with(real(from)) {
+        return Err(format!("{} is inside the game's own folder: choose a library outside it.", to_library.display()));
+    }
     std::fs::create_dir_all(to_library).map_err(|e| format!("could not make {}: {e}", to_library.display()))?;
-    if same_drive(from, to_library) && std::fs::rename(from, &to).is_ok() {
+    if rename && std::fs::rename(from, &to).is_ok() {
         return Ok(to);
     }
     let total = folder_size(from);
@@ -202,6 +228,10 @@ pub fn move_game(from: &Path, to_library: &Path, name: &str, progress: &mut dyn 
             size_text(free)
         ));
     }
+    // Save sync (Homeport's helper runs on its own) leaves the game alone
+    // while it's copied, as while it's played: a save brought in after its
+    // folder was copied would go with the old folder.
+    crate::net::set_playing(from, true);
     let mut done = 0u64;
     let copied = copy_tree(from, &to, &mut done, total, progress);
     let check = copied.and_then(|_| {
@@ -212,18 +242,29 @@ pub fn move_game(from: &Path, to_library: &Path, name: &str, progress: &mut dyn 
             Err(format!("the copy has {} of {}", size_text(now), size_text(total)))
         }
     });
+    crate::net::set_playing(&to, false);
     if let Err(e) = check {
         // The original is untouched; the partial copy goes.
+        crate::net::set_playing(from, false);
         let _ = std::fs::remove_dir_all(&to);
         return Err(format!("Moving stopped: {e}. The game is still in {}.", from.display()));
     }
-    std::fs::remove_dir_all(from).map_err(|e| {
-        format!(
-            "The game was copied to {}, but the old folder could not be removed ({e}); delete {} yourself.",
-            to.display(),
+    // The old folder is set aside whole first: if something has its files
+    // open, nothing of it is deleted (deleting it in place could stop half
+    // way, leaving Homeport's entry on a game with some of its saves gone).
+    let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let aside = from.with_file_name(format!(".{name}.moved-away"));
+    let _ = std::fs::remove_dir_all(&aside);
+    if let Err(e) = std::fs::rename(from, &aside) {
+        crate::net::set_playing(from, false);
+        let _ = std::fs::remove_dir_all(&to);
+        return Err(format!(
+            "Moving stopped: the old folder is in use ({e}). Close whatever has its files open (a game, a folder window) and try again. The game is still in {}.",
             from.display()
-        )
-    })?;
+        ));
+    }
+    // What can't be removed now stays set aside (Homeport doesn't list it).
+    let _ = std::fs::remove_dir_all(&aside);
     Ok(to)
 }
 
@@ -236,6 +277,13 @@ fn copy_tree(from: &Path, to: &Path, done: &mut u64, total: u64, progress: &mut 
             copy_tree(&src, &dst, done, total, progress)?;
         } else {
             *done += std::fs::copy(&src, &dst).map_err(|e| format!("could not copy {}: {e}", src.display()))?;
+            // On the disk before the original goes (a power cut after the
+            // move must not find short files).
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&dst)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| format!("could not write {}: {e}", dst.display()))?;
             progress(*done, total);
         }
     }
@@ -264,6 +312,43 @@ mod tests {
         assert!(move_game(&game, &base.join("new"), "My Game", &mut |_, _| {}).is_err());
         assert!(moved.join("meta.json").is_file());
         let _ = last;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Across drives: copied, checked, the old folder gone; with a file of
+    /// it held open (Windows), nothing deleted and the copy taken back.
+    #[test]
+    fn moves_a_game_across_drives() {
+        let base = std::env::temp_dir().join(format!("hp_lib_x_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let game = base.join("old").join("My Game");
+        std::fs::create_dir_all(game.join("save").join("x")).unwrap();
+        std::fs::write(game.join("meta.json"), b"{}").unwrap();
+        std::fs::write(game.join("save").join("x").join("main"), vec![7u8; 5000]).unwrap();
+        let mut last = (0, 0);
+        let moved = move_game_via(&game, &base.join("new"), "My Game", &mut |d, t| last = (d, t), false).unwrap();
+        assert_eq!(last, (5002, 5002));
+        assert!(!game.exists());
+        assert_eq!(std::fs::read(moved.join("save").join("x").join("main")).unwrap().len(), 5000);
+        assert!(!moved.join(".homeport_playing").exists(), "sync isn't held off the new folder");
+        assert!(!base.join("old").join(".My Game.moved-away").exists());
+        // Into a folder inside itself: refused before anything is copied.
+        let e = move_game_via(&moved, &moved.join("save"), "My Game", &mut |_, _| {}, false).unwrap_err();
+        assert!(e.contains("inside the game's own folder"), "{e}");
+        assert!(!moved.join("save").join("My Game").exists());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let back = move_game_via(&moved, &base.join("old"), "My Game", &mut |_, _| {}, true).unwrap();
+            // Held open (others may read, not delete): the folder can't be set aside.
+            let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(back.join("save").join("x").join("main")).unwrap();
+            let e = move_game_via(&back, &base.join("new"), "My Game", &mut |_, _| {}, false).unwrap_err();
+            assert!(e.contains("in use"), "{e}");
+            drop(held);
+            assert_eq!(std::fs::read(back.join("save").join("x").join("main")).unwrap().len(), 5000);
+            assert!(back.join("meta.json").is_file() && !back.join(".homeport_playing").exists());
+            assert!(!base.join("new").join("My Game").exists(), "the copy is taken back");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

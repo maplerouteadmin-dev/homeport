@@ -151,6 +151,9 @@ pub fn record(frame: &crate::display::Frame) {
     let Some((json, id, thumbs)) = SLOT.lock().unwrap().clone() else { return };
     let _ = std::fs::create_dir_all(&thumbs);
     let _ = frame.write_bmp(&thumbs.join(format!("{id}_saved.bmp")));
+    // Read, changed and written under saves.json's lock (Homeport writes it
+    // too); a short wait, then on without.
+    let _lock = swrc_profiles::FileLock::acquire(&json, std::time::Duration::from_secs(2));
     let Some(mut v) = std::fs::read_to_string(&json)
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -164,7 +167,8 @@ pub fn record(frame: &crate::display::Frame) {
             }
         }
     }
-    let _ = std::fs::write(&json, v.to_string());
+    // Whole or not at all: a crash here must not cost the list of saves.
+    let _ = swrc_profiles::write_atomic(&json, v.to_string().as_bytes());
 }
 
 /// (year, month 1-12, day, weekday 0 = Sunday, hour, minute) in local time.

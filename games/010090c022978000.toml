@@ -1,0 +1,43 @@
+# Kingdom Hearts HD 1.5+2.5 ReMIX (Nintendo Switch 2 edition): the game
+# profile (docs/process.md). Not read by the tools yet (see the roadmap).
+# Status as of 20 December 2026: without updates, the launcher and Kingdom
+# Hearts Final Mix on the PC; the game renders with Vulkan (subsdk0 is the
+# console's Vulkan driver, replaced by vkhle.rs). Six programs: 0 the launcher
+# (with the 358/2 Days and Re:coded theaters), 1 Kingdom Hearts Final Mix,
+# 2 Re:Chain of Memories, 3 Kingdom Hearts II Final Mix, 4 Birth by Sleep
+# Final Mix, 5 the KH1 theater; programs 1-5 live in programs/<n>/.
+
+title_id = "010090C022978000"
+name = "Kingdom Hearts HD 1.5+2.5 ReMIX"
+versions = ["1.0.0"]
+tested_version = "1.0.0"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "Launcher: the Cloud Version save question (Yes), the collection menu"
+status = "pass"
+
+[[checkpoint]]
+name = "Kingdom Hearts Final Mix: started from the menu, its title, a new game's settings"
+status = "pass"
+
+[[checkpoint]]
+name = "Kingdom Hearts Final Mix: the opening movie, the Dive to the Heart, walking (60 fps, sound)"
+status = "pass"
+
+[[checkpoint]]
+name = "Kingdom Hearts Final Mix: the first fights, Destiny Islands, saving and loading"
+status = "open"
+
+[[checkpoint]]
+name = "Back to the launcher from a game"
+status = "open"
+
+[[checkpoint]]
+name = "Re:Chain of Memories, Kingdom Hearts II Final Mix, Birth by Sleep Final Mix, the theaters"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

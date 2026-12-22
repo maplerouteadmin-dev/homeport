@@ -170,6 +170,12 @@ pub fn report(version: &str, step: &str, explanation: Explanation, details: Opti
     scrub(&out)
 }
 
+/// The program's own last word on why it stopped (its "error: …" line), to
+/// show under the explanation.
+pub fn cause(log: &str) -> Option<String> {
+    log.lines().rev().find_map(|l| l.trim().strip_prefix("error: ")).map(|l| l.trim().to_owned()).filter(|l| !l.is_empty())
+}
+
 pub fn last_lines(text: &str, count: usize) -> String {
     let lines = text.lines().rev().take(count).collect::<Vec<_>>();
     lines.into_iter().rev().collect::<Vec<_>>().join("\n")
@@ -404,6 +410,12 @@ fn shorten_paths(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cause_is_the_last_error_line() {
+        assert_eq!(super::cause("a\nerror: first\nb\n  error: missing game file x/swrc_image.bin\nc").as_deref(), Some("missing game file x/swrc_image.bin"));
+        assert_eq!(super::cause("no errors here"), None);
+    }
+
     use super::*;
 
     #[test]

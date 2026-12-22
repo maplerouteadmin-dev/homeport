@@ -9,7 +9,8 @@ your own controller and settings, and steady frame pacing, on Windows and
 on a Steam Deck. Link the two and your saves follow you between them.
 
 Questions, or a game you'd like to see next?
-**[Join the Homeport Discord](https://discord.gg/J3yEhxJBUa)**.
+**[Join the Homeport Discord](https://discord.gg/J3yEhxJBUa)**, or read
+the [FAQ](docs/faq.md).
 
 > Homeport contains no keys, firmware or game data, and it never downloads
 > any. Use only files dumped from your own console and your own cartridges
@@ -144,6 +145,9 @@ can't work, and a test to do with a phone hotspot.
 
 Homeport converts each game's own code, so every game needs testing. This
 list is kept up to date as games are tried.
+[docs/compatibility.md](docs/compatibility.md) has the same games one by
+one: the version each needs, how it runs on a PC and on a Steam Deck, and
+known issues.
 
 **Homeport only prepares the games in this list, at the versions in the
 Version column.** Each game's converted code is made for one build of it,
@@ -171,7 +175,7 @@ wrong. "Ten hours in, no problems" helps just as much as a bug.
 | Pokémon Scarlet and Violet | `0100A3D008C5C000`, `01008F6008C5E000` | 4.0.0 (update needed) | 🟡 In progress | 30 fps on Windows and a Steam Deck; tested: a new game through the opening and the house, the first walks in the open world, saving and reloading. Battles and the rest of the game are still being tested. |
 | Kirby and the Forgotten Land | `01004D300C5AE000` | 1.0.0 (base), 1.1.0 | 🟡 In progress | 30 fps on Windows and a Steam Deck; tested: the opening, the first stage with copy abilities and Car Mouth, the world map, two players, a two-hour soak; with the 1.1.0 update: a new game through the opening, saves from 1.0.0, Waddle Dee Town, the world map and Downtown Grassland (Windows). Later stages and bosses are still being tested. The Nintendo Switch 2 Edition and Star-Crossed World are a separate purchase and not part of 1.1.0. Its online features aren't available: answer "Would you like to connect online?" with "Do Not Use". |
 | Super Mario 3D World + Bowser's Fury | `010028600EBDA000` | 1.2.2 | ✅ Playable | 60 fps on Windows and a Steam Deck, docked and handheld; tested: the opening, World 1-1, the start of Bowser's Fury. |
-| The Legend of Zelda: Echoes of Wisdom | `01008CF01BAAC000` | 1.1.0 | 🟡 In progress | 30 fps in play and 60 in cutscenes, as on the console; tested: a new game up to Zelda's first echo, saving and reloading. The rest of the game is still being tested. |
+| The Legend of Zelda: Echoes of Wisdom | `01008CF01BAAC000` | 1.1.0 | 🟡 In progress | 30 fps in play and 60 in cutscenes, as on the console, on Windows and a Steam Deck (handheld and docked); tested: a new game up to Zelda's first echo, saving and reloading. The rest of the game is still being tested. |
 | Mario Tennis Aces | `0100BDE00862A000` | 3.1.0 | 🟡 In progress | 60 fps on Windows and a Steam Deck, the adventure map 30 as on the console; tested: a new game through the opening to the first adventure match, full Free Play matches on several courts, saving and reloading. The rest of the adventure is still being tested. Online play is not supported. |
 | Mario Golf: Super Rush | `0100C9C00E25C000` | 4.0.0 | 🟡 In progress | 60 fps on Windows, mostly 50–60 on a Steam Deck (handheld); tested: the opening, Standard Golf on the Rookie Course against the computer, whole holes played out. The other courses and modes are still being tested. Online play is not supported. |
 | The Legend of Zelda: Breath of the Wild | `01007EF00011E000` | 1.9.0 with its DLC | 🟡 In progress | 30 fps on Windows. On a Steam Deck (handheld, 720p), tested from an outdoor save on the Great Plateau: 30 fps standing, 28.4–29.9 walking and 25–26 while turning the camera. A 22-minute run passed. The rest of the game is untested. |
@@ -182,10 +186,13 @@ wrong. "Ten hours in, no problems" helps just as much as a bug.
 | Final Fantasy Resonance | `0100606026F12000` | 1.0.1 (update needed) | 🟡 In progress | 30 fps on Windows; tested: the opening and the village with its fires. Not tested on a Steam Deck yet. The rest of the game is untested. |
 | Fire Emblem: Three Houses | `010055D009F78000` | 1.2.0 (update needed) | 🟡 In progress | 30 fps on Windows (it dipped to 20–24 at times while the PC was busy); tested: a new game through the opening movie, Sothis, the name entry and the lords to the prologue battle, with attacks, battle scenes, level-ups and enemy phases. The monastery, later chapters, the DLC and the Steam Deck are untested. |
 | Paper Mario: The Origami King | `0100A3900C3E2000` | 1.0.0 (base), 1.0.1 | 🟡 In progress | 30 fps on Windows; tested: a new game through the prologue (Toad Town, the castle, the dungeon, Olivia, the 1,000-Fold Arms, the hammer, the first save block), the first ring battle (ring moves, lineups, boots and hammer attacks) and the start of Whispering Woods; with the 1.0.1 update: the title, saves from 1.0.0, the climb to the ramparts, the first ring battle and Whispering Woods. The 1,000-Fold Arms are aimed with the right stick in place of tilting the controller. The rest of the game and the Steam Deck are untested. |
-| Groove Coaster: Wai Wai Party!!!! | `0100EB500D92E000` | 1.0.22 or 1.0.21 (update needed) | 🟡 In progress | 60 fps on Windows, with sound in time; tested: the title, the tutorial, menus and song choice, whole songs on Easy, Normal and Hard with their results, the 49 DLC packs, Play With Others for four players, Collections, Missions, Challenge, Records and Config. Master (unlocked by a Hard clear), online play and the Steam Deck are untested. |
+| Groove Coaster: Wai Wai Party!!!! | `0100EB500D92E000` | 1.0.22 or 1.0.21 (update needed) | 🟡 In progress | 60 fps on Windows, with sound in time; tested: the title, the tutorial, menus and song choice, whole songs on Easy, Normal and Hard with their results, the 49 DLC packs, Play With Others for four players, Collections, Missions, Challenge, Records and Config. On a Steam Deck one song played through at 60 fps with its sound in time (1.0.21). Master (unlocked by a Hard clear), online play, and DLC songs on the Deck are untested. |
 | Luigi's Mansion 3 | `0100DCA0064A6000` | 1.4.0 (update needed) | 🟡 In progress | 30 fps on Windows; tested: a new game through the hotel lobby, Luigi's room, the night scenes and the King Boo chase, the Parkade and the Poltergust tutorial, the Goob fight in the Grand Lobby and the gold key. Gooigi, the upper floors, the Multiplayer Pack DLC, a two-hour run and the Steam Deck are untested. |
-| The Legend of Zelda: Skyward Sword HD | `01002DA013484000` | 1.0.1 (update needed) | 🟡 In progress | 60 fps on Windows, with sound; tested: the opening movie, the title, a new game with name entry and the opening through Link's room and the Knight Academy. With a Pro Controller the game uses Button-Only Controls; turn "Use Motion Controls for Aiming" Off in Options. Skyloft outdoors, sword play, the rest of the game and the Steam Deck are untested. |
-| Mario Kart 8 Deluxe | `0100152000022000` | 4.0.1 (update needed), Booster Course Pass | 🟡 In progress | 60 fps on Windows, with sound; tested: the title (press L+R), choosing a Mii, the menus with their preview clips, 150cc Grand Prix races to the results, and a VS race on a Booster Course Pass course (its characters and 12 cups show). Battle, Time Trials, local multiplayer, online play and the Steam Deck are untested. |
+| The Legend of Zelda: Skyward Sword HD | `01002DA013484000` | 1.0.1 (update needed) | 🟡 In progress | 60 fps on Windows, with sound; tested: the opening movie, the title, a new game with name entry and the opening through Link's room and the Knight Academy. With a Pro Controller the game uses Button-Only Controls; turn "Use Motion Controls for Aiming" Off in Options. On a Steam Deck the opening to Link's room runs at 56–60 fps; since 0.3.8 its sound plays at the right speed there. Skyloft outdoors, sword play and the rest of the game are untested. |
+| Mario Kart 8 Deluxe | `0100152000022000` | 4.0.1 (update needed), Booster Course Pass | 🟡 In progress | 60 fps on Windows, with sound; tested: the title (press L+R), choosing a Mii, the menus with their preview clips, 150cc Grand Prix races to the results, and a VS race on a Booster Course Pass course (its characters and 12 cups show). On a Steam Deck the menus work since 0.3.6 and a race averaged about 50 fps (40–60). Battle, Time Trials, local multiplayer and online play are untested. |
+| Kingdom Hearts HD 1.5+2.5 ReMIX (Nintendo Switch 2 edition) | `010090C022978000` | 1.0.0 (no update) | 🟡 In progress | Tested on Windows: all five games start from the collection's menu (offline: answer Yes to playing without converting Cloud Version saves); fields at 60 fps, story scenes at 30 (as made), with sound. Kingdom Hearts Final Mix to its first save point (saving and loading after a restart work) and its theater; Re:Chain of Memories to Traverse Town; Kingdom Hearts II Final Mix through Roxas's first day to the save point on day 2 (saving and loading after a restart work); Birth by Sleep Final Mix to Ventus in the Land of Departure; the 358/2 Days theater; going back to the menu from a game. Prepare converts all six programs (about 75 GB). On a Steam Deck, Kingdom Hearts Final Mix started directly plays at 44–53 fps with saving and loading; the other games there are untested. Saving in Re:Chain of Memories and Birth by Sleep and the rest of each game are untested. |
+| Bayonetta | `010076F0049A2000` | 1.1 (update needed) | 🟡 In progress | Tested on Windows through the Prologue (graveyard lessons, Witch Time, the large angel, into the car chase), saving and continuing from a checkpoint; 55–60 fps in fights, cutscenes 30. On a Steam Deck: 33–45 fps in the Prologue, continuing from a save works (preparing it on the Deck takes about two hours). Chapter I onward untested. |
+| Pokémon Legends: Z-A | `0100F43008C44000` | 2.0.2 (update needed), Mega Dimension | 🟡 In progress | 30 fps on Windows; tested: a new game from the start through Lumiose City (the station, the first battles, Hotel Z, the Battle Zone at night), the Pokémon Center, and catching and battling in Wild Zone 1; a two-hour run stayed steady in memory. On a Steam Deck 30 fps in Lumiose City (Game Mode). Rogue Mega battles, the later story, the Mega Dimension DLC's content, long play while moving around, online features and the rest of the game are untested. |
 
 ✅ Playable: through what was tested without crashes or blocking glitches.
 🟡 In progress: starts and runs, but hasn't been played enough yet; testers
@@ -212,10 +219,31 @@ and the Homeport version.
   edits Steam's non-Steam game list (backed up first); Desktop shortcut
   writes one shortcut; linking computers starts a small sync helper with
   Windows (Startup folder) or with your Deck (a user service). Nothing else.
+- **Mods.** Under **Advanced** on a prepared game's page: add a mod's
+  folder (one with a `romfs` folder in it, as mods for emulators come, or
+  Atmosphère's `atmosphere/contents/<title id>/romfs`), turn each on or
+  off, and choose which wins when two change the same file (the lower one).
+  Mods live in the game's `mods/` folder and stay when the game is prepared
+  again. They replace or add game files (button pictures, textures, text),
+  or patch the game's code: `.ips`/`.pchtxt` code patches (60 fps patches
+  and the like) in the mod's `exefs/` folder or Atmosphère's
+  `atmosphere/exefs_patches/<name>/`. File changes apply the next time the
+  game starts; code patches when the game is prepared again (the page says
+  when that's needed, and names patches made for another version of the
+  game). Command line: `swrc run --mod <romfs folder>` and `swrc recomp
+  --patches <folder>` (both repeatable; later mods win).
 - **30 fps.** Games run at the speed they were made for; higher frame rates
   need game-specific work.
 - **First-time stutters** fade: shaders are prepared when the game is, and
   pipelines are kept from one run to the next.
+  **Share shader caches with other players** (on by default; untick it on
+  the setup page, or **Menu > Shader sharing** in full screen, to turn it
+  off) also gets the shader pipelines other players of the same game and
+  version built, and sends yours: only the game's build id and those
+  lists, at most once every 30 minutes per game. No saves, no game files,
+  no names. The server sees your internet address while it answers, as
+  any website does, and doesn't keep it. Without internet, games start and
+  play as usual.
 - **Updates and DLC** can be added below the game. Changing either list means
   preparing the game again. **Homeport updates itself** when a new version is
   out (a banner; **Update now**).
@@ -230,6 +258,12 @@ and the Homeport version.
   is checked, not encrypted.
 
 ## Troubleshooting
+
+More problems and fixes (keys, updates, Prepare, controllers, the Steam
+Deck, saves, where the logs are) are in
+[docs/troubleshooting.md](docs/troubleshooting.md). Common questions (is
+it legal, why one version per game, mods, 32-bit games) are answered in
+[docs/faq.md](docs/faq.md).
 
 | Problem | What to do |
 |---|---|

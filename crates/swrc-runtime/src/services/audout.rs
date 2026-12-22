@@ -124,6 +124,12 @@ impl Service for IAudioOut {
                 };
                 let field = |i: usize| u64::from_le_bytes(desc[i * 8..i * 8 + 8].try_into().unwrap());
                 let (buffer, data_size, data_offset) = (field(1), field(3), field(4));
+                // A size past the buffer's is not a buffer (a leftover or a
+                // layout this doesn't know): refused, not read.
+                if data_size > field(2).max(1 << 20) || data_offset > field(2) {
+                    eprintln!("audout: buffer descriptor out of bounds ({:02x?}); refused", desc);
+                    return Reply::err(crate::result::INVALID_SIZE);
+                }
                 let bytes = match ctx.mem.read_vec(buffer + data_offset, data_size as usize & !3) {
                     Ok(v) => v,
                     Err(e) => return Reply::err(e),

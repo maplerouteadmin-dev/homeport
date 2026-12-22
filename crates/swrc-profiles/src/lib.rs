@@ -16,6 +16,130 @@ pub mod warmshare;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+/// Writes `path` whole or not at all: the bytes go to a temporary file
+/// beside it (flushed to the disk), which then takes its place. A crash, a
+/// full disk or a power cut while writing leaves the old file as it was,
+/// never half of the new one (saves.json, which lists a game's saves, was
+/// written in place by the launcher, the game and Homeport).
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    let written = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // A virus scanner or indexer may hold the old file for a moment.
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(_) if tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// Held while a file is read, changed and written back (saves.json,
+/// peers.json): Homeport, its sync helper, a Steam launch and the game's
+/// launcher are separate programs, and each used to read the file, change
+/// it and write it, losing whatever another wrote in between. The lock is a
+/// file beside it (`<name>.lock`), made with create-new; one left by a
+/// program that died is taken over after [`LOCK_STALE`]. A thread that holds
+/// it may take it again (nested).
+pub struct FileLock {
+    path: PathBuf,
+}
+
+/// A lock file this old belongs to a program that stopped without removing
+/// it (the work it guards takes well under a second; copying a large save,
+/// seconds).
+pub const LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(60);
+
+thread_local! {
+    static HELD: std::cell::RefCell<Vec<(PathBuf, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl FileLock {
+    /// The lock for `file`, waiting up to `wait` for another holder; None
+    /// when it couldn't be had (the caller goes on without, as before).
+    pub fn acquire(file: &Path, wait: std::time::Duration) -> Option<FileLock> {
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let path = file.with_file_name(format!("{name}.lock"));
+        let nested = HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            h.iter_mut().find(|(p, _)| *p == path).map(|e| e.1 += 1).is_some()
+        });
+        if nested {
+            return Some(FileLock { path });
+        }
+        let until = std::time::Instant::now() + wait;
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = write!(f, "{}", std::process::id());
+                    HELD.with(|h| h.borrow_mut().push((path.clone(), 1)));
+                    return Some(FileLock { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|t| t.elapsed().is_ok_and(|e| e > LOCK_STALE));
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                }
+                // No folder, read-only: there is nothing to guard.
+                Err(_) => return None,
+            }
+            if std::time::Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let last = HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            match h.iter().position(|(p, _)| *p == self.path) {
+                Some(i) if h[i].1 > 1 => {
+                    h[i].1 -= 1;
+                    false
+                }
+                Some(i) => {
+                    h.remove(i);
+                    true
+                }
+                None => false,
+            }
+        });
+        if last {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// How long a writer waits for another to finish with a file.
+pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A profile's account id (the console's user id).
 pub type Uid = [u8; 16];
 
@@ -267,9 +391,7 @@ impl Store {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_string_pretty(&self.to_json()).unwrap_or_default())?;
-        std::fs::rename(&tmp, path)
+        write_atomic(path, serde_json::to_string_pretty(&self.to_json()).unwrap_or_default().as_bytes())
     }
 
     /// This machine's profiles, with the players of earlier versions made
@@ -512,7 +634,7 @@ impl Store {
             }
         }
         if changed {
-            let _ = std::fs::write(&path, v.to_string());
+            let _ = write_atomic(&path, v.to_string().as_bytes());
         }
     }
 
@@ -609,6 +731,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Read-change-write under the lock from several threads (as from
+    /// several programs: each thread takes the file lock itself): no
+    /// change is lost.
+    #[test]
+    fn locked_updates_are_not_lost() {
+        let d = temp("lock");
+        let p = d.join("saves.json");
+        write_atomic(&p, b"0").unwrap();
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..25 {
+                        let _g = FileLock::acquire(&p, LOCK_WAIT).expect("the lock");
+                        // Nested: the same thread takes it again.
+                        let _again = FileLock::acquire(&p, std::time::Duration::ZERO).expect("nested");
+                        let n: u32 = std::fs::read_to_string(&p).unwrap().parse().unwrap();
+                        std::thread::yield_now();
+                        write_atomic(&p, (n + 1).to_string().as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "100");
+        assert!(!d.join("saves.json.lock").exists());
+        // Held elsewhere: a short wait gives up; a stale one is taken over.
+        let lock = d.join("saves.json.lock");
+        std::fs::write(&lock, b"1").unwrap();
+        assert!(FileLock::acquire(&p, std::time::Duration::from_millis(50)).is_none());
+        let old = std::time::SystemTime::now() - LOCK_STALE - std::time::Duration::from_secs(5);
+        std::fs::File::options().write(true).open(&lock).unwrap().set_modified(old).unwrap();
+        assert!(FileLock::acquire(&p, std::time::Duration::from_millis(50)).is_some());
+        assert!(!lock.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn atomic_writes_replace_whole_files() {
+        let d = temp("atomic");
+        let p = d.join("saves.json");
+        std::fs::write(&p, b"old").unwrap();
+        write_atomic(&p, b"new and longer").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"new and longer");
+        write_atomic(&p, b"x").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"x");
+        // No temporary files left beside it.
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        // A folder that isn't there: an error, nothing written.
+        assert!(write_atomic(&d.join("no").join("x.json"), b"y").is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

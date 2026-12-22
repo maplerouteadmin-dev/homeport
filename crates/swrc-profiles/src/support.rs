@@ -35,6 +35,9 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("0100eb500d92e000", "Groove Coaster: Wai Wai Party!!!!"),
     ("01002da013484000", "The Legend of Zelda: Skyward Sword HD"),
     ("0100152000022000", "Mario Kart 8 Deluxe"),
+    ("010090c022978000", "Kingdom Hearts HD 1.5+2.5 ReMIX"),
+    ("010076f0049a2000", "Bayonetta"),
+    ("0100f43008c44000", "Pokémon Legends: Z-A"),
 ];
 
 /// Whether a game (title id) is one Homeport supports.
@@ -293,6 +296,41 @@ pub const TESTED: &[Tested] = &[
         also: &[],
         dlc: &[(0x0100152000023001, "Booster Course Pass")],
         builds: &[(1507328, "158C0C7399AABD7BF83795C2EF3484C700000000")],
+    },
+    Tested {
+        title_id: 0x010090c022978000,
+        // The Nintendo Switch 2 edition (the native one; the Switch's is a
+        // cloud version), without updates: the launcher (program 0, its
+        // build below) and Kingdom Hearts Final Mix (program 1) played; the
+        // other programs are prepared with it (support::check takes them
+        // by the title).
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "95CB70F6AC62647258336DFEBDEA37427F933995")],
+    },
+    Tested {
+        title_id: 0x010076f0049a2000,
+        // Played with its 1.1 update only: the opening, the menus, a new
+        // game through the prologue's cutscenes to the graveyard fight and
+        // its combat lessons, saving and continuing from a checkpoint.
+        base: false,
+        update: Some((65536, "1.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(65536, "1F4A4708615F76F7CAD4F12B5C41780600000000")],
+    },
+    Tested {
+        title_id: 0x0100f43008c44000,
+        // Update 2.0.2 with the Mega Dimension DLC: a new game from the
+        // start through Lumiose City, the first battles, Hotel Z, the
+        // Pokémon Center and catching in Wild Zone 1; a 2-hour run.
+        base: false,
+        update: Some((393216, "2.0.2")),
+        also: &[],
+        dlc: &[(0x0100f43008c45002, "Mega Dimension")],
+        builds: &[(393216, "B1F12FD919EAE86AB8A978317677E64BCE443D1F")],
     },
 ];
 
@@ -700,6 +738,35 @@ mod tests {
         assert_eq!(
             version_in_name("The Legend of Zelda Skyward Sword HD [01002DA013484800][v65536][1.0.1].nsp").as_deref(),
             Some("1.0.1")
+        );
+    }
+
+    #[test]
+    fn kingdom_hearts_hd_1_5_2_5_is_the_game_without_updates() {
+        const KH: u64 = 0x010090c022978000;
+        assert_eq!(name(KH), Some("Kingdom Hearts HD 1.5+2.5 ReMIX"));
+        assert_eq!(check(KH, 0, None, None), Ok(()));
+        // The launcher's build ID as its NSO header has it.
+        assert_eq!(check(KH, 0, Some("95cb70f6ac62647258336dfebdea37427f933995000000000000000000000000"), None), Ok(()));
+        // Kingdom Hearts Final Mix's (program 1) is another module: checked
+        // by the title only (swrc extract), never against this build.
+        assert!(matches!(check(KH, 0, Some("BADF2FAF580B712464365C4D529D92C9D9511A9B"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(matches!(check(KH, 65536, None, None), Err(Refusal::WrongVersion { .. })));
+        // The programs after the launcher aren't titles of their own.
+        assert!(!is_supported(KH + 1));
+    }
+
+    #[test]
+    fn bayonetta_needs_its_1_1_update() {
+        const BAYONETTA: u64 = 0x010076f0049a2000;
+        assert_eq!(name(BAYONETTA), Some("Bayonetta"));
+        assert_eq!(check(BAYONETTA, 65536, None, Some("1.1")), Ok(()));
+        // The main module's build ID as the update's NSO header has it.
+        assert_eq!(check(BAYONETTA, 65536, Some("1f4a4708615f76f7cad4f12b5c41780600000000000000000000000000000000"), None), Ok(()));
+        assert!(matches!(check(BAYONETTA, 0, None, None), Err(Refusal::WrongVersion { .. })));
+        assert_eq!(
+            version_in_name("Bayonetta™ [010076F0049A2800][v65536][1.1].nsp").as_deref(),
+            Some("1.1")
         );
     }
 

@@ -25,12 +25,16 @@ pub const BREATH_OF_THE_WILD: u64 = 0x0100_7EF0_0011_E000;
 pub const ODYSSEY: u64 = 0x0100_0000_0001_0000;
 /// Super Mario 3D World + Bowser's Fury.
 const WORLD_3D: u64 = 0x0100_2860_0EBD_A000;
+// Bayonetta (PlatinumGames, 1.1).
+const BAYONETTA: u64 = 0x0100_76F0_049A_2000;
 pub const SMASH: u64 = 0x0100_6A80_0016_E000;
 const UNICORN_OVERLORD: u64 = 0x0100_6940_1ADB_8000;
 const KIRBY_FORGOTTEN_LAND: u64 = 0x0100_4d30_0c5a_e000;
 /// Pokémon Scarlet and Violet.
 pub const SCARLET: u64 = 0x0100_A3D0_08C5_C000;
 pub const VIOLET: u64 = 0x0100_8F60_08C5_E000;
+/// Pokémon Legends: Z-A (Switch 1 edition): Scarlet and Violet's engine.
+pub const LEGENDS_ZA: u64 = 0x0100_F430_08C4_4000;
 /// Pokémon Legends: Arceus (the engine's step between Sword and Scarlet).
 pub const ARCEUS: u64 = 0x0100_1F50_10DF_A000;
 
@@ -47,6 +51,15 @@ const FIRE_EMBLEM_THREE_HOUSES: u64 = 0x0100_55D0_09F7_8000;
 const PAPER_MARIO_ORIGAMI_KING: u64 = 0x0100_A390_0C3E_2000;
 /// The Legend of Zelda: Skyward Sword HD (update 1.0.1).
 const SKYWARD_SWORD_HD: u64 = 0x0100_2DA0_1348_4000;
+/// KINGDOM HEARTS HD 1.5+2.5 ReMIX: a launcher (index 0) and its games
+/// (1 KH Final Mix, 2 Re:Chain of Memories, 3 KH II Final Mix, 4 Birth by
+/// Sleep Final Mix, 5 the theater), program ids base + index.
+const KINGDOM_HEARTS_1525: u64 = 0x0100_90C0_2297_8000;
+
+/// One of the collection's programs.
+fn kingdom_hearts_1525(program_id: u64) -> bool {
+    program_id & !0xF == KINGDOM_HEARTS_1525
+}
 /// An Unreal Engine 5 title (NintendoSDK 20.5).
 const UE5_0100606026F12000: u64 = 0x0100_6060_26F1_2000;
 
@@ -136,7 +149,9 @@ pub fn tells_unsignaled_resets(program_id: u64) -> bool {
 /// handles filled up and the ninth visit aborted (nn::applet assertion).
 /// Other games keep the old answer.
 pub fn nifm_has_no_applet(program_id: u64) -> bool {
-    matches!(program_id, GROOVE_COASTER)
+    // Kingdom Hearts' launcher asks offline to convert Cloud Version saves
+    // and creates the network applet for every "connect and select OK".
+    matches!(program_id, GROOVE_COASTER) || kingdom_hearts_1525(program_id)
 }
 
 /// Whether continuing a save presses A past the title by itself (input.rs,
@@ -176,7 +191,9 @@ pub fn vamm_alias_size(program_id: u64) -> u64 {
     // StandardAllocator with no address and 0xF_8000_0000 bytes, which
     // reserves 62 GB of address space; in 8 GB the SDK's assertion stopped
     // the game before any service was used (StandardAllocator::Initialize).
-    if program_id == PAPER_MARIO_ORIGAMI_KING {
+    // Pokémon Legends: Z-A: nninitStartup's StandardAllocator has no
+    // address and 12 GB (StandardAllocator::Initialize aborted in 8 GB).
+    if program_id == PAPER_MARIO_ORIGAMI_KING || program_id == LEGENDS_ZA {
         return 0x10_0000_0000;
     }
     // Mario Golf: Super Rush: nninitStartup sets up such an allocator too.
@@ -199,7 +216,7 @@ pub fn total_memory(program_id: u64) -> u64 {
     if let Some(v) = crate::envs::var("SWRC_TOTAL_MEMORY").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
         return v;
     }
-    if matches!(program_id, SCARLET | VIOLET | ARCEUS) {
+    if matches!(program_id, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA) {
         0xCD50_0000
     } else {
         crate::kernel::layout::TOTAL_MEMORY
@@ -405,21 +422,21 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
             "Kirby's online features aren't available in Homeport: its online agreement can't be shown here. Choose Do Not Use to play.",
         );
     }
-    if matches!(k.program_id, SCARLET | VIOLET | ARCEUS) {
+    if matches!(k.program_id, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA) {
         // They pass GetNpadStyleSet's result straight to
         // GetVibrationDeviceHandles, which aborts unless it is one style.
         crate::input::single_style();
-        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus: one npad style per controller".to_string());
+        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus/Z-A: one npad style per controller".to_string());
         // The player walks with the Handheld npad's stick only: docked, with
         // it unplugged, menus took the controller but the player stood
         // still (up alone moved a step).
         crate::input::handheld_when_docked();
-        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus: handheld controls connected when docked".to_string());
+        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus/Z-A: handheld controls connected when docked".to_string());
         // Reversed depth: the second pass over a depth pre-pass (EQUAL,
         // loosened) tests GREATER_OR_EQUAL; LESS_OR_EQUAL left characters
         // and props see-through outdoors.
         crate::nvn::follow_depth_direction();
-        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus: depth-equal passes follow reversed depth".to_string());
+        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus/Z-A: depth-equal passes follow reversed depth".to_string());
     }
     if k.program_id == CIVILIZATION_7 {
         // Its depth pre-pass cuts leaves to shape; the colour pass (depth
@@ -460,29 +477,29 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::vk::set_warp32(true);
         k.log_line("[quirks] Civilization VII: shaders run in subgroups of 32 (SWRC_NO_WARP32=1: off)".to_string());
     }
-    if matches!(k.program_id, SCARLET | VIOLET | ARCEUS) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
+    if matches!(k.program_id, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
         // They skin characters on the GPU with transform feedback: a
         // vertex-only draw under rasterizer discard captures the skinned
         // vertices into buffers the character draws then read. Captures are
         // emulated: the vertex shader stores its outputs (vk/shader.rs).
         // SWRC_SV_NO_FEEDBACK=1: not captured.
         crate::vk::shader::set_feedback(true);
-        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus: transform feedback captured (SWRC_SV_NO_FEEDBACK=1: off)".to_string());
+        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus/Z-A: transform feedback captured (SWRC_SV_NO_FEEDBACK=1: off)".to_string());
     }
-    if matches!(k.program_id, SCARLET | VIOLET | ARCEUS) {
+    if matches!(k.program_id, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA) {
         // Their characters (the player, Mom) were invisible on the Deck:
         // where guest memory is copied (AMD on Linux), the storage buffers
         // the GPU writes for them were copies and the writes were lost.
         crate::vk::set_import_written(true);
-        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus: pools the GPU writes imported where memory is copied".to_string());
+        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus/Z-A: pools the GPU writes imported where memory is copied".to_string());
     }
-    if matches!(k.program_id, SCARLET | VIOLET | ARCEUS) {
+    if matches!(k.program_id, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA) {
         // Their colour grading table (32x32x32, a 3D texture bound whole)
         // is one 32-instance draw whose vertex shader picks the slice with
         // gl_Layer. Rendered as one layer, the table stayed empty and the
         // tone-mapped world black (the HDR scene before it was right).
         crate::vk::set_layered_targets(true);
-        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus: layered render targets (SWRC_NO_LAYERED=1: off)".to_string());
+        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus/Z-A: layered render targets (SWRC_NO_LAYERED=1: off)".to_string());
         // Their deferred lighting discards the pixels whose stencil has bit
         // 6 set, read through a stencil view of the depth buffer. Read as
         // depth, the bit came from the depth's mantissa: moiré stripes over
@@ -491,8 +508,8 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // Their screen-space reflections clear an R32 image and fill it with
         // imageAtomicMax from a pixel shader before resolving.
         crate::vk::set_storage_images(true);
-        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus: storage images (SWRC_NO_STORAGE_IMAGES=1: off)".to_string());
-        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus: stencil texture views (SWRC_NO_STENCIL_VIEWS=1: off)".to_string());
+        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus/Z-A: storage images (SWRC_NO_STORAGE_IMAGES=1: off)".to_string());
+        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus/Z-A: stencil texture views (SWRC_NO_STENCIL_VIEWS=1: off)".to_string());
     }
     if k.program_id == LINKS_AWAKENING {
         // Some of its models are written by compute shaders into storage
@@ -502,6 +519,15 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // there, as for Smash (vk/mod.rs).
         crate::vk::set_import_written(true);
         k.log_line("[quirks] Link's Awakening: pools the GPU writes imported where memory is copied".to_string());
+    }
+    if k.program_id == BAYONETTA && !crate::env_flag!("SWRC_BAYO_ASYNC") {
+        // Its shaders sit in its own archives, so `swrc shaders` prepares
+        // none: every shader is first met in play. Skipped while being made,
+        // over 2000 draws went missing at each new scene (black frames at
+        // the intro's scene changes). Waiting cost a few frames there
+        // (worst 120 frames 42 fps, 57.6 on average, empty cache).
+        crate::vk::pipeline::set_draws_wait(true);
+        k.log_line("[quirks] Bayonetta: draws wait for their shaders and pipelines (SWRC_BAYO_ASYNC=1: off)".to_string());
     }
     if matches!(k.program_id, ODYSSEY | BREATH_OF_THE_WILD) {
         // Docked they draw 900 rows at most (SWRC_SIZESTATS) and stretch
@@ -685,6 +711,21 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::movie::set_title_paced(true);
         k.log_line("[quirks] Mario Kart 8 Deluxe: Aux effects in the older layout, movie pictures in order with their own times".to_string());
     }
+    if k.program_id == LEGENDS_ZA {
+        // Its depth buffer is bound as one level for the lighting and as an
+        // 11-level texture for its depth pyramid. Taken as two textures, the
+        // one the lighting read was never drawn into: depth 0, "infinitely
+        // far", and the whole city under the distance fog's pale blue.
+        crate::vk::set_view_levels(!crate::env_flag!("SWRC_NO_VIEW_LEVELS"));
+        k.log_line("[quirks] Pokémon Legends: Z-A: texture views of part of a mip chain (SWRC_NO_VIEW_LEVELS=1: off)".to_string());
+        // Its depth pyramid (for hiding what is out of sight) is made with
+        // a min sampler; averaged, the far depths came out too near.
+        crate::vk::set_minmax_samplers(!crate::env_flag!("SWRC_NO_MINMAX"));
+        // Character creation's picture of the player is drawn as sRGB and
+        // read by the menu as plain RGBA8: as two images the menu read an
+        // empty one, and the player was missing beside the hair colours.
+        crate::vk::set_format_aliases(true);
+    }
     if k.program_id == GROOVE_COASTER {
         // The score shown while a song plays is one mesh of nine characters
         // whose digits its vertex shader reads from the end of a uniform
@@ -709,6 +750,25 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // the sound mutex for minutes. Prepared 1.0.1 builds reject only a
         // target outside the catch-up ring (the hook is build-ID checked).
         k.log_line("[quirks] Skyward Sword HD: one npad style per controller, idle handheld samples, invalid audio catch-up targets discarded when hooked".to_string());
+    }
+    if kingdom_hearts_1525(k.program_id) {
+        // Every frame it reads the console's controls (the Handheld npad)
+        // beside player 1's: with no samples there its own stack garbage
+        // read as a direction held, and the menus' cursors never moved
+        // (A still worked). It also passes GetNpadStyleSet's result on to
+        // GetVibrationDeviceHandles, as Skyward Sword HD does.
+        crate::input::single_style();
+        crate::input::idle_handheld_samples();
+        // Its games pace their frames with the SDK's periodic timer event: a
+        // wait with a deadline 16.7 ms away, which Windows' default 15.6 ms
+        // timer rounds up to 31 ms, so Kingdom Hearts played at 30 fps.
+        fine_timer();
+        // Its movies (KH1's opening in the theater) keep their own clock and
+        // wait for each picture's time. Handed pictures timed by the wall
+        // clock, ahead of the decoder when it fell behind, the opening froze
+        // on one picture for two minutes while its music played on.
+        crate::movie::set_title_paced(true);
+        k.log_line("[quirks] Kingdom Hearts HD 1.5+2.5 ReMIX: one npad style per controller, idle handheld samples, 1 ms timer, movie pictures in order with their own times".to_string());
     }
     if k.program_id == PAPER_MARIO_ORIGAMI_KING {
         // Its deferred lighting is a compute pass that stores the lit scene
@@ -866,4 +926,20 @@ fn acnh_budget(k: &mut Kernel, layout: &Layout) {
         return;
     }
     eprintln!("[quirks] Animal Crossing: this build's memory budget table isn't known; left as it is");
+}
+
+/// Timed waits as fine as a millisecond (Windows rounds them to its 15.6 ms
+/// timer tick otherwise; each process sets its own since Windows 10 2004).
+/// SWRC_COARSE_TIMER=1 leaves the default (comparing).
+fn fine_timer() {
+    #[cfg(windows)]
+    {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(period: u32) -> u32;
+        }
+        if !crate::env_flag!("SWRC_COARSE_TIMER") {
+            unsafe { timeBeginPeriod(1) };
+        }
+    }
 }

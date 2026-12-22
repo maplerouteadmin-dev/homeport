@@ -1329,6 +1329,13 @@ impl Resources {
                 2 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
                 _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
             });
+        // A min or max reduction sampler (nvn::objects, RegisterSampler).
+        let mut reduction = vk::SamplerReductionModeCreateInfo::default().reduction_mode(match (w(0) >> 20) & 3 {
+            1 => vk::SamplerReductionMode::MIN,
+            2 => vk::SamplerReductionMode::MAX,
+            _ => vk::SamplerReductionMode::WEIGHTED_AVERAGE,
+        });
+        let info = if dev.minmax && super::minmax_samplers() && (w(0) >> 20) & 3 != 0 && !compare { info.push_next(&mut reduction) } else { info };
         let s = unsafe { dev.device.create_sampler(&info, None) }.map_err(|e| format!("vkCreateSampler: {e}"))?;
         self.samplers.insert(key, s);
         self.remember_sampler(key, s);

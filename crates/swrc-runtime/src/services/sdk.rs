@@ -233,7 +233,8 @@ pub const BFTTF_MAGIC: u32 = 0x1802_9A7F;
 /// Decrypts a BFTTF's data words in place, keeping its 8-byte header.
 pub fn decrypt_bfttf(bytes: &[u8]) -> Vec<u8> {
     let mut out = bytes.to_vec();
-    let Some(h) = bytes.get(..4) else { return out };
+    // Shorter than its header (a damaged font file): as it is, not a panic.
+    let Some(h) = bytes.get(..4).filter(|_| bytes.len() >= 8) else { return out };
     let key = u32::from_le_bytes(h.try_into().unwrap()) ^ BFTTF_MAGIC;
     for w in out[8..].as_chunks_mut::<4>().0 {
         *w = (u32::from_le_bytes(*w) ^ key).to_le_bytes();

@@ -1,0 +1,138 @@
+# Questions people ask
+
+## Does Homeport come with games? Where do I get them?
+
+No. Homeport contains no games, keys or firmware, and it never downloads
+any. You dump them yourself from your own Switch, your own cartridges
+and your own eShop account (see "What you need" in the
+[README](../README.md)).
+
+We can't help you find games, keys or firmware anywhere else. Please
+don't post links to them on our Discord or GitHub.
+
+## Is it legal?
+
+We can't give legal advice: the rules differ from country to country.
+What we can say:
+
+- Homeport is our own code. It has nothing from Nintendo or any game in it.
+- It only works with files you dump from hardware and games you own.
+- Sharing games, keys or firmware with other people is not okay, and we
+  won't help with it.
+
+If you're unsure about the law where you live, check before you dump.
+
+## Is it an emulator?
+
+No. An emulator runs the game's Switch code while you play. Homeport
+translates the game's code once, when you press **Prepare game**, into a
+normal PC program, then runs that. That is why preparing takes a while,
+and why each game needs its own work.
+
+## Why does Homeport need one exact version of each game?
+
+The translated code is made for one build of the game. A different update
+changes the code, so code made for another build would stop a moment after
+you press Play. So Homeport checks the version before the long steps and,
+if yours is different, tells you which update to add.
+
+Each game and update also has its own fixes, found by playing it. A new
+update means checking and fixing again. When we add a newer update, the
+list in [compatibility.md](compatibility.md) says so.
+
+Games you already prepared keep playing, even if a later Homeport moves
+to another version.
+
+## Why isn't my game supported?
+
+Every game needs its own work before it plays well: some just need
+testing, others need weeks of fixes. Vote for the next one in
+#vote-next-game on [Discord](https://discord.gg/J3yEhxJBUa).
+
+## Will there be an Android (or Mac, or iPhone) version?
+
+Not at the moment. Homeport runs on Windows and Linux PCs (including the
+Steam Deck) with a Vulkan graphics card. Other systems would need a
+different build of every game and of Homeport's graphics and sound, and
+a way to compile games on the device. We'd rather make the PC and Steam
+Deck versions work well first.
+
+## What about older Switch games (32-bit games)?
+
+Some early Switch games use 32-bit code, which Homeport can't translate
+yet. Support for them is in progress. We don't have a date yet; watch
+#announcements on Discord.
+
+## Can I use mods?
+
+Yes, since Homeport 0.4.0. On a prepared game's page, open
+**Advanced** and press **Add a mod folder…**. Pick the mod's folder as you
+downloaded and unpacked it for an emulator: one with a `romfs` folder in
+it, or Atmosphère's `atmosphere/contents/<title id>/romfs`. Each mod has a
+tick box to turn it on or off, and when two mods change the same file the
+lower one in the list wins. Mods are kept when you prepare the game again,
+and Homeport never changes the game's own files: it lays the mod's files
+over them when the game starts.
+
+Mods can also patch the game's code (60 fps patches and the like): `.ips`
+or `.pchtxt` files in the mod's `exefs` folder or in
+`atmosphere/exefs_patches`. These go in when the game is prepared, so
+after adding or turning one on, the page says **Code patches changed:
+Prepare again to apply them**. A patch made for another version of the
+game is named on the page and left out. There's no mod editor or mod
+browser.
+
+## Why is my game 30 fps? Can it run at 60?
+
+Homeport runs each game at the speed it was made for. Running faster
+needs work for each game, so it isn't there yet. Some games have 60 fps
+patches made for emulators; you can add them as a mod (see above). We
+haven't tested them, and they can break a game.
+
+## Do I need a powerful PC?
+
+A Windows 10 or 11 PC with a Vulkan graphics card (any GeForce or Radeon
+from the last eight years or so), 16 GB of memory and about 20 GB of
+free disk for most games. Bigger games need more disk. Preparing is the
+heavy part; playing is lighter. See [compatibility.md](compatibility.md)
+for how each game runs.
+
+## Does it work on a Steam Deck?
+
+Yes. Most supported games have been played on a Deck. See
+[steam-deck.md](steam-deck.md) to set it up and
+[compatibility.md](compatibility.md) for how each game runs there.
+Preparing a big game on the Deck is slow; a linked PC can do that part.
+
+## Can I play online?
+
+Not on Nintendo's servers. Some games' online modes work between friends
+through a small server Homeport hosts (experimental): Animal Crossing
+visits and Smash's Quickplay and Battle Arenas so far. Some games' local
+wireless play also works between computers on one network. See the
+README's "Online with friends".
+
+## Will my Switch save work?
+
+Yes, for supported games. Export it from your Switch with JKSV or
+Checkpoint, or take it from Ryujinx or a yuzu-family emulator, and pick it
+in step 4 (**Your save**). Your current save is backed up first.
+
+## Does Homeport collect anything about me?
+
+No. There is no telemetry. Homeport goes online to check for its own
+updates, to install a compiler the first time if one is missing, for
+features you turn on yourself (save sync, online play), and for **Share
+shader caches with other players**, which is on by default from 0.4.0
+(untick it on the setup page, or **Menu > Shader sharing** in full screen,
+to turn it off; it stays off). That one sends only the game's build id and
+the list of shader pipelines your game built (no saves, no game files, no
+names) and gets other players' lists for the same game and version. The
+server sees your internet address while it answers, as any website does,
+and doesn't keep it. Without internet, games start and play as usual. A problem report only reaches us if you send it.
+
+## Something is broken. What do I do?
+
+See [troubleshooting.md](troubleshooting.md), then ask in #help on
+[Discord](https://discord.gg/J3yEhxJBUa) or
+[open an issue](https://github.com/maplerouteadmin-dev/homeport/issues/new/choose).

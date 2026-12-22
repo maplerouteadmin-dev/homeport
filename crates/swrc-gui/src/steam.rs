@@ -321,7 +321,8 @@ pub fn add(sc: &Shortcut, icon: Option<&[u8]>) -> Result<String, String> {
         if let Some(old) = &old {
             std::fs::write(dir.join("shortcuts.vdf.bak"), old).map_err(|e| format!("could not back up {}: {e}", path.display()))?;
         }
-        std::fs::write(&path, new).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        // Whole or not at all: it holds the player's other shortcuts too.
+        swrc_profiles::write_atomic(&path, &new).map_err(|e| format!("could not write {}: {e}", path.display()))?;
         if let Some(jpeg) = icon {
             let exe = quote(&sc.exe.display().to_string());
             write_artwork(jpeg, app_id(&exe, &sc.name), &dir.join("grid"))?;
@@ -347,7 +348,7 @@ pub fn retarget(old: &Path, new: &Path) -> Result<usize, String> {
         let (out, here) = retarget_vdf(&bytes, &old_s, &new_s)?;
         if here > 0 {
             std::fs::write(dir.join("shortcuts.vdf.bak"), &bytes).map_err(|e| format!("could not back up {}: {e}", path.display()))?;
-            std::fs::write(&path, out).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+            swrc_profiles::write_atomic(&path, &out).map_err(|e| format!("could not write {}: {e}", path.display()))?;
             changed += here;
         }
     }

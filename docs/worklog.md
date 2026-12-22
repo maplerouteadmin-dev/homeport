@@ -3367,6 +3367,95 @@ byte-swaps big-endian 16-bit samples, called from its stream code, while
 three threads wait in LockMutex for it. Like the stream catch-up found
 on 19 December, but not fixed here.
 
+## Kingdom Hearts HD 1.5+2.5 ReMIX: bring-up (20 December, branch khhd)
+
+The Nintendo Switch 2 edition (010090C022978000, no update; the Switch's
+own is a cloud version). A title of six programs, ...000 to ...005: 0 the
+launcher (MareLauncher, with the 358/2 Days and Re:coded theaters), 1
+Kingdom Hearts Final Mix, 2 Re:Chain of Memories, 3 Kingdom Hearts II Final
+Mix, 4 Birth by Sleep Final Mix, 5 the KH1 theater. The launcher starts a
+game with nn::oe::ExecuteProgram. SDK 20.5, key generation 21.
+
+It renders with **Vulkan**, not NVN: subsdk0 is the console's Vulkan driver
+(NvRm channels, its own shader compiler; 265 vk* exports); main imports 94
+Vulkan 1.0 functions and vkCreateViSurfaceNN. subsdk1 (movies) uses NVN.
+vkhle.rs replaces the driver's exports by name (`hle` in
+games/010090c022978000.recomp.toml) and passes the calls to the host's
+Vulkan: AArch64 and x64 struct layouts match, so structs are copied with
+their pointers translated (pNext chains: known plain structs kept, others
+dropped and logged). Host-visible memory is a guest arena at 0x10_0000_0000
+imported with VK_EXT_external_memory_host, so the game's mapped pointers are
+guest addresses; the swapchain is emulated (1920x1080) and each present is
+read back and shown through nvn::show_foreign_frame.
+
+What it took:
+- Extract: `--program <n>` (SWRC_PROGRAM) picks the program; the RomFS's
+  last IVFC hash level is bigger than its data needs (only the needed bytes
+  are checked now). The RomFS is compressed (expanded on extract).
+- fs: OpenDataStorageWithProgramIndex (205; Kingdom Hearts reads
+  SettingMenu.pkg from the launcher's RomFS), GetFileSystemAttribute (16);
+  every program uses the title's save folder.
+- Vulkan pass-through: u32 counts on the stack have garbage upper halves
+  (a 1.2 TB allocation in vkCmdPipelineBarrier); the game sees the mappable
+  memory types first (KH1 takes the first type a buffer allows when it asks
+  for no property and maps it).
+- am: ExecuteProgram, the user channel (121/122, PopLaunchParameter kind 1),
+  GetPreviousProgramIndex. `swrc run` starts the next program from
+  programs/<n>/ beside program 0's folder with the same arguments when the
+  program asks; Homeport's Prepare converts every program of a title in
+  games::PROGRAMS.
+- quirks (this title only): idle Handheld samples and one npad style (the
+  launcher's cursors ignored the d-pad and stick: it read its own stack as
+  the Handheld npad), no nifm applet (offline its network prompts made
+  applets with junk ids), a 1 ms Windows timer (KH1 paces frames with the
+  SDK's periodic timer: 16.7 ms deadlines became 31 ms, 30 fps).
+
+Now: the launcher (offline it asks whether to play without converting
+Cloud Version save data: Yes), the collection menu, KH1 started from it:
+title, a new game's settings, the opening movie (sound), the Dive to the
+Heart and walking on the Station of Awakening at 60 fps (cutscenes 30, as
+made).
+
+Open (since fixed or not seen again, see below): on KH1's title A (and
+PLUS) were ignored until another button (B) had been pressed; some A
+presses in menus were dropped. The child program's log replaced run.log. Programs 2-5 are not extracted on
+the PC yet (disk), so Re:CoM, KH2, BBS and the theaters are untested, as is
+going back to the launcher and the Steam Deck.
+
+### Later the same day: the other programs
+
+- Extracted and recompiled program 2 (Re:Chain of Memories), 3 (Kingdom
+  Hearts II Final Mix), 4 (Birth by Sleep Final Mix) and 5 (the KH1
+  theater) with the same settings file; each builds (~350 MB game.dll,
+  14-20 min with 4-6 jobs). The launcher finds them in programs/<n>/.
+- Re:Chain of Memories, started from the launcher: title (60 fps), new
+  game, the opening event with credits, Castle Oblivion, the world card,
+  Traverse Town (30 fps there, events 30).
+- Kingdom Hearts II Final Mix: title, new game, the opening movie, the
+  prologue's events, Roxas in Twilight Town's first field at 60 fps.
+- Going back: BACK on a game's title returns to the launcher (its cursor
+  where it was) and a game starts again from there. Before, each program
+  started the next as its own child and waited: three switches left three
+  processes of ~4.6 GB each. Now a later program hands its ExecuteProgram
+  request back to the first process (SWRC_NEXT_REQUEST) and ends, and the
+  first starts the next: never more than two. The later programs write
+  into the first one's log (they inherit its output, no --log of their
+  own), so last_run.log holds the launcher's lines, then the game's, then
+  the launcher's again.
+- Kingdom Hearts II: Roxas did not walk at first; the tutorial messages
+  at the top lock the controls until they are gone (as made), then the
+  stick, jump (B) and camera (right stick) work. No quirk needed.
+- Birth by Sleep Final Mix: "No system data found" (a first start), the
+  logos, the opening movie, title, new game (mode, rumble), the opening
+  events (Terra/Aqua, Destiny Islands, Ventus's Dive to the Heart) in 3D.
+- The KH1 theater (program 5): KH1's title, THEATER, Play all: the
+  chapters play (60 fps); the launcher's own 358/2 Days theater plays too.
+- Saving: the launcher's GAME SETTINGS (colour filter changed) wrote
+  config1525.dat into the title's save folder; Birth by Sleep made its
+  save file (KHBbSFM.png, a PNG holding the data) at its first start. A
+  real in-game save (a save point) is not tested yet.
+- KH1's title A: not reproduced now with the scripted presses (A at once
+  on NEW GAME, then the difficulty, camera and rumble, all with A only).
 ## Mario Kart 8 Deluxe: Linux menu movies (20 December)
 
 The title-paced movie path could signal output before its decode job had
@@ -3402,6 +3491,81 @@ and 1.0.21 stays allowed. Recompiled 68202 functions (1.0.21: 68203).
 Played on the PC from a 1.0.21 save: the title, the main menu, Solo Play,
 Lemon (Easy) to its clear, and a DLC song (Dempagumi.inc pack) to its
 result screen, at 60 fps (dips only while loading) with sound throughout.
+
+## Shared shader caches in Homeport (21 December, branch warm)
+
+The shared warm-up lists (20 December) now have a server built in and a
+plainer setting. Still off by default.
+
+- Setting: on the setup page under the library's "Keep Homeport's settings
+  in its own folder", "Share shader caches with other players", with one
+  line: only the list of shaders each game built, for that game and
+  version; no saves, no game files, nothing about you or your computer.
+  The server field is gone from the window.
+- Server: `warmshare::DEFAULT_SERVER` (Homeport's), unless the setting file
+  names another (`swrc-gui --warmshare on URL`; `--warmshare on` alone goes
+  back to Homeport's) or `SWRC_WARMSHARE_URL` is set (for testing; it wins
+  over both). When it isn't Homeport's, the window says which.
+- Downloads: unchanged, the game fetches at start on its warm-up thread
+  and checks every key against the GPU. A downloaded list is now refused
+  over 64 MB and cut at 100 000 keys (the server's own cap).
+- Uploads: at most one per game every 30 minutes (`UPLOAD_EVERY`,
+  pipelines.sent-at in the shader cache, written on every try so an
+  unreachable server isn't asked after each session); in the background
+  as before, a failure one log line. The command line's `upload` isn't
+  held back.
+- Server protocol: unchanged.
+
+Tests: robustness of downloaded lists (empty, HTML error pages, gzip bytes,
+not UTF-8, deep nesting, every cut of a good answer, wrong format, junk
+keys dropped one by one, the key cap) in swrc-profiles; server choice and
+the upload interval in swrc-gui; and an end-to-end test in swrc-gui
+against a swrc-warmshare started in the test on 127.0.0.1 (temp data
+folder, 2 uploaders): two players send, one uploader isn't served, the
+second makes the keys both sent (and only those) appear, a player that got
+keys from the server sends nothing back, refused and unreachable sends are
+errors that leave the keys for next time.
+
+## Kingdom Hearts HD 1.5+2.5: saves, the theater opening, KH1 on its own (21-22 December, branch khhd)
+
+- KH1 in-game save: new game, the Dive to the Heart, Destiny Islands
+  (Selphie, Wakka, Tidus), the Aurora station's save point, saved in
+  slot 01. After a full restart the Load menu showed it and loading put
+  Sora back on the save point.
+- How KH1 writes its save: the save menu only keeps it in memory. A
+  background thread writes KHFM.png when ten minutes (602 s) have passed
+  since the last write and something changed, and on an exit request:
+  the game holds LockExit, writes, then UnlockExit. Closing the window
+  (or --exit-after-frames) right after saving keeps the save
+  (SWRC_SAVELOG=1 shows "exit held back", the write, "exit allowed").
+  No runtime change was needed.
+- Birth by Sleep: new game to Ventus playable in the Land of Departure.
+- The KH1 theater's opening (Simple and Clean) froze on one picture for
+  about two minutes while its music played on. Movie pictures were timed
+  by the wall clock, which ran ahead of the decoder; the game waits for
+  each picture's own time, so it took few and held one. A quirk now hands
+  KH's movie pictures in order with their own times (set_title_paced, as
+  Mario Kart 8 Deluxe): the opening plays through at 60 fps into the
+  chapters, and BbS's opening movie still plays to its title.
+- Not tested yet: in-game saves in KH2 (first save point is on Day 2)
+  and Re:Chain of Memories; the Steam Deck.
+- KH1 started directly (program 1 without the launcher, as on a Steam
+  Deck without the launcher's 16 GB RomFS) crashed before its first frame
+  (strchrnul from 0x801f24c: a file system device table walked past its
+  end). KH1 opens program 0's RomFS (SettingMenu, Mare); with no
+  SWRC_PROGRAMS_BASE the runtime took programs/1 as program 0's folder
+  and handed KH1 its own RomFS. fs::programs_base now finds program 0's
+  folder above programs/<N>/: KH1 started directly reaches its logos at
+  60 fps on the PC. A Deck still needs program 0's romfs.bin there.
+- Start-up checks with this build: ACNH ~30 fps, Shield ~30 fps (two dips
+  while other jobs ran), Smash 60 fps; all exit 0, pictures right.
+- KH2 in-game save (22 December, rc040 build): new game, Roxas's first
+  day (the shops, the Struggle with Seifer, the woods, the Dusk at the old
+  mansion), day 2 at the Usual Spot, saved in slot 01. KHIIFM.png was
+  written about seven minutes later (the same ten-minute rule as KH1).
+  After a full restart (menu, KH2, Load) slot 01 was listed and loading
+  put Roxas on the Usual Spot's save point. Re:CoM to Traverse Town again
+  on the same build. Not tested: saving in Re:CoM and BbS.
 
 ## Homeport 0.3.8 (21 December 2026, hotfix from 0.3.7)
 

@@ -1453,7 +1453,19 @@ fn draw(
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         let dir = std::path::PathBuf::from(format!("targets_after/{n}"));
-        let k = g.dump_targets(&mut c.k.mem, &dir);
+        let k = g.dump_targets(&mut c.k.mem, &dir) + g.dump_depth(&dir);
+        // Its uniform buffers too (ubo_s<stage>_<slot>.bin, at most 64 KB each).
+        for (si, stage) in st.ubos.iter().enumerate() {
+            for (slot, &(addr, size)) in stage.iter().enumerate() {
+                if addr != 0 && size != 0 {
+                    let mut buf = vec![0u8; (size as usize).min(0x10000)];
+                    match c.k.mem.read(addr, &mut buf) {
+                        Ok(_) => { let _ = std::fs::write(dir.join(format!("ubo_s{si}_{slot}.bin")), &buf); }
+                        Err(e) => eprintln!("[dump-after] ubo s{si} slot {slot} at {addr:#x}: {e:?}"),
+                    }
+                }
+            }
+        }
         eprintln!("[dump-after] {n}: {} {k} targets ({r:?}) rts {:x?}", hit.key, { let (c, d) = g.targets(); (c.to_vec(), d) });
     }
     if let Err(e) = r {
@@ -2085,6 +2097,7 @@ fn draw_on(
                 let (addr, size) = st.ubos[ns].get(bank as usize - 3).copied().unwrap_or((0, 0));
                 if addr != 0 { Res::Guest { addr, size } } else { Res::Null }
             }
+            Kind::Uniform(0) => Res::Bytes(graphics_c0(base_instance)),
             Kind::Uniform(_) => Res::Null,
             Kind::Storage { slot, cb } => {
                 let (addr, size) = stage_buffer(st, ns, cb, slot);
@@ -2627,6 +2640,33 @@ fn compute_c0(st: &DrawState, groups: [u32; 3]) -> Vec<u8> {
         }
     }
     c0
+}
+
+/// Where NVN's driver keeps the draw's base instance in c0 for the
+/// graphics stages. Shaders pick per-instance data with (instance ID, which
+/// excludes the base) + this word. Legends: Z-A (793 of its vertex shaders
+/// read it): left 0, its occlusion boxes all drew box 0, every query came
+/// back hidden, and its characters' legs bent back once they walked.
+const STAGE_BASE_INSTANCE: usize = 0x644;
+
+/// c0 for a graphics stage: zeros but for the base instance.
+fn graphics_c0(base_instance: u32) -> std::sync::Arc<[u8]> {
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(u32, std::sync::Arc<[u8]>)>> = const { std::cell::RefCell::new(None) };
+    }
+    LAST.with(|l| {
+        let mut l = l.borrow_mut();
+        if let Some((b, a)) = &*l
+            && *b == base_instance
+        {
+            return a.clone();
+        }
+        let mut c0 = vec![0u8; 0x800];
+        c0[STAGE_BASE_INSTANCE..STAGE_BASE_INSTANCE + 4].copy_from_slice(&base_instance.to_le_bytes());
+        let a: std::sync::Arc<[u8]> = c0.into();
+        *l = Some((base_instance, a.clone()));
+        a
+    })
 }
 
 /// NVN's driver constants (c0) for the graphics stages: {address, size}

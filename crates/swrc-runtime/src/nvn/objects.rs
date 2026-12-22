@@ -708,8 +708,11 @@ pub fn handler(name: &str) -> Option<Handler> {
                 (false, true) => 1,
                 (false, false) => 0,
             };
+            // The reduction filter (0 average, 1 min, 2 max; bits 20-21).
+            // Legends: Z-A builds its depth pyramid with a min sampler.
+            let reduction = sampler_mode(c, src, smp::REDUCTION).min(2);
             let min = c.r32(at) & 0xFF;
-            c.w32(at, min | aniso << 8 | border << 16);
+            c.w32(at, min | aniso << 8 | border << 16 | reduction << 20);
             // SWRC_SAMPLERLOG=1: each sampler id the first time it is registered,
             // with the running count (cheap: a title that runs its pool full).
             if crate::env_flag!("SWRC_SAMPLERLOG") {

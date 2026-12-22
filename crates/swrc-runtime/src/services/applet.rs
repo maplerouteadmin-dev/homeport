@@ -289,6 +289,15 @@ impl Service for Simple {
                 p[8..24].copy_from_slice(&super::sdk::current_user());
                 Reply::ok().move_service(Box::new(Storage::new(p)))
             }
+            // Kind 1, the user channel: what the program before handed over
+            // (ExecuteProgram; SWRC_USER_CHANNEL names the file), once.
+            ("IApplicationFunctions", 1) if req.arg_u32(0) == 1 => {
+                static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                match std::env::var_os("SWRC_USER_CHANNEL").and_then(|p| std::fs::read(p).ok()) {
+                    Some(d) if !TAKEN.swap(true, std::sync::atomic::Ordering::SeqCst) => Reply::ok().move_service(Box::new(Storage::new(d))),
+                    _ => Reply::err(am_err(2)),
+                }
+            }
             ("IApplicationFunctions", 1) => Reply::err(am_err(2)),
             // IApplicationFunctions::EnsureSaveData(uid) -> required size (0: exists)
             ("IApplicationFunctions", 20) => Reply::ok().u64(0),
@@ -315,7 +324,43 @@ impl Service for Simple {
                 r.copy.push(Object::Event(Arc::new(Event::sticky())));
                 r
             }
-            ("IApplicationFunctions", 22 | 30 | 31 | 32 | 66 | 67 | 68 | 90 | 100 | 120 | 122) => Reply::ok(),
+            ("IApplicationFunctions", 22 | 30 | 31 | 32 | 66 | 67 | 68 | 90 | 100 | 101) => Reply::ok(),
+            // ClearUserChannel / UnpopToUserChannel(IStorage): what a program
+            // hands the next one (pushed objects aren't resolved here: the
+            // storage made last).
+            ("IApplicationFunctions", 121) => {
+                USER_CHANNEL.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                Reply::ok()
+            }
+            ("IApplicationFunctions", 122) => {
+                let last = RECENT_STORAGES.lock().unwrap_or_else(|e| e.into_inner()).back().cloned();
+                if let Some(d) = last {
+                    let d = d.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    USER_CHANNEL.lock().unwrap_or_else(|e| e.into_inner()).push(d);
+                }
+                Reply::ok()
+            }
+            // ExecuteProgram(kind, value): kind 0 starts the program of this
+            // multi-program title with index `value` in place of this one
+            // (`swrc run` starts it when this one has stopped).
+            ("IApplicationFunctions", 120) => {
+                let (kind, value) = (req.arg_u32(0), req.arg_u64(8));
+                if kind != 0 {
+                    ctx.log.push(format!("[swrc] applet: ExecuteProgram kind {kind} ({value:#x}) is not supported"));
+                    return Reply::ok();
+                }
+                let channel = USER_CHANNEL.lock().unwrap_or_else(|e| e.into_inner()).first().cloned().unwrap_or_default();
+                ctx.log.push(format!("[swrc] applet: ExecuteProgram {value} ({} bytes handed over)", channel.len()));
+                *NEXT_PROGRAM.lock().unwrap_or_else(|e| e.into_inner()) = Some((value as u32, channel));
+                ctx.fatal = Some(format!("ExecuteProgram {value}"));
+                Reply::ok()
+            }
+            // GetPreviousProgramIndex: the program of a multi-program title
+            // that ran before this one (ExecuteProgram), or -1 at start.
+            ("IApplicationFunctions", 123) => {
+                let prev = std::env::var("SWRC_PREVIOUS_PROGRAM").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(-1);
+                Reply::ok().u32(prev as u32)
+            }
             // IAudioController: volumes
             ("IAudioController", 1 | 3) => Reply::ok().with_data(&1.0f32.to_le_bytes()),
             ("IAudioController", _) => Reply::ok(),
@@ -401,6 +446,17 @@ pub fn keyboard_text() -> String {
 /// settings from the one the game pushes in (pushed objects aren't resolved
 /// here).
 static RECENT_STORAGES: Mutex<VecDeque<Arc<Mutex<Vec<u8>>>>> = Mutex::new(VecDeque::new());
+
+/// The user channel: storages handed to the next program (ExecuteProgram).
+static USER_CHANNEL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// The program asked for with ExecuteProgram (index) and what it is handed.
+static NEXT_PROGRAM: Mutex<Option<(u32, Vec<u8>)>> = Mutex::new(None);
+
+/// The program of a multi-program title to start now that this one has
+/// stopped (ExecuteProgram), with the user channel's data.
+pub fn next_program() -> Option<(u32, Vec<u8>)> {
+    NEXT_PROGRAM.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// The newest transfer-memory storage's contents when created: the
 /// keyboard's work buffer, which holds the text to start from.

@@ -165,6 +165,9 @@ pub struct HostConfig {
     pub save_root: std::path::PathBuf,
     /// The program's RomFS image, served by OpenDataStorageByCurrentProcess.
     pub romfs: Option<std::path::PathBuf>,
+    /// Mod folders laid over the RomFS (each laid out like it; later ones
+    /// win). Empty: the image as it is.
+    pub mods: Vec<std::path::PathBuf>,
     /// Folder with the system shared fonts (.bfttf) dumped from a console.
     pub shared_fonts: Option<std::path::PathBuf>,
 }
@@ -176,6 +179,7 @@ impl Default for HostConfig {
             sd_overlays: Vec::new(),
             save_root: std::path::PathBuf::from("save"),
             romfs: None,
+            mods: Vec::new(),
             shared_fonts: None,
         }
     }
@@ -315,6 +319,7 @@ impl Registry {
         let (save_root, romfs) = (cfg.save_root.clone(), cfg.romfs.clone());
         let _ = SAVE_ROOT.set(save_root.clone());
         let system_data = cfg.shared_fonts.as_ref().map(|f| f.join("sysdata"));
+        let mods = fs::Mods::new(cfg.mods.clone());
         r.register("fsp-srv", move || {
             Box::new(fs::FspSrv::new(
                 root.clone(),
@@ -322,6 +327,7 @@ impl Registry {
                 save_root.clone(),
                 romfs.clone(),
                 system_data.clone(),
+                mods.clone(),
             ))
         });
         let sys = r.system.clone();

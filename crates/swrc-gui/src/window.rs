@@ -19,6 +19,8 @@ pub enum Page {
 }
 
 const WHITE: Color32 = Color32::WHITE;
+/// Points high the window needs for the game list to show beside the dock.
+const SHORTEST: f32 = 700.0;
 
 /// Menu entries as egui draws them; the one clicked.
 /// Hide from the list, or show again (a hidden game in the Hidden view).
@@ -90,6 +92,21 @@ impl SwrcApp {
 
     /// One frame of the window.
     pub fn window_frame(&mut self, context: &egui::Context) {
+        // A short screen at a large scale (a Steam Deck's 800 pixels at
+        // 1.5x and more is 530 points) leaves the game list no room under
+        // the dock: smaller there, to about 700 points high.
+        // Set when the window's height changes (Ctrl+plus and minus still
+        // zoom between).
+        let px = (context.content_rect().height() * context.pixels_per_point()).round();
+        let id = egui::Id::new("window height zoomed for");
+        if context.data(|d| d.get_temp::<f32>(id)) != Some(px) {
+            context.data_mut(|d| d.insert_temp(id, px));
+            let zoom = (px / SHORTEST / context.native_pixels_per_point().unwrap_or(1.0)).clamp(0.6, 1.0);
+            if (context.zoom_factor() - zoom).abs() > 0.01 {
+                context.set_zoom_factor(zoom);
+                context.request_repaint();
+            }
+        }
         self.refresh_blocks(context);
         egui::TopBottomPanel::bottom("footer")
             .show_separator_line(false)
@@ -439,7 +456,7 @@ impl SwrcApp {
                     ui.set_width(ui.available_width());
                     ui.label(strong("What to do next", 19.0).color(brand::SAND));
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(text).size(15.0).color(brand::TEXT));
+                    ui.label(egui::RichText::new(crate::pick::words(&text)).size(15.0).color(brand::TEXT));
                     ui.add_space(6.0);
                     if ui.add(Self::big("Got it", brand::SAND)).clicked() {
                         self.guide = None;

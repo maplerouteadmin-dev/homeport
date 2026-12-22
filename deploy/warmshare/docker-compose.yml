@@ -5,8 +5,21 @@ services:
       dockerfile: deploy/warmshare/Dockerfile
     image: swrc-warmshare:local
     restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: 1
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    # This computer only; a proxy on the same Docker network reaches it as
+    # warmshare:8787 without any published port.
     ports:
-      - "8787:8787"
+      - "127.0.0.1:8787:8787"
     volumes:
       - ./data:/data
     # Behind an HTTPS proxy in another container: believe its X-Forwarded-For

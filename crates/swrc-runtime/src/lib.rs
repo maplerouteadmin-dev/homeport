@@ -52,6 +52,7 @@ pub mod stats;
 pub mod svc;
 pub mod swkbd;
 pub mod threads;
+pub mod vkhle;
 pub mod vk;
 pub mod vsync;
 pub mod warmshare;
@@ -59,3 +60,25 @@ pub mod warmshare;
 pub use host::{Error, Outcome, Runtime};
 pub use loader::LaunchOptions;
 pub use services::HostConfig;
+
+/// For a test that needs the process to itself: runs it again in a process
+/// of its own and checks it passed there (true: done, return). A process has
+/// one guest memory (its map is published process-wide, for the GPU worker
+/// and others) and one GPU device, so a test mapping memory at the same time
+/// could hide this one's pages (seen as zeros read back, most of all under
+/// load). `path` is the test's full name, without the crate.
+#[cfg(test)]
+pub(crate) fn ran_alone(path: &str) -> bool {
+    const CHILD: &str = "SWRC_TEST_ALONE";
+    if std::env::var_os(CHILD).is_some() {
+        return false;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([path, "--exact", "--test-threads=1", "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && text.contains("1 passed"), "{path} in its own process:\n{text}");
+    true
+}

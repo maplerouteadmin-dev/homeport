@@ -545,6 +545,7 @@ fn run_homebrew_with(name: &str, args: &[&str], sdmc: Option<&std::path::Path>, 
         sd_overlays: vec![(format!("/switch/{name}.nro"), root.join(format!("{name}.nro")))],
         save_root: dir.join("save"),
         romfs: Some(root.join(format!("{name}.romfs"))).filter(|p| p.is_file()),
+        mods: Vec::new(),
         shared_fonts: Some(root.join("shared_font")).filter(|p| p.is_dir()),
     });
     let system = rt.kernel().registry.system.clone();

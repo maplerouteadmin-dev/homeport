@@ -44,3 +44,69 @@ Docker network. Caddy passes `X-Forwarded-For`; start warmshare with
 that header from Caddy (give Caddy a fixed address on the network). Without
 it, every player looks like the proxy and shares one rate limit. Never pass
 `--behind-proxy` when players can reach port 8787 directly.
+
+## Recommended `docker run` (hardened, public behind Tailscale Funnel)
+
+The service is reached from the internet through a Tailscale sidecar that
+shares this container's network (`--network container:homeport-warmshare`)
+and proxies to `http://127.0.0.1:8787`. So the service only needs to listen
+on loopback inside the container, and no port has to be published at all:
+
+```sh
+docker run -d --name homeport-warmshare \
+  --restart unless-stopped \
+  --init \
+  --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  --memory 1g --memory-swap 1g \
+  --cpus 1 \
+  --pids-limit 128 \
+  --log-opt max-size=10m --log-opt max-file=3 \
+  -v /mnt/user/appdata/homeport-warmshare:/data \
+  swrc-warmshare:local \
+  --listen 127.0.0.1:8787 --data /data --min-uploaders 2 \
+  --behind-proxy --max-storage-mb 256
+```
+
+What each part is for:
+
+- No `-p`: nothing is open on the home network; the only way in is the
+  sidecar (which sits in the same network namespace, so `--behind-proxy`
+  believes its `X-Forwarded-For` because it comes from 127.0.0.1).
+- `--init`: a small init as PID 1, so `docker stop` ends the service at once
+  instead of after the 10 s kill timeout (changes are written every 10 s;
+  at most the last few seconds of uploads are lost on a stop).
+- `--read-only`, `--cap-drop ALL`, `no-new-privileges`: the image already
+  runs as the unprivileged `warmshare` user; the only writable place is
+  `/data`.
+- `--memory 1g` (no swap), `--cpus 1`, `--pids-limit 128`: bounds. The
+  service keeps at most `--max-storage-mb` of keys (about that much on disk,
+  about 1.5 times it in memory), reads at most 4 uploads at once (some tens
+  of MB each), and runs at most 64 connections (one thread each).
+- `--log-opt`: the log is one line per upload and never names an address,
+  but Docker's log file must not grow without end either.
+- `--max-storage-mb 256`: all game builds together. A game makes at most
+  about 13 000 keys of under 600 bytes (some 8 MB), so this is room for
+  every supported game many times over. When full, new keys are not kept
+  (logged once); keys already waiting can still be confirmed.
+
+`/mnt/user/appdata/homeport-warmshare` must be writable by the image's
+`warmshare` user (it is, if the container has written there before).
+
+The sidecar names the warmshare container by its id
+(`--network container:<id>`): after recreating `homeport-warmshare`, recreate
+the sidecar too (`homeport-warm-ts`, same settings), or it keeps the old,
+gone network.
+
+Built-in limits besides the above (see `Limits` in
+`crates/swrc-server/src/warmshare.rs`): requests over 16 MB are refused;
+the request head must arrive within 10 s and the whole request within 60 s;
+per address (IPv6: per /64) 6 uploads and 60 downloads per 10 minutes, per
+uploader id 3 uploads per 10 minutes, at most 2 uploads being read at once;
+per game build 100 000 confirmed and 100 000 waiting keys, of which one
+network may have at most 20 000 waiting; at most 256 game builds. A key is
+served only after `--min-uploaders` uploaders from as many different
+networks (IPv4 /24, IPv6 /48) sent it, so one person inventing uploader ids
+can't confirm keys alone. Raise `--min-uploaders` to 3 once there are enough
+players.

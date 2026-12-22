@@ -109,7 +109,27 @@ mode), and Screen shape keeps the picture 16:9 on the Deck's 16:10 screen
 (or stretches it). Steam Input shows the Deck's
 controls to the game as an Xbox controller.
 
+## 4. Use Homeport in Game Mode
+
+Since Homeport 0.4.0, Homeport itself works with just the
+Deck's controls. To have it in Game Mode: in Desktop Mode open Steam,
+choose **Games > Add a Non-Steam Game to My Library**, **Browse…** to
+`swrc-gui` in your Homeport folder and add it. In Game Mode, start it from
+your library like a game.
+
+The D-pad or stick moves, A selects, B goes back or closes a message. On a
+text box, press A to bring up Steam's keyboard. **Browse…** and **Add…**
+open Homeport's own file list, since Steam's Game Mode can't show the
+usual one: it lists your home folders, SD card and USB drives; A opens a
+folder and **Use this folder** picks it. You can tick several updates and
+DLC at once. Buttons that would open a web page (Report a problem,
+Discord) show the address instead, to type on your phone. A new Homeport
+version shows on the home screen.
+
 ## Troubleshooting
+
+More in [troubleshooting.md](troubleshooting.md); how each game runs on a
+Deck is in [compatibility.md](compatibility.md).
 
 - A compiler or `string.h` error: press **Prepare game** again after checking
   the Deck is online; Homeport sets up its compiler box by itself. If that

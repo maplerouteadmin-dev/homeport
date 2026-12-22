@@ -1,6 +1,6 @@
 [package]
 name = "swrc-gui"
-version = "0.3.9"
+version = "0.4.0"
 edition = "2024"
 
 [dependencies]
@@ -39,3 +39,5 @@ libc = "0.2"
 # Pictures of the screens without a window (pictures.rs).
 [dev-dependencies]
 pollster = "0.4"
+# A local shared-list server for the warmshare end-to-end test.
+swrc-server = { path = "../swrc-server" }

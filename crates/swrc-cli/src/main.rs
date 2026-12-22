@@ -124,6 +124,10 @@ struct Run {
     /// romfs.bin beside the module, if present)
     #[arg(long, value_name = "ROMFS.BIN")]
     romfs: Option<PathBuf>,
+    /// A mod folder laid out like the RomFS (a mod's `romfs` folder): its
+    /// files replace the game's or are added. Repeatable; later ones win
+    #[arg(long = "mod", value_name = "FOLDER")]
+    mods: Vec<PathBuf>,
     /// Folder for save data (default: `save` beside the module)
     #[arg(long)]
     saves: Option<PathBuf>,
@@ -212,6 +216,10 @@ struct Recomp {
     /// recompiled with it (default: the `nro` folder beside an ExeFS input)
     #[arg(long)]
     nros: Option<PathBuf>,
+    /// Directory of IPS/pchtxt code patches (repeatable). Files may be in the
+    /// directory itself or its `exefs` child, as in emulator mod layouts.
+    #[arg(long, value_name = "DIR")]
+    patches: Vec<PathBuf>,
 }
 #[derive(Args)]
 struct Common {
@@ -232,6 +240,10 @@ struct Common {
     /// one file may hold several)
     #[arg(long, value_name = "DLC.NSP")]
     dlc: Vec<PathBuf>,
+    /// For a title of several programs (a launcher and the games it starts):
+    /// the program to take, by index (default 0; SWRC_PROGRAM=<index> too)
+    #[arg(long, value_name = "INDEX")]
+    program: Option<u64>,
 }
 #[derive(Args)]
 struct Extract {
@@ -420,6 +432,23 @@ fn load_base(common: &Common, keys: &KeySet) -> Result<Loaded> {
     let (mut file, ncas, contents) = open_archive(&common.nsp, keys)?;
     // A game card image may carry the game's update beside the base game.
     let (update_ncas, ncas): (NcaList, NcaList) = ncas.into_iter().partition(|(_, n)| is_update_nca(n));
+    // A multi-program title (Kingdom Hearts HD 1.5+2.5 ReMIX: a launcher and
+    // the collection's games as programs ...000 to ...005) is one program at
+    // a time: the lowest index unless --program (or SWRC_PROGRAM) picks another.
+    // Single-program games are unchanged.
+    let programs: Vec<u64> = ncas.iter().filter(|(_, n)| n.content_type == ContentType::Program).map(|(_, n)| n.program_id).collect();
+    let ncas = if programs.len() > 1 {
+        let base = programs.iter().min().copied().unwrap_or(0);
+        let want = common.program.or_else(|| std::env::var("SWRC_PROGRAM").ok().and_then(|v| v.trim().parse::<u64>().ok())).unwrap_or(0);
+        let id = base + want;
+        if !programs.contains(&id) {
+            bail!("{} has no program {want} ({} programs)", common.nsp.display(), programs.len());
+        }
+        println!("Program {id:016x} ({} programs in this title).", programs.len());
+        ncas.into_iter().filter(|(_, n)| n.program_id == id).collect()
+    } else {
+        ncas
+    };
     let Some(program) = ncas.iter().find(|(_, n)| n.content_type == ContentType::Program) else {
         if update_ncas.iter().any(|(_, n)| n.content_type == ContentType::Program) {
             bail!(
@@ -788,7 +817,15 @@ fn main_build_id(loaded: &mut Loaded) -> Result<String> {
 fn check_supported(loaded: &mut Loaded) -> Result<()> {
     use swrc_profiles::support;
     let title = u64::from_str_radix(&loaded.meta.title_id, 16).context("reading the title id")?;
-    let build = main_build_id(loaded).ok();
+    let mut build = main_build_id(loaded).ok();
+    // A later program of a multi-program title (Kingdom Hearts HD 1.5+2.5
+    // ReMIX's games): the title is checked, its build where program 0 is.
+    let title = if title & 0xF != 0 && support::tested(title).is_none() && support::tested(title & !0xF).is_some() {
+        build = None;
+        title & !0xF
+    } else {
+        title
+    };
     let verdict = support::check(title, loaded.meta.version, build.as_deref(), loaded.update_hint.as_deref());
     match verdict {
         Ok(()) => Ok(()),
@@ -1288,8 +1325,37 @@ fn run() -> Result<()> {
 /// Automatic save copies kept per save folder (`backup_save`).
 const AUTO_BACKUPS: usize = 5;
 
+/// Whether folders `a` and `b` hold the same files with the same bytes.
+fn same_tree(a: &Path, b: &Path) -> bool {
+    fn list(base: &Path, dir: &Path, out: &mut Vec<(PathBuf, bool)>) -> std::io::Result<()> {
+        for e in fs::read_dir(dir)? {
+            let e = e?;
+            let is_dir = e.file_type()?.is_dir();
+            out.push((e.path().strip_prefix(base).map_err(std::io::Error::other)?.to_path_buf(), is_dir));
+            if is_dir {
+                list(base, &e.path(), out)?;
+            }
+        }
+        Ok(())
+    }
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    if list(a, a, &mut x).is_err() || list(b, b, &mut y).is_err() {
+        return false;
+    }
+    x.sort();
+    y.sort();
+    x == y
+        && x.iter().filter(|(_, d)| !*d).all(|(rel, _)| {
+            let (p, q) = (a.join(rel), b.join(rel));
+            fs::metadata(&p).ok().map(|m| m.len()) == fs::metadata(&q).ok().map(|m| m.len()) && fs::read(&p).ok().is_some_and(|d| fs::read(&q).ok() == Some(d))
+        })
+}
+
 /// Copies save folder `root` (if it holds anything) to
 /// `backups/auto_<folder>_<unix time>`, keeping the newest AUTO_BACKUPS.
+/// Not when the newest copy already has the same files: a save the game
+/// can't load any more (it crashes at the title, say), started again and
+/// again, would otherwise push every good copy out.
 fn backup_save(root: &Path, backups: &Path) {
     fn copy(from: &Path, to: &Path) -> std::io::Result<u64> {
         let mut n = 0;
@@ -1320,22 +1386,51 @@ fn backup_save(root: &Path, backups: &Path) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let to = backups.join(format!("{prefix}{stamp}"));
+    let autos = || {
+        let mut a: Vec<_> = fs::read_dir(backups)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|e| e.path())
+            .collect();
+        a.sort();
+        a
+    };
+    if let Some(newest) = autos().last()
+        && same_tree(root, newest)
+    {
+        eprintln!("swrc: the save is as in its last copy ({}): no new copy", newest.display());
+        return;
+    }
+    // A folder of its own (two copies in one second get `-1`, `-2`, ...):
+    // a failed copy then never removes an earlier, whole one.
+    let made = fs::create_dir_all(backups).and_then(|_| {
+        (0..1000)
+            .map(|n| backups.join(if n == 0 { format!("{prefix}{stamp}") } else { format!("{prefix}{stamp}-{n}") }))
+            .find_map(|to| match fs::create_dir(&to) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                r => Some(r.map(|_| to)),
+            })
+            .unwrap_or_else(|| Err(std::io::Error::other("too many copies this second")))
+    });
+    let to = match made {
+        Ok(to) => to,
+        Err(e) => {
+            eprintln!("swrc: could not back up the save in {}: {e}", backups.display());
+            return;
+        }
+    };
     match copy(root, &to) {
         Ok(n) => eprintln!("swrc: save backed up ({n} files) to {}", to.display()),
         Err(e) => {
             eprintln!("swrc: could not back up the save to {}: {e}", to.display());
+            // Half a copy would count as one of the copies kept.
+            let _ = fs::remove_dir_all(&to);
             return;
         }
     }
-    let mut autos: Vec<_> = fs::read_dir(backups)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
-        .map(|e| e.path())
-        .collect();
-    autos.sort();
+    let mut autos = autos();
     while autos.len() > AUTO_BACKUPS {
         let old = autos.remove(0);
         let _ = fs::remove_dir_all(&old);
@@ -1697,7 +1792,10 @@ fn choose_save(game: &Path, title: &str, who: &swrc_profiles::Uid, multi: bool, 
                 let old = slots.iter().find(|s| text(s, "id") == id).map(|s| text(s, "name")).unwrap_or_default();
                 if let Some(name) = ask_name(&format!("Rename {old}"), &old, 32) {
                     let name = swrc_profiles::clean_name(&name);
-                    let mut v = v;
+                    // Changed as the list is now (Homeport's sync helper may
+                    // have written it while the name was typed).
+                    let _lock = swrc_profiles::FileLock::acquire(&path, swrc_profiles::LOCK_WAIT);
+                    let mut v = load();
                     if !name.is_empty()
                         && let Some(s) = v
                             .get_mut("slots")
@@ -1705,11 +1803,14 @@ fn choose_save(game: &Path, title: &str, who: &swrc_profiles::Uid, multi: bool, 
                             .and_then(|a| a.iter_mut().find(|s| s.get("id").and_then(|x| x.as_str()) == Some(id.as_str())))
                     {
                         s["name"] = name.into();
-                        fs::write(&path, v.to_string())?;
+                        swrc_profiles::write_atomic(&path, v.to_string().as_bytes())?;
                     }
                 }
             }
-            Choice::Delete(id) => match remove_slot(game, &path, v, &id) {
+            Choice::Delete(id) => match {
+                let _lock = swrc_profiles::FileLock::acquire(&path, swrc_profiles::LOCK_WAIT);
+                remove_slot(game, &path, load(), &id)
+            } {
                 Ok(name) => note = format!("Deleted {name}. {who_name}: choose {what}"),
                 Err(e) => note = e,
             },
@@ -1738,6 +1839,25 @@ fn choose_save(game: &Path, title: &str, who: &swrc_profiles::Uid, multi: bool, 
             }
         }
     };
+    // Written over the list as it is now: a new save made here is added to
+    // it, nothing else of this (older) copy is kept.
+    let lock = swrc_profiles::FileLock::acquire(&path, swrc_profiles::LOCK_WAIT);
+    {
+        let mut fresh = load();
+        let have: Vec<String> = fresh.get("slots").and_then(|s| s.as_array()).into_iter().flatten().map(|s| text(s, "id")).collect();
+        let new: Vec<serde_json::Value> = v
+            .get("slots")
+            .and_then(|s| s.as_array())
+            .into_iter()
+            .flatten()
+            .filter(|s| !have.contains(&text(s, "id")))
+            .cloned()
+            .collect();
+        if let Some(list) = fresh.get_mut("slots").and_then(|s| s.as_array_mut()) {
+            list.extend(new);
+            v = fresh;
+        }
+    }
     v["current"] = chosen.clone().into();
     // The profile plays this save from now on.
     if let Some(s) = v
@@ -1747,7 +1867,8 @@ fn choose_save(game: &Path, title: &str, who: &swrc_profiles::Uid, multi: bool, 
     {
         swrc_profiles::add_player(s, who);
     }
-    fs::write(&path, v.to_string())?;
+    swrc_profiles::write_atomic(&path, v.to_string().as_bytes())?;
+    drop(lock);
     // In-game saves are recorded on this save (time and picture).
     swrc_runtime::saveinfo::set_slot(path.clone(), chosen.clone(), game.join("save_thumbs"));
     // A save with progress: on past the opening to it (A at the title), in
@@ -1812,7 +1933,7 @@ fn remove_slot(game: &Path, path: &Path, mut v: serde_json::Value, id: &str) -> 
     }
     v["slots"] = left.into();
     v["removed"] = removed.into();
-    fs::write(path, v.to_string()).map_err(|e| e.to_string())?;
+    swrc_profiles::write_atomic(path, v.to_string().as_bytes()).map_err(|e| e.to_string())?;
     Ok(name)
 }
 
@@ -2138,13 +2259,17 @@ fn run_module(r: &Run) -> Result<i32> {
     let mut early_window = None;
     let mut save_root = r.saves.clone();
     let mut screenshot = r.screenshot.clone();
-    // The game's folder (the module is in its recomp/) and title.
-    let game_dir = std::path::absolute(&r.module)
-        .ok()
-        .as_deref()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .map(Path::to_path_buf);
+    // The game's folder (the module is in its recomp/) and title. A later
+    // program of a multi-program title (programs/N/recomp/) belongs to
+    // program 0's folder: its saves.json, backups and icon are there.
+    let game_dir = std::env::var_os("SWRC_PROGRAMS_BASE").map(PathBuf::from).or_else(|| {
+        std::path::absolute(&r.module)
+            .ok()
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+    });
     let program = game_dir
         .as_deref()
         .and_then(|g| fs::read_to_string(g.join("meta.json")).ok())
@@ -2199,9 +2324,12 @@ fn run_module(r: &Run) -> Result<i32> {
         let _ = profiles.save(&p);
     }
     set_console_users(&profiles, &who);
+    // The next program of a multi-program title plays this same save.
+    let _ = CHOSEN_SAVE.set((save_root.clone(), screenshot.clone()));
     // A copy of the save before play: a crash while the game writes it (it
-    // commits over live files) cannot cost the island or the journey.
-    if !r.headless {
+    // commits over live files) cannot cost the island or the journey. Once
+    // per play: not again when a multi-program title switches programs.
+    if !r.headless && std::env::var_os("SWRC_PROGRAMS_BASE").is_none() {
         let root = save_root.clone().unwrap_or_else(|| r.module.parent().unwrap_or(Path::new(".")).join("save"));
         if let Some(game) = std::path::absolute(&r.module).ok().as_deref().and_then(Path::parent).and_then(Path::parent) {
             backup_save(&root, &game.join("save_backups"));
@@ -2232,6 +2360,7 @@ fn run_module(r: &Run) -> Result<i32> {
             sd_overlays,
             save_root: save_root.clone().unwrap_or_else(|| dir.join("save")),
             romfs,
+            mods: r.mods.clone(),
             shared_fonts: r.shared_fonts.clone(),
         });
     }
@@ -2279,6 +2408,9 @@ fn run_module(r: &Run) -> Result<i32> {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 let f = sys.display.frames.load(std::sync::atomic::Ordering::Relaxed);
+                if HANDED_OVER.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 if f != last.0 {
                     last = (f, std::time::Instant::now());
                 } else if last.1.elapsed().as_secs() >= stall {
@@ -2374,6 +2506,13 @@ fn run_module(r: &Run) -> Result<i32> {
             None => eprintln!("swrc: no frame was displayed, so no screenshot was saved"),
         }
     }
+    // ExecuteProgram: a multi-program title's next program runs in place of
+    // this one (Kingdom Hearts HD 1.5+2.5 ReMIX: the launcher starts a game,
+    // a game goes back to the launcher).
+    if let Some((index, channel)) = swrc_runtime::services::applet::next_program() {
+        let code = run_next_program(r, index, &channel)?;
+        exit.exit(code)
+    }
     if let Some(f) = &out.fatal {
         // Asked to exit, some games trip over their own checks on the way
         // out (Metroid Dread: a file still open). That is no crash: Homeport
@@ -2398,6 +2537,115 @@ fn run_module(r: &Run) -> Result<i32> {
     exit.exit(code as i32)
 }
 
+/// The save folder and exit picture this run plays (as chosen in Choose a
+/// save, or given), for the next program of a multi-program title.
+static CHOSEN_SAVE: std::sync::OnceLock<(Option<PathBuf>, Option<PathBuf>)> = std::sync::OnceLock::new();
+
+/// Set once this process has handed over to the next program of its title
+/// (its own stall check stops: it only waits now).
+static HANDED_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Starts program `index` of a multi-program title, as `swrc run` with this
+/// run's arguments, and returns its exit code. Program 0's folder holds
+/// romfs.bin and recomp/; program N's are in programs/N/ there
+/// (SWRC_PROGRAMS_BASE names program 0's folder once a later program runs).
+fn run_next_program(r: &Run, index: u32, channel: &[u8]) -> Result<i32> {
+    HANDED_OVER.store(true, std::sync::atomic::Ordering::SeqCst);
+    // A program started by the first one hands its request back to it and
+    // ends (a game going back to the launcher): only the first process
+    // starts programs, so they never nest (each would hold its memory).
+    if let Some(req) = std::env::var_os("SWRC_NEXT_REQUEST") {
+        let mut data = index.to_le_bytes().to_vec();
+        data.extend_from_slice(channel);
+        fs::write(&req, data).context("handing the next program back")?;
+        eprintln!("swrc: program {index} of this title runs next (handed back to the first program)");
+        return Ok(0);
+    }
+    let romfs = r.romfs.clone().unwrap_or_else(|| r.module.parent().unwrap_or(Path::new(".")).join("romfs.bin"));
+    let base = swrc_runtime::services::fs::programs_base(&romfs).unwrap_or_else(|| PathBuf::from("."));
+    let dir = if index == 0 { base.clone() } else { base.join("programs").join(index.to_string()) };
+    let (module, image) = (dir.join("recomp").join(r.module.file_name().unwrap_or_default()), dir.join("romfs.bin"));
+    if !module.is_file() || !image.is_file() {
+        bail!("program {index} of this title is not prepared ({} or {} is missing)", module.display(), image.display());
+    }
+    let channel_file = std::env::temp_dir().join(format!("swrc-user-channel-{}.bin", std::process::id()));
+    fs::write(&channel_file, channel).context("writing the user channel")?;
+    let previous = std::env::var("SWRC_CURRENT_PROGRAM").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    // The same arguments, with the other program's module and RomFS.
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if !args.iter().any(|a| a == "--romfs" || a.to_string_lossy().starts_with("--romfs=")) {
+        args.push("--romfs".into());
+        args.push(image.clone().into_os_string());
+    }
+    // The save chosen at the start (Choose a save) goes on: the next
+    // programs don't ask again, and play the same save folder.
+    let (saves, shot) = CHOSEN_SAVE.get().cloned().unwrap_or((None, None));
+    args.retain(|a| a != "--choose-save");
+    if let Some(saves) = saves {
+        let saves = std::path::absolute(&saves).unwrap_or(saves);
+        if !args.iter().any(|a| a == "--saves" || a.to_string_lossy().starts_with("--saves=")) {
+            args.extend(["--saves".into(), std::ffi::OsString::new()]);
+        }
+        set_arg(&mut args, "--saves", &saves);
+    }
+    if let Some(shot) = shot {
+        if !args.iter().any(|a| a == "--screenshot" || a.to_string_lossy().starts_with("--screenshot=")) {
+            args.extend(["--screenshot".into(), std::ffi::OsString::new()]);
+        }
+        set_arg(&mut args, "--screenshot", &shot);
+    }
+    // The next programs write into this run's log (they inherit its
+    // output) rather than starting it again: their lines follow this one's.
+    if let Some(i) = args.iter().position(|a| a == "--log") {
+        args.drain(i..(i + 2).min(args.len()));
+    }
+    args.retain(|a| !a.to_string_lossy().starts_with("--log="));
+    let request = std::env::temp_dir().join(format!("swrc-next-program-{}.bin", std::process::id()));
+    let (mut index, mut previous, mut module, mut image) = (index, previous, module, image);
+    loop {
+        set_arg(&mut args, "--module", &module);
+        set_arg(&mut args, "--romfs", &image);
+        let _ = fs::remove_file(&request);
+        eprintln!("swrc: starting program {index} of this title ({})", module.display());
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(&args)
+            .env("SWRC_PROGRAMS_BASE", &base)
+            .env("SWRC_CURRENT_PROGRAM", index.to_string())
+            .env("SWRC_PREVIOUS_PROGRAM", previous.to_string())
+            .env("SWRC_USER_CHANNEL", &channel_file)
+            .env("SWRC_NEXT_REQUEST", &request)
+            .status()
+            .context("starting the next program")?;
+        // The program asked for another (ExecuteProgram): start it here.
+        let Some(data) = fs::read(&request).ok().filter(|d| d.len() >= 4 && status.success()) else {
+            let _ = fs::remove_file(&channel_file);
+            return Ok(status.code().unwrap_or(1));
+        };
+        let _ = fs::remove_file(&request);
+        previous = index;
+        index = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        fs::write(&channel_file, &data[4..]).context("writing the user channel")?;
+        let dir = if index == 0 { base.clone() } else { base.join("programs").join(index.to_string()) };
+        (module, image) = (dir.join("recomp").join(r.module.file_name().unwrap_or_default()), dir.join("romfs.bin"));
+        if !module.is_file() || !image.is_file() {
+            bail!("program {index} of this title is not prepared ({} or {} is missing)", module.display(), image.display());
+        }
+    }
+}
+
+/// Sets `--flag value` (or `--flag=value`) in a run's arguments.
+fn set_arg(args: &mut [std::ffi::OsString], flag: &str, value: &Path) {
+    let eq = format!("{flag}=");
+    for i in 0..args.len() {
+        let a = args[i].to_string_lossy().into_owned();
+        if a == flag && i + 1 < args.len() {
+            args[i + 1] = value.as_os_str().to_os_string();
+        } else if a.starts_with(&eq) {
+            args[i] = format!("{eq}{}", value.display()).into();
+        }
+    }
+}
+
 /// Recompile settings a game needs (games/<title id>.recomp.toml), used
 /// when none are given: switches the analysis misses, library functions
 /// the runtime takes over.
@@ -2411,6 +2659,14 @@ const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     ("0100c3601518c000", include_str!("../../../games/0100c3601518c000.recomp.toml")),
     ("0100bde00862a000", include_str!("../../../games/0100bde00862a000.recomp.toml")),
     ("0100152000022000", include_str!("../../../games/0100152000022000.recomp.toml")),
+    // Kingdom Hearts HD 1.5+2.5 ReMIX: its launcher and its five games (one
+    // program each) share the libraries the settings are about.
+    ("010090c022978000", include_str!("../../../games/010090c022978000.recomp.toml")),
+    ("010090c022978001", include_str!("../../../games/010090c022978000.recomp.toml")),
+    ("010090c022978002", include_str!("../../../games/010090c022978000.recomp.toml")),
+    ("010090c022978003", include_str!("../../../games/010090c022978000.recomp.toml")),
+    ("010090c022978004", include_str!("../../../games/010090c022978000.recomp.toml")),
+    ("010090c022978005", include_str!("../../../games/010090c022978000.recomp.toml")),
     // Scarlet 4.0.0's code is Violet 4.0.0's at the same addresses (one
     // version flag and the build ID differ): Violet's settings.
     ("0100a3d008c5c000", include_str!("../../../games/01008f6008c5e000.recomp.toml")),
@@ -2482,9 +2738,17 @@ fn recomp(r: &Recomp) -> Result<()> {
         }
     }
     let refs: Vec<(String, &[u8])> = inputs.iter().map(|(n, b)| (n.clone(), b.as_slice())).collect();
+    // A broken patch file is left out (and named), not a failed Prepare.
+    let (patches, skipped) = swrc_recomp::patch::read_dirs_lenient(&r.patches);
+    for why in &skipped {
+        eprintln!("Code patch left out: {why}");
+    }
     let names: Vec<&str> = inputs.iter().filter(|(n, _)| !n.starts_with("nro:")).map(|(n, _)| n.as_str()).collect();
     if late > 0 {
         println!("With {late} NROs the program loads itself (nn::ro).");
+    }
+    if !patches.is_empty() {
+        println!("Found {} IPS/pchtxt code patches.", patches.len());
     }
     let code: u64 = inputs.iter().map(|(_, b)| b.len() as u64).sum();
     println!("Recompiling {} ({} of compressed code)...", names.join(", "), megabytes(code));
@@ -2493,7 +2757,8 @@ fn recomp(r: &Recomp) -> Result<()> {
     // The C is written as it is generated (Smash's is 7 GB).
     let mut cfg = cfg;
     cfg.stream_dir = Some(r.out.clone());
-    let out = swrc_recomp::recompile_set_with(&refs, &cfg, &mut report).with_context(|| format!("recompiling {}", r.input.display()))?;
+    let out = swrc_recomp::recompile_set_with_patches(&refs, &cfg, &patches, &mut report)
+        .with_context(|| format!("recompiling {}", r.input.display()))?;
     println!(
         "Found {} functions and translated {} ARM64 instructions to C in {:.0}s.",
         thousands(out.report.functions as u64),
@@ -2650,6 +2915,25 @@ mod tests {
         assert_eq!(autos.len(), AUTO_BACKUPS);
         let newest = backups.join(autos.last().unwrap());
         assert_eq!(fs::read(newest.join("01006f8002326000").join("device").join("main.dat")).unwrap(), b"island");
+        // Started again with the save unchanged (one the game can't load,
+        // say): no new copy, so the good ones stay.
+        for _ in 0..3 {
+            backup_save(&save, &backups);
+        }
+        assert_eq!(fs::read_dir(&backups).unwrap().count(), AUTO_BACKUPS);
+        assert!(backups.join(autos.first().unwrap()).is_dir());
+        // Changed: copied again.
+        fs::write(save.join("01006f8002326000").join("device").join("main.dat"), b"islanD").unwrap();
+        assert!(!same_tree(&save, &newest));
+        // Changed twice in one second: two copies, the first kept whole.
+        backup_save(&save, &backups);
+        fs::write(save.join("01006f8002326000").join("device").join("main.dat"), b"isLanD").unwrap();
+        backup_save(&save, &backups);
+        let mut autos: Vec<_> = fs::read_dir(&backups).unwrap().flatten().map(|e| e.path()).collect();
+        autos.sort();
+        let read = |p: &Path| fs::read(p.join("01006f8002326000").join("device").join("main.dat")).unwrap();
+        assert_eq!(read(&autos[autos.len() - 1]), b"isLanD");
+        assert_eq!(read(&autos[autos.len() - 2]), b"islanD");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,7 +2,7 @@
 //! frame (for tests and screenshots) and an optional host window.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -183,7 +183,7 @@ pub struct Display {
     pub frames: AtomicU64,
     last: Mutex<Option<Frame>>,
     last_present: Mutex<Option<Instant>>,
-    window: Mutex<Option<Sender<Frame>>>,
+    window: Mutex<Option<SyncSender<Frame>>>,
     /// Pace presents to 60 Hz (off for tests).
     pub pace: AtomicBool,
     /// Vertical blanks per present (the title's present interval; 0 = 1).
@@ -212,7 +212,10 @@ impl Display {
         }
         self.frames.fetch_add(1, Ordering::Relaxed);
         if let Some(tx) = self.window.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            let _ = tx.send(frame.clone());
+            // Bounded (a frame is 8 MB at 1080p): while the window thread is
+            // behind, new frames are dropped (it shows the newest anyway)
+            // instead of piling up in memory.
+            let _ = tx.try_send(frame.clone());
         }
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
     }
@@ -223,7 +226,7 @@ impl Display {
 
     /// Routes future frames to a receiver (the window thread).
     pub fn subscribe(&self) -> Receiver<Frame> {
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(3);
         *self.window.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
         rx
     }

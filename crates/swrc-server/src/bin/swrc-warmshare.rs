@@ -1,10 +1,12 @@
-//! `swrc-warmshare [--listen ADDR:PORT] [--data DIR] [--min-uploaders N] [--behind-proxy] [--trusted-proxy IP]...`:
+//! `swrc-warmshare [--listen ADDR:PORT] [--data DIR] [--min-uploaders N] [--behind-proxy] [--trusted-proxy IP]... [--max-storage-mb N]`:
 //! the shared warm-up list service (see `swrc_server::warmshare`). By
 //! default plain HTTP on 127.0.0.1:8787 (this computer only), data in
 //! `warmshare-data` in the working folder, keys served once 2 players sent
 //! them. To offer it to others, put a web server with HTTPS in front of it
 //! and pass `--behind-proxy` (plus `--trusted-proxy IP` when that web server
 //! runs in another container, so its address isn't this computer's).
+//! `--max-storage-mb` caps the keys kept in all (default 256: the data
+//! folder stays about that size, memory about 1.5 times it).
 
 fn main() -> anyhow::Result<()> {
     use swrc_server::warmshare::{Config, Limits};
@@ -25,7 +27,8 @@ fn main() -> anyhow::Result<()> {
             "--min-uploaders" => config.min_uploaders = value()?.parse()?,
             "--behind-proxy" => config.behind_proxy = true,
             "--trusted-proxy" => config.trusted_proxies.push(value()?.parse()?),
-            _ => anyhow::bail!("unknown argument {a} (see --listen, --data, --min-uploaders, --behind-proxy, --trusted-proxy)"),
+            "--max-storage-mb" => config.limits.max_total_bytes = value()?.parse::<usize>()?.saturating_mul(1 << 20),
+            _ => anyhow::bail!("unknown argument {a} (see --listen, --data, --min-uploaders, --behind-proxy, --trusted-proxy, --max-storage-mb)"),
         }
     }
     anyhow::ensure!(config.min_uploaders >= 1, "--min-uploaders must be at least 1");

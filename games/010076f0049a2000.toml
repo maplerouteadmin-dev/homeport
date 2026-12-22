@@ -1,0 +1,42 @@
+# Bayonetta: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 21 December 2026:
+# boots to the title, menus, a new game through the prologue's cutscenes to
+# the graveyard fight and its combat lessons (playable), saving and
+# continuing from a checkpoint; with the 1.1 update. Steam Deck
+# untested. It resolves its finished picture into the window textures with
+# nvnCommandBufferDownsample (all black before that was executed).
+
+title_id = "010076F0049A2000"
+name = "Bayonetta"
+versions = ["1.1"]
+tested_version = "1.1"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "Boot to the title screen"
+status = "pass"
+
+[[checkpoint]]
+name = "A new game through the prologue's cutscenes"
+status = "pass"
+
+[[checkpoint]]
+name = "The graveyard fight: Bayonetta moves, shoots and dodges"
+status = "pass"
+
+[[checkpoint]]
+name = "Saving from the chapter screen"
+status = "pass"
+
+[[checkpoint]]
+name = "Continue from a checkpoint (the graveyard), the combat lessons"
+status = "pass"
+
+[[checkpoint]]
+name = "Chapter I and beyond"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

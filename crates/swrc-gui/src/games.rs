@@ -62,6 +62,17 @@ pub fn pair_of(title_id: &str) -> Option<&'static ([&'static str; 2], &'static s
 /// Prepare extracts them (`swrc nros`) and converts them with the game.
 pub const LOADS_NROS: &[u64] = &[0x01006a800016e000, 0x0100c9c00e25c000, 0x0100c3601518c000];
 
+/// Titles of several programs, each a game of its own that the first (a
+/// launcher) starts: (title id, programs). Prepare converts each, the later
+/// ones into programs/<index>/ in the game's folder, where `swrc run` finds
+/// them when the launcher starts one.
+pub const PROGRAMS: &[(u64, u32)] = &[(0x010090c022978000, 6)];
+
+/// How many programs a title has (1 for most games).
+pub fn programs(title_id: u64) -> u32 {
+    PROGRAMS.iter().find(|(t, _)| *t == title_id).map_or(1, |(_, n)| *n)
+}
+
 /// What Homeport says beside the Updates and DLC list for `game`: the
 /// tested setups, and what's missing from the chosen one. `update` is None
 /// with no update chosen, Some(version) with one (None when its version
@@ -467,6 +478,12 @@ pub struct Slots {
     pub removed: Vec<String>,
 }
 
+/// The lock on a game's saves.json, held while it's read, changed and
+/// written (see swrc_profiles::FileLock); None: go on without.
+pub fn lock_saves(folder: &Path) -> Option<swrc_profiles::FileLock> {
+    swrc_profiles::FileLock::acquire(&folder.join(Slots::NAME), swrc_profiles::LOCK_WAIT)
+}
+
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -480,9 +497,15 @@ impl Slots {
     /// The slots of the game in `folder` (a "Main save" using save/ when
     /// there are none yet).
     pub fn load(folder: &Path) -> Slots {
-        let parsed = std::fs::read_to_string(folder.join(Self::NAME))
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+        let text = std::fs::read_to_string(folder.join(Self::NAME)).ok();
+        let parsed = text.as_deref().and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
+        // A damaged list (from a version that wrote it in place) is kept
+        // aside before a new one replaces it: it names the other saves'
+        // folders.
+        if parsed.is_none() && text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            let aside = folder.join(format!("saves.json.damaged-{}", now_secs()));
+            let _ = std::fs::copy(folder.join(Self::NAME), aside);
+        }
         let mut slots = Vec::new();
         let mut current = String::new();
         let mut removed = Vec::new();
@@ -514,8 +537,13 @@ impl Slots {
                     saved_at: num("saved_at"),
                     players: swrc_profiles::parse_players(s.get("players").unwrap_or(&serde_json::Value::Null)),
                 };
-                // Only plain relative folders inside the game's folder.
-                if !slot.id.is_empty() && !slot.dir.is_empty() && !slot.dir.contains("..") && !Path::new(&slot.dir).is_absolute() {
+                // Only plain relative folders inside the game's folder (on
+                // Windows "C:x" and "\\x" aren't absolute, yet lead outside:
+                // sync replaces a save's folder).
+                let plain = Path::new(&slot.dir).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+                if !slot.id.is_empty() && !slot.dir.is_empty() && !slot.dir.contains("..") && plain {
+                    // A sync's swap stopped half way: the save goes back first.
+                    let _ = crate::sync::recover(&folder.join(&slot.dir));
                     slots.push(slot);
                 }
             }
@@ -555,6 +583,7 @@ impl Slots {
     }
 
     pub fn store(&self, folder: &Path) {
+        let _lock = lock_saves(folder);
         let list: Vec<serde_json::Value> = self
             .slots
             .iter()
@@ -568,9 +597,10 @@ impl Slots {
                 v
             })
             .collect();
-        let _ = std::fs::write(
-            folder.join(Self::NAME),
-            serde_json::json!({ "current": self.current, "slots": list, "removed": self.removed }).to_string(),
+        // Whole or not at all: half a list would lose every save but the first.
+        let _ = swrc_profiles::write_atomic(
+            &folder.join(Self::NAME),
+            serde_json::json!({ "current": self.current, "slots": list, "removed": self.removed }).to_string().as_bytes(),
         );
     }
 
@@ -668,6 +698,7 @@ impl Slots {
     /// Records a finished session: when, how long, and the last picture
     /// (the exit screenshot, made small).
     pub fn finish_session(folder: &Path, id: &str, secs: u64) {
+        let lock = lock_saves(folder);
         let mut all = Slots::load(folder);
         if let Some(s) = all.slots.iter_mut().find(|s| s.id == id) {
             s.last_played = now_secs();
@@ -675,6 +706,7 @@ impl Slots {
             s.device = crate::sync::device_name();
         }
         all.store(folder);
+        drop(lock);
         // The picture: where the game last saved this session, else where
         // it was left.
         let saved = folder.join("save_thumbs").join(format!("{id}_saved.bmp"));
@@ -733,9 +765,18 @@ pub fn module_path(folder: &Path) -> PathBuf {
     folder.join("recomp").join(crate::module_file_name())
 }
 
-/// Whether the game in `folder` has been prepared (its module is built).
+/// Left in a game's folder while Prepare changes it (from its first step
+/// after the checks until it has finished): a Prepare stopped part way
+/// (cancelled, a full disk, Homeport closed) leaves the module of the
+/// earlier one beside the new version's files, which must not count as
+/// ready. Written by Homeport's Prepare only: running the steps by hand
+/// with `swrc` doesn't.
+pub const PREPARING: &str = ".homeport_preparing";
+
+/// Whether the game in `folder` has been prepared (its module is built,
+/// and no Prepare stopped part way since).
 pub fn is_prepared(folder: &Path) -> bool {
-    module_path(folder).is_file()
+    module_path(folder).is_file() && !folder.join(PREPARING).exists()
 }
 
 /// Whether `dir` holds the console's shared fonts (.bfttf files).
@@ -806,7 +847,7 @@ pub fn name(folder: &Path) -> String {
 /// `slot` (its folder as the save data; its picture taken at exit).
 pub fn play_args(folder: &Path, slot: &Slot) -> Result<Vec<OsString>, String> {
     let module = module_path(folder);
-    if !module.is_file() {
+    if !is_prepared(folder) {
         return Err(format!("{} isn't prepared yet: press Prepare game first.", folder.display()));
     }
     let fonts = folder.join("fonts");
@@ -822,6 +863,8 @@ pub fn play_args(folder: &Path, slot: &Slot) -> Result<Vec<OsString>, String> {
     }
     let _ = std::fs::create_dir_all(folder.join("save_thumbs"));
     // The window shows the game's name and icon.
+    // The mods that are on (Advanced, on the game's page).
+    c.extend(crate::mods::run_args(folder));
     c.extend(["--title".into(), name(folder).into(), "--choose-save".into()]);
     if let Some(ico) = game_ico(folder) {
         c.extend(["--icon".into(), ico.into()]);
@@ -851,9 +894,11 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
         crate::sync::pull(&folder, root);
     }
     // The save last played (Homeport's Choose a save picks it).
+    let lock = lock_saves(&folder);
     let slots = Slots::load(&folder);
     let slot = slots.get(&slots.current).cloned().ok_or("no save slot")?;
     slots.store(&folder);
+    drop(lock);
     let mut args = play_args(&folder, &slot)?;
     let log = folder.join("last_run.log");
     args.extend(["--log".into(), log.clone().into()]);
@@ -886,17 +931,27 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     crate::net::serve();
     let status = cmd.status();
     let secs = started.elapsed().as_secs();
+    // The save chosen in the game window. Its session is recorded before
+    // sync may touch it again: until then its time is the one from before
+    // the game, and a copy from elsewhere could pass for newer.
+    let played = Slots::load(&folder).current;
+    if status.is_ok() {
+        Slots::finish_session(&folder, &played, secs);
+    }
     crate::net::set_playing(&folder, false);
     let status = status.map_err(|e| format!("Could not start the game: {e}"))?;
-    // The save chosen in the game window.
-    let played = Slots::load(&folder).current;
-    Slots::finish_session(&folder, &played, secs);
     crate::net::sync_now();
     if let Some(root) = &sync {
         let _ = crate::sync::push(&folder, root, &played);
     }
-    // The pipelines it built, shared (when that's on).
-    crate::warmshare::after_play(&folder);
+    // The pipelines it built, shared (when that's on), beside the rest: an
+    // unreachable server holds this up 3 seconds at most (below).
+    let (sent_tx, sent) = std::sync::mpsc::channel::<()>();
+    let share = folder.clone();
+    std::thread::spawn(move || {
+        crate::warmshare::after_play(&share);
+        let _ = sent_tx.send(());
+    });
     // After a crash, perhaps a question. Where there is no box to ask it
     // in, Homeport asks the next time it opens.
     let said = std::fs::read(&log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
@@ -907,6 +962,7 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
             None => {}
         }
     }
+    let _ = sent.recv_timeout(std::time::Duration::from_secs(3));
     Ok(status.code().unwrap_or(1))
 }
 
@@ -1201,6 +1257,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A damaged saves.json is kept aside before a new list replaces it,
+    /// and a save folder that would lead outside the game's is ignored.
+    #[test]
+    fn damaged_save_list_is_kept() {
+        let dir = std::env::temp_dir().join(format!("hp_slots_bad_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("saves.json"), br#"{"current":"2","slots":[{"id":"1","dir":"save"},{"id":"2","dir":"saves/"#).unwrap();
+        let s = Slots::load(&dir);
+        assert_eq!(s.slots.len(), 1);
+        let aside: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("saves.json.damaged-")).collect();
+        assert_eq!(aside.len(), 1);
+        assert!(std::fs::read_to_string(aside[0].path()).unwrap().contains("saves/"));
+        // The new list is whole JSON.
+        assert!(serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(dir.join("saves.json")).unwrap()).is_ok());
+        // (Drive and root prefixes are Windows' own.)
+        let bad = if cfg!(windows) { vec!["C:x", "\\x", "\\\\x", "/x", "a/../../b"] } else { vec!["/x", "a/../../b"] };
+        for bad in bad {
+            let v = serde_json::json!({ "current": "1", "slots": [{ "id": "1", "dir": "save", "uid": "a1" }, { "id": "2", "dir": bad, "uid": "b2" }] });
+            std::fs::write(dir.join("saves.json"), v.to_string()).unwrap();
+            assert_eq!(Slots::load(&dir).slots.len(), 1, "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn file_names() {
         assert_eq!(file_name_for("Pokémon Shield"), "Pokemon Shield");
@@ -1268,6 +1349,14 @@ mod tests {
         assert!(!is_prepared(&dir));
         let slot = Slots::load(&dir).slots[0].clone();
         assert_eq!((slot.name.as_str(), slot.dir.as_str()), ("Main save", "save"));
+        assert!(play_args(&dir, &slot).unwrap_err().contains("Prepare game"));
+        // A module from an earlier Prepare, with one stopped part way since:
+        // not ready.
+        std::fs::create_dir_all(dir.join("recomp")).unwrap();
+        std::fs::write(module_path(&dir), b"x").unwrap();
+        assert!(is_prepared(&dir));
+        std::fs::write(dir.join(PREPARING), b"").unwrap();
+        assert!(!is_prepared(&dir));
         assert!(play_args(&dir, &slot).unwrap_err().contains("Prepare game"));
         let _ = std::fs::remove_dir_all(&dir);
     }

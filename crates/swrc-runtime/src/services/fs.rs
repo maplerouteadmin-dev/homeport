@@ -44,6 +44,25 @@ pub fn resolve(root: &Path, guest: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+/// Program 0's folder of a multi-program title: SWRC_PROGRAMS_BASE once
+/// another program runs (`swrc run` sets it), else the folder of `romfs`, or
+/// for a later program started directly (programs/<N>/romfs.bin) the folder
+/// that holds programs/. Kingdom Hearts HD 1.5+2.5's KH1 started without its
+/// launcher was handed its own RomFS as program 0's and crashed before its
+/// first frame.
+pub fn programs_base(romfs: &Path) -> Option<PathBuf> {
+    if let Some(b) = std::env::var_os("SWRC_PROGRAMS_BASE") {
+        return Some(PathBuf::from(b));
+    }
+    let dir = romfs.parent()?;
+    let up = dir.parent().filter(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("programs")));
+    let num = dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.parse::<u32>().is_ok());
+    match up.and_then(Path::parent) {
+        Some(base) if num => Some(base.to_path_buf()),
+        _ => Some(dir.to_path_buf()),
+    }
+}
+
 fn io_err(e: &std::io::Error) -> u32 {
     use std::io::ErrorKind::*;
     match e.kind() {
@@ -84,25 +103,83 @@ pub struct FspSrv {
     /// System data archives from the console's firmware (`<id>.romfs`,
     /// written by `swrc fonts` beside the fonts).
     system_data: Option<PathBuf>,
+    /// Mod folders laid over the program's own RomFS (`swrc run --mod`).
+    mods: Mods,
+}
+
+/// The mod folders (each laid out like the RomFS; later ones win) and the
+/// layered image, made the first time the game opens its RomFS.
+#[derive(Clone, Default)]
+pub struct Mods {
+    pub folders: std::sync::Arc<Vec<PathBuf>>,
+    image: std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<swrc_formats::romfs_layer::Layered>>>>,
+}
+
+impl Mods {
+    pub fn new(folders: Vec<PathBuf>) -> Self {
+        Mods { folders: std::sync::Arc::new(folders), image: Default::default() }
+    }
 }
 
 impl FspSrv {
-    pub fn new(root: PathBuf, overlays: Overlays, save_root: PathBuf, romfs: Option<PathBuf>, system_data: Option<PathBuf>) -> Self {
+    pub fn new(root: PathBuf, overlays: Overlays, save_root: PathBuf, romfs: Option<PathBuf>, system_data: Option<PathBuf>, mods: Mods) -> Self {
         FspSrv {
             root,
             overlays,
             save_root,
             romfs,
             system_data,
+            mods,
         }
+    }
+
+    /// The program's own RomFS: the image, or with mods the layered image
+    /// (the plain image if laying them over fails: said in the log).
+    fn own_storage(&self, ctx: &mut Ctx, path: &Path) -> std::io::Result<Storage> {
+        if !self.mods.folders.is_empty() {
+            let image = self.mods.image.get_or_init(|| {
+                let t = std::time::Instant::now();
+                match swrc_formats::romfs_layer::Layered::build(path, &self.mods.folders) {
+                    Ok(l) => {
+                        let c = &l.changes;
+                        ctx.log.push(format!(
+                            "[mods] {} mod folder(s): {} file(s) replaced, {} added ({} ms)",
+                            self.mods.folders.len(),
+                            c.replaced.len(),
+                            c.added.len(),
+                            t.elapsed().as_millis()
+                        ));
+                        for (what, list) in [("replaced", &c.replaced), ("added", &c.added), ("skipped", &c.skipped)] {
+                            for p in list.iter().take(40) {
+                                ctx.log.push(format!("[mods] {what} {p}"));
+                            }
+                            if list.len() > 40 {
+                                ctx.log.push(format!("[mods] ... and {} more {what}", list.len() - 40));
+                            }
+                        }
+                        Some(std::sync::Arc::new(l))
+                    }
+                    Err(e) => {
+                        ctx.log.push(format!("[mods] cannot lay the mods over {}: {e}; playing without them", path.display()));
+                        None
+                    }
+                }
+            });
+            if let Some(l) = image {
+                return Ok(Storage { size: l.size(), src: Src::Layered(l.clone()) });
+            }
+        }
+        Storage::open(path)
     }
 
     /// Host folder of the save data a SaveDataAttribute names:
     /// `<save root>/<program id>/<kind>` (user saves per user ID).
     fn save_dir(&self, ctx: &Ctx, attr: &[u8]) -> PathBuf {
         let u64_at = |o: usize| attr.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+        // The programs of a multi-program title (ids base + index) share the
+        // application's (index 0's) saves. Other titles' ids end in 000.
         let program = match u64_at(0) {
-            0 => ctx.program_id,
+            0 => ctx.program_id & !0xF,
             id => id,
         };
         let uid = attr.get(8..24).unwrap_or(&[]);
@@ -122,7 +199,7 @@ impl FspSrv {
         // Another title's save (a demo's, an earlier game's): only there if
         // that title made one. The own save is made when first opened.
         if FOREIGN_SAVES_MUST_EXIST.load(Ordering::Relaxed)
-            && !dir.starts_with(self.save_root.join(format!("{:016x}", ctx.program_id)))
+            && !dir.starts_with(self.save_root.join(format!("{:016x}", ctx.program_id & !0xF)))
             && fs::read_dir(&dir).map_or(true, |mut d| d.next().is_none())
         {
             return Reply::err(TARGET_NOT_FOUND);
@@ -142,8 +219,32 @@ impl FspSrv {
 
 /// IStorage over a host file (a program's RomFS image), read-only.
 struct Storage {
-    file: std::sync::Arc<File>,
+    src: Src,
     size: u64,
+}
+
+#[derive(Clone)]
+enum Src {
+    File(std::sync::Arc<File>),
+    /// The RomFS with mods laid over it.
+    Layered(std::sync::Arc<swrc_formats::romfs_layer::Layered>),
+}
+
+impl Src {
+    /// Fills `buf`; the mod files read for the first time go in `first`.
+    fn read_at(&self, offset: u64, buf: &mut [u8], first: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        match self {
+            Src::File(f) => read_exact_at(f, offset, buf),
+            Src::Layered(l) => l.read_noting(offset, buf, &mut |p| first.push(p.to_path_buf())),
+        }
+    }
+}
+
+impl Storage {
+    fn open(path: &Path) -> std::io::Result<Storage> {
+        let file = File::open(path)?;
+        Ok(Storage { size: file.metadata()?.len(), src: Src::File(std::sync::Arc::new(file)) })
+    }
 }
 
 /// Reads at or above this size run with the kernel lock released: a large
@@ -203,16 +304,20 @@ impl Service for Storage {
                 let n = size.min(b.size).min(self.size.saturating_sub(offset)) as usize;
                 let addr = b.addr;
                 let asked = std::time::Instant::now();
-                let read = move |file: &File| {
+                let read = move |file: &Src| {
                     let mut data = vec![0u8; n];
                     let t = std::time::Instant::now();
                     if n >= UNLOCKED_READ {
                         delay_read(n);
                     }
-                    read_exact_at(file, offset, &mut data).map(|()| (data, t.elapsed()))
+                    let mut first = Vec::new();
+                    file.read_at(offset, &mut data, &mut first).map(|()| (data, t.elapsed(), first))
                 };
-                let done = move |ctx: &mut Ctx, r: std::io::Result<(Vec<u8>, std::time::Duration)>| match r {
-                    Ok((data, took)) => {
+                let done = move |ctx: &mut Ctx, r: std::io::Result<(Vec<u8>, std::time::Duration, Vec<PathBuf>)>| match r {
+                    Ok((data, took, first)) => {
+                        for p in first {
+                            ctx.log.push(format!("[mods] the game read {}", p.display()));
+                        }
                         // SWRC_SLOW_READS: reads that took over 20 ms, asked to answered.
                         let all = asked.elapsed();
                         if crate::env_flag!("SWRC_IPCTIME") {
@@ -233,9 +338,9 @@ impl Service for Storage {
                     Err(e) => Reply::err(io_err(&e)),
                 };
                 if n < UNLOCKED_READ {
-                    return done(ctx, read(&self.file));
+                    return done(ctx, read(&self.src));
                 }
-                let file = self.file.clone();
+                let file = self.src.clone();
                 Reply::block(move |_exit| read(&file), move |ctx, r, _req| done(ctx, r))
             }
             // Write / SetSize: read-only
@@ -291,10 +396,40 @@ impl Service for FspSrv {
                     ctx.log.push("[swrc] fsp-srv: the program asked for its RomFS; pass it with --romfs".into());
                     return Reply::err(PATH_NOT_FOUND);
                 };
-                match File::open(path).and_then(|f| Ok((f.metadata()?.len(), f))) {
-                    Ok((size, file)) => Reply::ok().move_service(Box::new(Storage { file: std::sync::Arc::new(file), size })),
+                let path = path.clone();
+                match self.own_storage(ctx, &path) {
+                    Ok(s) => Reply::ok().move_service(Box::new(s)),
                     Err(e) => {
                         ctx.log.push(format!("[swrc] fsp-srv: cannot open RomFS {}: {e}", path.display()));
+                        Reply::err(io_err(&e))
+                    }
+                }
+            }
+            // OpenDataStorageWithProgramIndex(u8 index): the RomFS of one of the
+            // programs of a multi-program title (KINGDOM HEARTS HD 1.5+2.5
+            // ReMIX: a launcher and its games, program ids base + index). Its
+            // own is the image passed with --romfs, another's is in
+            // programs/<index>/ beside program 0's.
+            205 => {
+                let index = req.args.first().copied().unwrap_or(0) as u64;
+                let own = ctx.program_id & 0xF;
+                let base = self.romfs.as_deref().and_then(programs_base);
+                let path = if index == own {
+                    self.romfs.clone()
+                } else if index == 0 {
+                    base.map(|d| d.join("romfs.bin"))
+                } else {
+                    base.map(|d| d.join("programs").join(index.to_string()).join("romfs.bin"))
+                };
+                let Some(path) = path else {
+                    ctx.log.push(format!("[swrc] fsp-srv: the program asked for the RomFS of program {index}; pass its own with --romfs"));
+                    return Reply::err(PATH_NOT_FOUND);
+                };
+                let opened = if index == own { self.own_storage(ctx, &path) } else { Storage::open(&path) };
+                match opened {
+                    Ok(s) => Reply::ok().move_service(Box::new(s)),
+                    Err(e) => {
+                        ctx.log.push(format!("[swrc] fsp-srv: cannot open the RomFS of program {index} ({}): {e}", path.display()));
                         Reply::err(io_err(&e))
                     }
                 }
@@ -306,19 +441,17 @@ impl Service for FspSrv {
                 let id = req.arg_u64(8);
                 let dlc = super::dlc_files(self.romfs.as_deref()).into_iter().find(|(i, _)| *i == id).map(|(_, p)| p);
                 if let Some(path) = &dlc {
-                    match File::open(path).and_then(|f| Ok((f.metadata()?.len(), f))) {
-                        Ok((size, file)) => {
+                    match Storage::open(path) {
+                        Ok(s) => {
                             ctx.log.push(format!("[swrc] fsp-srv: DLC {id:016x} from {}", path.display()));
-                            return Reply::ok().move_service(Box::new(Storage { file: std::sync::Arc::new(file), size }));
+                            return Reply::ok().move_service(Box::new(s));
                         }
                         Err(e) => return Reply::err(io_err(&e)),
                     }
                 }
                 let path = self.system_data.as_ref().map(|d| d.join(format!("{id:016x}.romfs")));
-                if let Some(Ok(file)) = path.as_ref().map(File::open)
-                    && let Ok(size) = file.metadata().map(|m| m.len())
-                {
-                    return Reply::ok().move_service(Box::new(Storage { file: std::sync::Arc::new(file), size }));
+                if let Some(Ok(s)) = path.as_deref().map(Storage::open) {
+                    return Reply::ok().move_service(Box::new(s));
                 }
                 ctx.log.push(format!(
                     "[swrc] fsp-srv: data {id:016x} is not here (system data comes from the console firmware with `swrc fonts`; DLC with Prepare game)"
@@ -503,6 +636,10 @@ impl FileSystem {
                 }
                 Err(e) => Reply::err(io_err(&e)),
             }),
+            // GetFileSystemAttribute (0xC0 bytes): no name or path length
+            // limits given (SDK 20 asks; KINGDOM HEARTS HD 1.5+2.5 ReMIX read
+            // the empty reply's leftovers as one and crashed).
+            16 => Reply::ok().with_data(&[0u8; 0xC0]),
             c => unknown(ctx, "IFileSystem", c),
         }
     }

@@ -135,6 +135,19 @@ pub fn set_view_levels(on: bool) {
     VIEW_LEVELS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static MINMAX_SAMPLERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Samplers with a min or max reduction filter made as such (quirks.rs:
+/// Legends: Z-A builds its depth pyramid with a min sampler); off, every
+/// sampler averages as before. Per game until other games are checked.
+pub fn set_minmax_samplers(on: bool) {
+    MINMAX_SAMPLERS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn minmax_samplers() -> bool {
+    MINMAX_SAMPLERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn view_levels() -> bool {
     VIEW_LEVELS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -346,6 +359,8 @@ pub struct Device {
     pub max_push: u32,
     /// samplerAnisotropy.
     pub anisotropy: bool,
+    /// samplerFilterMinmax: min/max reduction samplers.
+    pub minmax: bool,
     /// Occlusion queries count samples, not just "any".
     pub precise_queries: bool,
     /// VK_EXT_attachment_feedback_loop_layout, with barriers inside dynamic
@@ -676,6 +691,7 @@ impl Device {
             push,
             max_push,
             anisotropy: core.sampler_anisotropy != 0,
+            minmax: v12.sampler_filter_minmax != 0,
             precise_queries: core.occlusion_query_precise != 0,
             feedback_loop,
             gpl,

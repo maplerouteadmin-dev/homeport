@@ -10,6 +10,7 @@ pub mod hooks;
 pub mod image;
 pub mod jumptable;
 pub mod lift;
+pub mod patch;
 pub mod remote;
 
 use serde::Serialize;
@@ -33,6 +34,8 @@ pub enum Error {
     Image(String),
     #[error("C build failed: {0}")]
     Compile(String),
+    #[error("invalid code patch: {0}")]
+    Patch(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -59,6 +62,12 @@ pub struct Report {
     pub imports: Vec<image::Import>,
     pub modules: Vec<image::ModuleLayout>,
     pub files: Vec<String>,
+    /// User-supplied IPS/pchtxt files whose build ID matched an NSO.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied_patches: Vec<patch::AppliedPatch>,
+    /// Every IPS/pchtxt file given (`--patches`), applied or not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub code_patches: Vec<patch::GivenPatch>,
 }
 
 /// `swrc_modules.json`: how `swrc run` maps and starts the image.
@@ -89,8 +98,13 @@ pub fn recompile_set(inputs: &[(String, &[u8])], cfg: &Config) -> Result<Output>
 
 /// [`recompile_set`] reporting progress.
 pub fn recompile_set_with(inputs: &[(String, &[u8])], cfg: &Config, progress: Progress) -> Result<Output> {
+    recompile_set_with_patches(inputs, cfg, &[], progress)
+}
+
+/// [`recompile_set_with`] with code patches applied before analysis.
+pub fn recompile_set_with_patches(inputs: &[(String, &[u8])], cfg: &Config, patches: &[patch::Patch], progress: Progress) -> Result<Output> {
     progress("load", 0, inputs.len() as u64);
-    let mut img = image::load_set(inputs, cfg.load_base())?;
+    let (mut img, applied_patches) = image::load_set_patched(inputs, cfg.load_base(), patches)?;
     // Game-specific instruction patches (hooks.rs), before analysis.
     let patched = hooks::patch(inputs, &mut img);
     if patched > 0 {
@@ -193,6 +207,21 @@ pub fn recompile_set_with(inputs: &[(String, &[u8])], cfg: &Config, progress: Pr
         imports: img.imports.clone(),
         modules: img.modules.clone(),
         files: files.iter().map(|f| f.path.clone()).collect(),
+        code_patches: patches
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let mine = || applied_patches.iter().filter(move |a| a.patch == i);
+                patch::GivenPatch {
+                    applied: mine().any(|a| a.left_out.is_none()),
+                    left_out: mine().find_map(|a| a.left_out.clone()),
+                    file: p.file.display().to_string(),
+                    sha256: p.sha256.clone(),
+                    build_id: p.build_id_hex(),
+                }
+            })
+            .collect(),
+        applied_patches,
     };
     Ok(Output { report, files, streamed })
 }

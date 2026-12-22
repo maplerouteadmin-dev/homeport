@@ -75,54 +75,275 @@ impl Remote {
     }
 }
 
-fn read_remote(dir: &Path) -> Vec<Remote> {
-    let Some(v) = std::fs::read_to_string(dir.join("saves.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-    else {
-        return Vec::new();
-    };
-    v.get("saves")
-        .and_then(|s| s.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|s| {
-            let text = |k: &str| s.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
-            let num = |k: &str| s.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-            let uid = text("uid");
-            // A uid is a plain folder name.
-            (!uid.is_empty() && uid.chars().all(|c| c.is_ascii_alphanumeric())).then(|| Remote {
-                uid,
-                name: text("name"),
-                last_played: num("last_played"),
-                play_secs: num("play_secs"),
-                device: text("device"),
-                players: swrc_profiles::parse_players(s.get("players").unwrap_or(&serde_json::Value::Null)),
-            })
-        })
-        .collect()
+/// What a save in the sync folder holds, as written by the computer that
+/// put it there: its folders, and each file's size and SHA-256. Syncthing
+/// (or a cloud drive) brings files over one by one, and saves.json can
+/// arrive before all of a save's files have; a save is only brought in once
+/// its files match this list (else half a new save and half an old one
+/// could come in, and then count as up to date).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Manifest {
+    pub dirs: Vec<String>,
+    /// (path relative to the save's folder with '/', size, SHA-256 hex).
+    pub files: Vec<(String, u64, String)>,
 }
 
-fn write_remote(dir: &Path, saves: &[Remote]) -> std::io::Result<()> {
+impl Manifest {
+    fn to_json(&self) -> serde_json::Value {
+        let files: Vec<serde_json::Value> = self.files.iter().map(|(p, n, h)| serde_json::json!([p, n, h])).collect();
+        serde_json::json!({ "dirs": self.dirs, "files": files })
+    }
+
+    fn from_json(v: &serde_json::Value) -> Option<Manifest> {
+        let ok = |p: &str| !p.is_empty() && p.split('/').all(plain_part);
+        let dirs = v
+            .get("dirs")?
+            .as_array()?
+            .iter()
+            .map(|d| d.as_str().filter(|d| ok(d)).map(str::to_owned))
+            .collect::<Option<Vec<_>>>()?;
+        let files = v
+            .get("files")?
+            .as_array()?
+            .iter()
+            .map(|f| {
+                let f = f.as_array()?;
+                let (p, n, h) = (f.first()?.as_str()?, f.get(1)?.as_u64()?, f.get(2)?.as_str()?);
+                ok(p).then(|| (p.to_owned(), n, h.to_owned()))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Manifest { dirs, files })
+    }
+
+    /// The list for the save folder `dir` (Syncthing's own temporary and
+    /// conflict files left out).
+    pub fn of(dir: &Path) -> std::io::Result<Manifest> {
+        fn walk(prefix: &str, dir: &Path, m: &mut Manifest) -> std::io::Result<()> {
+            for e in std::fs::read_dir(dir)? {
+                let e = e?;
+                let name = e.file_name().to_string_lossy().into_owned();
+                if syncthing_own(&name) {
+                    continue;
+                }
+                // The same names a reader takes (from_json): a list it
+                // refused would leave it waiting for good.
+                if !plain_part(&name) {
+                    return Err(std::io::Error::other(format!("a save file's name can't be synced: {name}")));
+                }
+                let p = e.path();
+                let rel = format!("{prefix}{name}");
+                if e.file_type()?.is_dir() {
+                    m.dirs.push(rel.clone());
+                    walk(&format!("{rel}/"), &p, m)?;
+                } else {
+                    let size = e.metadata()?.len();
+                    m.files.push((rel, size, sha256_hex(&p)?));
+                }
+            }
+            Ok(())
+        }
+        let mut m = Manifest::default();
+        walk("", dir, &mut m)?;
+        m.dirs.sort();
+        m.files.sort();
+        Ok(m)
+    }
+
+    /// Whether every listed file is in `dir`, whole and as listed.
+    pub fn matches(&self, dir: &Path) -> bool {
+        let at = |rel: &str| rel.split('/').fold(dir.to_path_buf(), |p, c| p.join(c));
+        self.dirs.iter().all(|d| at(d).is_dir())
+            && self.files.iter().all(|(rel, size, sha)| {
+                let p = at(rel);
+                std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() == *size) && sha256_hex(&p).is_ok_and(|h| h == *sha)
+            })
+    }
+
+    /// Copies the listed folders and files (only those) from `from` to `to`.
+    fn copy(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        let at = |base: &Path, rel: &str| rel.split('/').fold(base.to_path_buf(), |p, c| p.join(c));
+        std::fs::create_dir_all(to)?;
+        for d in &self.dirs {
+            std::fs::create_dir_all(at(to, d))?;
+        }
+        for (rel, _, _) in &self.files {
+            let target = at(to, rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            synced_copy(&at(from, rel), &target)?;
+        }
+        Ok(())
+    }
+}
+
+/// A name a save's file list may hold: one plain name (on Windows no ':',
+/// which would make it a drive).
+fn plain_part(c: &str) -> bool {
+    !c.is_empty() && c != "." && c != ".." && !c.contains(['/', '\\']) && !(cfg!(windows) && c.contains(':'))
+}
+
+/// Flushes a copied file to the disk: a copy that replaces a save must be
+/// whole before the old one goes, even after a power cut.
+fn synced_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::copy(from, to)?;
+    std::fs::OpenOptions::new().write(true).open(to)?.sync_all()
+}
+
+/// Flushes a folder's entries (renames into it) where the system allows.
+fn sync_dir(dir: &Path) {
+    if cfg!(unix)
+        && let Ok(f) = std::fs::File::open(dir)
+    {
+        let _ = f.sync_all();
+    }
+}
+
+/// Syncthing's temporary files (a file still arriving) and conflict copies.
+fn syncthing_own(name: &str) -> bool {
+    (name.starts_with(".syncthing.") && name.ends_with(".tmp")) || name.starts_with("~syncthing~") || name.contains(".sync-conflict-")
+}
+
+fn sha256_hex(p: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut f = std::fs::File::open(p)?;
+    let mut h = Sha256::new();
+    std::io::copy(&mut f, &mut h)?;
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// A save's record in the sync folder, with its file list when the computer
+/// that wrote it made one (older Homeports don't).
+#[derive(Clone, Debug, PartialEq)]
+struct Listed {
+    r: Remote,
+    manifest: Option<Manifest>,
+    /// A list this Homeport can't read (kept as it was when written back):
+    /// the save waits, rather than being taken as from an older Homeport.
+    unread: Option<serde_json::Value>,
+}
+
+/// The saves in the sync folder's saves.json: none when there is none yet;
+/// None when it can't be read (half arrived, damaged), so nothing is
+/// written over it.
+fn read_listed(dir: &Path) -> Option<Vec<Listed>> {
+    let text = match std::fs::read_to_string(dir.join("saves.json")) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let v = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    let list = v.get("saves").and_then(|s| s.as_array())?;
+    Some(
+        list.iter()
+            .filter_map(|s| {
+                let r = remote_of(s)?;
+                let raw = s.get("manifest");
+                let manifest = raw.and_then(Manifest::from_json);
+                let unread = raw.filter(|_| manifest.is_none()).cloned();
+                Some(Listed { r, manifest, unread })
+            })
+            .collect(),
+    )
+}
+
+fn remote_of(s: &serde_json::Value) -> Option<Remote> {
+    let text = |k: &str| s.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
+    let num = |k: &str| s.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    let uid = text("uid");
+    // A uid is a plain folder name.
+    (!uid.is_empty() && uid.chars().all(|c| c.is_ascii_alphanumeric())).then(|| Remote {
+        uid,
+        name: text("name"),
+        last_played: num("last_played"),
+        play_secs: num("play_secs"),
+        device: text("device"),
+        players: swrc_profiles::parse_players(s.get("players").unwrap_or(&serde_json::Value::Null)),
+    })
+}
+
+fn write_listed(dir: &Path, saves: &[Listed]) -> std::io::Result<()> {
     let list: Vec<serde_json::Value> = saves
         .iter()
-        .map(|r| serde_json::json!({ "uid": r.uid, "name": r.name, "last_played": r.last_played, "play_secs": r.play_secs, "device": r.device, "players": r.players }))
+        .map(|Listed { r, manifest, unread }| {
+            let mut v = serde_json::json!({ "uid": r.uid, "name": r.name, "last_played": r.last_played, "play_secs": r.play_secs, "device": r.device, "players": r.players });
+            if let Some(m) = manifest {
+                v["manifest"] = m.to_json();
+            } else if let Some(u) = unread {
+                v["manifest"] = u.clone();
+            }
+            v
+        })
         .collect();
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join("saves.json.tmp");
-    std::fs::write(&tmp, serde_json::json!({ "saves": list }).to_string())?;
-    std::fs::rename(tmp, dir.join("saves.json"))
+    swrc_profiles::write_atomic(&dir.join("saves.json"), serde_json::json!({ "saves": list }).to_string().as_bytes())
 }
 
-/// Replaces `to` with a copy of `from` (via a temporary folder).
-fn replace_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    let tmp = to.with_extension("incoming");
+/// `to` with `.<what>` added to its name, beside it.
+fn beside(to: &Path, what: &str) -> PathBuf {
+    let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    to.with_file_name(format!("{name}.{what}"))
+}
+
+/// Replaces `to` with a copy of `from` (only the listed files, when
+/// `only`). The copy is made beside it first, and the two are swapped by
+/// renaming: if anything fails, `to` is as it was, never half deleted.
+pub(crate) fn replace_dir(from: &Path, to: &Path, only: Option<&Manifest>) -> std::io::Result<()> {
+    // An earlier swap stopped between its two renames: the save is back first.
+    recover(to)?;
+    let tmp = beside(to, "incoming");
     let _ = std::fs::remove_dir_all(&tmp);
-    copy_dir(from, &tmp)?;
-    if to.exists() {
-        std::fs::remove_dir_all(to)?;
+    let copied = match only {
+        Some(m) => m.copy(from, &tmp),
+        None => copy_dir(from, &tmp),
+    };
+    if let Err(e) = copied {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, to)
+    swap_in(&tmp, to)
+}
+
+/// Puts folder `new` in the place of `to` (which may not exist).
+fn swap_in(new: &Path, to: &Path) -> std::io::Result<()> {
+    let undo = |e: std::io::Error| {
+        let _ = std::fs::remove_dir_all(new);
+        Err(e)
+    };
+    // An earlier swap stopped between its two renames: the save is back first.
+    if let Err(e) = recover(to) {
+        return undo(e);
+    }
+    if std::fs::symlink_metadata(to).is_err() {
+        return std::fs::rename(new, to).or_else(undo);
+    }
+    let old = beside(to, "replaced");
+    // `to` is there: an old `.replaced` is a leftover copy of an older save.
+    let _ = std::fs::remove_dir_all(&old);
+    // Fails as a whole (a file in use): `to` stays as it is.
+    if let Err(e) = std::fs::rename(to, &old) {
+        return undo(e);
+    }
+    if let Err(e) = std::fs::rename(new, to) {
+        let _ = std::fs::rename(&old, to);
+        return undo(e);
+    }
+    if let Some(parent) = to.parent() {
+        sync_dir(parent);
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
+}
+
+/// A save folder `to` that a swap stopped half way left missing (Homeport
+/// closed or the power went between its two renames): its old copy,
+/// `<to>.replaced`, goes back in its place.
+pub(crate) fn recover(to: &Path) -> std::io::Result<()> {
+    let old = beside(to, "replaced");
+    if std::fs::symlink_metadata(to).is_err() && old.is_dir() {
+        std::fs::rename(&old, to)?;
+    }
+    Ok(())
 }
 
 pub fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -132,7 +353,7 @@ pub fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
         if e.file_type()?.is_dir() {
             copy_dir(&e.path(), &target)?;
         } else {
-            std::fs::copy(e.path(), &target)?;
+            synced_copy(&e.path(), &target)?;
         }
     }
     Ok(())
@@ -154,6 +375,11 @@ fn game_dir(game: &Path, root: &Path) -> Option<PathBuf> {
 /// game when it's newer than the copy here or new here; the copy here goes
 /// to save_backups first. Says what happened.
 pub fn bring_in(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thumb: &Path) -> Option<String> {
+    bring_in_listed(game, slots, r, files, thumb, None)
+}
+
+/// As `bring_in`, taking only the files `only` lists when given.
+fn bring_in_listed(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thumb: &Path, only: Option<&Manifest>) -> Option<String> {
     // Removed here: it stays removed here (the other computer keeps it).
     if slots.removed.contains(&r.uid) {
         return None;
@@ -170,7 +396,7 @@ pub fn bring_in(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thumb:
             s.uid = crate::games::new_uid();
             s.synced = 0;
             s.name = forked.clone();
-            let added = add_new(game, slots, r, files, thumb)?;
+            let added = add_new(game, slots, r, files, thumb, only)?;
             Some(format!(
                 "\"{}\" was played on both computers, so both are kept: yours is now \"{forked}\", and {added}",
                 r.name
@@ -186,7 +412,7 @@ pub fn bring_in(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thumb:
                     return None;
                 }
             }
-            replace_dir(files, &here).ok()?;
+            replace_dir(files, &here, only).ok()?;
             let _ = std::fs::create_dir_all(game.join("save_thumbs"));
             let _ = std::fs::copy(thumb, thumb_path(game, &local.id));
             let name = slots.unique_name(&r.name, &r.uid, &r.device);
@@ -204,13 +430,13 @@ pub fn bring_in(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thumb:
             slots.slots[i].players = swrc_profiles::union_players(&slots.slots[i].players, &r.players);
             None
         }
-        None => add_new(game, slots, r, files, thumb).map(|added| format!("{}{}", added[..1].to_uppercase(), &added[1..])),
+        None => add_new(game, slots, r, files, thumb, only).map(|added| format!("{}{}", added[..1].to_uppercase(), &added[1..])),
     }
 }
 
 /// Adds save `r` here as a save of its own (a name no other save here
 /// has). Says what happened.
-fn add_new(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thumb: &Path) -> Option<String> {
+fn add_new(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thumb: &Path, only: Option<&Manifest>) -> Option<String> {
     {
         {
             // An empty, never played save (the one every game starts with)
@@ -225,7 +451,7 @@ fn add_new(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thumb: &Pat
                 None => slots.add(game, &name),
             };
             let here = game.join(&slots.get(&id).unwrap().dir);
-            if replace_dir(files, &here).is_err() {
+            if replace_dir(files, &here, only).is_err() {
                 slots.slots.retain(|s| s.id != id);
                 return None;
             }
@@ -244,13 +470,20 @@ fn add_new(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thumb: &Pat
 pub fn pull(game: &Path, root: &Path) -> Vec<String> {
     let Some(dir) = game_dir(game, root) else { return Vec::new() };
     let mut notes = Vec::new();
+    let _lock = crate::games::lock_saves(game);
     let mut slots = Slots::load(game);
-    for r in read_remote(&dir) {
+    for Listed { r, manifest, unread } in read_listed(&dir).unwrap_or_default() {
         let files = dir.join(&r.uid);
-        if !files.is_dir() {
-            continue; // not arrived yet
+        if !files.is_dir() || unread.is_some() {
+            continue; // not arrived yet (or listed in a way this can't check)
         }
-        notes.extend(bring_in(game, &mut slots, &r, &files, &dir.join(format!("{}.png", r.uid))));
+        // Brought in only when newer (or new) here: then only once all of
+        // its files have arrived as listed.
+        let wanted = !slots.slots.iter().any(|s| s.uid == r.uid && s.last_played >= r.last_played);
+        if wanted && manifest.as_ref().is_some_and(|m| !m.matches(&files)) {
+            continue; // not all arrived yet
+        }
+        notes.extend(bring_in_listed(game, &mut slots, &r, &files, &dir.join(format!("{}.png", r.uid)), manifest.as_ref()));
     }
     slots.store(game);
     notes
@@ -265,25 +498,30 @@ pub fn push(game: &Path, root: &Path, id: &str) -> Result<(), String> {
     if !here.is_dir() {
         return Ok(()); // nothing saved yet
     }
-    let mut remote = read_remote(&dir);
+    // A list that can't be read (half arrived, damaged) isn't written
+    // over: the other computers' saves are in it.
+    let mut remote = read_listed(&dir).ok_or("the sync folder's save list can't be read just now; it syncs next time")?;
     // Never replace a newer save from elsewhere (it's pulled first).
-    if remote.iter().any(|r| r.uid == s.uid && r.last_played > s.last_played) {
+    if remote.iter().any(|l| l.r.uid == s.uid && l.r.last_played > s.last_played) {
         return Ok(());
     }
-    replace_dir(&here, &dir.join(&s.uid)).map_err(|e| format!("could not sync the save: {e}"))?;
+    let there = dir.join(&s.uid);
+    replace_dir(&here, &there, None).map_err(|e| format!("could not sync the save: {e}"))?;
+    let manifest = Manifest::of(&there).map_err(|e| format!("could not sync the save: {e}"))?;
     let _ = std::fs::copy(thumb_path(game, id), dir.join(format!("{}.png", s.uid)));
-    let rec = Remote::of(s);
-    match remote.iter_mut().find(|r| r.uid == s.uid) {
-        Some(r) => *r = rec,
+    let rec = Listed { r: Remote::of(s), manifest: Some(manifest), unread: None };
+    match remote.iter_mut().find(|l| l.r.uid == s.uid) {
+        Some(l) => *l = rec,
         None => remote.push(rec),
     }
-    write_remote(&dir, &remote).map_err(|e| format!("could not sync the save list: {e}"))?;
+    write_listed(&dir, &remote).map_err(|e| format!("could not sync the save list: {e}"))?;
     mark_synced(game, id);
     Ok(())
 }
 
 /// Save `id` matches the other computers' copy as of its last play.
 pub fn mark_synced(game: &Path, id: &str) {
+    let _lock = crate::games::lock_saves(game);
     let mut all = Slots::load(game);
     if let Some(s) = all.slots.iter_mut().find(|s| s.id == id) {
         s.synced = s.last_played;
@@ -473,6 +711,95 @@ mod tests {
         let id = slots.slots.iter().find(|s| s.uid == "abc123").unwrap().id.clone();
         slots.remove(&game, &id).unwrap();
         assert!(bring_in(&game, &mut slots, &other, &incoming, &thumb).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Syncthing brings a save's files one by one: a save whose files
+    /// haven't all arrived isn't brought in (else half old, half new, and
+    /// counted as up to date); once they have, only the listed files come.
+    #[test]
+    fn half_arrived_save_waits() {
+        let base = std::env::temp_dir().join(format!("hp_sync3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (pc, deck, root) = (base.join("pc"), base.join("deck"), base.join("sync"));
+        for g in [&pc, &deck] {
+            std::fs::create_dir_all(g.join("save")).unwrap();
+            std::fs::write(g.join("meta.json"), r#"{"title_id":"01008db008c2c000"}"#).unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(pc.join("save").join("villager0")).unwrap();
+        std::fs::create_dir_all(pc.join("save").join("empty")).unwrap();
+        std::fs::write(pc.join("save").join("main.dat"), b"island v2").unwrap();
+        std::fs::write(pc.join("save").join("villager0").join("personal.dat"), b"me v2").unwrap();
+        let mut s = Slots::load(&pc);
+        s.slots[0].last_played = 100;
+        s.store(&pc);
+        push(&pc, &root, "1").unwrap();
+        let uid = s.slots[0].uid.clone();
+        let there = root.join("01008db008c2c000").join(&uid);
+        // One file is still the old one, and Syncthing's temporary file and
+        // a file the save no longer has are there too.
+        std::fs::write(there.join("villager0").join("personal.dat"), b"me v1").unwrap();
+        std::fs::write(there.join(".syncthing.main.dat.tmp"), b"partial").unwrap();
+        std::fs::write(there.join("stale.dat"), b"gone").unwrap();
+        assert!(pull(&deck, &root).is_empty());
+        assert!(!Slots::load(&deck).slots.iter().any(|x| x.uid == uid));
+        // The rest arrives.
+        std::fs::write(there.join("villager0").join("personal.dat"), b"me v2").unwrap();
+        assert_eq!(pull(&deck, &root).len(), 1);
+        let d = Slots::load(&deck);
+        let got = deck.join(&d.slots.iter().find(|x| x.uid == uid).unwrap().dir);
+        assert_eq!(std::fs::read(got.join("villager0").join("personal.dat")).unwrap(), b"me v2");
+        assert_eq!(std::fs::read(got.join("main.dat")).unwrap(), b"island v2");
+        assert!(got.join("empty").is_dir());
+        assert!(!got.join("stale.dat").exists() && !got.join(".syncthing.main.dat.tmp").exists());
+        // A list this Homeport can't read (a later version's, say) isn't taken
+        // for one from an older Homeport: the save waits.
+        let list = root.join("01008db008c2c000").join("saves.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+        v["saves"][0]["last_played"] = 500.into();
+        v["saves"][0]["manifest"] = serde_json::json!({ "files": "not a list" });
+        std::fs::write(&list, v.to_string()).unwrap();
+        assert!(pull(&deck, &root).is_empty());
+        // A save list that can't be read isn't written over.
+        let list = root.join("01008db008c2c000").join("saves.json");
+        std::fs::write(&list, b"{\"saves\": [").unwrap();
+        assert!(push(&pc, &root, "1").is_err());
+        assert_eq!(std::fs::read(&list).unwrap(), b"{\"saves\": [");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A swap that can't finish leaves the save as it was.
+    #[test]
+    fn failed_swap_keeps_the_save() {
+        let base = std::env::temp_dir().join(format!("hp_swap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("save")).unwrap();
+        std::fs::write(base.join("save").join("main"), b"progress").unwrap();
+        assert!(swap_in(&base.join("not there"), &base.join("save")).is_err());
+        assert_eq!(std::fs::read(base.join("save").join("main")).unwrap(), b"progress");
+        // A copy that fails (its source isn't there) changes nothing.
+        assert!(replace_dir(&base.join("not there"), &base.join("save"), None).is_err());
+        assert_eq!(std::fs::read(base.join("save").join("main")).unwrap(), b"progress");
+        // And one that works replaces it whole.
+        std::fs::create_dir_all(base.join("new")).unwrap();
+        std::fs::write(base.join("new").join("other"), b"newer").unwrap();
+        replace_dir(&base.join("new"), &base.join("save"), None).unwrap();
+        assert!(!base.join("save").join("main").exists());
+        assert_eq!(std::fs::read(base.join("save").join("other")).unwrap(), b"newer");
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 2, "nothing left beside it");
+        // Stopped between the two renames (the save only as save.replaced):
+        // the next swap puts it back first, and never deletes it.
+        std::fs::rename(base.join("save"), base.join("save.replaced")).unwrap();
+        assert!(replace_dir(&base.join("not there"), &base.join("save"), None).is_err());
+        assert_eq!(std::fs::read(base.join("save").join("other")).unwrap(), b"newer");
+        // Loading the game's saves does it too.
+        std::fs::rename(base.join("save"), base.join("save.replaced")).unwrap();
+        std::fs::write(base.join("saves.json"), br#"{"current":"1","slots":[{"id":"1","name":"A","dir":"save"}]}"#).unwrap();
+        let slots = Slots::load(&base);
+        assert_eq!(slots.slots.len(), 1, "the list was read");
+        assert_eq!(std::fs::read(base.join("save").join("other")).unwrap(), b"newer");
+        assert!(!base.join("save.replaced").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 

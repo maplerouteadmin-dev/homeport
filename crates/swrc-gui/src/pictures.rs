@@ -5,9 +5,8 @@
 use eframe::{egui, egui_wgpu, wgpu};
 
 pub struct Stage {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    renderer: egui_wgpu::Renderer,
+    /// None: frames are only laid out, never drawn (tests without a GPU).
+    gpu: Option<Gpu>,
     pub ctx: egui::Context,
     pub time: f64,
     /// Pixels, and pixels a point.
@@ -16,6 +15,17 @@ pub struct Stage {
     /// What the last frame showed (with accesskit on): each labelled
     /// widget's words, place, and whether it can be used.
     pub nodes: Vec<(String, egui::Rect, bool)>,
+    /// The widget with the keyboard (and controller) focus: its words and place.
+    pub focus: Option<(String, egui::Rect)>,
+    /// Every widget that can take the focus (buttons, boxes, fields, links):
+    /// its words and place, from the last frame.
+    pub focusable: Vec<(String, egui::Rect)>,
+}
+
+struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    renderer: egui_wgpu::Renderer,
 }
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -26,7 +36,12 @@ impl Stage {
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("a GPU");
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("a device");
         let renderer = egui_wgpu::Renderer::new(&device, FORMAT, Default::default());
-        Stage { device, queue, renderer, ctx: egui::Context::default(), time: 0.0, size, scale, nodes: Vec::new() }
+        Stage { gpu: Some(Gpu { device, queue, renderer }), ..Stage::without_gpu(size, scale) }
+    }
+
+    /// Laid out and read, never drawn: no pictures.
+    pub fn without_gpu(size: (u32, u32), scale: f32) -> Stage {
+        Stage { gpu: None, ctx: egui::Context::default(), time: 0.0, size, scale, nodes: Vec::new(), focus: None, focusable: Vec::new() }
     }
 
     /// A different window size from the next frame on.
@@ -81,14 +96,28 @@ impl Stage {
                     Some((label, r, !n.is_disabled()))
                 })
                 .collect();
+            let words = |n: &eframe::egui::accesskit::Node| n.label().or(n.value()).unwrap_or_default().to_owned();
+            let place = |n: &eframe::egui::accesskit::Node| {
+                n.bounds().map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))).unwrap_or(egui::Rect::NOTHING)
+            };
+            self.focus = tree.nodes.iter().find(|(id, _)| *id == tree.focus).map(|(_, n)| (words(n), place(n)));
+            use eframe::egui::accesskit::Role;
+            self.focusable = tree
+                .nodes
+                .iter()
+                .filter(|(_, n)| !n.is_disabled() && matches!(n.role(), Role::Button | Role::CheckBox | Role::RadioButton | Role::TextInput | Role::MultilineTextInput | Role::Link | Role::ComboBox | Role::Slider | Role::SpinButton | Role::Tab))
+                .map(|(_, n)| (words(n), place(n)))
+                .collect();
         }
         let delay = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(std::time::Duration::MAX);
+        let Some(gpu) = &mut self.gpu else { return (delay, None) };
         for (id, d) in &out.textures_delta.set {
-            self.renderer.update_texture(&self.device, &self.queue, *id, d);
+            gpu.renderer.update_texture(&gpu.device, &gpu.queue, *id, d);
         }
         let picture = keep.then(|| self.draw(out.shapes, out.pixels_per_point));
+        let gpu = self.gpu.as_mut().unwrap();
         for id in &out.textures_delta.free {
-            self.renderer.free_texture(id);
+            gpu.renderer.free_texture(id);
         }
         (delay, picture)
     }
@@ -96,9 +125,10 @@ impl Stage {
     fn draw(&mut self, shapes: Vec<egui::epaint::ClippedShape>, ppp: f32) -> image::RgbaImage {
         let (w, h) = self.size;
         let jobs = self.ctx.tessellate(shapes, ppp);
+        let Gpu { device, queue, renderer } = self.gpu.as_mut().unwrap();
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: ppp };
         let extent = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+        let target = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: extent,
             mip_level_count: 1,
@@ -109,8 +139,8 @@ impl Stage {
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        let more = self.renderer.update_buffers(&self.device, &self.queue, &mut enc, &jobs, &screen);
+        let mut enc = device.create_command_encoder(&Default::default());
+        let more = renderer.update_buffers(&device, &queue, &mut enc, &jobs, &screen);
         {
             let mut pass = enc
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -123,10 +153,10 @@ impl Stage {
                     ..Default::default()
                 })
                 .forget_lifetime();
-            self.renderer.render(&mut pass, &jobs, &screen);
+            renderer.render(&mut pass, &jobs, &screen);
         }
         let row = (w * 4).next_multiple_of(256);
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: (row * h) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
@@ -140,9 +170,9 @@ impl Stage {
             },
             extent,
         );
-        self.queue.submit(more.into_iter().chain([enc.finish()]));
+        queue.submit(more.into_iter().chain([enc.finish()]));
         buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
-        self.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let data = buffer.slice(..).get_mapped_range();
         let pixels: Vec<u8> = data.chunks(row as usize).flat_map(|r| &r[..w as usize * 4]).copied().collect();
         image::RgbaImage::from_raw(w, h, pixels).unwrap()

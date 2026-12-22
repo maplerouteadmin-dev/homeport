@@ -3963,6 +3963,7 @@ impl Drop for Backend {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::memory::{perm, state};
 
@@ -4029,6 +4030,9 @@ mod tests {
 
     #[test]
     fn clears_and_copies_on_the_gpu() {
+        if crate::ran_alone("vk::backend::tests::clears_and_copies_on_the_gpu") {
+            return;
+        }
         let mut b = match Backend::new() {
             Ok(b) => b,
             Err(e) => return eprintln!("SKIPPED: {e}"),
@@ -4098,6 +4102,36 @@ mod tests {
         assert_eq!(px(&c, 5, 3), [0, 0, 255, 255]);
         assert_eq!(px(&c, 20, 10), [255, 0, 0, 255]);
         eprintln!("{:?}", b.stats);
+    }
+
+    #[test]
+    fn masked_clears_preserve_unmasked_channels() {
+        if crate::ran_alone("vk::backend::tests::masked_clears_preserve_unmasked_channels") {
+            return;
+        }
+        let mut b = match Backend::new() {
+            Ok(b) => b,
+            Err(e) => return eprintln!("SKIPPED: {e}"),
+        };
+        let mut mem = GuestMemory::new().unwrap();
+        mem.map(0x1000_0000, 0x10_0000, state::HEAP, perm::RW).unwrap();
+        let surface = Surface {
+            addr: 0x1000_0000,
+            width: 4,
+            height: 4,
+            format: 0x25,
+            tile_h: 0,
+            stride: 16,
+            ..Default::default()
+        };
+        let key = b.image(&mem, surface).unwrap();
+        b.set_targets(vec![Some(key)], None);
+        let red = vk::ClearColorValue { float32: [1.0, 0.0, 0.0, 1.0] };
+        let blue = vk::ClearColorValue { float32: [0.0, 0.0, 1.0, 0.0] };
+        b.clear(Clear::Color { index: 0, value: red }, Rect::full());
+        b.clear_masked(0, blue, 0x4, Rect::full());
+        b.download(&mut mem, key).unwrap();
+        assert_eq!(mem.read_vec(surface.addr, 4).unwrap(), [255, 0, 255, 255]);
     }
 }
 

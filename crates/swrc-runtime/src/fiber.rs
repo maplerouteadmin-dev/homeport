@@ -152,6 +152,16 @@ fn dispatch(call: &mut GuestCall) {
     let m = call.m;
     let (save, to) = (call.cpu.x[0], call.cpu.x[1]);
     let me = os::current();
+    // The fiber running this is alive: a thread turned into a host fiber
+    // (ConvertThreadToFiber) can get the address of one deleted before, and
+    // was then reported as "resuming deleted host" each time it was resumed
+    // (Legends: Z-A, hundreds of times, harmless).
+    {
+        let mut dead = DEAD.lock().unwrap();
+        if dead.remove(&me) && crate::env_flag!("SWRC_FIBERLOG") {
+            eprintln!("[fiber] host {me:x} (running) had a deleted fiber's address");
+        }
+    }
     let my_cpu: *mut Cpu = call.cpu;
     // *save gets a cookie only this switch writes (misaligned: no context
     // InitializeFiber makes can equal it), so a slot given a new context
@@ -274,7 +284,44 @@ fn run_fiber(start: Box<Start>) {
         "swrc: a fiber's entry 0x{entry:x} returned (halt {code}); its thread stops [x30 {:x} sp {:x} unwind {:x} cpu {:x}]",
         cpu.x[30], cpu.x[31], cpu.unwind, &*cpu as *const Cpu as usize
     );
+    // The whole program is stopping (a fatal error, an exit, or
+    // ExecuteProgram handing over to another program of the title: Kingdom
+    // Hearts II going back to the collection's menu halts its fibers this
+    // way). A host fiber can't return, but this thread's own context can:
+    // it is resumed halted, unwinds and ends the thread, and the run ends
+    // and says why. If that context isn't parked here (another thread runs
+    // it), the process stops as before.
+    if (code == crate::cpu::halt::FATAL || code == crate::cpu::halt::EXIT_PROCESS) && go_home(&cpu, code) {
+        unreachable!("a stopped fiber was resumed");
+    }
     std::process::exit(101);
+}
+
+/// Switches from a stopped fiber to this thread's own context, halted with
+/// `code`, if it is parked; the fiber is dropped. False if it isn't parked.
+#[inline(never)]
+fn go_home(cpu: &Cpu, code: u32) -> bool {
+    let (home, me) = (os::home(), os::current());
+    if home == 0 || home == me {
+        return false;
+    }
+    let found = {
+        let mut g = PARKED.lock().unwrap();
+        let map = g.get_or_insert_with(HashMap::new);
+        let slot = map.iter().find(|(_, s)| matches!(s, Slot::Parked(p) if p.host == home)).map(|(k, _)| *k);
+        slot.and_then(|k| match map.remove(&k) {
+            Some(Slot::Parked(p)) => Some(p),
+            _ => None,
+        })
+    };
+    let Some(p) = found else { return false };
+    let to = unsafe { &mut *(p.cpu as *mut Cpu) };
+    to.halt = code;
+    // Dropped once the switch lands (slot 0 is no slot).
+    set_pending(0, Parked { host: me, cpu: cpu as *const Cpu as usize, sp: 0 }, true);
+    eprintln!("swrc: the thread goes back to its own context to stop");
+    os::switch(p.host);
+    true
 }
 
 #[cfg(windows)]
@@ -286,6 +333,7 @@ mod os {
 
     thread_local! {
         static CURRENT: Cell<usize> = const { Cell::new(0) };
+        static HOME: Cell<usize> = const { Cell::new(0) };
     }
 
     /// This thread's current host fiber (the thread turned into one first).
@@ -296,9 +344,17 @@ mod os {
                 let f = unsafe { ConvertThreadToFiber(std::ptr::null()) };
                 assert!(!f.is_null(), "ConvertThreadToFiber failed");
                 c.set(f as usize);
+                HOME.with(|h| h.set(f as usize));
             }
             c.get()
         })
+    }
+
+    /// The host fiber this thread was turned into (its own context), 0 if
+    /// it never switched.
+    #[inline(never)]
+    pub fn home() -> usize {
+        HOME.with(|h| h.get())
     }
 
     #[inline(never)]
@@ -339,6 +395,7 @@ mod os {
 
     thread_local! {
         static CURRENT: Cell<usize> = const { Cell::new(0) };
+        static HOME: Cell<usize> = const { Cell::new(0) };
     }
 
     #[inline(never)]
@@ -347,9 +404,16 @@ mod os {
             if c.get() == 0 {
                 let ctx = Box::new(Ctx { uc: unsafe { std::mem::zeroed() }, _stack: Vec::new() });
                 c.set(Box::into_raw(ctx) as usize);
+                HOME.with(|h| h.set(c.get()));
             }
             c.get()
         })
+    }
+
+    /// The context this thread started in (its own), 0 if it never switched.
+    #[inline(never)]
+    pub fn home() -> usize {
+        HOME.with(|h| h.get())
     }
 
     #[inline(never)]

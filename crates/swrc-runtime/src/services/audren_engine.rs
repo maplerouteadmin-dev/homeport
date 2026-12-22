@@ -1410,6 +1410,9 @@ mod tests {
     /// not the left-only buffer the voice was mixed into.
     #[test]
     fn aux_returns_replace_their_mix_buffers() {
+        if crate::ran_alone("services::audren_engine::tests::aux_returns_replace_their_mix_buffers") {
+            return;
+        }
         use crate::memory::{perm, state};
         let mut m = GuestMemory::new().unwrap();
         m.map(0x20_0000, 0x10000, state::HEAP, perm::RW).unwrap();

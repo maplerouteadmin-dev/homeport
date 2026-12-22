@@ -1,7 +1,8 @@
 //! Shared warm-up lists: the pipeline keys players' games built, pooled per
 //! game build so that a first visit to an area finds its pipelines already
-//! built (see the runtime's `vk::pipeline::warm_list`). Opt-in, off by
-//! default; Homeport's settings turn it on and name the server.
+//! built (see the runtime's `vk::pipeline::warm_list`). On by default
+//! since 0.4.0, and the player can turn it off; Homeport's settings hold
+//! that and name the server.
 //!
 //! What a key holds (and so all that is ever sent): the names of the game's
 //! translated shaders (`vs_` + 24 hex digits of a hash of the shader's code
@@ -53,6 +54,11 @@ pub const FORMAT: u64 = 1;
 pub const MAX_KEYS_PER_UPLOAD: usize = 50_000;
 pub const MAX_KEY_BYTES: usize = 2048;
 pub const MAX_UPLOAD_BYTES: usize = 16 << 20;
+/// A downloaded list: at most this big and this many keys (a server keeps
+/// at most 100 000 confirmed keys per game build; anything past these is a
+/// broken or hostile answer, refused or cut short, never a crash).
+pub const MAX_SHARED_BYTES: usize = 64 << 20;
+pub const MAX_SHARED_KEYS: usize = 100_000;
 
 const STAGES: [&str; 6] = ["vs", "tcs", "tes", "gs", "ps", "cs"];
 const FIELDS: [&str; 14] = ["s", "a", "st", "c", "d", "sc", "b", "l", "pm", "tc", "dc", "dm", "pp", "atc"];
@@ -200,35 +206,82 @@ impl Upload {
         if body.len() > MAX_UPLOAD_BYTES {
             return Err("too large".into());
         }
-        let v: Value = serde_json::from_slice(body).map_err(|_| "not JSON")?;
-        let o = v.as_object().ok_or("not an object")?;
-        if o.keys().any(|k| !["format", "title", "build", "uploader", "keys"].contains(&k.as_str())) {
-            return Err("unknown field".into());
-        }
-        if o.get("format").and_then(Value::as_u64) != Some(FORMAT) {
+        // Read straight into typed fields, not a `Value` tree: a tree of a
+        // hostile 16 MB upload (say, millions of small numbers) takes ten
+        // times or more its size in memory; this takes about its size.
+        let u: UploadIn = serde_json::from_slice(body).map_err(|_| "not in the format")?;
+        if u.format != FORMAT {
             return Err("unknown format".into());
         }
-        let text = |k: &str| o.get(k).and_then(Value::as_str).map(str::to_owned).ok_or(format!("no {k}"));
-        let (title, build, uploader) = (text("title")?, text("build")?, text("uploader")?);
-        if !valid_game(&title, &build) {
+        if !valid_game(&u.title, &u.build) {
             return Err("not a supported game build".into());
         }
-        if !valid_uploader(&uploader) {
+        if !valid_uploader(&u.uploader) {
             return Err("bad uploader id".into());
         }
-        let list = o.get("keys").and_then(Value::as_array).ok_or("no keys")?;
-        if list.len() > MAX_KEYS_PER_UPLOAD {
+        if u.keys.len() > MAX_KEYS_PER_UPLOAD {
             return Err("too many keys".into());
         }
         let mut seen = std::collections::HashSet::new();
         let mut keys = Vec::new();
-        for k in list {
-            let k = canonical_key(k).ok_or("a key isn't in the format")?.to_string();
+        for k in &u.keys {
+            let k = k.canonical().ok_or("a key isn't in the format")?;
             if seen.insert(k.clone()) {
                 keys.push(k);
             }
         }
-        Ok(Upload { title, build, uploader, keys })
+        Ok(Upload { title: u.title, build: u.build, uploader: u.uploader, keys })
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadIn {
+    format: u64,
+    title: String,
+    build: String,
+    uploader: String,
+    keys: Vec<KeyIn>,
+}
+
+/// A key as read from JSON into typed fields (for reading big lists
+/// without a `Value` tree); `canonical` checks it like `canonical_key`.
+#[derive(serde::Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct KeyIn {
+    s: Vec<String>,
+    a: Vec<[u64; 4]>,
+    st: Vec<(u64, bool)>,
+    c: Vec<u64>,
+    d: u64,
+    sc: u64,
+    b: Vec<[u64; 8]>,
+    #[serde(default)]
+    l: Option<u64>,
+    pm: u64,
+    tc: u64,
+    dc: bool,
+    dm: bool,
+    pp: u64,
+    #[serde(default)]
+    atc: bool,
+}
+
+impl KeyIn {
+    /// The key in canonical form (`canonical_key`), None if anything is off.
+    pub fn canonical(&self) -> Option<String> {
+        // The lengths first, so a huge list is never built into a tree.
+        if self.s.len() > 5 || self.a.len() > 32 || self.st.len() > 32 || self.c.len() > 8 || self.b.len() > 8 {
+            return None;
+        }
+        if self.s.iter().any(|s| s.len() > 64) {
+            return None;
+        }
+        let v = json!({
+            "s": self.s, "a": self.a, "st": self.st, "c": self.c, "d": self.d, "sc": self.sc, "b": self.b,
+            "l": self.l, "pm": self.pm, "tc": self.tc, "dc": self.dc, "dm": self.dm, "pp": self.pp, "atc": self.atc,
+        });
+        canonical_key(&v).map(|v| v.to_string())
     }
 }
 
@@ -258,6 +311,9 @@ impl Shared {
     /// Reads a downloaded list for this game build; keys not in the format
     /// are dropped (one bad key doesn't cost the rest).
     pub fn parse(body: &[u8], title: &str, build: &str) -> Result<Shared, String> {
+        if body.len() > MAX_SHARED_BYTES {
+            return Err("too large".into());
+        }
         let v: Value = serde_json::from_slice(body).map_err(|_| "not JSON")?;
         if v.get("format").and_then(Value::as_u64) != Some(FORMAT) {
             return Err("unknown format".into());
@@ -274,6 +330,7 @@ impl Shared {
             .filter_map(canonical_key)
             .map(|k| k.to_string())
             .filter(|k| seen.insert(k.clone()))
+            .take(MAX_SHARED_KEYS)
             .collect();
         Ok(Shared { title: title.into(), build: build.into(), keys })
     }
@@ -433,11 +490,219 @@ mod tests {
     }
 
     #[test]
+    fn bad_downloads_are_refused_without_a_panic() {
+        let good = Shared { title: SHIELD.into(), build: SHIELD_BUILD.into(), keys: vec![LINE.into()] }.to_json();
+        let mut bad: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"null".to_vec(),
+            b"[]".to_vec(),
+            b"<html>502 Bad Gateway</html>".to_vec(),
+            vec![0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0],      // gzip bytes curl didn't unpack
+            vec![0xff, 0xfe, 0x00, 0x7b, 0x80, 0x81], // not UTF-8
+            "[".repeat(10_000).into_bytes(),          // nested past serde's limit
+            br#"{"format":2,"title":"01008db008c2c000","build":"A16802625E7826BF83B6F9708E475B912A9AB7DF","keys":[]}"#.to_vec(),
+            br#"{"format":"1","title":"01008db008c2c000","build":"A16802625E7826BF83B6F9708E475B912A9AB7DF","keys":[]}"#.to_vec(),
+            br#"{"format":1,"title":"01008db008c2c000","build":"A16802625E7826BF83B6F9708E475B912A9AB7DF","keys":{}}"#.to_vec(),
+            br#"{"format":1,"title":"01008db008c2c000","build":"A16802625E7826BF83B6F9708E475B912A9AB7DF"}"#.to_vec(),
+        ];
+        // Every cut of a good answer.
+        for n in 0..good.len() {
+            bad.push(good.as_bytes()[..n].to_vec());
+        }
+        for b in &bad {
+            assert!(Shared::parse(b, SHIELD, SHIELD_BUILD).is_err(), "{:?}", String::from_utf8_lossy(&b[..b.len().min(80)]));
+        }
+        assert!(Shared::parse(&vec![b' '; MAX_SHARED_BYTES + 1], SHIELD, SHIELD_BUILD).is_err());
+        // Keys of the wrong kind are dropped one by one.
+        let mut v: Value = serde_json::from_str(&good).unwrap();
+        for junk in [json!(null), json!(7), json!("vs_6cfb7899c2f57fa7224e18b4"), json!([LINE]), json!({"s": ["vs_6cfb7899c2f57fa7224e18b4"], "path": "C:/x"})] {
+            v["keys"].as_array_mut().unwrap().push(junk);
+        }
+        assert_eq!(Shared::parse(v.to_string().as_bytes(), SHIELD, SHIELD_BUILD).unwrap().keys, vec![LINE.to_string()]);
+    }
+
+    #[test]
+    fn a_shared_list_is_cut_at_its_key_limit() {
+        let keys: Vec<String> = (0..MAX_SHARED_KEYS + 5).map(|n| key(&format!("ps_{n:024x}")).to_string()).collect();
+        let s = Shared { title: SHIELD.into(), build: SHIELD_BUILD.into(), keys };
+        assert_eq!(Shared::parse(s.to_json().as_bytes(), SHIELD, SHIELD_BUILD).unwrap().keys.len(), MAX_SHARED_KEYS);
+    }
+
+    #[test]
     fn new_keys_skips_known_and_repeated_lines() {
         let other = key("ps_000000000000000000000002").to_string();
         let list = format!("{LINE}\n{other}\n{LINE}\ngarbage\n");
         assert_eq!(new_keys(&list, ""), vec![LINE.to_string(), other.clone()]);
         assert_eq!(new_keys(&list, LINE), vec![other]);
+    }
+
+    /// The upload reader before it went typed: the reference the typed one
+    /// must agree with.
+    fn parse_by_value(body: &[u8]) -> Result<Upload, String> {
+        let v: Value = serde_json::from_slice(body).map_err(|_| "not JSON")?;
+        let o = v.as_object().ok_or("not an object")?;
+        if o.keys().any(|k| !["format", "title", "build", "uploader", "keys"].contains(&k.as_str())) {
+            return Err("unknown field".into());
+        }
+        if o.get("format").and_then(Value::as_u64) != Some(FORMAT) {
+            return Err("unknown format".into());
+        }
+        let text = |k: &str| o.get(k).and_then(Value::as_str).map(str::to_owned).ok_or(format!("no {k}"));
+        let (title, build, uploader) = (text("title")?, text("build")?, text("uploader")?);
+        if !valid_game(&title, &build) || !valid_uploader(&uploader) {
+            return Err("bad".into());
+        }
+        let list = o.get("keys").and_then(Value::as_array).ok_or("no keys")?;
+        if list.len() > MAX_KEYS_PER_UPLOAD {
+            return Err("too many keys".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut keys = Vec::new();
+        for k in list {
+            let k = canonical_key(k).ok_or("bad key")?.to_string();
+            if seen.insert(k.clone()) {
+                keys.push(k);
+            }
+        }
+        Ok(Upload { title, build, uploader, keys })
+    }
+
+    /// A small fixed-seed random source (no extra crates).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    fn random_value(r: &mut Rng, depth: u32) -> Value {
+        match r.below(if depth > 2 { 9 } else { 11 }) {
+            0 => Value::Null,
+            1 => json!(r.below(2) == 1),
+            2 => json!(r.below(300)),
+            3 => json!(-(r.below(5) as i64) - 1),
+            4 => json!(1.5),
+            5 => json!(1u64 << 31),
+            6 => json!(u64::MAX),
+            7 => json!(["vs_000000000000000000000001", "x", "ps_6cfb7899c2f57fa7224e18b4_v0123abcd"][r.below(3)]),
+            8 => json!("A".repeat(r.below(80))),
+            9 => Value::Array((0..r.below(6)).map(|_| random_value(r, depth + 1)).collect()),
+            _ => {
+                let names = ["s", "a", "st", "c", "d", "l", "atc", "zz", "format", "keys"];
+                Value::Object((0..r.below(4)).map(|_| (names[r.below(names.len())].to_string(), random_value(r, depth + 1))).collect())
+            }
+        }
+    }
+
+    /// Replaces or removes one random spot of a JSON tree, or adds a field.
+    fn mutate(r: &mut Rng, v: &mut Value) {
+        match v {
+            Value::Object(o) if !o.is_empty() && r.below(3) > 0 => {
+                let k = o.keys().nth(r.below(o.len())).unwrap().clone();
+                match r.below(4) {
+                    0 => {
+                        o.remove(&k);
+                    }
+                    1 => {
+                        o.insert(k, random_value(r, 0));
+                    }
+                    _ => mutate(r, o.get_mut(&k).unwrap()),
+                }
+            }
+            Value::Object(o) => {
+                o.insert(["machine", "l", "atc", "keys"][r.below(4)].into(), random_value(r, 0));
+            }
+            Value::Array(a) if !a.is_empty() && r.below(4) > 0 => {
+                let i = r.below(a.len());
+                match r.below(4) {
+                    0 => {
+                        a.remove(i);
+                    }
+                    1 => a.push(a[i].clone()),
+                    _ => mutate(r, &mut a[i]),
+                }
+            }
+            _ => *v = random_value(r, 0),
+        }
+    }
+
+    fn sample_upload(r: &mut Rng) -> Value {
+        let mut keys: Vec<Value> = (0..1 + r.below(4)).map(|n| key(&format!("vs_{n:024x}"))).collect();
+        keys[0]["l"] = json!(7);
+        keys[0].as_object_mut().unwrap().remove("atc");
+        upload(keys)
+    }
+
+    /// Fuzz: thousands of random changes to a good upload. The typed reader
+    /// never panics and agrees with the tree reader on every one.
+    #[test]
+    fn fuzz_upload_reader_agrees_with_the_tree_reader() {
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        let (mut accepted, mut refused) = (0, 0);
+        for _ in 0..20_000 {
+            let mut v = sample_upload(&mut r);
+            for _ in 0..1 + r.below(3) {
+                mutate(&mut r, &mut v);
+            }
+            let body = v.to_string();
+            let (typed, tree) = (Upload::parse(body.as_bytes()), parse_by_value(body.as_bytes()));
+            assert_eq!(typed.is_ok(), tree.is_ok(), "{body}");
+            if let Ok(u) = typed {
+                assert_eq!(Ok(u), tree);
+                accepted += 1;
+            } else {
+                refused += 1;
+            }
+        }
+        assert!(accepted > 200 && refused > 1000, "the fuzzing reached both sides: {accepted} {refused}");
+    }
+
+    /// Fuzz at the byte level: flips, cuts, inserts. Never a panic; whatever
+    /// the typed reader takes the tree reader takes the same way (the typed
+    /// one may refuse more, e.g. a field named twice).
+    #[test]
+    fn fuzz_upload_bytes_never_panic() {
+        let mut r = Rng(0x2545_f491_4f6c_dd1d);
+        let good = sample_upload(&mut r).to_string().into_bytes();
+        for _ in 0..20_000 {
+            let mut b = good.clone();
+            for _ in 0..1 + r.below(4) {
+                let i = r.below(b.len());
+                match r.below(4) {
+                    0 => b[i] = r.next() as u8,
+                    1 => b.truncate(i),
+                    2 => b.insert(i, b"{}[]\",:0e-9\"\\\xff"[r.below(13)]),
+                    _ => {
+                        b.remove(i.min(b.len().saturating_sub(1)).min(b.len()));
+                    }
+                }
+                if b.is_empty() {
+                    break;
+                }
+            }
+            if let Ok(u) = Upload::parse(&b) {
+                assert_eq!(parse_by_value(&b), Ok(u));
+            }
+        }
+    }
+
+    /// The typed reader's memory stays near the body's size: a key with a
+    /// huge attribute list is refused, never built into a tree.
+    #[test]
+    fn a_huge_key_is_refused() {
+        let mut k = key("vs_000000000000000000000001");
+        k["a"] = Value::Array(vec![json!([0, 0, 106, 0]); 200_000]);
+        let body = upload(vec![k]).to_string();
+        assert!(body.len() < MAX_UPLOAD_BYTES);
+        assert_eq!(Upload::parse(body.as_bytes()).unwrap_err(), "a key isn't in the format");
+        assert!(Upload::parse(&vec![b' '; MAX_UPLOAD_BYTES + 1]).is_err());
+        assert!(Upload::parse("[".repeat(100_000).as_bytes()).is_err(), "nested past serde's limit");
     }
 
     #[test]

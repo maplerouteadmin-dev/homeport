@@ -99,11 +99,16 @@ mod errors;
 mod focus;
 mod games;
 mod icon;
+mod instance;
 mod library;
+mod mods;
 mod look;
 mod net;
 mod online;
 mod pad;
+mod pick;
+#[cfg(all(test, windows))]
+mod padwalk;
 #[cfg(all(test, windows))]
 mod pictures;
 mod queue;
@@ -312,6 +317,8 @@ struct ErrorNotice {
     step: String,
     log: String,
     gpu: Option<String>,
+    /// The program's own "error: …" line, when it said one.
+    cause: Option<String>,
     include_details: bool,
     note: Option<&'static str>,
     /// The game it is about (its folder and dump), as when it happened.
@@ -381,6 +388,19 @@ struct SwrcApp {
     found_saves: Vec<(String, PathBuf)>,
     save_source: String,
     save_note: String,
+    /// Advanced > Mods: what the last action said, and a removal waiting
+    /// for its yes, each with the game it is about (shown on that game's
+    /// page only).
+    mods_note: String,
+    mods_note_for: PathBuf,
+    mods_remove: Option<(PathBuf, String)>,
+    /// The removal question was on screen this frame: one that isn't (the
+    /// page or Advanced was left) is dropped, as Keep it.
+    mods_remove_drawn: bool,
+    /// A mod folder being copied in, and the game it goes to.
+    mods_adding: Option<(PathBuf, std::sync::mpsc::Receiver<Result<String, String>>)>,
+    /// The game whose mod folder Homeport's own picker is choosing (Game Mode).
+    mods_pick_game: Option<PathBuf>,
     /// Steam is installed here (for "Add to Steam").
     steam_found: bool,
     /// Console firmware (for the fonts); empty: found automatically.
@@ -442,6 +462,10 @@ struct SwrcApp {
     /// The games library was chosen (first run asks once, as Steam does).
     library_chosen: bool,
     library_pick: Option<LibraryPick>,
+    /// Homeport's own file and folder picker (Game Mode, pick.rs).
+    file_pick: Option<pick::Picker>,
+    /// A library folder chosen there, for the drive picker.
+    picked_library: Option<PathBuf>,
     moving: Option<Moving>,
     /// What the last move did.
     move_note: String,
@@ -552,6 +576,12 @@ impl Default for SwrcApp {
             found_saves: Vec::new(),
             save_source: String::new(),
             save_note: String::new(),
+            mods_note: String::new(),
+            mods_note_for: PathBuf::new(),
+            mods_remove: None,
+            mods_remove_drawn: false,
+            mods_adding: None,
+            mods_pick_game: None,
             firmware: String::new(),
             games: Vec::new(),
             play_target: PathBuf::new(),
@@ -608,6 +638,8 @@ impl Default for SwrcApp {
             report_done: None,
             library_chosen: false,
             library_pick: None,
+            file_pick: None,
+            picked_library: None,
             moving: None,
             move_note: String::new(),
             link_code: None,
@@ -637,6 +669,7 @@ impl SwrcApp {
             explanation: errors::classify(&step, exit_code, &log),
             step,
             gpu: errors::gpu_name(&log),
+            cause: errors::cause(&log),
             log: errors::last_lines(&log, 40),
             include_details: false,
             note: None,
@@ -645,7 +678,10 @@ impl SwrcApp {
         });
     }
 
-    fn browse_file(target: &mut String, label: &str, extensions: &[&str]) {
+    fn browse_file(target: &mut String, label: &str, extensions: &[&str], to: pick::Target) {
+        if pick::controller_only() {
+            return pick::ask(to);
+        }
         let mut dialog = rfd::FileDialog::new().set_title(label);
         if !extensions.is_empty() {
             dialog = dialog.add_filter(label, extensions);
@@ -655,7 +691,10 @@ impl SwrcApp {
         }
     }
 
-    fn browse_folder(target: &mut String) {
+    fn browse_folder(target: &mut String, to: pick::Target) {
+        if pick::controller_only() {
+            return pick::ask(to);
+        }
         if let Some(path) = rfd::FileDialog::new().set_title("Choose a folder").pick_folder() {
             *target = path.display().to_string();
         }
@@ -664,7 +703,9 @@ impl SwrcApp {
     /// The `swrc` command lines an action runs, in order, or why it cannot run.
     fn commands(&self, action: Action) -> Result<Vec<Vec<OsString>>, String> {
         let output = PathBuf::from(self.output.trim());
-        if self.output.trim().is_empty() {
+        // Play needs only the game's own folder (play_target): after Add a
+        // game cleared the working folder, a prepared game still plays.
+        if self.output.trim().is_empty() && action != Action::Play {
             return Err("Choose a working folder.".to_owned());
         }
         let exefs = output.join("exefs");
@@ -693,7 +734,11 @@ impl SwrcApp {
             }
             Ok(c)
         };
-        let recompile: Vec<OsString> = vec!["recomp".into(), "--input".into(), exefs.clone().into(), "--out".into(), recomp.clone().into()];
+        // Code patches of the mods that are on (60 fps and the like) go
+        // into the converted code.
+        let patches = mods::recomp_args(&output);
+        let mut recompile: Vec<OsString> = vec!["recomp".into(), "--input".into(), exefs.clone().into(), "--out".into(), recomp.clone().into()];
+        recompile.extend(patches.iter().cloned());
         let build: Vec<OsString> = vec!["build".into(), "--recomp".into(), recomp.clone().into()];
         Ok(match action {
             Action::Info => vec![archive("info")?],
@@ -741,6 +786,31 @@ impl SwrcApp {
                     c.push(n);
                 }
                 c.extend([recompile, build]);
+                // A title of several programs (Kingdom Hearts HD 1.5+2.5
+                // ReMIX: the launcher, then each game): the others too, each
+                // in programs/<index>/, with its own space check.
+                for index in 1..title.map_or(1, games::programs) {
+                    let dir = output.join("programs").join(index.to_string());
+                    let program = |sub: &str| -> Result<Vec<OsString>, String> {
+                        let mut a = archive(sub)?;
+                        a.extend(["--program".into(), index.to_string().into()]);
+                        if let Some(i) = a.iter().position(|x| x == "--out") {
+                            a[i + 1] = dir.clone().into();
+                        } else {
+                            a.extend(["--out".into(), dir.clone().into()]);
+                        }
+                        Ok(a)
+                    };
+                    let mut space = program("extract")?;
+                    space[0] = "check-space".into();
+                    c.push(space);
+                    c.push(program("extract")?);
+                    let r = dir.join("recomp");
+                    let mut rc: Vec<OsString> = vec!["recomp".into(), "--input".into(), dir.join("exefs").into(), "--out".into(), r.clone().into()];
+                    rc.extend(patches.iter().cloned());
+                    c.push(rc);
+                    c.push(vec!["build".into(), "--recomp".into(), r.into()]);
+                }
                 c
             }
             Action::Recompile => {
@@ -1356,7 +1426,15 @@ impl SwrcApp {
         }
         roots.dedup();
         for root in roots {
-            let mut found: Vec<PathBuf> = std::fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| games::is_prepared(p)).collect();
+            // Not a folder set aside by a move (".<name>.moved-away").
+            let mut found: Vec<PathBuf> = std::fs::read_dir(&root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                .map(|e| e.path())
+                .filter(|p| games::is_prepared(p))
+                .collect();
             found.sort();
             for folder in found {
                 self.adopt_game(folder);
@@ -1400,6 +1478,9 @@ impl SwrcApp {
             1 => "Added 1 prepared game to your list.".to_owned(),
             n => format!("Added {n} prepared games to your list."),
         };
+        // Also where it shows from the button (the note itself is up in
+        // step 2, out of sight on a short screen).
+        self.say(self.game_note.clone());
         self.save_settings();
     }
 
@@ -1537,14 +1618,20 @@ impl SwrcApp {
     /// Plays save slot `id` of the game in `folder` (the log and crash card
     /// work as usual).
     fn play_slot(&mut self, folder: PathBuf, id: String) {
+        let lock = games::lock_saves(&folder);
         let mut slots = games::Slots::load(&folder);
         slots.current = id.clone();
         slots.store(&folder);
+        drop(lock);
         self.picker = None;
         self.play_slot = id;
         net::set_playing(&folder, true);
         self.play_target = folder;
         self.start(Action::Play);
+        // It didn't start (shown as an error): sync may use its saves.
+        if !self.running {
+            net::set_playing(&self.play_target, false);
+        }
     }
 
     /// A save's thumbnail, reloaded when the game leaves a new one.
@@ -1592,6 +1679,7 @@ impl SwrcApp {
         let profiles = self.profiles.clone();
         egui::Window::new(look::strong(format!("Saves: {name}"), 19.0))
             .open(&mut open)
+            .enabled(self.file_pick.is_none())
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -1895,6 +1983,12 @@ impl SwrcApp {
         self.link_input = link_input;
         self.sync_places = places;
         let note = |e: String| e;
+        // A change: made to the list as it is now, under its lock (the sync
+        // helper may have changed it since this frame read it).
+        let _saves = action.is_some().then(|| games::lock_saves(&folder)).flatten();
+        if action.is_some() {
+            slots = games::Slots::load(&folder);
+        }
         match action {
             Some(("play", id)) => self.play_slot(folder, id),
             Some(("new", _)) => {
@@ -1980,6 +2074,7 @@ impl SwrcApp {
                 }
                 Err(e) => self.sync_note = format!("Couldn't link with Syncthing: {e}"),
             },
+            Some(("sync_folder", _)) if pick::controller_only() => pick::ask(pick::Target::SyncFolder),
             Some(("sync_folder", _)) => {
                 if let Some(root) = rfd::FileDialog::new().set_title("A folder your computers share").pick_folder() {
                     self.start_sync(root);
@@ -2139,6 +2234,7 @@ impl SwrcApp {
         self.phase = None;
         let helper = Some(self.compile_on.clone()).filter(|id| !id.is_empty() && net::peers().iter().any(|p| &p.id == id));
         let play_folder = self.play_target.clone();
+        let preparing = (action == Action::Prepare).then(|| PathBuf::from(self.output.trim()).join(games::PREPARING));
         thread::spawn(move || {
             let count = commands.len();
             for (index, args) in commands.iter().enumerate() {
@@ -2147,6 +2243,20 @@ impl SwrcApp {
                     return;
                 }
                 let name = args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+                // From the first step that changes the game's files (all
+                // but the checks), it isn't ready until the last one has
+                // finished. Not written (a read-only folder, a full disk):
+                // stopped part way it would still look ready, so it stops now.
+                if !name.starts_with("check-")
+                    && let Some(p) = &preparing
+                    && !p.exists()
+                {
+                    let marked = p.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(p, b""));
+                    if let Err(e) = marked {
+                        let _ = sender.send(JobEvent::Failed(format!("could not write in {}: {e}", p.parent().unwrap_or(p).display())));
+                        return;
+                    }
+                }
                 let _ = sender.send(JobEvent::Step {
                     index,
                     count,
@@ -2196,6 +2306,9 @@ impl SwrcApp {
                         return;
                     }
                 }
+            }
+            if let Some(p) = &preparing {
+                let _ = std::fs::remove_file(p);
             }
             let _ = sender.send(JobEvent::Finished {
                 success: true,
@@ -2261,10 +2374,12 @@ impl SwrcApp {
                         // without a click.
                         context.send_viewport_cmd(egui::ViewportCommand::Focus);
                         self.focus_until = Some(Instant::now() + Duration::from_secs(3));
-                        net::set_playing(&self.play_target, false);
-                        // The save chosen in the game window.
+                        // The save chosen in the game window. Its session
+                        // is recorded before sync may touch it again (until
+                        // then a copy from elsewhere could pass for newer).
                         self.play_slot = games::Slots::load(&self.play_target).current;
                         games::Slots::finish_session(&self.play_target, &self.play_slot, self.job_started.elapsed().as_secs());
+                        net::set_playing(&self.play_target, false);
                         self.offer = runtimes::finished(&self.play_target, &self.playing_with, self.job_started.elapsed().as_secs(), end, &self.log);
                         self.kick_sync();
                         if let Some(root) = self.sync_root()
@@ -2300,6 +2415,9 @@ impl SwrcApp {
                 JobEvent::Failed(message) => {
                     self.running = false;
                     self.phase = None;
+                    if self.action == Some(Action::Play) {
+                        net::set_playing(&self.play_target, false);
+                    }
                     self.log.push_str(&format!("\n✘ {message}\n"));
                     let step = self.step.2.clone();
                     self.show_error(step, None, &message);
@@ -2567,6 +2685,86 @@ impl SwrcApp {
     }
 
     /// Picks every update and DLC found for the chosen game.
+    /// Updates and DLC chosen (each once).
+    fn add_extras(&mut self, paths: Vec<PathBuf>) {
+        for path in paths {
+            let path = path.display().to_string();
+            if !self.extras.contains(&path) {
+                self.extras.push(path);
+            }
+        }
+    }
+
+    /// Homeport's own file picker: opened by a Browse button in Game Mode,
+    /// and what was chosen put where it belongs.
+    fn file_pick_window(&mut self, ctx: &egui::Context) {
+        if let Some(t) = pick::asked() {
+            use pick::Target as T;
+            let now = match t {
+                T::Keys => self.keys.clone(),
+                T::TitleKeys => self.title_keys.clone(),
+                T::Game => self.nsp.clone(),
+                T::Extras => self.extras.last().cloned().unwrap_or_else(|| self.nsp.clone()),
+                T::Save => self.save_source.clone(),
+                T::Fonts => self.shared_fonts.clone(),
+                T::Firmware => self.firmware.clone(),
+                T::Prepared | T::Library => self.games_root.clone(),
+                T::SyncFolder | T::ModFolder => String::new(),
+            };
+            let mut p = pick::Picker::new(t, &now);
+            p.came_from = ctx.memory(|m| m.focused());
+            self.file_pick = Some(p);
+        }
+        let Some(p) = &mut self.file_pick else { return };
+        match p.show(ctx) {
+            pick::Outcome::Open => {}
+            pick::Outcome::Cancel => {
+                if let Some(id) = p.came_from {
+                    ctx.memory_mut(|m| m.request_focus(id));
+                }
+                self.file_pick = None;
+            }
+            pick::Outcome::Done(paths) => {
+                let t = p.target;
+                if let Some(id) = p.came_from {
+                    ctx.memory_mut(|m| m.request_focus(id));
+                }
+                self.file_pick = None;
+                self.picked(t, paths);
+            }
+        }
+    }
+
+    fn picked(&mut self, t: pick::Target, paths: Vec<PathBuf>) {
+        use pick::Target as T;
+        let Some(first) = paths.first().cloned() else { return };
+        let text = first.display().to_string();
+        match t {
+            T::Keys => self.keys = text,
+            T::TitleKeys => self.title_keys = text,
+            T::Game => {
+                self.nsp = text;
+                self.extras.clear();
+                self.match_extras();
+            }
+            T::Extras => self.add_extras(paths),
+            T::Save => self.save_source = text,
+            T::Fonts => self.shared_fonts = text,
+            T::Firmware => self.firmware = text,
+            T::Prepared => self.add_prepared_games(first),
+            T::Library => self.picked_library = Some(first),
+            T::SyncFolder => {
+                self.start_sync(first);
+                self.sync_note = "Sync is on. Choose the same shared folder on your other computer.".to_owned();
+            }
+            T::ModFolder => {
+                if let Some(game) = self.mods_pick_game.take() {
+                    self.add_mod(game, first);
+                }
+            }
+        }
+    }
+
     fn match_extras(&mut self) {
         let game = Path::new(self.nsp.trim());
         let mut candidates = self.found_updates.clone();
@@ -2642,27 +2840,31 @@ impl SwrcApp {
         ui.weak(remark);
     }
 
-    /// Shared warm-up lists: the switch (off until the player turns it on)
-    /// and the server.
+    /// Shared shader caches (warm-up lists): the switch, on unless the
+    /// player turns it off.
     fn warmshare_ui(&mut self, ui: &mut egui::Ui) {
         let before = self.warmshare.clone();
-        ui.checkbox(&mut self.warmshare.on, "Share pipeline lists with other players");
+        ui.checkbox(&mut self.warmshare.on, "Share shader caches with other players");
         ui.label(
             egui::RichText::new(
-                "Sends which graphics pipelines your games built (shader hashes and render settings only, nothing about you or your computer) and gets other players' lists, so new areas stutter less the first time.",
+                "On unless you untick it. Shares only each game's build id and the list of shader pipelines it built, and gets other players' lists, so new areas stutter less the first time. No saves, no game files, no names. The server sees your internet address while it answers, as any website does, and doesn't keep it. Without internet, games start as usual.",
             )
             .size(12.0)
             .color(brand::MUTED),
         );
-        if self.warmshare.on {
-            ui.horizontal(|ui| {
-                ui.label("Server");
-                let r = ui.add(egui::TextEdit::singleline(&mut self.warmshare.server).hint_text("https://…").desired_width(330.0));
-                text_menu(&r, &mut self.warmshare.server);
-            });
+        // Another server than Homeport's (set from the command line, or
+        // SWRC_WARMSHARE_URL for testing): said, so it isn't a surprise.
+        if self.warmshare.on
+            && let Some(url) = warmshare::server_of(&self.warmshare, std::env::var("SWRC_WARMSHARE_URL").ok().as_deref())
+            && url != warmshare::DEFAULT_SERVER
+        {
+            ui.label(egui::RichText::new(format!("Server: {url}")).size(12.0).color(brand::MUTED));
         }
-        if self.warmshare != before {
-            warmshare::save(&self.warmshare);
+        if self.warmshare != before
+            && let Err(e) = warmshare::save(&self.warmshare)
+        {
+            // Still in effect for this session (off stays off); said.
+            self.game_note = format!("Couldn't save the shader sharing setting ({e}); it applies until Homeport closes.");
         }
     }
 
@@ -2738,9 +2940,176 @@ impl SwrcApp {
     }
 
     /// A step's result line (nothing when empty).
+    /// Advanced > Mods: the game's mods, each on or off (most people never
+    /// open it).
+    fn mods_ui(&mut self, ui: &mut egui::Ui, game: &Path) {
+        crate::couch::header(ui, egui::CollapsingHeader::new(egui::RichText::new("Advanced").color(brand::MUTED)).id_salt("advanced-mods"), |ui| {
+            ui.label(egui::RichText::new("Mods").strong());
+            ui.label(
+                egui::RichText::new(
+                    "Mods replace the game's files (button pictures, textures, text) or patch its code (60 fps patches and the like). Add a mod's folder as you downloaded and unpacked it: one with a romfs folder in it, or .ips/.pchtxt code patches (in exefs or atmosphere\\exefs_patches). Mods lower in the list win when two change the same file. File changes apply the next time the game starts; code patches when the game is prepared again.",
+                )
+                .size(12.0)
+                .color(brand::MUTED),
+            );
+            ui.add_space(4.0);
+            if let Some(why) = mods::refused(game) {
+                ui.label(egui::RichText::new(why).color(brand::WARN));
+            }
+            let mut mods = mods::list(game);
+            let mut changed = false;
+            let mut remove = None;
+            let n = mods.len();
+            if n == 0 {
+                ui.label(egui::RichText::new("No mods.").color(brand::MUTED));
+            }
+            for i in 0..n {
+                ui.horizontal(|ui| {
+                    let m = &mut mods[i];
+                    if ui.checkbox(&mut m.on, &m.name).changed() {
+                        changed = true;
+                    }
+                    let mut what = Vec::new();
+                    if m.romfs.is_some() {
+                        what.push("changes files");
+                    }
+                    if m.has_code() {
+                        what.push("code patch (needs Prepare again)");
+                    }
+                    match &m.patches {
+                        Err(e) => {
+                            ui.label(egui::RichText::new("(its code patches can't be read)").size(12.0).color(brand::WARN)).on_hover_text(e);
+                        }
+                        Ok(_) if what.is_empty() => {
+                            ui.label(egui::RichText::new("(no romfs folder or code patches: changes nothing)").size(12.0).color(brand::WARN));
+                        }
+                        Ok(_) => {
+                            ui.label(egui::RichText::new(format!("({})", what.join(", "))).size(12.0).color(brand::MUTED));
+                        }
+                    }
+                    if ui.add_enabled(i > 0, egui::Button::new("Up").small()).on_hover_text("Earlier: other mods win over it").clicked() {
+                        mods.swap(i, i - 1);
+                        changed = true;
+                    } else if ui.add_enabled(i + 1 < n, egui::Button::new("Down").small()).on_hover_text("Later: it wins over the mods above").clicked() {
+                        mods.swap(i, i + 1);
+                        changed = true;
+                    } else if ui.small_button("Remove").clicked() {
+                        remove = Some(mods[i].name.clone());
+                    }
+                });
+            }
+            if changed && let Err(e) = mods::store(game, &mods) {
+                self.mods_say(game, e);
+            }
+            // Code patches go in when the game is prepared: say when the
+            // ones on now aren't the ones it was prepared with.
+            match mods::code_state(game, &mods) {
+                mods::CodeState::Changed => {
+                    ui.label(egui::RichText::new("Code patches changed: Prepare again to apply them.").color(brand::WARN));
+                }
+                mods::CodeState::Current { unmatched, left_out } => {
+                    for (f, why) in left_out {
+                        ui.label(egui::RichText::new(format!("{f} was left out: {why}.")).size(12.0).color(brand::WARN));
+                    }
+                    for f in unmatched {
+                        ui.label(
+                            egui::RichText::new(format!("{f} matches none of this game's code (it's for another version or game), so it changes nothing."))
+                                .size(12.0)
+                                .color(brand::WARN),
+                        );
+                    }
+                }
+            }
+            if let Some(name) = remove {
+                self.mods_remove = Some((game.to_path_buf(), name));
+            }
+            // Asked on another game's page: not this one's to answer.
+            if self.mods_remove.as_ref().is_some_and(|(g, _)| g != game) {
+                self.mods_remove = None;
+            }
+            if let Some((_, name)) = self.mods_remove.clone() {
+                self.mods_remove_drawn = true;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(format!("Delete the mod {name} and its files from the game's mods folder? This can't be undone.")).color(brand::WARN));
+                    if ui.button("Delete").clicked() {
+                        let said = match mods::remove(game, &name) {
+                            Ok(()) => format!("Removed {name}."),
+                            Err(e) => e,
+                        };
+                        self.mods_say(game, said);
+                        self.mods_remove = None;
+                    }
+                    if ui.button("Keep it").clicked() {
+                        self.mods_remove = None;
+                    }
+                });
+            }
+            ui.add_space(4.0);
+            if let Some((to, rx)) = &self.mods_adding {
+                match rx.try_recv() {
+                    Ok(r) => {
+                        // The game it was added to, which may not be this one.
+                        let to = to.clone();
+                        let said = match r {
+                            Ok(name) if mods::list(&to).iter().any(|m| m.name == name && m.has_code()) => {
+                                format!("Added {name}: its code patches go in when you Prepare again.")
+                            }
+                            Ok(name) => format!("Added {name}: it's on the next time the game starts."),
+                            Err(e) => e,
+                        };
+                        self.mods_say(&to, said);
+                        self.mods_adding = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(Duration::from_millis(200)),
+                    Err(_) => self.mods_adding = None,
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(self.mods_adding.is_none(), egui::Button::new("Add a mod folder…"))
+                    .on_hover_text("Copies the folder into the game's mods folder")
+                    .clicked()
+                {
+                    if pick::controller_only() {
+                        self.mods_pick_game = Some(game.to_path_buf());
+                        pick::ask(pick::Target::ModFolder);
+                    } else if let Some(from) = rfd::FileDialog::new().set_title("A mod's folder (with a romfs folder or code patches in it)").pick_folder() {
+                        self.add_mod(game.to_path_buf(), from);
+                    }
+                }
+                // No file manager in Game Mode.
+                if !pick::controller_only() && ui.button("Open mods folder").on_hover_text("Mod folders put here by hand show up in the list, turned on").clicked() {
+                    let dir = mods::dir(game);
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(&dir).spawn();
+                }
+            });
+            if self.mods_note_for == game {
+                Self::note(ui, &self.mods_note);
+            }
+        });
+    }
+
+    fn mods_say(&mut self, game: &Path, text: String) {
+        self.mods_note = text;
+        self.mods_note_for = game.to_path_buf();
+    }
+
+    /// Copies a mod into the game's mods folder on the side (a texture pack
+    /// can be gigabytes); mods_ui shows how it went.
+    fn add_mod(&mut self, game: PathBuf, from: PathBuf) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let to = game.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(mods::add(&to, &from));
+        });
+        self.mods_say(&game, "Copying the mod…".into());
+        self.mods_adding = Some((game, rx));
+    }
+
     fn note(ui: &mut egui::Ui, text: &str) {
         if !text.is_empty() {
-            ui.label(egui::RichText::new(text).color(brand::SAND));
+            ui.label(egui::RichText::new(pick::words(text)).color(brand::SAND));
         }
     }
 
@@ -3195,7 +3564,7 @@ impl SwrcApp {
             }
             ui.add_space(6.0);
         }
-        egui::CollapsingHeader::new("Friends in other homes").default_open(address.is_empty() && vpn.is_some()).show(ui, |ui| {
+        crate::couch::header(ui, egui::CollapsingHeader::new("Friends in other homes").default_open(address.is_empty() && vpn.is_some()), |ui| {
             ui.label(egui::RichText::new("With a VPN (easiest)").strong().color(brand::TEXT));
             ui.label(small("Everyone who plays needs the same VPN, such as Tailscale, switched on. Nothing to change on your router.".into()));
             match vpn {
@@ -3469,22 +3838,33 @@ impl SwrcApp {
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new(format!("Made {}", path.display())).color(brand::TEAL));
                         let how = match report::address() {
+                            Some(_) if pick::controller_only() => {
+                                "On a phone or computer, open this page and attach the file (Desktop Mode's file manager finds it in the folder above):"
+                            }
                             Some(_) => "Open the report page and attach this file.",
                             None => "Send this file to whoever you got Homeport from.",
                         };
                         ui.label(egui::RichText::new(how).color(brand::TEXT));
-                        ui.horizontal(|ui| {
-                            if ui.button("Show the file").clicked()
-                                && let Some(dir) = path.parent()
-                            {
-                                let _ = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(dir).spawn();
+                        // Game Mode: no file manager or browser to open; the
+                        // address to type on a phone or computer instead.
+                        if pick::controller_only() {
+                            if let Some(url) = report::address() {
+                                ui.label(egui::RichText::new(url).size(17.0).strong().color(brand::SAND));
                             }
-                            if let Some(url) = report::address()
-                                && ui.button("Open the report page").clicked()
-                            {
-                                ctx.open_url(egui::OpenUrl::new_tab(url));
-                            }
-                        });
+                        } else {
+                            ui.horizontal(|ui| {
+                                if ui.button("Show the file").clicked()
+                                    && let Some(dir) = path.parent()
+                                {
+                                    let _ = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(dir).spawn();
+                                }
+                                if let Some(url) = report::address()
+                                    && ui.button("Open the report page").clicked()
+                                {
+                                    ctx.open_url(egui::OpenUrl::new_tab(url));
+                                }
+                            });
+                        }
                     }
                     Some(Err(e)) => {
                         ui.label(egui::RichText::new(format!("Could not make the report: {e}")).color(brand::WARN));
@@ -3545,6 +3925,10 @@ impl SwrcApp {
             .show(ctx, |ui| {
                 ui.set_width(560.0_f32.min(ctx.content_rect().width() - 60.0));
                 ui.label(look::strong(notice.explanation.what, 17.0).color(brand::TEXT));
+                if let Some(cause) = &notice.cause {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(cause).color(brand::SAND));
+                }
                 ui.add_space(7.0);
                 ui.label(egui::RichText::new(format!("Most likely: {}", notice.explanation.reason)).color(brand::MUTED));
                 ui.add_space(8.0);
@@ -3567,6 +3951,11 @@ impl SwrcApp {
                 if let Some(note) = notice.note {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new(note).color(brand::SAND));
+                    // Game Mode opens no browser: where to post it, to type
+                    // on a phone or computer.
+                    if pick::controller_only() && note.contains("#error-reports") {
+                        ui.label(egui::RichText::new(errors::DISCORD_ERROR_CHANNEL_URL).size(15.0).strong().color(brand::TEXT));
+                    }
                 }
             });
         if copy || report {
@@ -3580,7 +3969,7 @@ impl SwrcApp {
                     "Error copied to the clipboard."
                 });
             }
-            if report {
+            if report && !pick::controller_only() {
                 ctx.open_url(egui::OpenUrl::new_tab(errors::DISCORD_ERROR_CHANNEL_URL));
             }
         }
@@ -3644,6 +4033,7 @@ impl SwrcApp {
         let file = games::GameFile::read(&folder);
         egui::Window::new(look::strong(format!("Properties: {}", games::name(&folder)), 19.0))
             .open(&mut open)
+            .enabled(self.library_pick.is_none() && self.file_pick.is_none())
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -3668,7 +4058,7 @@ impl SwrcApp {
                 row(ui, "Saves", games::Slots::load(&folder).slots.len().to_string());
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Open its folder").clicked() {
+                    if !pick::controller_only() && ui.button("Open its folder").clicked() {
                         let _ = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(&folder).spawn();
                     }
                     let can = !self.running && self.moving.is_none();
@@ -3717,9 +4107,12 @@ impl SwrcApp {
 
     /// The drive picker: where new games go, or where to move one.
     fn library_pick_window(&mut self, ctx: &egui::Context) {
+        let picked = self.picked_library.take();
+        // Homeport's own file picker over it has the controller.
+        let covered = self.file_pick.is_some();
         let Some(pick) = &mut self.library_pick else { return };
         let mut open = true;
-        let mut choose: Option<PathBuf> = None;
+        let mut choose: Option<PathBuf> = picked;
         let mut cancel = false;
         let (title, hint) = match &pick.purpose {
             PickFor::Library => (
@@ -3736,6 +4129,7 @@ impl SwrcApp {
         };
         egui::Window::new(look::strong(title, 19.0))
             .open(&mut open)
+            .enabled(!covered)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -3772,10 +4166,12 @@ impl SwrcApp {
                     if ui.add_enabled(!pick.drives.is_empty(), Self::big(label, brand::TEAL)).clicked() {
                         choose = pick.drives.get(pick.chosen).map(library::Drive::library);
                     }
-                    if ui.button("Choose a folder…").clicked()
-                        && let Some(p) = rfd::FileDialog::new().set_title("Choose a folder for your games").pick_folder()
-                    {
-                        choose = Some(p);
+                    if ui.button("Choose a folder…").clicked() {
+                        if pick::controller_only() {
+                            pick::ask(pick::Target::Library);
+                        } else if let Some(p) = rfd::FileDialog::new().set_title("Choose a folder for your games").pick_folder() {
+                            choose = Some(p);
+                        }
                     }
                     if ui
                         .button(if matches!(pick.purpose, PickFor::Library) {
@@ -3907,6 +4303,19 @@ impl eframe::App for SwrcApp {
     fn raw_input_hook(&mut self, _context: &egui::Context, input: &mut egui::RawInput) {
         input.events.append(&mut self.couch.keys);
     }
+
+    /// Closed while a game is being prepared: its step stops too. Left
+    /// running, it went on changing the game's folder with nothing to see it
+    /// through, and a Prepare started again meanwhile ran beside it. (A game
+    /// being played goes on.)
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.running && self.action != Some(Action::Play) {
+            self.job_stop.store(true, Ordering::SeqCst);
+            if let Some(pid) = *self.job_child.lock().unwrap_or_else(|e| e.into_inner()) {
+                stop_process_tree(pid);
+            }
+        }
+    }
 }
 
 impl SwrcApp {
@@ -3931,6 +4340,15 @@ impl SwrcApp {
 
     /// One frame of the window.
     fn frame(&mut self, context: &egui::Context) {
+        if !std::mem::take(&mut self.mods_remove_drawn) {
+            self.mods_remove = None;
+        }
+        // Homeport was started again: this window comes to the front.
+        if instance::take_show() {
+            context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            context.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         self.poll(context);
         self.run_queue();
         self.keep_awake();
@@ -3946,7 +4364,7 @@ impl SwrcApp {
         if matches!(self.update_state, UpdateState::Checking | UpdateState::Installing(..)) {
             context.request_repaint_after(Duration::from_millis(250));
         }
-        if context.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
+        if context.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) && !(self.couch.on && game_mode()) {
             let on = !self.couch.on;
             self.full_screen(context, on);
         }
@@ -3967,6 +4385,7 @@ impl SwrcApp {
         self.several_window(context);
         self.poll_move(context);
         self.library_pick_window(context);
+        self.file_pick_window(context);
     }
 
     /// The steps that set a game up, the progress of what runs, and the log.
@@ -3988,7 +4407,7 @@ impl SwrcApp {
                 }
                 Self::note(ui, &self.keys_note);
                 Self::path_row(ui, "Console keys (prod.keys)", &mut self.keys, |value| {
-                    Self::browse_file(value, "prod.keys", &["keys"]);
+                    Self::browse_file(value, "prod.keys", &["keys"], pick::Target::Keys);
                 });
                 ui.add_space(6.0);
                 match self.fonts_status() {
@@ -4027,7 +4446,7 @@ impl SwrcApp {
                     }
                 }
                 Self::path_row(ui, "Game dump (.nsp or .xci)", &mut self.nsp, |value| {
-                    Self::browse_file(value, "Game dump", &["nsp", "xci"]);
+                    Self::browse_file(value, "Game dump", &["nsp", "xci"], pick::Target::Game);
                 });
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("Updates and DLC (optional)").color(brand::TEXT));
@@ -4050,14 +4469,11 @@ impl SwrcApp {
                 if let Some(i) = remove {
                     self.extras.remove(i);
                 }
-                if ui.button("Add…").clicked()
-                    && let Some(paths) = rfd::FileDialog::new().set_title("Updates and DLC").add_filter("NSP", &["nsp"]).pick_files()
-                {
-                    for path in paths {
-                        let path = path.display().to_string();
-                        if !self.extras.contains(&path) {
-                            self.extras.push(path);
-                        }
+                if ui.button("Add…").clicked() {
+                    if pick::controller_only() {
+                        pick::ask(pick::Target::Extras);
+                    } else if let Some(paths) = rfd::FileDialog::new().set_title("Updates and DLC").add_filter("NSP", &["nsp"]).pick_files() {
+                        self.add_extras(paths);
                     }
                 }
                 if let Some((text, ok)) = self.tested_note() {
@@ -4078,9 +4494,12 @@ impl SwrcApp {
                         .button("Add a prepared game…")
                         .on_hover_text("A game prepared before, for example restored from a backup or moved: no need to prepare it again")
                         .clicked()
-                        && let Some(p) = rfd::FileDialog::new().set_title("Choose a prepared game's folder, or a folder of games").pick_folder()
                     {
-                        self.add_prepared_games(p);
+                        if pick::controller_only() {
+                            pick::ask(pick::Target::Prepared);
+                        } else if let Some(p) = rfd::FileDialog::new().set_title("Choose a prepared game's folder, or a folder of games").pick_folder() {
+                            self.add_prepared_games(p);
+                        }
                     }
                 });
                 let mut portable = swrc_profiles::portable_dir().is_some();
@@ -4092,6 +4511,8 @@ impl SwrcApp {
                 {
                     self.game_note = format!("Couldn't move the settings: {e}");
                 }
+                ui.add_space(4.0);
+                self.warmshare_ui(ui);
                 if !self.output.trim().is_empty() {
                     ui.label(egui::RichText::new(format!("This game's folder: {}", self.output.trim())).size(12.0).color(brand::MUTED));
                 }
@@ -4123,7 +4544,7 @@ impl SwrcApp {
                         self.save_source = f.display().to_string();
                     }
                 }
-                Self::path_row(ui, "Save folder (the game's save files, as JKSV or Checkpoint exports them)", &mut self.save_source, Self::browse_folder);
+                Self::path_row(ui, "Save folder (the game's save files, as JKSV or Checkpoint exports them)", &mut self.save_source, |v| Self::browse_folder(v, pick::Target::Save));
                 ui.add_space(4.0);
                 if ui.button("Import this save").clicked() {
                     self.save_note = match import_save(&self.output, Path::new(self.save_source.trim())) {
@@ -4220,7 +4641,8 @@ impl SwrcApp {
                     {
                         clicked = Some(2);
                     }
-                    if ui
+                    if !pick::controller_only()
+                        && ui
                         .add_enabled(prepared, Self::big("Desktop shortcut", brand::MUTED))
                         .on_hover_text("A shortcut on your desktop that starts the game")
                         .on_disabled_hover_text("Prepare the game first")
@@ -4231,7 +4653,7 @@ impl SwrcApp {
                 });
                 if !blockers.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(format!("Before you can prepare the game:\n{}", blockers.join("\n"))).color(brand::WARN));
+                    ui.label(egui::RichText::new(pick::words(&format!("Before you can prepare the game:\n{}", blockers.join("\n")))).color(brand::WARN));
                 }
             });
             self.compile_on = compile_on;
@@ -4283,14 +4705,17 @@ impl SwrcApp {
                 _ => {}
             }
 
-            egui::CollapsingHeader::new(egui::RichText::new("Troubleshooting tools").color(brand::MUTED)).show(ui, |ui| {
+            if prepared {
+                self.mods_ui(ui, &output);
+            }
+            crate::couch::header(ui, egui::CollapsingHeader::new(egui::RichText::new("Troubleshooting tools").color(brand::MUTED)), |ui| {
                 Self::path_row(ui, "Optional title keys (title.keys)", &mut self.title_keys, |value| {
-                    Self::browse_file(value, "title.keys", &["keys"])
+                    Self::browse_file(value, "title.keys", &["keys"], pick::Target::TitleKeys)
                 });
                 ui.add_space(6.0);
-                Self::path_row(ui, "Console fonts folder (.bfttf files), if you have them already", &mut self.shared_fonts, Self::browse_folder);
+                Self::path_row(ui, "Console fonts folder (.bfttf files), if you have them already", &mut self.shared_fonts, |v| Self::browse_folder(v, pick::Target::Fonts));
                 ui.add_space(6.0);
-                Self::path_row(ui, "Console firmware folder, for the fonts (found by itself in Ryujinx and yuzu-family emulators)", &mut self.firmware, Self::browse_folder);
+                Self::path_row(ui, "Console firmware folder, for the fonts (found by itself in Ryujinx and yuzu-family emulators)", &mut self.firmware, |v| Self::browse_folder(v, pick::Target::Firmware));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(format!("Homeport {} ({})", updater::VERSION, updater::GIT));
@@ -4308,8 +4733,6 @@ impl SwrcApp {
                     ui.label(egui::RichText::new(status).color(brand::MUTED));
                 });
                 Self::path_row(ui, "Update feed (https address of Homeport's release feed)", &mut self.update_feed, |_| {});
-                ui.add_space(8.0);
-                self.warmshare_ui(ui);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label("Single steps:");
@@ -4375,7 +4798,7 @@ impl SwrcApp {
         }
 
         ui.add_space(10.0);
-        egui::CollapsingHeader::new(egui::RichText::new("Show log").color(brand::MUTED)).default_open(false).show(ui, |ui| {
+        crate::couch::header(ui, egui::CollapsingHeader::new(egui::RichText::new("Show log").color(brand::MUTED)).default_open(false), |ui| {
             // Its height from the window's, not from the room left below it
             // on the page: inside the page's own scrolling that is often
             // none, which left two or three lines. About a third of the
@@ -5064,9 +5487,22 @@ fn import_save(output: &str, source: &Path) -> Result<String, String> {
         let backup = out.join("save_backups").join(format!("{tid}_{stamp}"));
         std::fs::create_dir_all(backup.parent().unwrap()).map_err(|e| format!("Could not back up the current save: {e}"))?;
         copy_tree(&target, &backup).map_err(|e| format!("Could not back up the current save: {e}"))?;
-        std::fs::remove_dir_all(&target).map_err(|e| format!("Could not replace the current save: {e}"))?;
     }
-    let n = copy_tree(source, &target).map_err(|e| format!("Could not copy the save: {e}"))?;
+    fn count(p: &Path) -> u64 {
+        std::fs::read_dir(p)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| if e.path().is_dir() { count(&e.path()) } else { 1 })
+            .sum()
+    }
+    let n = count(source);
+    // Copied beside the current save, then swapped in: a copy that fails
+    // (a full disk) leaves the current save as it was.
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Could not copy the save: {e}"))?;
+    }
+    sync::replace_dir(source, &target, None).map_err(|e| format!("Could not copy the save: {e}. Your current save is unchanged."))?;
     Ok(format!(
         "Imported {n} save file(s). Your previous save (if any) is in save_backups. Press Play to continue from it."
     ))
@@ -5309,6 +5745,10 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    // One window: a second one brings the first to the front and closes.
+    if instance::claim() == instance::Start::Second {
+        return Ok(());
+    }
     // `swrc-gui --full-screen`: opens for a controller (couch.rs).
     let full = args.iter().any(|a| a == "--full-screen");
     // A window with no console closes without a word when something goes
@@ -5337,6 +5777,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |context| {
             look::install(&context.egui_ctx);
+            instance::set_context(&context.egui_ctx);
             let mut app = SwrcApp::default();
             app.load_settings();
             app.profiles = profiles;
@@ -5368,6 +5809,12 @@ fn main() -> eframe::Result {
                 updater::clean_up(&dir, &games);
             }
             app.check_for_updates();
+            // Shader sharing is on by default since 0.4.0: said once, in
+            // passing (no box to answer), with where to turn it off.
+            if warmshare::notice_due() {
+                app.say(warmshare::NOTICE);
+                warmshare::noticed();
+            }
             Ok(Box::new(app))
         }),
     );
@@ -5565,6 +6012,34 @@ mod tests {
             stop_process_tree(pid);
         }
         assert!(d.wait(&mut app, 60, |a| !a.running));
+    }
+
+    /// Run by hand, with APPDATA on a copy of the settings: the tick box
+    /// moves the settings beside Homeport and back (HOMEPORT_PICTURES=folder).
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn portable_tick_box_for_real() {
+        let mut d = Drive::new((1080, 880));
+        let mut app = SwrcApp::default();
+        app.load_settings();
+        let game = app.games.iter().map(PathBuf::from).find(|g| games::is_prepared(g)).expect("a prepared game");
+        app.carry_out(&d.stage.ctx.clone(), couch::Do::SetUp(game));
+        app.guide = None;
+        let user = swrc_profiles::user_config_dir().unwrap();
+        assert!(swrc_profiles::portable_dir().is_none());
+        let label = "Keep Homeport's settings in its own folder";
+        d.click(&mut app, label, None);
+        let here = swrc_profiles::portable_dir().expect("settings beside Homeport");
+        assert!(here.join("homeport.json").is_file() && here.join("input.toml").is_file());
+        assert_eq!(settings_path().unwrap(), here.join("homeport.json"));
+        if std::env::var_os("HOMEPORT_PICTURES").is_some() {
+            d.shot(&mut app, "portable_on");
+        }
+        d.click(&mut app, label, None);
+        assert!(swrc_profiles::portable_dir().is_none() && !here.exists());
+        assert_eq!(settings_path().unwrap(), user.join("homeport.json"));
+        assert!(app.game_note.is_empty(), "{}", app.game_note);
     }
 
     /// Run by hand, like prepare_queue_for_real (after it): Cancel all stops
@@ -6094,6 +6569,18 @@ mod tests {
         let to: &OsString = golf[4].last().unwrap();
         assert_eq!(Path::new(to), out.join("nro"));
         assert_eq!(names(&steps("01008DB008C2C000")), ["check-space", "check-compiler", "extract", "shaders", "recomp", "build"]);
+        // Kingdom Hearts HD 1.5+2.5 ReMIX: the launcher, then five games,
+        // each into programs/<index>/.
+        let kh = steps("010090C022978000");
+        assert_eq!(kh.len(), 6 + 5 * 4);
+        assert_eq!(names(&kh[6..10]), ["check-space", "extract", "recomp", "build"]);
+        let one = out.join("programs").join("1");
+        assert!(kh[7].windows(2).any(|w| w[0] == "--program" && w[1] == "1"));
+        assert!(kh[7].windows(2).any(|w| w[0] == "--out" && Path::new(&w[1]) == one));
+        assert_eq!(kh[6][1..], kh[7][1..]);
+        assert_eq!(Path::new(&kh[8][2]), one.join("exefs"));
+        assert_eq!(Path::new(&kh[9][2]), one.join("recomp"));
+        assert!(kh[25].iter().any(|x| Path::new(x) == out.join("programs").join("5").join("recomp")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

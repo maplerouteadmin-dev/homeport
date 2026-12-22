@@ -341,6 +341,7 @@ impl Hle {
         crate::smo::install(&mut h);
         crate::fiber::install(&mut h);
         crate::quirks::install_hooks(&mut h);
+        crate::vkhle::install(&mut h);
         h
     }
 

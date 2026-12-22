@@ -17,6 +17,11 @@ impl SwrcApp {
     /// screen the browser may not come to the front, and a phone does too.
     pub fn open_discord(&mut self, ctx: &egui::Context) {
         if let Some(url) = address() {
+            // Game Mode has no browser to come to the front.
+            if crate::pick::controller_only() {
+                self.say(format!("Discord, on a phone or computer: {}", url.trim_start_matches("https://")));
+                return;
+            }
             ctx.open_url(egui::OpenUrl::new_tab(url));
             self.say(format!("Opening Discord in your browser: {}", url.trim_start_matches("https://")));
         }

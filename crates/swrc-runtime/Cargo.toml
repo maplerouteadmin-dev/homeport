@@ -1,6 +1,6 @@
 [package]
 name = "swrc-runtime"
-version = "0.3.9"
+version = "0.4.0"
 edition = "2024"
 
 [dependencies]
@@ -9,6 +9,8 @@ opus1 = "0.3"
 # nn::movie: VP8/VP9 (vendored libvpx) and Vorbis (pure Rust).
 swrc-vpx = { path = "../swrc-vpx" }
 swrc-profiles = { path = "../swrc-profiles" }
+# Mods laid over the RomFS (romfs_layer).
+swrc-formats = { path = "../swrc-formats" }
 lewton = "0.10"
 libloading = "0.8"
 minifb = "0.28"
@@ -43,4 +45,3 @@ raw-window-handle = "0.6"
 
 [dev-dependencies]
 swrc-recomp = { path = "../swrc-recomp" }
-swrc-formats = { path = "../swrc-formats" }

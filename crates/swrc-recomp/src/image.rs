@@ -2,7 +2,7 @@
 //! into a flat guest-memory image at a fixed load base, applying its dynamic
 //! relocations and collecting symbols.
 
-use crate::{Error, Result};
+use crate::{Error, Result, patch};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use swrc_formats::nso::{Nso, Segment};
@@ -105,10 +105,42 @@ pub fn load(bytes: &[u8], base: u64) -> Result<Image> {
 /// modules are resolved in the analysis copy; the raw copy is left for the
 /// program's own dynamic linker (rtld) to relocate at run time.
 pub fn load_set(inputs: &[(String, &[u8])], base: u64) -> Result<Image> {
+    Ok(load_set_patched(inputs, base, &[])?.0)
+}
+
+/// Like [`load_set`], with matching code patches applied to each decompressed
+/// NSO before relocations, symbol discovery, and lifting inspect it.
+pub fn load_set_patched(inputs: &[(String, &[u8])], base: u64, patches: &[patch::Patch]) -> Result<(Image, Vec<patch::AppliedPatch>)> {
     let mut parts = Vec::new();
     let mut cur = base;
+    let mut matched = vec![false; patches.len()];
+    let mut applied = Vec::new();
     for (name, bytes) in inputs {
-        let mut img = load(bytes, cur).map_err(|e| bad(format!("module `{name}`: {e}")))?;
+        let mut img = if bytes.get(..4) == Some(b"NSO0") && !patches.is_empty() {
+            let mut nso = swrc_formats::nso::parse(bytes).map_err(|e| bad(format!("module `{name}`: {e}")))?;
+            for (index, code_patch) in patches.iter().enumerate() {
+                if code_patch.matches(&nso.module_id) {
+                    matched[index] = true;
+                    let (bytes_changed, left_out) = match patch::apply(&mut nso, code_patch) {
+                        Ok(n) => (n, None),
+                        Err(why) => {
+                            eprintln!("swrc-recomp: patch {} left out: {why}", code_patch.file.display());
+                            (0, Some(why))
+                        }
+                    };
+                    applied.push(patch::AppliedPatch {
+                        file: code_patch.file.display().to_string(),
+                        module: name.clone(),
+                        bytes_changed,
+                        left_out,
+                        patch: index,
+                    });
+                }
+            }
+            from_module(&nso, cur).map_err(|e| bad(format!("module `{name}`: {e}")))?
+        } else {
+            load(bytes, cur).map_err(|e| bad(format!("module `{name}`: {e}")))?
+        };
         img.modules[0].name = name.clone();
         // An NRO beside NSOs is one the program loads itself (nn::ro).
         if inputs.len() > 1 && bytes.get(0x10..0x14) == Some(b"NRO0") {
@@ -118,9 +150,18 @@ pub fn load_set(inputs: &[(String, &[u8])], base: u64) -> Result<Image> {
         cur += (img.mem.len() as u64).next_multiple_of(MODULE_ALIGN);
         parts.push(img);
     }
+    for (code_patch, matched) in patches.iter().zip(matched) {
+        if !matched {
+            eprintln!(
+                "swrc-recomp: skipping patch {}: build ID {} matches no NSO module",
+                code_patch.file.display(),
+                code_patch.build_id_hex()
+            );
+        }
+    }
     let Some(first) = parts.first() else { return Err(bad("no modules given")) };
     if parts.len() == 1 {
-        return Ok(parts.pop().unwrap());
+        return Ok((parts.pop().unwrap(), applied));
     }
     let mut out = Image {
         base,
@@ -165,7 +206,7 @@ pub fn load_set(inputs: &[(String, &[u8])], base: u64) -> Result<Image> {
             }
         }
     }
-    Ok(out)
+    Ok((out, applied))
 }
 
 /// Reads the PT_LOAD segments of a little-endian AArch64 ELF64 as text/rodata/data.

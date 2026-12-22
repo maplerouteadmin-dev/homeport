@@ -75,7 +75,9 @@ fn visuals() -> egui::Visuals {
         (&mut v.widgets.noninteractive, brand::CARD, brand::TEXT),
         (&mut v.widgets.inactive, brand::BUTTON, brand::TEXT),
         (&mut v.widgets.hovered, brand::BUTTON_HOT, Color32::WHITE),
-        (&mut v.widgets.active, brand::TEAL, brand::NAVY),
+        // Also what the controller is on: white words, readable on the
+        // button's own fill and beside a checkbox (on the panel).
+        (&mut v.widgets.active, ACTIVE, Color32::WHITE),
         (&mut v.widgets.open, brand::BUTTON_HOT, Color32::WHITE),
     ] {
         w.corner_radius = round;
@@ -90,6 +92,10 @@ fn visuals() -> egui::Visuals {
     v.widgets.active.expansion = 0.0;
     v
 }
+
+/// Pressed, or the controller on it: a deeper teal than the brand's, for
+/// white words on it.
+const ACTIVE: Color32 = Color32::from_rgb(0x14, 0x7a, 0x71);
 
 /// Something that moves to where it should be, a little past it, and stays.
 #[derive(Clone, Copy, Debug, Default)]
@@ -430,6 +436,17 @@ mod tests {
     fn contrast(a: Color32, b: Color32) -> f32 {
         let (light, dark) = (relative_luminance(a), relative_luminance(b));
         (light.max(dark) + 0.05) / (light.min(dark) + 0.05)
+    }
+
+    /// A checkbox's or radio button's words are drawn on the panel in the
+    /// colour of its state: the controller's focus is the active state.
+    #[test]
+    fn focused_checkbox_words_read_on_the_panel() {
+        let v = visuals();
+        for bg in [brand::PANEL, brand::CARD, brand::NAVY] {
+            let ratio = contrast(v.widgets.active.fg_stroke.color, bg);
+            assert!(ratio >= 4.5, "focused words on {bg:?}: {ratio:.2}:1");
+        }
     }
 
     #[test]

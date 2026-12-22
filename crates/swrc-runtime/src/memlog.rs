@@ -34,11 +34,56 @@ fn count(bytes: i64) {
 /// The system allocator, counting the bytes allocated.
 pub struct Counting;
 
+/// A failed allocation of more than 64 GB is a size read from the wrong
+/// place: where it was asked for goes to the log before the abort.
+fn failed(size: usize) {
+    if size > 1 << 36 {
+        eprintln!("[alloc] {size} bytes asked for at:\n{}", std::backtrace::Backtrace::force_capture());
+    }
+}
+
+/// SWRC_MEMLOG_BIG=MB (with SWRC_MEMLOG=1): once the Rust heap is above that many MB, where
+/// allocations of 1 MB or more come from (one backtrace every 2 s), to
+/// find what makes the heap grow. 0 = off.
+static BIG_MIN: AtomicI64 = AtomicI64::new(0);
+static BIG_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BIG_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn big(size: usize) {
+    let min = BIG_MIN.load(Ordering::Relaxed);
+    if min == 0 || size < 1 << 20 {
+        return;
+    }
+    thread_local! {
+        static IN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if IN.get() || heap() < min {
+        return;
+    }
+    let Some(t0) = BIG_START.get() else { return };
+    let now = t0.elapsed().as_millis() as u64;
+    let last = BIG_LAST.load(Ordering::Relaxed);
+    if now < last + 2000 || BIG_LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    IN.set(true);
+    eprintln!(
+        "[mem] big allocation: {size} bytes, heap {} MB, thread {:?}, at:\n{}",
+        heap() >> 20,
+        std::thread::current().name(),
+        std::backtrace::Backtrace::force_capture()
+    );
+    IN.set(false);
+}
+
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let p = unsafe { System.alloc(l) };
         if !p.is_null() {
             count(l.size() as i64);
+            big(l.size());
+        } else {
+            failed(l.size());
         }
         p
     }
@@ -46,6 +91,9 @@ unsafe impl GlobalAlloc for Counting {
         let p = unsafe { System.alloc_zeroed(l) };
         if !p.is_null() {
             count(l.size() as i64);
+            big(l.size());
+        } else {
+            failed(l.size());
         }
         p
     }
@@ -57,6 +105,9 @@ unsafe impl GlobalAlloc for Counting {
         let q = unsafe { System.realloc(p, l, n) };
         if !q.is_null() {
             count(n as i64 - l.size() as i64);
+            if n > l.size() {
+                big(n);
+            }
         }
         q
     }
@@ -86,6 +137,10 @@ pub fn process() -> (u64, u64) {
 pub fn start(guest: impl Fn() -> u64 + Send + 'static) {
     if std::env::var_os("SWRC_MEMLOG").is_none() {
         return;
+    }
+    if let Some(mb) = std::env::var("SWRC_MEMLOG_BIG").ok().and_then(|v| v.parse::<i64>().ok()) {
+        BIG_START.get_or_init(std::time::Instant::now);
+        BIG_MIN.store(mb.max(1) << 20, Ordering::Relaxed);
     }
     std::thread::spawn(move || {
         loop {

@@ -43,6 +43,9 @@ pub enum K {
     CopyCommands,
     CopyTextureToBuffer,
     CopyTextureToTexture,
+    /// Downsample(cmd, src, dst): a multisample texture resolved into a
+    /// single-sample one (Bayonetta's last step into the window texture).
+    Downsample,
     DispatchCompute,
     DispatchComputeIndirect,
     DrawArrays,
@@ -151,6 +154,7 @@ impl K {
             "CopyCommands" => K::CopyCommands,
             "CopyTextureToBuffer" => K::CopyTextureToBuffer,
             "CopyTextureToTexture" => K::CopyTextureToTexture,
+            "Downsample" => K::Downsample,
             "DispatchCompute" => K::DispatchCompute,
             "DispatchComputeIndirect" => K::DispatchComputeIndirect,
             "DrawArrays" => K::DrawArrays,

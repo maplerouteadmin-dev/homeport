@@ -1,0 +1,427 @@
+# Which games work, and how well
+
+This page lists every game Homeport supports. For each one it says which
+version of the game Homeport needs, how it runs on a Windows PC and on a
+Steam Deck, and what we know is wrong.
+
+We only write down what we have played ourselves. If a line says "not
+tested yet", it means nobody on the team has tried it. It does not mean it
+is broken.
+
+Played a game further than this page says? Tell us in #test-reports on
+[Discord](https://discord.gg/J3yEhxJBUa), or
+[open an issue](https://github.com/maplerouteadmin-dev/homeport/issues/new/choose).
+"Ten hours in, no problems" helps as much as a bug report.
+
+## How to read this page
+
+- **Version.** Homeport only prepares the versions listed. "Update needed"
+  means the game alone is not enough: add that update file below the game
+  in Homeport. If your files are another version, Prepare game tells you
+  which update to add. See the [FAQ](faq.md) for why.
+- **DLC** is never needed to prepare a game. The DLC listed is DLC that has
+  been prepared and played with the game.
+- **✅ Playable:** played a good way in, with no crash or glitch that stops
+  you. **🟡 In progress:** starts and plays, but hasn't been played far
+  enough yet to call it playable.
+- **fps** is frames per second. Most Switch games are made to run at 30 or
+  60, and Homeport runs them at the speed they were made for.
+- Steam Deck figures are in handheld mode at 720p unless the line says
+  otherwise.
+
+## At a glance
+
+| Game | Version Homeport needs | PC | Steam Deck |
+|---|---|---|---|
+| Pokémon Shield | 1.0.0, or 1.3.2 | ✅ 30 fps | ✅ 30 fps |
+| Pokémon Sword | 1.3.2 (update needed) | ✅ 30 fps | ✅ 30 fps |
+| Animal Crossing: New Horizons | 1.0.0, 2.0.6 or 3.0.3 | ✅ 30 fps | ✅ 30 fps |
+| Super Smash Bros. Ultimate | 13.0.5 (update needed) | ✅ 60 fps | Menus 60, matches mostly 52–60 |
+| Super Mario 3D World + Bowser's Fury | 1.2.2 (update needed) | ✅ 60 fps | 60 fps |
+| The Legend of Zelda: Link's Awakening | 1.0.0 or 1.1.0 | 🟡 60 fps | 60 fps |
+| Super Mario Odyssey | 1.0.0 or 1.3.0 | 🟡 60 fps | 60 fps (drawn at 675p) |
+| Pokémon Scarlet and Violet | 4.0.0 (update needed) | 🟡 30 fps | 30 fps |
+| Kirby and the Forgotten Land | 1.0.0 or 1.1.0 | 🟡 30 fps | 30 fps (1.0.0 tested) |
+| The Legend of Zelda: Echoes of Wisdom | 1.1.0 (update needed) | 🟡 30 fps | 30 fps |
+| Mario Tennis Aces | 3.1.0 (update needed) | 🟡 60 fps | 60 fps |
+| Mario Golf: Super Rush | 4.0.0 (update needed) | 🟡 60 fps | Mostly 50–60 |
+| The Legend of Zelda: Breath of the Wild | 1.9.0 (update needed) | 🟡 30 fps | 25–30, lower when busy |
+| Metroid Dread | 2.1.0 (update needed) | 🟡 Mostly 60 | Mostly 60 |
+| Unicorn Overlord | 1.05 (update needed) | 🟡 Plays | 30–60 |
+| Pokémon Legends: Arceus | 1.1.1 (update needed) | 🟡 30 fps | Mostly 30 |
+| Sid Meier's Civilization VII | 1.5.1.1 (update needed) | 🟡 Mostly 55–60 | 55–60 on the map |
+| Final Fantasy Resonance | 1.0.1 (update needed) | 🟡 30 fps | Not tested yet |
+| Fire Emblem: Three Houses | 1.2.0 (update needed) | 🟡 30 fps | Not tested yet |
+| Paper Mario: The Origami King | 1.0.0 or 1.0.1 | 🟡 30 fps | Not tested yet |
+| Groove Coaster: Wai Wai Party!!!! | 1.0.22 or 1.0.21 (update needed) | 🟡 60 fps | One song tested, 60 fps |
+| Luigi's Mansion 3 | 1.4.0 (update needed) | 🟡 30 fps | Not tested yet |
+| The Legend of Zelda: Skyward Sword HD | 1.0.1 (update needed) | 🟡 60 fps | The opening tested, 56–60 |
+| Mario Kart 8 Deluxe | 4.0.1 (update needed) | 🟡 60 fps | One race tested, 40–60 |
+| Kingdom Hearts HD 1.5+2.5 ReMIX (Nintendo Switch 2 edition) | 1.0.0 (no update) | 🟡 60 fps in fields | 🟡 Kingdom Hearts Final Mix tested, 44–53 fps |
+| Bayonetta | 1.1 (update needed) | 🟡 55–60 fps, through the Prologue | 🟡 33–45 fps in the Prologue |
+| Pokémon Legends: Z-A | 2.0.2 (update needed) | 🟡 30 fps | 30 fps in Lumiose City |
+
+Below, each game in more detail.
+
+---
+
+## Pokémon Shield
+
+- **Title ID:** `01008DB008C2C000`
+- **Version:** 1.0.0 (the game alone), or the 1.3.2 update.
+- **DLC:** The Isle of Armor and The Crown Tundra, with 1.3.2.
+- **PC:** ✅ Playable. Steady 30 fps. Tested through Postwick, the
+  Slumbering Weald, wild and trainer battles, menus and saving. A two-hour
+  run passes. Resolution goes up to 6K.
+- **Steam Deck:** ✅ Steady 30 fps.
+- **Known issues:** none we know of.
+
+## Pokémon Sword
+
+- **Title ID:** `0100ABF008968000`
+- **Version:** the 1.3.2 update (needed).
+- **DLC:** The Isle of Armor and The Crown Tundra.
+- **PC:** ✅ Playable. 30 fps. It uses Shield's engine and fixes. Tested:
+  the opening, the Slumbering Weald, wild battles, saving and reloading.
+- **Steam Deck:** ✅ 30 fps.
+- **Not tested yet:** the Wild Area, the two expansions' areas, a two-hour
+  run.
+- **Known issues:** none we know of.
+
+## Animal Crossing: New Horizons
+
+- **Title ID:** `01006F8002326000`
+- **Version:** 1.0.0 (the game alone), or the 2.0.6 or 3.0.3 update.
+- **DLC:** Happy Home Paradise, the Nintendo Switch Online items and the
+  Special Order Ticket can be added.
+- **PC:** ✅ Playable. Steady 30 fps. Tested from the opening and the
+  character creator through the first day on the island: the tent,
+  Resident Services, the phone, the campfire, saving. With 3.0.3: the
+  opening, the island and its sound.
+- **Steam Deck:** ✅ Steady 30 fps (handheld, 720p).
+- **Good to know:** late at night (10 PM to 5 AM, game time) speech bubbles
+  turn dark purple. That is the game's own night look, not a bug.
+- **Online:** visits with a Dodo Code work through Homeport's own server
+  (experimental, see the README). Nintendo's servers are not used.
+
+## Super Smash Bros. Ultimate
+
+- **Title ID:** `01006A800016E000`
+- **Version:** the 13.0.5 update (needed).
+- **PC:** ✅ Playable. 60 fps. Tested: the opening, menus, matches against
+  the computer on every stage tried, four players with four controllers,
+  saving. A two-hour run of matches back to back passes.
+- **Steam Deck:** menus at 60 fps, matches mostly 52–60. Since Homeport
+  0.3.7, one controller is one player in handheld mode.
+- **Preparing:** Smash is the biggest game here. On a fast PC it takes
+  about two hours. On a Steam Deck alone it takes most of a night, so let a
+  linked PC do the compiling (see [steam-deck.md](steam-deck.md)).
+- **Online:** Quickplay and Battle Arenas work through Homeport's own
+  server (experimental). Nintendo's servers are not used.
+
+## Super Mario 3D World + Bowser's Fury
+
+- **Title ID:** `010028600EBDA000`
+- **Version:** the 1.2.2 update (needed).
+- **PC:** ✅ Playable. 60 fps. Tested: the opening, World 1-1, the start of
+  Bowser's Fury, local wireless play between two copies.
+- **Steam Deck:** 60 fps, docked and handheld, in the tested parts.
+- **Not tested yet:** later worlds, most of Bowser's Fury.
+
+## The Legend of Zelda: Link's Awakening
+
+- **Title ID:** `01006BB00C6F0000`
+- **Version:** 1.0.0 (the game alone), or the 1.1.0 update.
+- **PC:** 🟡 In progress. 60 fps. Tested: the opening movie, the title,
+  file select, name entry, Marin's house. A 40,000-frame run passes.
+- **Steam Deck:** 60 fps.
+- **Good to know:** on the title screen, press L and R together.
+- **Not tested yet:** the rest of the island, very long sessions.
+
+## Super Mario Odyssey
+
+- **Title ID:** `0100000000010000`
+- **Version:** 1.0.0 (the game alone), or the 1.3.0 update.
+- **PC:** 🟡 In progress. 60 fps. Tested: the opening on Bowser's airship,
+  the Cap Kingdom, Cappy and the first controls, the guide videos,
+  Two-Player Mode.
+- **Steam Deck:** 60 fps. On the Deck it runs in docked mode, drawn at
+  675p, to hold 60.
+- **Known issues:** for a few seconds after you arrive in a new kingdom it
+  runs slower.
+- **Not tested yet:** the rest of the game.
+
+## Pokémon Scarlet and Violet
+
+- **Title IDs:** Scarlet `0100A3D008C5C000`, Violet `01008F6008C5E000`
+- **Version:** the 4.0.0 update (needed).
+- **PC:** 🟡 In progress. 30 fps. Tested: a new game through the opening
+  and the house, the first walks in the open world, saving and reloading.
+- **Steam Deck:** 30 fps in the same parts.
+- **Not tested yet:** battles, the rest of the game, the DLC.
+
+## Kirby and the Forgotten Land
+
+- **Title ID:** `01004D300C5AE000`
+- **Version:** 1.0.0 (the game alone), or the 1.1.0 update.
+- **PC:** 🟡 In progress. 30 fps. Tested: the opening, the first stage with
+  copy abilities and Car Mouth, the world map, two players, a two-hour run.
+  With 1.1.0: a new game, saves from 1.0.0, Waddle Dee Town, the world map
+  and Downtown Grassland.
+- **Steam Deck:** 30 fps with 1.0.0. 1.1.0 is not tested on the Deck yet.
+- **DLC:** the Nintendo Switch 2 Edition and Star-Crossed World are a
+  separate purchase and not part of 1.1.0. Homeport doesn't prepare
+  them.
+- **Known issues:** online features don't work. When the game asks "Would
+  you like to connect online?", choose **Do Not Use**.
+- **Not tested yet:** later stages and bosses.
+
+## The Legend of Zelda: Echoes of Wisdom
+
+- **Title ID:** `01008CF01BAAC000`
+- **Version:** the 1.1.0 update (needed).
+- **PC:** 🟡 In progress. 30 fps in play and 60 in cutscenes, as on the
+  console. Tested: a new game up to Zelda's first echo, saving and
+  reloading.
+- **Steam Deck:** 30 fps, handheld and docked, in the same part.
+- **Not tested yet:** the rest of the game.
+
+## Mario Tennis Aces
+
+- **Title ID:** `0100BDE00862A000`
+- **Version:** the 3.1.0 update (needed).
+- **PC:** 🟡 In progress. 60 fps in matches, 30 on the adventure map (as on
+  the console). Tested: a new game to the first adventure match, full Free
+  Play matches on several courts, saving and reloading.
+- **Steam Deck:** the same: 60 in matches, 30 on the map.
+- **Known issues:** online play is not supported.
+- **Not tested yet:** the rest of the adventure.
+
+## Mario Golf: Super Rush
+
+- **Title ID:** `0100C9C00E25C000`
+- **Version:** the 4.0.0 update (needed).
+- **PC:** 🟡 In progress. 60 fps. Tested: the opening, Standard Golf on the
+  Rookie Course against the computer, whole holes played out. Golf
+  Adventure gets a Mii made from your Homeport profile.
+- **Steam Deck:** mostly 50–60 fps (handheld).
+- **Known issues:** on a PC it can slow down when other programs keep the
+  processor busy. Online play is not supported.
+- **Not tested yet:** the other courses and modes.
+
+## The Legend of Zelda: Breath of the Wild
+
+- **Title ID:** `01007EF00011E000`
+- **Version:** the 1.9.0 update (needed).
+- **DLC:** its DLC can be added.
+- **PC:** 🟡 In progress. 30 fps.
+- **Steam Deck:** tested from a save on the Great Plateau: 30 fps standing,
+  28–30 walking, 25–26 while turning the camera. A 22-minute run passed.
+- **Known issues:** on the Deck it still drops lower when things get busy
+  (spinning the camera, jumping). When it stays slow for a while it
+  switches to a steady 20 fps instead of jumping back and forth. Making
+  it smoother on the Deck is being worked on.
+- **Not tested yet:** most of the game.
+
+## Metroid Dread
+
+- **Title ID:** `010093801237C000`
+- **Version:** the 2.1.0 update (needed).
+- **PC:** 🟡 In progress. Mostly 60 fps; cutscenes play smoothly. Tested:
+  the title, the file menu, the first area.
+- **Steam Deck:** mostly 60 fps in the same parts.
+- **Not tested yet:** the rest of the game.
+
+## Unicorn Overlord
+
+- **Title ID:** `010069401ADB8000`
+- **Version:** the 1.05 update (needed).
+- **DLC:** its two add-ons can be added (not played yet).
+- **PC:** 🟡 In progress. Tested through the prologue and the first stage,
+  saving and loading.
+- **Steam Deck:** the title and the first map at 60 fps, 30 with a unit
+  picked, 30–58 in battle.
+- **Not tested yet:** the later overworld, recruiting, shops, the
+  colosseum, the add-ons, online play, a two-hour run.
+
+## Pokémon Legends: Arceus
+
+- **Title ID:** `01001F5010DFA000`
+- **Version:** the 1.1.1 update (needed).
+- **PC:** 🟡 In progress. 30 fps through Jubilife Village.
+- **Steam Deck:** mostly 30 fps in Jubilife Village and the Obsidian
+  Fieldlands.
+- **Tested:** the opening, the beach, first catches, the village, the first
+  and wild battles, the Fieldlands, saving and reloading.
+- **Not tested yet:** the rest of the game, a two-hour run.
+
+## Sid Meier's Civilization VII
+
+- **Title ID:** `0100C3601518C000`
+- **Version:** the 1.5.1.1 update (needed).
+- **DLC:** its DLC can be added.
+- **PC:** 🟡 In progress. Mostly 55–60 fps. Tested: a new game to turn 15,
+  saving and reloading, a half-hour session. Local wireless play
+  (Multiplayer > Wireless) between copies: two and three players, a
+  40-turn game, rejoining after a drop.
+- **Steam Deck:** 55–60 fps on the map (handheld).
+- **Known issues:** 2K's online play isn't available. Skip signing in.
+- **Not tested yet:** later ages.
+
+## Final Fantasy Resonance
+
+- **Title ID:** `0100606026F12000`
+- **Version:** the 1.0.1 update (needed).
+- **PC:** 🟡 In progress. 30 fps. Tested: the opening and the village with
+  its fires.
+- **Steam Deck:** not tested yet.
+- **Not tested yet:** the rest of the game.
+
+## Fire Emblem: Three Houses
+
+- **Title ID:** `010055D009F78000`
+- **Version:** the 1.2.0 update (needed).
+- **PC:** 🟡 In progress. 30 fps (it dipped to 20–24 at times while the PC
+  was busy with other work). Tested: a new game through the opening, the
+  name entry and the lords to the prologue battle, with attacks, battle
+  scenes, level-ups and enemy turns.
+- **Steam Deck:** not tested yet.
+- **Not tested yet:** the monastery, later chapters, the DLC.
+
+## Paper Mario: The Origami King
+
+- **Title ID:** `0100A3900C3E2000`
+- **Version:** 1.0.0 (the game alone), or the 1.0.1 update.
+- **PC:** 🟡 In progress. 30 fps. Tested: the prologue (Toad Town, the
+  castle, Olivia, the 1,000-Fold Arms, the hammer), the first ring battle
+  and the start of Whispering Woods. With 1.0.1: saves from 1.0.0, the
+  ramparts, the first ring battle, Whispering Woods.
+- **Steam Deck:** not tested yet.
+- **Good to know:** aim the 1,000-Fold Arms with the right stick instead of
+  tilting the controller.
+- **Not tested yet:** the rest of the game.
+
+## Groove Coaster: Wai Wai Party!!!!
+
+- **Title ID:** `0100EB500D92E000`
+- **Version:** the 1.0.22 update (use this one), or 1.0.21.
+- **DLC:** the 49 DLC packs were played on a PC.
+- **PC:** 🟡 In progress. 60 fps, with sound in time. Tested: the title,
+  the tutorial, menus, whole songs on Easy, Normal and Hard, Play With
+  Others for four players, Collections, Missions, Challenge, Records and
+  Config.
+- **Steam Deck:** in a test with 1.0.21, one song played through at 60 fps
+  with its sound in time. DLC songs and Play With Others are not tested on
+  the Deck yet.
+- **Not tested yet:** Master difficulty, online play.
+
+## Luigi's Mansion 3
+
+- **Title ID:** `0100DCA0064A6000`
+- **Version:** the 1.4.0 update (needed).
+- **PC:** 🟡 In progress. 30 fps. Tested: a new game through the hotel
+  lobby, the night scenes and the King Boo chase, the Parkade and the
+  Poltergust tutorial, the Goob fight and the gold key.
+- **Steam Deck:** not tested yet.
+- **Not tested yet:** Gooigi, the upper floors, the Multiplayer Pack DLC, a
+  two-hour run.
+
+## The Legend of Zelda: Skyward Sword HD
+
+- **Title ID:** `01002DA013484000`
+- **Version:** the 1.0.1 update (needed).
+- **PC:** 🟡 In progress. 60 fps, with sound. Tested: the opening movie,
+  the title, a new game with name entry, Link's room and the Knight
+  Academy.
+- **Steam Deck:** in a test, the opening to Link's room ran at 56–60 fps.
+  Since 0.3.8 its sound plays at the right speed on the Deck too.
+- **Good to know:** with a Pro Controller the game uses
+  Button-Only Controls. In Options, turn "Use Motion Controls for Aiming"
+  Off.
+- **Known issues:** if you prepared it before Homeport 0.3.7, press
+  **Prepare game** again: that fixes a stall of a few minutes in the
+  opening.
+- **Not tested yet:** Skyloft outdoors, the loftwing, sword fights, saving
+  at a statue.
+
+## Mario Kart 8 Deluxe
+
+- **Title ID:** `0100152000022000`
+- **Version:** the 4.0.1 update (needed).
+- **DLC:** the Booster Course Pass (its courses and characters show).
+- **PC:** 🟡 In progress. 60 fps, with sound. Tested: the title, choosing a
+  Mii, the menus with their preview clips, 150cc Grand Prix races, a VS
+  race on a Booster Course Pass course.
+- **Steam Deck:** since Homeport 0.3.6 the menus work (9 of 9 test runs
+  reached a race). One race in a test averaged about 50 fps: 60 on the
+  straights, 40–46 in the busiest parts.
+- **Good to know:** on the title screen, press L and R together.
+- **Not tested yet:** Battle, Time Trials, 200cc and Mirror, local
+  multiplayer, online play.
+
+## Kingdom Hearts HD 1.5+2.5 ReMIX (Nintendo Switch 2 edition)
+
+- **Title ID:** `010090C022978000`
+- **Version:** 1.0.0, with no update. Only the Nintendo Switch 2 edition:
+  the original Switch release is a cloud version and can't be prepared.
+- **PC:** all five games start from the collection's menu. Fields at
+  60 fps, story scenes at 30 (as made), with sound. Tested: Kingdom Hearts
+  Final Mix from a new game to its first save point (Dive to the Heart),
+  saving there and loading the save after a restart, and its theater with
+  the opening movie; Re:Chain of Memories to Traverse Town; Kingdom Hearts
+  II Final Mix through Roxas's first day to the save point at the Usual
+  Spot on day 2, saving there and loading the save after a restart; Birth by Sleep Final Mix to
+  Ventus in the Land of Departure; the 358/2 Days theater; going back to
+  the menu from a game, with the same save.
+- **Steam Deck:** Kingdom Hearts Final Mix tested, started directly:
+  44–53 fps, sound, saving and loading. The other games and the
+  collection's menu not tested on the Deck yet.
+- **Good to know:** Prepare converts all six of its programs and needs
+  about 75 GB of disk. When it offers to play without converting Cloud
+  Version saves, answer **Yes**. A game writes its save when you leave it
+  (or about every ten minutes), not the moment the save menu says so;
+  closing Homeport's window is fine.
+- **Not tested yet:** saving in Re:Chain of Memories and Birth by Sleep;
+  the rest of each game.
+
+## Bayonetta
+
+- **Title ID:** `010076F0049A2000`
+- **Version:** 1.1 (update needed).
+- **PC:** 🟡 In progress — tested on PC through the Prologue at 55–60 fps:
+  the opening movie, the title and menus, a new game, the graveyard lessons
+  (Witch Time, Bullet Climax), the graveyard extension and its large angel,
+  into the Prologue's car chase; saving and continuing from a checkpoint.
+  Cutscenes at 30 fps. Music, effects and voices play.
+- **Steam Deck:** plays at 33–45 fps in the Prologue, with sound;
+  continuing from a save works. Preparing it on the Deck itself takes
+  about two hours.
+- **Good to know:** the red "For a quick punch, press X" screen is a
+  combat lesson: do the move, then press Minus for the next one. After an
+  angel carries Enzo off, double-jump through the gap in the fence and
+  jump off the cliff. The first time a scene is seen it may pause briefly
+  while its shaders are made (they can't be prepared ahead).
+- **Not tested yet:** Chapter I onward.
+
+## Pokémon Legends: Z-A
+
+- **Title ID:** `0100F43008C44000`
+- **Version:** the 2.0.2 update (needed). The Mega Dimension DLC can be
+  added (it was installed in our tests; its content wasn't played).
+- **PC:** 🟡 In progress. 30 fps. Tested: a new game from the start
+  through Lumiose City: the station and the ticket gate, picking a starter,
+  the first battles, Hotel Z, the Battle Zone at night, the Pokémon Center,
+  and catching and battling in Wild Zone 1; manual saves and autosaves,
+  continuing from them. A two-hour run (standing in Lumiose City) stayed
+  steady in memory.
+- **Steam Deck:** 30 fps in Lumiose City, in Game Mode.
+- **Not tested yet:** Rogue Mega battles, the story after Wild Zone 1,
+  the Mega Dimension DLC's content, long play while moving around the
+  city, online features.
+
+---
+
+## Games that aren't on this list
+
+Homeport won't prepare them. Each game needs its own work first. Vote for
+the next one in #vote-next-game on [Discord](https://discord.gg/J3yEhxJBUa).

@@ -1014,6 +1014,12 @@ fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Vec<u8> {
             out.extend(read(c.arg(5), VIEW_CAPTURE));
             out
         }
+        // Downsample(cmd, const NVNtexture *src, const NVNtexture *dst)
+        "nvnCommandBufferDownsample" => {
+            let mut out = read(c.arg(1), TEXTURE_CAPTURE);
+            out.extend(read(c.arg(2), TEXTURE_CAPTURE));
+            out
+        }
         // CopyTextureToBuffer(cmd, src, src view, src region, dst, flags)
         "nvnCommandBufferCopyTextureToBuffer" => {
             let mut out = read(c.arg(1), TEXTURE_CAPTURE);
@@ -1633,7 +1639,12 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     // Some channels only (Skyward Sword HD clears its
                     // picture's alpha alone): drawn, see masked_clear.rs.
                     if mask != 0xF && mask != 0 && c.k.hle.first_report("clear-mask") {
-                        c.k.log_line(format!("[nvn] colour clear with channel mask 0x{mask:x}: drawn through a write mask"));
+                        let action = if crate::env_flag!("SWRC_NO_MASKED_CLEAR") {
+                            "clears all channels because SWRC_NO_MASKED_CLEAR is set"
+                        } else {
+                            "drawn through a write mask"
+                        };
+                        c.k.log_line(format!("[nvn] colour clear with channel mask 0x{mask:x}: {action}"));
                     }
                     if mask != 0 {
                         let rect = scissor_rect(g.guest_extent());
@@ -1685,6 +1696,32 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     match keys {
                         Ok((s, t)) => g.copy(s, sr, sv.1, t, dr, dv.1, op.x[7] as u32),
                         Err(e) => gpu_error(c, "copy", e),
+                    }
+                }
+            }
+            // The resolve of a multisample texture (its samples averaged)
+            // into a single-sample one of the same size: textures here
+            // have one sample, so it is a copy of the whole texture (a
+            // blit where the formats differ: Bayonetta resolves its RGBA8
+            // picture into its BGRA8 window textures).
+            K::Downsample => {
+                let d = &op.data;
+                let (src, dst) = (Target::from_bytes(d), Target::from_bytes(d.get(TEXTURE_CAPTURE..).unwrap_or(&[])));
+                let (Some(src), Some(dst)) = (src.filter(|t| t.addr != 0), dst.filter(|t| t.addr != 0)) else {
+                    continue;
+                };
+                if crate::env_flag!("SWRC_COPYLOG") && c.k.hle.first_report(&format!("downsample:{:x}:{:x}", src.addr, dst.addr)) {
+                    c.k.log_line(format!(
+                        "[copy] downsample 0x{:x} {}x{} fmt 0x{:x} -> 0x{:x} {}x{} fmt 0x{:x}",
+                        src.addr, src.width, src.height, src.format, dst.addr, dst.width, dst.height, dst.format
+                    ));
+                }
+                if let Some(mut g) = gpu() {
+                    let whole = |t: &Target| Region { x: 0, y: 0, z: 0, w: t.width as i32, h: t.height as i32, d: 1 };
+                    let keys = g.image(&c.k.mem, src.surface()).and_then(|s| Ok((s, g.image(&c.k.mem, dst.surface())?)));
+                    match keys {
+                        Ok((s, t)) => g.copy(s, whole(&src), 0, t, whole(&dst), 0, crate::vk::backend::copy_flags::LINEAR_FILTER),
+                        Err(e) => gpu_error(c, "downsample", e),
                     }
                 }
             }
@@ -1753,6 +1790,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0)
                 });
                 let (vlayer, vlevel) = view_sub(d.get(TEXTURE_CAPTURE + REGION + 16..).unwrap_or(&[]));
+                let mask = op.x[5] as u32 & 0xF;
                 if let Some(mut g) = gpu() {
                     let value = match op.kind {
                         K::ClearTexture => ashvk::ClearColorValue {
@@ -1773,7 +1811,11 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                                 w: r.w.max(0) as u32,
                                 h: r.h.max(0) as u32,
                             };
-                            g.clear(Clear::Color { index: 0, value }, rect);
+                            if mask == 0xF {
+                                g.clear(Clear::Color { index: 0, value }, rect);
+                            } else {
+                                g.clear_masked(0, value, mask, rect);
+                            }
                             g.set_targets_layered(colors, depth, subs, layers);
                         }
                         Err(e) => gpu_error(c, "texture clear", e),
@@ -2370,40 +2412,52 @@ fn warm_pipelines() {
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10);
     }
-    // Keys other players' games built for this game build first, when
-    // Homeport's sharing setting is on (crate::warmshare): they join this
-    // computer's list and are built below like its own.
-    crate::warmshare::merge(|keys| {
-        let caps = match gpu() {
-            Some(g) => crate::warmshare::Caps::of(&g.dev, &keys),
-            None => return Vec::new(),
-        };
-        keys.into_iter().filter(|k| caps.supported(k)).collect()
-    });
+    // Keys other players' games built for this game build, when Homeport's
+    // sharing setting is on (crate::warmshare): fetched on a thread of its
+    // own while this computer's list warms, so a slow or missing network
+    // holds nothing up; they join the list afterwards and are built like
+    // its own.
+    let shared = crate::warmshare::start_download();
+    let warm = |keys: &[crate::vk::pipeline::Key]| -> usize {
+        let mut built = 0;
+        for key in keys {
+            // The translations, read outside the lock.
+            let Some(ts) = key
+                .stages
+                .iter()
+                .map(|k| Some((Stage::from_key(k)?, k.as_str(), crate::vk::shader::cached(k)?)))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let inputs: Vec<StageInput> = ts.iter().map(|(stage, k, t)| StageInput { stage: *stage, key: k, t }).collect();
+            let job = {
+                let Some(mut g) = gpu() else { return built };
+                let g = &mut *g;
+                g.res.pipelines.warm_prepare(&g.dev, key, &inputs)
+            };
+            drop(inputs);
+            if let Some(job) = job
+                && job.build()
+            {
+                built += 1;
+            }
+        }
+        built
+    };
     let keys = crate::vk::pipeline::warm_list();
     let started = std::time::Instant::now();
-    let mut built = 0;
-    for key in &keys {
-        // The translations, read outside the lock.
-        let Some(ts) = key
-            .stages
-            .iter()
-            .map(|k| Some((Stage::from_key(k)?, k.as_str(), crate::vk::shader::cached(k)?)))
-            .collect::<Option<Vec<_>>>()
-        else {
-            continue;
-        };
-        let inputs: Vec<StageInput> = ts.iter().map(|(stage, k, t)| StageInput { stage: *stage, key: k, t }).collect();
-        let job = {
-            let Some(mut g) = gpu() else { return };
-            let g = &mut *g;
-            g.res.pipelines.warm_prepare(&g.dev, key, &inputs)
-        };
-        drop(inputs);
-        if let Some(job) = job
-            && job.build()
-        {
-            built += 1;
+    let mut built = warm(&keys);
+    if let Some(shared) = shared {
+        let added = crate::warmshare::merge(shared, |keys| {
+            let caps = match gpu() {
+                Some(g) => crate::warmshare::Caps::of(&g.dev, &keys),
+                None => return Vec::new(),
+            };
+            keys.into_iter().filter(|k| caps.supported(k)).collect()
+        });
+        if !added.is_empty() {
+            built += warm(&added);
         }
     }
     if crate::env_flag!("SWRC_SLOWFRAMES") {
@@ -3212,6 +3266,10 @@ fn present(c: &mut Exec, window: u64, index: u32) {
         }
     }
     if let Some(mut g) = gpu() {
+        if crate::env_flag!("SWRC_RTLOG") {
+            let i = g.get(t.addr).map(|i| (i.rendered, i.depth, i.surface.width, i.surface.height, i.surface.format));
+            eprintln!("[rt] f{n} present window texture {index} at {:x} fmt {:x} {}x{}: image {i:?}", t.addr, t.format, t.width, t.height);
+        }
         // SWRC_DUMP_TEXTURES=N: textures sampled for frame N + 1 (armed
         // from present N to present N + 1).
         // The live script's DUMP line arms both for the next frame.
@@ -3376,17 +3434,33 @@ fn finish_presents(g: &mut Backend) -> bool {
 type Presented = (u64, Target, Arc<crate::services::System>, Vec<u8>, bool, Option<[f32; 4]>);
 
 /// The thread that turns read-back frames into display frames, in order.
-fn present_thread() -> &'static std::sync::mpsc::Sender<Presented> {
-    static TX: OnceLock<std::sync::mpsc::Sender<Presented>> = OnceLock::new();
+/// At most a few frames wait for it: each is 8 MB at 1080p, and with no
+/// bound a present thread starved of CPU (a busy or paging PC) let the queue
+/// grow by gigabytes until an allocation failed (Legends: Z-A, 19 GB in a
+/// minute). A full queue holds the GPU queue thread back instead.
+fn present_thread() -> &'static std::sync::mpsc::SyncSender<Presented> {
+    static TX: OnceLock<std::sync::mpsc::SyncSender<Presented>> = OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Presented>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Presented>(4);
         std::thread::Builder::new()
             .name("swrc-present".into())
             .spawn(move || {
+                let memlog = crate::env_flag!("SWRC_MEMLOG");
                 for (n, target, system, rows, flip, crop) in rx {
+                    let t0 = std::time::Instant::now();
                     let frame = crop_frame(frame_from_rows(&target, &rows, flip), crop, flip);
                     crate::vk::backend::Backend::recycle_rows(rows);
+                    let t1 = std::time::Instant::now();
                     show_on(&system, n, frame);
+                    // SWRC_MEMLOG: a present thread that falls behind (the
+                    // queue to it holds the GPU queue thread back).
+                    if memlog && t0.elapsed() > std::time::Duration::from_millis(200) {
+                        eprintln!(
+                            "[present] frame {n}: {} ms converting, {} ms showing",
+                            (t1 - t0).as_millis(),
+                            t1.elapsed().as_millis()
+                        );
+                    }
                 }
             })
             .expect("present thread");
@@ -3449,6 +3523,40 @@ fn frame_from_rows(t: &Target, rows: &[u8], flip: bool) -> crate::display::Frame
 fn show(c: &mut Exec, n: u64, frame: crate::display::Frame) {
     let system = c.k.system.clone();
     show_on(&system, n, frame);
+}
+
+/// A title presenting through Vulkan (vkhle): its present is paced as
+/// NVN's (`interval` vertical blanks a frame), and a live "STEP" script that
+/// has run its frames holds it there. Called with the kernel lock released.
+pub fn pace_foreign_present(interval: u32) {
+    if crate::input::step_held(crate::input::presented()) {
+        crate::input::wait_live_change();
+    }
+    pace(interval);
+    after_unlock();
+}
+
+/// A frame such a title presented: counted, timed and shown as NVN's are.
+pub fn show_foreign_frame(system: &crate::services::System, frame: crate::display::Frame) {
+    let n = PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if crate::envs::var("SWRC_EXIT_AFTER").and_then(|v| v.parse::<u64>().ok()).is_some_and(|max| n >= max) {
+        eprintln!("[exit] {n} frames presented (SWRC_EXIT_AFTER)");
+        std::process::exit(0);
+    }
+    {
+        static T: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let mut t = T.lock().unwrap();
+        let start = *t.get_or_insert_with(std::time::Instant::now);
+        if n.is_multiple_of(120) {
+            let secs = start.elapsed().as_secs_f64();
+            eprintln!("[perf] frames {}-{n}: {:.1} fps ({:.1} ms/frame)", n - 119, 120.0 / secs, secs * 1000.0 / 120.0);
+            *t = Some(std::time::Instant::now());
+        }
+    }
+    if n == 1 || n.is_power_of_two() || n.is_multiple_of(600) {
+        eprintln!("[vk] presented {n} frames");
+    }
+    show_on(system, n, frame);
 }
 
 fn show_on(system: &crate::services::System, n: u64, frame: crate::display::Frame) {

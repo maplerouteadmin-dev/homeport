@@ -40,6 +40,8 @@ pub enum Do {
     AskDeleteBuild(PathBuf),
     Profiles,
     Online,
+    /// Shared shader caches on or off (Set up a game's box, from a controller).
+    ShaderSharing,
     Discord,
     Link,
     SyncNow,
@@ -216,6 +218,22 @@ pub struct Couch {
     asked: Option<runtimes::Offer>,
     /// The widget last scrolled to.
     seen_focus: Option<egui::Id>,
+    /// The last move the controller made in a dialog, and how many times
+    /// it went on past something that can't be chosen (a window's title
+    /// bar, a scroll area); checked the frame after it lands.
+    moved: Option<(Nav, u8, u8)>,
+    /// Left or Right in a text field: its cursor before, to leave the field
+    /// when the press didn't move it (it was at the edge).
+    edge: Option<(Nav, egui::Id, Option<(usize, usize)>, u8)>,
+    /// The text field A was pressed on (typing with Steam's keyboard):
+    /// Left and Right move its cursor; elsewhere they move on.
+    editing: Option<egui::Id>,
+    /// Times Steam's on-screen keyboard was asked for, and asked to close.
+    pub keyboard_asked: u32,
+    pub keyboard_closed: u32,
+    /// Controller presses made by tests, as if from a pad.
+    #[cfg(test)]
+    pub test_presses: Vec<Nav>,
 }
 
 const CLICK: egui::Sense = egui::Sense::CLICK;
@@ -287,13 +305,19 @@ impl SwrcApp {
         if self.steam_found {
             v.push(MenuItem::new("Add to Steam", Do::Steam(f.clone())).only_if(e.ready));
         }
-        v.push(MenuItem::new("Desktop shortcut", Do::Shortcut(f.clone())).only_if(e.ready));
+        // In Game Mode there's no desktop, and no file manager to show a folder in.
+        let desktop = !crate::pick::controller_only();
+        if desktop {
+            v.push(MenuItem::new("Desktop shortcut", Do::Shortcut(f.clone())).only_if(e.ready));
+        }
         let prepare = if e.ready { "Updates, DLC, prepare again" } else { "Set up and prepare" };
         v.push(MenuItem::new(prepare, Do::SetUp(f.clone())).only_if(!self.running));
         if self.running && self.action == Some(Action::Prepare) && self.job_folder != *f && !self.queue.has(f) {
             v.push(MenuItem::new("Prepare when the current game is done", Do::Queue(f.clone())).hint("Waits its turn: games are prepared one after another"));
         }
-        v.push(MenuItem::new("Open its folder", Do::OpenFolder(f.clone())));
+        if desktop {
+            v.push(MenuItem::new("Open its folder", Do::OpenFolder(f.clone())));
+        }
         v.push(
             MenuItem::new("Homeport version…", Do::Versions(f.clone()))
                 .only_if(e.ready)
@@ -331,10 +355,12 @@ impl SwrcApp {
             Do::Play(f) => self.play(f),
             Do::PlaySave(f, id) => self.play_slot(f, id),
             Do::NewSave(f) => {
+                let lock = games::lock_saves(&f);
                 let mut slots = games::Slots::load(&f);
                 let name = format!("Save {}", slots.slots.len() + 1);
                 let id = slots.add(&f, &name);
                 slots.store(&f);
+                drop(lock);
                 self.play_slot(f, id);
             }
             Do::Saves(f) if self.couch.on => {
@@ -345,6 +371,7 @@ impl SwrcApp {
             }
             Do::Saves(f) | Do::ManageSaves(f) => self.manage_saves(f),
             Do::CopySave(f, id) => {
+                let _lock = games::lock_saves(&f);
                 let mut slots = games::Slots::load(&f);
                 match slots.copy(&f, &id) {
                     Ok(_) => {
@@ -362,6 +389,7 @@ impl SwrcApp {
                 ],
             )),
             Do::RemoveSave(f, id) => {
+                let _lock = games::lock_saves(&f);
                 let mut slots = games::Slots::load(&f);
                 match slots.remove(&f, &id) {
                     Ok(()) => {
@@ -423,6 +451,16 @@ impl SwrcApp {
                 self.profiles_open = true;
             }
             Do::Online => self.open_online(),
+            Do::ShaderSharing => {
+                self.warmshare.on = !self.warmshare.on;
+                let words = match crate::warmshare::save(&self.warmshare) {
+                    Ok(()) if self.warmshare.on => "Shader sharing is on.".to_owned(),
+                    Ok(()) => "Shader sharing is off. Nothing is sent or fetched.".to_owned(),
+                    Err(e) => format!("Couldn't save the setting ({e}); it applies until Homeport closes."),
+                };
+                self.couch.menus.clear();
+                self.say(words);
+            }
             Do::Discord => self.open_discord(ctx),
             Do::Link => self.link_open = true,
             Do::SyncNow => {
@@ -485,6 +523,8 @@ impl SwrcApp {
             }
         } else {
             ctx.set_zoom_factor(1.0);
+            // The window sets its own for its height (window_frame).
+            ctx.data_mut(|d| d.remove::<f32>(egui::Id::new("window height zoomed for")));
         }
         ctx.all_styles_mut(|s| {
             // Where the controller is has to show from across a room.
@@ -495,12 +535,17 @@ impl SwrcApp {
         ctx.request_repaint();
     }
 
-    fn dialog_open(&self) -> bool {
-        self.picker.is_some()
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.file_pick.is_some()
+            || self.error_notice.is_some()
+            || self.several.is_some()
+            || self.prepare_refusal.is_some()
+            || self.picker.is_some()
             || self.link_open
             || self.online_open
             || self.profiles_open
             || self.confirm_delete.is_some()
+            || self.mods_remove.is_some()
             || self.properties.is_some()
             || self.versions.is_some()
             || self.reporting.is_some()
@@ -509,10 +554,13 @@ impl SwrcApp {
 
     /// Back, in a dialog: the one on top closes.
     fn close_dialog(&mut self) {
-        if let Some(p) = self.library_pick.take() {
+        // The one drawn on top first.
+        if self.file_pick.take().is_some() || self.error_notice.take().is_some() || self.prepare_refusal.take().is_some() || self.several.take().is_some() {
+            // Closed.
+        } else if let Some(p) = self.library_pick.take() {
             // Asked once; Change… is there later.
             self.library_chosen |= p.purpose == crate::PickFor::Library;
-        } else if self.confirm_delete.take().is_some() || self.reporting.take().is_some() || self.properties.take().is_some() || self.versions.take().is_some() {
+        } else if self.confirm_delete.take().is_some() || self.mods_remove.take().is_some() || self.reporting.take().is_some() || self.properties.take().is_some() || self.versions.take().is_some() {
             // Closed.
         } else if self.link_open {
             net::stop_pairing();
@@ -614,6 +662,10 @@ impl SwrcApp {
         v.push(MenuItem::new("Add a game", Do::AddGame).only_if(!self.running));
         v.push(MenuItem::new("Profiles", Do::Profiles).hint("Who plays: names, pictures and colours"));
         v.push(MenuItem::new("Play online", Do::Online).hint("With friends, on Homeport's own server"));
+        v.push(
+            MenuItem::new(if self.warmshare.on { "Shader sharing: on" } else { "Shader sharing: off" }, Do::ShaderSharing)
+                .hint("Shares the list of shaders each game built (no saves, no names) so new areas stutter less. Choose to turn it on or off"),
+        );
         if !net::peers().is_empty() {
             v.push(MenuItem::new("Sync saves now", Do::SyncNow));
         }
@@ -622,7 +674,11 @@ impl SwrcApp {
         if crate::discord::address().is_some() {
             v.push(MenuItem::new("Discord", Do::Discord).hint("Questions, what works, and votes on the next games"));
         }
-        v.push(MenuItem::new("Leave full screen", Do::Leave).hint("Back to the window (F11 on a keyboard)"));
+        // Steam's Game Mode shows one program at a time, full screen: a
+        // window there has no mouse to use it with.
+        if !crate::game_mode() {
+            v.push(MenuItem::new("Leave full screen", Do::Leave).hint("Back to the window (F11 on a keyboard)"));
+        }
         v.push(MenuItem::new("Close Homeport", Do::Quit));
         self.couch.menus.push(Menu::new("Homeport", v));
     }
@@ -634,9 +690,15 @@ impl SwrcApp {
             v.push(nav);
             self.couch.kind = Some(kind);
         }
+        #[cfg(test)]
+        v.append(&mut self.couch.test_presses);
         // While a game has the controller, it isn't for Homeport.
         if !ctx.input(|i| i.focused) {
             return Vec::new();
+        }
+        // The controller in use: the mouse's tooltip goes (until it moves).
+        if !v.is_empty() && ctx.input(|i| i.pointer.hover_pos().is_some()) {
+            self.couch.keys.push(egui::Event::PointerGone);
         }
         if keys {
             use egui::Key as K;
@@ -705,6 +767,10 @@ impl SwrcApp {
         let mut sel = tiles.iter().position(|t| t.key == self.couch.key).unwrap_or(0);
         let dialog = self.dialog_open();
         let setting_up = self.couch.screen == Screen::SetUp && self.couch.menus.is_empty();
+        if dialog || setting_up {
+            self.watch_typing(ctx);
+            self.settle_focus(ctx);
+        }
         let presses = self.couch_presses(ctx, !dialog && !setting_up && !playing);
         let mut chosen: Option<Do> = None;
         for nav in presses.into_iter().filter(|_| !playing) {
@@ -750,6 +816,10 @@ impl SwrcApp {
                     Screen::SetUp => self.couch_set_up(ui, rect),
                 }
                 take(self.couch_menu(ui, rect, &art, dt));
+                if dialog {
+                    // The dialog has the controller: what's behind steps back.
+                    ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(130));
+                }
                 take((false, self.couch_hints(ui, rect, &t, dialog)));
             }
             if moving {
@@ -777,6 +847,44 @@ impl SwrcApp {
     pub fn press_in_dialog(&mut self, ctx: &egui::Context, nav: Nav, dialog: bool) {
         use egui::Key as K;
         let none = ctx.memory(|m| m.focused().is_none());
+        // In a text field the arrows would only move its cursor, and Enter
+        // would leave it: Up and Down go on to the next control, Left and
+        // Right move the cursor until it's at the end and then go on, and A
+        // brings up a keyboard to type with.
+        if typing(ctx) {
+            let focused = ctx.memory(|m| m.focused());
+            if let (Nav::Left | Nav::Right, Some(id)) = (nav, focused.filter(|f| self.couch.editing == Some(*f))) {
+                let key = if nav == Nav::Left { K::ArrowLeft } else { K::ArrowRight };
+                for pressed in [true, false] {
+                    self.couch.keys.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+                }
+                self.couch.edge = Some((nav, id, cursor(ctx, id), 2));
+                ctx.request_repaint();
+                return;
+            }
+            if let Some(to) = direction(nav) {
+                ctx.memory_mut(|m| m.move_focus(to));
+                self.couch.moved = Some((nav, 0, 2));
+                ctx.request_repaint();
+                return;
+            }
+            if nav == Nav::Ok {
+                self.couch.editing = focused;
+                self.ask_for_keyboard();
+                return;
+            }
+        }
+        // The list of Homeport's own file picker: Up and Down go row by row
+        // in order (the arrows' search misses rows scrolled out of sight).
+        let nav = match nav {
+            Nav::Down if self.file_pick.is_some() && !none => Nav::Next,
+            Nav::Up if self.file_pick.is_some() && !none => Nav::Prev,
+            n => n,
+        };
+        if matches!(nav, Nav::Up | Nav::Down | Nav::Left | Nav::Right | Nav::Next | Nav::Prev) || (nav == Nav::Ok && none) {
+            let tries = self.couch.moved.filter(|m| m.0 == nav).map_or(0, |m| m.1);
+            self.couch.moved = Some((nav, tries, 2));
+        }
         let key = match nav {
             Nav::Up | Nav::Left | Nav::Down | Nav::Right | Nav::Ok if none => K::Tab,
             Nav::Up => K::ArrowUp,
@@ -787,6 +895,8 @@ impl SwrcApp {
             // Every control in turn, where the arrows find no way.
             Nav::Next | Nav::Prev => K::Tab,
             Nav::Back => {
+                // Out of the file picker: back on the Browse… that opened it.
+                let back_to = self.file_pick.as_ref().and_then(|p| p.came_from);
                 if dialog {
                     self.close_dialog();
                 } else {
@@ -794,6 +904,9 @@ impl SwrcApp {
                 }
                 if let Some(id) = ctx.memory(|m| m.focused()) {
                     ctx.memory_mut(|m| m.surrender_focus(id));
+                }
+                if let Some(id) = back_to {
+                    ctx.memory_mut(|m| m.request_focus(id));
                 }
                 ctx.request_repaint();
                 return;
@@ -806,6 +919,97 @@ impl SwrcApp {
             self.couch.keys.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
         }
         ctx.request_repaint();
+    }
+
+    /// The shelf's chosen tile.
+    #[cfg(test)]
+    pub fn couch_key(&self) -> String {
+        self.couch.key.clone()
+    }
+
+    /// Steam's on-screen keyboard, for the text field the controller is on:
+    /// in Game Mode nothing else can type (Steam + X brings it up too).
+    pub fn ask_for_keyboard(&mut self) {
+        self.couch.keyboard_asked += 1;
+        if cfg!(test) || !(steam_deck() || crate::game_mode()) {
+            return;
+        }
+        let _ = std::process::Command::new("xdg-open")
+            .arg("steam://open/keyboard")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
+    /// Typing done (Enter in a one-line field): Steam's keyboard stays up
+    /// and keeps the controller otherwise. steam://close/keyboard is not
+    /// documented by Valve; Steam ignores what it doesn't know.
+    pub fn close_keyboard(&mut self) {
+        self.couch.keyboard_closed += 1;
+        if cfg!(test) || !(steam_deck() || crate::game_mode()) {
+            return;
+        }
+        let _ = std::process::Command::new("xdg-open")
+            .arg("steam://close/keyboard")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
+    /// Typing: Enter in a one-line field ends it (and closes the keyboard);
+    /// the controller moving off the field does too.
+    fn watch_typing(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.couch.editing else { return };
+        let focused = ctx.memory(|m| m.focused());
+        let one_line = ctx.read_response(id).is_some_and(|r| r.rect.height() < 40.0);
+        if focused == Some(id) && one_line && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            self.couch.editing = None;
+            self.close_keyboard();
+        } else if focused != Some(id) {
+            self.couch.editing = None;
+        }
+    }
+
+    /// The frame after a controller move in a dialog: past anything that
+    /// took the focus but can't be chosen (a window's title bar, a scroll
+    /// area, which egui lets the focus land on), the same way again.
+    fn settle_focus(&mut self, ctx: &egui::Context) {
+        if let Some((nav, id, before, wait)) = self.couch.edge.take() {
+            if wait > 0 {
+                self.couch.edge = Some((nav, id, before, wait - 1));
+                ctx.request_repaint();
+            } else if ctx.memory(|m| m.focused()) == Some(id) && cursor(ctx, id) == before
+                && let Some(to) = direction(nav)
+            {
+                // At the edge of the text: on to the control beside it.
+                ctx.memory_mut(|m| m.move_focus(to));
+                self.couch.moved = Some((nav, 0, 2));
+                ctx.request_repaint();
+            }
+            return;
+        }
+        let Some((nav, tries, wait)) = self.couch.moved.take() else { return };
+        if wait > 0 {
+            self.couch.moved = Some((nav, tries, wait - 1));
+            ctx.request_repaint();
+            return;
+        }
+        // Next from the last control lets the focus go: round to the first.
+        let choosable = match ctx.memory(|m| m.focused()) {
+            None => nav == Nav::Back,
+            Some(id) => typing(ctx) || ctx.read_response(id).is_none_or(|r| r.sense.senses_click() && !window_part(ctx, &r) && !scroll_bar(&r)),
+        };
+        if !choosable && tries < 6 {
+            // On in the controls' order: the arrows find their way from a
+            // whole window or scroll area badly.
+            let nav = if matches!(nav, Nav::Up | Nav::Left | Nav::Prev) { Nav::Prev } else { Nav::Next };
+            self.press_in_dialog(ctx, nav, self.dialog_open());
+            if let Some(m) = &mut self.couch.moved {
+                m.1 = tries + 1;
+            }
+        }
     }
 
     fn press_in_menu(&mut self, nav: Nav) -> Option<Do> {
@@ -901,6 +1105,8 @@ impl SwrcApp {
             "The last game stopped early. The menu can send a report."
         } else if self.running {
             "Something good is on its way."
+        } else if matches!(self.update_state, crate::UpdateState::Available(_)) {
+            "A new Homeport is ready: the menu installs it."
         } else {
             "What are we playing?"
         };
@@ -1219,7 +1425,13 @@ impl SwrcApp {
         let r = Rect::from_min_max(pos2(rect.left(), rect.top() + 24.0), pos2(rect.right(), rect.bottom() - 70.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
             egui::ScrollArea::vertical().id_salt("couch set up").auto_shrink([false, false]).show(ui, |ui| {
+                // Under a dialog it keeps still: the controller's Next
+                // stays in the dialog instead of going on to the page.
+                let on = !self.dialog_open();
                 self.column(ui, 940.0, |app, ui| {
+                    if !on {
+                        ui.disable();
+                    }
                     ui.label(look::strong("Set up a game", 30.0).color(WHITE));
                     ui.add_space(8.0);
                     app.notices(ui);
@@ -1246,6 +1458,9 @@ impl SwrcApp {
         let kind = self.couch.kind.unwrap_or(Kind::Keyboard);
         let menu = !self.couch.menus.is_empty();
         let hints: Vec<(Nav, &str)> = match &self.couch.screen {
+            _ if (dialog || (self.couch.screen == Screen::SetUp && !menu)) && typing(ui.ctx()) => {
+                vec![(Nav::Ok, "Type"), (Nav::Next, "Next"), (Nav::Back, if dialog { "Close" } else { "Back" })]
+            }
             _ if dialog => vec![(Nav::Ok, "Choose"), (Nav::Next, "Next"), (Nav::Back, "Close")],
             _ if menu => vec![(Nav::Ok, "Choose"), (Nav::Back, "Back")],
             Screen::Home if t.add => vec![(Nav::Ok, "Add a game"), (Nav::Menu, "Menu")],
@@ -1387,6 +1602,63 @@ fn save_order(slots: &games::Slots) -> Vec<usize> {
     let mut v: Vec<usize> = (0..slots.slots.len()).collect();
     v.sort_by_key(|i| std::cmp::Reverse(slots.slots[*i].last_played));
     v
+}
+
+/// A window itself, or its title bar: both take the focus in egui (for a
+/// click that brings the window to the front, a double click on the title),
+/// and neither does anything for the controller. The title bar is as wide
+/// as the window, at its very top.
+fn window_part(ctx: &egui::Context, r: &egui::Response) -> bool {
+    let Some(area) = ctx.memory(|m| m.area_rect(r.layer_id.id)) else { return false };
+    let whole = (r.rect.min - area.min).length() < 4.0 && (r.rect.max - area.max).length() < 4.0;
+    let title = (r.rect.top() - area.top()).abs() < 4.0 && r.rect.width() > area.width() * 0.6 && r.rect.height() < 90.0;
+    r.layer_id.order == egui::Order::Middle && (whole || title)
+}
+
+fn direction(nav: Nav) -> Option<egui::FocusDirection> {
+    Some(match nav {
+        Nav::Up => egui::FocusDirection::Up,
+        Nav::Down => egui::FocusDirection::Down,
+        Nav::Left => egui::FocusDirection::Left,
+        Nav::Right => egui::FocusDirection::Right,
+        _ => return None,
+    })
+}
+
+/// Where a text field's cursor (and the other end of its selection) is.
+fn cursor(ctx: &egui::Context, id: egui::Id) -> Option<(usize, usize)> {
+    let r = egui::text_edit::TextEditState::load(ctx, id)?.cursor.char_range()?;
+    Some((r.primary.index, r.secondary.index))
+}
+
+/// A scroll bar (it takes the focus too): a thin strip.
+fn scroll_bar(r: &egui::Response) -> bool {
+    r.rect.width().min(r.rect.height()) < 8.0 && r.sense.senses_drag()
+}
+
+/// Whether the controller is on a text field.
+pub fn typing(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.focused()).is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some())
+}
+
+/// A collapsing header (Advanced, Show log…) with the ring the controller
+/// shows on everything else when it's on it (egui draws a frame only on
+/// mouse hover).
+pub fn header<R>(ui: &mut egui::Ui, h: egui::CollapsingHeader, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::CollapsingResponse<R> {
+    let r = h.show(ui, add);
+    if r.header_response.has_focus() {
+        let ring = ui.visuals().widgets.active.bg_stroke;
+        ui.painter().rect_stroke(r.header_response.rect.expand(2.0), 8.0, ring, egui::StrokeKind::Outside);
+        #[cfg(test)]
+        RINGED.with(|c| c.set(Some(r.header_response.id)));
+    }
+    r
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The header last drawn with the controller's ring.
+    pub static RINGED: std::cell::Cell<Option<egui::Id>> = const { std::cell::Cell::new(None) };
 }
 
 /// Keeps the widget the controller is on in view; call inside the scroll

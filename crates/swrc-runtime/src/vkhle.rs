@@ -1,0 +1,1530 @@
+//! Vulkan, for titles that draw through it instead of NVN.
+//!
+//! KINGDOM HEARTS HD 1.5+2.5 ReMIX (a Nintendo Switch 2 title) draws with
+//! Vulkan: its subsdk0 is NVIDIA's Vulkan driver for the console, which
+//! drives the GPU itself (NvRm channels, its own shader compiler). Its entry
+//! points are replaced by name (`hle` in the game's recompile settings) and
+//! the calls go on to the PC's Vulkan driver: the game's SPIR-V shaders run
+//! as they are, its objects are the host's (handles are handed to the game
+//! as they are; the structures have the same layout on both sides, only
+//! their pointers are guest addresses and are translated).
+//!
+//! - Host-visible memory is guest memory imported in place
+//!   (VK_EXT_external_memory_host), so a mapping is a guest address; memory
+//!   types that can't be imported are shown to the game without their host
+//!   flags.
+//! - The surface and swapchain are the runtime's: the images are plain
+//!   Vulkan images, a present copies one back and hands it to the display.
+//! - One queue family with one queue; every submission holds one lock.
+//!
+//! Only games whose settings replace the vk* functions are affected: the
+//! handlers are registered by name and nothing else calls them.
+
+use crate::hle::{GuestCall, Hle};
+use ash::vk;
+use ash::vk::Handle;
+use std::collections::HashMap;
+use std::ffi::{CStr, c_char, c_void};
+use std::sync::{Mutex, OnceLock};
+
+/// The guest range host-visible device memory is placed in (imported by the
+/// GPU in place): past the program's address space layout, inside the
+/// host's reservation.
+const ARENA_BASE: u64 = 0x10_0000_0000;
+const ARENA_SIZE: u64 = 0x8_0000_0000;
+
+struct Inst {
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    physical: vk::PhysicalDevice,
+    family: u32,
+    family_props: vk::QueueFamilyProperties,
+    /// Memory properties as the game sees them: the types host memory can
+    /// be imported into first (see `order`), without host access elsewhere.
+    memory: vk::PhysicalDeviceMemoryProperties,
+    /// The host's memory type for each the game sees.
+    order: Vec<u32>,
+    /// Memory types host pointers can be imported into.
+    importable: u32,
+    align: u64,
+    features: vk::PhysicalDeviceFeatures,
+}
+
+struct Dev {
+    device: ash::Device,
+    queue: vk::Queue,
+}
+
+static INST: OnceLock<Inst> = OnceLock::new();
+static DEV: OnceLock<Dev> = OnceLock::new();
+/// Held for every use of the queue (Vulkan wants submissions to it in one
+/// thread at a time; the game's and the presenter's).
+static QUEUE: Mutex<()> = Mutex::new(());
+
+fn inst() -> &'static Inst {
+    INST.get().expect("vkhle: no instance")
+}
+fn dev() -> &'static Dev {
+    DEV.get().expect("vkhle: no device")
+}
+fn d() -> &'static ash::Device {
+    &dev().device
+}
+
+/// Device memory placed in guest memory: (guest address, size).
+/// Secondary command buffers (the others' begin info has no inheritance).
+static SECONDARY: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+
+static MAPPED: Mutex<Option<HashMap<u64, (u64, u64)>>> = Mutex::new(None);
+
+/// Free ranges of the arena (start -> size), and how far it is mapped.
+struct Arena {
+    free: std::collections::BTreeMap<u64, u64>,
+    mapped_to: u64,
+}
+static ARENA: Mutex<Option<Arena>> = Mutex::new(None);
+
+fn arena_alloc(c: &mut GuestCall, size: u64) -> Option<u64> {
+    let mut g = ARENA.lock().unwrap();
+    let a = g.get_or_insert_with(|| Arena {
+        free: std::iter::once((ARENA_BASE, ARENA_SIZE)).collect(),
+        mapped_to: ARENA_BASE,
+    });
+    let (&at, &len) = a.free.iter().find(|(_, l)| **l >= size)?;
+    a.free.remove(&at);
+    if len > size {
+        a.free.insert(at + size, len - size);
+    }
+    // Pages stay mapped once used (freed ranges are reused).
+    if at + size > a.mapped_to {
+        let (from, to) = (a.mapped_to, at + size);
+        let mut ok = true;
+        c.env.with_kernel(&mut |k| {
+            ok = k.mem.map(from, to - from, crate::memory::state::HEAP, crate::memory::perm::RW).is_ok();
+        });
+        if !ok {
+            return None;
+        }
+        a.mapped_to = to;
+    }
+    Some(at)
+}
+
+fn arena_free(at: u64, size: u64) {
+    let mut g = ARENA.lock().unwrap();
+    let Some(a) = g.as_mut() else { return };
+    let (mut start, mut len) = (at, size);
+    if let Some((&p, &pl)) = a.free.range(..at).next_back()
+        && p + pl == at
+    {
+        a.free.remove(&p);
+        start = p;
+        len += pl;
+    }
+    if let Some(&nl) = a.free.get(&(at + size)) {
+        a.free.remove(&(at + size));
+        len += nl;
+    }
+    a.free.insert(start, len);
+}
+
+/// Keeps what translated structures point to alive until the call returns.
+#[derive(Default)]
+struct Scratch(Vec<Box<dyn std::any::Any>>);
+
+impl Scratch {
+    fn keep<T: 'static>(&mut self, v: Vec<T>) -> *const T {
+        let p = v.as_ptr();
+        self.0.push(Box::new(v));
+        p
+    }
+    fn one<T: 'static>(&mut self, v: T) -> *const T {
+        self.keep(vec![v])
+    }
+}
+
+struct G<'a, 'b> {
+    c: &'a mut GuestCall<'b>,
+    m: *mut u8,
+    s: Scratch,
+}
+
+impl G<'_, '_> {
+    /// Argument i (the ninth and later are on the stack).
+    fn a(&self, i: usize) -> u64 {
+        if i < 8 { self.c.cpu.x[i] } else { self.r64(self.c.cpu.x[31] + 8 * (i as u64 - 8)) }
+    }
+    fn r64(&self, a: u64) -> u64 {
+        unsafe { std::ptr::read_unaligned(self.m.add(a as usize) as *const u64) }
+    }
+    fn w64(&self, a: u64, v: u64) {
+        unsafe { std::ptr::write_unaligned(self.m.add(a as usize) as *mut u64, v) }
+    }
+    fn w32(&self, a: u64, v: u32) {
+        unsafe { std::ptr::write_unaligned(self.m.add(a as usize) as *mut u32, v) }
+    }
+    fn r32(&self, a: u64) -> u32 {
+        unsafe { std::ptr::read_unaligned(self.m.add(a as usize) as *const u32) }
+    }
+    /// A guest address as a host pointer (null stays null).
+    fn p<T>(&self, a: u64) -> *mut T {
+        if a == 0 { std::ptr::null_mut() } else { unsafe { self.m.add(a as usize) as *mut T } }
+    }
+    /// A guest pointer field (a host-typed pointer holding a guest address).
+    fn pp<T>(&self, p: *const T) -> *const T {
+        self.p::<T>(p as u64)
+    }
+    fn rd<T: Copy>(&self, a: u64) -> T {
+        unsafe { std::ptr::read_unaligned(self.m.add(a as usize) as *const T) }
+    }
+    fn rda<T: Copy>(&self, a: u64, n: usize) -> Vec<T> {
+        (0..n).map(|i| self.rd::<T>(a + (i * std::mem::size_of::<T>()) as u64)).collect()
+    }
+    fn ret(&mut self, r: vk::Result) {
+        self.c.ret(r.as_raw() as u32 as u64);
+    }
+    /// A pNext chain: the structures known to have no pointers of their own
+    /// are copied, the others left out (reported once each).
+    fn chain(&mut self, next: *const c_void) -> *mut c_void {
+        let mut nodes: Vec<(u64, usize)> = Vec::new();
+        let mut a = next as u64;
+        while a != 0 && nodes.len() < 32 {
+            let st = vk::StructureType::from_raw(self.r32(a) as i32);
+            match plain_size(st) {
+                Some(n) => nodes.push((a, n)),
+                None => report(&format!("pNext {st:?} left out")),
+            }
+            a = self.r64(a + 8);
+        }
+        let mut head: *mut c_void = std::ptr::null_mut();
+        for (a, n) in nodes.into_iter().rev() {
+            let mut b: Vec<u64> = vec![0; n.div_ceil(8)];
+            unsafe { std::ptr::copy_nonoverlapping(self.m.add(a as usize), b.as_mut_ptr() as *mut u8, n) };
+            b[1] = head as u64;
+            head = b.as_mut_ptr() as *mut c_void;
+            self.s.0.push(Box::new(b));
+        }
+        head
+    }
+    /// A structure with no pointers but its pNext: a host copy.
+    fn plain<T: Copy + 'static>(&mut self, a: u64) -> *const T {
+        if a == 0 {
+            return std::ptr::null();
+        }
+        let mut v: Vec<u64> = vec![0; std::mem::size_of::<T>().div_ceil(8)];
+        unsafe { std::ptr::copy_nonoverlapping(self.m.add(a as usize), v.as_mut_ptr() as *mut u8, std::mem::size_of::<T>()) };
+        let next = v[1] as *const c_void;
+        v[1] = self.chain(next) as u64;
+        let p = v.as_ptr() as *const T;
+        self.s.0.push(Box::new(v));
+        p
+    }
+    /// An array of such structures.
+    fn plains<T: Copy + 'static>(&mut self, a: u64, n: usize) -> *const T {
+        if a == 0 || n == 0 {
+            return std::ptr::null();
+        }
+        let size = std::mem::size_of::<T>();
+        let mut v: Vec<T> = self.rda(a, n);
+        for e in v.iter_mut() {
+            let w = e as *mut T as *mut u64;
+            unsafe {
+                let next = *w.add(1) as *const c_void;
+                *w.add(1) = self.chain(next) as u64;
+            }
+        }
+        let _ = size;
+        self.s.keep(v)
+    }
+}
+
+/// Sizes of the pNext structures copied as they are.
+fn plain_size(st: vk::StructureType) -> Option<usize> {
+    use std::mem::size_of;
+    use vk::StructureType as S;
+    Some(match st {
+        S::MEMORY_DEDICATED_ALLOCATE_INFO => size_of::<vk::MemoryDedicatedAllocateInfo>(),
+        S::MEMORY_ALLOCATE_FLAGS_INFO => size_of::<vk::MemoryAllocateFlagsInfo>(),
+        S::PHYSICAL_DEVICE_FEATURES_2 => size_of::<vk::PhysicalDeviceFeatures2>(),
+        S::PHYSICAL_DEVICE_VULKAN_1_1_FEATURES => size_of::<vk::PhysicalDeviceVulkan11Features>(),
+        S::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => size_of::<vk::PhysicalDeviceVulkan12Features>(),
+        S::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => size_of::<vk::PhysicalDeviceVulkan13Features>(),
+        S::IMAGE_VIEW_USAGE_CREATE_INFO => size_of::<vk::ImageViewUsageCreateInfo>(),
+        S::SAMPLER_REDUCTION_MODE_CREATE_INFO => size_of::<vk::SamplerReductionModeCreateInfo>(),
+        S::SEMAPHORE_TYPE_CREATE_INFO => size_of::<vk::SemaphoreTypeCreateInfo>(),
+        S::PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT => size_of::<vk::PipelineRasterizationDepthClipStateCreateInfoEXT>(),
+        _ => return None,
+    })
+}
+
+fn report(what: &str) {
+    static SEEN: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+    if SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(what.to_string()) {
+        eprintln!("[vkhle] {what}");
+    }
+}
+
+fn trace() -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| crate::env_flag!("SWRC_VK_TRACE"))
+}
+
+/// The two-call idiom: the count at the guest address in argument `ic`,
+/// the items written to the one in argument `ia`.
+fn enumerate<T: Copy>(g: &mut G, ic: usize, ia: usize, items: &[T]) {
+    let (pc, pa) = (g.a(ic), g.a(ia));
+    if pa == 0 {
+        g.w32(pc, items.len() as u32);
+        g.ret(vk::Result::SUCCESS);
+        return;
+    }
+    let n = (g.r32(pc) as usize).min(items.len());
+    for (i, it) in items.iter().take(n).enumerate() {
+        unsafe { std::ptr::write_unaligned(g.p::<T>(pa + (i * std::mem::size_of::<T>()) as u64), *it) };
+    }
+    g.w32(pc, n as u32);
+    g.ret(if n < items.len() { vk::Result::INCOMPLETE } else { vk::Result::SUCCESS });
+}
+
+fn ext(name: &CStr, version: u32) -> vk::ExtensionProperties {
+    let mut e = vk::ExtensionProperties { spec_version: version, ..Default::default() };
+    for (d, s) in e.extension_name.iter_mut().zip(name.to_bytes()) {
+        *d = *s as c_char;
+    }
+    e
+}
+
+// ---- instance and device -------------------------------------------------
+
+fn create_instance(g: &mut G) {
+    let (pci, out) = (g.a(0), g.a(2));
+    if let Some(i) = INST.get() {
+        g.w64(out, i.instance.handle().as_raw());
+        return g.ret(vk::Result::SUCCESS);
+    }
+    let ci: vk::InstanceCreateInfo = g.rd(pci);
+    let api = if ci.p_application_info.is_null() { 0 } else { g.rd::<vk::ApplicationInfo>(ci.p_application_info as u64).api_version };
+    for i in 0..ci.enabled_extension_count as u64 {
+        let p = g.r64(ci.pp_enabled_extension_names as u64 + 8 * i);
+        report(&format!("game asks for instance extension {}", unsafe { CStr::from_ptr(g.p::<c_char>(p)) }.to_string_lossy()));
+    }
+    match make_instance(api) {
+        Ok(i) => {
+            let h = i.instance.handle().as_raw();
+            let _ = INST.set(i);
+            g.w64(out, h);
+            g.ret(vk::Result::SUCCESS)
+        }
+        Err(e) => {
+            eprintln!("[vkhle] {e}");
+            g.ret(vk::Result::ERROR_INITIALIZATION_FAILED)
+        }
+    }
+}
+
+fn make_instance(api: u32) -> Result<Inst, String> {
+    let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan is not available: {e}"))?;
+    let api = api.max(vk::API_VERSION_1_1);
+    let app = vk::ApplicationInfo::default().application_name(c"swrc").engine_name(c"swrc").api_version(api);
+    let layers = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
+    let mut ci = vk::InstanceCreateInfo::default().application_info(&app);
+    if crate::env_flag!("SWRC_VK_VALIDATE") {
+        ci = ci.enabled_layer_names(&layers);
+    }
+    let instance = unsafe { entry.create_instance(&ci, None) }.map_err(|e| format!("vkCreateInstance: {e}"))?;
+    let physicals = unsafe { instance.enumerate_physical_devices() }.map_err(|e| format!("no Vulkan GPU: {e}"))?;
+    let rank = |p: &vk::PhysicalDevice| match unsafe { instance.get_physical_device_properties(*p) }.device_type {
+        vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+        vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+        _ => 2,
+    };
+    let mut chosen: Option<(vk::PhysicalDevice, u32)> = None;
+    for p in physicals.iter().copied() {
+        let families = unsafe { instance.get_physical_device_queue_family_properties(p) };
+        if let Some(q) = families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+            && chosen.as_ref().is_none_or(|(c, _)| rank(&p) < rank(c))
+        {
+            chosen = Some((p, q as u32));
+        }
+    }
+    let (physical, family) = chosen.ok_or("no Vulkan GPU with a graphics queue")?;
+    let family_props = unsafe { instance.get_physical_device_queue_family_properties(physical) }[family as usize];
+    let mut memory = unsafe { instance.get_physical_device_memory_properties(physical) };
+    let features = unsafe { instance.get_physical_device_features(physical) };
+    let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut host_props);
+    unsafe { instance.get_physical_device_properties2(physical, &mut p2) };
+    let device_name = p2.properties.device_name;
+    let align = host_props.min_imported_host_pointer_alignment.max(0x1000);
+    // Which memory types take host pointers: asked of a device made for it.
+    let importable = probe_importable(&instance, physical, family, align).unwrap_or_else(|e| {
+        eprintln!("[vkhle] host memory import: {e}");
+        0
+    });
+    let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED;
+    for i in 0..memory.memory_type_count as usize {
+        if importable & (1 << i) == 0 {
+            memory.memory_types[i].property_flags &= !host;
+        }
+    }
+    // The game sees the types it can map first. Kingdom Hearts takes the
+    // first type a buffer allows when it asks for no property at all, and
+    // maps it (all memory can be mapped on the console); a desktop GPU's
+    // first type is often device memory with no flags.
+    let n = memory.memory_type_count;
+    let mappable = |t: u32| memory.memory_types[t as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+    let order: Vec<u32> = (0..n).filter(|t| mappable(*t)).chain((0..n).filter(|t| !mappable(*t))).collect();
+    let host_types = memory.memory_types;
+    for (g, h) in order.iter().enumerate() {
+        memory.memory_types[g] = host_types[*h as usize];
+    }
+    let name = unsafe { CStr::from_ptr(device_name.as_ptr()) }.to_string_lossy().into_owned();
+    eprintln!("[vkhle] Vulkan on {name}: host pointers import into memory types {importable:#x} (alignment {align:#x})");
+    if trace() {
+        for i in 0..memory.memory_type_count as usize {
+            let t = memory.memory_types[i];
+            eprintln!("[vkhle] memory type {i} (host {}): heap {} {:?}", order[i], t.heap_index, t.property_flags);
+        }
+    }
+    Ok(Inst { _entry: entry, instance, physical, family, family_props, memory, order, importable, align, features })
+}
+
+fn probe_importable(instance: &ash::Instance, physical: vk::PhysicalDevice, family: u32, align: u64) -> Result<u32, String> {
+    let prio = [1.0f32];
+    let q = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
+    let exts = [ash::ext::external_memory_host::NAME.as_ptr()];
+    let device = unsafe { instance.create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&q).enabled_extension_names(&exts), None) }
+        .map_err(|e| format!("vkCreateDevice: {e}"))?;
+    let host = ash::ext::external_memory_host::Device::new(instance, &device);
+    let layout = std::alloc::Layout::from_size_align(align as usize * 4, align as usize).unwrap();
+    let buf = unsafe { std::alloc::alloc_zeroed(layout) };
+    let mut props = vk::MemoryHostPointerPropertiesEXT::default();
+    let r = unsafe {
+        (host.fp().get_memory_host_pointer_properties_ext)(device.handle(), vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT, buf as *const c_void, &mut props)
+    };
+    unsafe {
+        std::alloc::dealloc(buf, layout);
+        device.destroy_device(None);
+    }
+    r.result().map_err(|e| format!("vkGetMemoryHostPointerProperties: {e}"))?;
+    Ok(props.memory_type_bits)
+}
+
+fn create_device(g: &mut G) {
+    let (pci, out) = (g.a(1), g.a(3));
+    if let Some(dv) = DEV.get() {
+        g.w64(out, dv.device.handle().as_raw());
+        return g.ret(vk::Result::SUCCESS);
+    }
+    let i = inst();
+    let ci: vk::DeviceCreateInfo = g.rd(pci);
+    let mut features = vk::PhysicalDeviceFeatures::default();
+    if !ci.p_enabled_features.is_null() {
+        let want: vk::PhysicalDeviceFeatures = g.rd(ci.p_enabled_features as u64);
+        let n = std::mem::size_of::<vk::PhysicalDeviceFeatures>() / 4;
+        let (w, h, o) = (
+            &want as *const _ as *const u32,
+            &i.features as *const _ as *const u32,
+            &mut features as *mut _ as *mut u32,
+        );
+        for k in 0..n {
+            unsafe { *o.add(k) = *w.add(k) & *h.add(k) };
+        }
+    }
+    let mut names = Vec::new();
+    for k in 0..ci.enabled_extension_count as u64 {
+        let p = g.r64(ci.pp_enabled_extension_names as u64 + 8 * k);
+        names.push(unsafe { CStr::from_ptr(g.p::<c_char>(p)) }.to_string_lossy().into_owned());
+    }
+    report(&format!("game's device extensions: {names:?}; pNext {:x}", ci.p_next as u64));
+    let next = g.chain(ci.p_next);
+    let prio = [1.0f32];
+    let q = [vk::DeviceQueueCreateInfo::default().queue_family_index(i.family).queue_priorities(&prio)];
+    let exts = [ash::ext::external_memory_host::NAME.as_ptr(), ash::khr::swapchain::NAME.as_ptr()];
+    let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&q).enabled_extension_names(&exts);
+    info.p_next = next;
+    // Features asked for in a VkPhysicalDeviceFeatures2 can't come with
+    // pEnabledFeatures as well.
+    let has_f2 = {
+        let mut a = next as *const vk::BaseInStructure;
+        let mut f = false;
+        while !a.is_null() {
+            unsafe {
+                f |= (*a).s_type == vk::StructureType::PHYSICAL_DEVICE_FEATURES_2;
+                a = (*a).p_next;
+            }
+        }
+        f
+    };
+    if !has_f2 {
+        info.p_enabled_features = &features;
+    }
+    match unsafe { i.instance.create_device(i.physical, &info, None) } {
+        Ok(device) => {
+            let queue = unsafe { device.get_device_queue(i.family, 0) };
+            let h = device.handle().as_raw();
+            let _ = DEV.set(Dev { device, queue });
+            g.w64(out, h);
+            g.ret(vk::Result::SUCCESS)
+        }
+        Err(e) => {
+            eprintln!("[vkhle] vkCreateDevice: {e}");
+            g.ret(e)
+        }
+    }
+}
+
+// ---- memory --------------------------------------------------------------
+
+fn allocate_memory(g: &mut G) {
+    let (pai, out) = (g.a(1), g.a(3));
+    let ai: vk::MemoryAllocateInfo = g.rd(pai);
+    let next = g.chain(ai.p_next);
+    let i = inst();
+    let Some(&ty) = i.order.get(ai.memory_type_index as usize) else {
+        return g.ret(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+    };
+    let host_visible = i.importable & (1 << ty) != 0
+        && i.memory.memory_types[ai.memory_type_index as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+    if !host_visible {
+        let mut info = vk::MemoryAllocateInfo::default().allocation_size(ai.allocation_size).memory_type_index(ty);
+        info.p_next = next;
+        return match unsafe { d().allocate_memory(&info, None) } {
+            Ok(mem) => {
+                if trace() {
+                    eprintln!("[vkhle] memory {:#x}: {:#x} bytes of type {ty} (device only)", mem.as_raw(), ai.allocation_size);
+                }
+                g.w64(out, mem.as_raw());
+                g.ret(vk::Result::SUCCESS)
+            }
+            Err(e) => {
+                report(&format!("vkAllocateMemory of {:#x} (type {ty}): {e}", ai.allocation_size));
+                g.ret(e)
+            }
+        };
+    }
+    let size = ai.allocation_size.max(1).next_multiple_of(i.align);
+    let Some(at) = arena_alloc(&mut *g.c, size) else {
+        report("guest arena for device memory is full");
+        return g.ret(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+    };
+    // Freshly mapped or reused: the game expects nothing in particular, but
+    // zero is what a new allocation shows on a console.
+    unsafe { std::ptr::write_bytes(g.m.add(at as usize), 0, size as usize) };
+    let ptr = g.p::<c_void>(at);
+    let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+        .host_pointer(ptr);
+    import.p_next = next;
+    let mut info = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
+    info.p_next = &mut import as *mut _ as *const c_void;
+    match unsafe { d().allocate_memory(&info, None) } {
+        Ok(mem) => {
+            crate::memory::pin(at, size);
+            MAPPED.lock().unwrap().get_or_insert_with(HashMap::new).insert(mem.as_raw(), (at, size));
+            if trace() {
+                eprintln!("[vkhle] memory {:#x}: {size:#x} bytes of type {ty} at guest {at:#x}", mem.as_raw());
+            }
+            g.w64(out, mem.as_raw());
+            g.ret(vk::Result::SUCCESS)
+        }
+        Err(e) => {
+            arena_free(at, size);
+            report(&format!("vkAllocateMemory (import) of {size:#x}: {e}"));
+            g.ret(e)
+        }
+    }
+}
+
+fn free_memory(g: &mut G) {
+    let mem = g.a(1);
+    if mem == 0 {
+        return;
+    }
+    unsafe { d().free_memory(vk::DeviceMemory::from_raw(mem), None) };
+    if let Some((at, size)) = MAPPED.lock().unwrap().get_or_insert_with(HashMap::new).remove(&mem) {
+        crate::memory::unpin(at, size);
+        arena_free(at, size);
+    }
+}
+
+fn map_memory(g: &mut G) {
+    let (mem, offset, out) = (g.a(1), g.a(2), g.a(5));
+    match MAPPED.lock().unwrap().get_or_insert_with(HashMap::new).get(&mem) {
+        Some((at, _)) => {
+            g.w64(out, at + offset);
+            g.ret(vk::Result::SUCCESS)
+        }
+        None => {
+            report("vkMapMemory of memory that isn't host visible");
+            g.ret(vk::Result::ERROR_MEMORY_MAP_FAILED)
+        }
+    }
+}
+
+// ---- surface and swapchain -----------------------------------------------
+
+const SCREEN: vk::Extent2D = vk::Extent2D { width: 1920, height: 1080 };
+
+struct Swapchain {
+    images: Vec<vk::Image>,
+    memory: Vec<vk::DeviceMemory>,
+    format: vk::Format,
+    extent: vk::Extent2D,
+    next: u32,
+    /// Per image: the copy back to the CPU (buffer, memory, mapping), its
+    /// command buffer and fence (signalled once the copy is done and read).
+    readback: Vec<(vk::Buffer, vk::DeviceMemory, *mut u8, vk::CommandBuffer, vk::Fence)>,
+    pool: vk::CommandPool,
+}
+unsafe impl Send for Swapchain {}
+
+static SWAPCHAINS: Mutex<Option<HashMap<u64, Swapchain>>> = Mutex::new(None);
+static NEXT_SURFACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x5f00_0001);
+
+/// Host memory type bits as the game's types (Inst::order).
+fn guest_type_bits(host: u32) -> u32 {
+    inst().order.iter().enumerate().filter(|(_, h)| host & (1 << **h) != 0).fold(0, |b, (g, _)| b | (1 << g))
+}
+
+fn memory_type(bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
+    let i = inst();
+    let m = unsafe { i.instance.get_physical_device_memory_properties(i.physical) };
+    (0..m.memory_type_count).find(|t| bits & (1 << t) != 0 && m.memory_types[*t as usize].property_flags.contains(want))
+}
+
+fn create_swapchain(g: &mut G) {
+    let (pci, out) = (g.a(1), g.a(3));
+    let ci: vk::SwapchainCreateInfoKHR = g.rd(pci);
+    match make_swapchain(&ci) {
+        Ok(sc) => {
+            let h = NEXT_SURFACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "[vkhle] swapchain {h:#x}: {} images {:?} {}x{}, usage {:?}",
+                sc.images.len(),
+                ci.image_format,
+                ci.image_extent.width,
+                ci.image_extent.height,
+                ci.image_usage
+            );
+            SWAPCHAINS.lock().unwrap().get_or_insert_with(HashMap::new).insert(h, sc);
+            g.w64(out, h);
+            g.ret(vk::Result::SUCCESS)
+        }
+        Err(e) => {
+            eprintln!("[vkhle] swapchain: {e}");
+            g.ret(vk::Result::ERROR_INITIALIZATION_FAILED)
+        }
+    }
+}
+
+fn make_swapchain(ci: &vk::SwapchainCreateInfoKHR) -> Result<Swapchain, String> {
+    let dv = d();
+    let n = ci.min_image_count.clamp(2, 4);
+    let extent = ci.image_extent;
+    let usage = ci.image_usage | vk::ImageUsageFlags::TRANSFER_SRC;
+    let pool = unsafe {
+        dv.create_command_pool(
+            &vk::CommandPoolCreateInfo::default()
+                .queue_family_index(inst().family)
+                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+            None,
+        )
+    }
+    .map_err(|e| format!("command pool: {e}"))?;
+    let cmds = unsafe { dv.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(n)) }
+        .map_err(|e| format!("command buffers: {e}"))?;
+    let mut sc = Swapchain { images: vec![], memory: vec![], format: ci.image_format, extent, next: 0, readback: vec![], pool };
+    for k in 0..n as usize {
+        let image = unsafe {
+            dv.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(ci.image_format)
+                    .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(ci.image_array_layers.max(1))
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage)
+                    .flags(if ci.flags.contains(vk::SwapchainCreateFlagsKHR::MUTABLE_FORMAT) { vk::ImageCreateFlags::MUTABLE_FORMAT } else { vk::ImageCreateFlags::empty() }),
+                None,
+            )
+        }
+        .map_err(|e| format!("image: {e}"))?;
+        let req = unsafe { dv.get_image_memory_requirements(image) };
+        let mt = memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no memory for the image")?;
+        let mem = unsafe { dv.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) }
+            .map_err(|e| format!("image memory: {e}"))?;
+        unsafe { dv.bind_image_memory(image, mem, 0) }.map_err(|e| format!("bind: {e}"))?;
+        let bytes = extent.width as u64 * extent.height as u64 * 4;
+        let buf = unsafe { dv.create_buffer(&vk::BufferCreateInfo::default().size(bytes).usage(vk::BufferUsageFlags::TRANSFER_DST), None) }
+            .map_err(|e| format!("buffer: {e}"))?;
+        let breq = unsafe { dv.get_buffer_memory_requirements(buf) };
+        let bt = memory_type(
+            breq.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+        )
+        .or_else(|| memory_type(breq.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT))
+        .ok_or("no memory for the read-back")?;
+        let bmem = unsafe { dv.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(breq.size).memory_type_index(bt), None) }
+            .map_err(|e| format!("read-back memory: {e}"))?;
+        unsafe { dv.bind_buffer_memory(buf, bmem, 0) }.map_err(|e| format!("bind: {e}"))?;
+        let ptr = unsafe { dv.map_memory(bmem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }.map_err(|e| format!("map: {e}"))? as *mut u8;
+        let fence = unsafe { dv.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None) }
+            .map_err(|e| format!("fence: {e}"))?;
+        sc.images.push(image);
+        sc.memory.push(mem);
+        sc.readback.push((buf, bmem, ptr, cmds[k], fence));
+    }
+    Ok(sc)
+}
+
+fn acquire(g: &mut G) {
+    let (sc, sem, fence, out) = (g.a(1), g.a(3), g.a(4), g.a(5));
+    let (index, wait) = {
+        let mut l = SWAPCHAINS.lock().unwrap();
+        let Some(s) = l.get_or_insert_with(HashMap::new).get_mut(&sc) else {
+            return g.ret(vk::Result::ERROR_SURFACE_LOST_KHR);
+        };
+        let i = s.next;
+        s.next = (i + 1) % s.images.len() as u32;
+        (i, s.readback[i as usize].4)
+    };
+    // The image is free again once its last copy back was read.
+    crate::sched::blocking(|| unsafe { d().wait_for_fences(&[wait], true, u64::MAX) }).ok();
+    let sems = [vk::Semaphore::from_raw(sem)];
+    let mut submit = vk::SubmitInfo::default();
+    if sem != 0 {
+        submit = submit.signal_semaphores(&sems);
+    }
+    {
+        let _q = QUEUE.lock().unwrap();
+        if let Err(e) = unsafe { d().queue_submit(dev().queue, &[submit], vk::Fence::from_raw(fence)) } {
+            report(&format!("acquire's submit: {e}"));
+        }
+    }
+    g.w32(out, index);
+    g.ret(vk::Result::SUCCESS)
+}
+
+fn present(g: &mut G) {
+    let pi: vk::PresentInfoKHR = g.rd(g.a(1));
+    let waits: Vec<vk::Semaphore> = g.rda(pi.p_wait_semaphores as u64, pi.wait_semaphore_count as usize);
+    let chains: Vec<u64> = g.rda(pi.p_swapchains as u64, pi.swapchain_count as usize);
+    let indices: Vec<u32> = g.rda(pi.p_image_indices as u64, pi.swapchain_count as usize);
+    let mut system = None;
+    g.c.env.with_kernel(&mut |k| system = Some(k.registry.system.clone()));
+    let system = system.unwrap();
+    for (k, (&sc, &index)) in chains.iter().zip(&indices).enumerate() {
+        let job = {
+            let mut l = SWAPCHAINS.lock().unwrap();
+            let Some(s) = l.get_or_insert_with(HashMap::new).get_mut(&sc) else { continue };
+            let (buf, _, ptr, cmd, fence) = s.readback[index as usize];
+            let image = s.images[index as usize];
+            let dv = d();
+            unsafe {
+                let _ = dv.reset_fences(&[fence]);
+                let _ = dv.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
+                let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+                let to = vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(range);
+                dv.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to]);
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                    .image_extent(vk::Extent3D { width: s.extent.width, height: s.extent.height, depth: 1 });
+                dv.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
+                let back = vk::ImageMemoryBarrier { old_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL, new_layout: vk::ImageLayout::PRESENT_SRC_KHR, src_access_mask: vk::AccessFlags::TRANSFER_READ, dst_access_mask: vk::AccessFlags::empty(), ..to };
+                let host = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+                dv.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[host], &[], &[back]);
+                let _ = dv.end_command_buffer(cmd);
+                let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; if k == 0 { waits.len() } else { 0 }];
+                let cmds = [cmd];
+                let submit = vk::SubmitInfo::default().wait_semaphores(if k == 0 { &waits[..] } else { &[] }).wait_dst_stage_mask(&stages).command_buffers(&cmds);
+                let _q = QUEUE.lock().unwrap();
+                if let Err(e) = dv.queue_submit(dev().queue, &[submit], fence) {
+                    report(&format!("present's submit: {e}"));
+                }
+            }
+            (fence, ptr as usize, s.extent, s.format)
+        };
+        // Read back on the presenter's thread; the image comes back to the
+        // game at its next acquire, once that is done.
+        let tx = presenter();
+        let _ = tx.send((job.0.as_raw(), job.1, job.2.width, job.2.height, job.3.as_raw(), system.clone()));
+    }
+    if !pi.p_results.is_null() {
+        for k in 0..pi.swapchain_count as u64 {
+            g.w32(pi.p_results as u64 + 4 * k, 0);
+        }
+    }
+    crate::nvn::pace_foreign_present(1);
+    g.ret(vk::Result::SUCCESS)
+}
+
+type PresentJob = (u64, usize, u32, u32, i32, std::sync::Arc<crate::services::System>);
+
+fn presenter() -> std::sync::mpsc::Sender<PresentJob> {
+    static TX: OnceLock<Mutex<std::sync::mpsc::Sender<PresentJob>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<PresentJob>();
+        std::thread::Builder::new()
+            .name("swrc-vk-present".into())
+            .spawn(move || {
+                for (fence, ptr, w, h, format, system) in rx {
+                    let f = vk::Fence::from_raw(fence);
+                    // Wait without resetting: the next acquire of the image
+                    // waits on the same fence.
+                    if unsafe { d().wait_for_fences(&[f], true, 5_000_000_000) }.is_err() {
+                        report("a present's copy back did not finish in 5 s");
+                        continue;
+                    }
+                    let n = (w * h * 4) as usize;
+                    let mut rgba = unsafe { std::slice::from_raw_parts(ptr as *const u8, n) }.to_vec();
+                    let bgra = matches!(vk::Format::from_raw(format), vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB);
+                    for px in rgba.as_chunks_mut::<4>().0 {
+                        *px = if bgra { [px[2], px[1], px[0], 255] } else { [px[0], px[1], px[2], 255] };
+                    }
+                    crate::nvn::show_foreign_frame(&system, crate::display::Frame { width: w, height: h, rgba });
+                }
+            })
+            .expect("vk present thread");
+        Mutex::new(tx)
+    })
+    .lock()
+    .unwrap()
+    .clone()
+}
+
+// ---- the entry points ----------------------------------------------------
+
+macro_rules! h {
+    ($h:ident, $name:literal, |$g:ident| $body:expr) => {
+        $h.register_guest($name, |c: &mut GuestCall| {
+            let m = c.m;
+            #[allow(unused_mut)]
+            let mut $g = G { c, m, s: Scratch::default() };
+            if trace() {
+                eprintln!("[vk] {} {:x} {:x} {:x} {:x}", $name, $g.a(0), $g.a(1), $g.a(2), $g.a(3));
+            }
+            #[allow(unused_unsafe)]
+            unsafe {
+                $body
+            };
+        });
+    };
+}
+
+fn vr(r: Result<(), vk::Result>) -> vk::Result {
+    match r {
+        Ok(()) => vk::Result::SUCCESS,
+        Err(e) => e,
+    }
+}
+
+/// A create call whose info has no pointers but its pNext: `create(device,
+/// info, allocator, out)` through the host function `f`.
+macro_rules! create_plain {
+    ($h:ident, $name:literal, $info:ty, $f:ident) => {
+        h!($h, $name, |g| {
+            let info = g.plain::<$info>(g.a(1));
+            let out = g.p::<u64>(g.a(3));
+            let r = (d().fp_v1_0().$f)(d().handle(), info, std::ptr::null(), out as *mut _);
+            g.ret(r)
+        });
+    };
+}
+macro_rules! destroy {
+    ($h:ident, $name:literal, $ty:ty, $f:ident) => {
+        h!($h, $name, |g| {
+            if g.a(1) != 0 {
+                (d().fp_v1_0().$f)(d().handle(), <$ty>::from_raw(g.a(1)), std::ptr::null())
+            }
+        });
+    };
+}
+
+pub fn install(h: &mut Hle) {
+    h!(h, "vkCreateInstance", |g| create_instance(&mut g));
+    h!(h, "vkDestroyInstance", |g| ());
+    h!(h, "vkEnumerateInstanceExtensionProperties", |g| {
+        let list = [ext(c"VK_KHR_surface", 25), ext(c"VK_NN_vi_surface", 1)];
+        enumerate(&mut g, 1, 2, &list)
+    });
+    h!(h, "vkEnumerateInstanceLayerProperties", |g| enumerate::<vk::LayerProperties>(&mut g, 0, 1, &[]));
+    h!(h, "vkEnumerateInstanceVersion", |g| {
+        g.w32(g.a(0), vk::API_VERSION_1_3);
+        g.ret(vk::Result::SUCCESS)
+    });
+    h!(h, "vkEnumeratePhysicalDevices", |g| {
+        let p = inst().physical;
+        enumerate(&mut g, 1, 2, &[p])
+    });
+    h!(h, "vkGetPhysicalDeviceProperties", |g| {
+        let p = inst().instance.get_physical_device_properties(inst().physical);
+        std::ptr::write_unaligned(g.p::<vk::PhysicalDeviceProperties>(g.a(1)), p);
+    });
+    h!(h, "vkGetPhysicalDeviceFeatures", |g| std::ptr::write_unaligned(g.p::<vk::PhysicalDeviceFeatures>(g.a(1)), inst().features));
+    h!(h, "vkGetPhysicalDeviceMemoryProperties", |g| std::ptr::write_unaligned(g.p::<vk::PhysicalDeviceMemoryProperties>(g.a(1)), inst().memory));
+    h!(h, "vkGetPhysicalDeviceQueueFamilyProperties", |g| {
+        let f = vk::QueueFamilyProperties { queue_count: 1, ..inst().family_props };
+        if g.a(2) == 0 {
+            g.w32(g.a(1), 1);
+        } else if g.r32(g.a(1)) >= 1 {
+            std::ptr::write_unaligned(g.p::<vk::QueueFamilyProperties>(g.a(2)), f);
+            g.w32(g.a(1), 1);
+        }
+    });
+    h!(h, "vkGetPhysicalDeviceFormatProperties", |g| {
+        let p = inst().instance.get_physical_device_format_properties(inst().physical, vk::Format::from_raw(g.a(1) as i32));
+        std::ptr::write_unaligned(g.p::<vk::FormatProperties>(g.a(2)), p);
+    });
+    h!(h, "vkEnumerateDeviceExtensionProperties", |g| {
+        let list = [ext(c"VK_KHR_swapchain", 70)];
+        enumerate(&mut g, 2, 3, &list)
+    });
+    h!(h, "vkCreateDevice", |g| create_device(&mut g));
+    h!(h, "vkDestroyDevice", |g| ());
+    h!(h, "vkGetDeviceQueue", |g| g.w64(g.a(3), dev().queue.as_raw()));
+    h!(h, "vkDeviceWaitIdle", |g| {
+        let _q = QUEUE.lock().unwrap();
+        let r = crate::sched::blocking(|| d().device_wait_idle());
+        g.ret(vr(r))
+    });
+    h!(h, "vkQueueWaitIdle", |g| {
+        let _q = QUEUE.lock().unwrap();
+        let r = crate::sched::blocking(|| d().queue_wait_idle(dev().queue));
+        g.ret(vr(r))
+    });
+    h!(h, "vkQueueSubmit", |g| {
+        let (n, ps, fence) = (g.a(1) as u32 as usize, g.a(2), g.a(3));
+        let mut subs: Vec<vk::SubmitInfo> = g.rda(ps, n);
+        for s in subs.iter_mut() {
+            s.p_next = g.chain(s.p_next);
+            s.p_wait_semaphores = g.pp(s.p_wait_semaphores);
+            s.p_wait_dst_stage_mask = g.pp(s.p_wait_dst_stage_mask);
+            s.p_command_buffers = g.pp(s.p_command_buffers);
+            s.p_signal_semaphores = g.pp(s.p_signal_semaphores);
+        }
+        let _q = QUEUE.lock().unwrap();
+        let r = (d().fp_v1_0().queue_submit)(dev().queue, n as u32, subs.as_ptr(), vk::Fence::from_raw(fence));
+        if r != vk::Result::SUCCESS {
+            report(&format!("vkQueueSubmit: {r}"));
+        }
+        g.ret(r)
+    });
+
+    // Synchronisation.
+    create_plain!(h, "vkCreateFence", vk::FenceCreateInfo, create_fence);
+    destroy!(h, "vkDestroyFence", vk::Fence, destroy_fence);
+    h!(h, "vkResetFences", |g| {
+        let r = (d().fp_v1_0().reset_fences)(d().handle(), g.a(1) as u32, g.p(g.a(2)));
+        g.ret(r)
+    });
+    h!(h, "vkGetFenceStatus", |g| {
+        let r = (d().fp_v1_0().get_fence_status)(d().handle(), vk::Fence::from_raw(g.a(1)));
+        g.ret(r)
+    });
+    h!(h, "vkWaitForFences", |g| {
+        let (n, pf, all, timeout) = (g.a(1) as u32, g.p::<vk::Fence>(g.a(2)) as usize, g.a(3) as u32, g.a(4));
+        let r = crate::sched::blocking(|| (d().fp_v1_0().wait_for_fences)(d().handle(), n, pf as *const vk::Fence, all, timeout));
+        g.ret(r)
+    });
+    create_plain!(h, "vkCreateSemaphore", vk::SemaphoreCreateInfo, create_semaphore);
+    destroy!(h, "vkDestroySemaphore", vk::Semaphore, destroy_semaphore);
+
+    // Command buffers.
+    create_plain!(h, "vkCreateCommandPool", vk::CommandPoolCreateInfo, create_command_pool);
+    destroy!(h, "vkDestroyCommandPool", vk::CommandPool, destroy_command_pool);
+    h!(h, "vkResetCommandPool", |g| {
+        let r = (d().fp_v1_0().reset_command_pool)(d().handle(), vk::CommandPool::from_raw(g.a(1)), vk::CommandPoolResetFlags::from_raw(g.a(2) as u32));
+        g.ret(r)
+    });
+    h!(h, "vkAllocateCommandBuffers", |g| {
+        let info = g.plain::<vk::CommandBufferAllocateInfo>(g.a(1));
+        let r = (d().fp_v1_0().allocate_command_buffers)(d().handle(), info, g.p(g.a(2)));
+        let ai = &*info;
+        if r == vk::Result::SUCCESS && ai.level == vk::CommandBufferLevel::SECONDARY {
+            let list: Vec<u64> = g.rda(g.a(2), ai.command_buffer_count as usize);
+            SECONDARY.lock().unwrap().get_or_insert_with(Default::default).extend(list);
+        }
+        g.ret(r)
+    });
+    h!(h, "vkFreeCommandBuffers", |g| {
+        (d().fp_v1_0().free_command_buffers)(d().handle(), vk::CommandPool::from_raw(g.a(1)), g.a(2) as u32, g.p(g.a(3)))
+    });
+    h!(h, "vkBeginCommandBuffer", |g| {
+        let mut info: vk::CommandBufferBeginInfo = g.rd(g.a(1));
+        info.p_next = g.chain(info.p_next);
+        // Primary command buffers' pInheritanceInfo is not read (the game
+        // leaves it uninitialised).
+        let secondary = SECONDARY.lock().unwrap().get_or_insert_with(Default::default).contains(&g.a(0));
+        info.p_inheritance_info = if secondary { g.plain::<vk::CommandBufferInheritanceInfo>(info.p_inheritance_info as u64) } else { std::ptr::null() };
+        let r = (d().fp_v1_0().begin_command_buffer)(vk::CommandBuffer::from_raw(g.a(0)), &info);
+        g.ret(r)
+    });
+    h!(h, "vkEndCommandBuffer", |g| {
+        let r = (d().fp_v1_0().end_command_buffer)(vk::CommandBuffer::from_raw(g.a(0)));
+        g.ret(r)
+    });
+    h!(h, "vkResetCommandBuffer", |g| {
+        let r = (d().fp_v1_0().reset_command_buffer)(vk::CommandBuffer::from_raw(g.a(0)), vk::CommandBufferResetFlags::from_raw(g.a(1) as u32));
+        g.ret(r)
+    });
+
+    // Memory and resources.
+    h!(h, "vkAllocateMemory", |g| allocate_memory(&mut g));
+    h!(h, "vkFreeMemory", |g| free_memory(&mut g));
+    h!(h, "vkMapMemory", |g| map_memory(&mut g));
+    h!(h, "vkUnmapMemory", |g| ());
+    h!(h, "vkFlushMappedMemoryRanges", |g| g.ret(vk::Result::SUCCESS));
+    h!(h, "vkInvalidateMappedMemoryRanges", |g| g.ret(vk::Result::SUCCESS));
+    h!(h, "vkCreateBuffer", |g| {
+        let mut ci: vk::BufferCreateInfo = g.rd(g.a(1));
+        let next = g.chain(ci.p_next);
+        // Any buffer may be bound to imported memory.
+        let ext = g.s.one(vk::ExternalMemoryBufferCreateInfo {
+            p_next: next,
+            handle_types: vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+            ..Default::default()
+        });
+        ci.p_next = ext as *const c_void;
+        ci.p_queue_family_indices = std::ptr::null();
+        ci.queue_family_index_count = 0;
+        ci.sharing_mode = vk::SharingMode::EXCLUSIVE;
+        let r = (d().fp_v1_0().create_buffer)(d().handle(), &ci, std::ptr::null(), g.p(g.a(3)));
+        g.ret(r)
+    });
+    destroy!(h, "vkDestroyBuffer", vk::Buffer, destroy_buffer);
+    h!(h, "vkGetBufferMemoryRequirements", |g| {
+        (d().fp_v1_0().get_buffer_memory_requirements)(d().handle(), vk::Buffer::from_raw(g.a(1)), g.p(g.a(2)));
+        let mut r: vk::MemoryRequirements = g.rd(g.a(2));
+        r.memory_type_bits = guest_type_bits(r.memory_type_bits);
+        std::ptr::write_unaligned(g.p::<vk::MemoryRequirements>(g.a(2)), r);
+        if trace() {
+            eprintln!("[vkhle] buffer {:#x} needs {:#x} bytes, alignment {:#x}, types {:#x} (as the game sees them)", g.a(1), r.size, r.alignment, r.memory_type_bits);
+        }
+    });
+    h!(h, "vkBindBufferMemory", |g| {
+        let r = (d().fp_v1_0().bind_buffer_memory)(d().handle(), vk::Buffer::from_raw(g.a(1)), vk::DeviceMemory::from_raw(g.a(2)), g.a(3));
+        g.ret(r)
+    });
+    h!(h, "vkCreateImage", |g| {
+        let mut ci: vk::ImageCreateInfo = g.rd(g.a(1));
+        let next = g.chain(ci.p_next);
+        ci.p_next = next;
+        if ci.tiling == vk::ImageTiling::LINEAR {
+            let ext = g.s.one(vk::ExternalMemoryImageCreateInfo {
+                p_next: next,
+                handle_types: vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+                ..Default::default()
+            });
+            ci.p_next = ext as *const c_void;
+        }
+        ci.p_queue_family_indices = std::ptr::null();
+        ci.queue_family_index_count = 0;
+        ci.sharing_mode = vk::SharingMode::EXCLUSIVE;
+        if trace() {
+            eprintln!("[vkhle] image {:?} {:?} {}x{}x{} mips {} layers {} {:?} {:?}", ci.image_type, ci.format, ci.extent.width, ci.extent.height, ci.extent.depth, ci.mip_levels, ci.array_layers, ci.tiling, ci.usage);
+        }
+        let r = (d().fp_v1_0().create_image)(d().handle(), &ci, std::ptr::null(), g.p(g.a(3)));
+        if r != vk::Result::SUCCESS {
+            report(&format!("vkCreateImage {:?} {:?} {}x{}: {r}", ci.format, ci.tiling, ci.extent.width, ci.extent.height));
+        }
+        g.ret(r)
+    });
+    destroy!(h, "vkDestroyImage", vk::Image, destroy_image);
+    h!(h, "vkGetImageMemoryRequirements", |g| {
+        (d().fp_v1_0().get_image_memory_requirements)(d().handle(), vk::Image::from_raw(g.a(1)), g.p(g.a(2)));
+        let mut r: vk::MemoryRequirements = g.rd(g.a(2));
+        r.memory_type_bits = guest_type_bits(r.memory_type_bits);
+        std::ptr::write_unaligned(g.p::<vk::MemoryRequirements>(g.a(2)), r);
+        if trace() {
+            eprintln!("[vkhle] image {:#x} needs {:#x} bytes, alignment {:#x}, types {:#x} (as the game sees them)", g.a(1), r.size, r.alignment, r.memory_type_bits);
+        }
+    });
+    h!(h, "vkGetImageSubresourceLayout", |g| {
+        (d().fp_v1_0().get_image_subresource_layout)(d().handle(), vk::Image::from_raw(g.a(1)), g.p(g.a(2)), g.p(g.a(3)))
+    });
+    h!(h, "vkBindImageMemory", |g| {
+        let r = (d().fp_v1_0().bind_image_memory)(d().handle(), vk::Image::from_raw(g.a(1)), vk::DeviceMemory::from_raw(g.a(2)), g.a(3));
+        g.ret(r)
+    });
+    create_plain!(h, "vkCreateImageView", vk::ImageViewCreateInfo, create_image_view);
+    destroy!(h, "vkDestroyImageView", vk::ImageView, destroy_image_view);
+    create_plain!(h, "vkCreateBufferView", vk::BufferViewCreateInfo, create_buffer_view);
+    destroy!(h, "vkDestroyBufferView", vk::BufferView, destroy_buffer_view);
+    create_plain!(h, "vkCreateSampler", vk::SamplerCreateInfo, create_sampler);
+    destroy!(h, "vkDestroySampler", vk::Sampler, destroy_sampler);
+    create_plain!(h, "vkCreateQueryPool", vk::QueryPoolCreateInfo, create_query_pool);
+    destroy!(h, "vkDestroyQueryPool", vk::QueryPool, destroy_query_pool);
+    h!(h, "vkGetQueryPoolResults", |g| {
+        let r = (d().fp_v1_0().get_query_pool_results)(
+            d().handle(),
+            vk::QueryPool::from_raw(g.a(1)),
+            g.a(2) as u32,
+            g.a(3) as u32,
+            g.a(4) as u32 as usize,
+            g.p(g.a(5)),
+            g.a(6),
+            vk::QueryResultFlags::from_raw(g.a(7) as u32),
+        );
+        g.ret(r)
+    });
+
+    // Descriptors.
+    h!(h, "vkCreateDescriptorSetLayout", |g| {
+        let mut ci: vk::DescriptorSetLayoutCreateInfo = g.rd(g.a(1));
+        ci.p_next = g.chain(ci.p_next);
+        let mut b: Vec<vk::DescriptorSetLayoutBinding> = g.rda(ci.p_bindings as u64, ci.binding_count as usize);
+        for x in b.iter_mut() {
+            x.p_immutable_samplers = g.pp(x.p_immutable_samplers);
+        }
+        ci.p_bindings = g.s.keep(b);
+        let r = (d().fp_v1_0().create_descriptor_set_layout)(d().handle(), &ci, std::ptr::null(), g.p(g.a(3)));
+        g.ret(r)
+    });
+    destroy!(h, "vkDestroyDescriptorSetLayout", vk::DescriptorSetLayout, destroy_descriptor_set_layout);
+    h!(h, "vkCreateDescriptorPool", |g| {
+        let mut ci: vk::DescriptorPoolCreateInfo = g.rd(g.a(1));
+        ci.p_next = g.chain(ci.p_next);
+        ci.p_pool_sizes = g.pp(ci.p_pool_sizes);
+        let r = (d().fp_v1_0().create_descriptor_pool)(d().handle(), &ci, std::ptr::null(), g.p(g.a(3)));
+        g.ret(r)
+    });
+    destroy!(h, "vkDestroyDescriptorPool", vk::DescriptorPool, destroy_descriptor_pool);
+    h!(h, "vkResetDescriptorPool", |g| {
+        let r = (d().fp_v1_0().reset_descriptor_pool)(d().handle(), vk::DescriptorPool::from_raw(g.a(1)), vk::DescriptorPoolResetFlags::from_raw(g.a(2) as u32));
+        g.ret(r)
+    });
+    h!(h, "vkAllocateDescriptorSets", |g| {
+        let mut ai: vk::DescriptorSetAllocateInfo = g.rd(g.a(1));
+        ai.p_next = g.chain(ai.p_next);
+        ai.p_set_layouts = g.pp(ai.p_set_layouts);
+        let r = (d().fp_v1_0().allocate_descriptor_sets)(d().handle(), &ai, g.p(g.a(2)));
+        if r != vk::Result::SUCCESS {
+            report(&format!("vkAllocateDescriptorSets: {r}"));
+        }
+        g.ret(r)
+    });
+    h!(h, "vkFreeDescriptorSets", |g| {
+        let r = (d().fp_v1_0().free_descriptor_sets)(d().handle(), vk::DescriptorPool::from_raw(g.a(1)), g.a(2) as u32, g.p(g.a(3)));
+        g.ret(r)
+    });
+    h!(h, "vkUpdateDescriptorSets", |g| {
+        let (nw, pw, nc, pc) = (g.a(1) as u32 as usize, g.a(2), g.a(3) as u32, g.a(4));
+        let mut w: Vec<vk::WriteDescriptorSet> = g.rda(pw, nw);
+        for x in w.iter_mut() {
+            x.p_next = g.chain(x.p_next);
+            x.p_image_info = g.pp(x.p_image_info);
+            x.p_buffer_info = g.pp(x.p_buffer_info);
+            x.p_texel_buffer_view = g.pp(x.p_texel_buffer_view);
+        }
+        let copies = g.plains::<vk::CopyDescriptorSet>(pc, nc as usize);
+        (d().fp_v1_0().update_descriptor_sets)(d().handle(), nw as u32, w.as_ptr(), nc, copies)
+    });
+
+    // Pipelines.
+    h!(h, "vkCreateShaderModule", |g| {
+        let mut ci: vk::ShaderModuleCreateInfo = g.rd(g.a(1));
+        ci.p_next = g.chain(ci.p_next);
+        ci.p_code = g.pp(ci.p_code);
+        let r = (d().fp_v1_0().create_shader_module)(d().handle(), &ci, std::ptr::null(), g.p(g.a(3)));
+        if r != vk::Result::SUCCESS {
+            report(&format!("vkCreateShaderModule ({} bytes): {r}", ci.code_size));
+        }
+        g.ret(r)
+    });
+    destroy!(h, "vkDestroyShaderModule", vk::ShaderModule, destroy_shader_module);
+    h!(h, "vkCreatePipelineLayout", |g| {
+        let mut ci: vk::PipelineLayoutCreateInfo = g.rd(g.a(1));
+        ci.p_next = g.chain(ci.p_next);
+        ci.p_set_layouts = g.pp(ci.p_set_layouts);
+        ci.p_push_constant_ranges = g.pp(ci.p_push_constant_ranges);
+        let r = (d().fp_v1_0().create_pipeline_layout)(d().handle(), &ci, std::ptr::null(), g.p(g.a(3)));
+        g.ret(r)
+    });
+    destroy!(h, "vkDestroyPipelineLayout", vk::PipelineLayout, destroy_pipeline_layout);
+    h!(h, "vkCreatePipelineCache", |g| {
+        let mut ci: vk::PipelineCacheCreateInfo = g.rd(g.a(1));
+        ci.p_next = g.chain(ci.p_next);
+        // The console driver's cache data means nothing here.
+        ci.initial_data_size = 0;
+        ci.p_initial_data = std::ptr::null();
+        let r = (d().fp_v1_0().create_pipeline_cache)(d().handle(), &ci, std::ptr::null(), g.p(g.a(3)));
+        g.ret(r)
+    });
+    destroy!(h, "vkDestroyPipelineCache", vk::PipelineCache, destroy_pipeline_cache);
+    h!(h, "vkCreateGraphicsPipelines", |g| create_graphics_pipelines(&mut g));
+    h!(h, "vkCreateComputePipelines", |g| {
+        let (cache, n, pi, out) = (g.a(1), g.a(2) as u32 as usize, g.a(3), g.a(5));
+        let mut v: Vec<vk::ComputePipelineCreateInfo> = g.rda(pi, n);
+        for x in v.iter_mut() {
+            x.p_next = g.chain(x.p_next);
+            x.stage = stage(&mut g, x.stage);
+        }
+        let r = (d().fp_v1_0().create_compute_pipelines)(d().handle(), vk::PipelineCache::from_raw(cache), n as u32, v.as_ptr(), std::ptr::null(), g.p(out));
+        g.ret(r)
+    });
+    destroy!(h, "vkDestroyPipeline", vk::Pipeline, destroy_pipeline);
+    h!(h, "vkCreateRenderPass", |g| {
+        let mut ci: vk::RenderPassCreateInfo = g.rd(g.a(1));
+        ci.p_next = g.chain(ci.p_next);
+        ci.p_attachments = g.pp(ci.p_attachments);
+        let mut sub: Vec<vk::SubpassDescription> = g.rda(ci.p_subpasses as u64, ci.subpass_count as usize);
+        for s in sub.iter_mut() {
+            s.p_input_attachments = g.pp(s.p_input_attachments);
+            s.p_color_attachments = g.pp(s.p_color_attachments);
+            s.p_resolve_attachments = g.pp(s.p_resolve_attachments);
+            s.p_depth_stencil_attachment = g.pp(s.p_depth_stencil_attachment);
+            s.p_preserve_attachments = g.pp(s.p_preserve_attachments);
+        }
+        ci.p_subpasses = g.s.keep(sub);
+        ci.p_dependencies = g.pp(ci.p_dependencies);
+        let r = (d().fp_v1_0().create_render_pass)(d().handle(), &ci, std::ptr::null(), g.p(g.a(3)));
+        g.ret(r)
+    });
+    destroy!(h, "vkDestroyRenderPass", vk::RenderPass, destroy_render_pass);
+    h!(h, "vkCreateFramebuffer", |g| {
+        let mut ci: vk::FramebufferCreateInfo = g.rd(g.a(1));
+        ci.p_next = g.chain(ci.p_next);
+        ci.p_attachments = g.pp(ci.p_attachments);
+        let r = (d().fp_v1_0().create_framebuffer)(d().handle(), &ci, std::ptr::null(), g.p(g.a(3)));
+        g.ret(r)
+    });
+    destroy!(h, "vkDestroyFramebuffer", vk::Framebuffer, destroy_framebuffer);
+
+    // Commands.
+    h!(h, "vkCmdBeginRenderPass", |g| {
+        let mut bi: vk::RenderPassBeginInfo = g.rd(g.a(1));
+        bi.p_next = g.chain(bi.p_next);
+        bi.p_clear_values = g.pp(bi.p_clear_values);
+        (d().fp_v1_0().cmd_begin_render_pass)(vk::CommandBuffer::from_raw(g.a(0)), &bi, vk::SubpassContents::from_raw(g.a(2) as i32))
+    });
+    h!(h, "vkCmdNextSubpass", |g| (d().fp_v1_0().cmd_next_subpass)(vk::CommandBuffer::from_raw(g.a(0)), vk::SubpassContents::from_raw(g.a(1) as i32)));
+    h!(h, "vkCmdEndRenderPass", |g| (d().fp_v1_0().cmd_end_render_pass)(vk::CommandBuffer::from_raw(g.a(0))));
+    h!(h, "vkCmdBindPipeline", |g| {
+        (d().fp_v1_0().cmd_bind_pipeline)(vk::CommandBuffer::from_raw(g.a(0)), vk::PipelineBindPoint::from_raw(g.a(1) as i32), vk::Pipeline::from_raw(g.a(2)))
+    });
+    h!(h, "vkCmdBindDescriptorSets", |g| {
+        (d().fp_v1_0().cmd_bind_descriptor_sets)(
+            vk::CommandBuffer::from_raw(g.a(0)),
+            vk::PipelineBindPoint::from_raw(g.a(1) as i32),
+            vk::PipelineLayout::from_raw(g.a(2)),
+            g.a(3) as u32,
+            g.a(4) as u32,
+            g.p(g.a(5)),
+            g.a(6) as u32,
+            g.p(g.a(7)),
+        )
+    });
+    h!(h, "vkCmdBindIndexBuffer", |g| {
+        (d().fp_v1_0().cmd_bind_index_buffer)(vk::CommandBuffer::from_raw(g.a(0)), vk::Buffer::from_raw(g.a(1)), g.a(2), vk::IndexType::from_raw(g.a(3) as i32))
+    });
+    h!(h, "vkCmdBindVertexBuffers", |g| {
+        (d().fp_v1_0().cmd_bind_vertex_buffers)(vk::CommandBuffer::from_raw(g.a(0)), g.a(1) as u32, g.a(2) as u32, g.p(g.a(3)), g.p(g.a(4)))
+    });
+    h!(h, "vkCmdDraw", |g| {
+        (d().fp_v1_0().cmd_draw)(vk::CommandBuffer::from_raw(g.a(0)), g.a(1) as u32, g.a(2) as u32, g.a(3) as u32, g.a(4) as u32)
+    });
+    h!(h, "vkCmdDrawIndexed", |g| {
+        (d().fp_v1_0().cmd_draw_indexed)(vk::CommandBuffer::from_raw(g.a(0)), g.a(1) as u32, g.a(2) as u32, g.a(3) as u32, g.a(4) as i32, g.a(5) as u32)
+    });
+    h!(h, "vkCmdDrawIndirect", |g| {
+        (d().fp_v1_0().cmd_draw_indirect)(vk::CommandBuffer::from_raw(g.a(0)), vk::Buffer::from_raw(g.a(1)), g.a(2), g.a(3) as u32, g.a(4) as u32)
+    });
+    h!(h, "vkCmdDrawIndexedIndirect", |g| {
+        (d().fp_v1_0().cmd_draw_indexed_indirect)(vk::CommandBuffer::from_raw(g.a(0)), vk::Buffer::from_raw(g.a(1)), g.a(2), g.a(3) as u32, g.a(4) as u32)
+    });
+    h!(h, "vkCmdDispatch", |g| (d().fp_v1_0().cmd_dispatch)(vk::CommandBuffer::from_raw(g.a(0)), g.a(1) as u32, g.a(2) as u32, g.a(3) as u32));
+    h!(h, "vkCmdSetViewport", |g| (d().fp_v1_0().cmd_set_viewport)(vk::CommandBuffer::from_raw(g.a(0)), g.a(1) as u32, g.a(2) as u32, g.p(g.a(3))));
+    h!(h, "vkCmdSetScissor", |g| (d().fp_v1_0().cmd_set_scissor)(vk::CommandBuffer::from_raw(g.a(0)), g.a(1) as u32, g.a(2) as u32, g.p(g.a(3))));
+    h!(h, "vkCmdSetBlendConstants", |g| {
+        let v: [f32; 4] = g.rd(g.a(1));
+        (d().fp_v1_0().cmd_set_blend_constants)(vk::CommandBuffer::from_raw(g.a(0)), &v)
+    });
+    h!(h, "vkCmdSetStencilReference", |g| {
+        (d().fp_v1_0().cmd_set_stencil_reference)(vk::CommandBuffer::from_raw(g.a(0)), vk::StencilFaceFlags::from_raw(g.a(1) as u32), g.a(2) as u32)
+    });
+    h!(h, "vkCmdSetStencilCompareMask", |g| {
+        (d().fp_v1_0().cmd_set_stencil_compare_mask)(vk::CommandBuffer::from_raw(g.a(0)), vk::StencilFaceFlags::from_raw(g.a(1) as u32), g.a(2) as u32)
+    });
+    h!(h, "vkCmdSetStencilWriteMask", |g| {
+        (d().fp_v1_0().cmd_set_stencil_write_mask)(vk::CommandBuffer::from_raw(g.a(0)), vk::StencilFaceFlags::from_raw(g.a(1) as u32), g.a(2) as u32)
+    });
+    h!(h, "vkCmdSetDepthBias", |g| {
+        let f = |i: usize| f32::from_bits(g.c.cpu.q[i].d[0] as u32);
+        (d().fp_v1_0().cmd_set_depth_bias)(vk::CommandBuffer::from_raw(g.a(0)), f(0), f(1), f(2))
+    });
+    h!(h, "vkCmdSetLineWidth", |g| {
+        let w = f32::from_bits(g.c.cpu.q[0].d[0] as u32);
+        (d().fp_v1_0().cmd_set_line_width)(vk::CommandBuffer::from_raw(g.a(0)), w)
+    });
+    h!(h, "vkCmdClearAttachments", |g| {
+        (d().fp_v1_0().cmd_clear_attachments)(vk::CommandBuffer::from_raw(g.a(0)), g.a(1) as u32, g.p(g.a(2)), g.a(3) as u32, g.p(g.a(4)))
+    });
+    h!(h, "vkCmdClearColorImage", |g| {
+        (d().fp_v1_0().cmd_clear_color_image)(vk::CommandBuffer::from_raw(g.a(0)), vk::Image::from_raw(g.a(1)), vk::ImageLayout::from_raw(g.a(2) as i32), g.p(g.a(3)), g.a(4) as u32, g.p(g.a(5)))
+    });
+    h!(h, "vkCmdClearDepthStencilImage", |g| {
+        (d().fp_v1_0().cmd_clear_depth_stencil_image)(vk::CommandBuffer::from_raw(g.a(0)), vk::Image::from_raw(g.a(1)), vk::ImageLayout::from_raw(g.a(2) as i32), g.p(g.a(3)), g.a(4) as u32, g.p(g.a(5)))
+    });
+    h!(h, "vkCmdCopyBuffer", |g| {
+        (d().fp_v1_0().cmd_copy_buffer)(vk::CommandBuffer::from_raw(g.a(0)), vk::Buffer::from_raw(g.a(1)), vk::Buffer::from_raw(g.a(2)), g.a(3) as u32, g.p(g.a(4)))
+    });
+    h!(h, "vkCmdCopyBufferToImage", |g| {
+        (d().fp_v1_0().cmd_copy_buffer_to_image)(vk::CommandBuffer::from_raw(g.a(0)), vk::Buffer::from_raw(g.a(1)), vk::Image::from_raw(g.a(2)), vk::ImageLayout::from_raw(g.a(3) as i32), g.a(4) as u32, g.p(g.a(5)))
+    });
+    h!(h, "vkCmdCopyImageToBuffer", |g| {
+        (d().fp_v1_0().cmd_copy_image_to_buffer)(vk::CommandBuffer::from_raw(g.a(0)), vk::Image::from_raw(g.a(1)), vk::ImageLayout::from_raw(g.a(2) as i32), vk::Buffer::from_raw(g.a(3)), g.a(4) as u32, g.p(g.a(5)))
+    });
+    h!(h, "vkCmdCopyImage", |g| {
+        (d().fp_v1_0().cmd_copy_image)(
+            vk::CommandBuffer::from_raw(g.a(0)),
+            vk::Image::from_raw(g.a(1)),
+            vk::ImageLayout::from_raw(g.a(2) as i32),
+            vk::Image::from_raw(g.a(3)),
+            vk::ImageLayout::from_raw(g.a(4) as i32),
+            g.a(5) as u32,
+            g.p(g.a(6)),
+        )
+    });
+    h!(h, "vkCmdBlitImage", |g| {
+        (d().fp_v1_0().cmd_blit_image)(
+            vk::CommandBuffer::from_raw(g.a(0)),
+            vk::Image::from_raw(g.a(1)),
+            vk::ImageLayout::from_raw(g.a(2) as i32),
+            vk::Image::from_raw(g.a(3)),
+            vk::ImageLayout::from_raw(g.a(4) as i32),
+            g.a(5) as u32,
+            g.p(g.a(6)),
+            vk::Filter::from_raw(g.a(7) as i32),
+        )
+    });
+    h!(h, "vkCmdResolveImage", |g| {
+        (d().fp_v1_0().cmd_resolve_image)(
+            vk::CommandBuffer::from_raw(g.a(0)),
+            vk::Image::from_raw(g.a(1)),
+            vk::ImageLayout::from_raw(g.a(2) as i32),
+            vk::Image::from_raw(g.a(3)),
+            vk::ImageLayout::from_raw(g.a(4) as i32),
+            g.a(5) as u32,
+            g.p(g.a(6)),
+        )
+    });
+    h!(h, "vkCmdFillBuffer", |g| {
+        (d().fp_v1_0().cmd_fill_buffer)(vk::CommandBuffer::from_raw(g.a(0)), vk::Buffer::from_raw(g.a(1)), g.a(2), g.a(3), g.a(4) as u32)
+    });
+    h!(h, "vkCmdUpdateBuffer", |g| {
+        (d().fp_v1_0().cmd_update_buffer)(vk::CommandBuffer::from_raw(g.a(0)), vk::Buffer::from_raw(g.a(1)), g.a(2), g.a(3), g.p(g.a(4)))
+    });
+    h!(h, "vkCmdPushConstants", |g| {
+        (d().fp_v1_0().cmd_push_constants)(
+            vk::CommandBuffer::from_raw(g.a(0)),
+            vk::PipelineLayout::from_raw(g.a(1)),
+            vk::ShaderStageFlags::from_raw(g.a(2) as u32),
+            g.a(3) as u32,
+            g.a(4) as u32,
+            g.p(g.a(5)),
+        )
+    });
+    h!(h, "vkCmdPipelineBarrier", |g| {
+        let (nm, pm, nb, pb, ni, pi) = (g.a(4) as u32 as usize, g.a(5), g.a(6) as u32 as usize, g.a(7), g.a(8) as u32 as usize, g.a(9));
+        let m = g.plains::<vk::MemoryBarrier>(pm, nm);
+        let b = g.plains::<vk::BufferMemoryBarrier>(pb, nb);
+        let i = g.plains::<vk::ImageMemoryBarrier>(pi, ni);
+        (d().fp_v1_0().cmd_pipeline_barrier)(
+            vk::CommandBuffer::from_raw(g.a(0)),
+            vk::PipelineStageFlags::from_raw(g.a(1) as u32),
+            vk::PipelineStageFlags::from_raw(g.a(2) as u32),
+            vk::DependencyFlags::from_raw(g.a(3) as u32),
+            nm as u32,
+            m,
+            nb as u32,
+            b,
+            ni as u32,
+            i,
+        )
+    });
+    h!(h, "vkCmdResetQueryPool", |g| {
+        (d().fp_v1_0().cmd_reset_query_pool)(vk::CommandBuffer::from_raw(g.a(0)), vk::QueryPool::from_raw(g.a(1)), g.a(2) as u32, g.a(3) as u32)
+    });
+    h!(h, "vkCmdWriteTimestamp", |g| {
+        (d().fp_v1_0().cmd_write_timestamp)(vk::CommandBuffer::from_raw(g.a(0)), vk::PipelineStageFlags::from_raw(g.a(1) as u32), vk::QueryPool::from_raw(g.a(2)), g.a(3) as u32)
+    });
+    h!(h, "vkCmdBeginQuery", |g| {
+        (d().fp_v1_0().cmd_begin_query)(vk::CommandBuffer::from_raw(g.a(0)), vk::QueryPool::from_raw(g.a(1)), g.a(2) as u32, vk::QueryControlFlags::from_raw(g.a(3) as u32))
+    });
+    h!(h, "vkCmdEndQuery", |g| (d().fp_v1_0().cmd_end_query)(vk::CommandBuffer::from_raw(g.a(0)), vk::QueryPool::from_raw(g.a(1)), g.a(2) as u32));
+    h!(h, "vkCmdExecuteCommands", |g| (d().fp_v1_0().cmd_execute_commands)(vk::CommandBuffer::from_raw(g.a(0)), g.a(1) as u32, g.p(g.a(2))));
+
+    // The window: nn::vi's layer as a surface, and the runtime's swapchain.
+    h!(h, "vkCreateViSurfaceNN", |g| {
+        let s = NEXT_SURFACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        g.w64(g.a(3), s);
+        g.ret(vk::Result::SUCCESS)
+    });
+    h!(h, "vkDestroySurfaceKHR", |g| ());
+    h!(h, "vkGetPhysicalDeviceSurfaceSupportKHR", |g| {
+        g.w32(g.a(3), 1);
+        g.ret(vk::Result::SUCCESS)
+    });
+    h!(h, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", |g| {
+        let caps = vk::SurfaceCapabilitiesKHR {
+            min_image_count: 2,
+            max_image_count: 3,
+            current_extent: SCREEN,
+            min_image_extent: vk::Extent2D { width: 1, height: 1 },
+            max_image_extent: vk::Extent2D { width: 3840, height: 2160 },
+            max_image_array_layers: 1,
+            supported_transforms: vk::SurfaceTransformFlagsKHR::IDENTITY,
+            current_transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
+            supported_composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
+            supported_usage_flags: vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::STORAGE,
+        };
+        std::ptr::write_unaligned(g.p::<vk::SurfaceCapabilitiesKHR>(g.a(2)), caps);
+        g.ret(vk::Result::SUCCESS)
+    });
+    h!(h, "vkGetPhysicalDeviceSurfaceFormatsKHR", |g| {
+        let f = |format| vk::SurfaceFormatKHR { format, color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR };
+        let list = [f(vk::Format::R8G8B8A8_UNORM), f(vk::Format::B8G8R8A8_UNORM), f(vk::Format::R8G8B8A8_SRGB), f(vk::Format::B8G8R8A8_SRGB)];
+        enumerate(&mut g, 2, 3, &list)
+    });
+    h!(h, "vkGetPhysicalDeviceSurfacePresentModesKHR", |g| enumerate(&mut g, 2, 3, &[vk::PresentModeKHR::FIFO]));
+    h!(h, "vkCreateSwapchainKHR", |g| create_swapchain(&mut g));
+    h!(h, "vkDestroySwapchainKHR", |g| {
+        if let Some(sc) = SWAPCHAINS.lock().unwrap().get_or_insert_with(HashMap::new).remove(&g.a(1)) {
+            let dv = d();
+            let _q = QUEUE.lock().unwrap();
+            let _ = dv.device_wait_idle();
+            for (k, img) in sc.images.iter().enumerate() {
+                dv.destroy_image(*img, None);
+                dv.free_memory(sc.memory[k], None);
+                let (b, m, _, _, f) = sc.readback[k];
+                dv.destroy_buffer(b, None);
+                dv.free_memory(m, None);
+                dv.destroy_fence(f, None);
+            }
+            dv.destroy_command_pool(sc.pool, None);
+        }
+    });
+    h!(h, "vkGetSwapchainImagesKHR", |g| {
+        let imgs = SWAPCHAINS.lock().unwrap().get_or_insert_with(HashMap::new).get(&g.a(1)).map(|s| s.images.clone()).unwrap_or_default();
+        enumerate(&mut g, 2, 3, &imgs)
+    });
+    h!(h, "vkAcquireNextImageKHR", |g| acquire(&mut g));
+    h!(h, "vkQueuePresentKHR", |g| present(&mut g));
+
+    // The rest: named when first called (and answered with an error).
+    for name in UNIMPLEMENTED {
+        h.register_guest(name, move |c: &mut GuestCall| {
+            report(&format!("{name} is not implemented"));
+            c.ret(vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw() as u32 as u64);
+        });
+    }
+}
+
+fn stage(g: &mut G, mut s: vk::PipelineShaderStageCreateInfo<'static>) -> vk::PipelineShaderStageCreateInfo<'static> {
+    s.p_next = g.chain(s.p_next);
+    s.p_name = g.pp(s.p_name);
+    if !s.p_specialization_info.is_null() {
+        let mut sp: vk::SpecializationInfo = g.rd(s.p_specialization_info as u64);
+        sp.p_map_entries = g.pp(sp.p_map_entries);
+        sp.p_data = g.pp(sp.p_data);
+        s.p_specialization_info = g.s.one(sp);
+    }
+    s
+}
+
+fn create_graphics_pipelines(g: &mut G) {
+    let (cache, n, pi, out) = (g.a(1), g.a(2) as u32 as usize, g.a(3), g.a(5));
+    let mut v: Vec<vk::GraphicsPipelineCreateInfo> = g.rda(pi, n);
+    for x in v.iter_mut() {
+        x.p_next = g.chain(x.p_next);
+        let st: Vec<vk::PipelineShaderStageCreateInfo> = g.rda(x.p_stages as u64, x.stage_count as usize);
+        let st: Vec<_> = st.into_iter().map(|s| stage(g, s)).collect();
+        x.p_stages = g.s.keep(st);
+        if !x.p_vertex_input_state.is_null() {
+            let mut vi: vk::PipelineVertexInputStateCreateInfo = g.rd(x.p_vertex_input_state as u64);
+            vi.p_next = g.chain(vi.p_next);
+            vi.p_vertex_binding_descriptions = g.pp(vi.p_vertex_binding_descriptions);
+            vi.p_vertex_attribute_descriptions = g.pp(vi.p_vertex_attribute_descriptions);
+            x.p_vertex_input_state = g.s.one(vi);
+        }
+        x.p_input_assembly_state = g.plain(x.p_input_assembly_state as u64);
+        x.p_tessellation_state = g.plain(x.p_tessellation_state as u64);
+        if !x.p_viewport_state.is_null() {
+            let mut vp: vk::PipelineViewportStateCreateInfo = g.rd(x.p_viewport_state as u64);
+            vp.p_next = g.chain(vp.p_next);
+            vp.p_viewports = g.pp(vp.p_viewports);
+            vp.p_scissors = g.pp(vp.p_scissors);
+            x.p_viewport_state = g.s.one(vp);
+        }
+        x.p_rasterization_state = g.plain(x.p_rasterization_state as u64);
+        if !x.p_multisample_state.is_null() {
+            let mut ms: vk::PipelineMultisampleStateCreateInfo = g.rd(x.p_multisample_state as u64);
+            ms.p_next = g.chain(ms.p_next);
+            ms.p_sample_mask = g.pp(ms.p_sample_mask);
+            x.p_multisample_state = g.s.one(ms);
+        }
+        x.p_depth_stencil_state = g.plain(x.p_depth_stencil_state as u64);
+        if !x.p_color_blend_state.is_null() {
+            let mut cb: vk::PipelineColorBlendStateCreateInfo = g.rd(x.p_color_blend_state as u64);
+            cb.p_next = g.chain(cb.p_next);
+            cb.p_attachments = g.pp(cb.p_attachments);
+            x.p_color_blend_state = g.s.one(cb);
+        }
+        if !x.p_dynamic_state.is_null() {
+            let mut ds: vk::PipelineDynamicStateCreateInfo = g.rd(x.p_dynamic_state as u64);
+            ds.p_next = g.chain(ds.p_next);
+            ds.p_dynamic_states = g.pp(ds.p_dynamic_states);
+            x.p_dynamic_state = g.s.one(ds);
+        }
+    }
+    let r = unsafe {
+        (d().fp_v1_0().create_graphics_pipelines)(d().handle(), vk::PipelineCache::from_raw(cache), n as u32, v.as_ptr(), std::ptr::null(), g.p(out))
+    };
+    if r != vk::Result::SUCCESS {
+        report(&format!("vkCreateGraphicsPipelines: {r}"));
+    }
+    g.ret(r)
+}
+
+/// Entry points of the console's driver the game doesn't call (as far as
+/// seen): a call names itself in the log.
+const UNIMPLEMENTED: &[&str] = &[
+    "vkGetInstanceProcAddr",
+    "vkGetDeviceProcAddr",
+    "vkEnumerateDeviceLayerProperties",
+    "vkGetPhysicalDeviceImageFormatProperties",
+    "vkGetPhysicalDeviceSparseImageFormatProperties",
+    "vkGetImageSparseMemoryRequirements",
+    "vkQueueBindSparse",
+    "vkGetDeviceMemoryCommitment",
+    "vkCreateEvent",
+    "vkDestroyEvent",
+    "vkGetEventStatus",
+    "vkSetEvent",
+    "vkResetEvent",
+    "vkGetPipelineCacheData",
+    "vkMergePipelineCaches",
+    "vkGetRenderAreaGranularity",
+    "vkCmdSetDepthBounds",
+    "vkCmdDispatchIndirect",
+    "vkCmdSetEvent",
+    "vkCmdResetEvent",
+    "vkCmdWaitEvents",
+    "vkCmdCopyQueryPoolResults",
+    "vkCreateSharedSwapchainsKHR",
+];

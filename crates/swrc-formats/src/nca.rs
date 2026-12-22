@@ -456,8 +456,14 @@ impl Ivfc {
             let mut data = vec![0u8; level.size as usize];
             r.seek(SeekFrom::Start(level.offset))?;
             r.read_exact(&mut data)?;
+            // Only the hashes the next level has blocks for are checked: a
+            // level may be larger than that (Kingdom Hearts HD 1.5+2.5
+            // ReMIX's last hash level is 32.5 MB for a 14 GB image that needs
+            // 27.3 MB), and the blocks past it are not in the tree above.
+            let next = &self.levels[i + 1];
+            let needed = (next.size.div_ceil(next.block) * 32).min(level.size) as usize;
             let mut check = BlockCheck::new(hashes, level.block as usize);
-            check.update(&data);
+            check.update(&data[..needed]);
             if let Some(at) = check.finish() {
                 return Err(invalid(
                     "IVFC",

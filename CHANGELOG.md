@@ -4,6 +4,106 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.0 (22 December 2026)
+
+- **Mods** (for those who want them; hidden under **Advanced** on a
+  prepared game's page). Drop-in mods that replace or add game files, as
+  downloaded for emulators: a folder with `romfs/` in it, or Atmosphère's
+  `atmosphere/contents/<title id>/romfs/`. **Add a mod folder…** copies one
+  into the game's `mods` folder (kept when the game is prepared again);
+  each mod has an on/off tick box, an order (lower ones win) and Remove.
+  Nothing is copied out of the game: Homeport lays the mods' files over the
+  game's own when it starts. No mods: the game runs exactly as before.
+  Mods can patch the game's code too (60 fps patches and the like):
+  `.ips` or `.pchtxt` files in the mod's `exefs/` folder, in Atmosphère's
+  `atmosphere/exefs_patches/<name>/`, or loose in the mod's folder. Each
+  mod says whether it changes files, patches code, or both. Code patches go
+  in when the game is prepared (`swrc recomp --patches <folder>`, matched
+  by the code's build ID), so the page says **Code patches changed:
+  Prepare again to apply them** when the ones turned on differ from the
+  ones the game was prepared with, and names any patch that matches none
+  of this game's code (made for another version) instead of failing.
+- **Share shader caches with other players**, on by default (untick it on
+  the setup page under "Keep Homeport's settings in its own folder", or
+  **Menu > Shader sharing** in full screen; Homeport says so once at the
+  first start). A game starts with the list of shaders other players'
+  copies of the same game and version built, so new areas stutter less the
+  first time, and after you play Homeport sends the new ones your game
+  built (at most once every 30 minutes per game). Only the game's build id
+  and those shader pipeline lists go: no saves, no game files, no names.
+  Homeport's own server is built in; like any website it sees your
+  internet address while it answers, and it doesn't keep it. Without
+  internet nothing changes: the game doesn't wait for the server (the list
+  is fetched beside the warm-up), and a send that fails is tried again
+  later. Once you untick it, it stays off.
+- **Kingdom Hearts HD 1.5+2.5 ReMIX** (the Nintendo Switch 2 edition,
+  1.0.0 with no update) starts and plays: Prepare converts the collection's
+  menu and all five games (about 75 GB). *Tested on PC:* the menu and its
+  358/2 Days theater; Kingdom Hearts Final Mix from a new game to its first
+  save point, saving and loading after a restart, and its theater;
+  Re:Chain of Memories to Traverse Town; Kingdom Hearts II Final Mix through
+  Roxas's first day to the day-2 save point, saving and loading after a
+  restart; Birth by Sleep Final Mix to Ventus in the Land of
+  Departure; going back to the menu from a game with the same save. Fields
+  60 fps, story scenes 30 (as made). *Not tested:* saving in Re:Chain of
+  Memories and Birth by Sleep, the rest of each game. *Tested on Steam
+  Deck:* Kingdom Hearts Final Mix started directly, 44–53 fps, saving and
+  loading (the other games there untested). When it offers to play without
+  converting Cloud Version saves, answer Yes. (Fixed on the way: the KH1
+  theater's opening froze on one picture; a later program started on its
+  own was handed its own data as the menu's.)
+- **Bayonetta** (1.1 update needed) starts and plays. *Tested on PC:* the
+  opening movie, the title and menus, a new game, saving and continuing
+  from a checkpoint, and the whole Prologue's first part (the graveyard
+  lessons, Witch Time, Bullet Climax, the graveyard extension and its large
+  angel) into its second part (Enzo's car); 55–60 fps in fights, cutscenes
+  30. Music, effects and voices play. *Tested on Steam Deck:* 33–45 fps in
+  the Prologue, continuing from a save (preparing it on the Deck takes
+  about two hours). *Not tested:* Chapter I onward. Good to know: the red "For a quick punch, press X" screen is the
+  combat lesson (do the move, then Minus for the next one); after the angel
+  carries Enzo off, double-jump through the gap in the fence and jump off
+  the cliff. (Graphics: `nvnCommandBufferDownsample` is now carried out;
+  Bayonetta copies its finished picture to the screen with it, so
+  everything was black before. Its shaders can't be prepared ahead, so its
+  draws wait for them the first time instead of being left out.)
+- **Pokémon Legends: Z-A** (2.0.2 update needed; the Mega Dimension DLC
+  can be added) starts and plays at 30 fps. *Tested on PC:* a new game
+  from the start through Lumiose City (the station, picking a starter, the
+  first battles, Hotel Z, the Battle Zone at night), the Pokémon Center,
+  and catching and battling in Wild Zone 1; saving and continuing; a
+  two-hour run stayed steady in memory. *Tested on Steam Deck:* 30 fps in
+  Lumiose City in Game Mode. *Not tested:* Rogue Mega battles, the story
+  after Wild Zone 1, the Mega Dimension DLC's content, long play while
+  moving around, online features. (Fixed on the way: the player was
+  missing in character creation; a queue of finished pictures could grow
+  by gigabytes when showing them stalled, in any game.)
+- **Safer saves.** With a sync folder, a save only comes over once all of
+  its files have arrived as listed (each save in the sync folder's
+  `saves.json` gets a `manifest`; older Homeports ignore it). A game's save
+  list (`saves.json`) and Steam's shortcut list are written whole or not at
+  all, so a crash or power cut can't empty them; a damaged list is kept as
+  `saves.json.damaged-…`. Sync, LAN sync and Import a save copy the new
+  save beside the old one and then swap, so a failure leaves your save as
+  it was. Backups skip an unchanged save, so a save that won't load can't
+  push the good copies out.
+- **All-or-nothing moves, Prepares and updates.** Moving a game to another
+  drive deletes nothing while the old folder's files are in use; a Prepare
+  that stops part way (cancelled, failed, out of space, Homeport closed)
+  leaves the game asking for Prepare again; an update puts every file back
+  if one can't be replaced, and slow connections are no longer cut off
+  after 10 minutes. Opening Homeport again brings its window to the front
+  instead of starting a second one.
+- **Full screen and Steam's Game Mode with a controller.** In Game Mode
+  Homeport has its own file and folder picker that a controller can use
+  (the system one can't be reached there), so every Browse… and Add… works
+  without a mouse. The D-pad moves past text fields, and A on one brings up
+  Steam's keyboard. Error and Prepare dialogs take the controller and B
+  closes them. A new Homeport shows on the home screen. Links that would
+  open a browser show the address to type on a phone instead.
+- **Player guides:** a [compatibility list](docs/compatibility.md) with
+  each game's version and how it runs, a
+  [troubleshooting page](docs/troubleshooting.md) and an [FAQ](docs/faq.md).
+
 ## 0.3.9 (21 December 2026)
 
 Backups, and a fixed Steam Deck guide.

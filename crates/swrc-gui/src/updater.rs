@@ -78,6 +78,11 @@ fn parse_feed_for(json: &str, platform: &str) -> Result<Release, String> {
         if !plain_name(&name) {
             return Err(format!("the update file name `{name}` isn't a plain file name"));
         }
+        // Twice (or a.dll and A.DLL, one file on Windows): the second swap
+        // would set the first aside, and undoing it couldn't work.
+        if files.iter().any(|f: &ReleaseFile| f.name.eq_ignore_ascii_case(&name)) {
+            return Err(format!("the update lists `{name}` twice"));
+        }
         if !url.starts_with("https://") {
             return Err(format!("{name} isn't offered over HTTPS"));
         }
@@ -124,8 +129,6 @@ fn curl() -> Command {
         "=https",
         "--proto-redir",
         "=https",
-        "--max-time",
-        "600",
     ]);
     #[cfg(windows)]
     {
@@ -140,7 +143,11 @@ pub fn check(feed: &str) -> Result<Option<Release>, String> {
     if !feed.starts_with("https://") {
         return Err("the update feed must be an https:// address".to_owned());
     }
-    let out = curl().arg(feed).output().map_err(|e| format!("could not run curl to check for updates: {e}"))?;
+    let out = curl()
+        .args(["--max-time", "600"])
+        .arg(feed)
+        .output()
+        .map_err(|e| format!("could not run curl to check for updates: {e}"))?;
     if !out.status.success() {
         return Err(format!("could not reach the update feed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
@@ -179,7 +186,11 @@ pub fn install(release: &Release, dir: &Path, mut progress: impl FnMut(usize, us
     for (i, f) in release.files.iter().enumerate() {
         progress(i, n);
         let target = staging.join(&f.name);
+        // No limit on the whole download (on a slow line Homeport's files
+        // took longer than 10 minutes, so an update could never finish):
+        // it stops when under 1 KB/s for a minute.
         let out = curl()
+            .args(["--speed-limit", "1024", "--speed-time", "60"])
             .arg("--output")
             .arg(&target)
             .arg(&f.url)
@@ -203,37 +214,181 @@ pub fn install(release: &Release, dir: &Path, mut progress: impl FnMut(usize, us
     Ok(())
 }
 
-/// Swaps the checked files in `staging` for the ones in `dir`.
+/// Where the file `name` in `dir` is set aside: `<name>.old`, else (that
+/// one is still running from an earlier update, so it can't go)
+/// `<name>.<n>.old`.
+fn old_name(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(format!("{name}.old"));
+    let _ = std::fs::remove_file(&first);
+    if !first.exists() {
+        return first;
+    }
+    (1..100)
+        .map(|n| dir.join(format!("{name}.{n}.old")))
+        .find(|p| {
+            let _ = std::fs::remove_file(p);
+            !p.exists()
+        })
+        .unwrap_or(first)
+}
+
+/// The swap under way, in Homeport's folder until it has finished: which
+/// files, where each old one went, and each new one's SHA-256. If Homeport
+/// stops in the middle (closed, a crash, the power), the next start puts
+/// the old files back (or, all new ones being in place, keeps them).
+const JOURNAL: &str = ".update-swap.json";
+
+/// Swaps the checked files in `staging` for the ones in `dir`: all of
+/// them, or (one can't be swapped) none, so Homeport never runs as half one
+/// version and half another.
 fn put_in_place(release: &Release, staging: &Path, dir: &Path) -> Result<(), String> {
     // The outgoing swrc, for a game the new one breaks. Without a copy
     // (a full disk) the update still goes on, and clean_up tries again.
     let _ = crate::runtimes::keep(dir, &dir.join(SWRC));
-    for f in &release.files {
-        let (dest, old) = (dir.join(&f.name), dir.join(format!("{}.old", f.name)));
-        let _ = std::fs::remove_file(&old);
-        // A running program can be renamed (not overwritten) on Windows.
-        if dest.exists() {
-            std::fs::rename(&dest, &old).map_err(|e| format!("could not set {} aside: {e}", dest.display()))?;
+    // Where each old file goes, decided (and written down) first.
+    let plan: Vec<(&ReleaseFile, Option<PathBuf>)> = release
+        .files
+        .iter()
+        .map(|f| (f, dir.join(&f.name).exists().then(|| old_name(dir, &f.name))))
+        .collect();
+    let journal: Vec<serde_json::Value> = plan
+        .iter()
+        .map(|(f, old)| {
+            let old = old.as_ref().and_then(|o| o.file_name()).map(|n| n.to_string_lossy().into_owned());
+            serde_json::json!({ "name": f.name, "old": old, "sha256": f.sha256 })
+        })
+        .collect();
+    swrc_profiles::write_atomic(&dir.join(JOURNAL), serde_json::Value::from(journal).to_string().as_bytes())
+        .map_err(|e| format!("could not start the update in {}: {e}; nothing was changed", dir.display()))?;
+    // Swapped so far: (in place, where the old one went, where it came from).
+    let mut done: Vec<(PathBuf, Option<PathBuf>, PathBuf)> = Vec::new();
+    // Puts back what was swapped; the files it couldn't, named.
+    let undo = |done: &[(PathBuf, Option<PathBuf>, PathBuf)]| -> Vec<String> {
+        let mut stuck = Vec::new();
+        for (dest, old, staged) in done.iter().rev() {
+            let back = std::fs::rename(dest, staged).and_then(|_| old.as_ref().map_or(Ok(()), |old| std::fs::rename(old, dest)));
+            if let Err(e) = back {
+                stuck.push(format!("{} ({e})", dest.display()));
+            }
         }
-        std::fs::rename(staging.join(&f.name), &dest).map_err(|e| format!("could not put {} in place: {e}", dest.display()))?;
+        stuck
+    };
+    let fail = |what: String, stuck: Vec<String>| -> String {
+        if stuck.is_empty() {
+            let _ = std::fs::remove_file(dir.join(JOURNAL));
+            format!("{what}; nothing was changed")
+        } else {
+            // The journal stays: the next start puts them back.
+            format!(
+                "{what}, and the old files couldn't all be put back ({}): Homeport puts them back the next time it starts",
+                stuck.join(", ")
+            )
+        }
+    };
+    for (f, old) in &plan {
+        let dest = dir.join(&f.name);
+        let staged = staging.join(&f.name);
+        // A running program can be renamed (not overwritten) on Windows.
+        if let Some(old) = old
+            && let Err(e) = std::fs::rename(&dest, old)
+        {
+            let stuck = undo(&done);
+            return Err(fail(format!("could not set {} aside: {e}", dest.display()), stuck));
+        }
+        if let Err(e) = std::fs::rename(&staged, &dest) {
+            let mut stuck = Vec::new();
+            if let Some(old) = old
+                && let Err(e) = std::fs::rename(old, &dest)
+            {
+                stuck.push(format!("{} ({e})", dest.display()));
+            }
+            stuck.extend(undo(&done));
+            return Err(fail(format!("could not put {} in place: {e}", dest.display()), stuck));
+        }
         // Linux: downloads aren't executable; keep the old file's mode, or
         // make programs (no extension) executable.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&old)
+            let mode = old
+                .as_ref()
+                .and_then(|o| std::fs::metadata(o).ok())
                 .map(|m| m.permissions().mode())
                 .unwrap_or(if Path::new(&f.name).extension().is_none() { 0o755 } else { 0o644 });
             let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode));
         }
+        done.push((dest, old.clone(), staged));
     }
+    let _ = std::fs::remove_file(dir.join(JOURNAL));
     Ok(())
+}
+
+/// At start, before anything set aside is removed: a swap that stopped part
+/// way (the journal is still there) is finished if every new file is in
+/// place, else undone; and an old file whose replacement is missing goes
+/// back. Says what it did, if anything.
+fn recover(dir: &Path) -> Option<String> {
+    let mut did = None;
+    if let Some(list) = std::fs::read_to_string(dir.join(JOURNAL))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.as_array().cloned())
+    {
+        let entries: Vec<(String, Option<String>, String)> = list
+            .iter()
+            .filter_map(|e| {
+                let name = e.get("name")?.as_str().filter(|n| plain_name(n))?.to_owned();
+                let old = e.get("old").and_then(|o| o.as_str()).filter(|o| plain_name(o)).map(str::to_owned);
+                Some((name, old, e.get("sha256").and_then(|s| s.as_str()).unwrap_or_default().to_owned()))
+            })
+            .collect();
+        let all_new = entries.iter().all(|(name, _, sha)| sha256_of(&dir.join(name)).is_ok_and(|h| h == *sha));
+        let mut ok = true;
+        if !all_new {
+            for (name, old, _) in entries.iter().rev() {
+                let (dest, Some(old)) = (dir.join(name), old.as_ref().map(|o| dir.join(o))) else { continue };
+                if !old.exists() {
+                    continue;
+                }
+                if dest.exists() && std::fs::remove_file(&dest).is_err() {
+                    ok = false;
+                    continue;
+                }
+                ok &= std::fs::rename(&old, &dest).is_ok();
+            }
+            did = Some("An update was stopped part way: the version from before it was put back.".to_owned());
+        }
+        if ok {
+            let _ = std::fs::remove_file(dir.join(JOURNAL));
+        }
+    }
+    // X.old or X.N.old with no X (an update from before the journal).
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name.strip_suffix(".old") else { continue };
+        let base = match stem.rsplit_once('.') {
+            Some((b, n)) if n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty() => b,
+            _ => stem,
+        };
+        if !base.is_empty() && !dir.join(base).exists() && std::fs::rename(e.path(), dir.join(base)).is_ok() {
+            did = Some(format!("{base} was missing after an update: the one from before it was put back."));
+        }
+    }
+    did
 }
 
 /// At start: removes files an earlier update set aside. The old `swrc` is
 /// kept in runtimes/ first (updates made by Homeport 0.2.1 and before
 /// didn't do that), and kept versions that no game in `games` needs go.
+/// An update that stopped part way is finished or undone first (`recover`).
 pub fn clean_up(dir: &Path, games: &[PathBuf]) {
+    if let Some(note) = recover(dir) {
+        eprintln!("Homeport: {note}");
+    }
+    // Still not sorted out: nothing set aside goes.
+    if dir.join(JOURNAL).exists() {
+        return;
+    }
     let swrc = dir.join(format!("{SWRC}.old"));
     if swrc.is_file() {
         if crate::runtimes::keep(dir, &swrc).is_err() {
@@ -291,6 +446,30 @@ mod tests {
         assert!(parse_feed_for(&only_windows, "linux").is_err());
     }
 
+    /// A file that can't be put in place: the ones swapped before it go
+    /// back, so Homeport stays all the old version.
+    #[test]
+    fn a_failed_swap_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("homeport_update_undo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".update")).unwrap();
+        for (name, old) in [("a.txt", "old a"), ("b.txt", "old b")] {
+            std::fs::write(dir.join(name), old).unwrap();
+        }
+        // b.txt never arrived in staging.
+        std::fs::write(dir.join(".update").join("a.txt"), b"new a").unwrap();
+        let file = |name: &str| ReleaseFile { name: name.into(), url: String::new(), sha256: String::new() };
+        let release = Release { version: "9".into(), notes: String::new(), files: vec![file("a.txt"), file("b.txt")] };
+        let e = put_in_place(&release, &dir.join(".update"), &dir).unwrap_err();
+        assert!(e.contains("nothing was changed"), "{e}");
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"old a");
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"old b");
+        assert!(!dir.join("a.txt.old").exists() && !dir.join("b.txt.old").exists());
+        // The new file is still staged, for another try.
+        assert_eq!(std::fs::read(dir.join(".update").join("a.txt")).unwrap(), b"new a");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn installs_verified_files() {
         // A file:// feed can't be used (HTTPS only), so the swap is tested
@@ -326,5 +505,51 @@ mod tests {
             assert_eq!(sha256_of(&kept()[0]), sha256_of(Path::new(old)));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stopped_swap_is_undone_at_start() {
+        let dir = std::env::temp_dir().join(format!("homeport_update_stop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sha = |b: &[u8]| {
+            use sha2::Digest;
+            sha2::Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        // Stopped after a.txt was swapped and b.txt set aside, before the
+        // new b.txt went in: the old a.txt and b.txt come back.
+        std::fs::write(dir.join("a.txt"), b"new a").unwrap();
+        std::fs::write(dir.join("a.txt.old"), b"old a").unwrap();
+        std::fs::write(dir.join("b.txt.old"), b"old b").unwrap();
+        let journal = serde_json::json!([
+            { "name": "a.txt", "old": "a.txt.old", "sha256": sha(b"new a") },
+            { "name": "b.txt", "old": "b.txt.old", "sha256": sha(b"new b") },
+        ]);
+        std::fs::write(dir.join(JOURNAL), journal.to_string()).unwrap();
+        clean_up(&dir, &[]);
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"old a");
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"old b");
+        assert!(!dir.join(JOURNAL).exists() && !dir.join("a.txt.old").exists());
+        // All new files were in place: they stay, the old ones go.
+        std::fs::write(dir.join("a.txt"), b"new a").unwrap();
+        std::fs::write(dir.join("a.txt.old"), b"old a").unwrap();
+        std::fs::write(dir.join(JOURNAL), serde_json::json!([{ "name": "a.txt", "old": "a.txt.old", "sha256": sha(b"new a") }]).to_string()).unwrap();
+        clean_up(&dir, &[]);
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"new a");
+        assert!(!dir.join("a.txt.old").exists());
+        // No journal (an older Homeport): a file missing beside its .old.
+        std::fs::write(dir.join("c.dll.2.old"), b"old c").unwrap();
+        clean_up(&dir, &[]);
+        assert_eq!(std::fs::read(dir.join("c.dll")).unwrap(), b"old c");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_feed_naming_a_file_twice_is_refused() {
+        let sha = "a".repeat(64);
+        let feed = format!(
+            r#"{{"version":"0.2.0","notes":"x","files":[{{"name":"a.dll","url":"https://example.org/a","sha256":"{sha}"}},{{"name":"A.DLL","url":"https://example.org/b","sha256":"{sha}"}}]}}"#
+        );
+        assert!(parse_feed(&feed).unwrap_err().contains("twice"));
     }
 }

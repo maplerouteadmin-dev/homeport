@@ -159,8 +159,16 @@ fn save_peers(list: &[Peer]) {
 
 /// Keeps a new link (in place of an old one with the same machine, whose
 /// typed addresses stay).
+/// The lock on peers.json for its read-change-write: in-process, then
+/// between Homeport and its sync helper (two programs).
+fn lock_peers() -> (std::sync::MutexGuard<'static, ()>, Option<swrc_profiles::FileLock>) {
+    let one = PEERS.lock().unwrap_or_else(|e| e.into_inner());
+    let file = settings_dir().and_then(|d| swrc_profiles::FileLock::acquire(&d.join("peers.json"), swrc_profiles::LOCK_WAIT));
+    (one, file)
+}
+
 fn add_peer(mut p: Peer) {
-    let _one = PEERS.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = lock_peers();
     let mut all = peers();
     if let Some(old) = all.iter().find(|o| o.id == p.id) {
         (p.typed, p.told) = (old.typed.clone(), old.told.clone());
@@ -171,7 +179,7 @@ fn add_peer(mut p: Peer) {
 }
 
 fn update_peer(id: &str, f: impl FnOnce(&mut Peer)) {
-    let _one = PEERS.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = lock_peers();
     let mut all = peers();
     if let Some(p) = all.iter_mut().find(|p| p.id == id) {
         f(p);
@@ -190,7 +198,7 @@ pub fn set_addresses(id: &str, text: &str) -> Result<(), String> {
 }
 
 pub fn unlink(id: &str) {
-    let _one = PEERS.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = lock_peers();
     let mut all = peers();
     all.retain(|p| p.id != id);
     save_peers(&all);
@@ -766,14 +774,18 @@ fn handle_sync(mut s: TcpStream, hello: &serde_json::Value) -> std::io::Result<(
                 let mut note = None;
                 // Whether it's in now (or was removed here, which stands).
                 let mut taken = false;
+                // Played is checked again once the lock is had: the game may
+                // have started during the wait (or the download).
                 if let (Some(g), Some(r)) = (&game, rec)
                     && !playing(g)
                     && let Some(_lock) = lock_for(Duration::from_secs(20))
+                    && !playing(g)
                 {
                     let png = tmp.with_extension("png");
                     if let Some(t) = &thumb {
                         let _ = std::fs::write(&png, t);
                     }
+                    let _saves = crate::games::lock_saves(g);
                     let mut slots = Slots::load(g);
                     note = bring_in(g, &mut slots, &r, &tmp, &png);
                     taken = slots.removed.contains(&r.uid) || slots.slots.iter().any(|s| s.uid == r.uid && s.last_played >= r.last_played);
@@ -1179,6 +1191,7 @@ fn sync_game(c: &mut Conn, tid: &str, game: &Path, peer_name: &str) -> std::io::
     let theirs: Vec<Remote> = theirs.into_iter().filter(|t| !mine.removed.contains(&t.uid)).collect();
     // Theirs that are newer (or new here): fetch.
     for t in &theirs {
+        let saves = crate::games::lock_saves(game);
         let mut here = Slots::load(game);
         if let Some(s) = here.slots.iter_mut().find(|s| s.uid == t.uid && s.last_played >= t.last_played) {
             let players = swrc_profiles::union_players(&s.players, &t.players);
@@ -1191,6 +1204,7 @@ fn sync_game(c: &mut Conn, tid: &str, game: &Path, peer_name: &str) -> std::io::
             }
             continue;
         }
+        drop(saves);
         c.send_json(serde_json::json!({ "op": "get", "tid": tid, "uid": t.uid }))?;
         let head = c.recv_json()?;
         let Some(rec) = head.get("ok").and_then(Remote::from_json) else {
@@ -1199,10 +1213,17 @@ fn sync_game(c: &mut Conn, tid: &str, game: &Path, peer_name: &str) -> std::io::
         };
         let tmp = std::env::temp_dir().join(format!("homeport_in_{}", crate::games::new_uid()));
         let thumb = recv_files(c, &tmp).inspect_err(|_| drop(std::fs::remove_dir_all(&tmp)))?;
+        // The game may have started here while its save came: it waits.
+        if playing(game) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            whole = false;
+            continue;
+        }
         let png = tmp.with_extension("png");
         if let Some(b) = &thumb {
             let _ = std::fs::write(&png, b);
         }
+        let _saves = crate::games::lock_saves(game);
         let mut slots = Slots::load(game);
         notes.extend(bring_in(game, &mut slots, &rec, &tmp, &png));
         whole &= slots.slots.iter().any(|s| s.uid == rec.uid && s.last_played >= rec.last_played);
