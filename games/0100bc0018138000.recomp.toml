@@ -1,0 +1,28 @@
+# Super Mario RPG: recompile settings, used by `swrc recomp` for this title id.
+#
+# A Unity 2021.3 (IL2CPP) game, as Sports Story and Brilliant Diamond: its C#
+# methods end with a call to a throw helper that never returns, padded with
+# nops to the next method, which often only the method tables point at.
+end_at_starts = true
+end_at_padded_starts = true
+
+# A sine/cosine quadrant switch (adr base; ldrb w16, [x0, quadrant]; br),
+# the same library code as Sports Story's: its byte table pointer
+# (0, 31, 14, 47; at 0xabb9444 in 1.0.1, 0xabb90c4 in 1.0.0) is set before
+# a loop with calls in it, where the analysis can't follow it. Four copies,
+# one per lane, at the same addresses in 1.0.0 and 1.0.1.
+[[jump_tables]]
+branch = 0x90c8218
+targets = [0x90c82dc, 0x90c8358, 0x90c8314, 0x90c8398]
+
+[[jump_tables]]
+branch = 0x90c825c
+targets = [0x90c82dc, 0x90c8358, 0x90c8314, 0x90c8398]
+
+[[jump_tables]]
+branch = 0x90c8298
+targets = [0x90c82dc, 0x90c8358, 0x90c8314, 0x90c8398]
+
+[[jump_tables]]
+branch = 0x90c82d8
+targets = [0x90c82dc, 0x90c8358, 0x90c8314, 0x90c8398]

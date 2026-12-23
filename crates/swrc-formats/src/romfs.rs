@@ -92,19 +92,25 @@ impl RomFs {
             name: std::str::from_utf8(&name).map_err(|_| invalid("RomFS", "file name is not UTF-8"))?.into(),
         })
     }
-    fn safe(parent: &Path, name: &str) -> Result<PathBuf> {
-        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+    /// For reading only: names that nothing is written under.
+    fn listed(name: &str) -> bool {
+        !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
+    }
+    fn safe(parent: &Path, name: &str, good: fn(&str) -> bool) -> Result<PathBuf> {
+        if !good(name) {
             return Err(invalid("RomFS", format!("unsafe path component `{name}`")));
         }
         Ok(parent.join(name))
     }
     /// Calls `visit` with every folder (None) and file (its place in the
-    /// image and its size) below `dir_off`.
+    /// image and its size) below `dir_off`. `good`: which names pass
+    /// (`plain_name` when files are written under them).
     fn walk<R: Read + Seek>(
         &self,
         r: &mut R,
         dir_off: u32,
         path: &Path,
+        good: fn(&str) -> bool,
         seen: &mut HashSet<u32>,
         visit: &mut impl FnMut(&mut R, &Path, Option<(u64, u64)>) -> Result<()>,
     ) -> Result<()> {
@@ -119,7 +125,7 @@ impl RomFs {
                 return Err(invalid("RomFS", "file sibling cycle"));
             }
             let e = self.file(r, f)?;
-            let p = Self::safe(path, &e.name)?;
+            let p = Self::safe(path, &e.name, good)?;
             let at = self.file_data.checked_add(e.offset).ok_or_else(|| invalid("RomFS", "file offset overflow"))?;
             visit(r, &p, Some((at, e.size)))?;
             f = e.sibling;
@@ -131,9 +137,9 @@ impl RomFs {
                 return Err(invalid("RomFS", "directory sibling cycle"));
             }
             let e = self.dir(r, child)?;
-            let p = Self::safe(path, &e.name)?;
+            let p = Self::safe(path, &e.name, good)?;
             visit(r, &p, None)?;
-            self.walk(r, child, &p, seen, visit)?;
+            self.walk(r, child, &p, good, seen, visit)?;
             child = e.sibling;
         }
         Ok(())
@@ -141,7 +147,7 @@ impl RomFs {
     pub fn extract<R: Read + Seek>(&self, r: &mut R, out: &Path, mut progress: impl FnMut(u64, &Path)) -> Result<u64> {
         fs::create_dir_all(out)?;
         let mut files = 0;
-        self.walk(r, 0, out, &mut HashSet::new(), &mut |r, path, file| {
+        self.walk(r, 0, out, crate::plain_name, &mut HashSet::new(), &mut |r, path, file| {
             let Some((at, size)) = file else {
                 return Ok(fs::create_dir_all(path)?);
             };
@@ -158,7 +164,7 @@ impl RomFs {
     /// image and its size (nothing is read but the tables).
     pub fn files<R: Read + Seek>(&self, r: &mut R) -> Result<Vec<(PathBuf, u64, u64)>> {
         let mut found = Vec::new();
-        self.walk(r, 0, Path::new(""), &mut HashSet::new(), &mut |_, path, file| {
+        self.walk(r, 0, Path::new(""), Self::listed, &mut HashSet::new(), &mut |_, path, file| {
             if let Some((at, size)) = file {
                 found.push((path.to_owned(), at, size));
             }
@@ -170,7 +176,7 @@ impl RomFs {
     /// the RomFS and contents.
     pub fn read_with_ext<R: Read + Seek>(&self, r: &mut R, ext: &str) -> Result<Vec<(PathBuf, Vec<u8>)>> {
         let mut found = Vec::new();
-        self.walk(r, 0, Path::new(""), &mut HashSet::new(), &mut |r, path, file| {
+        self.walk(r, 0, Path::new(""), Self::listed, &mut HashSet::new(), &mut |r, path, file| {
             if let Some((at, size)) = file
                 && path.extension().is_some_and(|x| x.eq_ignore_ascii_case(ext))
             {
@@ -221,6 +227,42 @@ mod tests {
         let mut c = tiny("shader.bnsh");
         let fs = RomFs::parse(&mut c).unwrap();
         assert_eq!(fs.files(&mut c).unwrap(), [(PathBuf::from("shader.bnsh"), 0x100, 3)]);
+    }
+    #[test]
+    fn refuses_names_that_leave_the_folder() {
+        let d = std::env::temp_dir().join(format!("swrc-romfs-names-{}", std::process::id()));
+        for name in ["Q:", "Q:x", "x:y", "nul", "a.", "..", "a/b", "a\\b"] {
+            let mut c = tiny(name);
+            let fs = RomFs::parse(&mut c).unwrap();
+            assert!(fs.extract(&mut c, &d, |_, _| {}).is_err(), "{name}");
+            assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "{name}");
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    /// By hand, on real games: SWRC_ROMFS_LIST=<romfs.bin;romfs.bin;...>.
+    /// Reads their listings only, and names what the rule would refuse.
+    #[test]
+    #[ignore]
+    fn real_games_keep_their_names() {
+        let list = std::env::var("SWRC_ROMFS_LIST").expect("set SWRC_ROMFS_LIST");
+        let mut refused = 0;
+        for path in list.split(';').filter(|p| !p.is_empty()) {
+            let mut f = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+            let fs = RomFs::parse(&mut f).unwrap();
+            let mut n = 0;
+            let all = fs.walk(&mut f, 0, Path::new(""), crate::plain_name, &mut HashSet::new(), &mut |_, _, _| {
+                n += 1;
+                Ok(())
+            });
+            match all {
+                Ok(()) => println!("{path}: {n} files and folders, all fine"),
+                Err(e) => {
+                    refused += 1;
+                    println!("{path}: {e}");
+                }
+            }
+        }
+        assert_eq!(refused, 0);
     }
     #[test]
     fn extracts_tiny_tree() {

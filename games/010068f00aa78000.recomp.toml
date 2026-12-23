@@ -1,0 +1,21 @@
+# Final Fantasy XV Pocket Edition HD 1.1.0: recompile settings, used by
+# `swrc recomp` for this title id.
+
+# Its IL2CPP methods (known only from its method pointer tables, hence
+# end_at_pointed) often end in a call that never returns (rethrowing
+# from a landing pad), right before the next one: each was lifted with all
+# those after it (1 GB .c files, one clang took 19 GB on one of them).
+end_at_starts = true
+end_at_pointed = true
+
+# Switch bounds checked on registers that still hold the index (two of its
+# switches took a compare of an older value for their bound and stopped the
+# game, as the subsdk0 one below did).
+live_index = true
+
+# subsdk0: a seven-way switch (x8 <= 6), table at 0xb872d64; the same
+# library code as Mario Kart 8 Deluxe's 0x94d2b90. The analysis took an
+# earlier `cmp w8, #0x1f; b.hi` on another value of w8 for its bound.
+[[jump_tables]]
+branch = 0xb53ab60
+targets = [0xb53abac, 0xb53ad38, 0xb53ac04, 0xb53ab64, 0xb53ab64, 0xb53ab64, 0xb53aca8]

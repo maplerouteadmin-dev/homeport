@@ -17,6 +17,8 @@ use swrc_formats::{
     ticket,
 };
 
+#[macro_use]
+mod say;
 mod nros;
 mod space;
 
@@ -50,9 +52,17 @@ enum Command {
     /// Remove a prepared game's browsable romfs folder (the game runs from
     /// romfs.bin; earlier versions left both)
     RemoveRomfsFolder(RemoveRomfsFolder),
+    /// Remove a prepared game's build files (the C code and object files
+    /// in recomp/; playing needs only the module and its data files, and
+    /// preparing again makes them anew). Homeport's Prepare ends with this
+    RemoveBuildFiles(RemoveBuildFiles),
     /// Translate the shaders found in the game's files ahead of play (into
     /// the game's shader cache), so they don't hitch the first time
     Shaders(Shaders),
+    /// Build a shader cache's pipelines (its warm-up list) and shader
+    /// libraries with the graphics driver, so its caches hold them before
+    /// the first play (`shaders` runs this for the games that need it)
+    Prebuild(Prebuild),
     /// Extract the NRO modules registered by the game's NRR files
     Nros(nros::Nros),
     /// Compile for a linked machine (a Steam Deck's `swrc build` with
@@ -81,6 +91,12 @@ struct Shaders {
     /// Only count how many are found and already cached
     #[arg(long)]
     check: bool,
+}
+#[derive(Args)]
+struct Prebuild {
+    /// The game's shader cache (with its pipelines.list)
+    #[arg(long)]
+    cache: PathBuf,
 }
 #[derive(Args)]
 struct Fonts {
@@ -260,6 +276,16 @@ struct Extract {
 #[derive(Args)]
 struct RemoveRomfsFolder {
     /// The prepared game's folder (with romfs.bin and romfs)
+    #[arg(long)]
+    game: PathBuf,
+    /// Only say how much it would free
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
+struct RemoveBuildFiles {
+    /// The prepared game's folder (the one holding recomp/)
     #[arg(long)]
     game: PathBuf,
     /// Only say how much it would free
@@ -564,7 +590,7 @@ fn expand_romfs(path: &Path, section: &swrc_formats::nca::Section) -> Result<boo
 }
 
 fn safe_name(name: &str) -> Result<&str> {
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+    if !swrc_formats::plain_name(name) {
         bail!("unsafe ExeFS name `{name}`");
     }
     Ok(name)
@@ -858,11 +884,29 @@ fn bnsh_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
             continue;
         }
         if let Ok(prog) = Program::parse(&b[ctl..ctl + CONTROL_SIZE], &b[code..code + size]) {
+            // A compute program's first instructions can read as a
+            // graphics header (Kirby's effects: 13 compute shaders were
+            // taken for vertex ones). For a game with a list of the
+            // programs it uses, both readings: the list keeps the right one.
+            if prog.stage != swrc_runtime::vk::shader::Stage::Compute
+                && BOTH_READINGS.load(std::sync::atomic::Ordering::Relaxed)
+                && let Ok(cs) = Program::parse_as(&b[ctl..ctl + CONTROL_SIZE], &b[code..code + size], Some(swrc_runtime::vk::shader::Stage::Compute))
+            {
+                ALTERNATE.lock().unwrap().insert(cs.key());
+                out.push(cs);
+            }
             out.push(prog);
         }
     }
     out
 }
+
+/// Whether `bnsh_programs` gives each graphics program's compute reading
+/// too (see there): for games with a list of the programs they use.
+static BOTH_READINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The keys of the second readings (see BOTH_READINGS).
+static ALTERNATE: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// A Yaz0 stream ("Yaz0", the size big-endian, then groups of eight
 /// chunks under a flag byte: a literal byte, or a copy of 3 to 273 bytes
@@ -959,6 +1003,115 @@ fn shader_files(b: &[u8], depth: u32, found: &mut impl FnMut(&[u8])) {
     }
 }
 
+/// `b` decompressed when it starts as a zstd stream, an LZ4 frame or a zlib
+/// stream (up to 1 GB). None for anything else.
+fn unpack_by_magic(b: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    let limit = 1 << 30;
+    match b.get(0..4)? {
+        [0x28, 0xb5, 0x2f, 0xfd] => {
+            ruzstd::decoding::StreamingDecoder::new(b).ok()?.take(limit).read_to_end(&mut out).ok()?;
+        }
+        [0x04, 0x22, 0x4d, 0x18] => {
+            lz4_flex::frame::FrameDecoder::new(b).take(limit).read_to_end(&mut out).ok()?;
+        }
+        [0x78, 0x01 | 0x5e | 0x9c | 0xda, ..] => {
+            flate2::read::ZlibDecoder::new(b).take(limit).read_to_end(&mut out).ok()?;
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Looks for the kept shader code in `dir` (<key>.bin, SWRC_KEEP_SHADER_CODE)
+/// in `b` (the file `path`), as it is and decompressed, and prints where.
+fn hunt(dir: &Path, path: &Path, b: &[u8]) {
+    use std::io::Read;
+    static SNIPPETS: std::sync::OnceLock<HashMap<[u8; 16], Vec<String>>> = std::sync::OnceLock::new();
+    let snippets = SNIPPETS.get_or_init(|| {
+        let mut m: HashMap<[u8; 16], Vec<String>> = HashMap::new();
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(key) = name.strip_suffix(".bin") else { continue };
+            if let Ok(code) = fs::read(e.path())
+                && code.len() >= 0x140
+            {
+                m.entry(code[0x100..0x110].try_into().unwrap()).or_default().push(key.to_string());
+            }
+        }
+        eprintln!("[hunt] {} programs' code to look for", m.len());
+        m
+    });
+    fn scan(b: &[u8], what: &str, path: &Path, snippets: &HashMap<[u8; 16], Vec<String>>, depth: u32) {
+        let mut hits = std::collections::BTreeSet::new();
+        for at in (0..b.len().saturating_sub(16)).step_by(4) {
+            if let Some(keys) = snippets.get(&b[at..at + 16]) {
+                hits.extend(keys.iter().cloned());
+            }
+        }
+        if !hits.is_empty() {
+            let first = hits.iter().take(3).cloned().collect::<Vec<_>>().join(" ");
+            println!("[hunt] {} ({what}): {} programs, e.g. {first}", path.display(), hits.len());
+        }
+        if depth < 3 {
+            for inner in sarc_files(b) {
+                scan(inner, &format!("{what} > sarc"), path, snippets, depth + 1);
+            }
+        }
+    }
+    scan(b, "raw", path, snippets, 0);
+    let un = |name: &str, out: Option<Vec<u8>>| {
+        if let Some(o) = out.filter(|o| !o.is_empty()) {
+            scan(&o, name, path, snippets, 0);
+        }
+    };
+    let zstd = |b: &[u8]| -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        ruzstd::decoding::StreamingDecoder::new(b).ok()?.take(1 << 31).read_to_end(&mut out).ok()?;
+        Some(out)
+    };
+    match b.get(0..4) {
+        Some(b"Yaz0") => un("yaz0", yaz0(b)),
+        Some([0x28, 0xb5, 0x2f, 0xfd]) => un("zstd", zstd(b)),
+        Some([0x04, 0x22, 0x4d, 0x18]) => {
+            let mut out = Vec::new();
+            let _ = lz4_flex::frame::FrameDecoder::new(b).read_to_end(&mut out);
+            un("lz4", Some(out));
+        }
+        Some([0x78, 0x01 | 0x5e | 0x9c | 0xda]) => {
+            let mut out = Vec::new();
+            let _ = flate2::read::ZlibDecoder::new(b).take(1 << 31).read_to_end(&mut out);
+            un("zlib", Some(out));
+        }
+        _ => {}
+    }
+    un("hal", hal_unpack(b));
+}
+
+/// A HAL compressed file (`.cmp`, `.cmpbin`): its size as a 32-bit word,
+/// then a zstd stream or an LZ4 frame. None for anything else.
+fn hal_unpack(b: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let size = u32::from_le_bytes(b.get(0..4)?.try_into().ok()?) as usize;
+    let body = &b[4..];
+    if size == 0 || size > 1 << 30 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(size);
+    match body.get(0..4)? {
+        [0x28, 0xb5, 0x2f, 0xfd] => {
+            let mut d = ruzstd::decoding::StreamingDecoder::new(body).ok()?;
+            d.by_ref().take(size as u64 + 1).read_to_end(&mut out).ok()?;
+        }
+        [0x04, 0x22, 0x4d, 0x18] => {
+            lz4_flex::frame::FrameDecoder::new(body).take(size as u64 + 1).read_to_end(&mut out).ok()?;
+        }
+        _ => return None,
+    }
+    (out.len() == size).then_some(out)
+}
+
 /// The programs of every BNSH in `b` (a shader file of its own, or held in
 /// another: a .bfsha shader archive, an effect file). A BNSH's offsets are
 /// from its own start, and its size is at +0x1C.
@@ -1047,6 +1200,7 @@ fn no_shab() -> bool {
 /// executable, translated into the shader
 /// cache (skipping those already there).
 fn shaders(s: &Shaders) -> Result<()> {
+    unsafe { std::env::set_var("SWRC_SYNC_SHADERS", "1") };
     /// A file to look in: its path, and where it is in the RomFS image
     /// (None: a file of its own on disk).
     type Item = (PathBuf, Option<(u64, u64)>);
@@ -1058,6 +1212,10 @@ fn shaders(s: &Shaders) -> Result<()> {
             2
         } else if matches!(ext.as_str(), "pack" | "sbeventpack" | "sesetlist" | "ssarc" | "sblarc" | "sbfarc" | "sbfsha") {
             3
+        } else if ext == "bfsha" {
+            5
+        } else if matches!(ext.as_str(), "cmp" | "cmpbin") {
+            4
         } else {
             0
         }
@@ -1079,8 +1237,9 @@ fn shaders(s: &Shaders) -> Result<()> {
     let title = meta
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .and_then(|v| u64::from_str_radix(v["title_id"].as_str()?, 16).ok());
-    if matches!(title, Some(swrc_runtime::quirks::ODYSSEY | swrc_runtime::quirks::BREATH_OF_THE_WILD)) {
-        swrc_runtime::vk::shader::set_trim_control(true);
+    // So do other games' settings (quirks::set_shader_keys).
+    if let Some(t) = title {
+        swrc_runtime::quirks::set_shader_keys(t);
     }
     // The image (romfs.bin, what Prepare leaves) is read in place; an
     // unpacked folder (extract --browse) file by file.
@@ -1108,31 +1267,70 @@ fn shaders(s: &Shaders) -> Result<()> {
             _ => Ok(fs::read(&item.0)?),
         }
     };
-    let (mut files, mut archives, mut nested) = (Vec::new(), Vec::new(), Vec::new());
+    // SWRC_SHADER_HUNT=<folder of kept shader code, <key>.bin>: says which
+    // of the game's files hold that code (raw or decompressed), and stops.
+    if let Some(dir) = std::env::var_os("SWRC_SHADER_HUNT") {
+        let mut n = 0;
+        for item in &all {
+            n += 1;
+            if n % 500 == 0 {
+                eprintln!("[hunt] {n} of {} files", all.len());
+            }
+            // (One archive of many GB, Smash's data.arc: not read whole.)
+            if item.1.is_none_or(|(_, size)| size < 1 << 30)
+                && let Ok(b) = read(item)
+            {
+                hunt(&PathBuf::from(&dir), &item.0, &b);
+            }
+        }
+        return Ok(());
+    }
+    // SWRC_SHADER_LIST=<file>: a list of program keys to use instead of
+    // the game's own (for making one).
+    let known = match std::env::var_os("SWRC_SHADER_LIST") {
+        Some(f) => fs::read_to_string(f).unwrap_or_default().lines().filter(|l| !l.is_empty()).map(str::to_string).collect(),
+        None => title.map(known_shaders).unwrap_or_default(),
+    };
+    let hal = !known.is_empty();
+    BOTH_READINGS.store(hal, std::sync::atomic::Ordering::Relaxed);
+    let (mut files, mut archives, mut nested, mut packed, mut sniffed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for item in all {
         match kind(&item.0) {
             1 => files.push(item),
             2 => archives.push(item),
             3 => nested.push(item),
+            // Plain shader archives and HAL's compressed files: only for a
+            // game with a list of the programs it uses (they hold many more).
+            5 if hal => sniffed.push(item),
+            4 if hal => packed.push(item),
+            // Every other file of such a game, up to 512 MB, by what it
+            // starts with (a SARC, an effect file, a shader archive, or
+            // one of those compressed: Echoes of Wisdom's .arc, .ptcl and
+            // .bfsha, zstd's .zs).
+            0 if hal && item.1.is_none_or(|(_, size)| size <= 512 << 20) => sniffed.push(item),
             _ => {}
         }
     }
     // This game's executable has two shader files that no archive has.
-    if title == Some(swrc_runtime::quirks::BREATH_OF_THE_WILD)
+    // So have Breath of the Wild's and Kirby's (the list games: `hal`).
+    if (title == Some(swrc_runtime::quirks::BREATH_OF_THE_WILD) || hal)
         && let Some(main) = s.romfs.parent().map(|d| d.join("exefs").join("main.elf")).filter(|f| f.is_file())
     {
         nested.push((main, None));
     }
     let mut programs = Vec::new();
     let mut keys = std::collections::HashSet::new();
-    for f in &files {
+    // (Progress from the first file: a Steam Deck spent 45 s reading 3D
+    // World's shader files with the bar at "Starting…".)
+    let mut report = reporter();
+    for (i, f) in files.iter().enumerate() {
+        report("shader archives", i as u64, (files.len() + archives.len()) as u64);
         for p in bnsh_programs(&read(f)?) {
             if keys.insert(p.key()) {
                 programs.push(p);
             }
         }
     }
-    let mut report = reporter();
     for (i, f) in archives.iter().enumerate() {
         report("shader archives", i as u64, archives.len() as u64);
         let Some(sarc) = yaz0(&read(f)?) else {
@@ -1173,33 +1371,227 @@ fn shaders(s: &Shaders) -> Result<()> {
             files.push(f.clone());
         }
     }
+    // What the files every game is read for hold (those above) is kept
+    // whether or not it's on a game's list.
+    let standard = keys.clone();
+    for (i, f) in sniffed.iter().enumerate() {
+        report("shader archives", i as u64, sniffed.len() as u64);
+        let b = read(f)?;
+        let plain = unpack_by_magic(&b);
+        let before = programs.len();
+        shader_files(plain.as_deref().unwrap_or(&b), 0, &mut |b: &[u8]| {
+            let shab = if no_shab() { Vec::new() } else { bahs_programs(b) };
+            for p in embedded_bnsh_programs(b).into_iter().chain(shab) {
+                if keys.insert(p.key()) {
+                    programs.push(p);
+                }
+            }
+        });
+        if programs.len() > before {
+            files.push(f.clone());
+        }
+    }
+    // HAL's compressed files (Kirby and the Forgotten Land: models, effects
+    // and archives, *.cmp): their shaders are in BNSHs inside (models carry
+    // shader archives of their own).
+    for (i, f) in packed.iter().enumerate() {
+        report("shader archives", i as u64, packed.len() as u64);
+        let Some(b) = hal_unpack(&read(f)?) else {
+            continue;
+        };
+        let before = programs.len();
+        for p in embedded_bnsh_programs(&b) {
+            if keys.insert(p.key()) {
+                programs.push(p);
+            }
+        }
+        if programs.len() > before {
+            files.push(f.clone());
+        }
+    }
+    // A game whose shader archives hold far more programs than it draws
+    // with (Kirby and the Forgotten Land: 27,000 found, 2,500 used), or
+    // keeps them where other games' files are not read: of what only such
+    // a game is read for, those our own play used are translated here (the
+    // rest when the game needs one, as without a list).
+    // SWRC_SHADERS_FOUND=<file>: the keys of every program found, one a
+    // line (for working out which of a game's shaders Prepare finds).
+    if let Some(f) = std::env::var_os("SWRC_SHADERS_FOUND") {
+        let _ = fs::write(f, programs.iter().map(|p| p.key() + "\n").collect::<String>());
+    }
+    if hal {
+        let all = programs.len();
+        let alternate = ALTERNATE.lock().unwrap();
+        programs.retain(|p| {
+            let k = p.key();
+            known.contains(&k) || (standard.contains(&k) && !alternate.contains(&k))
+        });
+        let listed = programs.iter().filter(|p| known.contains(&p.key())).count();
+        println!("{listed} of the {all} programs found are on the list of those the game draws with ({} listed); {} in all", known.len(), programs.len());
+    }
+    // Not those whose header disagrees with itself (see Program::header_agrees).
+    programs.retain(|p| p.header_agrees());
     let cached = |k: &str| s.out.join(format!("{k}.spv")).is_file();
     let have = programs.iter().filter(|p| cached(&p.key())).count();
     println!("{} shader files, {} programs, {have} already in the cache", files.len(), programs.len());
     if s.check {
         return Ok(());
     }
-    // Translate here, one at a time, into the cache the game reads.
-    unsafe { std::env::set_var("SWRC_SYNC_SHADERS", "1") };
+    // Translate here, one at a time, into the cache the game reads (set at
+    // the start: the runtime reads its settings from the environment once).
     fs::create_dir_all(&s.out)?;
     let mut t = swrc_runtime::vk::shader::Translator::new(&s.out);
     let todo: Vec<_> = programs.iter().filter(|p| !cached(&p.key())).collect();
     let (mut ok, mut failed) = (0, 0);
+    let mut worked = false;
     for (i, p) in todo.iter().enumerate() {
         report("shaders", i as u64, todo.len() as u64);
         match t.translate(p) {
             Ok(_) => ok += 1,
-            Err(_) => failed += 1,
+            Err(e) => {
+                // The first few, to see why.
+                if failed < 3 {
+                    println!("Could not translate {}: {e}", p.key());
+                }
+                failed += 1
+            }
         }
     }
     report("shaders", todo.len() as u64, todo.len() as u64);
+    worked |= ok > 0;
+    let mut broken = failed > 0;
     println!("Prepared {ok} shaders ahead of play ({failed} could not be translated; the game translates those when it needs them).");
+    // Variants of them for the state they are drawn with (integer vertex
+    // inputs or colour targets, the alpha test...): those our own play of
+    // the game needed and those of earlier plays here (variants.list).
+    let mut text = title.map(known_variants).unwrap_or_default();
+    text.push('\n');
+    text.push_str(&fs::read_to_string(swrc_runtime::vk::shader::variants_list(&s.out)).unwrap_or_default());
+    let by_key: std::collections::HashMap<String, &swrc_runtime::vk::shader::Program> = programs.iter().map(|p| (p.key(), p)).collect();
+    // And those of the warm-up list's pipelines (our own play's, and the
+    // game's earlier plays here), worked out from each one's state: most of
+    // its pipelines have such a stage, and couldn't be built ahead without.
+    let added = title.map_or(0, |t| add_known_pipelines(t, &s.out));
+    let mut from_list = Vec::new();
+    for l in fs::read_to_string(s.out.join("pipelines.list")).unwrap_or_default().lines() {
+        if let Some(k) = serde_json::from_str(l).ok().and_then(|v| swrc_runtime::vk::pipeline::Key::from_json(&v)) {
+            from_list.extend(swrc_runtime::nvn::list_variants(&k).into_iter().filter(|(base, _)| by_key.contains_key(base)));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let variants: Vec<_> = swrc_runtime::vk::shader::parse_variants(&text)
+        .into_iter()
+        .chain(from_list)
+        .filter_map(|(k, extra)| {
+            let p = *by_key.get(&k)?;
+            let key = swrc_runtime::vk::shader::Translator::variant_key(p, &extra);
+            (!cached(&key) && seen.insert(key)).then_some((p, extra))
+        })
+        .collect();
+    if !variants.is_empty() {
+        let (mut ok, mut failed) = (0, 0);
+        for (i, (p, extra)) in variants.iter().enumerate() {
+            report("shader variants", i as u64, variants.len() as u64);
+            match t.translate_with(p, extra) {
+                Ok(_) => ok += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        report("shader variants", variants.len() as u64, variants.len() as u64);
+        worked |= ok > 0;
+        broken |= failed > 0;
+        println!("Prepared {ok} shader variants ahead of play ({failed} could not be translated).");
+    }
+    // All of the cache's translations in one file, read at the game's start
+    // in one go (vk::shader::PACK).
+    match swrc_runtime::vk::shader::write_pack(&s.out) {
+        Ok(n) if n > 0 => println!("Packed {n} translations into one file for a quick start."),
+        Ok(_) => {}
+        Err(e) => println!("Could not pack the translations ({e}); the game reads them one by one."),
+    }
     if let Some(t) = title {
-        let added = add_known_pipelines(t, &s.out);
         if added > 0 {
             println!("Added {added} graphics pipelines from our own play to build in the background from the first minute you play.");
         }
+        // Built here, a separate process: a driver that fails on one
+        // fails this step's helper, not Prepare.
+        let wanted = match std::env::var("SWRC_PREBUILD").ok().as_deref() {
+            Some("0") => false,
+            Some(_) => true,
+            None => PREBUILD_TITLES.contains(&t),
+        };
+        if wanted && let Ok(exe) = std::env::current_exe() {
+            prebuild_guarded(&exe, &s.out);
+        }
+        // This step's version for the game: Homeport runs it again when a
+        // newer one does more for the game (swrc_profiles::shaderprep).
+        // Nothing of what was left could be translated (the translator is
+        // missing, the disk is full): again a few times, then left at that.
+        let noted = if broken && !worked { swrc_profiles::shaderprep::failed(&s.out, t) } else { swrc_profiles::shaderprep::stamp(&s.out, t) };
+        if let Err(e) = noted {
+            println!("Could not note the shader step in {}: {e}", s.out.display());
+        }
     }
+    Ok(())
+}
+
+/// Games whose pipelines Prepare builds with the graphics driver (`swrc
+/// prebuild`; SWRC_PREBUILD=1 for any game, 0 for none): built while
+/// playing, a Steam Deck spent the first minute of Kirby and the Forgotten
+/// Land on them, a draw waiting each time it needed one. Those whose
+/// warm-up list Prepare can build most of (each one's shaders and
+/// variants translated), each started afterwards to check.
+const PREBUILD_TITLES: &[u64] = &[
+    swrc_runtime::quirks::KIRBY_FORGOTTEN_LAND,
+    0x0100_8cf0_1baa_c000, // Echoes of Wisdom: 1,083 of 1,083
+    0x0100_1f50_10df_a000, // Pokémon Legends: Arceus: 1,027 of 1,032
+    0x0100_6f80_0232_6000, // Animal Crossing: 1,599 of 3,775
+    0x0100_2860_0ebd_a000, // Super Mario 3D World: 862 of 957
+    0x0100_0000_0001_0000, // Super Mario Odyssey: 963 of 2,455
+];
+
+/// Runs `swrc prebuild` on `cache`. If the graphics driver crashes in it,
+/// the shaders it was building then (nvn::PREBUILD_JOURNAL) go on the
+/// cache's vk::shader::DRIVER_SKIP list, which prebuild and play leave
+/// out of the shader libraries and the warm-up, and it builds again
+/// without them: at most three times in all, so a driver that keeps
+/// crashing doesn't keep the step going. The game still starts either way.
+fn prebuild_guarded(exe: &Path, cache: &Path) {
+    use swrc_runtime::{nvn::PREBUILD_JOURNAL, vk::shader::DRIVER_SKIP};
+    for attempt in 1..=3 {
+        let _ = fs::remove_file(cache.join(PREBUILD_JOURNAL));
+        let st = match std::process::Command::new(exe).arg("prebuild").arg("--cache").arg(cache).status() {
+            Ok(st) if st.success() => return,
+            Ok(st) => st,
+            Err(e) => {
+                println!("Building the graphics pipelines ahead could not start ({e}); the game builds them while it plays.");
+                return;
+            }
+        };
+        let journal = fs::read_to_string(cache.join(PREBUILD_JOURNAL)).unwrap_or_default();
+        let _ = fs::remove_file(cache.join(PREBUILD_JOURNAL));
+        let mut skips: std::collections::BTreeSet<String> = fs::read_to_string(cache.join(DRIVER_SKIP)).unwrap_or_default().split_whitespace().map(str::to_string).collect();
+        let before = skips.len();
+        skips.extend(journal.split_whitespace().map(str::to_string));
+        let added = skips.len() - before;
+        if added == 0 || attempt == 3 || fs::write(cache.join(DRIVER_SKIP), skips.iter().map(|k| format!("{k}\n")).collect::<String>()).is_err() {
+            println!("Building the graphics pipelines ahead stopped ({st}); the game builds them while it plays.");
+            return;
+        }
+        println!("The graphics driver stopped on {added} shaders ({st}); building again without them.");
+    }
+}
+
+fn prebuild(p: &Prebuild) -> Result<()> {
+    unsafe { std::env::set_var("SWRC_SHADER_CACHE", &p.cache) };
+    let started = std::time::Instant::now();
+    let report = std::sync::Mutex::new(reporter());
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(1).max(1);
+    let Some((built, total)) = swrc_runtime::nvn::prebuild(threads, &|done, total| (report.lock().unwrap())("pipelines", done as u64, total as u64)) else {
+        println!("No Vulkan device: the game builds its graphics pipelines while it plays.");
+        return Ok(());
+    };
+    println!("Built {built} of {total} graphics pipelines ahead of play in {:.0} s.", started.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -1226,6 +1618,44 @@ const KNOWN_PIPELINES: &[(&str, &[u8])] = &[
     ("0100c3601518c000", include_bytes!("../../../games/pipelines/0100c3601518c000.list.gz")),
     ("0100c9c00e25c000", include_bytes!("../../../games/pipelines/0100c9c00e25c000.list.gz")),
 ];
+
+/// The shader variants (program key and extra job fields, as in a
+/// variants.list: vk::shader::variants_list) our own runs of each game
+/// translated while playing: Prepare translates them ahead.
+const KNOWN_VARIANTS: &[(&str, &[u8])] = &[("01004d300c5ae000", include_bytes!("../../../games/variants/01004d300c5ae000.list.gz"))];
+
+/// The shader programs (keys) our own runs of each game translated, for
+/// games whose files hold many more than they use, or keep them where
+/// other games' files aren't read (Pokémon Legends: Arceus, Kirby, Link's
+/// Awakening, Animal Crossing, Echoes of Wisdom): of what only these games
+/// are read for, Prepare translates only these.
+const KNOWN_SHADERS: &[(&str, &[u8])] = &[
+    ("01001f5010dfa000", include_bytes!("../../../games/shaders/01001f5010dfa000.list.gz")),
+    ("01004d300c5ae000", include_bytes!("../../../games/shaders/01004d300c5ae000.list.gz")),
+    ("01006bb00c6f0000", include_bytes!("../../../games/shaders/01006bb00c6f0000.list.gz")),
+    ("01006f8002326000", include_bytes!("../../../games/shaders/01006f8002326000.list.gz")),
+    ("01008cf01baac000", include_bytes!("../../../games/shaders/01008cf01baac000.list.gz")),
+];
+
+fn known_shaders(title: u64) -> std::collections::HashSet<String> {
+    use std::io::Read;
+    let id = format!("{title:016x}");
+    let mut text = String::new();
+    if let Some((_, gz)) = KNOWN_SHADERS.iter().find(|(t, _)| *t == id) {
+        let _ = flate2::read::GzDecoder::new(*gz).read_to_string(&mut text);
+    }
+    text.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()
+}
+
+fn known_variants(title: u64) -> String {
+    use std::io::Read;
+    let id = format!("{title:016x}");
+    let mut text = String::new();
+    if let Some((_, gz)) = KNOWN_VARIANTS.iter().find(|(t, _)| *t == id) {
+        let _ = flate2::read::GzDecoder::new(*gz).read_to_string(&mut text);
+    }
+    text
+}
 
 /// Adds the known pipelines of `title` to `cache`'s warm-up list
 /// (pipelines.list), leaving out those already there. Returns how many.
@@ -1285,6 +1715,7 @@ fn run() -> Result<()> {
             space::check(&mut loaded, &e.out, e.browse || swrc_runtime::envs::flag("SWRC_BROWSE"))?;
         }
         Command::RemoveRomfsFolder(r) => remove_romfs_folder(&r)?,
+        Command::RemoveBuildFiles(r) => remove_build_files(&r),
         Command::Control(e) => {
             let mut loaded = load(&e.common)?;
             let n = loaded
@@ -1316,6 +1747,7 @@ fn run() -> Result<()> {
         Command::Run(r) => std::process::exit(run_module(&r)?),
         Command::Fonts(f) => fonts(&f)?,
         Command::Shaders(s) => shaders(&s)?,
+        Command::Prebuild(p) => prebuild(&p)?,
         Command::Nros(n) => nros::run(&n)?,
         Command::CompileHelper(h) => swrc_recomp::remote::listen(h.port, &h.secret)?,
     }
@@ -1526,6 +1958,35 @@ fn remove_romfs_folder(r: &RemoveRomfsFolder) -> Result<()> {
     fs::remove_dir_all(&tree).with_context(|| format!("removing {}", tree.display()))?;
     println!("Removed {}: {} freed.", tree.display(), megabytes(size));
     Ok(())
+}
+
+/// `swrc remove-build-files`: the build files of a prepared game's recomp
+/// folders (swrc_recomp::tidy), removed. Never fails a Prepare: what can't
+/// be removed is only named.
+fn remove_build_files(r: &RemoveBuildFiles) {
+    use swrc_recomp::tidy;
+    if r.dry_run {
+        let files = tidy::build_files(&r.game);
+        let size: u64 = files.iter().map(|(_, n)| n).sum();
+        println!("Removing {} build files of {} would free {}.", files.len(), r.game.display(), megabytes(size));
+        return;
+    }
+    let done = tidy::remove_build_files(&r.game);
+    if done.files == 0 && done.failed.is_empty() {
+        println!("{} has no build files left: nothing to remove.", r.game.display());
+    } else {
+        println!(
+            "Removed {} build files: {} freed (playing doesn't need them; preparing again makes them anew).",
+            done.files,
+            megabytes(done.bytes)
+        );
+    }
+    for (p, e) in done.failed.iter().take(5) {
+        eprintln!("warning: could not remove {}: {e}", p.display());
+    }
+    if done.failed.len() > 5 {
+        eprintln!("warning: {} more could not be removed", done.failed.len() - 5);
+    }
 }
 
 fn megabytes(bytes: u64) -> String {
@@ -2123,7 +2584,8 @@ fn set_console_users(store: &swrc_profiles::Store, who: &swrc_profiles::Uid) {
         list.truncate(swrc_profiles::MAX);
     }
     let index = list.iter().position(|p| p.id == *who).unwrap_or(0);
-    println!("Playing as {} ({} of {} profiles)", list[index].name, index + 1, list.len());
+    // (Not its name: logs go into problem reports.)
+    println!("Playing as profile {} of {}", index + 1, list.len());
     set_users(
         list.iter()
             .map(|p| User {
@@ -2205,6 +2667,8 @@ fn run_module(r: &Run) -> Result<i32> {
     if let Some(log) = &r.log {
         swrc_runtime::logfile::log_to_file(log).with_context(|| format!("opening the log file {}", log.display()))?;
     }
+    say::playing();
+    swrc_runtime::playlock::hold();
     eprintln!("{}", build_id());
     // Started from Steam: how long Homeport took first (the saves).
     if let Ok(ms) = std::env::var("SWRC_LAUNCH_WAIT_MS") {
@@ -2214,13 +2678,11 @@ fn run_module(r: &Run) -> Result<i32> {
     // recomp/), not wherever the game was started from, so every way of
     // starting it (Homeport, a shortcut, Steam) shares one warm cache.
     if std::env::var_os("SWRC_SHADER_CACHE").is_none() {
+        // (A collection's games started directly too: game_folder.)
         let module = std::path::absolute(&r.module).unwrap_or_else(|_| r.module.clone());
         let dir = module.parent().unwrap_or(Path::new("."));
-        let game = if dir.file_name().is_some_and(|n| n == "recomp") {
-            dir.parent().unwrap_or(dir)
-        } else {
-            dir
-        };
+        let recomp = dir.file_name().is_some_and(|n| n == "recomp");
+        let game = if recomp { game_folder(&module) } else { None }.unwrap_or_else(|| dir.to_path_buf());
         // Set before any thread starts.
         unsafe { std::env::set_var("SWRC_SHADER_CACHE", game.join("shader_cache")) };
     }
@@ -2250,7 +2712,7 @@ fn run_module(r: &Run) -> Result<i32> {
         eprintln!("{}", swrc_runtime::input::KEYBOARD_HELP);
         // Without --icon: the game folder's own (GAME/control/icon.ico, made
         // by Homeport), so a window started any way shows the game's icon.
-        let found = r.module.parent().and_then(Path::parent).map(|g| g.join("control").join("icon.ico")).filter(|p| p.is_file());
+        let found = game_folder(&r.module).map(|g| g.join("control").join("icon.ico")).filter(|p| p.is_file());
         if let Some(icon) = r.icon.clone().or(found) {
             swrc_runtime::display::set_icon(std::path::absolute(&icon).unwrap_or(icon));
         }
@@ -2262,14 +2724,11 @@ fn run_module(r: &Run) -> Result<i32> {
     // The game's folder (the module is in its recomp/) and title. A later
     // program of a multi-program title (programs/N/recomp/) belongs to
     // program 0's folder: its saves.json, backups and icon are there.
-    let game_dir = std::env::var_os("SWRC_PROGRAMS_BASE").map(PathBuf::from).or_else(|| {
-        std::path::absolute(&r.module)
-            .ok()
-            .as_deref()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-    });
+    let game_dir = game_folder(&r.module);
+    let own_dir = std::path::absolute(&r.module).ok().and_then(|m| m.parent()?.parent().map(Path::to_path_buf));
+    if game_dir.is_some() && game_dir != own_dir && std::env::var_os("SWRC_PROGRAMS_BASE").is_none() {
+        eprintln!("[start] a later program of its title, started directly: saves, save pictures and backups are the collection's");
+    }
     let program = game_dir
         .as_deref()
         .and_then(|g| fs::read_to_string(g.join("meta.json")).ok())
@@ -2331,7 +2790,7 @@ fn run_module(r: &Run) -> Result<i32> {
     // per play: not again when a multi-program title switches programs.
     if !r.headless && std::env::var_os("SWRC_PROGRAMS_BASE").is_none() {
         let root = save_root.clone().unwrap_or_else(|| r.module.parent().unwrap_or(Path::new(".")).join("save"));
-        if let Some(game) = std::path::absolute(&r.module).ok().as_deref().and_then(Path::parent).and_then(Path::parent) {
+        if let Some(game) = &game_dir {
             backup_save(&root, &game.join("save_backups"));
         }
     }
@@ -2393,6 +2852,51 @@ fn run_module(r: &Run) -> Result<i32> {
     } else {
         Some(early_window.take().unwrap_or_else(|| open_window(&system)))
     };
+    // Asked to stop from outside (SIGTERM from Steam's Exit game, Ctrl+C):
+    // the game is closed as closing its window does (asked to exit, so it
+    // writes its save; stopped after the same time limits). A process that
+    // handed over to the next program of its title passes it on and waits.
+    // (Before this, a stop request ends the process at once: no game to
+    // close yet.)
+    {
+        swrc_runtime::stop_signal::install();
+        let sys = system.clone();
+        std::thread::spawn(move || {
+            let mut seen = 0;
+            // When it was first asked to.
+            let mut asked = None;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                // Still here long after quit's own limits (5 s, and 10 for a
+                // save being written): a thread stuck in a service call
+                // holds the kernel lock, which quit waits for.
+                if asked.is_some_and(|t: std::time::Instant| t.elapsed().as_secs() >= 20) && !HANDED_OVER.load(std::sync::atomic::Ordering::SeqCst) {
+                    eprintln!("swrc: the game is stuck; ending it now");
+                    swrc_runtime::host::exit_now(0);
+                }
+                let n = swrc_runtime::stop_signal::count();
+                if n == seen {
+                    continue;
+                }
+                if HANDED_OVER.load(std::sync::atomic::Ordering::SeqCst) {
+                    // (Between two programs: once the next one runs.)
+                    let child = CHILD_PID.load(std::sync::atomic::Ordering::SeqCst);
+                    if child != 0 {
+                        seen = n;
+                        eprintln!("swrc: asked to stop: passing it on to the running program");
+                        swrc_runtime::stop_signal::forward(child);
+                    }
+                    continue;
+                }
+                seen = n;
+                asked.get_or_insert_with(std::time::Instant::now);
+                if !sys.exit_requested.load(std::sync::atomic::Ordering::SeqCst) {
+                    eprintln!("swrc: asked to stop: closing the game");
+                    swrc_runtime::display::quit(&sys);
+                }
+            }
+        });
+    }
     // A stall: no new frame for SWRC_STALL_SECS (default 90 s for headless
     // test runs, off otherwise; 0 turns it off). Prints every guest thread's
     // stack and stops with exit code 3, instead of a test sitting out its
@@ -2405,19 +2909,69 @@ fn run_module(r: &Run) -> Result<i32> {
         let sys = system.clone();
         std::thread::spawn(move || {
             let mut last = (0u64, std::time::Instant::now());
+            let mut read_before = start_watch::read_bytes().unwrap_or(0);
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 let f = sys.display.frames.load(std::sync::atomic::Ordering::Relaxed);
                 if HANDED_OVER.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
                 }
-                if f != last.0 {
+                // A live STEP script holding the game is a pause, not a
+                // stall: the time counts from when it goes on.
+                let held = swrc_runtime::input::step_held(swrc_runtime::input::presented());
+                // Before the first picture, a start still reading the game's
+                // files (slowly, from an SD card with nothing in memory yet)
+                // isn't a stall either.
+                let reading = f == 0 && start_watch::read_bytes().is_some_and(|b| b != read_before);
+                if let Some(b) = start_watch::read_bytes() {
+                    read_before = b;
+                }
+                if f != last.0 || held || reading {
                     last = (f, std::time::Instant::now());
                 } else if last.1.elapsed().as_secs() >= stall {
                     eprintln!("[stall] no new frame for {stall} s (frames so far: {f}); each guest thread's stack:");
                     eprint!("{}", swrc_runtime::crash::all_backtraces_text());
-                    std::process::exit(3);
+                    // Without global teardown under the game's threads.
+                    swrc_runtime::host::exit_now(3);
                 }
+            }
+        });
+    }
+    // No picture yet after 20 s: a line in the log every 30 s saying how
+    // long, how much was read from disk and what the threads are doing, so
+    // a slow first start (or a hang) can be told apart from a player's log.
+    {
+        let sys = system.clone();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut next = 20u64;
+            let mut read_at_last = start_watch::read_bytes();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if sys.display.frames.load(std::sync::atomic::Ordering::Relaxed) > 0 || HANDED_OVER.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let secs = started.elapsed().as_secs();
+                // Ten minutes is plenty to show the cause; no more lines.
+                if secs > 600 {
+                    return;
+                }
+                if secs < next {
+                    continue;
+                }
+                next = secs + 30;
+                let read = start_watch::read_bytes();
+                let reading = match (read, read_at_last) {
+                    (Some(now), Some(before)) => format!(
+                        "; read from disk: {} MB, {} MB in the last {} s",
+                        now >> 20,
+                        now.saturating_sub(before) >> 20,
+                        if secs < 50 { secs } else { 30 }
+                    ),
+                    _ => String::new(),
+                };
+                read_at_last = read;
+                eprintln!("[start] no picture yet after {secs} s{reading}{}", start_watch::threads());
             }
         });
     }
@@ -2543,7 +3097,57 @@ static CHOSEN_SAVE: std::sync::OnceLock<(Option<PathBuf>, Option<PathBuf>)> = st
 
 /// Set once this process has handed over to the next program of its title
 /// (its own stall check stops: it only waits now).
+/// What a game that shows no picture yet is doing: bytes it has read from
+/// storage and its threads' states, from /proc (Linux only; elsewhere
+/// nothing is said).
+mod start_watch {
+    #[cfg(target_os = "linux")]
+    pub fn read_bytes() -> Option<u64> {
+        let io = std::fs::read_to_string("/proc/self/io").ok()?;
+        io.lines().find_map(|l| l.strip_prefix("read_bytes:")).and_then(|v| v.trim().parse().ok())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn read_bytes() -> Option<u64> {
+        None
+    }
+
+    /// "; threads: 4 waiting on the disk (swrc:disk$0, ...), 1 running, 50 asleep".
+    #[cfg(target_os = "linux")]
+    pub fn threads() -> String {
+        let (mut disk, mut running, mut asleep) = (Vec::new(), 0, 0);
+        for e in std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
+            let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else { continue };
+            // pid (comm) state ...: comm may hold spaces and brackets.
+            let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else { continue };
+            let name = &stat[open + 1..close];
+            match stat[close + 1..].split_whitespace().next() {
+                Some("D") => disk.push(name.to_string()),
+                Some("R") => running += 1,
+                Some(_) => asleep += 1,
+                None => {}
+            }
+        }
+        let waiting = disk.len();
+        let names = if disk.is_empty() {
+            String::new()
+        } else {
+            disk.truncate(6);
+            format!(" ({})", disk.join(", "))
+        };
+        format!("; threads: {waiting} waiting on the disk{names}, {running} running, {asleep} asleep")
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn threads() -> String {
+        String::new()
+    }
+}
+
 static HANDED_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The next program's process while this one waits for it (0: none).
+static CHILD_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Starts program `index` of a multi-program title, as `swrc run` with this
 /// run's arguments, and returns its exit code. Program 0's folder holds
@@ -2570,7 +3174,12 @@ fn run_next_program(r: &Run, index: u32, channel: &[u8]) -> Result<i32> {
     }
     let channel_file = std::env::temp_dir().join(format!("swrc-user-channel-{}.bin", std::process::id()));
     fs::write(&channel_file, channel).context("writing the user channel")?;
-    let previous = std::env::var("SWRC_CURRENT_PROGRAM").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    // This program: as the first process started it, else (started
+    // directly, programs/<N>/romfs.bin) N, else 0.
+    let previous = std::env::var("SWRC_CURRENT_PROGRAM")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or_else(|| program_of(&romfs, &base));
     // The same arguments, with the other program's module and RomFS.
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if !args.iter().any(|a| a == "--romfs" || a.to_string_lossy().starts_with("--romfs=")) {
@@ -2607,15 +3216,20 @@ fn run_next_program(r: &Run, index: u32, channel: &[u8]) -> Result<i32> {
         set_arg(&mut args, "--romfs", &image);
         let _ = fs::remove_file(&request);
         eprintln!("swrc: starting program {index} of this title ({})", module.display());
-        let status = std::process::Command::new(std::env::current_exe()?)
+        let mut child = std::process::Command::new(std::env::current_exe()?)
             .args(&args)
             .env("SWRC_PROGRAMS_BASE", &base)
             .env("SWRC_CURRENT_PROGRAM", index.to_string())
             .env("SWRC_PREVIOUS_PROGRAM", previous.to_string())
             .env("SWRC_USER_CHANNEL", &channel_file)
             .env("SWRC_NEXT_REQUEST", &request)
-            .status()
+            .spawn()
             .context("starting the next program")?;
+        // A stop request now goes to it (see the stop watcher).
+        CHILD_PID.store(child.id(), std::sync::atomic::Ordering::SeqCst);
+        let status = child.wait().context("waiting for the next program");
+        CHILD_PID.store(0, std::sync::atomic::Ordering::SeqCst);
+        let status = status?;
         // The program asked for another (ExecuteProgram): start it here.
         let Some(data) = fs::read(&request).ok().filter(|d| d.len() >= 4 && status.success()) else {
             let _ = fs::remove_file(&channel_file);
@@ -2631,6 +3245,34 @@ fn run_next_program(r: &Run, index: u32, channel: &[u8]) -> Result<i32> {
             bail!("program {index} of this title is not prepared ({} or {} is missing)", module.display(), image.display());
         }
     }
+}
+
+/// Which program of its title `romfs` belongs to: N for
+/// `<base>/programs/<N>/romfs.bin`, else 0.
+/// The game's folder for the module in its recomp/: program 0's folder for
+/// every program of a multi-program title, so its saves.json, save pictures,
+/// backups and icon are the collection's whichever program starts
+/// (SWRC_PROGRAMS_BASE once one program starts another; a later program
+/// started directly, programs/<N>/recomp/, from Homeport's Start with).
+fn game_folder(module: &Path) -> Option<PathBuf> {
+    if let Some(b) = std::env::var_os("SWRC_PROGRAMS_BASE") {
+        return Some(PathBuf::from(b));
+    }
+    let own = std::path::absolute(module).ok()?.parent()?.parent()?.to_path_buf();
+    Some(collection_of(&own).unwrap_or(own))
+}
+
+/// The folder holding programs/ for program folder `dir` (programs/<N>).
+fn collection_of(dir: &Path) -> Option<PathBuf> {
+    dir.file_name()?.to_str()?.parse::<u32>().ok()?;
+    let up = dir.parent()?;
+    up.file_name().is_some_and(|n| n.eq_ignore_ascii_case("programs")).then(|| up.parent().map(Path::to_path_buf))?
+}
+
+fn program_of(romfs: &Path, base: &Path) -> u32 {
+    let Some(dir) = romfs.parent() else { return 0 };
+    let under = dir.parent().is_some_and(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("programs")) && p.parent() == Some(base));
+    dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.parse().ok()).filter(|_| under).unwrap_or(0)
 }
 
 /// Sets `--flag value` (or `--flag=value`) in a run's arguments.
@@ -2659,6 +3301,18 @@ const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     ("0100c3601518c000", include_str!("../../../games/0100c3601518c000.recomp.toml")),
     ("0100bde00862a000", include_str!("../../../games/0100bde00862a000.recomp.toml")),
     ("0100152000022000", include_str!("../../../games/0100152000022000.recomp.toml")),
+    ("010025b0100d0000", include_str!("../../../games/010025b0100d0000.recomp.toml")),
+    ("010068f00aa78000", include_str!("../../../games/010068f00aa78000.recomp.toml")),
+    ("0100bc0018138000", include_str!("../../../games/0100bc0018138000.recomp.toml")),
+    // Brilliant Diamond and Shining Pearl share their code.
+    ("0100000011d90000", include_str!("../../../games/010018e011d92000.recomp.toml")),
+    ("010018e011d92000", include_str!("../../../games/010018e011d92000.recomp.toml")),
+    // Groove Coaster Future Performers: addresses of update 1.0.15's code.
+    ("01003f80212d8000", include_str!("../../../games/01003f80212d8000.recomp.toml")),
+    ("010015100b514000", include_str!("../../../games/010015100b514000.recomp.toml")),
+    ("01007960049a0000", include_str!("../../../games/01007960049a0000.recomp.toml")),
+    ("010076f0049a2000", include_str!("../../../games/010076f0049a2000.recomp.toml")),
+    ("010019401051c000", include_str!("../../../games/010019401051c000.recomp.toml")),
     // Kingdom Hearts HD 1.5+2.5 ReMIX: its launcher and its five games (one
     // program each) share the libraries the settings are about.
     ("010090c022978000", include_str!("../../../games/010090c022978000.recomp.toml")),
@@ -2827,6 +3481,68 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exefs_names_are_plain() {
+        for ok in ["main", "main.npdm", "rtld", "sdk", "subsdk0"] {
+            assert!(safe_name(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "..", "a/b", "a\\b", "Q:main", "main:x", "nul", "main."] {
+            assert!(safe_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The variants of our own play's pipelines are worked out from their
+    /// state (nvn::list_variants): each one found has the key the list names.
+    #[test]
+    fn list_variants_are_found_from_the_pipelines() {
+        use std::io::Read;
+        let (mut all, mut found) = (0, 0);
+        for (title, gz) in KNOWN_PIPELINES {
+            let mut text = String::new();
+            flate2::read::GzDecoder::new(*gz).read_to_string(&mut text).unwrap();
+            let (mut n, mut f) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+            for l in text.lines().filter(|l| !l.is_empty()) {
+                let k = swrc_runtime::vk::pipeline::Key::from_json(&serde_json::from_str(l).unwrap()).unwrap();
+                n.extend(k.stages.iter().filter(|s| s.contains("_v")).cloned());
+                for (base, extra) in swrc_runtime::nvn::list_variants(&k) {
+                    let key = swrc_runtime::vk::shader::Translator::variant_key_of(&base, &extra);
+                    assert!(k.stages.contains(&key), "{key} is not one of {:?}", k.stages);
+                    f.insert(key);
+                }
+            }
+            println!("{title}: {} of {} variants worked out", f.len(), n.len());
+            (all, found) = (all + n.len(), found + f.len());
+        }
+        println!("all: {found} of {all}");
+        assert!(found * 10 >= all * 9, "only {found} of {all} variants worked out");
+    }
+
+    #[test]
+    fn a_program_started_directly_knows_its_index() {
+        let base = Path::new("G:/Games/Kingdom Hearts");
+        assert_eq!(program_of(&base.join("programs").join("3").join("romfs.bin"), base), 3);
+        assert_eq!(program_of(&base.join("romfs.bin"), base), 0);
+        assert_eq!(program_of(Path::new("G:/elsewhere/programs/3/romfs.bin"), base), 0);
+        assert_eq!(program_of(&base.join("programs").join("x").join("romfs.bin"), base), 0);
+    }
+
+    /// Start with (a later program started directly) plays the collection's
+    /// saves: saves.json, save pictures and backups are in program 0's
+    /// folder, not programs/<N>/.
+    #[test]
+    fn every_program_of_a_collection_uses_its_folder() {
+        let base = Path::new("G:/Games/Kingdom Hearts");
+        let module = |dir: &Path| dir.join("recomp").join("game.dll");
+        assert_eq!(game_folder(&module(base)).as_deref(), Some(base));
+        assert_eq!(game_folder(&module(&base.join("programs").join("3"))).as_deref(), Some(base));
+        assert_eq!(game_folder(&module(&base.join("programs").join("1"))).as_deref(), Some(base));
+        // Not a program folder: the module's own game folder.
+        let other = base.join("programs").join("extra");
+        assert_eq!(game_folder(&module(&other)).as_deref(), Some(other.as_path()));
+        let plain = Path::new("G:/Games/3");
+        assert_eq!(game_folder(&module(plain)).as_deref(), Some(plain));
+    }
 
     /// A SARC holding `files`, without names.
     fn sarc(files: &[&[u8]]) -> Vec<u8> {

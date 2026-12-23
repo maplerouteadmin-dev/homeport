@@ -24,6 +24,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAdd
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use swrc_recomp::remote::{Door, Guest};
 
 const MAX_FRAME: usize = 256 << 20;
 /// Before the other side has proved who it is.
@@ -375,21 +376,229 @@ fn local_games() -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-/// Whether the game in `folder` is being played here (its saves are left
-/// alone until it closes).
-pub fn playing(folder: &Path) -> bool {
-    std::fs::metadata(folder.join(".homeport_playing"))
-        .and_then(|m| m.modified())
-        .is_ok_and(|t| t.elapsed().map(|e| e < Duration::from_secs(12 * 3600)).unwrap_or(true))
+/// In a game's folder while it's played or moved.
+pub const PLAYING: &str = ".homeport_playing";
+/// In a game's folder while a portable copy is made of it (`copying`).
+pub const COPYING: &str = ".homeport_copying";
+
+/// In a game's folder while the game itself (swrc, 0.4.1 and later) runs:
+/// it holds the file locked (swrc_runtime::playlock).
+pub const RUNNING: &str = ".homeport_running";
+
+/// The markers this process holds locked, by game folder. A lock goes with
+/// its process, so one that was cut off holds nothing up; and it has no age
+/// (a game left asleep for days is still being played).
+static HELD: Mutex<Vec<(PathBuf, std::fs::File)>> = Mutex::new(Vec::new());
+
+/// Whether some process holds the file `p` locked.
+pub fn locked(p: &Path) -> bool {
+    std::fs::File::open(p).is_ok_and(|f| matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
 }
 
+/// Whether a process holds the game in `folder` right now.
+fn held(folder: &Path) -> bool {
+    locked(&folder.join(PLAYING)) || locked(&folder.join(RUNNING))
+}
+
+/// What an unlocked marker in `folder` says: when it was made (seconds),
+/// and whether the game may still run although nothing holds it: a game
+/// played by a swrc from before RUNNING whose Homeport is gone, or one
+/// started by Homeport 0.4.0 or before. Those count for 12 hours, as they
+/// did then.
+fn marker(folder: &Path) -> Option<(u64, bool)> {
+    let p = folder.join(PLAYING);
+    let modified = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+    let text = std::fs::read_to_string(&p).unwrap_or_default();
+    let mut words = text.split_whitespace();
+    let holds_its_own = words.next() == Some("own");
+    let fresh = modified.elapsed().map_or(true, |e| e < Duration::from_secs(12 * 3600));
+    let at = words.next().and_then(|w| w.parse().ok()).unwrap_or_else(|| modified.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
+    Some((at, fresh && !holds_its_own))
+}
+
+/// Whether the game in `folder` is being played here (or moved).
+pub fn playing(folder: &Path) -> bool {
+    held(folder) || marker(folder).is_some_and(|(_, may)| may)
+}
+
+/// `on`: marks the game as Homeport 0.4.0 did, with nothing held (tests).
+/// Off: the game isn't played any more; a marker someone else holds stays.
 pub fn set_playing(folder: &Path, on: bool) {
-    let f = folder.join(".homeport_playing");
+    let f = folder.join(PLAYING);
     if on {
         let _ = std::fs::write(f, b"");
-    } else {
+        return;
+    }
+    let mut all = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let mine = all.iter().position(|(g, _)| g == folder).map(|i| all.remove(i));
+    if mine.is_some() || !locked(&f) {
         let _ = std::fs::remove_file(f);
     }
+    // (After Switch profile, the game started again holds it.)
+    let running = folder.join(RUNNING);
+    if running.exists() && !locked(&running) {
+        let _ = std::fs::remove_file(running);
+    }
+}
+
+/// Whether the game in `folder` is being prepared right now, by any
+/// Homeport (which holds the marker locked meanwhile: `start` in main.rs).
+/// The marker alone may be from one that stopped part way.
+pub fn preparing(folder: &Path) -> bool {
+    locked(&folder.join(crate::games::PREPARING))
+}
+
+/// Err while the game in `folder` runs here (also one started from Steam,
+/// or by a Homeport that was closed since): nothing changes its files or
+/// its saves under it. Only what is held counts, so a crash blocks nothing.
+pub fn not_running(folder: &Path) -> Result<(), String> {
+    if held(folder) { Err("This game is being played. Close it first.".into()) } else { Ok(()) }
+}
+
+/// `not_running` for the screens, which ask every frame (looked at every
+/// second): the game may be one started by a Homeport closed since.
+pub fn being_played(folder: &Path) -> bool {
+    type Seen = std::collections::HashMap<PathBuf, (Instant, bool)>;
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_default();
+    if let Some((at, on)) = seen.get(folder)
+        && at.elapsed() < Duration::from_secs(1)
+    {
+        return *on;
+    }
+    let on = held(folder);
+    seen.insert(folder.to_path_buf(), (Instant::now(), on));
+    on
+}
+
+pub const PLAYING_WORDS: &str = "This game is being played already. Close it first.";
+
+/// Marks the game in `folder` as played, unless it is already, or a
+/// portable copy of it is being made (Err: the words for the player).
+pub fn start_playing(folder: &Path) -> Result<(), String> {
+    settle(folder);
+    let p = folder.join(PLAYING);
+    // `held` holds it for a moment as it looks.
+    let mut tries = 0;
+    let file = loop {
+        let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&p) else { break None };
+        match f.try_lock() {
+            // Still the file of that name: the one who held it before may
+            // have removed it just now.
+            Ok(()) if locked(&p) => break Some(f),
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+            // A drive without locks: marked as before there were any.
+            Err(std::fs::TryLockError::Error(_)) => break None,
+        }
+        tries += 1;
+        if tries == 20 {
+            return Err(PLAYING_WORDS.into());
+        }
+    };
+    // The game itself still runs, though the Homeport that started it is gone.
+    if locked(&folder.join(RUNNING)) {
+        return Err(PLAYING_WORDS.into());
+    }
+    match file {
+        Some(f) => {
+            write_marker(&f, "game");
+            HELD.lock().unwrap_or_else(|e| e.into_inner()).push((folder.to_path_buf(), f));
+        }
+        None => set_playing(folder, true),
+    }
+    // Marked first, then looked: a copy that starts at this moment does the
+    // same (portable::make), so one of the two sees the other.
+    not_copying(folder).inspect_err(|_| set_playing(folder, false))
+}
+
+fn write_marker(mut f: &std::fs::File, what: &str) {
+    use std::io::Seek;
+    let _ = f.set_len(0);
+    let _ = f.rewind();
+    let _ = writeln!(f, "{what} {}", crate::games::now_secs());
+}
+
+/// The game started in `folder` holds RUNNING itself: once neither that nor
+/// the marker is held, it isn't running, whatever happened to Homeport.
+pub fn holds_its_own(folder: &Path) {
+    if let Some((_, f)) = HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(g, _)| g == folder) {
+        write_marker(f, "own");
+    }
+}
+
+/// Lets go of the lock on `folder`'s marker, which stays (Windows doesn't
+/// rename a folder with a file open in it).
+pub fn let_go(folder: &Path) {
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).retain(|(g, _)| g != folder);
+}
+
+/// A session that was never recorded (Homeport or the computer stopped
+/// while the game was played): recorded now, before sync could take the
+/// save for the one from before it.
+pub fn settle(folder: &Path) {
+    let Some((at, false)) = marker(folder) else { return };
+    if held(folder) {
+        return;
+    }
+    // One at a time.
+    let p = folder.join(PLAYING);
+    let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&p) else { return };
+    if f.try_lock().is_err() || !locked(&p) {
+        return;
+    }
+    crate::games::Slots::interrupted(folder, at);
+    let _ = std::fs::remove_file(&p);
+    let _ = std::fs::remove_file(folder.join(RUNNING));
+}
+
+/// A portable copy of a game being made: its marker, held locked. The lock
+/// goes with the process, so a copy that was cut off blocks nothing.
+pub struct Copying(PathBuf, #[allow(dead_code)] std::fs::File);
+
+impl Copying {
+    pub fn start(folder: &Path) -> Result<Copying, String> {
+        let p = folder.join(COPYING);
+        let fail = |e: std::io::Error| format!("could not write in {}: {e}", folder.display());
+        let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&p).map_err(fail)?;
+        // `copying` holds it for a moment as it looks.
+        for _ in 0..20 {
+            match f.try_lock() {
+                Ok(()) => return Ok(Copying(p, f)),
+                Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+                Err(std::fs::TryLockError::Error(e)) => return Err(fail(e)),
+            }
+        }
+        Err("A portable copy of this game is being made already.".into())
+    }
+}
+
+impl Drop for Copying {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Whether a portable copy of the game in `folder` is being made, by any
+/// Homeport.
+pub fn copying(folder: &Path) -> bool {
+    std::fs::File::open(folder.join(COPYING)).is_ok_and(|f| matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+/// Err while a portable copy of the game is being made: the words for the
+/// player.
+pub fn not_copying(folder: &Path) -> Result<(), String> {
+    if copying(folder) { Err(COPYING_WORDS.into()) } else { Ok(()) }
+}
+
+pub const COPYING_WORDS: &str = "A portable copy of this game is being made. Try again when it's done.";
+
+/// Whether save sync leaves the game's saves alone: it's being played,
+/// moved or copied.
+fn in_use(folder: &Path) -> bool {
+    settle(folder);
+    playing(folder) || copying(folder)
 }
 
 /// A sync lock for this machine (Homeport, its helper and a game launch
@@ -462,16 +671,20 @@ pub fn serve() {
             std::thread::spawn(move || udp_loop(u));
         }
         if let Ok(l) = TcpListener::bind(("0.0.0.0", tcp)) {
-            std::thread::spawn(move || {
-                for s in l.incoming().flatten() {
-                    std::thread::spawn(move || {
-                        let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
-                        let _ = handle(s);
-                    });
-                }
-            });
+            std::thread::spawn(move || answer_all(l));
         }
     });
+}
+
+fn answer_all(l: TcpListener) {
+    let door = Door::default();
+    for s in l.incoming().flatten() {
+        let Some(mut guest) = door.enter(&s) else { continue };
+        std::thread::spawn(move || {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
+            let _ = handle(s, &mut guest);
+        });
+    }
 }
 
 fn udp_loop(u: UdpSocket) {
@@ -496,15 +709,15 @@ fn udp_loop(u: UdpSocket) {
     }
 }
 
-fn handle(mut s: TcpStream) -> std::io::Result<()> {
+fn handle(mut s: TcpStream, guest: &mut Guest) -> std::io::Result<()> {
     let hello = json_raw(&mut s)?;
     match hello.get("kind").and_then(|k| k.as_str()) {
         Some("pair") => handle_pair(s, &hello),
-        Some("sync") => handle_sync(s, &hello),
+        Some("sync") => handle_sync(s, &hello, guest),
         Some("compile") => {
             let id = hello.get("id").and_then(|v| v.as_str()).unwrap_or_default();
             let peer = peers().into_iter().find(|p| p.id == id);
-            swrc_recomp::remote::serve(s, peer.as_ref().map(|p| &p.secret[..]))
+            swrc_recomp::remote::serve(s, peer.as_ref().map(|p| &p.secret[..]), guest)
         }
         _ => Ok(()),
     }
@@ -702,12 +915,13 @@ fn note_places(id: &str, v: &serde_json::Value) {
 }
 
 /// Answers a linked machine's list/get/put.
-fn handle_sync(mut s: TcpStream, hello: &serde_json::Value) -> std::io::Result<()> {
+fn handle_sync(mut s: TcpStream, hello: &serde_json::Value, guest: &mut Guest) -> std::io::Result<()> {
     let their_id = hello.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
     let Some(peer) = peers().into_iter().find(|p| p.id == their_id) else {
         return send_raw(&mut s, br#"{"error":"not linked"}"#);
     };
     let Some(mut c) = answer_handshake(s, hello, &me().0, &peer)? else { return Ok(()) };
+    guest.proved();
     let addr = c.s.peer_addr().map(|a| a.ip().to_canonical().to_string()).unwrap_or_default();
     let mut noted = false;
     let games = local_games();
@@ -725,7 +939,7 @@ fn handle_sync(mut s: TcpStream, hello: &serde_json::Value) -> std::io::Result<(
         match req.get("op").and_then(|v| v.as_str()) {
             Some("list") => {
                 let reply = match &game {
-                    Some(g) if !playing(g) => {
+                    Some(g) if !in_use(g) => {
                         let all = Slots::load(g);
                         let saves: Vec<serde_json::Value> = all.slots.iter().filter(|s| g.join(&s.dir).is_dir()).map(|s| Remote::of(s).to_json()).collect();
                         serde_json::json!({ "saves": saves, "removed": all.removed })
@@ -777,9 +991,9 @@ fn handle_sync(mut s: TcpStream, hello: &serde_json::Value) -> std::io::Result<(
                 // Played is checked again once the lock is had: the game may
                 // have started during the wait (or the download).
                 if let (Some(g), Some(r)) = (&game, rec)
-                    && !playing(g)
+                    && !in_use(g)
                     && let Some(_lock) = lock_for(Duration::from_secs(20))
-                    && !playing(g)
+                    && !in_use(g)
                 {
                     let png = tmp.with_extension("png");
                     if let Some(t) = &thumb {
@@ -1067,7 +1281,7 @@ fn sync_with(only: Option<&Path>) -> Outcome {
                 all = false;
                 continue;
             }
-            if playing(&game) {
+            if in_use(&game) {
                 all = false;
                 continue;
             }
@@ -1214,7 +1428,7 @@ fn sync_game(c: &mut Conn, tid: &str, game: &Path, peer_name: &str) -> std::io::
         let tmp = std::env::temp_dir().join(format!("homeport_in_{}", crate::games::new_uid()));
         let thumb = recv_files(c, &tmp).inspect_err(|_| drop(std::fs::remove_dir_all(&tmp)))?;
         // The game may have started here while its save came: it waits.
-        if playing(game) {
+        if in_use(game) {
             let _ = std::fs::remove_dir_all(&tmp);
             whole = false;
             continue;
@@ -1341,6 +1555,148 @@ pub fn install_helper() -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn session_game(tag: &str) -> PathBuf {
+        let g = std::env::temp_dir().join(format!("hp_session_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&g);
+        std::fs::create_dir_all(g.join("save")).unwrap();
+        std::fs::write(g.join("meta.json"), r#"{"title_id":"0100eb500d92e000"}"#).unwrap();
+        std::fs::write(g.join("save/main"), b"old").unwrap();
+        g
+    }
+
+    fn aged(p: &Path, secs: u64) {
+        let t = std::time::SystemTime::now() - Duration::from_secs(secs);
+        std::fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn a_game_plays_once_at_a_time() {
+        let g = session_game("once");
+        start_playing(&g).unwrap();
+        assert!(playing(&g));
+        assert_eq!(start_playing(&g).unwrap_err(), PLAYING_WORDS);
+        // Days later (a computer asleep with the game open) it still plays.
+        holds_its_own(&g);
+        HELD.lock().unwrap().iter().find(|(f, _)| *f == g).unwrap().1.set_modified(std::time::SystemTime::now() - Duration::from_secs(3 * 86400)).unwrap();
+        assert!(playing(&g) && in_use(&g));
+        settle(&g);
+        assert!(g.join(PLAYING).exists());
+        // Homeport is gone, the game isn't: not twice either.
+        let game = std::fs::File::create(g.join(RUNNING)).unwrap();
+        game.try_lock().unwrap();
+        let_go(&g);
+        assert!(playing(&g));
+        assert_eq!(start_playing(&g).unwrap_err(), PLAYING_WORDS);
+        assert!(g.join(PLAYING).exists(), "the session's marker stays");
+        // Nor changed under it.
+        let no = |r: Result<(), String>| assert!(r.unwrap_err().contains("being played"));
+        no(crate::games::delete_build(&g).map(drop));
+        let mut all = crate::games::Slots::load(&g);
+        let other = all.add(&g, "Other");
+        no(all.remove(&g, "1"));
+        all.remove(&g, &other).unwrap();
+        drop(game);
+        assert!(!playing(&g));
+        start_playing(&g).unwrap();
+        set_playing(&g, false);
+        assert!(!playing(&g) && !g.join(PLAYING).exists() && !g.join(RUNNING).exists());
+        // Marked by Homeport 0.4.0: counts for 12 hours, as it did.
+        set_playing(&g, true);
+        assert!(playing(&g));
+        aged(&g.join(PLAYING), 13 * 3600);
+        assert!(!playing(&g));
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    /// Someone else's marker isn't taken away.
+    #[test]
+    fn only_the_holder_removes_the_marker() {
+        let g = session_game("holder");
+        let other = std::fs::File::create(g.join(PLAYING)).unwrap();
+        other.try_lock().unwrap();
+        assert!(start_playing(&g).is_err());
+        set_playing(&g, false);
+        assert!(playing(&g));
+        drop(other);
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    /// A session nobody saw end counts as played, so sync doesn't take the
+    /// other computer's older save for the newer one.
+    #[test]
+    fn a_cut_off_session_is_recorded() {
+        use crate::games::{Slots, now_secs};
+        let g = session_game("cut");
+        let mut all = Slots::load(&g);
+        all.slots[0].last_played = now_secs() - 5000;
+        all.slots[0].synced = all.slots[0].last_played;
+        all.store(&g);
+        aged(&g.join("save/main"), 5000);
+        let mark = |ago: u64, what: &str| std::fs::write(g.join(PLAYING), format!("{what} {}\n", now_secs() - ago)).unwrap();
+        // Nothing saved in it: nothing to record.
+        mark(3000, "own");
+        settle(&g);
+        assert!(!g.join(PLAYING).exists());
+        assert_eq!(Slots::load(&g).slots[0].last_played, all.slots[0].last_played);
+        // Saved 1000 seconds ago, 2000 after the start.
+        mark(3000, "own");
+        aged(&g.join("save/main"), 1000);
+        settle(&g);
+        let s = Slots::load(&g).slots[0].clone();
+        assert!(s.last_played.abs_diff(now_secs() - 1000) < 5 && s.last_played > s.synced, "{s:?}");
+        assert!(s.play_secs.abs_diff(2000) < 5);
+        // A game that may still run (its swrc says nothing) is left alone.
+        mark(500, "game");
+        settle(&g);
+        assert!(playing(&g));
+        // Until 12 hours have passed.
+        aged(&g.join(PLAYING), 13 * 3600);
+        settle(&g);
+        assert!(!g.join(PLAYING).exists());
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    /// Nothing comes in from the sync folder while the game plays.
+    #[test]
+    fn the_sync_folder_waits_for_the_game() {
+        use crate::games::Slots;
+        let g = session_game("folder");
+        let root = g.with_extension("sync");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut all = Slots::load(&g);
+        all.slots[0].last_played = 100;
+        all.store(&g);
+        std::fs::create_dir_all(&root).unwrap();
+        crate::sync::push(&g, &root, "1").unwrap();
+        // The other computer's: newer.
+        let there = root.join("0100eb500d92e000");
+        std::fs::write(there.join(&all.slots[0].uid).join("main"), b"new").unwrap();
+        for f in std::fs::read_dir(&there).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|x| x == "json")) {
+            let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap();
+            fn newer(v: &mut serde_json::Value) {
+                match v {
+                    serde_json::Value::Object(o) => {
+                        // Listed without sums, as an older Homeport does.
+                        o.remove("manifest");
+                        o.iter_mut().for_each(|(k, v)| if k == "last_played" { *v = 200.into() } else { newer(v) });
+                    }
+                    serde_json::Value::Array(a) => a.iter_mut().for_each(newer),
+                    _ => {}
+                }
+            }
+            newer(&mut v);
+            std::fs::write(f.path(), v.to_string()).unwrap();
+        }
+        start_playing(&g).unwrap();
+        assert!(crate::sync::pull(&g, &root).is_empty());
+        assert_eq!(std::fs::read(g.join("save/main")).unwrap(), b"old");
+        set_playing(&g, false);
+        assert_eq!(crate::sync::pull(&g, &root).len(), 1, "it comes in once the game has closed");
+        assert_eq!(std::fs::read(g.join("save/main")).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&g);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn hmac_known_value() {
         // RFC 4231, test case 2.
@@ -1432,6 +1788,31 @@ mod tests {
         assert_eq!(b.recv().unwrap(), b"to b");
         b.send(b"to a").unwrap();
         assert_eq!(a.recv().unwrap(), b"to a");
+    }
+
+    /// One address can't keep more than its share open on the real port, and
+    /// gets in again once those are closed.
+    #[test]
+    fn answers_a_limited_number_of_strangers() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        std::thread::spawn(move || answer_all(l));
+        // Whether the other side closed it (it says nothing to a stranger
+        // that says nothing).
+        let closed = |s: &mut TcpStream| {
+            s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+            match std::io::Read::read(s, &mut [0u8; 1]) {
+                Ok(n) => n == 0,
+                Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+            }
+        };
+        let mut open: Vec<TcpStream> = (0..20).map(|_| TcpStream::connect(at).unwrap()).collect();
+        assert_eq!(open.iter_mut().map(closed).filter(|c| *c).count(), 4);
+        drop(open);
+        let until = Instant::now() + Duration::from_secs(20);
+        while closed(&mut TcpStream::connect(at).unwrap()) {
+            assert!(Instant::now() < until, "nobody gets in any more");
+        }
     }
 
     #[test]

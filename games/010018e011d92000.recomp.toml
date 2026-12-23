@@ -1,0 +1,8 @@
+# Pokémon Brilliant Diamond / Shining Pearl: recompile settings, used by
+# `swrc recomp` for this title id.
+#
+# A Unity (IL2CPP) game, as Sports Story: its C# methods end with a call to a
+# throw helper that never returns, padded with nops to the next method, which
+# often only the method tables point at.
+end_at_starts = true
+end_at_padded_starts = true

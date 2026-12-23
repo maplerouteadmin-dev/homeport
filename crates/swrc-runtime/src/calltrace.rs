@@ -7,7 +7,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 static FLAG: AtomicPtr<i32> = AtomicPtr::new(std::ptr::null_mut());
-/// The flag of the second module (game_late): set while tracing only.
+/// The flag of the second module (game_late): set while tracing, or while a
+/// paused thread hasn't been seen stopped.
 static LATE_FLAG: AtomicPtr<i32> = AtomicPtr::new(std::ptr::null_mut());
 static ON: AtomicBool = AtomicBool::new(false);
 static LOG: Mutex<Vec<(u64, u64, u64, u64)>> = Mutex::new(Vec::new());
@@ -88,12 +89,14 @@ fn set(on: bool) {
 pub fn refresh_flag() {
     let p = FLAG.load(Ordering::Relaxed);
     if !p.is_null() {
-        let on = ON.load(Ordering::Relaxed) || crate::sched::pending() || crate::diff::active();
+        let on = ON.load(Ordering::Relaxed) || crate::sched::pending() || crate::suspend::pending() || crate::diff::active();
         unsafe { std::ptr::write_volatile(p, on as i32) };
     }
     let late = LATE_FLAG.load(Ordering::Relaxed);
     if !late.is_null() {
-        unsafe { std::ptr::write_volatile(late, ON.load(Ordering::Relaxed) as i32) };
+        // A paused thread may be looping through the late module's code.
+        let on = ON.load(Ordering::Relaxed) || crate::suspend::pending();
+        unsafe { std::ptr::write_volatile(late, on as i32) };
     }
 }
 

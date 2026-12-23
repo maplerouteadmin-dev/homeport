@@ -280,6 +280,14 @@ impl Program {
         job
     }
 
+    /// Whether a pixel program's header says pixel in both places (its
+    /// type, and the shader type the translator goes by: 5). Not so for
+    /// one of Super Mario 3D World's files, translated by Prepare as a
+    /// vertex shader under a pixel key (see `Translated::stage_agrees`).
+    pub fn header_agrees(&self) -> bool {
+        self.stage != Stage::Fragment || self.code.get(0..4).map(|b| (u32::from_le_bytes(b.try_into().unwrap()) >> 10) & 0xF) == Some(5)
+    }
+
     /// Cache key: everything translation depends on.
     pub fn key(&self) -> String {
         self.key_with(&self.control)
@@ -415,6 +423,58 @@ pub struct Translated {
     /// Transform feedback, emulated (a vertex shader with captured outputs):
     /// feedback buffer i is storage binding `tfe_base + i`; -1: none.
     pub tfe_base: i32,
+}
+
+impl Translated {
+    /// The stage of its SPIR-V's entry point (its execution model: 0 vertex
+    /// .. 4 fragment, 5 compute).
+    pub fn execution_model(&self) -> Option<u32> {
+        let w = &self.spirv;
+        let mut i = 5;
+        while i < w.len() {
+            let (op, n) = (w[i] & 0xffff, (w[i] >> 16) as usize);
+            if op == 15 {
+                return w.get(i + 1).copied();
+            }
+            if n == 0 {
+                return None;
+            }
+            i += n;
+        }
+        None
+    }
+
+    /// Whether its SPIR-V is for the stage its key says. Prepare once
+    /// translated a program whose header says "pixel" in one place and
+    /// "vertex" in another (Super Mario 3D World, ps_972a631b1a1dbf116092cc10,
+    /// never drawn with): its vertex SPIR-V built as a fragment library
+    /// crashed the Steam Deck's driver, in Prepare and then at every start.
+    pub fn stage_agrees(&self, key: &str) -> bool {
+        let want = match Stage::from_key(key) {
+            Some(Stage::Vertex) => 0,
+            Some(Stage::TessControl) => 1,
+            Some(Stage::TessEval) => 2,
+            Some(Stage::Geometry) => 3,
+            Some(Stage::Fragment) => 4,
+            Some(Stage::Compute) => 5,
+            None => return false,
+        };
+        self.execution_model() == Some(want)
+    }
+}
+
+/// In a shader cache: shaders the graphics driver crashed on while
+/// `swrc prebuild` built them (one a line), left out of the shader
+/// libraries and the warm-up from then on, in Prepare and in play.
+pub const DRIVER_SKIP: &str = "driver_skip.list";
+
+/// The cache's DRIVER_SKIP list, read once.
+pub fn driver_skips() -> &'static std::collections::HashSet<String> {
+    static SKIPS: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    SKIPS.get_or_init(|| {
+        let dir = std::env::var_os("SWRC_SHADER_CACHE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("shader_cache"));
+        std::fs::read_to_string(dir.join(DRIVER_SKIP)).unwrap_or_default().split_whitespace().map(str::to_string).collect()
+    })
 }
 
 fn parse_res(json: &[u8]) -> Result<Translated, String> {
@@ -586,6 +646,15 @@ pub fn find_tool() -> Option<PathBuf> {
 impl Translator {
     /// `dir` holds the disk cache (SPIR-V and resource maps).
     pub fn new(dir: &Path) -> Translator {
+        // Work folders another process left (tmp-<pid>-<n>: one stopped
+        // mid-translation, as Skip on the one-time graphics step does).
+        let own = format!("tmp-{}-", std::process::id());
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("tmp-") && !name.starts_with(&own) {
+                let _ = std::fs::remove_dir_all(e.path()).or_else(|_| std::fs::remove_file(e.path()));
+            }
+        }
         preload(dir);
         Translator {
             tool: find_tool(),
@@ -628,6 +697,11 @@ impl Translator {
     /// The cache key of `p` translated with `extra` job fields.
     pub fn variant_key(p: &Program, extra: &serde_json::Map<String, serde_json::Value>) -> String {
         Self::variant_of(p.key(), extra)
+    }
+
+    /// The cache key of the program keyed `key` translated with `extra`.
+    pub fn variant_key_of(key: &str, extra: &serde_json::Map<String, serde_json::Value>) -> String {
+        Self::variant_of(key.to_string(), extra)
     }
 
     fn variant_of(key: String, extra: &serde_json::Map<String, serde_json::Value>) -> String {
@@ -676,6 +750,7 @@ impl Translator {
     }
 
     fn translate_new(&mut self, p: &Program, extra: &serde_json::Map<String, serde_json::Value>, key: String) -> Result<Arc<Translated>, String> {
+        wait_for_pack();
         if let Some(t) = PRELOADED.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()) {
             self.cache.insert(key, t.clone());
             return Ok(t);
@@ -736,12 +811,49 @@ impl Translator {
             }
             let t = Arc::new(load(&work.0.join(format!("{key}.spv")), &work.0.join(format!("{key}.res.json")))?);
             work.publish(&self.dir);
+            if !extra.is_empty() {
+                remember_variant(&self.dir, &p.key(), extra);
+            }
             self.cache.insert(key, t.clone());
             return Ok(t);
         }
         let t = Arc::new(load(&spv, &res)?);
         self.cache.insert(key, t.clone());
         Ok(t)
+    }
+}
+
+/// The variants list's file in a shader cache (`variants.list`): one line
+/// per shader variant translated while playing, "<program key>\t<extra job
+/// fields as JSON>". Prepare translates them ahead next time
+/// (`swrc shaders`), with the variants our own play needed (games/variants):
+/// translated in the middle of play each was a hitch of 100-300 ms on a
+/// Steam Deck, and its draws waited or were skipped meanwhile (Kirby and the
+/// Forgotten Land: a stall at each new area and a flicker the first time
+/// something was used).
+pub fn variants_list(dir: &Path) -> PathBuf {
+    dir.join("variants.list")
+}
+
+/// The variants in a variants list (see `variants_list`): (program key,
+/// extra job fields), without repeats.
+pub fn parse_variants(text: &str) -> Vec<(String, serde_json::Map<String, serde_json::Value>)> {
+    let mut seen = std::collections::HashSet::new();
+    text.lines()
+        .filter_map(|l| {
+            let (k, e) = l.split_once('\t')?;
+            let extra: serde_json::Map<String, serde_json::Value> = serde_json::from_str(e).ok()?;
+            (!extra.is_empty() && seen.insert((k.to_string(), e.to_string()))).then(|| (k.to_string(), extra))
+        })
+        .collect()
+}
+
+fn remember_variant(dir: &Path, program: &str, extra: &serde_json::Map<String, serde_json::Value>) {
+    use std::io::Write;
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _held = LOCK.lock().unwrap();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(variants_list(dir)) {
+        let _ = writeln!(f, "{program}\t{}", serde_json::Value::Object(extra.clone()));
     }
 }
 
@@ -775,6 +887,7 @@ fn load(spv: &Path, res: &Path) -> Result<Translated, String> {
 /// A cached translation by key (preloaded, or read from the cache
 /// directory), for pipeline warm-up off the GPU thread.
 pub fn cached(key: &str) -> Option<Arc<Translated>> {
+    wait_for_pack();
     if let Some(t) = PRELOADED.lock().unwrap().as_ref().and_then(|m| m.get(key).cloned()) {
         return Some(t);
     }
@@ -789,17 +902,141 @@ pub fn cached(key: &str) -> Option<Arc<Translated>> {
 /// Translations read from the cache directory ahead of use, by key.
 static PRELOADED: std::sync::Mutex<Option<HashMap<String, Arc<Translated>>>> = std::sync::Mutex::new(None);
 
+/// The file holding a shader cache's translations together
+/// (`translations.pack`, written by Prepare's shader step: `write_pack`).
+/// Thousands of small files read one by one from a Steam Deck's SD card
+/// at the start were seconds of stalls at Kirby and the Forgotten Land's
+/// title (7,300 files, 93 MB); one LZ4 file reads in a fraction of that.
+/// The single files stay beside it (what's translated later is only there).
+pub const PACK: &str = "translations.pack";
+const PACK_MAGIC: &[u8; 8] = b"SWRCTP1\n";
+
+/// Writes every translation in `dir` (a .res.json and its .spv) into its
+/// pack. Returns how many.
+pub fn write_pack(dir: &Path) -> std::io::Result<usize> {
+    let mut keys: Vec<String> = std::fs::read_dir(dir)?
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".res.json").map(str::to_string))
+        .collect();
+    keys.sort();
+    let tmp = dir.join(format!("{PACK}.{}.tmp", std::process::id()));
+    let mut n = 0;
+    {
+        let f = std::fs::File::create(&tmp)?;
+        let mut w = std::io::BufWriter::new(f);
+        w.write_all(PACK_MAGIC)?;
+        let mut z = lz4_flex::frame::FrameEncoder::new(w);
+        for key in &keys {
+            let (Ok(res), Ok(spv)) = (std::fs::read(dir.join(format!("{key}.res.json"))), std::fs::read(dir.join(format!("{key}.spv")))) else {
+                continue;
+            };
+            if key.len() > u16::MAX as usize {
+                continue;
+            }
+            z.write_all(&(key.len() as u16).to_le_bytes())?;
+            z.write_all(key.as_bytes())?;
+            z.write_all(&(res.len() as u32).to_le_bytes())?;
+            z.write_all(&res)?;
+            z.write_all(&(spv.len() as u32).to_le_bytes())?;
+            z.write_all(&spv)?;
+            n += 1;
+        }
+        let mut w = z.finish().map_err(std::io::Error::other)?;
+        w.flush()?;
+        w.get_ref().sync_all()?;
+    }
+    std::fs::rename(&tmp, dir.join(PACK))?;
+    Ok(n)
+}
+
+/// The translations in `dir`'s pack (none when there is none, or from where
+/// it's damaged on).
+fn read_pack(dir: &Path) -> Vec<(String, Translated)> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    let Ok(bytes) = std::fs::read(dir.join(PACK)) else { return out };
+    if bytes.get(..8) != Some(&PACK_MAGIC[..]) {
+        return out;
+    }
+    let mut all = Vec::new();
+    // A pack cut short still gives what came before the cut.
+    let _ = lz4_flex::frame::FrameDecoder::new(&bytes[8..]).read_to_end(&mut all);
+    let mut at = 0;
+    let mut take = |n: usize| -> Option<&[u8]> {
+        let b = all.get(at..at + n)?;
+        at += n;
+        Some(b)
+    };
+    loop {
+        let Some(k) = take(2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize) else { break };
+        let Some(key) = take(k).map(|b| String::from_utf8_lossy(b).into_owned()) else { break };
+        let Some(r) = take(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else { break };
+        let Some(res) = take(r).map(<[u8]>::to_vec) else { break };
+        let Some(v) = take(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else { break };
+        let Some(spv) = take(v) else { break };
+        if let Ok(mut t) = parse_res(&res) {
+            t.spirv = spv.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+            out.push((key, t));
+        }
+    }
+    out
+}
+
+/// Whether the pack's translations are in PRELOADED (or there was none to
+/// read): a draw needing one waits for it rather than reading files of its
+/// own from the disk meanwhile, which a busy SD card made slow.
+static PACK_READ: (std::sync::Mutex<bool>, std::sync::Condvar) = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+fn pack_read() {
+    let (m, c) = &PACK_READ;
+    *m.lock().unwrap() = true;
+    c.notify_all();
+}
+
+/// Whether a preload (and so a read of the pack) has started.
+static PRELOADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Waits (up to 10 s) until the pack has been read (see PACK_READ), when
+/// it's being read.
+fn wait_for_pack() {
+    if !PRELOADING.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let (m, c) = &PACK_READ;
+    let g = m.lock().unwrap();
+    let _ = c.wait_timeout_while(g, std::time::Duration::from_secs(10), |read| !*read);
+}
+
 /// Reads every cached translation in `dir` on a background thread: loading
 /// them on first use (a fraction of a millisecond each, a hundred or more at
 /// an area change or battle start) was part of those hitches.
 fn preload(dir: &Path) {
     let dir = dir.to_path_buf();
-    let _ = std::thread::Builder::new().name("swrc-shader-preload".into()).spawn(move || {
+    PRELOADING.store(true, std::sync::atomic::Ordering::Release);
+    let started = std::thread::Builder::new().name("swrc-shader-preload".into()).spawn(move || {
+        // The pack first (one file), then the single files it doesn't hold.
+        let t0 = std::time::Instant::now();
+        let packed = read_pack(&dir);
+        let from_pack = packed.len();
+        {
+            let mut m = PRELOADED.lock().unwrap();
+            let m = m.get_or_insert_with(HashMap::new);
+            for (key, t) in packed {
+                m.entry(key).or_insert_with(|| Arc::new(t));
+            }
+        }
+        pack_read();
+        if crate::env_flag!("SWRC_SLOWFRAMES") && from_pack > 0 {
+            eprintln!("[shaders] {from_pack} translations read from {PACK} in {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else { return };
         let mut n = 0;
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let Some(key) = name.strip_suffix(".res.json") else { continue };
+            if from_pack > 0 && PRELOADED.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(key)) {
+                continue;
+            }
             let spv = dir.join(format!("{key}.spv"));
             if let Ok(t) = load(&spv, &e.path()) {
                 PRELOADED
@@ -812,9 +1049,12 @@ fn preload(dir: &Path) {
             }
         }
         if crate::env_flag!("SWRC_SLOWFRAMES") {
-            eprintln!("[shaders] {n} cached translations preloaded");
+            eprintln!("[shaders] {n} cached translations preloaded ({:.0} ms in all)", t0.elapsed().as_secs_f64() * 1000.0);
         }
     });
+    if started.is_err() {
+        pack_read();
+    }
 }
 
 #[cfg(test)]
@@ -828,6 +1068,31 @@ mod tests {
         let mut code = vec![0u8; length as usize];
         code[0x30..0x34].copy_from_slice(&sph0.to_le_bytes());
         (control, code)
+    }
+
+    #[test]
+    fn a_pack_gives_back_its_translations() {
+        let dir = std::env::temp_dir().join(format!("swrc-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("vs_a.res.json"), br#"{"cbufs":[{"binding":3,"slot":1}],"tfe_base":-1}"#).unwrap();
+        std::fs::write(dir.join("vs_a.spv"), [1u8, 0, 0, 0, 2, 0, 0, 0]).unwrap();
+        std::fs::write(dir.join("ps_b.res.json"), b"{}").unwrap();
+        std::fs::write(dir.join("ps_b.spv"), [7u8, 0, 0, 0]).unwrap();
+        // A translation missing its SPIR-V is left out.
+        std::fs::write(dir.join("cs_c.res.json"), b"{}").unwrap();
+        assert_eq!(write_pack(&dir).unwrap(), 2);
+        let mut got = read_pack(&dir);
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].0.as_str(), got[0].1.spirv.as_slice()), ("ps_b", &[7u32][..]));
+        assert_eq!((got[1].0.as_str(), got[1].1.spirv.as_slice()), ("vs_a", &[1u32, 2][..]));
+        assert_eq!(got[1].1.cbufs[0].binding, 3);
+        // Cut short: what came before the cut.
+        let b = std::fs::read(dir.join(PACK)).unwrap();
+        std::fs::write(dir.join(PACK), &b[..b.len() - 6]).unwrap();
+        assert!(read_pack(&dir).len() <= 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

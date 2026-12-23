@@ -9,8 +9,10 @@ pub fn log_to_file(path: &Path) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    let file = std::fs::File::create(path)?;
-    redirect(file)
+    std::fs::File::create(path)?;
+    // At the end of the file, wherever that is: Homeport cuts the middle out
+    // of one that grows long.
+    redirect(std::fs::OpenOptions::new().append(true).open(path)?)
 }
 
 #[cfg(unix)]

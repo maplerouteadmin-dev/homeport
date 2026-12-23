@@ -59,7 +59,16 @@ Played a game further than this page says? Tell us in #test-reports on
 | Mario Kart 8 Deluxe | 4.0.1 (update needed) | 🟡 60 fps | One race tested, 40–60 |
 | Kingdom Hearts HD 1.5+2.5 ReMIX (Nintendo Switch 2 edition) | 1.0.0 (no update) | 🟡 60 fps in fields | 🟡 Kingdom Hearts Final Mix tested, 44–53 fps |
 | Bayonetta | 1.1 (update needed) | 🟡 55–60 fps, through the Prologue | 🟡 33–45 fps in the Prologue |
+| Bayonetta 2 | 1.2 (update needed) | 🟡 60 fps | 🟡 32–39 fps in the Prologue (before the 0.4.1 switch-table fix) |
 | Pokémon Legends: Z-A | 2.0.2 (update needed) | 🟡 30 fps | 30 fps in Lumiose City |
+| Sports Story | 1.0.5 (update needed) | 🟡 Mostly 55–60 | 🟡 Mostly 30–35 in the town and on the beach |
+| Final Fantasy XV Pocket Edition HD | 1.1.0 (update needed) | 🟡 60 fps | 🟡 About 32 in Hammerhead |
+| Pokémon Shining Pearl | 1.3.0 (update needed; 1.1.1 also works) | 🟡 30 fps | 🟡 Mostly 26–30 in Twinleaf Town |
+| Groove Coaster Future Performers | 1.0.15 (update needed) | 🟡 60 fps | Starts, about 38 fps at the title; play not confirmed yet |
+| Mario & Luigi: Brothership | 1.0.0 (no update) | 🟡 30 fps | Not tested yet |
+| Super Mario Bros. Wonder | 1.2.1 (update needed) | 🟡 60 fps (short dips to about 50) | Not tested yet |
+| Super Mario RPG | 1.0.1 (update needed) | 🟡 55–60 fps | Not tested yet |
+| Mario Strikers: Battle League | 1.3.2 (update needed) | 🟡 60 fps in matches | Lessons 60, matches mostly 55–60 (before the 0.4.1 switch-table fix) |
 
 Below, each game in more detail.
 
@@ -380,7 +389,10 @@ Below, each game in more detail.
   about 75 GB of disk. When it offers to play without converting Cloud
   Version saves, answer **Yes**. A game writes its save when you leave it
   (or about every ten minutes), not the moment the save menu says so;
-  closing Homeport's window is fine.
+  closing Homeport's window is fine. **Start with…** (in the game's menu,
+  or Advanced on its page) makes Play start Kingdom Hearts Final Mix,
+  Re:Chain of Memories, II Final Mix or Birth by Sleep directly instead of
+  the collection's menu; the menu stays the default.
 - **Not tested yet:** saving in Re:Chain of Memories and Birth by Sleep;
   the rest of each game.
 
@@ -401,7 +413,40 @@ Below, each game in more detail.
   angel carries Enzo off, double-jump through the gap in the fence and
   jump off the cliff. The first time a scene is seen it may pause briefly
   while its shaders are made (they can't be prepared ahead).
-- **Not tested yet:** Chapter I onward.
+- **Fixed in 0.4.1:** the game stopped at the first attack with another
+  weapon (part of its code wasn't converted). Prepare it again to get
+  the fix. Tested with 10 weapon pairs, set in memory: all get past the
+  old stop; two (hand weapon 2 or 3 with foot weapon 8) stopped later on
+  another fault.
+- **Not tested yet:** Chapter I onward; not every weapon combination.
+
+## Bayonetta 2
+
+- **Title ID:** `01007960049A0000`
+- **Version:** the 1.2 update (needed).
+- **PC:** 🟡 In progress. 60 fps in menus and fights; cutscenes at 30, as
+  on the Switch. Tested: the opening movies, the title and menus, a new
+  game through the Prologue's narration, the Christmas cutscene and the
+  combat lessons, the fight on the fighter jets (Umbran Climax, Witch
+  Time), jumping from jet to jet onto the train, and the fight with the
+  angel Belief on the bridge. Continuing from an autosave, the Continue?
+  screen after a death, quitting to the title, the pause menu. Music,
+  effects and voices play.
+- **Steam Deck:** plays at 32–39 fps in the Prologue's jet fight, with
+  sound; saving and continuing work. The title screen and menus run at
+  about 38 fps there (60 on a PC); their music and the sound in play are
+  clean, the attract movie's sound has a few short dropouts (about 8 in
+  its 96 seconds) where the movie runs below 30 fps. Preparing it on the Deck itself takes about four hours.
+- **Good to know:** the long narration at the start of a new game can't
+  be skipped. When jumping between the jets, press B as Bayonetta lands
+  (the ring around the button lights up); pressed at other times it does
+  nothing. Like Bayonetta, the first time a scene is seen it may pause
+  briefly while its shaders are made. The game splits its work over
+  several threads that hand work to each other many times a frame: if
+  every core of the PC is busy with something else (a big compile), it
+  slows down a lot until that finishes.
+- **Not tested yet:** the end of the Prologue, Chapter I onward, Tag
+  Climax.
 
 ## Pokémon Legends: Z-A
 
@@ -418,6 +463,101 @@ Below, each game in more detail.
 - **Not tested yet:** Rogue Mega battles, the story after Wild Zone 1,
   the Mega Dimension DLC's content, long play while moving around the
   city, online features.
+
+## Sports Story
+
+- **Title ID:** `010025B0100D0000`
+- **Version:** the 1.0.5 update (needed).
+- **PC:** 🟡 In progress. Mostly 55–60 fps. Tested: the title, the
+  opening, the intro through to walking on the beach and into the town,
+  saving and loading that save after a restart.
+- **Steam Deck:** plays. Mostly 30–35 fps (median 34) walking in the
+  town and on the beach from a save, with music; no crash in a 6-minute
+  run. The PC holds 55–60.
+- **Not tested yet:** the sports themselves, the rest of the game.
+
+## Final Fantasy XV Pocket Edition HD
+
+- **Title ID:** `010068F00AA78000`
+- **Version:** the 1.1.0 update (needed).
+- **PC:** 🟡 In progress. 60 fps when the PC isn't busy. Tested: the
+  title, a new game's opening, pushing the car and walking around
+  Hammerhead, docked and handheld controls, continuing from a save made
+  there.
+- **Steam Deck:** plays, about 32 fps (30–35) walking around
+  Hammerhead from a save, with sound; no crash in a 6-minute run.
+- **Not tested yet:** the story after Hammerhead, fights.
+
+## Pokémon Shining Pearl
+
+- **Title ID:** `010018E011D92000`
+- **Version:** the 1.3.0 update (needed); the 1.1.1 update also works.
+- **PC:** 🟡 In progress. 30 fps, with short dips when a map loads.
+  With 1.3.0: a 1.1.1 save continued in the bedroom and in Twinleaf Town
+  at 30 fps, the window and walls clean.
+  Tested: the language pick, the title, the intro, the bedroom and Twinleaf
+  Town, Barry's house, Route 201 and Lake Verity, choosing a starter and
+  the first battle, autosaves and continuing from them. Music plays.
+- **Steam Deck:** plays (1.3.0): mostly 26–30 fps (median 28.6)
+  walking in Twinleaf Town from a save, with music; no crash in a 6-minute
+  run. The player and other models need guest memory imported on the
+  Deck (on by itself for this game).
+  A first start from an SD card takes about 16–22 seconds when the game
+  was prepared with 0.4.1 (its shader translations are read as one file).
+- **Known issue:** colours look paler than on the console (being worked
+  on).
+- **Not tested yet:** the rest of the game. Brilliant Diamond shares its
+  code but isn't in the supported list yet.
+
+## Groove Coaster Future Performers
+
+- **Title ID:** `01003F80212D8000`
+- **Version:** the 1.0.15 update (needed).
+- **PC:** 🟡 In progress. 60 fps, with short dips in songs; sound in time.
+  Tested: the title, the menus, Performance mode, song select, a whole song
+  on Easy with its results, the score kept afterwards.
+- **Steam Deck:** starts: the logos, the title and the attract movies
+  at about 38 fps with sound, no crash in 4 minutes. In the test runs,
+  scripted button presses (handheld and docked) didn't get it past "Press
+  any button", so songs on the Deck are untested; it may need a check by
+  hand.
+- **Good to know:** at the title, hold a button down a moment (a quick tap
+  can be missed).
+- **Known issue:** one dialog's text runs over itself.
+- **Not tested yet:** Story mode, Hard and harder, long sessions.
+
+## Super Mario RPG
+
+- **Title ID:** `0100BC0018138000`
+- **Version:** the 1.0.1 update (needed).
+- **PC:** 🟡 In progress. 55–60 fps in fields and battles; story scenes
+  35–45 fps. Music and sound play. Tested: the title, the opening movie, a
+  new game through Bowser's Keep (its battles, the lava bridge, the Bowser
+  fight on the chandeliers), Smithy's arrival, Mario's house and Mario's
+  Pad, autosaves and continuing from them after a restart.
+- **Steam Deck:** untested.
+- **Not tested yet:** Mushroom Way onwards, party members, save blocks,
+  the rest of the game.
+
+---
+
+## Mario & Luigi: Brothership
+
+- **Title ID:** `01006D0017F7A000`
+- **Version:** 1.0.0, the game without an update (the only version
+  tested).
+- **PC:** 🟡 In progress. 30 fps, as on the Switch, with music and sound
+  effects; short dips when a battle starts. Tested: the autosave notice,
+  the opening movie, a new game on the first island (walking, jumping,
+  climbing the ledges), the first battle (jump attacks, counters, the
+  command blocks) to the win, the autosave, and Resume from the title's
+  Load screen back onto the island.
+- **Steam Deck:** untested.
+- **Good to know:** every start shows the loading picture (a little
+  ship) for about two minutes before the autosave notice. The opening
+  movie can't be skipped. A new game starts right after the movie; with
+  a save, the title offers Resume.
+- **Not tested yet:** Shipshape Island and Luigi, the rest of the story.
 
 ---
 

@@ -161,7 +161,7 @@ pub fn build_with_flags(
             if clang {
                 let mut flags = vec!["/nologo", "/std:c11", "/W0", o, "/c"];
                 flags.extend(extra.iter().map(String::as_str));
-                run_parallel(&tool, dir, &stale, &flags, progress)?;
+                run_parallel(&tool, dir, &stale, &flags, None, progress)?;
             } else {
                 let mut c = quiet(tool.to_command());
                 c.current_dir(dir)
@@ -235,7 +235,7 @@ pub fn build_with_flags(
                 flags.push("-fPIC");
             }
             flags.extend(extra.iter().map(String::as_str));
-            run_parallel(&tool, dir, &stale, &flags, progress)?;
+            run_parallel(&tool, dir, &stale, &flags, crate::remote::Helper::from_env(), progress)?;
             std::fs::write(&stamp, &stamp_text)?;
         }
         progress("compile", 1, 1);
@@ -685,7 +685,16 @@ fn preferred_clang() -> Option<PathBuf> {
 
 /// Compiles `sources` one process per file, as many at once as the machine
 /// has threads, biggest first; progress is the bytes of C compiled.
-fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str], progress: crate::Progress) -> Result<()> {
+/// `helper`: a linked PC that compiles most of them (Homeport's "Prepare on
+/// my PC"); the files it refuses are compiled here.
+fn run_parallel(
+    tool: &cc::Tool,
+    dir: &Path,
+    sources: &[String],
+    flags: &[&str],
+    helper: Option<crate::remote::Helper>,
+    progress: crate::Progress,
+) -> Result<()> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     let mut jobs: Vec<(String, u64)> = sources
@@ -709,11 +718,15 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| default_jobs(std::thread::available_parallelism().map_or(4, |n| n.get()), mem_gate().total));
     let gate = mem_gate();
+    // The compilers that may run here at once: when the PC refuses the files
+    // or goes away, each of its connections goes on as a compiler here, and
+    // there can be more of them than this machine has threads.
+    let here = (Mutex::new(threads.max(1)), std::sync::Condvar::new());
     // A linked PC that compiles for this machine (Homeport's "Prepare on my
     // PC"): one connection per file it compiles at once. Only for gcc-style
     // compilers (a Linux build); a helper that doesn't answer is skipped.
     let mut remotes: Vec<crate::remote::Conn> = Vec::new();
-    if let Some(h) = crate::remote::Helper::from_env().filter(|_| !flags.contains(&"/c") && tool.is_like_clang()) {
+    if let Some(h) = helper.filter(|_| tool.is_like_clang()) {
         match h.connect() {
             Ok((c, slots)) => {
                 remotes.push(c);
@@ -747,8 +760,8 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
     std::thread::scope(|sc| {
         let workers: Vec<Option<crate::remote::Conn>> = remotes.into_iter().map(Some).chain((0..threads.max(1)).map(|_| None)).collect();
         for mut remote in workers {
-            let (queue, done, files_done, errors, retry_alone, light, tool_args, lighter_files) =
-                (&queue, &done, &files_done, &errors, &retry_alone, &light, &tool_args, &lighter_files);
+            let (queue, done, files_done, errors, retry_alone, light, tool_args, lighter_files, here) =
+                (&queue, &done, &files_done, &errors, &retry_alone, &light, &tool_args, &lighter_files, &here);
             sc.spawn(move || {
                 loop {
                     let job = {
@@ -762,17 +775,26 @@ fn run_parallel(tool: &cc::Tool, dir: &Path, sources: &[String], flags: &[&str],
                         if let Some(c) = remote.as_mut() {
                             match remote_compile(c, tool, dir, src, flags, tool_args, limit, &mut preprocessed) {
                                 Ok(r) => return Ok(r),
+                                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                                    eprintln!("{src}: the PC can't compile this file ({e}; its Homeport may be older): compiling here instead");
+                                    remote = None;
+                                }
                                 Err(e) => {
                                     eprintln!("{src}: the PC stopped answering ({e}): compiling here instead");
                                     remote = None;
                                 }
                             }
                         }
+                        *here.1.wait_while(here.0.lock().unwrap(), |free| *free == 0).unwrap() -= 1;
                         // Not before there is memory for it (see MemGate).
-                        let _room = gate.acquire(src, gate.estimate(*size));
+                        let room = gate.acquire(src, gate.estimate(*size));
                         let mut c = quiet(tool.to_command());
                         c.current_dir(dir).args(flags).arg(src);
-                        run_limited(c, limit)
+                        let result = run_limited(c, limit);
+                        drop(room);
+                        *here.0.lock().unwrap() += 1;
+                        here.1.notify_one();
+                        result
                     };
                     // A file still compiling after the limit is built again
                     // with lighter optimisation: a few of Animal Crossing's
@@ -1693,6 +1715,37 @@ impl MemGate {
 #[cfg(test)]
 mod slow_tests {
     use super::*;
+
+    /// A game's second module with a linked PC: compiled there, or here when
+    /// the PC (0.4.0) refuses its flag; an error in the code stops both.
+    #[test]
+    fn files_the_linked_pc_refuses_are_compiled_here() {
+        let Some(clang) = crate::remote::helper_clang() else {
+            eprintln!("no clang here: skipped");
+            return;
+        };
+        let target = "x86_64-unknown-linux-gnu";
+        let tool = cc::Build::new().compiler(&clang).target(target).host(target).opt_level(1).cargo_metadata(false).get_compiler();
+        let dir = std::env::temp_dir().join(format!("swrc-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sources: Vec<String> = (0..6).map(|i| format!("late{i}.c")).collect();
+        let flags = ["-std=c11", "-w", "-O1", "-c", "-fPIC", "-fno-asynchronous-unwind-tables"];
+        for old in [false, true] {
+            for (i, s) in sources.iter().enumerate() {
+                std::fs::write(dir.join(s), format!("int f{i}(int a) {{ return a + {i}; }}\n")).unwrap();
+                let _ = std::fs::remove_file(dir.join(s).with_extension("o"));
+            }
+            let build = || run_parallel(&tool, &dir, &sources, &flags, Some(crate::remote::tests::test_helper(old)), &mut |_, _, _| {});
+            build().unwrap();
+            for s in &sources {
+                assert_eq!(&std::fs::read(dir.join(s).with_extension("o")).unwrap()[..4], b"\x7fELF", "{s}, old PC: {old}");
+            }
+            std::fs::write(dir.join("late3.c"), "int f3(int a) { return b; }\n").unwrap();
+            let e = build().unwrap_err().to_string();
+            assert!(e.contains("undeclared identifier 'b'"), "old PC: {old}: {e}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn slow_files_go_by_compiler_time() {

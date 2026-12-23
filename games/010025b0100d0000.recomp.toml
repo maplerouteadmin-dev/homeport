@@ -1,0 +1,27 @@
+# Sports Story: recompile settings, used by `swrc recomp` for this title id.
+#
+# A Unity (IL2CPP) game. Its C# methods end with a call to a throw helper
+# that never returns, padded with nops to the next method, which mostly
+# only the method tables point at: each method ran on into the next ones
+# (15.6 GB of C, files of 1.5 GB).
+end_at_starts = true
+end_at_padded_starts = true
+
+# A sine/cosine quadrant switch (adr base; ldrb w16, [x0, quadrant]; br) whose
+# byte table pointer (0xbd9c9ac: 0, 31, 14, 47) is reloaded from the stack,
+# where the analysis can't follow it.
+[[jump_tables]]
+branch = 0x922fb28
+targets = [0x922fbec, 0x922fc68, 0x922fc24, 0x922fca8]
+
+[[jump_tables]]
+branch = 0x922fb6c
+targets = [0x922fbec, 0x922fc68, 0x922fc24, 0x922fca8]
+
+[[jump_tables]]
+branch = 0x922fba8
+targets = [0x922fbec, 0x922fc68, 0x922fc24, 0x922fca8]
+
+[[jump_tables]]
+branch = 0x922fbe8
+targets = [0x922fbec, 0x922fc68, 0x922fc24, 0x922fca8]

@@ -23,6 +23,7 @@ pub const CANCELLED: u32 = kernel(118);
 pub const OUT_OF_RANGE: u32 = kernel(119);
 pub const INVALID_ENUM_VALUE: u32 = kernel(120);
 pub const NOT_FOUND: u32 = kernel(121);
+pub const BUSY: u32 = kernel(122);
 pub const SESSION_CLOSED: u32 = kernel(123);
 pub const INVALID_STATE: u32 = kernel(125);
 pub const LIMIT_REACHED: u32 = kernel(132);

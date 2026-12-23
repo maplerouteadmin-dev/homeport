@@ -1,0 +1,37 @@
+# Groove Coaster Future Performers: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 22 December 2026:
+# a Unity (IL2CPP) game with CRI ADX2 sound. On the PC with its 1.0.15 update:
+# title, menus and a whole song (Easy) to the results at 60 fps (brief dips to
+# ~50) with clean sound. Its menus resolve the picture with nvnCommandBufferDownsample. The recompile settings in
+# 01003f80212d8000.recomp.toml are addresses of 1.0.15's code. Steam Deck untested.
+
+title_id = "01003F80212D8000"
+name = "Groove Coaster Future Performers"
+versions = ["1.0.15"]
+tested_version = "1.0.15"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "Boot to the title screen"
+status = "pass"
+
+[[checkpoint]]
+name = "The menus and song choice"
+status = "pass"
+
+[[checkpoint]]
+name = "A whole song at full speed, with sound"
+status = "pass"
+
+[[checkpoint]]
+name = "Story mode"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"
+
+[[checkpoint]]
+name = "Soak: two hours unattended"
+status = "open"

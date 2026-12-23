@@ -9,6 +9,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::sgdb::{self, Art, Kind};
+
 /// A binary KeyValues value.
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
@@ -213,6 +215,17 @@ fn steam_dirs() -> Vec<PathBuf> {
 
 /// Each Steam account's config folder (userdata/<account>/config).
 pub fn account_dirs() -> Vec<PathBuf> {
+    // HOMEPORT_STEAM_USERDATA=<a userdata folder>: that one only (tests,
+    // on a copy; the real ones are left alone).
+    if let Some(u) = std::env::var_os("HOMEPORT_STEAM_USERDATA") {
+        return std::fs::read_dir(u)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path().join("config"))
+            .filter(|c| c.is_dir())
+            .collect();
+    }
     let mut out = Vec::new();
     for steam in steam_dirs() {
         for e in std::fs::read_dir(steam.join("userdata")).into_iter().flatten().flatten() {
@@ -273,18 +286,20 @@ fn artwork(icon: &image::RgbImage, w: u32, h: u32, icon_size: u32) -> image::Rgb
     out
 }
 
-/// Writes the capsule (600x900), wide capsule (920x430) and hero
-/// (1920x620) for `app_id` into `grid`.
-fn write_artwork(jpeg: &[u8], app_id: u32, grid: &Path) -> Result<(), String> {
+/// The capsule (600x900), wide capsule (920x430), hero (1920x620) and
+/// logo made from the game's JPEG icon, as PNGs.
+fn made_art(jpeg: &[u8]) -> Result<Vec<Art>, String> {
     let icon = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
         .map_err(|e| format!("the game's icon: {e}"))?
         .to_rgb8();
-    std::fs::create_dir_all(grid).map_err(|e| e.to_string())?;
-    for (suffix, w, h, s) in [("p", 600, 900, 520), ("", 920, 430, 380), ("_hero", 1920, 620, 0)] {
-        let path = grid.join(format!("{app_id}{suffix}.png"));
-        artwork(&icon, w, h, s)
-            .save(&path)
-            .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    let png = |img: image::DynamicImage| -> Result<Vec<u8>, String> {
+        let mut b = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut b), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        Ok(b)
+    };
+    let mut out = Vec::new();
+    for (kind, w, h, s) in [(Kind::Grid, 600, 900, 520), (Kind::Wide, 920, 430, 380), (Kind::Hero, 1920, 620, 0)] {
+        out.push(Art { kind, bytes: png(artwork(&icon, w, h, s).into())?, ext: "png" });
     }
     // The logo (the box over the hero, and in a Steam Deck's game menu):
     // the icon with rounded corners on transparency.
@@ -302,38 +317,198 @@ fn write_artwork(jpeg: &[u8], app_id: u32, grid: &Path) -> Result<(), String> {
         };
         image::Rgba([p[0], p[1], p[2], (a * 255.0) as u8])
     });
-    let path = grid.join(format!("{app_id}_logo.png"));
-    logo.save(&path).map_err(|e| format!("could not write {}: {e}", path.display()))?;
-    Ok(())
+    out.push(Art { kind: Kind::Logo, bytes: png(logo.into())?, ext: "png" });
+    Ok(out)
 }
 
-/// Adds `sc` for every Steam account here (with library artwork made from
-/// `icon`, the game's JPEG icon, when given); says what happened.
-pub fn add(sc: &Shortcut, icon: Option<&[u8]>) -> Result<String, String> {
-    let accounts = account_dirs();
+/// Which art files in grid/ Homeport wrote (file name: SHA-256): those it
+/// may replace. Any other picture there is the player's own, and stays.
+const OURS: &str = "homeport_art.json";
+
+fn sha(b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// What placing art did.
+#[derive(Debug, Default, PartialEq)]
+pub struct Placed {
+    pub written: usize,
+    /// Kinds left alone: the player set their own.
+    pub kept: usize,
+    /// The shortcut's icon file, when there is one in grid/.
+    pub icon: Option<PathBuf>,
+}
+
+/// Writes `art` for `app_id` into `grid` (the first of each kind wins),
+/// never over a picture the player put there.
+pub fn place_art(grid: &Path, app_id: u32, art: &[Art]) -> Result<Placed, String> {
+    std::fs::create_dir_all(grid).map_err(|e| format!("could not make {}: {e}", grid.display()))?;
+    let record = grid.join(OURS);
+    let mut ours: serde_json::Map<String, serde_json::Value> = std::fs::read(&record)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let mut placed = Placed::default();
+    let mut done = Vec::new();
+    for a in art {
+        if done.contains(&a.kind) {
+            continue;
+        }
+        done.push(a.kind);
+        let mut theirs = false;
+        for ext in ["png", "jpg", "jpeg", "webp"] {
+            let name = sgdb::file_name(app_id, a.kind, ext);
+            let p = grid.join(&name);
+            let Ok(old) = std::fs::read(&p) else { continue };
+            // Homeport's: as recorded, or the very picture it would make
+            // now (art from before the record, made from the icon).
+            let made = art.iter().any(|x| x.kind == a.kind && x.bytes == old);
+            if made || ours.get(&name).and_then(|h| h.as_str()) == Some(sha(&old).as_str()) {
+                let _ = std::fs::remove_file(&p);
+                ours.remove(&name);
+            } else {
+                theirs = true;
+                if a.kind == Kind::Icon {
+                    placed.icon = Some(p);
+                }
+            }
+        }
+        if theirs {
+            placed.kept += 1;
+            continue;
+        }
+        let name = sgdb::file_name(app_id, a.kind, a.ext);
+        let p = grid.join(&name);
+        std::fs::write(&p, &a.bytes).map_err(|e| format!("could not write {}: {e}", p.display()))?;
+        ours.insert(name, sha(&a.bytes).into());
+        placed.written += 1;
+        if a.kind == Kind::Icon {
+            placed.icon = Some(p);
+        }
+    }
+    std::fs::write(&record, serde_json::to_vec_pretty(&ours).unwrap_or_default()).map_err(|e| e.to_string())?;
+    Ok(placed)
+}
+
+/// Adds `sc` for every Steam account here, with library art: from
+/// SteamGridDB when `key` (the player's API key) is given and it answers,
+/// else made from `icon` (the game's JPEG icon). Says what happened.
+pub fn add(sc: &Shortcut, icon: Option<&[u8]>, key: Option<&str>) -> Result<String, String> {
+    add_with(sc, icon, key, &sgdb::Curl, &sgdb::api(), &account_dirs())
+}
+
+pub fn add_with(sc: &Shortcut, icon: Option<&[u8]>, key: Option<&str>, fetch: &dyn sgdb::Fetch, api: &str, accounts: &[PathBuf]) -> Result<String, String> {
     if accounts.is_empty() {
         return Err("Steam wasn't found (no userdata folder). Install Steam and sign in once, then try again.".into());
     }
-    for dir in &accounts {
+    let mut note = String::new();
+    let mut art = match key.map(str::trim).filter(|k| !k.is_empty()) {
+        None => Vec::new(),
+        Some(k) => match sgdb::fetch_art(fetch, api, k, &sc.name) {
+            Ok((found, art)) if !art.is_empty() => {
+                note = format!(" Its pictures are from SteamGridDB (\"{found}\").");
+                art
+            }
+            Ok(_) => {
+                note = " SteamGridDB had no pictures for it: they're made from the game's icon.".into();
+                Vec::new()
+            }
+            Err(e) => {
+                note = format!(" No pictures from SteamGridDB ({e}): they're made from the game's icon.");
+                Vec::new()
+            }
+        },
+    };
+    // What SteamGridDB didn't have, from the icon.
+    if let Some(jpeg) = icon {
+        art.extend(made_art(jpeg)?);
+    }
+    let mut kept = 0;
+    for dir in accounts {
         let path = dir.join("shortcuts.vdf");
-        let old = std::fs::read(&path).ok();
-        let new = with_shortcut(old.as_deref(), sc)?;
+        let old = read_shortcuts(&path)?;
+        let exe = quote(&sc.exe.display().to_string());
+        let placed = place_art(&dir.join("grid"), app_id(&exe, &sc.name), &art)?;
+        kept = kept.max(placed.kept);
+        let mut sc = sc.clone();
+        if let Some(i) = placed.icon {
+            sc.icon = Some(i);
+        }
+        let new = with_shortcut(old.as_deref(), &sc)?;
         if let Some(old) = &old {
-            std::fs::write(dir.join("shortcuts.vdf.bak"), old).map_err(|e| format!("could not back up {}: {e}", path.display()))?;
+            back_up(dir, old)?;
         }
         // Whole or not at all: it holds the player's other shortcuts too.
         swrc_profiles::write_atomic(&path, &new).map_err(|e| format!("could not write {}: {e}", path.display()))?;
-        if let Some(jpeg) = icon {
-            let exe = quote(&sc.exe.display().to_string());
-            write_artwork(jpeg, app_id(&exe, &sc.name), &dir.join("grid"))?;
-        }
+    }
+    if kept > 0 {
+        note.push_str(&format!(" {kept} picture{} you set yourself stayed.", if kept == 1 { "" } else { "s" }));
     }
     let restart = if cfg!(windows) {
         "Restart Steam to see it in your library."
     } else {
         "Restart Steam to see it in your library (in Game Mode: Steam button > Power > Restart Steam). It's under Non-Steam."
     };
-    Ok(format!("Added \"{}\" to Steam. {restart}", sc.name))
+    Ok(format!("Added \"{}\" to Steam. {restart}{note}", sc.name))
+}
+
+/// shortcuts.vdf; None only when there is none. One that is there but can't
+/// be read just now (Steam or a virus scanner has it open) is an error: taken
+/// for none, a new file would replace the player's other shortcuts.
+fn read_shortcuts(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read(path) {
+            Ok(b) => return Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) if tries < 10 => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(e) => {
+                return Err(format!("Steam's list of shortcuts, {}, can't be read just now ({e}). Nothing was changed: close Steam and try again.", path.display()));
+            }
+        }
+        tries += 1;
+    }
+}
+
+/// Keeps `old` (an account's shortcuts.vdf) before a change: the latest as
+/// shortcuts.vdf.bak, and the very first as it was before Homeport.
+fn back_up(dir: &Path, old: &[u8]) -> Result<(), String> {
+    let first = dir.join("shortcuts.vdf.before-homeport");
+    // (Not when Homeport has been here already: that .bak is older.)
+    if !first.exists() {
+        let bak = std::fs::read(dir.join("shortcuts.vdf.bak"));
+        let _ = swrc_profiles::write_atomic(&first, bak.as_deref().unwrap_or(old));
+    }
+    std::fs::write(dir.join("shortcuts.vdf.bak"), old).map_err(|e| format!("could not back up {}: {e}", dir.join("shortcuts.vdf").display()))
+}
+
+/// `text` with the folder `old` replaced by `new` wherever it stands as a
+/// folder of its own or the start of a path in it; not in "Bayonetta 2" for
+/// "Bayonetta". `options`: launch options, where outside quotes a space ends
+/// a path too.
+fn retarget_text(text: &str, old: &str, new: &str, options: bool) -> Option<String> {
+    let mut out = String::new();
+    let (mut at, mut hit) = (0, false);
+    while let Some(i) = text[at..].find(old).map(|i| at + i) {
+        let end = i + old.len();
+        let quoted = text[..i].matches('"').count() % 2 == 1;
+        let starts = text[..i].chars().next_back().is_none_or(|c| c == '"' || c == '\'' || c == '=' || c.is_whitespace());
+        let ends = match text[end..].chars().next() {
+            None | Some('"' | '\'' | '/' | '\\') => true,
+            Some(c) => options && !quoted && c.is_whitespace(),
+        };
+        out.push_str(&text[at..i]);
+        if starts && ends {
+            out.push_str(new);
+            hit = true;
+        } else {
+            out.push_str(old);
+        }
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    hit.then_some(out)
 }
 
 /// Points Steam shortcuts at a game's new folder after it moved: every
@@ -347,7 +522,7 @@ pub fn retarget(old: &Path, new: &Path) -> Result<usize, String> {
         let Ok(bytes) = std::fs::read(&path) else { continue };
         let (out, here) = retarget_vdf(&bytes, &old_s, &new_s)?;
         if here > 0 {
-            std::fs::write(dir.join("shortcuts.vdf.bak"), &bytes).map_err(|e| format!("could not back up {}: {e}", path.display()))?;
+            back_up(&dir, &bytes)?;
             swrc_profiles::write_atomic(&path, &out).map_err(|e| format!("could not write {}: {e}", path.display()))?;
             changed += here;
         }
@@ -372,8 +547,8 @@ fn retarget_vdf(bytes: &[u8], old: &str, new: &str) -> Result<(Vec<u8>, usize), 
                 }
                 if let Value::Str(b) = v {
                     let text = String::from_utf8_lossy(b).into_owned();
-                    if text.contains(old) {
-                        *b = text.replace(old, new).into_bytes();
+                    if let Some(t) = retarget_text(&text, old, new, k.eq_ignore_ascii_case("LaunchOptions")) {
+                        *b = t.into_bytes();
                         hit = true;
                     }
                 }
@@ -512,6 +687,157 @@ mod tests {
         for (w, h, s) in [(600, 900, 520), (920, 430, 380), (1920, 620, 0)] {
             assert_eq!(artwork(&icon, w, h, s).dimensions(), (w, h));
         }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("hp_steam_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn jpeg() -> Vec<u8> {
+        let mut b = Vec::new();
+        image::RgbImage::from_fn(64, 64, |x, y| image::Rgb([x as u8 * 4, y as u8 * 4, 90]))
+            .write_to(&mut std::io::Cursor::new(&mut b), image::ImageFormat::Jpeg)
+            .unwrap();
+        b
+    }
+
+    fn entry_of(vdf: &[u8], key: &str) -> String {
+        let mut at = 0;
+        let root = parse_map(vdf, &mut at).unwrap();
+        let Value::Map(list) = &root[0].1 else { panic!() };
+        let Value::Map(e) = &list[0].1 else { panic!() };
+        match &e.iter().find(|(k, _)| k == key).unwrap().1 {
+            Value::Str(s) => String::from_utf8_lossy(s).into_owned(),
+            Value::Int(n) => n.to_string(),
+            v => format!("{v:?}"),
+        }
+    }
+
+    /// No key: the art is made from the icon, as before; nothing asked of
+    /// the network.
+    #[test]
+    fn adds_with_art_from_the_icon() {
+        let root = scratch("nokey");
+        let acc = root.join("userdata/123/config");
+        std::fs::create_dir_all(&acc).unwrap();
+        let f = sgdb::tests::Fake { answers: vec![], asked: Default::default() };
+        let sc = sc("Game");
+        let said = add_with(&sc, Some(&jpeg()), None, &f, "API", std::slice::from_ref(&acc)).unwrap();
+        assert!(said.starts_with("Added \"Game\" to Steam."), "{said}");
+        assert!(f.asked.borrow().is_empty());
+        let id = app_id(&quote(&sc.exe.display().to_string()), "Game");
+        for n in [format!("{id}p.png"), format!("{id}.png"), format!("{id}_hero.png"), format!("{id}_logo.png")] {
+            assert!(acc.join("grid").join(&n).is_file(), "{n}");
+        }
+        assert_eq!(entry_of(&std::fs::read(acc.join("shortcuts.vdf")).unwrap(), "appid"), id.to_string());
+        // Again: Homeport's own pictures are replaced, nothing "kept".
+        let again = add_with(&sc, Some(&jpeg()), None, &f, "API", std::slice::from_ref(&acc)).unwrap();
+        assert!(!again.contains("stayed"), "{again}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With a key: SteamGridDB's pictures first, the icon's for the rest,
+    /// the player's own left alone, and its icon set in the shortcut.
+    #[test]
+    fn adds_with_art_from_steamgriddb() {
+        let root = scratch("key");
+        let acc = root.join("userdata/123/config");
+        let grid = acc.join("grid");
+        std::fs::create_dir_all(&grid).unwrap();
+        let mut sc = sc("Pokémon Shield");
+        sc.exe = "/home/deck/homeport/swrc-gui".into();
+        let id = app_id(&quote(&sc.exe.display().to_string()), &sc.name);
+        // The player's own hero (a JPEG they put there).
+        std::fs::write(grid.join(format!("{id}_hero.jpg")), b"mine").unwrap();
+        let mut f = sgdb::tests::fake();
+        f.answers.insert(0, ("API/icons/game/2".into(), Ok(br#"{"success":true,"data":[{"url":"https://cdn/icon.png"}]}"#.to_vec())));
+        f.answers.push(("https://cdn/icon.png".into(), Ok(sgdb::tests::png(4, 4))));
+        let said = add_with(&sc, Some(&jpeg()), Some("secret"), &f, "API", std::slice::from_ref(&acc)).unwrap();
+        assert!(said.contains("from SteamGridDB (\"Pokemon Shield\")"), "{said}");
+        assert!(said.contains("1 picture you set yourself stayed"), "{said}");
+        assert!(!said.contains("secret"));
+        assert_eq!(std::fs::read(grid.join(format!("{id}p.png"))).unwrap(), sgdb::tests::png(6, 9), "SteamGridDB's grid");
+        assert!(grid.join(format!("{id}.png")).is_file(), "the wide one, made from the icon");
+        assert_eq!(std::fs::read(grid.join(format!("{id}_hero.jpg"))).unwrap(), b"mine");
+        assert!(!grid.join(format!("{id}_hero.png")).exists());
+        assert!(grid.join(format!("{id}_logo.png")).is_file(), "made: SteamGridDB's wasn't a picture");
+        let icon = grid.join(format!("{id}_icon.png"));
+        assert!(icon.is_file());
+        assert_eq!(entry_of(&std::fs::read(acc.join("shortcuts.vdf")).unwrap(), "icon"), icon.display().to_string());
+        // A wrong key or no answer: the icon's pictures, and why.
+        let down = sgdb::tests::Fake { answers: vec![], asked: Default::default() };
+        let said = add_with(&sc, Some(&jpeg()), Some("k"), &down, "API", std::slice::from_ref(&acc)).unwrap();
+        assert!(said.contains("No pictures from SteamGridDB"), "{said}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Moving Bayonetta leaves Bayonetta 2's shortcut alone.
+    #[test]
+    fn a_moved_game_changes_only_its_own_shortcut() {
+        let entry = |name: &str, folder: &str| {
+            Shortcut {
+                name: name.into(),
+                exe: r"C:\Homeport\swrc-gui.exe".into(),
+                start_dir: folder.into(),
+                args: vec!["--launch".into(), folder.into()],
+                icon: Some(format!(r"{folder}\control\icon.ico").into()),
+            }
+        };
+        let (one, two) = (r"A:\Homeport Games\Bayonetta", r"A:\Homeport Games\Bayonetta 2");
+        let first = with_shortcut(None, &entry("Bayonetta", one)).unwrap();
+        let both = with_shortcut(Some(&first), &entry("Bayonetta 2", two)).unwrap();
+        let (out, n) = retarget_vdf(&both, one, r"D:\Games\Bayonetta").unwrap();
+        assert_eq!(n, 1);
+        let want = with_shortcut(None, &entry("Bayonetta", r"D:\Games\Bayonetta")).unwrap();
+        assert_eq!(out, with_shortcut(Some(&want), &entry("Bayonetta 2", two)).unwrap());
+        // Moving Bayonetta 2 leaves Bayonetta's.
+        assert_eq!(retarget_vdf(&both, two, r"D:\B2").unwrap().1, 1);
+        let re = |t: &str, options| retarget_text(t, "/g/Foo", "/n/Foo", options);
+        assert_eq!(re("/g/Foo", false).as_deref(), Some("/n/Foo"));
+        assert_eq!(re("/g/Foo/control/x.png", false).as_deref(), Some("/n/Foo/control/x.png"));
+        assert_eq!(re("--launch \"/g/Foo\" --log=\"/g/Foo/l\"", true).as_deref(), Some("--launch \"/n/Foo\" --log=\"/n/Foo/l\""));
+        assert_eq!(re("--launch /g/Foo --x", true).as_deref(), Some("--launch /n/Foo --x"));
+        for (t, options) in [("/g/Foo 2", false), ("/g/Foo 2/x", false), ("\"/g/Foo 2\"", true), ("/g/Food", true), ("/mnt/g/Foo", false)] {
+            assert_eq!(re(t, options), None, "{t}");
+        }
+    }
+
+    /// A shortcuts.vdf that is there but can't be read isn't replaced.
+    #[test]
+    fn shortcuts_that_cannot_be_read_stay() {
+        let root = scratch("unread");
+        let acc = root.join("userdata/123/config");
+        std::fs::create_dir_all(&acc).unwrap();
+        let path = acc.join("shortcuts.vdf");
+        let f = sgdb::tests::Fake { answers: vec![], asked: Default::default() };
+        let add = |name: &str| add_with(&sc(name), Some(&jpeg()), None, &f, "API", std::slice::from_ref(&acc));
+        add("Theirs").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Held open by another program that lets nobody read it.
+            let held = std::fs::OpenOptions::new().read(true).share_mode(4).open(&path).unwrap();
+            let e = add("Mine").unwrap_err();
+            assert!(e.contains("Nothing was changed"), "{e}");
+            drop(held);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // Not a file at all: an error as well, on every system.
+        std::fs::rename(&path, acc.join("kept")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(add("Mine").unwrap_err().contains("Nothing was changed"));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(acc.join("kept"), &path).unwrap();
+        // The first file from before Homeport's changes stays beside it.
+        add("Mine").unwrap();
+        add("Another").unwrap();
+        assert_eq!(std::fs::read(acc.join("shortcuts.vdf.before-homeport")).unwrap(), before);
+        assert_ne!(std::fs::read(acc.join("shortcuts.vdf.bak")).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

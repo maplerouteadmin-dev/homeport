@@ -45,17 +45,98 @@ pub struct AudioOut {
     prime: AtomicU64,
     primed: AtomicBool,
     prime_waits: AtomicU64,
+    /// Which output this is (1, 2... in the order opened; logs and dumps).
+    id: u64,
+    /// Renders that ran short since the last report, the frames missing, and
+    /// whether the previous render ran short (a gap is counted once).
+    short: AtomicU64,
+    short_frames: AtomicU64,
+    was_short: AtomicBool,
+    renders: AtomicU64,
+    /// Where this output's next period goes in the SWRC_SOUND_DUMP mix
+    /// (frames since the dump began; MAX: not yet placed).
+    dump_at: AtomicU64,
 }
 
-/// SWRC_SOUND_DUMP=<file>: everything the title sends to the speakers, as raw
-/// 48 kHz stereo 16-bit samples (checking its sound without listening).
-fn dump(samples: &[i16]) {
+/// SWRC_SOUND_DUMP_EACH=<prefix>: per output, what the title appended
+/// (<prefix>.<n>.in.raw) and what was played (<prefix>.<n>.out.raw, silence
+/// where the queue ran short), raw 48 kHz stereo 16-bit: tells a gap in the
+/// title's own sound from one of ours, with two outputs at once.
+fn dump_each(id: u64, kind: &str, samples: &[i16]) {
     use std::io::Write;
-    static FILE: std::sync::LazyLock<Option<std::sync::Mutex<std::fs::File>>> =
-        std::sync::LazyLock::new(|| crate::envs::var("SWRC_SOUND_DUMP").and_then(|p| std::fs::File::create(p).ok()).map(std::sync::Mutex::new));
-    if let Some(f) = &*FILE {
+    static FILES: Mutex<Vec<((u64, &'static str), std::fs::File)>> = Mutex::new(Vec::new());
+    let Some(prefix) = crate::envs::var("SWRC_SOUND_DUMP_EACH") else { return };
+    let kind: &'static str = if kind == "in" { "in" } else { "out" };
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    if !files.iter().any(|(k, _)| *k == (id, kind)) {
+        let Ok(f) = std::fs::File::create(format!("{prefix}.{id}.{kind}.raw")) else { return };
+        files.push(((id, kind), f));
+    }
+    if let Some((_, f)) = files.iter_mut().find(|(k, _)| *k == (id, kind)) {
         let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-        let _ = f.lock().unwrap().write_all(&bytes);
+        let _ = f.write_all(&bytes);
+    }
+}
+
+/// SWRC_SOUND_DUMP=<file>: what the speakers get, as raw 48 kHz stereo
+/// 16-bit samples (checking a title's sound without listening): every
+/// output's played periods, silence where its queue ran short, added
+/// together at their place in time. (It used to be the buffers as the title
+/// appended them, one after another: with two outputs at once, a menu's
+/// sound effects and its music in Bayonetta 2, their buffers alternated in
+/// the file, and it looked like ~20 gaps a second that nobody heard.) The
+/// last second is still being mixed when the program ends and is left out.
+struct MixDump {
+    file: std::fs::File,
+    t0: Instant,
+    /// Frame index (since `t0`) of `buf`'s first frame.
+    base: u64,
+    /// Interleaved stereo, summed.
+    buf: VecDeque<i32>,
+}
+
+static MIX_DUMP: std::sync::LazyLock<Option<Mutex<MixDump>>> = std::sync::LazyLock::new(|| {
+    let f = crate::envs::var("SWRC_SOUND_DUMP").and_then(|p| std::fs::File::create(p).ok())?;
+    Some(Mutex::new(MixDump {
+        file: f,
+        t0: Instant::now(),
+        base: 0,
+        buf: VecDeque::new(),
+    }))
+});
+
+impl AudioOut {
+    /// Adds a played period to the SWRC_SOUND_DUMP mix: an output's periods
+    /// follow each other from where it first played (its sink's clock).
+    fn mix_dump(&self, samples: &[i16]) {
+        use std::io::Write;
+        let Some(m) = &*MIX_DUMP else { return };
+        let mut m = m.lock().unwrap_or_else(|e| e.into_inner());
+        let frames = (samples.len() / CHANNELS as usize) as u64;
+        let mut at = self.dump_at.load(Ordering::Relaxed);
+        if at == u64::MAX {
+            at = (m.t0.elapsed().as_secs_f64() * SAMPLE_RATE as f64) as u64;
+        }
+        self.dump_at.store(at + frames, Ordering::Relaxed);
+        if at < m.base {
+            return;
+        }
+        let start = ((at - m.base) * CHANNELS as u64) as usize;
+        let end = start + samples.len();
+        if m.buf.len() < end {
+            m.buf.resize(end, 0);
+        }
+        for (i, s) in samples.iter().enumerate() {
+            m.buf[start + i] += *s as i32;
+        }
+        // Frames more than a second behind the newest are complete.
+        let keep = (SAMPLE_RATE * CHANNELS) as usize;
+        if m.buf.len() > 2 * keep {
+            let n = m.buf.len() - keep;
+            let bytes: Vec<u8> = m.buf.drain(..n).flat_map(|v| (v.clamp(-32768, 32767) as i16).to_le_bytes()).collect();
+            m.base += (n / CHANNELS as usize) as u64;
+            let _ = m.file.write_all(&bytes);
+        }
     }
 }
 
@@ -75,6 +156,15 @@ impl AudioOut {
             prime: AtomicU64::new(0),
             primed: AtomicBool::new(false),
             prime_waits: AtomicU64::new(0),
+            id: {
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            },
+            short: AtomicU64::new(0),
+            short_frames: AtomicU64::new(0),
+            was_short: AtomicBool::new(false),
+            renders: AtomicU64::new(0),
+            dump_at: AtomicU64::new(u64::MAX),
         });
         if sink == Sink::Device {
             start_device(out.clone());
@@ -85,7 +175,7 @@ impl AudioOut {
     }
 
     pub fn append(&self, tag: u64, samples: Vec<i16>) {
-        dump(&samples);
+        dump_each(self.id, "in", &samples);
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(Pending { tag, samples, pos: 0 });
     }
     pub fn take_released(&self, max: usize) -> Vec<u64> {
@@ -123,6 +213,10 @@ impl AudioOut {
         }
         any
     }
+    /// Which output this is (1, 2... in the order opened).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
     pub fn played_frames(&self) -> u64 {
         self.played_frames.load(Ordering::Relaxed)
     }
@@ -144,6 +238,11 @@ impl AudioOut {
     /// Fills `out` (interleaved stereo at 48 kHz) from the queue; silence when
     /// stopped or empty. Finished buffers are released.
     pub fn render(&self, out: &mut [i16]) {
+        self.render_queue(out);
+        self.mix_dump(out);
+    }
+
+    fn render_queue(&self, out: &mut [i16]) {
         out.fill(0);
         if crate::env_flag!("SWRC_AUDIOLOG") {
             static N: AtomicU64 = AtomicU64::new(0);
@@ -202,6 +301,10 @@ impl AudioOut {
             }
         }
         self.played_frames.fetch_add((written / CHANNELS as usize) as u64, Ordering::Relaxed);
+        self.count_short(written, out.len());
+        if self.played_frames.load(Ordering::Relaxed) > 0 {
+            dump_each(self.id, "out", out);
+        }
         if self.sink == Sink::Capture {
             // SWRC_CAPTURE_GAPS: the whole period, silence where the queue ran
             // out (to find dropouts), once something has played.
@@ -215,6 +318,30 @@ impl AudioOut {
         if !finished.is_empty() {
             self.released.lock().unwrap_or_else(|e| e.into_inner()).extend(finished);
             self.event.signal();
+        }
+    }
+}
+
+impl AudioOut {
+    /// Counts renders that ran short (once per gap) and logs them every
+    /// ~10 s of renders with any: "audio: output N ran short".
+    fn count_short(&self, written: usize, wanted: usize) {
+        let short = written < wanted && self.played_frames.load(Ordering::Relaxed) > 0;
+        if short {
+            self.short_frames.fetch_add(((wanted - written) / CHANNELS as usize) as u64, Ordering::Relaxed);
+            if !self.was_short.swap(true, Ordering::Relaxed) {
+                self.short.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            self.was_short.store(false, Ordering::Relaxed);
+        }
+        let n = self.renders.fetch_add(wanted as u64 / CHANNELS as u64, Ordering::Relaxed);
+        let period = SAMPLE_RATE as u64 * 10;
+        if n / period != (n + wanted as u64 / CHANNELS as u64) / period {
+            let (gaps, frames) = (self.short.swap(0, Ordering::Relaxed), self.short_frames.swap(0, Ordering::Relaxed));
+            if gaps > 0 && crate::env_flag!("SWRC_AUDIOGAPS") {
+                eprintln!("audio: output {} ran short {gaps} times ({} ms missing) in 10 s", self.id, frames * 1000 / SAMPLE_RATE as u64);
+            }
         }
     }
 }
@@ -468,6 +595,12 @@ mod tests {
             prime: AtomicU64::new(0),
             primed: AtomicBool::new(false),
             prime_waits: AtomicU64::new(0),
+            id: 0,
+            short: AtomicU64::new(0),
+            short_frames: AtomicU64::new(0),
+            was_short: AtomicBool::new(false),
+            renders: AtomicU64::new(0),
+            dump_at: AtomicU64::new(u64::MAX),
         }
     }
 

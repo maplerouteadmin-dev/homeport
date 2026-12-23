@@ -1,0 +1,11 @@
+# Mario Strikers: Battle League 1.3.2: recompile settings, used by `swrc
+# recomp` for this title id. The address is this version's.
+#
+# How a 64-bit number is written for each format type ("d", "x", "o"...): the
+# table (0x8c84778) is set at 0x865d900, on the way to a branch to the switch,
+# and the recompiler took the table of the next such function instead
+# (0x8c84766), in every copy. Three of the four real targets were missing: a
+# text formatted that way would have stopped the game. Not seen in a test.
+[[jump_tables]]
+branch = 0x865df5c
+targets = [0x865df60, 0x865df6c, 0x865df80, 0x865e180, 0x865e42c, 0x865e4a0, 0x865e73c, 0x865e868, 0x8665f48, 0x866f0b8, 0x8688f60, 0x8694f60]

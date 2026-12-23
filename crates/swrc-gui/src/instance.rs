@@ -24,6 +24,21 @@ fn port() -> u16 {
 static SHOW: AtomicBool = AtomicBool::new(false);
 static CONTEXT: std::sync::OnceLock<eframe::egui::Context> = std::sync::OnceLock::new();
 
+/// Set once this window is gone: its place is free (`release`).
+static RELEASED: AtomicBool = AtomicBool::new(false);
+
+/// This process goes on without a window (it sees a game through): the next
+/// Homeport to start opens a window of its own.
+pub fn release() {
+    release_on(port());
+}
+
+fn release_on(port: u16) {
+    RELEASED.store(true, Ordering::SeqCst);
+    // Wakes `answer`, which lets go of the port.
+    let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_secs(1));
+}
+
 /// What starting found.
 #[derive(Debug, PartialEq)]
 pub enum Start {
@@ -67,6 +82,9 @@ fn ask(at: SocketAddr) -> bool {
 
 fn answer(l: TcpListener) {
     for s in l.incoming().flatten() {
+        if RELEASED.load(Ordering::SeqCst) {
+            return;
+        }
         let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
         let mut line = String::new();
         let mut r = BufReader::new(&s);
@@ -113,5 +131,14 @@ mod tests {
             }
         });
         assert_eq!(claim_on(p), Start::First);
+        // The first window closed, its process still there for a game: the
+        // next one opens.
+        release_on(port);
+        let free = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+        });
+        RELEASED.store(false, Ordering::SeqCst);
+        assert!(free);
     }
 }

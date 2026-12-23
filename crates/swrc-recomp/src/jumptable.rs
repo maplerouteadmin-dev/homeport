@@ -104,6 +104,67 @@ fn branches(img: &Image) -> Branches {
     v
 }
 
+static LIVE_INDEX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A bounds check counts only on a register that still holds the index
+/// where it is compared (see `Config::live_index`).
+pub fn live_index(on: bool) {
+    LIVE_INDEX.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// For each instruction up to `n` before the load at `load_pc`, the
+/// registers holding the index there (walking back as `index_aliases` does:
+/// copies and masks of it, a write ends a register's part). The source of a
+/// copy holds the index below the copy too, until it is written (Final
+/// Fantasy XV Pocket Edition's 0xb5de5e4: `mov w8, w22; cmp w22, #3; b.hi`).
+fn live_index_regs(img: &Image, func_start: u64, load_pc: u64, index_reg: u32, n: u64) -> std::collections::HashMap<u64, Vec<u32>> {
+    let mut at: std::collections::HashMap<u64, Vec<u32>> = std::collections::HashMap::new();
+    // The nearest write of each register below the current instruction.
+    let mut written: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut live = vec![index_reg];
+    for i in 1..=n {
+        let p = load_pc.wrapping_sub(4 * i);
+        if p < func_start || live.is_empty() {
+            break;
+        }
+        let Some(w) = img.read_u32(p) else { break };
+        let (rd, rn) = (bits(w, 0, 5), bits(w, 5, 5));
+        let source = if w & 0x7FE0_FFE0 == 0x2A00_03E0 {
+            live.contains(&rd).then_some(bits(w, 16, 5))
+        } else if is_low_mask(w).is_some() {
+            live.contains(&rd).then_some(rn)
+        } else if w & 0xFFC0_03E0 == 0xF940_03E0 && live.contains(&rd) {
+            spilled_from(img, func_start, p, bits(w, 10, 12))
+        } else {
+            None
+        };
+        if writes_rd(w) && rd != 31 {
+            live.retain(|&r| r != rd);
+        }
+        if let Some(r) = source
+            && r != 31
+        {
+            if !live.contains(&r) {
+                live.push(r);
+            }
+            let until = written.get(&r).copied().unwrap_or(load_pc);
+            let mut q = p + 4;
+            while q < until {
+                let l = at.entry(q).or_default();
+                if !l.contains(&r) {
+                    l.push(r);
+                }
+                q += 4;
+            }
+        }
+        if writes_rd(w) && rd != 31 {
+            written.insert(rd, p);
+        }
+        at.insert(p, live.clone());
+    }
+    at
+}
+
 /// Finds table addresses along the branches that lead to a switch (see
 /// `Config::follow_paths`), where the scan up the listing disagrees.
 pub fn follow_paths(on: bool) {
@@ -428,6 +489,13 @@ fn mask_bound(img: &Image, func_start: u64, load_pc: u64, index_reg: u32) -> Opt
 fn exact_bound(img: &Image, func_start: u64, load_pc: u64, index_reg: u32) -> Option<u64> {
     // The check may be on a copy of the index (`mov w8, w21`, spills, masks).
     let regs = index_aliases(img, func_start, load_pc, index_reg);
+    let live = LIVE_INDEX
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .then(|| live_index_regs(img, func_start, load_pc, index_reg, 1024));
+    let index_at = |p: u64, r: u32| match &live {
+        Some(m) => m.get(&p).is_some_and(|l| l.contains(&r)),
+        None => regs.contains(&r),
+    };
     let cmp_at = |p: u64| -> Option<(u64, u32, u64)> {
         let w = img.read_u32(p)?;
         // cmp wI, #N; or ccmp wI, #N, #nzcv, cond after another compare
@@ -435,9 +503,9 @@ fn exact_bound(img: &Image, func_start: u64, load_pc: u64, index_reg: u32) -> Op
         // b.hi`): when its condition fails the flags become nzcv instead, and
         // that only bounds the index if nzcv also takes b.hi/b.hs (checked
         // below against the branch).
-        let (n, forced) = if w & 0x7F80_001F == 0x7100_001F && regs.contains(&bits(w, 5, 5)) {
+        let (n, forced) = if w & 0x7F80_001F == 0x7100_001F && index_at(p, bits(w, 5, 5)) {
             ((bits(w, 10, 12) as u64) << (12 * bits(w, 22, 1)), None)
-        } else if w & 0x7FE0_0C10 == 0x7A40_0800 && regs.contains(&bits(w, 5, 5)) {
+        } else if w & 0x7FE0_0C10 == 0x7A40_0800 && index_at(p, bits(w, 5, 5)) {
             (bits(w, 16, 5) as u64, Some(bits(w, 0, 4)))
         } else {
             return None;

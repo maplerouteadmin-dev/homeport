@@ -276,6 +276,17 @@ fn read_romfs_nrrs(romfs: &Path) -> Result<Vec<NrrFile>> {
     read_romfs_files(romfs, "nrr")
 }
 
+/// Files of an image by their own names, which are written to disk.
+fn named(files: Vec<(PathBuf, Vec<u8>)>) -> Result<Vec<NrrFile>> {
+    files
+        .into_iter()
+        .map(|(path, data)| match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) if swrc_formats::plain_name(n) => Ok(NrrFile { name: n.to_owned(), data }),
+            _ => bail!("unsafe file name `{}`", path.display()),
+        })
+        .collect()
+}
+
 /// The files with an extension in a RomFS folder or image.
 fn read_romfs_files(romfs: &Path, ext: &str) -> Result<Vec<NrrFile>> {
     if romfs.is_file() {
@@ -283,10 +294,7 @@ fn read_romfs_files(romfs: &Path, ext: &str) -> Result<Vec<NrrFile>> {
         let files = RomFs::parse(&mut image)
             .and_then(|r| r.read_with_ext(&mut image, ext))
             .with_context(|| format!("reading {}", romfs.display()))?;
-        return Ok(files
-            .into_iter()
-            .filter_map(|(path, data)| Some(NrrFile { name: path.file_name()?.to_str()?.to_owned(), data }))
-            .collect());
+        return named(files);
     }
     let mut paths = Vec::new();
     collect_paths(romfs, ext, &mut paths)?;
@@ -327,6 +335,15 @@ fn collect_paths(directory: &Path, ext: &str, output: &mut Vec<PathBuf>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_names_that_are_not_plain() {
+        let one = |n: &str| named(vec![(PathBuf::from("nro").join(n), vec![1])]);
+        assert_eq!(one("game.nrr").unwrap()[0].name, "game.nrr");
+        for bad in ["file:stream.nrr", "con.nrr", "a.nrr "] {
+            assert!(one(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn keeps_registered_nros_once() {

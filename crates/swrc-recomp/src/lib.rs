@@ -12,6 +12,7 @@ pub mod jumptable;
 pub mod lift;
 pub mod patch;
 pub mod remote;
+pub mod tidy;
 
 use serde::Serialize;
 use std::collections::BTreeMap;

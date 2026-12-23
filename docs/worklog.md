@@ -3567,6 +3567,42 @@ errors that leave the keys for next time.
   put Roxas on the Usual Spot's save point. Re:CoM to Traverse Town again
   on the same build. Not tested: saving in Re:CoM and BbS.
 
+## Kingdom Hearts HD 1.5+2.5: Start with (22 December, branch khstart)
+
+- Homeport can start one of the collection's games directly instead of its
+  menu (program 0): **Start with** in the game's menu (right-click, More,
+  full screen's menu: "Start with: <now>…"; full screen shows the choices
+  as a menu like Homeport version, the window as a dialog) and in Advanced
+  on the game's page, above Mods. Kept in start.json in the game's folder;
+  only games with more than one program (games::PROGRAMS) get it, only
+  prepared programs can be chosen, and a deleted or missing program falls
+  back to the menu, the default. Offered: KH1 FM (1), Re:CoM (2), KH2 FM
+  (3), BbS FM (4). The Theater (5: 358/2 Days, Re:coded) is left out: it
+  plays the movies the menu picks for it. games::play_args passes
+  programs/<N>/recomp/<module> and programs/<N>/romfs.bin; `swrc run`
+  already finds program 0's folder above it (fs::programs_base), so no
+  new runtime flag. Steam shortcuts and desktop shortcuts follow the choice
+  (they start through `swrc-gui --launch`, i.e. play_args).
+- swrc run: a program started directly gives its own index (from its
+  programs/<N>/ path) as the previous program when it hands over to
+  another one (GetPreviousProgramIndex), instead of 0.
+- Not done: a Prepare option that keeps only a reduced program-0 RomFS
+  (SettingMenu.hed/.pkg, ~1 GB, as tools/romfs_mk.py in the KH rig makes)
+  to save ~15 GB on a Deck. KH1 started directly plays its title with
+  such a RomFS, but the menu itself needs the full one, and every game's
+  "back to the menu" (ExecuteProgram 0) starts the menu: with the reduced
+  RomFS that would break, so it would need the menu hidden from Start with
+  and going back turned into quitting, plus a check of which files each
+  game reads from program 0 (KH1 reads SettingMenu and Mare; KH2, Re:CoM
+  and BbS not checked). Left for later.
+- Checked on the PC with this build, started as Start with does
+  (programs/<N>/ module and RomFS, no SWRC_PROGRAMS_BASE): KH1 FM to its
+  title (New Game / Load / Theater / Back) at 60 fps; KH2 FM to its title
+  at 60 fps; KH1 started directly, Theater on its title -> program 5 (the
+  KH1 theater) plays a chapter; KH1 started directly, Back on its title ->
+  the collection's menu starts (its Cloud Version question, as on a first
+  start). Re:CoM and BbS started directly not run.
+
 ## Homeport 0.3.8 (21 December 2026, hotfix from 0.3.7)
 
 - Skyward Sword HD's sound: its audio renderer runs at 32 kHz (the only
@@ -3578,3 +3614,142 @@ errors that leave the keys for next time.
   66% -> 99% (measured from the sound dump, the movie player's own stream
   left out).
 - Groove Coaster 1.0.22 (branch groove1022): see its own section.
+
+## Kirby and the Forgotten Land: a first play without shader stalls (22 December, branch kirby-drawdist)
+
+A Steam Deck player on 0.4.0 still saw things flicker the first time they were
+used and dips to 16-25 fps until "the shaders" had loaded.
+
+- Prepare translated none of Kirby's shaders: they are in .bfsha archives
+  (not read) and in HAL's .cmp files (a 32-bit size, then zstd or an LZ4
+  frame; models carry shader archives of their own), and 15 in the
+  executable. Every shader was translated while playing (100 ms to 2 s each
+  on the Deck), and with no translations the warm-up list could build none of
+  its 4,423 pipelines ("0 of 4423 warmed"). The files hold 27,288 programs;
+  the game draws with ~2,500. Prepare now reads .bfsha, .cmp and main.elf
+  for games with a list of the programs they use (games/shaders: keys from
+  our own play, 2,520 for Kirby, 2,507 found) and translates only those.
+- Shader variants (a program translated for its draw state: integer vertex
+  inputs or colour targets, unsigned-float targets, the alpha test) were
+  never made at Prepare. The runtime now writes each one it translates to
+  shader_cache/variants.list ("<program key>\t<extra fields>"), and Prepare
+  translates those and games/variants (Kirby: 1,140; their three distinct
+  extra-field sets were recovered from the variant keys' hashes).
+- swrc prebuild: builds the warm-up list's pipelines and the shader
+  libraries with the driver on all threads but one and saves the pipeline
+  cache; swrc shaders runs it (a process of its own) for PREBUILD_TITLES
+  (Kirby; SWRC_PREBUILD=1 any game, 0 none). Deck 13 s, PC 23 s for 4,423.
+  Prepare's shader step on the Deck: 118-167 s in all.
+- Steam Deck, handheld, empty Mesa cache, a save from world 1 into Point of
+  Arrival and standing at the first ladder (4,000 frames), slow frames are
+  those over 45 ms:
+  | cache after Prepare | stall time in all | worst frame | entering the stage |
+  |---|---|---|---|
+  | 0.4.0 (nothing translated) | 7.3 s | 3.1 s | 3.1 s (168 shaders) |
+  | + shaders and variants | 7.8 s (4.7 s at the title: 177 translations read from the SD card) | 4.7 s | 0.6 s |
+  | + prebuild | 2.4 s | 0.57 s | 0.57 s |
+  A warm second run of the same route: 1.2 s (boot only). New game to the
+  beach with all three: 1.6 s of stalls in play (worst 1 s: one compute
+  shader Prepare does not find, cs_ed84e6fa0c605ab5ee817e21); the load
+  into the beach (loading icon) froze 1.5-9 s from run to run, with and
+  without the change (the game waiting on its own GPU syncs, nvnSyncWait).
+- Cold runs with work still building in the background also showed 0.5-6.5 s
+  freezes in quiet scenes (all game threads waiting on a condition variable,
+  the runtime idle; twice in four runs). None appeared in the prebuilt runs.
+  Not proven to be the cause.
+
+## Shaders ready at Prepare for more games (23 December, branch shaders041, for 0.4.1)
+
+The Kirby work above (branch kirby-drawdist) moved onto 0.4.1, then widened.
+
+- Games already prepared get it without a new Prepare: the shader step
+  writes shader_cache/prepared.stamp (the step's version for that game,
+  swrc-profiles shaderprep.rs). A game whose stamp is older than the
+  version there (no stamp: 0) has its shader step run again before it
+  starts, from Play in the window or full screen ("Getting the graphics
+  ready for a smooth first play (once)", with a percentage) and from Steam
+  or desktop shortcuts (`--launch`: a small window, a process of its own,
+  `--refresh-shaders`, refresh.rs; output in shader_refresh.log). Only the shader step, not the recompile; a step that
+  fails is noted as done so it isn't tried before every play. Version 1:
+  Kirby, Echoes of Wisdom, Arceus, Link's Awakening, Animal Crossing,
+  Super Mario 3D World, Super Mario Odyssey.
+- More shaders found at Prepare:
+  - lists of the programs each game draws with (games/shaders, from our
+    own play) for Animal Crossing (1,270), Arceus (611), Link's Awakening
+    (295) and Echoes of Wisdom (947), as Kirby had. Such games also have
+    every other romfs file up to 512 MB read by what it starts with
+    (SARC, BNSH, BAHS, or those compressed with zstd, LZ4 or zlib): Echoes
+    of Wisdom's are in .arc, .ptcl and .bfsha files (0 -> 947 of 947);
+  - programs read a second time as compute shaders (some archives don't
+    say): Kirby 2,507 -> 2,520 of 2,520, cs_ed84e6fa0c605ab5ee817e21
+    included;
+  - the game's shader settings (trimmed control flow for Odyssey and
+    BotW, transform feedback for Scarlet, Violet, Arceus and Z-A, the
+    Unreal settings, Civilization VII's) now set at Prepare, so its keys
+    match the game's (Arceus 602 -> 603 of 611);
+  - the step's translations had all been "pending" (the runtime reads its
+    settings once and SWRC_SYNC_SHADERS was set after): Arceus made none
+    of its 449 shaders and 264 variants. Set first now.
+- Variants for every game: those the warm-up list's pipelines need are
+  worked out from their keys (integer vertex inputs and colour targets,
+  unsigned-float targets, alpha test function and reference; each checked
+  against its key's hash). All 12,947 variants in the 17 lists are found
+  (test list_variants_are_found_from_the_pipelines).
+- Pipelines whose shaders were all translated after the step (of the
+  warm-up list): Animal Crossing 598 -> 1,599 of 3,775; Arceus 439 -> 1,027
+  of 1,032; Echoes of Wisdom 0 -> 1,083 of 1,083; 3D World 76 -> 862 of
+  957; Odyssey 75 -> 963 of 2,455. Those games build them at Prepare
+  (PREBUILD_TITLES).
+- translations.pack: the step writes all translations into one LZ4 file
+  that the game reads at start (Kirby on the Deck: 3,660 in 206-276 ms;
+  Animal Crossing 5,411 in 837 ms) in place of thousands of small files.
+  The game waits for it (at most 10 s) before translating anything itself.
+  In Kirby's Deck runs the change was within run-to-run noise (2.9-9.6 s
+  of slow frames with the pack, 3.4-7.0 s without, the slowest frames the
+  game's own loading in both); it is kept for the large caches.
+- Not found yet: Pokémon Sword/Shield (their loader rewrites each
+  program's control section in memory before it is used: strips the NV
+  assembly text and changes sizes, so keys from the files don't match;
+  14 -> 32 of 279), BotW (16,965 programs read from main.elf and the
+  archives, 5 of 4,032 match; cause unknown), Animal Crossing's last 62
+  (some are in Park_UBER_All and Park_Proc but with other keys: the game
+  may change them before use), Scarlet/Violet (data.trpfs, Oodle
+  compressed), Smash (data.arc: none of the kept code found in it raw),
+  Mario Golf (one 4.1 GB CRA. archive), Metroid Dread, Unicorn Overlord,
+  Civilization VII (formats not known), Tennis (8 -> 27 of 9,056).
+- Cold runs, nothing built (PC: an empty NVIDIA cache, sharing off, about
+  2 minutes from a save with A pressed; Deck: handheld, an empty Mesa
+  cache), seconds spent in frames over 45 ms, rc041's Prepare -> this one
+  (with prebuild):
+  | game | PC | Steam Deck |
+  |---|---|---|
+  | Animal Crossing | 38.0 -> 6.5 (499 -> 57 slow frames) | 30.8 -> 33.2 (39 -> 8 slow frames; 62 unfound shaders translated in play, one 15 s freeze) |
+  | Echoes of Wisdom | 27.5 -> 3.8 | 7.6 -> 6.0 (shader time in slow frames 5.3 -> 0.2 s) |
+  | Arceus | 6.0 -> 2.4 | 7.7 -> 4.1 |
+  | 3D World | 5.8 -> 3.5 | - |
+  | Odyssey | 14.4 -> 3.6 (worst 8.6 -> 1.2 s) | - |
+  | Kirby | - | 7.3 -> 2.4-4.3 (the rest the game's own loading) |
+  Prebuild on the PC: EoW 23 s, Arceus 26 s, 3D World 57 s (one fragment
+  library the NVIDIA driver refuses; those pipelines wait for the full
+  build, as in play), Odyssey 205 s. Deck: EoW 16 s, ACNH 30 s, Arceus 8 s.
+  An installed Deck Kirby from 0.4.0, refreshed: 160 s, 925 shaders and
+  435 variants added, 6,660 pipelines built.
+- Each game started afterwards (pictures checked): ACNH to the island,
+  EoW into play, Arceus's opening, 3D World's character select, Odyssey
+  in Cap Kingdom, Shield to its title (not changed, shared runtime check).
+
+# Final Fantasy XV Pocket Edition HD: red speckles on edges (23 December)
+
+- Red and orange dots along edges and along brightness contours. The last
+  full-screen pass looks colours up in a 1024x32 RGBA16F grading strip (32
+  slices, one mip level); its sampler is linear with mip nearest, so the
+  forced anisotropic filtering applied. Where blue crosses a slice between
+  two pixels, u jumps and the filter averages neighbouring slices: the same
+  fault as Pokémon BD/SP. Same quirk (vk::set_plain_flat_textures).
+- On the Deck: speckled at 4x, clean with SWRC_ANISOTROPY=1 and with the
+  quirk (other textures still filtered). NVIDIA: clean at 4x, speckled at
+  16x, the PC's default in a window.
+- Why it was missed: headless runs never read the settings file
+  (Devices::new is only made with a window), so a run with "anisotropy = 1"
+  in SWRC_SETTINGS still filtered at 4x, and headless PC runs aren't at the
+  PC's 16x. SWRC_ANISOTROPY=<n> now sets it for any run.

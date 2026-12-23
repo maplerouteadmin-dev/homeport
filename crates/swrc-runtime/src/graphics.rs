@@ -299,9 +299,12 @@ pub fn fit(w: usize, h: usize, ww: usize, wh: usize) -> (usize, usize, usize, us
     }
 }
 
-/// The anisotropy samplers are created with now.
+/// The anisotropy samplers are created with now. SWRC_ANISOTROPY=<n> sets it
+/// for a run, headless ones included (they don't read the settings file).
 pub fn anisotropy() -> u32 {
-    CURRENT_ANISOTROPY.load(Ordering::Relaxed)
+    static FORCED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let forced = *FORCED.get_or_init(|| crate::envs::var("SWRC_ANISOTROPY").and_then(|v| v.parse().ok()).map(|v: u32| v.clamp(1, 16)));
+    forced.unwrap_or_else(|| CURRENT_ANISOTROPY.load(Ordering::Relaxed))
 }
 
 #[cfg(test)]

@@ -299,3 +299,33 @@ fn cli_extracts_synthetic_xci() {
     assert!(out.join("romfs.bin").is_file() && !out.join("romfs").exists());
     fs::remove_dir_all(root).unwrap();
 }
+
+/// `swrc remove-build-files`: a dry run says how much; the real one
+/// removes the C and object files and keeps what playing reads.
+#[test]
+fn cli_removes_build_files() {
+    let bin = env!("CARGO_BIN_EXE_swrc");
+    let game = std::env::temp_dir().join(format!("swrc_rbf_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&game);
+    let r = game.join("recomp");
+    fs::create_dir_all(&r).unwrap();
+    let module = if cfg!(windows) { "game.dll" } else if cfg!(target_os = "macos") { "game.dylib" } else { "game.so" };
+    for f in [module, "swrc_image.bin", "swrc_modules.json", "swrc_hle.json"] {
+        fs::write(r.join(f), b"keep").unwrap();
+    }
+    fs::write(r.join("swrc_funcs_0.c"), vec![b'x'; 3000]).unwrap();
+    fs::write(r.join("swrc_funcs_0.obj"), vec![0u8; 2000]).unwrap();
+    let run = |extra: &[&str]| Command::new(bin).arg("remove-build-files").args(extra).arg("--game").arg(&game).output().unwrap();
+    let dry = run(&["--dry-run"]);
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("Removing 2 build files"), "{}", String::from_utf8_lossy(&dry.stdout));
+    assert!(r.join("swrc_funcs_0.c").is_file());
+    let done = run(&[]);
+    assert!(done.status.success());
+    assert!(String::from_utf8_lossy(&done.stdout).contains("Removed 2 build files"), "{}", String::from_utf8_lossy(&done.stdout));
+    assert!(!r.join("swrc_funcs_0.c").exists() && !r.join("swrc_funcs_0.obj").exists());
+    for f in [module, "swrc_image.bin", "swrc_modules.json", "swrc_hle.json"] {
+        assert!(r.join(f).is_file(), "{f}");
+    }
+    assert!(String::from_utf8_lossy(&run(&[]).stdout).contains("nothing to remove"));
+    fs::remove_dir_all(&game).unwrap();
+}

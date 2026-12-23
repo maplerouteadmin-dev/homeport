@@ -67,8 +67,11 @@ repeatable runs, and `--saves <copy>` so a test never touches a real save.
 | `SWRC_DISPATCHLOG=1` | Every compute dispatch: shader key, group counts and, per bound guest buffer, its address, size and how many bytes are non-zero (is a compute pass reading anything?). |
 | `SWRC_STACKS_AT=N` | Once frame N is shown, every guest thread's stack (as the stall dump prints them): where a title's threads are parked while the picture still updates, such as a cutscene that never ends. |
 | `SWRC_OBSERVE=name,...` | For functions recompiled as `hle_try` (config `hle_try = [...]`): each call's arguments and result, the original running (finding why a library gives up). |
+| `SWRC_ROMFS_READLOG=<file>` | Every RomFS read as an `offset length` line (which parts of a big image a run needs, to copy only those to another machine). |
 | `SWRC_LISTS=N` | Recorded command lists are swept from N on (default 60,000): `unknown command handle` in the log means a sweep lost one still in use. |
-| `SWRC_SOUND_DUMP=<file>` | Everything the title sends to the speakers, as raw 48 kHz stereo 16-bit samples: is there sound, gaps, clipping? |
+| `SWRC_SOUND_DUMP=<file>` | What the speakers get, as raw 48 kHz stereo 16-bit samples: every output's played sound added together in time, silence where an output ran short (is there sound, gaps, clipping?). The last second is left out. Before 0.4.1 it was the appended buffers one after another, which with two outputs at once (Bayonetta 2's menus) alternated and showed gaps nobody heard. |
+| `SWRC_SOUND_DUMP_EACH=<prefix>` | Per output n: `<prefix>.n.in.raw` (what the title appended: gaps there are the title's own) and `<prefix>.n.out.raw` (what was played, silence where the queue ran short). |
+| `SWRC_AUDIOGAPS=1` | Every audout opened (`output n`) and, every 10 s with any, how often each output ran short (`audio: output n ran short`). |
 | `SWRC_AUDIOLOG=1` | audout commands, appended and released buffers, and the output threads' queues. |
 | `SWRC_WATCH_AT=<text>` + `SWRC_WATCH=<addr>` | Log a guest address's value at IPC traces containing the text. |
 | `SWRC_PROGRESS=1` | Machine-readable `@progress` lines (Homeport sets it). |
@@ -126,6 +129,7 @@ repeatable runs, and `--saves <copy>` so a test never touches a real save.
 | `SWRC_SLOW_SHADERS=ms[:from-to[:key]]`, `SWRC_DELAY_READS=ms[:MB/s]` | Delays each shader translation (in those frames, of keys holding that text) or each file read of 64 KB and more, to make loading races frequent. Limiting the process to two CPU cores does more. |
 | `SWRC_GPU_INDIRECT_ALL=1` | The same also for draws that start at a later index or instance, which the switch above leaves alone (all of Scarlet's and Violet's; off in every game). |
 | `SWRC_LOSE_DISPATCHES=<key>:<n>` | Leave out the first n dispatches of a compute program, to see what they are for. |
+| `SWRC_ANISOTROPY=<1-16>`, `SWRC_NO_PLAIN_FLAT=1` | The forced anisotropic filtering for this run (headless runs don't read the settings file and use 4x; a PC window defaults to 16x), and the per-game quirk that keeps it off single-level textures turned off. |
 | `SWRC_SELF_READS=1`, `SWRC_NO_SELF_READS=1` | Draws that sample the colour target they render into see what was there before the draw (on for Kirby), or read it as it is (undefined). Done in feedback loops where the GPU has them; `SWRC_NO_FEEDBACK_LOOP=1`: with a copy of the target before each such draw. A `[perf]` line counts both. |
 | `SWRC_DEPTH32=1` | Use 32-bit depth as AMD GPUs do (reproduce Steam Deck rendering on NVIDIA). |
 | `SWRC_NO_WRITE_WATCH=1`, `SWRC_NO_MIRROR=1`, `SWRC_WRITE_TRACKING=1`, `SWRC_FP_FULL=<bytes>` | Behave as Linux does (no page write tracking); read geometry in place; opt into Linux userfaultfd tracking; compare textures whole up to this size. |

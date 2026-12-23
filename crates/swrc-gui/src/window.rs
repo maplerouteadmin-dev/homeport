@@ -365,6 +365,7 @@ impl SwrcApp {
                 .map_or(first.name.clone(), |p| p.1.trim_start_matches("Pokémon ").to_string());
             let chosen = block.iter().any(|e| Some(&e.folder) == current.as_ref());
             let quiet = match (ready, pair) {
+                _ if entries.iter().any(|e| crate::net::being_played(&e.folder)) => "Playing now".to_string(),
                 (true, true) => format!("Play {}", first.name.trim_start_matches("Pokémon ")),
                 (true, false) if first.last_played > 0 => ago_text(first.last_played),
                 (true, false) => "Ready to play".to_string(),
@@ -445,6 +446,7 @@ impl SwrcApp {
     /// that stopped.
     pub fn notices(&mut self, ui: &mut egui::Ui) {
         self.update_banner(ui);
+        self.build_files_card(ui);
         self.queue_ui(ui);
         if let Some(text) = self.guide.clone() {
             egui::Frame::new()
@@ -526,7 +528,9 @@ impl SwrcApp {
             ui.vertical(|ui| {
                 ui.add_space(if wide { (side - 226.0).max(0.0) / 2.0 } else { 6.0 });
                 ui.label(strong(&e.name, 34.0).color(WHITE));
+                let playing = crate::net::being_played(&e.folder);
                 let when = match (e.ready, e.last_played) {
+                    _ if playing => format!("Playing now   ·   {}", versions_text(e)),
                     (false, _) => "Almost there: it only has to be prepared".to_owned(),
                     (true, 0) => format!("Ready when you are   ·   {}", versions_text(e)),
                     (true, t) => format!("Last played {}   ·   {}", ago_text(t), versions_text(e)),
@@ -553,7 +557,7 @@ impl SwrcApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
                     if e.ready {
-                        if (Pill { text: "▶  Play", fill: art.accent, size: 22.0, hot: false, on: !self.running }).show(ui).clicked() {
+                        if (Pill { text: "▶  Play", fill: art.accent, size: 22.0, hot: false, on: !self.running && !playing }).show(ui).clicked() {
                             what = Some(Do::Play(e.folder.clone()));
                         }
                         if (Pill { text: "Saves", fill: more, size: 17.0, hot: false, on: true }).show(ui).clicked() {

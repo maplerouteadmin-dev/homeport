@@ -97,6 +97,16 @@ free disk for most games. Bigger games need more disk. Preparing is the
 heavy part; playing is lighter. See [compatibility.md](compatibility.md)
 for how each game runs.
 
+## Can I play a game without Homeport, or on another computer?
+
+Yes: a prepared game's **Properties** has **Make a portable copy…**. It
+makes one folder with the game, the program that plays it and `Play.bat`
+(`play.sh` on Linux and the Steam Deck); double-click that to play, on
+any computer of the same kind, with nothing installed. The copy keeps its
+own saves inside it (copies of the ones you had when you made it), so
+playing it doesn't change your saves in Homeport. It takes about as much
+room as the game.
+
 ## Does it work on a Steam Deck?
 
 Yes. Most supported games have been played on a Deck. See

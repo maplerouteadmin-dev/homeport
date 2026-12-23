@@ -48,10 +48,10 @@ impl Service for AudOutU {
                 // (A u16; the SDK leaves 0xCAFE in the half-word above it.)
                 let asked = req.arg_u32(4) & 0xFFFF;
                 let channels = if asked == 6 { 6 } else { audio::CHANNELS };
-                if std::env::var_os("SWRC_AUDIOLOG").is_some() {
-                    eprintln!("audout: open rate {} channels {asked} -> {channels}", req.arg_u32(0));
-                }
                 let out = AudioOut::open(self.sys.audio_sink());
+                if std::env::var_os("SWRC_AUDIOLOG").is_some() || crate::env_flag!("SWRC_AUDIOGAPS") {
+                    eprintln!("audout: open rate {} channels {asked} -> {channels}: output {}", req.arg_u32(0), out.id());
+                }
                 *self.sys.audio_out.lock().unwrap_or_else(|e| e.into_inner()) = Some(out.clone());
                 self.sys.audio_outs.lock().unwrap_or_else(|e| e.into_inner()).push(out.clone());
                 Reply::ok()

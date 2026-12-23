@@ -16,12 +16,77 @@
 
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const PORT: u16 = 47821;
 const MAX_FRAME: usize = 1 << 30;
+/// Before the other side has proved it knows the link's secret.
+const MAX_HELLO: usize = 64 << 10;
+
+/// Connections open at once: from machines that haven't proved they are
+/// linked, in all and from one address (one that has several addresses may
+/// be tried on all of them together), and in all. A linked machine holds
+/// one for each file compiled at once (at most 64), most of them for as
+/// long as its build runs.
+const MAX_UNPROVED: usize = 64;
+const MAX_UNPROVED_EACH: usize = 16;
+const MAX_OPEN: usize = 256;
+
+#[derive(Default)]
+struct Open {
+    all: usize,
+    unproved: Vec<IpAddr>,
+}
+
+/// Counts the open connections of a port that answers other machines.
+#[derive(Clone, Default)]
+pub struct Door(Arc<Mutex<Open>>);
+
+/// One open connection; counted until dropped.
+pub struct Guest {
+    door: Door,
+    unproved: Option<IpAddr>,
+}
+
+impl Door {
+    /// None: too many are open, this one is to be closed.
+    pub fn enter(&self, s: &TcpStream) -> Option<Guest> {
+        self.enter_from(s.peer_addr().ok()?.ip().to_canonical())
+    }
+
+    fn enter_from(&self, from: IpAddr) -> Option<Guest> {
+        let mut o = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let same = o.unproved.iter().filter(|a| **a == from).count();
+        if o.all >= MAX_OPEN || o.unproved.len() >= MAX_UNPROVED || same >= MAX_UNPROVED_EACH {
+            return None;
+        }
+        o.all += 1;
+        o.unproved.push(from);
+        Some(Guest { door: self.clone(), unproved: Some(from) })
+    }
+}
+
+impl Guest {
+    /// The other side proved it knows the link's secret.
+    pub fn proved(&mut self) {
+        if let Some(from) = self.unproved.take() {
+            let mut o = self.door.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = o.unproved.iter().position(|a| *a == from) {
+                o.unproved.swap_remove(i);
+            }
+        }
+    }
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        self.proved();
+        self.door.0.lock().unwrap_or_else(|e| e.into_inner()).all -= 1;
+    }
+}
 
 pub fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut k = [0u8; 64];
@@ -79,11 +144,11 @@ fn send_raw(s: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
     s.write_all(data)
 }
 
-fn recv_raw(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+fn recv_raw(s: &mut TcpStream, most: usize) -> std::io::Result<Vec<u8>> {
     let mut n = [0u8; 4];
     s.read_exact(&mut n)?;
     let n = u32::from_le_bytes(n) as usize;
-    if n > MAX_FRAME {
+    if n > most {
         return Err(std::io::Error::other("frame too large"));
     }
     let mut b = vec![0u8; n];
@@ -92,7 +157,7 @@ fn recv_raw(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 }
 
 fn json_raw(s: &mut TcpStream) -> std::io::Result<serde_json::Value> {
-    serde_json::from_slice(&recv_raw(s)?).map_err(std::io::Error::other)
+    serde_json::from_slice(&recv_raw(s, MAX_HELLO)?).map_err(std::io::Error::other)
 }
 
 /// An authenticated connection (as in net.rs): each frame carries an HMAC
@@ -113,7 +178,7 @@ impl Conn {
         send_raw(&mut self.s, &f)
     }
     fn recv(&mut self) -> std::io::Result<Vec<u8>> {
-        let f = recv_raw(&mut self.s)?;
+        let f = recv_raw(&mut self.s, MAX_FRAME)?;
         if f.len() < 32 || !same(&f[..32], &hmac(&self.key, &[b"s", &self.got.to_le_bytes(), &f[32..]])) {
             return Err(std::io::Error::other("message failed its check"));
         }
@@ -197,7 +262,7 @@ impl Helper {
         let mine = nonce();
         let proof = hmac(&self.secret, &[b"compile-a", &theirs, &mine]);
         send_raw(&mut s, serde_json::json!({ "nonce": hex(&mine), "proof": hex(&proof) }).to_string().as_bytes())?;
-        let back = recv_raw(&mut s)?;
+        let back = recv_raw(&mut s, MAX_HELLO)?;
         if !same(&back, hex(&hmac(&self.secret, &[b"compile-b", &mine, &theirs])).as_bytes()) {
             return Err(std::io::Error::other("the other side isn't who it says"));
         }
@@ -216,9 +281,14 @@ impl Helper {
     }
 }
 
+/// How a helper's answer starts when it won't compile a file at all (0.4.0
+/// and before too).
+const REFUSED: &str = "the helper doesn't take the flag";
+
 /// Compiles one preprocessed file there with `flags`: Some((succeeded,
 /// compiler output, object file)), or None when it was still compiling
-/// after `limit`.
+/// after `limit`. An error when the connection broke or the helper refused
+/// the file (ErrorKind::Unsupported): it can still be compiled here.
 pub fn compile(c: &mut Conn, flags: &[String], source: &[u8], limit: Option<crate::compile::Limit>) -> std::io::Result<Option<(bool, String, Vec<u8>)>> {
     // Generous: a big file can take minutes, and the limit runs there.
     let wait = limit.map_or(Duration::from_secs(3 * 3600), |l| l.wall + Duration::from_secs(120));
@@ -232,6 +302,9 @@ pub fn compile(c: &mut Conn, flags: &[String], source: &[u8], limit: Option<crat
     let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     let out = r.get("out").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
     let obj = unpack(&c.recv()?)?;
+    if !ok && out.starts_with(REFUSED) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, out));
+    }
     Ok(Some((ok, out, obj)))
 }
 
@@ -283,6 +356,8 @@ fn allowed(flag: &str) -> bool {
         "-enable-misched=false",
         "-gdwarf-4",
         "-fno-omit-frame-pointer",
+        // A game's second module (game_late; see swrc build).
+        "-fno-asynchronous-unwind-tables",
     ];
     EXACT.contains(&flag) || flag == "--target=x86_64-unknown-linux-gnu" || flag.starts_with("-march=") || flag.starts_with("-mtune=")
 }
@@ -341,13 +416,15 @@ pub fn listen(port: u16, secret_hex: &str) -> std::io::Result<()> {
         helper_clang(),
         helper_slots()
     );
+    let door = Door::default();
     for s in l.incoming().flatten() {
+        let Some(mut guest) = door.enter(&s) else { continue };
         let secret = secret.clone();
         std::thread::spawn(move || {
             let mut s = s;
             let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
             if json_raw(&mut s).is_ok_and(|h| h.get("kind").and_then(|k| k.as_str()) == Some("compile")) {
-                let _ = serve(s, Some(&secret));
+                let _ = serve(s, Some(&secret), &mut guest);
             }
         });
     }
@@ -356,7 +433,13 @@ pub fn listen(port: u16, secret_hex: &str) -> std::io::Result<()> {
 
 /// Answers a "compile" connection (its hello already read) from the
 /// linked machine whose secret is `secret`; None when it isn't linked.
-pub fn serve(mut s: TcpStream, secret: Option<&[u8]>) -> std::io::Result<()> {
+/// `guest`: told when the other side has proved the secret.
+pub fn serve(s: TcpStream, secret: Option<&[u8]>, guest: &mut Guest) -> std::io::Result<()> {
+    serve_with(s, secret, guest, allowed)
+}
+
+/// `serve`, taking the flags `allowed` does.
+fn serve_with(mut s: TcpStream, secret: Option<&[u8]>, guest: &mut Guest, allowed: fn(&str) -> bool) -> std::io::Result<()> {
     let Some(secret) = secret else {
         return send_raw(&mut s, br#"{"error":"not linked"}"#);
     };
@@ -368,6 +451,7 @@ pub fn serve(mut s: TcpStream, secret: Option<&[u8]>) -> std::io::Result<()> {
     if theirs.len() != 32 || !same(&proof, &hmac(secret, &[b"compile-a", &mine, &theirs])) {
         return Ok(());
     }
+    guest.proved();
     send_raw(&mut s, hex(&hmac(secret, &[b"compile-b", &theirs, &mine])).as_bytes())?;
     let mut c = Conn {
         s,
@@ -399,7 +483,7 @@ pub fn serve(mut s: TcpStream, secret: Option<&[u8]>) -> std::io::Result<()> {
             let limit = job_limit(&job);
             let source = unpack(&c.recv()?)?;
             if let Some(bad) = flags.iter().find(|f| !allowed(f)) {
-                c.send_json(serde_json::json!({ "ok": false, "out": format!("the helper doesn't take the flag {bad}") }))?;
+                c.send_json(serde_json::json!({ "ok": false, "out": format!("{REFUSED} {bad}") }))?;
                 c.send(&pack(&[]))?;
                 continue;
             }
@@ -427,8 +511,31 @@ pub fn serve(mut s: TcpStream, secret: Option<&[u8]>) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A helper on this machine, on a free port; `old`: one from 0.4.0,
+    /// which doesn't take the second module's flag.
+    pub(crate) fn test_helper(old: bool) -> Helper {
+        let secret = hex(&nonce());
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let key = unhex(&secret).unwrap();
+        let takes: fn(&str) -> bool = if old { |f| f != "-fno-asynchronous-unwind-tables" && allowed(f) } else { allowed };
+        std::thread::spawn(move || {
+            let door = Door::default();
+            for s in l.incoming().flatten() {
+                let mut guest = door.enter(&s).unwrap();
+                let key = key.clone();
+                std::thread::spawn(move || {
+                    let mut s = s;
+                    let _ = json_raw(&mut s);
+                    let _ = serve_with(s, Some(&key), &mut guest, takes);
+                });
+            }
+        });
+        Helper::new(&format!("127.0.0.1:{port}"), "test", &secret).unwrap()
+    }
 
     /// The CPU limit goes to the helper beside the clock; an older build's
     /// request (the clock only) keeps meaning the clock.
@@ -443,6 +550,65 @@ mod tests {
         assert_eq!(job_limit(&old), Some(crate::compile::Limit::wall(Duration::from_secs(300))));
     }
 
+    #[test]
+    fn strangers_are_limited_and_linked_machines_are_not_in_their_way() {
+        let door = Door::default();
+        let ip = |n: u8| IpAddr::from([10, 0, 0, n]);
+        // One address: its share only, and others still get in.
+        let mut one: Vec<Guest> = (0..MAX_UNPROVED_EACH).map(|_| door.enter_from(ip(1)).unwrap()).collect();
+        assert!(door.enter_from(ip(1)).is_none() && door.enter_from(ip(2)).is_some());
+        // A place is free again when one ends or proves itself.
+        one.pop();
+        one.push(door.enter_from(ip(1)).unwrap());
+        one[0].proved();
+        one[0].proved();
+        one.push(door.enter_from(ip(1)).unwrap());
+        assert!(door.enter_from(ip(1)).is_none());
+        drop(one);
+        // All strangers together.
+        let many: Vec<Guest> = (0..MAX_UNPROVED).map(|i| door.enter_from(ip(i as u8)).unwrap()).collect();
+        assert!(door.enter_from(ip(200)).is_none());
+        drop(many);
+        // A linked machine with a connection for each of 64 files, twice over.
+        let linked = |_| {
+            let mut g = door.enter_from(ip(3)).unwrap();
+            g.proved();
+            g
+        };
+        let mut all: Vec<Guest> = (0..128).map(linked).collect();
+        assert!(door.enter_from(ip(4)).is_some());
+        all.extend((128..MAX_OPEN).map(linked));
+        assert!(door.enter_from(ip(4)).is_none());
+        drop(all);
+        let o = door.0.lock().unwrap();
+        assert!(o.all == 0 && o.unproved.is_empty());
+    }
+
+    /// A message larger than any handshake's is refused by its announced
+    /// size, before the secret is proved, by both sides.
+    #[test]
+    fn nothing_large_before_the_secret_is_proved() {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let at = l.local_addr().unwrap();
+        let wait = Some(Duration::from_secs(20));
+        let mut a = TcpStream::connect(at).unwrap();
+        a.set_read_timeout(wait).unwrap();
+        let (b, _) = l.accept().unwrap();
+        b.set_read_timeout(wait).unwrap();
+        let mut guest = Door::default().enter(&b).unwrap();
+        let t = std::thread::spawn(move || serve(b, Some(&[1; 32]), &mut guest));
+        json_raw(&mut a).unwrap();
+        a.write_all(&(MAX_HELLO as u32 + 1).to_le_bytes()).unwrap();
+        assert!(t.join().unwrap().unwrap_err().to_string().contains("too large"));
+        // The machine that asks.
+        let h = Helper::new(&at.to_string(), "test", &hex(&[1; 32])).unwrap();
+        let t = std::thread::spawn(move || h.connect().map(|_| ()));
+        let (mut b, _) = l.accept().unwrap();
+        json_raw(&mut b).unwrap();
+        b.write_all(&(MAX_HELLO as u32 + 1).to_le_bytes()).unwrap();
+        assert!(t.join().unwrap().unwrap_err().to_string().contains("too large"));
+    }
+
     /// A helper on this machine compiles a preprocessed file for Linux and
     /// sends the object back; a flag it doesn't take is refused.
     #[test]
@@ -451,21 +617,7 @@ mod tests {
             eprintln!("no clang here: skipped");
             return;
         }
-        let secret = hex(&nonce());
-        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = l.local_addr().unwrap().port();
-        let key = unhex(&secret).unwrap();
-        std::thread::spawn(move || {
-            for s in l.incoming().flatten() {
-                let key = key.clone();
-                std::thread::spawn(move || {
-                    let mut s = s;
-                    let _ = json_raw(&mut s);
-                    let _ = serve(s, Some(&key));
-                });
-            }
-        });
-        let h = Helper::new(&format!("127.0.0.1:{port}"), "test", &secret).unwrap();
+        let h = test_helper(false);
         let (mut c, slots) = h.connect().unwrap();
         assert!(slots >= 1);
         let flags: Vec<String> = ["-O1", "-fPIC", "-m64", "--target=x86_64-unknown-linux-gnu", "-std=c11", "-w", "-c"]
@@ -478,10 +630,11 @@ mod tests {
         assert!(ok, "{out}");
         assert_eq!(&obj[..4], b"ELF");
         let bad = vec!["-fplugin=evil.so".to_string()];
-        let (ok, out, _) = compile(&mut c, &bad, src, None).unwrap().unwrap();
-        assert!(!ok && out.contains("doesn't take"));
+        let refused = compile(&mut c, &bad, src, None).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::Unsupported);
+        assert!(refused.to_string().contains("-fplugin=evil.so"));
         // The wrong secret gets nothing.
-        let wrong = Helper::new(&format!("127.0.0.1:{port}"), "test", &hex(&nonce())).unwrap();
+        let wrong = Helper::new(&h.addr, "test", &hex(&nonce())).unwrap();
         assert!(wrong.connect().is_err());
     }
 }

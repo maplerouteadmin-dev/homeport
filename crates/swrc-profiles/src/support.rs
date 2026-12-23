@@ -33,11 +33,20 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("010055d009f78000", "Fire Emblem: Three Houses"),
     ("0100a3900c3e2000", "Paper Mario: The Origami King"),
     ("0100eb500d92e000", "Groove Coaster: Wai Wai Party!!!!"),
+    ("01003f80212d8000", "Groove Coaster Future Performers"),
     ("01002da013484000", "The Legend of Zelda: Skyward Sword HD"),
     ("0100152000022000", "Mario Kart 8 Deluxe"),
     ("010090c022978000", "Kingdom Hearts HD 1.5+2.5 ReMIX"),
     ("010076f0049a2000", "Bayonetta"),
     ("0100f43008c44000", "Pokémon Legends: Z-A"),
+    ("010025b0100d0000", "Sports Story"),
+    ("010068f00aa78000", "Final Fantasy XV Pocket Edition HD"),
+    ("010018e011d92000", "Pokémon Shining Pearl"),
+    ("01007960049a0000", "Bayonetta 2"),
+    ("01006d0017f7a000", "Mario & Luigi: Brothership"),
+    ("010015100b514000", "Super Mario Bros. Wonder"),
+    ("0100bc0018138000", "Super Mario RPG"),
+    ("010019401051c000", "Mario Strikers: Battle League"),
 ];
 
 /// Whether a game (title id) is one Homeport supports.
@@ -279,6 +288,17 @@ pub const TESTED: &[Tested] = &[
         ],
     },
     Tested {
+        title_id: 0x01003f80212d8000,
+        // Played with its 1.0.15 update (the only one tested; the
+        // recompile settings in games/01003f80212d8000.recomp.toml are
+        // addresses of its code). No DLC.
+        base: false,
+        update: Some((983040, "1.0.15")),
+        also: &[],
+        dlc: &[],
+        builds: &[(983040, "D467E8A4EE2A32FA204FD2A2D320519D")],
+    },
+    Tested {
         title_id: 0x01002da013484000,
         // Played with its 1.0.1 update only.
         base: false,
@@ -331,6 +351,85 @@ pub const TESTED: &[Tested] = &[
         also: &[],
         dlc: &[(0x0100f43008c45002, "Mega Dimension")],
         builds: &[(393216, "B1F12FD919EAE86AB8A978317677E64BCE443D1F")],
+    },
+    Tested {
+        title_id: 0x010025b0100d0000,
+        // Played with its 1.0.5 update (title screen, the opening, walking
+        // on the beach); the base game on its own wasn't tried.
+        base: false,
+        update: Some((327680, "1.0.5")),
+        also: &[],
+        dlc: &[],
+        builds: &[(327680, "49A60B9FB8A62BF3E75E91325E8DF745")],
+    },
+    Tested {
+        title_id: 0x010068f00aa78000,
+        // Played with its 1.1.0 update only: the title, a new game's
+        // opening, pushing the car and walking in Hammerhead.
+        base: false,
+        update: Some((65536, "1.1.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(65536, "CEED69743F258249BC58CCAEFC291B41")],
+    },
+    Tested {
+        title_id: 0x010018e011d92000,
+        // A Unity game. Played with its 1.1.1 update (the intro to the first
+        // battle), then with 1.3.0 (the one most players have): a 1.1.1 save
+        // continued in Twinleaf Town at 30 fps.
+        base: false,
+        update: Some((196608, "1.3.0")),
+        also: &[(131072, "1.1.1")],
+        dlc: &[],
+        builds: &[(131072, "3C70CAE153DF0B4F8A7B24C60FD8D0E700000000"), (196608, "5D3A3B56321FFD4CB5B5AEDC62550AFB00000000")],
+    },
+    Tested {
+        title_id: 0x01007960049a0000,
+        // Played with its 1.2 update only: the opening, the title and
+        // menus, a new game through the prologue's cutscenes and combat
+        // lessons, the fight on the fighter jets and the Belief boss fight.
+        base: false,
+        update: Some((131072, "1.2")),
+        also: &[],
+        dlc: &[],
+        builds: &[(131072, "F19B2E01E1794F933A9720C1404BB6F600000000")],
+    },
+    Tested {
+        title_id: 0x01006d0017f7a000,
+        // Played without an update (1.0.0): the only version tested.
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "59874C9B530095ACE0298B938D8E5EA7")],
+    },
+    Tested {
+        title_id: 0x010015100b514000,
+        // Played with its 1.2.1 update. Its 1.0.0 played to the first
+        // course on its own, but the recompiled code is 1.2.1's now.
+        base: false,
+        update: Some((327680, "1.2.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(327680, "FF773E90972D544EB79406EAA65396D53C43EFB9")],
+    },
+    Tested {
+        title_id: 0x0100bc0018138000,
+        // Played with its 1.0.1 update (a Unity game); the base game's
+        // opening was played too, before the update was at hand.
+        base: false,
+        update: Some((65536, "1.0.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(65536, "97F9664CFB2721546954CDEB3B303A4C")],
+    },
+    Tested {
+        title_id: 0x010019401051c000,
+        base: false,
+        update: Some((393216, "1.3.2")),
+        also: &[],
+        dlc: &[],
+        builds: &[(393216, "2E90F0815B1F92A1CBF013B3F4D358F41D729F4E")],
     },
 ];
 
@@ -683,6 +782,16 @@ mod tests {
     }
 
     #[test]
+    fn groove_coaster_future_performers_needs_1_0_15() {
+        const GCFP: u64 = 0x01003f80212d8000;
+        assert_eq!(name(GCFP), Some("Groove Coaster Future Performers"));
+        assert_eq!(check(GCFP, 983040, None, Some("1.0.15")), Ok(()));
+        assert_eq!(check(GCFP, 983040, Some("d467e8a4ee2a32fa204fd2a2d320519d0000000000000000"), None), Ok(()));
+        assert!(matches!(check(GCFP, 983040, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(GCFP, 0, None, None).is_err());
+    }
+
+    #[test]
     fn groove_coaster_needs_its_1_0_21_or_1_0_22_update() {
         const GROOVE: u64 = 0x0100eb500d92e000;
         assert_eq!(name(GROOVE), Some("Groove Coaster: Wai Wai Party!!!!"));
@@ -707,6 +816,28 @@ mod tests {
             version_in_name("GROOVE COASTER WAI WAI PARTY!!!! [0100EB500D92E800][1376256][1.0.21][UPD].nsp").as_deref(),
             Some("1.0.21")
         );
+    }
+
+    #[test]
+    fn sports_story_needs_its_1_0_5_update() {
+        const SPORTS: u64 = 0x010025b0100d0000;
+        assert_eq!(name(SPORTS), Some("Sports Story"));
+        assert_eq!(check(SPORTS, 327680, None, Some("1.0.5")), Ok(()));
+        // The main module's build ID as the 1.0.5 update's NSO header has it.
+        assert_eq!(check(SPORTS, 327680, Some("49a60b9fb8a62bf3e75e91325e8df74500000000000000000000000000000000"), None), Ok(()));
+        assert!(matches!(check(SPORTS, 327680, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(SPORTS, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn super_mario_rpg_needs_its_1_0_1_update() {
+        const SMRPG: u64 = 0x0100bc0018138000;
+        assert_eq!(name(SMRPG), Some("Super Mario RPG"));
+        assert_eq!(check(SMRPG, 65536, None, Some("1.0.1")), Ok(()));
+        // The main module's build ID as the 1.0.1 update's NSO header has it.
+        assert_eq!(check(SMRPG, 65536, Some("97f9664cfb2721546954cdeb3b303a4c00000000000000000000000000000000"), None), Ok(()));
+        assert!(matches!(check(SMRPG, 65536, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(SMRPG, 0, None, None).is_err());
     }
 
     #[test]
@@ -742,6 +873,18 @@ mod tests {
     }
 
     #[test]
+    fn mario_strikers_needs_its_1_3_2_update() {
+        const STRIKERS: u64 = 0x010019401051c000;
+        assert_eq!(name(STRIKERS), Some("Mario Strikers: Battle League"));
+        assert_eq!(check(STRIKERS, 393216, None, Some("1.3.2")), Ok(()));
+        // The main module's build ID as the 1.3.2 update's NSO header has it.
+        assert_eq!(check(STRIKERS, 393216, Some("2e90f0815b1f92a1cbf013b3f4d358f41d729f4e000000000000000000000000"), None), Ok(()));
+        // The base game's (1.0.0) is another build.
+        assert!(matches!(check(STRIKERS, 393216, Some("DFBC95E3F21EE63250792C41C3B6E8FDA374D99C"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(matches!(check(STRIKERS, 0, None, None), Err(Refusal::WrongVersion { .. })));
+    }
+
+    #[test]
     fn kingdom_hearts_hd_1_5_2_5_is_the_game_without_updates() {
         const KH: u64 = 0x010090c022978000;
         assert_eq!(name(KH), Some("Kingdom Hearts HD 1.5+2.5 ReMIX"));
@@ -768,6 +911,56 @@ mod tests {
             version_in_name("Bayonetta™ [010076F0049A2800][v65536][1.1].nsp").as_deref(),
             Some("1.1")
         );
+    }
+
+    #[test]
+    fn bayonetta_2_needs_its_1_2_update() {
+        const BAYONETTA_2: u64 = 0x01007960049a0000;
+        assert_eq!(name(BAYONETTA_2), Some("Bayonetta 2"));
+        assert_eq!(check(BAYONETTA_2, 131072, None, Some("1.2")), Ok(()));
+        // The main module's build ID as the update's NSO header has it.
+        assert_eq!(check(BAYONETTA_2, 131072, Some("f19b2e01e1794f933a9720c1404bb6f600000000000000000000000000000000"), None), Ok(()));
+        assert!(matches!(check(BAYONETTA_2, 0, None, None), Err(Refusal::WrongVersion { .. })));
+        assert_eq!(
+            version_in_name("Bayonetta™ 2 [01007960049A0800][v131072][1.2].nsp").as_deref(),
+            Some("1.2")
+        );
+    }
+
+    #[test]
+    fn mario_and_luigi_brothership_is_the_game_without_updates() {
+        const ML: u64 = 0x01006d0017f7a000;
+        assert_eq!(name(ML), Some("Mario & Luigi: Brothership"));
+        assert_eq!(check(ML, 0, None, None), Ok(()));
+        // The main module's build ID as the game's NSO header has it.
+        assert_eq!(check(ML, 0, Some("59874c9b530095ace0298b938d8e5ea700000000000000000000000000000000"), None), Ok(()));
+        assert!(matches!(check(ML, 0, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(matches!(check(ML, 65536, None, None), Err(Refusal::WrongVersion { .. })));
+    }
+
+    #[test]
+    fn super_mario_bros_wonder_needs_its_1_2_1_update() {
+        const WONDER: u64 = 0x010015100b514000;
+        assert_eq!(name(WONDER), Some("Super Mario Bros. Wonder"));
+        assert_eq!(check(WONDER, 327680, None, Some("1.2.1")), Ok(()));
+        // The main module's build ID as 1.2.1's NSO header has it.
+        assert_eq!(check(WONDER, 327680, Some("ff773e90972d544eb79406eaa65396d53c43efb9000000000000000000000000"), None), Ok(()));
+        // 1.0.0's code (another build) and the base game alone are refused.
+        assert!(matches!(check(WONDER, 327680, Some("CD6E42AEE7934F4D8393CD43893AE25EDC83D338"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(matches!(check(WONDER, 0, None, None), Err(Refusal::WrongVersion { .. })));
+    }
+
+    #[test]
+    fn shining_pearl_takes_1_3_0_or_1_1_1() {
+        const SP: u64 = 0x010018e011d92000;
+        assert_eq!(name(SP), Some("Pokémon Shining Pearl"));
+        assert_eq!(check(SP, 196608, None, Some("1.3.0")), Ok(()));
+        assert_eq!(check(SP, 131072, None, Some("1.1.1")), Ok(()));
+        // The main module's build IDs as the updates' NSO headers have them.
+        assert_eq!(check(SP, 196608, Some("5d3a3b56321ffd4cb5b5aedc62550afb00000000000000000000000000000000"), None), Ok(()));
+        assert_eq!(check(SP, 131072, Some("3c70cae153df0b4f8a7b24c60fd8d0e700000000000000000000000000000000"), None), Ok(()));
+        assert!(matches!(check(SP, 196608, Some("3C70CAE153DF0B4F8A7B24C60FD8D0E7"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(matches!(check(SP, 0, None, None), Err(Refusal::WrongVersion { .. })));
     }
 
     #[test]

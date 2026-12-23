@@ -442,6 +442,24 @@ pub fn keyboard_text() -> String {
         .unwrap_or_else(|| DEFAULT_KEYBOARD_TEXT.to_string())
 }
 
+// The log says that text was asked for and typed, never the text: logs go
+// into problem reports, and it can be a name, a message or a password. The
+// game's question is left out too (it can hold a name typed before).
+fn keyboard_asks(p: &crate::swkbd::Prompt) -> String {
+    format!(
+        "[swrc] applet: software keyboard asks for text (up to {} characters, starting with {})",
+        p.max_len,
+        p.initial.chars().count()
+    )
+}
+
+fn keyboard_answered(text: Option<&str>) -> String {
+    match text {
+        Some(t) => format!("[swrc] applet: software keyboard: the player entered {} characters", t.chars().count()),
+        None => "[swrc] applet: software keyboard: the player cancelled".into(),
+    }
+}
+
 /// Storages the game created recently, so the keyboard can read its
 /// settings from the one the game pushes in (pushed objects aren't resolved
 /// here).
@@ -756,15 +774,9 @@ impl Service for LibraryApplet {
                     let prompt = keyboard_prompt(&config);
                     let utf8 = config[0x3BD] != 0;
                     let (output, out, finished) = (self.output.clone(), self.out.clone(), self.finished.clone());
-                    ctx.log.push(format!(
-                        "[swrc] applet: software keyboard asks \"{}\" (up to {} characters, starting with \"{}\")",
-                        prompt.header, prompt.max_len, prompt.initial
-                    ));
+                    ctx.log.push(keyboard_asks(&prompt));
                     let reply = Box::new(move |text: Option<String>| {
-                        match &text {
-                            Some(t) => eprintln!("[swrc] applet: software keyboard: the player entered \"{t}\""),
-                            None => eprintln!("[swrc] applet: software keyboard: the player cancelled"),
-                        }
+                        eprintln!("{}", keyboard_answered(text.as_deref()));
                         output
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -807,7 +819,7 @@ impl Service for LibraryApplet {
                     self.output.lock().unwrap_or_else(|e| e.into_inner()).push_back(a);
                 }
                 if self.id == APPLET_SWKBD {
-                    ctx.log.push(format!("[swrc] applet: software keyboard answers \"{}\"", keyboard_text()));
+                    ctx.log.push(format!("[swrc] applet: software keyboard answers by itself ({} characters)", keyboard_text().chars().count()));
                 }
                 if self.id == APPLET_MII_EDIT {
                     ctx.log.push(format!(
@@ -876,6 +888,14 @@ mod page_tests {
 #[cfg(test)]
 mod keyboard_tests {
     use super::*;
+
+    #[test]
+    fn the_log_has_lengths_not_text() {
+        let p = crate::swkbd::Prompt { header: "Sam's town?".into(), initial: "Eevee".into(), max_len: 12, ..Default::default() };
+        assert_eq!(keyboard_asks(&p), "[swrc] applet: software keyboard asks for text (up to 12 characters, starting with 5)");
+        assert_eq!(keyboard_answered(Some("Bébé")), "[swrc] applet: software keyboard: the player entered 4 characters");
+        assert!(keyboard_answered(None).ends_with("cancelled"));
+    }
 
     #[test]
     fn reads_keyboard_settings_and_answers() {

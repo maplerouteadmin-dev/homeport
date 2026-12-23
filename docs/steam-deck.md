@@ -100,9 +100,15 @@ the Deck.
 Press **Add to Steam** next to Play (or run `swrc-gui --add-to-steam`,
 which uses the settings Homeport saved). Homeport adds the game to your
 Steam library as a non-Steam game, under its own name, with library
-artwork made from its icon (it keeps a backup, `shortcuts.vdf.bak`). Then
+artwork made from its icon (it keeps a backup, `shortcuts.vdf.bak`). With
+your own free SteamGridDB API key (steamgriddb.com > Preferences > API, put
+in Troubleshooting tools), the grid, hero, logo and icon come from
+SteamGridDB instead; pictures you set in Steam yourself stay. Then
 restart Steam (in Game Mode: Steam button > Power > Restart Steam). The game
 is under Non-Steam in your library.
+
+A portable copy of a game (Properties > Make a portable copy…) adds itself
+the same way: `./play.sh --add-to-steam` in its folder, then restart Steam.
 
 On a Deck the game starts in handheld mode (F1 > Graphics > Console
 mode), and Screen shape keeps the picture 16:9 on the Deck's 16:10 screen

@@ -1268,8 +1268,11 @@ impl Resources {
     }
 
     /// A sampler from a pool descriptor (min, mag, wrap s/t/r, lod min/max/bias).
-    pub fn sampler(&mut self, dev: &Device, desc: &[u8; 32], compare: bool) -> Result<vk::Sampler, String> {
-        let aniso = crate::graphics::anisotropy();
+    /// `mipped`: the texture has more than one mip level. In games whose
+    /// single-level textures are lookup tables (vk::plain_flat_textures:
+    /// Pokémon BD/SP), forced anisotropic filtering is for those only.
+    pub fn sampler(&mut self, dev: &Device, desc: &[u8; 32], compare: bool, mipped: bool) -> Result<vk::Sampler, String> {
+        let aniso = if mipped || !super::plain_flat_textures() { crate::graphics::anisotropy() } else { 1 };
         let key = (*desc, compare, aniso);
         if let Some((_, sampler)) = self.last_sampler.iter().flatten().find(|(last, _)| *last == key) {
             return Ok(*sampler);
@@ -1886,7 +1889,7 @@ impl Backend {
                             }
                             // The view the shader's sampler type needs, with the texture's swizzle.
                             let view = if own && !in_loop { self.self_copy_view(k, want, *swizzle) } else { self.sample_view(k, want, *swizzle) };
-                            let s = self.res.sampler(&self.dev, sampler, shadow)?;
+                            let s = self.res.sampler(&self.dev, sampler, shadow, surface.levels > 1)?;
                             view.map(|v| (v, s))
                         }
                         Err(_) => None,
@@ -1913,7 +1916,7 @@ impl Backend {
                             self.barrier();
                         }
                         let s = if shadow {
-                            self.res.sampler(&self.dev, &[0; 32], true)?
+                            self.res.sampler(&self.dev, &[0; 32], true, false)?
                         } else {
                             self.res.dummy_sampler
                         };

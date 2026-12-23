@@ -218,6 +218,8 @@ fn release_locked(s: &mut Sched, id: u64) {
 
 /// Gives the calling thread's core up (it is about to block).
 pub fn release() {
+    // Waiting from here to `acquire`: a paused thread counts as stopped.
+    crate::suspend::waiting();
     if !enabled() {
         return;
     }
@@ -232,6 +234,11 @@ pub fn release() {
 /// Waits for the calling thread's core. `yielded`: the thread gave the core
 /// up voluntarily and goes behind threads of its priority.
 pub fn acquire(yielded: bool) {
+    acquire_timed(yielded);
+    crate::suspend::waking();
+}
+
+fn acquire_timed(yielded: bool) {
     if !enabled() {
         return;
     }
@@ -367,14 +374,24 @@ pub fn poll() {
         }
     };
     if act {
+        // At a function entry the thread's registers are all in its Cpu:
+        // waiting for its core it counts as stopped for a pause (else a
+        // thread pausing it from that core would wait for it forever), and
+        // parks on its way back if paused.
+        crate::suspend::left();
+        crate::suspend::waiting();
         acquire(false);
+        crate::suspend::entering();
     }
 }
 
 /// Runs `f` (a host-side wait) with the core released.
 pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
     if !enabled() {
-        return f();
+        crate::suspend::waiting();
+        let r = f();
+        crate::suspend::waking();
+        return r;
     }
     release();
     let r = f();

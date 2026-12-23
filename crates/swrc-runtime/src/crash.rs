@@ -77,6 +77,17 @@ pub fn enter(cpu: *const crate::cpu::Cpu) {
     }
 }
 
+/// The calling thread's guest code has ended (its CPU state is freed next):
+/// stack dumps leave it out. (Its handle stays open: a sampler may hold a
+/// copy of the list.)
+pub fn leave(cpu: *const crate::cpu::Cpu) {
+    CURRENT.with(|c| c.set(0));
+    #[cfg(windows)]
+    THREADS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, c)| *c != cpu as usize);
+    #[cfg(not(windows))]
+    let _ = cpu;
+}
+
 /// Host profiler (SWRC_PROFILE=1): every millisecond, unwinds each guest
 /// thread's host stack and counts the executable's return addresses, self
 /// (leaf) and inclusive; writes profile_host.txt (rva, self, inclusive) every
@@ -687,6 +698,23 @@ fn backtrace_of(cpu: *const crate::cpu::Cpu, mem_base: usize) -> Vec<u64> {
     if cpu.is_null() {
         return Vec::new();
     }
+    // The state may belong to a thread that ends while the list is read
+    // (its state freed): on Windows read so that freed memory gives up
+    // instead of faulting.
+    #[cfg(windows)]
+    let (mut fp, lr) = {
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut v = [0u64; 2];
+        let mut got = 0usize;
+        let at = unsafe { std::ptr::addr_of!((*cpu).x[29]) };
+        let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, v.as_mut_ptr() as *mut _, 16, &mut got) };
+        if ok == 0 || got != 16 {
+            return Vec::new();
+        }
+        (v[0], v[1])
+    };
+    #[cfg(not(windows))]
     let (mut fp, lr) = unsafe { ((*cpu).x[29], (*cpu).x[30]) };
     let mut out = vec![lr];
     let stack = crate::kernel::layout::STACK_BASE..crate::kernel::layout::STACK_BASE + crate::kernel::layout::STACK_SIZE;

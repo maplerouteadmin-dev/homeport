@@ -1,0 +1,69 @@
+# Bayonetta 2: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 22 December 2026:
+# boots to the title, menus, a new game through the prologue's long
+# narration, the Christmas cutscene and the combat lessons to the fight on
+# the fighter jet (playable); with the 1.2 update. Same PlatinumGames
+# engine as Bayonetta: it needs nvnCommandBufferDownsample executed (its
+# picture is resolved into the window textures with it). Wwise sound.
+# Dec 22 (0.4.1): played on to the jet-to-jet jumps and the Belief boss
+# fight on the bridge; 60 fps; sound plays. Evening: draws wait for their
+# shaders (quirk; ~3700 draws were left out on an empty cache). Steam Deck:
+# 32-39 fps in the jet fight, saving and continuing; title and menus ~38 fps.
+# Night: the menu "crackle" was the sound dump (SWRC_SOUND_DUMP put two
+# outputs' buffers one after another: Wwise and the attract movie's CRI
+# sound); per output the music is clean on the Deck (271e870).
+
+title_id = "01007960049A0000"
+name = "Bayonetta 2"
+versions = ["1.2"]
+tested_version = "1.2"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "Boot to the title screen"
+status = "pass"
+
+[[checkpoint]]
+name = "A new game through the prologue's narration and cutscenes"
+status = "pass"
+
+[[checkpoint]]
+name = "The combat lessons: punch, kick, combos, shooting, evading, Witch Time"
+status = "pass"
+
+[[checkpoint]]
+name = "The fight on the fighter jet"
+status = "pass"
+
+[[checkpoint]]
+name = "Verse 1 on the jets cleared: Umbran Climax lesson, the results screen"
+status = "pass"
+
+[[checkpoint]]
+name = "Jumping from jet to jet onto the train (B as Bayonetta lands)"
+status = "pass"
+
+[[checkpoint]]
+name = "Continue from an autosave; the Continue? screen after a death"
+status = "pass"
+
+[[checkpoint]]
+name = "The Belief boss fight on the bridge (played, not beaten by the test script)"
+status = "open"
+
+[[checkpoint]]
+name = "Chapter I and beyond"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck: the jet fight at 32-39 fps, saving and continuing"
+status = "pass"
+
+[[checkpoint]]
+name = "Steam Deck: title and menu music without crackling (menus run at about 38 fps there)"
+status = "pass"
+
+[[checkpoint]]
+name = "Empty shader cache: no draws left out"
+status = "pass"

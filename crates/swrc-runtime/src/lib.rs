@@ -2,6 +2,9 @@
 //! Switch software. Loads a module built by `swrc build`, gives it a guest
 //! address space and answers its system calls and IPC requests.
 
+#[macro_use]
+mod say;
+
 pub mod audio;
 pub mod calltrace;
 pub mod cpu;
@@ -35,6 +38,7 @@ pub mod movie;
 pub mod net;
 pub mod nvn;
 pub mod party;
+pub mod playlock;
 pub mod present;
 pub mod prompts;
 pub mod quirks;
@@ -45,10 +49,12 @@ pub mod saveinfo;
 pub mod savepicker;
 pub mod sched;
 pub mod smo;
+pub mod stop_signal;
 mod sv_plants;
 pub mod services;
 pub mod shader;
 pub mod stats;
+pub mod suspend;
 pub mod svc;
 pub mod swkbd;
 pub mod threads;

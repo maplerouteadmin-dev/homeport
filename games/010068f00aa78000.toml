@@ -1,0 +1,43 @@
+# Final Fantasy XV Pocket Edition HD: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 22 December 2026:
+# Unity 5.6 (IL2CPP, NintendoSDK 3.5); boots to the title at 60 fps, a new
+# game plays its opening, the car push and Hammerhead with Noctis walking
+# (docked and handheld) on the PC; Steam Deck untested. Needed: the kernel's
+# thread pause and context calls (its garbage collector), three recompile
+# settings (games/010068f00aa78000.recomp.toml) and a quirk (the left stick
+# is read from the handheld controls when docked).
+
+title_id = "010068F00AA78000"
+name = "FINAL FANTASY XV POCKET EDITION HD"
+versions = ["1.1.0"]
+tested_version = "1.1.0"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "Boot to the title screen"
+status = "pass"
+
+[[checkpoint]]
+name = "New game: the opening in Insomnia, pushing the car (hold Y)"
+status = "pass"
+
+[[checkpoint]]
+name = "Hammerhead: Noctis walks with the left stick, docked and handheld"
+status = "pass"
+
+[[checkpoint]]
+name = "The first battle"
+status = "open"
+
+[[checkpoint]]
+name = "Its autosave, continued in a fresh start"
+status = "pass"
+
+[[checkpoint]]
+name = "Soak: two hours unattended"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

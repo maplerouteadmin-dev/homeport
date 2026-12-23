@@ -50,6 +50,15 @@ pub fn warp32_stages() -> vk::ShaderStageFlags {
     vk::ShaderStageFlags::from_raw(WARP32_STAGES.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+static HOST_IMPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game: guest memory imported in place even on AMD's Linux drivers
+/// (a Steam Deck), as SWRC_HOST_IMPORT=1 does (quirks.rs: Shining Pearl).
+/// Set before the device is made. SWRC_NO_HOST_IMPORT=1: off.
+pub fn set_host_import(on: bool) {
+    HOST_IMPORT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 static IMPORT_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Where guest memory is copied to the GPU (AMD on Linux), the pools the
@@ -206,6 +215,23 @@ pub fn set_view_carry(on: bool) {
 
 pub fn view_carry() -> bool {
     VIEW_CARRY.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_VIEW_CARRY")
+}
+
+static PLAIN_FLAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Textures of one mip level are sampled without the forced anisotropic
+/// filtering (Graphics settings): on a single-level lookup table it averages
+/// texels across the table's slices where the coordinates jump between
+/// pixels (Pokémon BD/SP's colour-grading strip: green and cyan speckles at
+/// bright edges). Other games keep it for those textures too (one-level
+/// ground and decals seen at an angle). Per game (quirks.rs);
+/// SWRC_NO_PLAIN_FLAT=1 turns it off (comparing).
+pub fn set_plain_flat_textures(on: bool) {
+    PLAIN_FLAT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn plain_flat_textures() -> bool {
+    PLAIN_FLAT.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_PLAIN_FLAT")
 }
 
 static SELF_READS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -436,6 +462,8 @@ impl Device {
         };
         let import_wanted = if crate::env_flag!("SWRC_HOST_IMPORT") {
             true
+        } else if HOST_IMPORT.load(std::sync::atomic::Ordering::Relaxed) {
+            !crate::env_flag!("SWRC_NO_HOST_IMPORT")
         } else {
             !amd_linux && !crate::env_flag!("SWRC_NO_HOST_IMPORT")
         };

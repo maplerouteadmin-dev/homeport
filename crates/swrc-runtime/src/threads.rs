@@ -198,6 +198,7 @@ fn dispatch_inner(g: &mut Guard, cv: &Condvar, cpu: &mut Cpu, imm: u32) -> bool 
         0x09 => {
             let r = match (g.thread_by_handle(x[0] as u32, me), g.spawner.clone()) {
                 (Some(t), Some(spawn)) if !t.started.swap(true, Ordering::SeqCst) => {
+                    crate::suspend::prepare(t.id);
                     spawn(t);
                     0
                 }
@@ -300,6 +301,31 @@ fn dispatch_inner(g: &mut Guard, cv: &Condvar, cpu: &mut Cpu, imm: u32) -> bool 
         0x35 => {
             let r = signal_to_address(g, x[0], x[1] as u32, x[2] as u32, x[3] as i32);
             cpu.x[0] = r.err().unwrap_or(0) as u64;
+        }
+        // SetThreadActivity(handle, 0 runnable / 1 paused): a stop-the-world
+        // garbage collector's pause (suspend.rs).
+        0x32 => {
+            cpu.x[0] = match g.thread_by_handle(x[0] as u32, me) {
+                Some(t) if t.id == me => result::BUSY,
+                Some(t) if x[1] <= 1 => match crate::suspend::set_activity(t.id, x[1] == 1) {
+                    Ok(()) => 0,
+                    Err(_) => result::INVALID_STATE,
+                },
+                Some(_) => result::INVALID_ENUM_VALUE,
+                None => result::INVALID_HANDLE,
+            } as u64;
+        }
+        // GetThreadContext3(out, handle): a paused thread's registers, once it
+        // has stopped (waited for without the kernel lock).
+        0x33 => {
+            cpu.x[0] = match g.thread_by_handle(x[1] as u32, me) {
+                Some(t) if t.id != me => match MutexGuard::unlocked(g, || crate::suspend::context(t.id)) {
+                    Ok(ctx) => g.mem.write(x[0], &ctx).err().unwrap_or(0),
+                    Err(_) => result::INVALID_STATE,
+                },
+                Some(_) => result::BUSY,
+                None => result::INVALID_HANDLE,
+            } as u64;
         }
         // GetThreadId(_, handle)
         0x25 => {

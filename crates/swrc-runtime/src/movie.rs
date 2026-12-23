@@ -101,6 +101,13 @@ const FLAG_EOS: u32 = 4;
 /// audio and video, and its video output ring 32 entries unchecked.
 const INPUTS: usize = 8;
 const VIDEO_OUTPUTS: usize = 4;
+/// Video output buffers for a title that wants more pictures decoded ahead
+/// than VIDEO_OUTPUTS before it starts showing any (a quirk; 0: the default).
+static VIDEO_OUTPUTS_FOR_TITLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_video_outputs(n: usize) {
+    VIDEO_OUTPUTS_FOR_TITLE.store(n, Ordering::Relaxed);
+}
 const AUDIO_OUTPUTS: usize = 8;
 const INPUT_CAPACITY: u64 = 4 << 20;
 
@@ -290,7 +297,14 @@ impl Dec {
         self.kind == VORBIS
     }
     fn max_outputs(&self) -> usize {
-        if self.audio() { AUDIO_OUTPUTS } else { VIDEO_OUTPUTS }
+        if self.audio() {
+            AUDIO_OUTPUTS
+        } else {
+            match VIDEO_OUTPUTS_FOR_TITLE.load(Ordering::Relaxed) {
+                0 => VIDEO_OUTPUTS,
+                n => n,
+            }
+        }
     }
     /// Microseconds of playback by the wall clock, from the first picture.
     fn elapsed_us(&self) -> Option<i64> {

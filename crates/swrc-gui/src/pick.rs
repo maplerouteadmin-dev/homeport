@@ -28,6 +28,8 @@ pub enum Target {
     SyncFolder,
     /// A mod's folder (Advanced > Mods).
     ModFolder,
+    /// Where a portable copy of a game goes (Properties).
+    Portable,
 }
 
 impl Target {
@@ -44,6 +46,7 @@ impl Target {
             Target::Library => "Choose a folder for your games",
             Target::SyncFolder => "Choose a folder your computers share",
             Target::ModFolder => "Choose a mod's folder (with a romfs folder or code patches in it)",
+            Target::Portable => "Choose where the portable copy goes",
         }
     }
 

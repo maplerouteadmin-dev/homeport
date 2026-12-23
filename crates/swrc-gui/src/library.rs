@@ -178,6 +178,8 @@ pub fn folder_size(p: &Path) -> u64 {
         .sum()
 }
 
+const MARKERS: [&str; 2] = [crate::net::PLAYING, crate::net::RUNNING];
+
 /// Moves the game folder `from` into the library `to_library`, as the
 /// folder `name` there. On the same drive it is renamed; across drives
 /// every file is copied (`progress(done, total)` in bytes), the copy
@@ -186,8 +188,25 @@ pub fn move_game(from: &Path, to_library: &Path, name: &str, progress: &mut dyn 
     move_game_via(from, to_library, name, progress, same_drive(from, to_library))
 }
 
+/// Err while the game is copied, played (from Steam too) or being prepared.
+/// On Linux nothing else stops the move: a running game went on saving into
+/// the folder that was then deleted.
+pub fn free_to_move(game: &Path) -> Result<(), String> {
+    crate::net::not_copying(game)?;
+    crate::net::settle(game);
+    if crate::net::playing(game) {
+        return Err("This game is being played or moved. Close it first, then move it. (Not open? Play it once and close it.)".into());
+    }
+    // (One stopped part way may move, to a drive with more room.)
+    if crate::net::preparing(game) {
+        return Err("This game is being prepared. Move it when that's done.".into());
+    }
+    Ok(())
+}
+
 /// As `move_game`; `rename` false copies as across drives (tests).
 fn move_game_via(from: &Path, to_library: &Path, name: &str, progress: &mut dyn FnMut(u64, u64), rename: bool) -> Result<PathBuf, String> {
+    free_to_move(from)?;
     let to = to_library.join(name);
     if to.exists() {
         return Err(format!("{} already exists: move or rename it first.", to.display()));
@@ -217,7 +236,9 @@ fn move_game_via(from: &Path, to_library: &Path, name: &str, progress: &mut dyn 
     if rename && std::fs::rename(from, &to).is_ok() {
         return Ok(to);
     }
-    let total = folder_size(from);
+    // Without the markers, which aren't copied.
+    let markers: u64 = MARKERS.iter().filter_map(|m| std::fs::metadata(from.join(m)).ok()).map(|m| m.len()).sum();
+    let total = folder_size(from) - markers;
     if let Some(free) = free_at(to_library)
         && free < total + (1u64 << 30)
     {
@@ -231,7 +252,7 @@ fn move_game_via(from: &Path, to_library: &Path, name: &str, progress: &mut dyn 
     // Save sync (Homeport's helper runs on its own) leaves the game alone
     // while it's copied, as while it's played: a save brought in after its
     // folder was copied would go with the old folder.
-    crate::net::set_playing(from, true);
+    crate::net::start_playing(from)?;
     let mut done = 0u64;
     let copied = copy_tree(from, &to, &mut done, total, progress);
     let check = copied.and_then(|_| {
@@ -242,7 +263,6 @@ fn move_game_via(from: &Path, to_library: &Path, name: &str, progress: &mut dyn 
             Err(format!("the copy has {} of {}", size_text(now), size_text(total)))
         }
     });
-    crate::net::set_playing(&to, false);
     if let Err(e) = check {
         // The original is untouched; the partial copy goes.
         crate::net::set_playing(from, false);
@@ -255,6 +275,9 @@ fn move_game_via(from: &Path, to_library: &Path, name: &str, progress: &mut dyn 
     let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let aside = from.with_file_name(format!(".{name}.moved-away"));
     let _ = std::fs::remove_dir_all(&aside);
+    // Windows doesn't rename a folder with a file open in it: the marker
+    // stays, not held for this moment.
+    crate::net::let_go(from);
     if let Err(e) = std::fs::rename(from, &aside) {
         crate::net::set_playing(from, false);
         let _ = std::fs::remove_dir_all(&to);
@@ -272,6 +295,10 @@ fn copy_tree(from: &Path, to: &Path, done: &mut u64, total: u64, progress: &mut 
     std::fs::create_dir_all(to).map_err(|e| format!("could not make {}: {e}", to.display()))?;
     for e in std::fs::read_dir(from).map_err(|e| format!("could not read {}: {e}", from.display()))? {
         let e = e.map_err(|e| e.to_string())?;
+        // The markers belong to where the game is now (and are held locked).
+        if MARKERS.iter().any(|m| e.file_name() == *m) {
+            continue;
+        }
         let (src, dst) = (e.path(), to.join(e.file_name()));
         if e.file_type().map_err(|e| e.to_string())?.is_dir() {
             copy_tree(&src, &dst, done, total, progress)?;
@@ -349,6 +376,37 @@ mod tests {
             assert!(back.join("meta.json").is_file() && !back.join(".homeport_playing").exists());
             assert!(!base.join("new").join("My Game").exists(), "the copy is taken back");
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Played, or being prepared: not moved, whichever way the move goes.
+    #[test]
+    fn a_game_in_use_stays_where_it_is() {
+        use crate::net;
+        let base = std::env::temp_dir().join(format!("hp_lib_used_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let game = base.join("old").join("My Game");
+        std::fs::create_dir_all(game.join("save")).unwrap();
+        std::fs::write(game.join("save").join("main"), b"mine").unwrap();
+        let go = |rename| move_game_via(&game, &base.join("new"), "My Game", &mut |_, _| {}, rename);
+        for rename in [true, false] {
+            net::start_playing(&game).unwrap();
+            assert!(go(rename).unwrap_err().contains("being played"));
+            assert!(net::playing(&game));
+            net::set_playing(&game, false);
+            let marker = std::fs::File::create(game.join(crate::games::PREPARING)).unwrap();
+            marker.try_lock().unwrap();
+            assert!(go(rename).unwrap_err().contains("being prepared"));
+            drop(marker);
+            assert_eq!(std::fs::read(game.join("save").join("main")).unwrap(), b"mine");
+            assert!(!base.join("new").join("My Game").exists());
+        }
+        // One that stopped part way moves (to a drive with room for it), and
+        // so does one with a marker of a session that was cut off.
+        std::fs::write(game.join(net::PLAYING), "own 5\n").unwrap();
+        let moved = go(false).unwrap();
+        assert!(moved.join(crate::games::PREPARING).exists() && !moved.join(net::PLAYING).exists());
+        assert!(!game.exists() && !net::playing(&moved));
         let _ = std::fs::remove_dir_all(&base);
     }
 

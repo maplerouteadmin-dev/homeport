@@ -38,6 +38,14 @@ const WORKED_AFTER: u64 = 10 * 60;
 /// Copies of a save, made before an older version opens it.
 const SAVE_COPIES: usize = 2;
 
+/// The first version whose `swrc` keeps a collection's saves in one place
+/// when one of its games is started directly (start.rs). An older one
+/// would offer an empty save in that game's own folder.
+const START_WITH: &str = "0.4.1";
+
+/// The first version that holds net::RUNNING while it plays.
+const PLAY_LOCK: &str = "0.4.1";
+
 const NAME: &str = "homeport_runtime.json";
 const EXE: &str = if cfg!(windows) { ".exe" } else { "" };
 
@@ -306,6 +314,13 @@ pub struct Picked {
     older: bool,
 }
 
+impl Picked {
+    /// Whether it says itself that it runs (net::RUNNING).
+    pub fn holds_its_own(&self) -> bool {
+        !newer(PLAY_LOCK, &self.version)
+    }
+}
+
 /// Which version plays the game in `folder`, and `args` (games::play_args)
 /// as it understands them. Both ways of starting a game come through here.
 pub fn pick(folder: &Path, args: &[OsString]) -> Result<Picked, String> {
@@ -314,12 +329,16 @@ pub fn pick(folder: &Path, args: &[OsString]) -> Result<Picked, String> {
     let s = State::load(folder);
     let mut note = None;
     if let Some(v) = s.chosen.as_ref().filter(|v| **v != now) {
+        let direct = crate::start::chosen_name(folder).filter(|_| crate::start::chosen(folder) != 0 && newer(START_WITH, v));
+        let args = if direct.is_some() { &crate::start::menu_args(folder, args) } else { args };
         match dir().ok_or_else(String::new).and_then(|d| kept(&d, v, args)) {
             Ok((exe, args)) => {
+                let note = direct.map(|name| format!("Homeport {v} can't start {name} directly: choose it in the collection's menu."));
                 // The shader translator is beside Homeport, not beside it.
                 let tool = cli.parent().and_then(translator).filter(|_| std::env::var_os("SWRC_XLATE").is_none());
-                let env = tool.map(|t| ("SWRC_XLATE".into(), t.display().to_string())).into_iter().collect();
-                return Ok(Picked { exe, older: newer(&now, v), version: v.clone(), args, env, note: None });
+                let told = note.clone().map(|n| ("SWRC_NOTICE".into(), n));
+                let env = tool.map(|t| ("SWRC_XLATE".into(), t.display().to_string())).into_iter().chain(told).collect();
+                return Ok(Picked { exe, older: newer(&now, v), version: v.clone(), args, env, note });
             }
             Err(why) => note = Some(format!("{why} This game is playing with the newest one, {now}.")),
         }
@@ -376,7 +395,7 @@ fn fit(args: &[OsString], help: &str) -> Option<Vec<OsString>> {
 }
 
 /// The shader translator the `swrc` in `dir` uses (it looks there itself).
-fn translator(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn translator(dir: &Path) -> Option<PathBuf> {
     let names = [if cfg!(windows) { "swrc_xlate.exe" } else { "swrc_xlate" }, "swrc_xlate.dll"];
     let places = [dir.to_path_buf(), dir.join("xlate"), dir.join("../xlate"), dir.join("../../xlate")];
     places.iter().flat_map(|d| names.map(|n| d.join(n))).find(|p| p.is_file())

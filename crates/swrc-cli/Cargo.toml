@@ -1,6 +1,6 @@
 [package]
 name = "swrc-cli"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 
 [dependencies]
@@ -8,6 +8,8 @@ flate2 = "1"
 anyhow.workspace = true
 clap.workspace = true
 hex.workspace = true
+lz4_flex.workspace = true
+ruzstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

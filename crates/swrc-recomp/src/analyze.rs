@@ -39,6 +39,24 @@ pub struct Program {
 }
 
 /// How a direct branch target is treated from inside function `start`.
+/// The address of the next function's frame push at or after `a`, past at
+/// most eight `nop`s (config `end_at_prologues`): `stp x29, x30, [sp, #-n]!`,
+/// or `sub sp, sp, #n` when there was padding.
+fn frame_push_after(img: &Image, a: u64) -> Option<u64> {
+    const NOP: u32 = 0xd503_201f;
+    let mut at = a;
+    for _ in 0..8 {
+        if img.read_u32(at)? != NOP {
+            break;
+        }
+        at += 4;
+    }
+    let w = img.read_u32(at)?;
+    let push = w & 0xffc0_7fff == 0xa980_7bfd;
+    let sub_sp = at != a && w & 0xff80_03ff == 0xd100_03ff;
+    (img.in_text(at) && (push || sub_sp)).then_some(at)
+}
+
 fn is_tail_call(img: &Image, strong: &BTreeSet<u64>, start: u64, t: u64) -> bool {
     if t == start {
         return false;
@@ -93,6 +111,7 @@ pub fn analyze(img: &Image, cfg: &Config) -> Program {
 /// [`analyze`] reporting (functions found, found + still queued) as it goes.
 pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Program {
     jumptable::follow_paths(cfg.follow_paths);
+    jumptable::live_index(cfg.live_index);
     // Strong function starts bound functions: entry, symbols, config, BL targets.
     let mut strong: BTreeSet<u64> = BTreeSet::new();
     strong.insert(img.entry);
@@ -134,6 +153,9 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
             }
         }
     }
+    // Where a function ends after a call (config `end_at_starts`): strong
+    // starts, and with `end_at_pointed` the code pointers found in data.
+    let pointed: Option<BTreeSet<u64>> = (cfg.end_at_starts && cfg.end_at_pointed).then(|| seeds.clone());
     // C++ exception landing pads: the unwinder resumes there, so each one is
     // entered as a function of its own. They stay weak starts so the function
     // holding them is still lifted in one piece.
@@ -195,6 +217,33 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
     skip.extend(hle_addresses(img, cfg).into_iter().map(|(a, _)| a));
 
     let mut prog = Program::default();
+    // Function starts right after a call and its nop padding
+    // (`end_at_padded_starts`): code reaching one, from any path, tail-calls
+    // it. Found before walking, so the split doesn't depend on which path a
+    // walk takes first. A start only known as a seed must look like a
+    // function, one whose branches stay at or after its start: a label
+    // inside a function (a loop head) would turn the loop into C recursion.
+    let padded: BTreeSet<u64> = if cfg.end_at_padded_starts {
+        let (mut weak, mut rejected) = (0, 0);
+        let set: BTreeSet<u64> = seeds
+            .iter()
+            .chain(strong.iter())
+            .copied()
+            .filter(|&a| a % 16 == 0 && after_padded_call(img, a))
+            .filter(|a| {
+                if strong.contains(a) {
+                    return true;
+                }
+                let ok = plausible_function_with(img, *a, !in_late(a)) && !branches_back(img, &seeds, *a);
+                if ok { weak += 1 } else { rejected += 1 }
+                ok
+            })
+            .collect();
+        eprintln!("end_at_padded_starts: {} function starts after a call, {weak} of them known only from pointers ({rejected} such not taken)", set.len());
+        set
+    } else {
+        BTreeSet::new()
+    };
     let mut queue: Vec<u64> = seeds.into_iter().rev().collect();
     let mut queued: BTreeSet<u64> = queue.iter().copied().collect();
     let mut tables = tables;
@@ -208,6 +257,7 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
     let mut origin: BTreeMap<u64, u64> = BTreeMap::new();
     let mut v8_left = v8;
     let mut relifts = 0;
+    let end_starts = pointed.as_ref().unwrap_or(&strong);
     for round in 0.. {
         while let Some(start) = queue.pop() {
             if prog.functions.contains_key(&start) || !img.in_text(start) {
@@ -215,7 +265,7 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
             }
             let block = stops.contains(&start);
             let from = origin.get(&start).copied().unwrap_or(start);
-            let (func, new_funcs, new_blocks) = walk(img, &strong, &stops, &tables, start, from, skip.contains(&start), block, cfg);
+            let (func, new_funcs, new_blocks) = walk(img, &strong, end_starts, &padded, &stops, &tables, start, from, skip.contains(&start), block, cfg);
             for t in new_blocks {
                 // (A block split off from a much earlier one is another
                 // function's, or too far for its registers to matter.)
@@ -336,6 +386,8 @@ fn v8_unreached(img: &Image, prog: &Program, lo: u64, hi: u64) -> Option<u64> {
 fn walk(
     img: &Image,
     strong: &BTreeSet<u64>,
+    end_starts: &BTreeSet<u64>,
+    padded: &BTreeSet<u64>,
     stops: &BTreeSet<u64>,
     tables: &BTreeMap<u64, Vec<u64>>,
     start: u64,
@@ -372,7 +424,7 @@ fn walk(
         if func.insns.contains_key(&a) || !img.in_text(a) {
             continue;
         }
-        if a != start && (stops.contains(&a) || ends.contains(&a)) {
+        if a != start && (stops.contains(&a) || ends.contains(&a) || padded.contains(&a)) {
             new_funcs.push(a);
             continue;
         }
@@ -382,10 +434,17 @@ fn walk(
             Flow::Next | Flow::IndirectCall(_) => todo.push(a + 4),
             Flow::Call(t) => {
                 new_funcs.push(*t);
-                if end_at_starts && strong.contains(&(a + 4)) {
+                if end_at_starts && end_starts.contains(&(a + 4)) {
                     ends.insert(a + 4);
                 }
-                todo.push(a + 4);
+                if cfg.end_at_prologues {
+                    if let Some(p) = frame_push_after(img, a + 4) {
+                        ends.insert(p);
+                    }
+                }
+                if !cfg.noreturn.contains(t) {
+                    todo.push(a + 4);
+                }
             }
             Flow::Branch(t) => {
                 if is_tail_call(img, strong, start, *t) {
@@ -439,6 +498,64 @@ fn walk(
     // bsearch/qsort comparators, thread entries, vtable-less dispatch.
     new_funcs.extend(code_pointers(img, &func, inline_switch_bases));
     (func, new_funcs, new_blocks)
+}
+
+/// Whether the code from `start` (its first 4096 instructions) branches
+/// back to before it, other than tail-calling a known start (`starts`):
+/// `start` is then a label inside a function (a loop head), not a function.
+/// The look stops at the next padded start (the code after a call that
+/// doesn't return is the next function's).
+fn branches_back(img: &Image, starts: &BTreeSet<u64>, start: u64) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![start];
+    while let Some(a) = todo.pop() {
+        if seen.len() > 4096 || !seen.insert(a) || !img.in_text(a) {
+            continue;
+        }
+        if a != start && a % 16 == 0 && starts.contains(&a) && after_padded_call(img, a) {
+            continue;
+        }
+        let Some(w) = img.read_u32(a) else { continue };
+        match lift(w, a).flow {
+            Flow::Next | Flow::Call(_) | Flow::IndirectCall(_) => todo.push(a + 4),
+            Flow::Branch(t) if t < start => {
+                if !starts.contains(&t) {
+                    return true;
+                }
+            }
+            Flow::Branch(t) => {
+                if !starts.contains(&t) {
+                    todo.push(t);
+                }
+            }
+            Flow::CondBranch { target, .. } => {
+                if target < start {
+                    return true;
+                }
+                todo.push(target);
+                todo.push(a + 4);
+            }
+            Flow::Return | Flow::IndirectJump(_) | Flow::Stop => {}
+        }
+    }
+    false
+}
+
+/// Whether `a` follows a call (`bl` or `blr`) and up to three `nop`s.
+fn after_padded_call(img: &Image, a: u64) -> bool {
+    let mut b = a;
+    for _ in 0..4 {
+        let Some(p) = b.checked_sub(4).filter(|p| img.in_text(*p)) else { return false };
+        let Some(w) = img.read_u32(p) else { return false };
+        if w & 0xFC00_0000 == 0x9400_0000 || w & 0xFFFF_FC1F == 0xD63F_0000 {
+            return true;
+        }
+        if w != 0xD503_201F {
+            return false;
+        }
+        b = p;
+    }
+    false
 }
 
 /// setjmp's names (C library and SDK spellings).
@@ -746,6 +863,58 @@ mod setjmp_tests {
     }
 
     #[test]
+    fn ends_at_a_padded_start() {
+        // bl throw; nop x3; then a function known only as a seed (here a
+        // landing pad): mov x0, x1; ret. The throw helper at 0x1040: brk.
+        let mut words = vec![0x9400_0010u32, 0xd503_201f, 0xd503_201f, 0xd503_201f, 0xaa01_03e0, 0xd65f_03c0];
+        words.resize(16, 0);
+        words.push(0xd420_0000);
+        let mut img = image_at(0x1000, &words);
+        img.landing_pads = vec![0x1010];
+        let off = Config::parse("pointer_scan = false\n").unwrap();
+        let prog = analyze(&img, &off);
+        assert!(prog.functions[&0x1000].insns.contains_key(&0x1014));
+        let on = Config::parse("pointer_scan = false\nend_at_padded_starts = true\n").unwrap();
+        let prog = analyze(&img, &on);
+        let f = &prog.functions[&0x1000];
+        assert!(f.insns.contains_key(&0x100c) && !f.insns.contains_key(&0x1010));
+        assert!(prog.functions.contains_key(&0x1010));
+        // The code after the call tail-calls the next function.
+        let files = crate::emit::generate(&prog, &img, 20_000);
+        let c: String = files.iter().filter(|f| f.path.starts_with("swrc_funcs_")).map(|f| String::from_utf8_lossy(&f.contents).into_owned()).collect();
+        assert!(c.contains("swrc_f_1010(c, m)"), "{c}");
+    }
+
+    #[test]
+    fn padded_start_doesnt_depend_on_the_path() {
+        // cbz x0, 1008; b 1010; bl throw; nop; 1010: a seed (mov x0, x1; ret).
+        // The walk reaches 0x1010 through the `b` first.
+        let mut words = vec![0xb400_0040u32, 0x1400_0003, 0x9400_000e, 0xd503_201f, 0xaa01_03e0, 0xd65f_03c0];
+        words.resize(16, 0);
+        words.push(0xd420_0000);
+        let mut img = image_at(0x1000, &words);
+        img.landing_pads = vec![0x1010];
+        let on = Config::parse("pointer_scan = false\nend_at_padded_starts = true\n").unwrap();
+        let prog = analyze(&img, &on);
+        assert!(!prog.functions[&0x1000].insns.contains_key(&0x1010));
+        assert!(prog.functions.contains_key(&0x1010));
+    }
+
+    #[test]
+    fn padded_label_inside_a_loop_stays() {
+        // 1000: bl 1040 (returns); nop x3; 1010: subs x0, x0, #1; b.ne 1000; ret.
+        // 0x1010 is a seed (a landing pad here) but branches back: a label.
+        let mut words = vec![0x9400_0010u32, 0xd503_201f, 0xd503_201f, 0xd503_201f, 0xf100_0400, 0x54ff_ff61, 0xd65f_03c0];
+        words.resize(16, 0);
+        words.push(0xd65f_03c0);
+        let mut img = image_at(0x1000, &words);
+        img.landing_pads = vec![0x1010];
+        let on = Config::parse("pointer_scan = false\nend_at_padded_starts = true\n").unwrap();
+        let prog = analyze(&img, &on);
+        assert!(prog.functions[&0x1000].insns.contains_key(&0x1014));
+    }
+
+    #[test]
     fn tells_a_switch_base_from_a_callback() {
         // adr x9, 1f; ldrb w10, [x8, x1]; add x9, x9, x10, lsl #2; br x9
         let img = image_at(0x1000, &[0x1000_0089, 0x3861_690a, 0x8b0a_0929, 0xd61f_0120, 0xd65f_03c0]);
@@ -753,6 +922,37 @@ mod setjmp_tests {
         // Civilization VII: adr x4, callback; mov w3, #132; ldr x7, [x8, #72]; br x7
         let img = image_at(0x1000, &[0x1000_0084, 0x5280_1083, 0xf940_2507, 0xd61f_00e0, 0xd65f_03c0]);
         assert!(!switch_base(&img, 0x1000));
+    }
+
+    #[test]
+    fn noreturn_calls_and_frame_pushes_end_functions() {
+        // Two Unity methods, each `stp x29, x30, [sp, #-16]!; bl throw; nop;
+        // nop`, then the throw helper (brk) at 0x1020.
+        let words = [
+            0xa9bf_7bfdu32,
+            0x9400_0007,
+            0xd503_201f,
+            0xd503_201f,
+            0xa9bf_7bfd,
+            0x9400_0003,
+            0xd503_201f,
+            0xd503_201f,
+            0xd420_0000,
+        ];
+        let img = image_at(0x1000, &words);
+        let first = |cfg: &str| {
+            let prog = analyze(&img, &Config::parse(cfg).unwrap());
+            (prog.functions[&0x1000].insns.keys().copied().collect::<Vec<_>>(), prog.functions.contains_key(&0x1010))
+        };
+        // As before: the first method runs on into the second.
+        let (insns, _) = first("pointer_scan = false\n");
+        assert!(insns.contains(&0x1010));
+        let (insns, second) = first("pointer_scan = false\nnoreturn = [0x1020]\n");
+        assert_eq!(insns, [0x1000, 0x1004]);
+        assert!(!second, "nothing else names the second method");
+        let (insns, second) = first("pointer_scan = false\nend_at_prologues = true\n");
+        assert_eq!(insns, [0x1000, 0x1004, 0x1008, 0x100c]);
+        assert!(second);
     }
 
     #[test]

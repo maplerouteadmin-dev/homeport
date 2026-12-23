@@ -144,6 +144,8 @@ pub fn save_kind(title_id: &str, user: &str) -> String {
 /// Deletes a game's build (recomp/, the unpacked RomFS and ExeFS, the
 /// image): its saves, pictures, settings and caches stay. Says how much.
 pub fn delete_build(folder: &Path) -> Result<String, String> {
+    crate::net::not_copying(folder)?;
+    crate::net::not_running(folder)?;
     fn size(p: &Path) -> u64 {
         std::fs::read_dir(p)
             .into_iter()
@@ -182,7 +184,7 @@ pub struct GameFile {
 }
 
 impl GameFile {
-    const NAME: &'static str = "homeport_game.json";
+    pub const NAME: &'static str = "homeport_game.json";
 
     pub fn read(folder: &Path) -> Option<GameFile> {
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(folder.join(Self::NAME)).ok()?).ok()?;
@@ -677,6 +679,9 @@ impl Slots {
             return Err("A game keeps at least one save.".into());
         }
         let slot = self.get(id).cloned().ok_or("no such save")?;
+        if self.current == id {
+            crate::net::not_running(folder)?;
+        }
         let src = folder.join(&slot.dir);
         if src.exists() {
             let safe: String = slot.name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
@@ -693,6 +698,41 @@ impl Slots {
             self.current = self.slots[0].id.clone();
         }
         Ok(())
+    }
+
+    /// Records a session that nobody saw end (net::settle): the game was
+    /// started at `from`, and last wrote its save when the newest file in
+    /// it was written. Nothing saved since: nothing to record.
+    pub fn interrupted(folder: &Path, from: u64) {
+        fn newest(dir: &Path) -> u64 {
+            std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| match e.file_type() {
+                    Ok(t) if t.is_dir() => newest(&e.path()),
+                    _ => e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_secs()),
+                })
+                .max()
+                .unwrap_or(0)
+        }
+        let _lock = lock_saves(folder);
+        let mut all = Slots::load(folder);
+        let id = all.current.clone();
+        let Some(s) = all.slots.iter_mut().find(|s| s.id == id) else { return };
+        let last = newest(&folder.join(&s.dir)).max(s.saved_at).min(now_secs());
+        if last < from || last <= s.last_played {
+            return;
+        }
+        s.last_played = last;
+        s.play_secs += (last - from).min(24 * 3600);
+        s.device = crate::sync::device_name();
+        all.store(folder);
     }
 
     /// Records a finished session: when, how long, and the last picture
@@ -856,8 +896,13 @@ pub fn play_args(folder: &Path, slot: &Slot) -> Result<Vec<OsString>, String> {
     }
     // Lenient: an NVN function not implemented yet logs and returns 0
     // instead of stopping the game.
+    // A title of several programs starts the one chosen (Kingdom Hearts:
+    // the collection's menu, or one of its games directly).
+    let (module, romfs) = match crate::start::chosen(folder) {
+        0 => (module, folder.join("romfs.bin")),
+        n => crate::start::paths(folder, n),
+    };
     let mut c: Vec<OsString> = vec!["run".into(), "--lenient".into(), "--module".into(), module.into()];
-    let romfs = folder.join("romfs.bin");
     if romfs.is_file() {
         c.extend(["--romfs".into(), romfs.into()]);
     }
@@ -883,8 +928,31 @@ pub fn play_args(folder: &Path, slot: &Slot) -> Result<Vec<OsString>, String> {
 /// `swrc-gui --launch FOLDER`: starts the game with no console window, its
 /// log in last_run.log, and waits for it (so Steam sees the game running).
 /// Returns the game's exit code.
+/// The shader step to run again before playing the game in `folder`, when
+/// its shader cache is from an older Homeport's Prepare and a newer one does
+/// more for the game (finds more of its shaders, builds its pipelines
+/// ahead: swrc_profiles::shaderprep). Just that step, a minute or two, not
+/// a whole Prepare. None: nothing to do.
+pub fn shader_refresh(folder: &Path) -> Option<Vec<OsString>> {
+    let title = u64::from_str_radix(&title_id(folder)?, 16).ok()?;
+    let romfs = folder.join("romfs.bin");
+    (is_prepared(folder) && romfs.is_file() && swrc_profiles::shaderprep::outdated(folder, title)).then(|| {
+        vec!["shaders".into(), "--romfs".into(), romfs.into(), "--out".into(), folder.join("shader_cache").into()]
+    })
+}
+
+/// Notes the shader step of the game in `folder` as done (after one that
+/// failed: tried again, it would fail again before every play).
+pub fn mark_shaders_done(folder: &Path) {
+    if let Some(t) = title_id(folder).and_then(|t| u64::from_str_radix(&t, 16).ok()) {
+        let _ = swrc_profiles::shaderprep::stamp(&folder.join("shader_cache"), t);
+    }
+}
+
 pub fn launch(folder: &Path) -> Result<i32, String> {
     let folder = std::path::absolute(folder).map_err(|e| e.to_string())?;
+    crate::net::not_copying(&folder)?;
+    crate::net::settle(&folder);
     // Saves played more recently on another machine come in first (this
     // game's only: the window waits for it).
     let t0 = std::time::Instant::now();
@@ -903,6 +971,20 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     let log = folder.join("last_run.log");
     args.extend(["--log".into(), log.clone().into()]);
     let picked = runtimes::pick(&folder, &args)?;
+    let waited = t0.elapsed();
+    // From here on it can't be copied, nor its saves synced.
+    crate::net::start_playing(&folder)?;
+    // Shaders from an older Prepare: the shader step again first, with the
+    // newest swrc (a game kept on an older one is left as it is), in a
+    // small window of its own (refresh.rs).
+    if let Ok(cli) = crate::cli_path()
+        && cli == picked.exe
+        && shader_refresh(&folder).is_some()
+        && !crate::refresh::before_launch(&folder)
+    {
+        crate::net::set_playing(&folder, false);
+        return Ok(0);
+    }
     runtimes::starting(&folder, &picked);
     let started = std::time::Instant::now();
     let mut cmd = Command::new(&picked.exe);
@@ -911,8 +993,12 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
         .envs(crate::online::game_env())
         .envs(crate::warmshare::game_env(&folder))
         .envs(picked.env.iter().cloned());
+    if picked.holds_its_own() {
+        crate::net::holds_its_own(&folder);
+        cmd.env("SWRC_PLAY_LOCK", folder.join(crate::net::RUNNING));
+    }
     // How long the saves took to come in: said in the game's log.
-    cmd.env("SWRC_LAUNCH_WAIT_MS", t0.elapsed().as_millis().to_string());
+    cmd.env("SWRC_LAUNCH_WAIT_MS", waited.as_millis().to_string());
     // A version from before --log: its words go to the file all the same.
     if !picked.args.iter().any(|a| a == "--log")
         && let Ok(f) = std::fs::File::create(&log)
@@ -925,11 +1011,32 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    crate::net::set_playing(&folder, true);
     // Answers the other computer while the game runs (its saves are left
     // alone until it closes).
     crate::net::serve();
-    let status = cmd.status();
+    let status = cmd.spawn().and_then(|mut child| {
+        // Steam's Exit game (SIGTERM to the game's process group) reaches
+        // the game too, which then closes as closing its window does: this
+        // waits for it (passing the request on, should it have come here
+        // only), so the session and the saves are still recorded and synced.
+        #[cfg(unix)]
+        stop_signals::pass_on(child.id());
+        let (done, ended) = std::sync::mpsc::channel::<()>();
+        if picked.holds_its_own() {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                while ended.recv_timeout(std::time::Duration::from_secs(10)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    cut_log(&log);
+                }
+            });
+        }
+        let status = child.wait();
+        drop(done);
+        #[cfg(unix)]
+        stop_signals::ended();
+        wait_started_again(&log);
+        status
+    });
     let secs = started.elapsed().as_secs();
     // The save chosen in the game window. Its session is recorded before
     // sync may touch it again: until then its time is the one from before
@@ -964,6 +1071,128 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     }
     let _ = sent.recv_timeout(std::time::Duration::from_secs(3));
     Ok(status.code().unwrap_or(1))
+}
+
+/// Switch profile starts the game again: on Linux as the same process, on
+/// Windows as a new one, which nobody waited for: its session wasn't
+/// recorded and its saves weren't synced. It goes on writing in `log`, so
+/// this returns once nothing does.
+pub fn wait_started_again(log: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARING_VIOLATION: i32 = 32;
+        let said = std::fs::read(log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        if !said.contains("Switch profile: starting again") && !said.contains("started again by Switch profile") {
+            return;
+        }
+        // Reading, or deleting, by others is fine: only a writer is in the way.
+        let written = || {
+            let open = std::fs::OpenOptions::new().read(true).share_mode(1 | 4).open(log);
+            open.is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION))
+        };
+        // Whatever else may have the file open, a game that says itself that
+        // it runs (net::RUNNING) and doesn't any more has ended.
+        let running = log.with_file_name(crate::net::RUNNING);
+        let mut gone = 0;
+        while written() && gone < 20 {
+            gone = if running.exists() && !crate::net::locked(&running) { gone + 1 } else { 0 };
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = log;
+}
+
+/// The most last_run.log may grow to, and what stays of it then: how the
+/// game started, and what it said last.
+const LOG_MOST: u64 = 32 << 20;
+const LOG_START: u64 = 1 << 20;
+const LOG_END: u64 = 3 << 20;
+
+/// Cuts the middle out of `log` when it has grown long (hours of a chatty
+/// game). For a game that writes at the file's end wherever that is. The
+/// file's new length, if it was cut.
+pub fn cut_log(log: &Path) -> Option<u64> {
+    cut_log_at(log, LOG_MOST, LOG_START, LOG_END)
+}
+
+fn cut_log_at(log: &Path, most: u64, start: u64, end: u64) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let len = std::fs::metadata(log).ok()?.len();
+    if len <= most.max(start + end) {
+        return None;
+    }
+    let mut last = Vec::new();
+    let mut f = std::fs::File::open(log).ok()?;
+    f.seek(SeekFrom::Start(len - end)).ok()?;
+    f.read_to_end(&mut last).ok()?;
+    drop(f);
+    std::fs::OpenOptions::new().write(true).open(log).and_then(|f| f.set_len(start)).ok()?;
+    let mut f = std::fs::OpenOptions::new().append(true).open(log).ok()?;
+    let _ = f.write_all(b"\n[...] (Homeport left out what was here: the log had grown long)\n");
+    let _ = f.write_all(&last);
+    std::fs::metadata(log).ok().map(|m| m.len())
+}
+
+/// Stop requests (SIGTERM, SIGINT, SIGHUP) while a game launched from
+/// Steam runs: sent on to the game, which closes by itself.
+#[cfg(unix)]
+pub(crate) mod stop_signals {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    /// The game's process (0 once it has ended).
+    static PID: AtomicU32 = AtomicU32::new(0);
+
+    extern "C" fn on_signal(_sig: libc::c_int) {
+        COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn pass_on(pid: u32) {
+        PID.store(pid, Ordering::SeqCst);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = on_signal as *const () as usize;
+                sa.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut sa.sa_mask);
+                libc::sigaction(sig, &sa, std::ptr::null_mut());
+            }
+        }
+        std::thread::spawn(|| {
+            let mut seen = 0;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let n = COUNT.load(Ordering::SeqCst);
+                let pid = PID.load(Ordering::SeqCst);
+                if pid == 0 {
+                    return;
+                }
+                if n != seen {
+                    seen = n;
+                    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+                }
+            }
+        });
+    }
+
+    /// Whether a stop was asked for so far.
+    pub fn asked() -> bool {
+        COUNT.load(Ordering::SeqCst) != 0
+    }
+
+    pub fn ended() {
+        PID.store(0, Ordering::SeqCst);
+    }
+
+    /// Stop requests end this process again, as before `pass_on` (Homeport's
+    /// window, once the game it started has closed).
+    pub fn put_back() {
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            unsafe { libc::signal(sig, libc::SIG_DFL) };
+        }
+    }
 }
 
 /// Console firmware an emulator installed (for the fonts): Ryujinx's
@@ -1119,6 +1348,27 @@ fn shortcut(name: &str, exe: &Path, folder: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_old_shader_cache_gets_its_step_again_before_play() {
+        let dir = std::env::temp_dir().join(format!("swrc-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("recomp")).unwrap();
+        std::fs::write(super::module_path(&dir), b"").unwrap();
+        std::fs::write(dir.join("romfs.bin"), b"").unwrap();
+        // Kirby: its shader step is newer than an unstamped cache.
+        std::fs::write(dir.join("meta.json"), br#"{"title_id":"01004d300c5ae000"}"#).unwrap();
+        let step = super::shader_refresh(&dir).expect("Kirby's shaders are from an older Prepare");
+        assert_eq!(step[0], "shaders");
+        assert_eq!(step.last().unwrap(), dir.join("shader_cache").as_os_str());
+        swrc_profiles::shaderprep::stamp(&dir.join("shader_cache"), 0x01004d300c5ae000).unwrap();
+        assert!(super::shader_refresh(&dir).is_none());
+        // A game whose step hasn't changed: nothing to do.
+        std::fs::write(dir.join("meta.json"), br#"{"title_id":"0100000000000001"}"#).unwrap();
+        let _ = std::fs::remove_file(dir.join("shader_cache").join(swrc_profiles::shaderprep::STAMP));
+        assert!(super::shader_refresh(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn list_filters() {
         use super::ListFilter as F;
         // (hidden, set_up, ready)
@@ -1255,6 +1505,26 @@ mod tests {
         assert_eq!(play_time_text(125), "2 min");
         assert_eq!(play_time_text(3 * 3600 + 60), "3 h 1 min");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_log_loses_its_middle() {
+        use std::io::Write;
+        let log = std::env::temp_dir().join(format!("hp_long_log_{}", std::process::id()));
+        std::fs::write(&log, b"").unwrap();
+        // The game's own handle, open all along.
+        let mut game = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        game.write_all(b"start").unwrap();
+        assert_eq!(cut_log_at(&log, 100, 5, 6), None);
+        game.write_all(&[b'.'; 200]).unwrap();
+        game.write_all(b"\nlast\n").unwrap();
+        let len = cut_log_at(&log, 100, 5, 6).unwrap();
+        game.write_all(b"more").unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.starts_with("start\n[...]") && text.ends_with("\nlast\nmore"), "{text}");
+        assert_eq!(text.len() as u64, len + 4);
+        assert_eq!(std::fs::read(&log).unwrap().iter().filter(|b| **b == 0).count(), 0);
+        let _ = std::fs::remove_file(&log);
     }
 
     /// A damaged saves.json is kept aside before a new list replaces it,

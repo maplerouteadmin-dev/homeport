@@ -27,9 +27,11 @@ pub const ODYSSEY: u64 = 0x0100_0000_0001_0000;
 const WORLD_3D: u64 = 0x0100_2860_0EBD_A000;
 // Bayonetta (PlatinumGames, 1.1).
 const BAYONETTA: u64 = 0x0100_76F0_049A_2000;
+// Bayonetta 2 (PlatinumGames, 1.2).
+const BAYONETTA_2: u64 = 0x0100_7960_049A_0000;
 pub const SMASH: u64 = 0x0100_6A80_0016_E000;
 const UNICORN_OVERLORD: u64 = 0x0100_6940_1ADB_8000;
-const KIRBY_FORGOTTEN_LAND: u64 = 0x0100_4d30_0c5a_e000;
+pub const KIRBY_FORGOTTEN_LAND: u64 = 0x0100_4d30_0c5a_e000;
 /// Pokémon Scarlet and Violet.
 pub const SCARLET: u64 = 0x0100_A3D0_08C5_C000;
 pub const VIOLET: u64 = 0x0100_8F60_08C5_E000;
@@ -44,7 +46,14 @@ pub const CIVILIZATION_7: u64 = 0x0100_c360_1518_c000;
 const MARIO_KART_8_DELUXE: u64 = 0x0100_1520_0002_2000;
 /// Groove Coaster: Wai Wai Party!!!!
 const GROOVE_COASTER: u64 = 0x0100_EB50_0D92_E000;
+/// Sports Story (Unity).
+const SPORTS_STORY: u64 = 0x0100_25B0_100D_0000;
+const SUPER_MARIO_RPG: u64 = 0x0100_BC00_1813_8000;
+/// Groove Coaster Future Performers (Unity; update 1.0.15).
+const GROOVE_COASTER_FP: u64 = 0x0100_3F80_212D_8000;
 const LUIGIS_MANSION_3: u64 = 0x0100_DCA0_064A_6000;
+/// Mario Strikers: Battle League (update 1.3.2).
+const MARIO_STRIKERS: u64 = 0x0100_1940_1051_C000;
 /// Fire Emblem: Three Houses (update 1.2.0).
 const FIRE_EMBLEM_THREE_HOUSES: u64 = 0x0100_55D0_09F7_8000;
 /// Paper Mario: The Origami King.
@@ -55,13 +64,51 @@ const SKYWARD_SWORD_HD: u64 = 0x0100_2DA0_1348_4000;
 /// (1 KH Final Mix, 2 Re:Chain of Memories, 3 KH II Final Mix, 4 Birth by
 /// Sleep Final Mix, 5 the theater), program ids base + index.
 const KINGDOM_HEARTS_1525: u64 = 0x0100_90C0_2297_8000;
+/// Pokémon Brilliant Diamond and Shining Pearl (one program, Unity).
+const BRILLIANT_DIAMOND: u64 = 0x0100_0000_11D9_0000;
+const SHINING_PEARL: u64 = 0x0100_18E0_11D9_2000;
 
 /// One of the collection's programs.
 fn kingdom_hearts_1525(program_id: u64) -> bool {
     program_id & !0xF == KINGDOM_HEARTS_1525
 }
+/// Final Fantasy XV Pocket Edition HD (Unity 5.6, NintendoSDK 3.5).
+const FFXV_POCKET: u64 = 0x0100_68F0_0AA7_8000;
 /// An Unreal Engine 5 title (NintendoSDK 20.5).
 const UE5_0100606026F12000: u64 = 0x0100_6060_26F1_2000;
+/// Mario & Luigi: Brothership (Unreal Engine 4, NintendoSDK 12.3).
+const MARIO_LUIGI_BROTHERSHIP: u64 = 0x0100_6D00_17F7_A000;
+
+/// The Unreal Engine games that share 0100606026F12000's fixes (its 62 GB
+/// address region and the GPU settings in `apply`). Brothership:
+/// SWRC_NO_UE_QUIRKS=1 leaves the GPU settings off, for testing.
+/// The shader settings of `title` that change its shaders' cache keys, as
+/// the game's quirks set them (below): for `swrc shaders`, whose
+/// translations are found by those keys. Prepare set only the trimming for
+/// its two games before, and the others' keys never matched: Unreal
+/// Engine's (memory loads, predicated bindless handles), the Pokémon games'
+/// skinning (transform feedback), Civilization VII's compute shaders.
+pub fn set_shader_keys(title: u64) {
+    if matches!(title, ODYSSEY | BREATH_OF_THE_WILD) {
+        crate::vk::shader::set_trim_control(true);
+    }
+    if unreal_engine(title) {
+        crate::vk::shader::set_tex_from_images(true);
+        crate::vk::shader::set_keep_memory_loads(true);
+        crate::vk::shader::set_bindless_predicated(true);
+    }
+    if title == CIVILIZATION_7 {
+        crate::vk::shader::set_tex_from_images(true);
+    }
+    if matches!(title, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
+        crate::vk::shader::set_feedback(true);
+    }
+}
+
+fn unreal_engine(program_id: u64) -> bool {
+    program_id == UE5_0100606026F12000
+        || (program_id == MARIO_LUIGI_BROTHERSHIP && !crate::env_flag!("SWRC_NO_UE_QUIRKS"))
+}
 
 /// Registers handlers for the build-specific sites in swrc-recomp's
 /// hooks.rs. A handler is inert unless that exact build supplied its site.
@@ -184,7 +231,10 @@ pub fn vamm_alias_size(program_id: u64) -> u64 {
     // sets the size) and calls exit(1) if that fails, before opening any
     // file. A console's alias region is 64 GB; so is this one (32 to 96 GB,
     // inside the 128 GB host reservation).
-    if program_id == UE5_0100606026F12000 {
+    // Mario & Luigi: Brothership (Unreal Engine 4) does the same
+    // (FSwitchPlatformMemory::StaticInit: ResultOutOfVirtualAddressSpace,
+    // then exit, in 8 GB).
+    if matches!(program_id, UE5_0100606026F12000 | MARIO_LUIGI_BROTHERSHIP) {
         return 0x10_0000_0000;
     }
     // Paper Mario: The Origami King: nninitStartup starts a
@@ -198,8 +248,9 @@ pub fn vamm_alias_size(program_id: u64) -> u64 {
     }
     // Mario Golf: Super Rush: nninitStartup sets up such an allocator too.
     // Civilization VII: its JavaScript engine (V8) reserves 4 GB aligned to
-    // 4 GB for its heap, and stops if it can't.
-    if matches!(program_id, SCARLET | VIOLET | GOLF_SUPER_RUSH | CIVILIZATION_7) {
+    // 4 GB for its heap, and stops if it can't. Mario Strikers: Battle
+    // League starts one with no address and 10 GB at start-up.
+    if matches!(program_id, SCARLET | VIOLET | GOLF_SUPER_RUSH | CIVILIZATION_7 | MARIO_STRIKERS) {
         0x4_0000_0000
     } else {
         crate::kernel::layout::VAMM_ALIAS_SIZE
@@ -252,6 +303,17 @@ const ACNH_SYS_EXTRA: u64 = 64 << 20;
 /// depends on the game's SDK version.
 pub fn apply(k: &mut Kernel, layout: &Layout) {
     crate::nvn::set_api_version_for_sdk(sdk_version(k, layout));
+    if k.program_id == MARIO_STRIKERS {
+        // NintendoSDK 13.3, but it stops at start (a trap right after
+        // nvnBootstrapLoader) unless the driver reports 55 and minor >= 12.
+        crate::nvn::set_api_version_for_game((55, 15), "Mario Strikers: Battle League");
+        // Its movie player holds back a movie until 7 pictures are decoded
+        // ahead (and holds every one it takes until then). With 4 output
+        // buffers that never happened: the loading screen after quitting a
+        // lesson or a match waited on its movie for good.
+        crate::movie::set_video_outputs(8);
+        k.log_line("[quirks] Mario Strikers: Battle League: 8 movie output buffers".to_string());
+    }
     if k.program_id == ACNH {
         acnh_budget(k, layout);
         // Its font engine (nn::fontll, no lock) raced between threads the
@@ -259,7 +321,7 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // one thread at a time (emit.rs SERIALIZED). Emulated core
         // scheduling, the first fix, made frames of 50-130 ms on the island.
     }
-    if k.program_id == UE5_0100606026F12000 {
+    if unreal_engine(k.program_id) {
         // Unreal Engine's compute passes write images and texel buffers
         // (RWBuffer<>), and the CPU reads some results back (a count read
         // back after "New Game" went below zero and the game crashed
@@ -370,6 +432,25 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::nvn::exact_depth_equal();
         k.log_line("[quirks] Pokémon Sword/Shield: depth EQUAL kept exact".to_string());
     }
+    if k.program_id == SPORTS_STORY {
+        // Unity asks for each npad's vibration devices with its style set,
+        // which nn::hid asserts holds one style (as Smash, below): with Pro
+        // Controller and Joy-Con pair together it stopped at the title's
+        // first A press.
+        crate::input::single_style();
+    }
+    if k.program_id == SUPER_MARIO_RPG {
+        // Unity again: it asks for each npad's vibration devices with its
+        // style set, which nn::hid asserts holds one style. With both it
+        // stopped right after the controller check at start-up.
+        crate::input::single_style();
+        k.log_line("[quirks] Super Mario RPG: one npad style per controller".to_string());
+        // Reversed depth (Unity): its colour passes test EQUAL against a
+        // depth pre-pass. Loosened to LESS_OR_EQUAL they failed: Mario's
+        // Pad had no ground (sky under his feet), his house white walls.
+        crate::nvn::follow_depth_direction();
+        k.log_line("[quirks] Super Mario RPG: depth-equal passes follow reversed depth".to_string());
+    }
     if k.program_id == SMASH {
         // It asks for each npad's vibration devices with the npad's style
         // set, which nn::hid asserts holds one style: a controller shows
@@ -387,6 +468,26 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // were lost: stages drawn black, or as huge flat shapes. The pools
         // the GPU writes are imported there (vk/mod.rs).
         crate::vk::set_import_written(true);
+    }
+    if k.program_id == BRILLIANT_DIAMOND || k.program_id == SHINING_PEARL {
+        // Unity reads player 1 as both a Pro Controller and a Joy-Con
+        // pair when the npad reports both styles, and then takes no
+        // buttons from it: docked, the menus never moved. One style per
+        // controller, as on the console.
+        crate::input::single_style();
+        // Forced anisotropic filtering averaged its colour-grading strip
+        // (one mip level) across slices: green and cyan speckles at bright
+        // edges. Not for single-level textures here.
+        crate::vk::set_plain_flat_textures(true);
+        // Where guest memory is copied to the GPU (AMD on Linux: a Steam
+        // Deck), the player and other skinned models weren't drawn and
+        // lit windows stayed dark: GPU writes to storage buffers went to
+        // the copy ("is a copy (not imported): writes to it are lost").
+        // Importing only the written pools (Smash's way) stalled at the
+        // first frame; importing all of guest memory draws them, at about
+        // the same speed (median 28.6 fps in Twinleaf). No change on a PC.
+        crate::vk::set_host_import(true);
+        k.log_line("[quirks] Pokémon Brilliant Diamond / Shining Pearl: one npad style per controller, no forced anisotropy on single-level textures, guest memory imported on a Steam Deck".to_string());
     }
     if k.program_id == LUIGIS_MANSION_3 {
         // Dynamic resolution: its temporal anti-aliasing draws into a
@@ -415,6 +516,15 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // also for meshes without one: the world map's trees were black.
         crate::nvn::set_missing_input_w_one(true);
         k.log_line("[quirks] Kirby and the Forgotten Land: missing vertex inputs read 0, 0, 0, 1".to_string());
+        // A first run (no pipelines built yet) skipped a few draws for a
+        // frame or two while their pipelines were made (Steam Deck, empty
+        // cache: 10 at the beach's first frame, 5 on the way into the
+        // forest). Its shader libraries are all built at start, so a
+        // waiting draw only links: no visible stall.
+        if !crate::env_flag!("SWRC_KIRBY_ASYNC") {
+            crate::vk::pipeline::set_draws_wait(true);
+            k.log_line("[quirks] Kirby and the Forgotten Land: draws wait for their pipelines (SWRC_KIRBY_ASYNC=1: off)".to_string());
+        }
         // "Use", at "Would you like to connect online?", shows an agreement,
         // a page only the player can accept. Closed, the game asks again.
         crate::services::applet::set_page_notice(
@@ -528,6 +638,14 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // (worst 120 frames 42 fps, 57.6 on average, empty cache).
         crate::vk::pipeline::set_draws_wait(true);
         k.log_line("[quirks] Bayonetta: draws wait for their shaders and pipelines (SWRC_BAYO_ASYNC=1: off)".to_string());
+    }
+    if k.program_id == BAYONETTA_2 && !crate::env_flag!("SWRC_BAYO_ASYNC") {
+        // The same engine and the same problem: on an empty cache about
+        // 3700 draws were left out while their shaders and pipelines were
+        // made, most in the first frames of Verse 1 (missing objects and
+        // black frames at each new scene).
+        crate::vk::pipeline::set_draws_wait(true);
+        k.log_line("[quirks] Bayonetta 2: draws wait for their shaders and pipelines (SWRC_BAYO_ASYNC=1: off)".to_string());
     }
     if matches!(k.program_id, ODYSSEY | BREATH_OF_THE_WILD) {
         // Docked they draw 900 rows at most (SWRC_SIZESTATS) and stretch
@@ -734,6 +852,24 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // five characters drew as "0" and 232,197 showed as "0,000,197".
         crate::vk::draw::set_uniform_past_size(0x200);
         k.log_line("[quirks] Groove Coaster: uniform buffers bound short reach 0x200 bytes".to_string());
+    }
+    if k.program_id == FFXV_POCKET {
+        // Docked, it takes buttons from player 1 but the left stick from the
+        // console's own controls (the Handheld npad): Noctis never walked.
+        crate::input::handheld_when_docked();
+        // Unity's colour-grading strip (one mip level), as in Pokémon BD/SP:
+        // forced anisotropic filtering averaged it across slices: red and
+        // orange speckles along edges, on a Steam Deck (AMD) already at 4x,
+        // on NVIDIA at 16x (the PC's default) but not at 4x.
+        crate::vk::set_plain_flat_textures(true);
+        k.log_line("[quirks] FF XV Pocket Edition: the handheld controls stay connected when docked, no forced anisotropy on single-level textures".to_string());
+    }
+    if k.program_id == GROOVE_COASTER_FP {
+        // Unity asks for each npad's vibration devices with its style set,
+        // which nn::hid asserts holds one style (Sports Story, also Unity,
+        // stopped there at its first A press).
+        crate::input::single_style();
+        k.log_line("[quirks] Groove Coaster Future Performers: one npad style".to_string());
     }
     if k.program_id == SKYWARD_SWORD_HD {
         // It passes GetNpadStyleSet's result to GetVibrationDeviceHandles,

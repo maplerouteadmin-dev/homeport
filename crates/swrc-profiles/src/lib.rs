@@ -10,6 +10,7 @@
 //! profile's saves) and by Homeport (the Profiles window, save sync).
 
 pub mod avatar;
+pub mod shaderprep;
 pub mod support;
 pub mod warmshare;
 

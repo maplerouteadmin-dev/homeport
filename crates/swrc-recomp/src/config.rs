@@ -14,6 +14,11 @@
 //!
 //! split_pads = [[0x8004000, 0x8005000]] # share the code behind C++ landing pads
 //! end_at_starts = true         # a call followed by another function's start doesn't return
+//! end_at_padded_starts = true  # the same across NOP padding, also for starts
+//!                              # only known from code pointers in data
+//! end_at_pointed = true        # end_at_starts also at a start known only from a code pointer in data
+//! end_at_prologues = true      # nor one followed (past nop padding) by a frame push
+//! noreturn = [0x8007000]       # calls to these never come back (no fall-through)
 //! small = [0x8006000]          # compile these functions for size
 //!
 //! [[jump_tables]]
@@ -53,6 +58,34 @@ pub struct Config {
     /// is lifted as part of this one, and the one after it: 100 small
     /// functions in a row, each ending so, became 75 MB of C.
     pub end_at_starts: bool,
+    /// As `end_at_starts`, across the NOP padding (none to three `nop`s) up
+    /// to a 16-byte aligned function start, also one only known as a seed
+    /// (a code pointer in data: IL2CPP's method tables). IL2CPP functions
+    /// end with a call to a throw helper, padded to the next function, which
+    /// often nothing calls directly: each ran on into the next, and the one
+    /// after it (Sports Story: 181 million instructions lifted from 12.6
+    /// million, 15.6 GB of C). The code after the call still tail-calls the
+    /// next function, so a call that returns after all runs on as before.
+    pub end_at_padded_starts: bool,
+    /// With `end_at_starts`: the starts a function ends at include those
+    /// known only from code pointers in data. IL2CPP's methods are called
+    /// through its tables of method pointers (no symbols, few `bl`s), and
+    /// many end in a call that rethrows: 400 in a row were lifted each with
+    /// all those after it (1 GB .c files in Final Fantasy XV Pocket Edition).
+    /// A call that does return there just tail-calls the next function.
+    pub end_at_pointed: bool,
+    /// A function ends at a call followed, past any `nop` padding, by
+    /// `stp x29, x30, [sp, #-n]!` (or, after padding, `sub sp, sp, #n`):
+    /// the next function's frame push, which no function does in its middle.
+    /// For starts known only from pointers in data, which `end_at_starts`
+    /// doesn't see: Unity (IL2CPP) methods end in a call that throws and a
+    /// `nop`, and each was lifted with every method after it (12 GB of C and
+    /// still growing, Groove Coaster Future Performers).
+    pub end_at_prologues: bool,
+    /// Functions that never return (they throw or abort): a call to one ends
+    /// the straight line, as `b` does. Code after it is reached only through
+    /// branches or as its own function (a landing pad, the next method).
+    pub noreturn: std::collections::BTreeSet<u64>,
     /// The base address of a compact switch (`adr xB, base; ldrb ...; add xT,
     /// xB, ...; br xT`) doesn't start a function: each was a copy of the
     /// rest of the function around it.
@@ -65,6 +98,12 @@ pub struct Config {
     /// register for another path may come first. Off: as games were built
     /// before it.
     pub follow_paths: bool,
+    /// A switch's bounds check counts only on a register that still holds
+    /// the index where it is compared: not an older value of the same
+    /// register (FF XV Pocket Edition's 0x8573750: `cmp w8, #7; b.hi` above
+    /// `lsr x8, x9, x8; ...; and x8, x8, #0x1f`, a 32-entry table read as 8).
+    /// Off: as games were built before it.
+    pub live_index: bool,
     /// Functions (by start address) clang compiles for size: long vector
     /// maths it doesn't get through at full optimisation.
     pub small: Vec<u64>,

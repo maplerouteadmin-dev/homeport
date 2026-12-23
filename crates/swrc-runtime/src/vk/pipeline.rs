@@ -1035,6 +1035,14 @@ impl Cache {
             .ok();
     }
 
+    /// Takes in the warm-up's pipelines and writes the pipeline cache now,
+    /// whether or not new pipelines were counted (`nvn::prebuild`).
+    pub fn save_now(&mut self, dev: &Device) {
+        self.collect(dev);
+        self.unsaved = self.unsaved.max(1);
+        self.save(&dev.device);
+    }
+
     /// Writes the pipeline cache to disk now (after any save in progress).
     pub fn save(&mut self, d: &ash::Device) {
         if let Some(h) = SAVER.lock().unwrap().take() {

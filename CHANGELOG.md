@@ -4,6 +4,213 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.1 (23 December 2026)
+
+Five Unity games, Bayonetta 2, Mario & Luigi: Brothership, Super Mario
+Bros. Wonder and Mario Strikers: Battle League. Unity's garbage collector
+pauses the game's other threads while it looks through their memory;
+Homeport now does that (`svcSetThreadActivity` and
+`svcGetThreadContext3`), which every Unity game needs to get past its
+first seconds. Their code (IL2CPP) also needed new recompile settings, so
+each converts in minutes instead of filling the disk. Bayonetta 2, Mario &
+Luigi: Brothership, Super Mario Bros. Wonder and Mario Strikers (not Unity
+games) are listed after them. Every game below was tested only as far as
+it says; "Not tested" means just that.
+
+- **Sports Story** (1.0.5 update needed) starts and plays. *Tested on PC:*
+  the title, the opening, the intro through to walking on the beach and
+  into the town, saving and loading that save after a restart; mostly
+  55–60 fps. *Steam Deck:* plays, mostly 30–35 fps in the town and on
+  the beach, with music. *Not tested:* the sports themselves, the rest of
+  the game.
+- **Final Fantasy XV Pocket Edition HD** (1.1.0 update needed) starts and
+  plays. *Tested on PC:* the title, a new game's opening, pushing the car
+  and walking around Hammerhead, docked and handheld controls, continuing
+  from a save made there; 60 fps when the PC isn't busy. *Steam Deck:*
+  plays at about 32 fps in Hammerhead, with sound. *Not tested:* the
+  story after Hammerhead, fights. (Fixed on the way: red and orange
+  speckles along edges, on the Deck and on a PC at 16x anisotropic
+  filtering.)
+- **Pokémon Shining Pearl** (1.3.0 update needed; 1.1.1 also works)
+  starts and plays at 30 fps (short dips when a map loads). *Tested on
+  PC:* the language pick, the title, the intro, the bedroom and Twinleaf
+  Town, Barry's house, Route 201 and Lake Verity, choosing a starter and
+  the first battle, autosaves and continuing from them; music plays. With
+  1.3.0, a 1.1.1 save continues in the bedroom and Twinleaf Town at
+  30 fps. *Steam Deck:* starts in about 16–22 seconds from an SD card;
+  plays, mostly 26–30 fps in Twinleaf Town, with
+  music (guest memory is imported there for this game, or the player
+  wasn't drawn). *Known issue:* colours look paler than on the console
+  (being worked on). *Not tested:* the rest of the game. Brilliant Diamond
+  isn't in the supported list yet. (Fixed on the way: Homeport's forced
+  anisotropic filtering is used only on textures with mipmaps in this
+  game; on a colour-grading lookup strip it gave green and cyan speckles
+  at bright edges.)
+- **Groove Coaster Future Performers** (1.0.15 update needed) starts and
+  plays. *Tested on PC:* the title (hold a button down a moment), the
+  menus, Performance mode, song select, a whole song on Easy with its
+  results, the score kept afterwards; sound in time; 60 fps with short
+  dips in songs. *Steam Deck:* starts and shows the title and attract
+  movies at about 38 fps with sound; scripted presses didn't get past the
+  title there, so songs on the Deck are untested. *Known issue:* one
+  dialog's text runs over itself. *Not tested:* Story mode, harder
+  difficulties, long sessions.
+- **Super Mario RPG** (1.0.1 update needed) starts and plays. *Tested on
+  PC:* the title, the opening movie, a new game through Bowser's Keep with
+  its battles and the Bowser fight, Mario's house and Mario's Pad,
+  autosaves and continuing from them; 55–60 fps in fields and battles,
+  story scenes 35–45; music plays. *Not tested:* Mushroom Way onwards, the
+  rest of the game, Steam Deck.
+- **Bayonetta 2** (1.2 update needed) starts and plays. *Tested on PC:*
+  the opening movies, the title and menus, a new game through the
+  Prologue's narration, cutscenes and combat lessons, the fight on the
+  fighter jets, jumping from jet to jet onto the train and the Belief boss
+  fight on the bridge; continuing from an autosave and after a death;
+  60 fps in menus and fights, cutscenes 30 (as made); music, effects and
+  voices play. Its code is now converted with corrected tables for 14 of
+  its switches (some copies of them had missing targets); re-tested on PC
+  after that, except the end of the Belief fight. *Steam Deck, with the
+  earlier settings (not re-tested with the new ones):* 32–39 fps in the
+  jet fight, Witch Time, saving and continuing (preparing it on the Deck
+  takes about four hours); the title screen and menus run at about 38 fps
+  instead of 60, their music plays cleanly. *Not tested:* the end of the
+  Belief fight with the new settings, Chapter I onward, Tag Climax. (Like Bayonetta, its shaders can't be prepared ahead, so its draws now wait
+  for them the first time instead of being left out: with an empty cache
+  about 3700 draws were missing, most in Verse 1's first frames.)
+- **Mario & Luigi: Brothership** (no update needed, 1.0.0) starts and
+  plays at 30 fps (as made) with sound. *Tested on PC:* the opening
+  movie, a new game on the first island (walking, jumping, climbing), the
+  first battle, the autosave and Resume from the title's Load screen. Its
+  start shows the loading picture for about two minutes. *Not tested:*
+  Shipshape Island and the rest of the game, Steam Deck.
+- **Super Mario Bros. Wonder** (with its 1.2.1 update) plays at 60 fps with
+  sound. *Tested on PC:* the title, the user and character choice, the
+  opening in the Flower Kingdom, the first world map, the first course with
+  its checkpoint and Wonder Flower, losing lives and a game over, and
+  saving and continuing from the title. *Not tested:* the rest of the game,
+  more than one player, Steam Deck.
+- **Mario Strikers: Battle League** (1.3.2 update needed) starts. Its larger
+  memory reservation and the NVN version it checks for are handled. Tested on
+  Windows: the opening, the first lesson, the main menu and a full Quick Battle
+  match against the computer, and quitting a lesson or a match back to the
+  menus (its loading screen waits for 7 movie pictures; we offered 4, and
+  it hung). Its code is now converted with the right table for one switch
+  (three of its four cases were missing); re-tested on PC after that.
+  Matches run at 60 fps on the PC. *Steam Deck, with the earlier settings
+  (not re-tested with the new ones):* matches mostly at 55 to 60
+  (handheld), with dips in goal scenes. Local play only. *Not tested:* the
+  other modes, more than one player.
+- **Fixed: Bayonetta no longer stops at the first attack with another
+  weapon.** Prepare it again to get the fix. Not every weapon combination
+  is tested.
+- *Known issue:* Animal Crossing: New Horizons 3.0.3 is missing some
+  sound, such as the title music. A fix is being worked on for the next
+  version.
+- **Faster drawing** in games that let the GPU write many buffers: the
+  list of those writes was gone through in full for every new one once it
+  held 4096 (Mario Strikers' matches went from 10 to 60 fps).
+- **Closing Homeport no longer ends a running game.** The game goes on
+  playing; its play time is still recorded and its saves still synced
+  when it ends. Until then Homeport won't start it a second time, move it
+  or change its files, and a Homeport opened again shows it as playing.
+- **Closing a game from Steam keeps its save.** Steam's **Exit game**
+  (and Ctrl+C or closing the console window) now asks the game to close
+  the way closing its window does, so saves written while closing are
+  kept (Kingdom Hearts Re:Chain of Memories lost its save this way). A
+  game that doesn't close within 20 seconds is ended. Started from Steam
+  through Homeport, the request is passed on to the game. *Tested:* on
+  Windows (Ctrl+Break and closing the window: Re:CoM's save kept) and on a
+  Steam Deck from a terminal (Legends Z-A closed in under a second).
+- **Fixed:** Homeport's freeze check could crash it after a long pause
+  (a stack dump read the state of threads that had ended).
+- **Kingdom Hearts: Start with…** (in the game's menu, or Advanced on its
+  page) makes Play start Kingdom Hearts Final Mix, Re:Chain of Memories,
+  II Final Mix or Birth by Sleep directly instead of the collection's
+  menu; the menu stays the default.
+- **Fewer stalls the first time you play** Kirby and the Forgotten Land,
+  Echoes of Wisdom, Pokémon Legends: Arceus, Animal Crossing, Super Mario
+  3D World and Super Mario Odyssey. Prepare now finds many more of their
+  shaders (Kirby's and Echoes of Wisdom's all of them, where it found none
+  before), makes the extra versions of them the game's drawing needs, and
+  has your graphics driver build their pipelines there and then ("Building
+  the graphics pipelines": half a minute to a few minutes). *Measured on
+  PC* with nothing built yet, the time the game spent frozen (frames over
+  45 ms) in the first 1-2 minutes: Animal Crossing 38 s → 6.5 s, Echoes of
+  Wisdom 27.5 s → 3.8 s, Odyssey 14.4 s → 3.6 s, Arceus 6.0 s → 2.4 s,
+  3D World 5.8 s → 3.5 s. *Steam Deck:* Kirby 7.3 s → 2.4-4.3 s, Echoes of
+  Wisdom 7.6 s → 6.0 s, Arceus 7.7 s → 4.1 s; Animal Crossing not better
+  yet (about 60 of the shaders it draws with still aren't found, and the
+  Deck translates each slowly). A game you already prepared gets this by
+  itself: the next time you press Play (or start it from Steam), Homeport
+  shows "Getting the graphics ready for a smooth first play (once)" for a
+  minute or two first (from Steam in a small window, with **Skip for
+  now**). No new Prepare. *Not done yet:* Pokémon
+  Sword/Shield, Scarlet/Violet, Zelda: Breath of the Wild, Smash and the
+  other games (their shaders are stored in ways Prepare can't read yet).
+  *Steam Deck safety:* one file in 3D World holds a program whose header
+  contradicts itself; Prepare translated it as a vertex shader under a
+  pixel shader's name, and building it crashed the Deck's graphics driver
+  in that step and then at every start of the game. Prepare now leaves such
+  programs out, and neither Prepare nor the game builds a translation
+  whose stage doesn't match. If the driver still crashes while building
+  ahead, Homeport notes the shaders it was on, builds again without them
+  (at most three tries) and the game starts as usual.
+- **Smaller prepared games.** Prepare now ends by removing its build
+  files: the game's code written out as C and the compiler's output, kept
+  in the game's `recomp` folder until now. Playing doesn't need them, and
+  preparing again makes them anew. That's most of the folder: about
+  800 MB of Kirby's 1 GB, 1.7 GB for Pokémon Shield, 15 GB for Smash.
+  What playing and Homeport read stays (the game's module and data, the
+  names for crash reports, the notes on which code patches it was built
+  with). Games prepared by earlier versions: Homeport offers once to
+  remove theirs (**Remove them** / **Keep them**), and **Troubleshooting
+  tools > Remove build files now** does it any time. To keep them (to look
+  into a build, or to make a second Prepare of the same game faster), turn
+  on **Troubleshooting tools > Keep build files**. By hand: `swrc
+  remove-build-files --game "<game folder>"` (`--dry-run` says how much).
+- **Make a portable copy…** (a prepared game's **Properties**) writes one
+  folder that plays the game without Homeport installed: the game, the
+  program that plays it, and `Play.bat` (`play.sh` on Linux and the Steam
+  Deck) to start it. Put it on a USB drive or another computer of the same
+  kind. You choose where it goes; Homeport checks there's room first and
+  shows how far the copy is. The game in Homeport isn't changed; until the
+  copy is done you can't play, prepare, move or delete that game (and a
+  game that's being played can't be copied). The copy
+  has its own saves, inside it (it starts with copies of the ones you
+  have), and its own profiles and controller settings; playing it changes
+  nothing in Homeport, and save sync doesn't include it. The copy can add
+  itself to Steam: `Play.bat --add-to-steam` (`./play.sh --add-to-steam`),
+  then restart Steam (on a Steam Deck in Game Mode: Steam button > Power >
+  Restart Steam).
+- **Steam pictures from SteamGridDB** (optional). Put your own free
+  SteamGridDB API key in **Troubleshooting tools** (get one at
+  steamgriddb.com > Preferences > API), and **Add to Steam** takes the
+  game's grid, wide grid, hero, logo and icon from SteamGridDB, found by
+  the game's name. Without a key, or when SteamGridDB doesn't answer or
+  doesn't have the game, the pictures are made from the game's icon as
+  before (the log says why). Pictures you put in Steam yourself are never
+  replaced. The key stays in Homeport's settings file; a portable copy
+  doesn't take it along (put one in its `homeport/settings/homeport.json`
+  as `{"steamgriddb_key": "..."}` if you want pictures there too).
+- **Fixed: Steam Deck "Compile on: My PC" with Super Smash Bros.
+  Ultimate, Mario Golf: Super Rush and Civilization VII.** They stopped at
+  Build because the linked PC refused one of their compiler settings. The
+  PC now takes it; a file that a PC still on 0.4.0 refuses is compiled on
+  the Deck instead (the log says so). Update Homeport on both for the
+  fastest builds.
+- **More privacy and safety.**
+  - What you type on a game's keyboard and your profile's name are no
+    longer written to the log, only how long the text was. Reports made
+    from older logs leave them out too.
+  - Preparing a game stops when a file in the dump doesn't have a plain
+    file name.
+  - Save sync and "Compile on" accept only short messages, and a limited
+    number of connections, from computers that aren't linked. Computers
+    linked with 0.4.0 keep working.
+  - A portable copy leaves out your old reports, marked moments, save
+    backups and where your dump is. It still starts with a copy of your
+    saves.
+
 ## 0.4.0 (22 December 2026)
 
 - **Mods** (for those who want them; hidden under **Advanced** on a

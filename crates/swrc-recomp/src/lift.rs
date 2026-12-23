@@ -1405,6 +1405,29 @@ fn simd(w: u32) -> Option<Lifted> {
             format!("{{ float v = fabsf(c->q[{rn}].f[0] - c->q[{rm}].f[0]); swrc_vset2(c, {rd}, 0, 0); c->q[{rd}].f[0] = v; }}")
         });
     }
+    // FCMEQ / FCMGE / FCMGT / FACGE / FACGT (scalar, register): all ones
+    // when true (NaN compares false).
+    if w & 0xDF20_F400 == 0x5E20_E400 {
+        let (u, hi, ac) = (bit(w, 29), bit(w, 23), bit(w, 11));
+        let op = match (u, hi, ac) {
+            (false, false, false) => "==",
+            (true, false, _) => ">=",
+            (true, true, _) => ">",
+            _ => return None,
+        };
+        let (x, y, ones) = if bit(w, 22) {
+            (format!("c->q[{rn}].df[0]"), format!("c->q[{rm}].df[0]"), "~0ull")
+        } else {
+            (format!("c->q[{rn}].f[0]"), format!("c->q[{rm}].f[0]"), "0xffffffffull")
+        };
+        let (x, y) = if ac {
+            let abs = if bit(w, 22) { "fabs" } else { "fabsf" };
+            (format!("{abs}({x})"), format!("{abs}({y})"))
+        } else {
+            (x, y)
+        };
+        return next(format!("{{ uint64_t v = ({x} {op} {y}) ? {ones} : 0; swrc_vset2(c, {rd}, v, 0); }}"));
+    }
     // Scalar integer three-same on lane 0: saturating add/sub/shift/doubling
     // multiply-high, and the 64-bit-only add/sub, shifts and compares.
     if w & 0xDF20_0400 == 0x5E20_0400 {
@@ -1810,6 +1833,13 @@ fn simd(w: u32) -> Option<Lifted> {
             }
             return next(format!("swrc_vrev(c, {rd}, {rn}, {size}, {cont}, {});", q as u32));
         }
+        // RBIT (vector): each byte's bits reversed.
+        if (f(w, 12, 5), u, size) == (0x05, 1, 1) {
+            let n = if q { 16 } else { 8 };
+            return next(format!(
+                "{{ SwrcVReg r; memset(&r, 0, sizeof r); for (int i = 0; i < {n}; i++) {{ uint8_t a = c->q[{rn}].b[i], v = 0; for (int k = 0; k < 8; k++) v |= ((a >> k) & 1) << (7 - k); r.b[i] = v; }} c->q[{rd}] = r; }}"
+            ));
+        }
         let id = match (f(w, 12, 5), u) {
             (0x09, 0) => 0,              // CMEQ #0
             (0x08, 1) => 1,              // CMGE #0
@@ -1964,6 +1994,19 @@ mod tests {
         assert_eq!(lift(0xAA0103E0, 0).code, "c->x[0] = (uint64_t)0 | c->x[1];");
         assert_eq!(lift(0xD2800540, 0).code, "c->x[0] = 0x2aull;");
         assert_eq!(lift(0x90000000, 0x12345).code, "c->x[0] = 0x12000ull;");
+    }
+
+    #[test]
+    fn rbit_and_scalar_fp_compares() {
+        // Groove Coaster Future Performers: rbit v25.16b, v25.16b; fcmgt d1, d2, d1.
+        assert!(lift(0x6e60_5b39, 0).code.contains("i < 16; i++) { uint8_t a = c->q[25].b[i]"));
+        assert_eq!(
+            lift(0x7ee1_e441, 0).code,
+            "{ uint64_t v = (c->q[2].df[0] > c->q[1].df[0]) ? ~0ull : 0; swrc_vset2(c, 1, v, 0); }"
+        );
+        // fcmeq s0, s1, s2; facge d0, d1, d2
+        assert!(lift(0x5e22_e420, 0).code.contains("c->q[1].f[0] == c->q[2].f[0]"));
+        assert!(lift(0x7e62_ec20, 0).code.contains("fabs(c->q[1].df[0]) >= fabs(c->q[2].df[0])"));
     }
 
     #[test]

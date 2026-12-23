@@ -19,9 +19,10 @@ mod cmd;
 pub use cmd::{download_image, download_image_late, land_linear_targets, occlusion_on, set_command_fences, set_command_memory_wraps, set_count_small_blocks, set_texture_copies_to_memory, set_zero_layer_views_whole, set_linear_read_back, set_occlusion, set_whole_window};
 pub use draw::set_sampler_snapshot;
 pub use draw::{exact_depth_equal, follow_depth_direction, set_capture_runs};
-pub use cmd::{after_unlock, pace_foreign_present, show_foreign_frame, last_job, texture_info, write_texture_rows};
+pub use cmd::{after_unlock, prebuild, PREBUILD_JOURNAL, pace_foreign_present, show_foreign_frame, last_job, texture_info, write_texture_rows};
 mod draw;
 pub use draw::set_missing_input_w_one;
+pub use draw::list_variants;
 pub mod layout;
 pub mod objects;
 mod opkind;
@@ -73,6 +74,16 @@ pub fn set_api_version_for_sdk(sdk: Option<(u32, u32)>) {
     };
     *API_VERSION.lock().unwrap() = version;
     eprintln!("[nvn] API version {}.{} ({why})", version.0, version.1);
+}
+
+/// A game whose SDK's driver reported another version than its SDK number
+/// suggests (quirks.rs); SWRC_NVN_VERSION still wins.
+pub fn set_api_version_for_game(version: (i32, i32), game: &str) {
+    if crate::envs::var("SWRC_NVN_VERSION").is_some() {
+        return;
+    }
+    *API_VERSION.lock().unwrap() = version;
+    eprintln!("[nvn] API version {}.{} ({game})", version.0, version.1);
 }
 
 const DEVICE_INFO: [i32; 0x60] = [

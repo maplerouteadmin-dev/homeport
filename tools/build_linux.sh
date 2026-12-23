@@ -35,6 +35,6 @@ cp target/dist/swrc target/dist/swrc-gui target/dist/swrc-server "$out/"
 cp dist/xlate-linux/swrc_xlate "$out/"
 chmod +x "$out/swrc" "$out/swrc-gui" "$out/swrc-server" "$out/swrc_xlate"
 
-cp README.md docs/steam-deck.md "$out/" 2>/dev/null || true
+cp README.md LICENSE CHANGELOG.md docs/steam-deck.md "$out/" 2>/dev/null || true
 tar -C dist -czf dist/homeport-linux.tar.gz homeport-linux
 echo "built $out and dist/homeport-linux.tar.gz"

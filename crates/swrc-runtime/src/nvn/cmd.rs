@@ -536,10 +536,11 @@ pub(super) fn gpu() -> Option<MutexGuard<'static, Backend>> {
                 if base != 0 {
                     crate::vk::draw::start_importer(&b.dev, base as *mut u8);
                 }
-                if !crate::env_flag!("SWRC_NO_WARM") {
+                let prebuilding = PREBUILDING.load(std::sync::atomic::Ordering::Relaxed);
+                if !crate::env_flag!("SWRC_NO_WARM") && !prebuilding {
                     let _ = std::thread::Builder::new().name("swrc-pipeline-warm".into()).spawn(warm_pipelines);
                 }
-                if b.dev.gpl {
+                if b.dev.gpl && !prebuilding {
                     let _ = std::thread::Builder::new().name("swrc-pipeline-libs".into()).spawn(compile_libraries);
                 }
                 Some(Mutex::new(b))
@@ -1311,7 +1312,11 @@ pub fn op_profile() -> Option<String> {
 /// GPU time for counter reports: nanoseconds since the first report.
 fn report_clock() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    // Never 0: the first report starts the clock, and on Windows (100 ns
+    // ticks) it read 0 about one start in three. Mario & Luigi: Brothership
+    // (Unreal Engine 4) waits until both time stamps of a pair are non-zero
+    // (written) and hung at its fifth frame.
+    (START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64).max(1)
 }
 
 /// Bind...Deferred(cmd, stage, first, count, list) as the bind it is when it
@@ -2401,8 +2406,6 @@ impl Drop for Timed {
 /// the GPU lock; the driver compile runs outside it, below the game's
 /// threads in priority.
 fn warm_pipelines() {
-    use crate::vk::pipeline::StageInput;
-    use crate::vk::shader::Stage;
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
@@ -2418,33 +2421,7 @@ fn warm_pipelines() {
     // holds nothing up; they join the list afterwards and are built like
     // its own.
     let shared = crate::warmshare::start_download();
-    let warm = |keys: &[crate::vk::pipeline::Key]| -> usize {
-        let mut built = 0;
-        for key in keys {
-            // The translations, read outside the lock.
-            let Some(ts) = key
-                .stages
-                .iter()
-                .map(|k| Some((Stage::from_key(k)?, k.as_str(), crate::vk::shader::cached(k)?)))
-                .collect::<Option<Vec<_>>>()
-            else {
-                continue;
-            };
-            let inputs: Vec<StageInput> = ts.iter().map(|(stage, k, t)| StageInput { stage: *stage, key: k, t }).collect();
-            let job = {
-                let Some(mut g) = gpu() else { return built };
-                let g = &mut *g;
-                g.res.pipelines.warm_prepare(&g.dev, key, &inputs)
-            };
-            drop(inputs);
-            if let Some(job) = job
-                && job.build()
-            {
-                built += 1;
-            }
-        }
-        built
-    };
+    let warm = warm_keys;
     let keys = crate::vk::pipeline::warm_list();
     let started = std::time::Instant::now();
     let mut built = warm(&keys);
@@ -2465,12 +2442,136 @@ fn warm_pipelines() {
     }
 }
 
+/// Builds the pipelines of `keys` whose shaders are translated (the
+/// warm-up's work, on the calling thread). How many were built.
+fn warm_keys(keys: &[crate::vk::pipeline::Key]) -> usize {
+    use crate::vk::pipeline::StageInput;
+    use crate::vk::shader::Stage;
+    {
+        let mut built = 0;
+        for key in keys {
+            // The translations, read outside the lock.
+            // Not one with a shader the driver crashed on, or whose SPIR-V
+            // is for another stage (vk::shader::DRIVER_SKIP, stage_agrees).
+            let skips = crate::vk::shader::driver_skips();
+            let Some(ts) = key
+                .stages
+                .iter()
+                .map(|k| {
+                    let t = crate::vk::shader::cached(k).filter(|t| !skips.contains(k) && t.stage_agrees(k))?;
+                    Some((Stage::from_key(k)?, k.as_str(), t))
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            journal(&key.stages.join(" "));
+            let inputs: Vec<StageInput> = ts.iter().map(|(stage, k, t)| StageInput { stage: *stage, key: k, t }).collect();
+            let job = {
+                let Some(mut g) = gpu() else { return built };
+                let g = &mut *g;
+                g.res.pipelines.warm_prepare(&g.dev, key, &inputs)
+            };
+            drop(inputs);
+            if let Some(job) = job
+                && job.build()
+            {
+                built += 1;
+            }
+        }
+        built
+    }
+}
+
+/// While `prebuild` runs: the shaders each thread is building with the
+/// driver, in the cache's PREBUILD_JOURNAL (all threads', rewritten each
+/// time). If the driver crashes, `swrc shaders` reads it, adds those to
+/// vk::shader::DRIVER_SKIP and builds again without them.
+fn journal(what: &str) {
+    use std::io::Write;
+    if !PREBUILDING.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    static NOW: std::sync::Mutex<Option<HashMap<std::thread::ThreadId, String>>> = std::sync::Mutex::new(None);
+    let mut now = NOW.lock().unwrap();
+    let now = now.get_or_insert_with(HashMap::new);
+    now.insert(std::thread::current().id(), what.to_string());
+    let dir = std::env::var_os("SWRC_SHADER_CACHE").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("shader_cache"));
+    if let Ok(mut f) = std::fs::File::create(dir.join(PREBUILD_JOURNAL)) {
+        let _ = f.write_all(now.values().map(|v| format!("{v}\n")).collect::<String>().as_bytes());
+    }
+    // SWRC_PREBUILD_CRASH=<key>: crash on it (for testing the above).
+    if let Some(k) = crate::envs::var("SWRC_PREBUILD_CRASH")
+        && what.split(' ').any(|w| w == k)
+    {
+        eprintln!("[prebuild] crashing on {k} (SWRC_PREBUILD_CRASH)");
+        std::process::abort();
+    }
+}
+
+/// The file `journal` writes in the shader cache.
+pub const PREBUILD_JOURNAL: &str = "prebuild.journal";
+
+/// Set while `prebuild` runs: the device is made without starting the
+/// warm-up and library threads (prebuild does their work itself).
+static PREBUILDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Builds the warm-up list's pipelines and the shader libraries ahead of
+/// play (Prepare, `swrc shaders`), on `threads` threads, so that the
+/// driver's caches hold them and a first play is as smooth as a second:
+/// built in the background during play, a Steam Deck spent its first
+/// minute on them, each draw waiting for one it needed (Kirby and the
+/// Forgotten Land). `progress(done, total)` is called as pipelines finish.
+/// None without a Vulkan device.
+pub fn prebuild(threads: usize, progress: &(dyn Fn(usize, usize) + Sync)) -> Option<(usize, usize)> {
+    PREBUILDING.store(true, std::sync::atomic::Ordering::Relaxed);
+    let gpl = gpu()?.dev.gpl;
+    let keys = crate::vk::pipeline::warm_list();
+    let total = keys.len();
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let built = std::sync::atomic::AtomicUsize::new(0);
+    let threads = threads.max(1);
+    let chunk = 16;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        if gpl {
+            s.spawn(|| compile_libraries_on(threads.div_ceil(2).max(1)));
+        }
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let at = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+                    if at >= total {
+                        return;
+                    }
+                    let part = &keys[at..(at + chunk).min(total)];
+                    built.fetch_add(warm_keys(part), std::sync::atomic::Ordering::Relaxed);
+                    let d = done.fetch_add(part.len(), std::sync::atomic::Ordering::Relaxed) + part.len();
+                    progress(d, total);
+                }
+            });
+        }
+    });
+    if let Some(mut g) = gpu() {
+        let g = &mut *g;
+        g.res.pipelines.save_now(&g.dev);
+    }
+    let dir = std::env::var_os("SWRC_SHADER_CACHE").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("shader_cache"));
+    let _ = std::fs::remove_file(dir.join(PREBUILD_JOURNAL));
+    Some((built.into_inner(), total))
+}
+
 /// With pipeline libraries (vk/pipeline/library.rs): compiles every vertex
 /// and fragment shader in the shader cache as a library, newest first, so
 /// that a pipeline first needed later is linked on the spot instead of its
 /// draws being skipped while it compiles (pop-in on entering a new area).
 /// On two to four threads, below the game in priority, as the warm-up.
 fn compile_libraries() {
+    // A third of the CPU's threads, two to four (two on a Steam Deck).
+    compile_libraries_on(std::thread::available_parallelism().map_or(2, |n| n.get() / 3).clamp(2, 4));
+}
+
+fn compile_libraries_on(threads: usize) {
     use crate::vk::pipeline::library::{LibId, PreRasterKey};
     use crate::vk::shader::Stage;
     let dir = std::env::var_os("SWRC_SHADER_CACHE")
@@ -2489,8 +2590,6 @@ fn compile_libraries() {
     keys.sort_by(|a, b| b.cmp(a));
     let started = std::time::Instant::now();
     let built = std::sync::atomic::AtomicUsize::new(0);
-    // A third of the CPU's threads, two to four (two on a Steam Deck).
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get() / 3).clamp(2, 4);
     std::thread::scope(|s| {
         for i in 0..threads {
             let (keys, built) = (&keys, &built);
@@ -2508,6 +2607,9 @@ fn compile_libraries() {
                     let (Some(stage), Some(t)) = (Stage::from_key(key), crate::vk::shader::cached(key)) else {
                         continue;
                     };
+                    if crate::vk::shader::driver_skips().contains(key) || !t.stage_agrees(key) {
+                        continue;
+                    }
                     let id = match stage {
                         Stage::Vertex => LibId::Pre(PreRasterKey::vertex(key, !super::DEPTH_ZERO_TO_ONE.load(std::sync::atomic::Ordering::Relaxed))),
                         _ => LibId::Frag(key.clone()),
@@ -2518,6 +2620,7 @@ fn compile_libraries() {
                         g.res.pipelines.lib_prepare(&g.dev, &id, &[(stage, key.as_str(), &t)])
                     };
                     if let Some(job) = job {
+                        journal(key);
                         job.build();
                         built.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }

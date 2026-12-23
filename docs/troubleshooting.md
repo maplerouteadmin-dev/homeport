@@ -127,11 +127,23 @@ Microsoft's free C++ Build Tools.
 
 ## Stutter, pop-in and slow frames
 
-**The first minutes stutter.** The first time you play, the graphics card
-has to build its drawing programs (shaders and pipelines). Homeport
-prepares shaders when it prepares the game, adds the pipelines from our
-own play, and builds the rest in the background. What it builds is kept
-for next time, so stutter fades the more you play.
+**The first minutes stutter.** The graphics card has to build a game's
+drawing programs (shaders and pipelines) before it can use them. Homeport
+translates the shaders it finds in the game's files when it prepares the
+game (and the versions of them the game's drawing needs), and for the
+games where it has a list of the pipelines from our own play it has your
+graphics driver build them there and then (from 0.4.1: "Building the
+graphics pipelines"), so a first play doesn't stop to wait for them. What
+isn't ready is built in the background while you play and kept. If a game
+still stutters or things appear late on a first play, please report it
+(the game, the place, PC or Steam Deck): that's a bug we want to fix.
+
+**A game prepared with an older Homeport** gets the newer shader step by
+itself: the next time you press Play (or start it from Steam), Homeport
+first shows "Getting the graphics ready for a smooth first play (once)"
+for a minute or two, then the game starts. From Steam that's a small
+window; **Skip for now** starts the game at once, and the rest is done the
+next time. Nothing else is prepared again.
 
 **Get other players' shaders** (from 0.4.0). **Share shader caches with
 other players** is on by default: a game starts with the shaders other

@@ -98,6 +98,18 @@ Homeport runs the same commands (`crates/swrc-gui/src/main.rs`,
 - `build` compiles the C one file per process on every core (incremental
   by file; the compiler and flags are part of the rebuild stamp) and links
   the module with a map, so a host crash can be named in guest terms.
+- `remove-build-files --game <folder> [--dry-run]` removes what only the
+  build needed from the game's `recomp/` folders (and `programs/N/recomp/`):
+  `*.c`, `*.h`, `*.obj`/`*.o` (and half-written `swrc_*.tmp`), `*.rsp`,
+  `*.lib`, `*.exp`, precompiled headers (`swrc_recomp::tidy`). It keeps
+  the module (`game.dll`/`game.so`, `game_late.*`), `swrc_image.bin`,
+  `swrc_modules.json`, `swrc_hle.json`, `main.npdm` (what `run` reads),
+  `swrc_symbols.txt` and `game.map` (crash reports), `recomp_report.json`
+  (mods' code-patch state, Report a problem), `swrc_build_opt.txt` and
+  `learned_functions.txt`. A folder without its module (a failed build)
+  is left alone. Homeport's Prepare ends with it unless Troubleshooting
+  tools > Keep build files is on. The cost: a second Prepare of the same
+  game compiles every file again instead of only the changed ones.
 - `run` loads the module into the runtime. Closing the window asks the
   game to exit and stops it after five seconds if it doesn't.
 

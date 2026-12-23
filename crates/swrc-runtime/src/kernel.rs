@@ -392,6 +392,8 @@ impl Kernel {
     pub fn set_exiting(&mut self) {
         self.exiting = true;
         self.exit_flag.store(true, Ordering::SeqCst);
+        // Threads paused by a garbage collector that won't resume them now.
+        crate::suspend::shutdown();
     }
 
     pub fn configure(&mut self, cfg: &HostConfig) {

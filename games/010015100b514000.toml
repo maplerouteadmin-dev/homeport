@@ -1,0 +1,29 @@
+# Super Mario Bros. Wonder: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 23 December 2026:
+# plays at 60 fps on Windows with its 1.2.1 update.
+
+title_id = "010015100B514000"
+name = "Super Mario Bros. Wonder"
+# Versions on hand: the base game (1.0.0) and the update 1.2.1 (v327680).
+versions = ["1.2.1"]
+tested_version = "1.2.1"
+
+[[checkpoint]]
+name = "Boot: the title (L+R), user and character choice, the opening, the first world map"
+status = "pass"
+
+[[checkpoint]]
+name = "Course 1: play to the checkpoint and the Wonder Flower, losing lives, game over"
+status = "pass"
+
+[[checkpoint]]
+name = "Saving and continuing from the title"
+status = "pass"
+
+[[checkpoint]]
+name = "The rest of World 1, more than one player, Steam Deck"
+status = "open"
+
+[[checkpoint]]
+name = "Soak: two hours unattended"
+status = "open"

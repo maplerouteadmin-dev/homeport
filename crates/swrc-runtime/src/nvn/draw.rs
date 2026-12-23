@@ -2863,6 +2863,81 @@ fn dispatch(c: &mut Exec, g: &mut Backend, st: &DrawState, groups: [u32; 3], ind
 }
 
 /// Fragment output types for integer colour targets ({index: "uint"|"sint"}).
+/// The shader variants a warm-up list entry's draw used, worked out from
+/// its state as `prepare` makes them: (program key, extra job fields), for
+/// each of its stages translated for that state (a key with a variant
+/// suffix). The alpha test isn't in the entry: its function and reference
+/// are found from the suffix (a hash of the fields), trying the usual
+/// values. Prepare translates these ahead (swrc shaders), so that the
+/// pipelines can be built before the first play (swrc prebuild): most
+/// entries have such a stage, and none of them could be built without.
+pub fn list_variants(k: &Key) -> Vec<(String, serde_json::Map<String, serde_json::Value>)> {
+    let int = |f: vk::Format| {
+        let n = format!("{f:?}");
+        let s = n.strip_suffix("_PACK32").unwrap_or(&n);
+        if s.ends_with("_UINT") {
+            Some("uint")
+        } else if s.ends_with("_SINT") {
+            Some("sint")
+        } else {
+            None
+        }
+    };
+    let mut attr = serde_json::Map::new();
+    for a in &k.attribs {
+        if let Some(t) = int(a.format) {
+            attr.insert(a.location.to_string(), t.into());
+        }
+    }
+    let fout = key_colors_int(&k.colors);
+    let uflt: Vec<usize> = k
+        .colors
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(**f, vk::Format::B10G11R11_UFLOAT_PACK32 | vk::Format::E5B9G9R9_UFLOAT_PACK32))
+        .map(|(i, _)| i)
+        .collect();
+    let mut out = Vec::new();
+    for key in &k.stages {
+        let Some((base, _)) = key.rsplit_once("_v").filter(|(b, v)| b.len() > 3 && v.len() == 8) else { continue };
+        let mut extra = serde_json::Map::new();
+        match ShaderStage::from_key(base) {
+            Some(ShaderStage::Vertex) if !attr.is_empty() => {
+                extra.insert("attr".into(), serde_json::Value::Object(attr.clone()));
+            }
+            Some(ShaderStage::Fragment) => {
+                if !fout.is_empty() {
+                    extra.insert("fout".into(), serde_json::Value::Object(fout.clone()));
+                }
+                if !uflt.is_empty() {
+                    extra.insert("uflt".into(), serde_json::json!(uflt));
+                }
+            }
+            _ => {}
+        }
+        let fits = |e: &serde_json::Map<String, serde_json::Value>| Translator::variant_key_of(base, e) == *key;
+        if !extra.is_empty() && fits(&extra) {
+            out.push((base.to_string(), extra));
+            continue;
+        }
+        if ShaderStage::from_key(base) != Some(ShaderStage::Fragment) {
+            continue;
+        }
+        // The alpha test: NVN's function (1 never ... 7 not equal) and a
+        // reference, most often a fraction of 255, 100 or 10.
+        let refs = (0..=255).map(|n| n as f32 / 255.0).chain((0..=100).map(|n| n as f32 / 100.0)).chain((0..=256).map(|n| n as f32 / 256.0)).chain((0..=128).map(|n| n as f32 / 128.0));
+        let found = refs.flat_map(|r| (1..=7).map(move |f| (f, r))).find_map(|(f, r)| {
+            let mut e = extra.clone();
+            e.insert("alpha_test".into(), serde_json::json!([f, r]));
+            fits(&e).then_some(e)
+        });
+        if let Some(e) = found {
+            out.push((base.to_string(), e));
+        }
+    }
+    out
+}
+
 fn key_colors_int(colors: &[vk::Format]) -> serde_json::Map<String, serde_json::Value> {
     let mut m = serde_json::Map::new();
     for (i, f) in colors.iter().enumerate() {

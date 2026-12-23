@@ -233,10 +233,22 @@ enum Src {
 impl Src {
     /// Fills `buf`; the mod files read for the first time go in `first`.
     fn read_at(&self, offset: u64, buf: &mut [u8], first: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        read_log(offset, buf.len());
         match self {
             Src::File(f) => read_exact_at(f, offset, buf),
             Src::Layered(l) => l.read_noting(offset, buf, &mut |p| first.push(p.to_path_buf())),
         }
+    }
+}
+
+/// SWRC_ROMFS_READLOG=<file> (debugging): every storage read's offset and
+/// length, one "offset length" line each (to copy only what a run reads).
+fn read_log(offset: u64, len: usize) {
+    use std::io::Write;
+    static FILE: std::sync::LazyLock<Option<std::sync::Mutex<File>>> =
+        std::sync::LazyLock::new(|| crate::envs::var("SWRC_ROMFS_READLOG").and_then(|p| File::create(p).ok()).map(std::sync::Mutex::new));
+    if let Some(f) = &*FILE {
+        let _ = writeln!(f.lock().unwrap_or_else(|e| e.into_inner()), "{offset} {len}");
     }
 }
 

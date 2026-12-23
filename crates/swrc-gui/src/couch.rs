@@ -34,8 +34,13 @@ pub enum Do {
     /// Homeport version: which one plays this game, and the choice.
     Versions(PathBuf),
     UseVersion(PathBuf, Option<String>),
+    /// A title of several programs (Kingdom Hearts): what Play starts.
+    StartWith(PathBuf),
+    UseStart(PathBuf, u32),
     /// No, to the offer of a version that worked.
     KeepVersion(PathBuf),
+    /// The answer to the offer to remove older games' build files.
+    BuildFiles(bool),
     Report(PathBuf),
     AskDeleteBuild(PathBuf),
     Profiles,
@@ -323,6 +328,12 @@ impl SwrcApp {
                 .only_if(e.ready)
                 .hint("If an update gives this game trouble, it can stay on a version that works"),
         );
+        if e.ready && let Some(now) = crate::start::chosen_name(f) {
+            v.push(
+                MenuItem::new(format!("Start with: {now}…"), Do::StartWith(f.clone()))
+                    .hint("The collection's menu, or one of its games directly"),
+            );
+        }
         v.push(MenuItem::new("Properties", Do::Properties(f.clone())));
         v.push(MenuItem::new("Report a problem…", Do::Report(f.clone())));
         v.push(
@@ -339,7 +350,7 @@ impl SwrcApp {
         for e in entries {
             let what = if entries.len() > 1 { format!("Play {}", e.name) } else { "Play".to_string() };
             let on = !self.running;
-            v.push(MenuItem::new(format!("{what} ({})", version_text(&e.version)), Do::Play(e.folder.clone())).only_if(on && e.ready));
+            v.push(MenuItem::new(format!("{what} ({})", version_text(&e.version)), Do::Play(e.folder.clone())).only_if(on && e.ready && !crate::net::being_played(&e.folder)));
             for (o, version, ready) in &e.older {
                 v.push(MenuItem::new(format!("{what} {}", version_text(version)), Do::Play(o.clone())).only_if(on && *ready));
             }
@@ -350,6 +361,12 @@ impl SwrcApp {
     /// Does what was chosen, in the window or in full screen.
     pub fn carry_out(&mut self, ctx: &egui::Context, what: Do) {
         const BUSY: &str = "One thing at a time: Homeport is still busy.";
+        // Before a new save is made for it, too.
+        if let Do::Play(f) | Do::PlaySave(f, _) | Do::NewSave(f) = &what
+            && let Err(why) = self.not_copying(f)
+        {
+            return self.say(why);
+        }
         match what {
             Do::Play(_) | Do::PlaySave(..) | Do::NewSave(_) if self.running => self.say(BUSY),
             Do::Play(f) => self.play(f),
@@ -413,8 +430,8 @@ impl SwrcApp {
                 self.show_set_up();
             }
             Do::Steam(f) => {
-                self.add_to_steam(&f);
-                self.say(self.log.clone());
+                let words = self.add_to_steam(&f);
+                self.say(words);
             }
             Do::Shortcut(f) => {
                 self.desktop_shortcut(&f);
@@ -439,11 +456,32 @@ impl SwrcApp {
                 self.couch.menus.push(menu);
             }
             Do::Versions(f) => self.versions = Some(f),
+            Do::StartWith(f) if self.couch.on => {
+                let choices = crate::start::choices(&f);
+                let now = choices.iter().position(|c| c.now).unwrap_or(0);
+                let items = choices.into_iter().map(|c| {
+                    let label = if c.now { format!("{}   ·   now", c.label) } else { c.label };
+                    MenuItem::new(label, Do::UseStart(f.clone(), c.index)).only_if(c.ready).hint(c.hint)
+                });
+                let mut menu = Menu::new("Start with", items.collect());
+                (menu.sel, menu.bar) = (now, Spring::still(now as f32));
+                self.couch.menus.push(menu);
+            }
+            Do::StartWith(f) => self.start_with = Some(f),
+            Do::UseStart(f, index) => {
+                let words = match crate::start::choose(&f, index) {
+                    Ok(()) => crate::start::said(&f, index),
+                    Err(e) => e,
+                };
+                self.couch.menus.clear();
+                self.say(words);
+            }
             Do::UseVersion(f, v) => self.use_version(&f, v),
             Do::KeepVersion(f) => {
                 runtimes::decline(&f);
                 self.offer = None;
             }
+            Do::BuildFiles(yes) => self.answer_build_files(yes),
             Do::Report(f) => self.open_report(f),
             Do::AskDeleteBuild(f) => self.confirm_delete = Some(f),
             Do::Profiles => {
@@ -548,6 +586,7 @@ impl SwrcApp {
             || self.mods_remove.is_some()
             || self.properties.is_some()
             || self.versions.is_some()
+            || self.start_with.is_some()
             || self.reporting.is_some()
             || self.library_pick.is_some()
     }
@@ -560,7 +599,7 @@ impl SwrcApp {
         } else if let Some(p) = self.library_pick.take() {
             // Asked once; Change… is there later.
             self.library_chosen |= p.purpose == crate::PickFor::Library;
-        } else if self.confirm_delete.take().is_some() || self.mods_remove.take().is_some() || self.reporting.take().is_some() || self.properties.take().is_some() || self.versions.take().is_some() {
+        } else if self.confirm_delete.take().is_some() || self.mods_remove.take().is_some() || self.reporting.take().is_some() || self.properties.take().is_some() || self.versions.take().is_some() || self.start_with.take().is_some() {
             // Closed.
         } else if self.link_open {
             net::stop_pairing();
@@ -626,7 +665,7 @@ impl SwrcApp {
         match t.entry() {
             _ if t.add => vec![("Add a game", !self.running, Do::AddGame)],
             Some(e) if e.ready => vec![
-                ("▶  Play", !self.running, Do::Play(e.folder.clone())),
+                ("▶  Play", !self.running && !crate::net::being_played(&e.folder), Do::Play(e.folder.clone())),
                 ("Saves", true, Do::Saves(e.folder.clone())),
                 ("More", true, Do::More),
             ],
@@ -762,6 +801,17 @@ impl SwrcApp {
             ];
             self.couch.menus.push(Menu::new("A version that worked?", items));
             self.couch.asked = Some(o);
+        }
+        // Older games' build files (buildfiles.rs), asked once a run here.
+        if !playing
+            && self.couch.menus.is_empty()
+            && self.couch.screen == Screen::Home
+            && !self.dialog_open()
+            && let Some((title, words)) = self.build_files_offer()
+            && !std::mem::replace(&mut self.old_builds.asked_in_couch, true)
+        {
+            let items = vec![MenuItem::new("Keep them", Do::BuildFiles(false)).hint(words.clone()), MenuItem::new("Remove them", Do::BuildFiles(true)).hint(words)];
+            self.couch.menus.push(Menu::new(title, items));
         }
         let tiles = self.tiles();
         let mut sel = tiles.iter().position(|t| t.key == self.couch.key).unwrap_or(0);
@@ -1247,6 +1297,7 @@ impl SwrcApp {
         p.galley(pos2(cx, y) - g.size() / 2.0, g, WHITE);
         let line = match t.entry() {
             _ if t.add => "From a cartridge or an account of your own".to_owned(),
+            Some(e) if crate::net::being_played(&e.folder) => format!("Playing now   ·   {}", versions_text(e)),
             Some(e) if e.ready && e.last_played > 0 => format!("Last played {}   ·   {}", ago_text(e.last_played), versions_text(e)),
             Some(e) if e.ready => format!("Ready when you are   ·   {}", versions_text(e)),
             Some(_) => "Almost there: it only has to be prepared".to_owned(),
@@ -1448,7 +1499,13 @@ impl SwrcApp {
         let p = ui.painter();
         let g = fitted(p, &games::name(&self.play_target), bold(36.0), WHITE, rect.width() - 160.0);
         p.galley(pos2(rect.center().x - g.size().x / 2.0, r.bottom() + 40.0), g, WHITE);
-        let words = "Have fun! Homeport will be right here when you're done.";
+        // The shader step again first (games::shader_refresh): how far.
+        let words = if self.step.2 == crate::REFRESHING_SHADERS {
+            let done = self.phase.as_ref().filter(|p| p.total > 0).map(|p| format!("   ·   {:.0}%", (p.done as f32 / p.total as f32).clamp(0.0, 1.0) * 100.0));
+            format!("{}…{}", crate::REFRESHING_SHADERS, done.unwrap_or_default())
+        } else {
+            "Have fun! Homeport will be right here when you're done.".to_owned()
+        };
         p.text(pos2(rect.center().x, r.bottom() + 112.0), Align2::CENTER_CENTER, words, plain(18.0), WHITE.gamma_multiply(0.85));
     }
 

@@ -670,6 +670,11 @@ pub struct TexWatch {
     /// went through all of them, thousands, for every texture checked).
     gpu: std::collections::BTreeMap<(u64, u64), u64>,
     gpu_longest: u64,
+    /// The size at which `gpu` is next pruned: twice what was left after
+    /// the last prune (at least 4096). Pruning at a fixed 4096 went through
+    /// the whole map for every write once more than that stayed inside the
+    /// horizon (Mario Strikers' matches: 60% of the queue thread).
+    gpu_prune_at: usize,
 }
 
 /// Submissions a GPU write is remembered for: a slice last hashed longer
@@ -694,6 +699,7 @@ impl TexWatch {
             groups: vec![0; WATCH_SLOTS / 64].into_boxed_slice(),
             gpu: std::collections::BTreeMap::new(),
             gpu_longest: 0,
+            gpu_prune_at: 4096,
         }
     }
 
@@ -737,9 +743,10 @@ impl TexWatch {
 
     /// The GPU writes [addr, addr + len) in submission `submit`.
     fn gpu_wrote(&mut self, addr: u64, len: u64, submit: u64) {
-        if self.gpu.len() >= 4096 {
+        if self.gpu.len() >= self.gpu_prune_at {
             self.gpu.retain(|_, s| *s + GPU_HORIZON > submit);
             self.gpu_longest = self.gpu.keys().map(|k| k.1).max().unwrap_or(0);
+            self.gpu_prune_at = (self.gpu.len() * 2).max(4096);
         }
         self.gpu.insert((addr, len), submit);
         self.gpu_longest = self.gpu_longest.max(len);
@@ -3976,6 +3983,24 @@ mod tests {
         assert!(!watch.gpu_write_pending(0x1080, 0, 7));
         assert!(watch.gpu_write_pending(0x1080, 1, 7 + SLOTS as u64));
         assert!(!watch.gpu_write_pending(0x1080, 1, 7 + SLOTS as u64 + 1));
+    }
+
+    #[test]
+    fn gpu_writes_are_pruned_once_the_map_doubles() {
+        let mut watch = TexWatch::new();
+        for i in 0..5000u64 {
+            watch.gpu_wrote(i * 0x100, 0x10, 1);
+        }
+        // All inside the horizon at 4096: kept, next prune at twice that.
+        assert_eq!(watch.gpu.len(), 5000);
+        assert_eq!(watch.gpu_prune_at, 8192);
+        for i in 0..3193u64 {
+            watch.gpu_wrote(0x1000_0000 + i * 0x100, 0x10, 1 + GPU_HORIZON);
+        }
+        // The old ones are gone, the recent ones (and this write) stay.
+        assert_eq!(watch.gpu.len(), 3193);
+        assert_eq!(watch.gpu_prune_at, 6384);
+        assert!(watch.gpu_write_pending(0x1000_0000, 1, 1 + GPU_HORIZON));
     }
 
     #[test]

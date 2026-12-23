@@ -22,6 +22,7 @@ enum JobEvent {
         index: usize,
         count: usize,
         name: String,
+        at: Instant,
     },
     Line(String),
     Progress {
@@ -94,6 +95,7 @@ impl PhaseState {
 
 /// Friendly name and a few rotating remarks per phase reported by `swrc`.
 mod couch;
+mod buildfiles;
 mod discord;
 mod errors;
 mod focus;
@@ -107,15 +109,19 @@ mod net;
 mod online;
 mod pad;
 mod pick;
+mod portable;
 #[cfg(all(test, windows))]
 mod padwalk;
 #[cfg(all(test, windows))]
 mod pictures;
 mod queue;
+mod refresh;
 mod ready;
 mod report;
 mod runtimes;
 mod seal;
+mod sgdb;
+mod start;
 mod steam;
 mod sync;
 mod updater;
@@ -206,6 +212,15 @@ fn phase_text(phase: &str) -> (&'static str, &'static [&'static str]) {
             "Preparing the game's shaders",
             &["Translating graphics programs now, so they don't hitch the first time you see them…"],
         ),
+        "shader archives" => ("Looking through the game's files for shaders", &["Opening the game's archives one by one…"]),
+        "shader variants" => (
+            "Preparing the game's shader variants",
+            &["Translating each graphics program for the ways the game draws with it…"],
+        ),
+        "pipelines" => (
+            "Building the graphics pipelines",
+            &["Your graphics driver is building them now, so the first play doesn't stop to wait…"],
+        ),
         "compile" => (
             "Compiling with the C compiler",
             &[
@@ -225,22 +240,60 @@ fn phase_text(phase: &str) -> (&'static str, &'static [&'static str]) {
     }
 }
 
+/// The step shown while a game's shader step runs again before it plays
+/// (games::shader_refresh).
+pub const REFRESHING_SHADERS: &str = "Getting the graphics ready for a smooth first play (once)";
+
 /// "3m 05s", "42s".
 fn duration_text(d: Duration) -> String {
     let s = d.as_secs();
     if s >= 60 { format!("{}m {:02}s", s / 60, s % 60) } else { format!("{s}s") }
 }
 
+/// Reads the file a program writes until `ended`, then what is left of it.
+/// Opened anew each time: wait_started_again looks who has it open.
+struct Tail {
+    path: PathBuf,
+    at: u64,
+    ended: Arc<AtomicBool>,
+}
+
+impl std::io::Read for Tail {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::Seek;
+        loop {
+            let last = self.ended.load(Ordering::SeqCst);
+            if let Ok(mut f) = std::fs::File::open(&self.path)
+                && f.seek(std::io::SeekFrom::Start(self.at)).is_ok()
+                && let Ok(n) = f.read(buf)
+                && n > 0
+            {
+                self.at += n as u64;
+                return Ok(n);
+            }
+            if last {
+                return Ok(0);
+            }
+            // All of it is read: the middle of a long one may go.
+            if let Some(len) = games::cut_log(&self.path) {
+                self.at = len;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
 /// Runs `swrc` with `args`, forwarding its output and progress lines.
-fn run_step(cli: &Path, args: &[OsString], play: bool, env: &[(String, String)], sender: &Sender<JobEvent>, child_id: &Mutex<Option<u32>>) -> Result<std::process::ExitStatus, String> {
+/// `play`: it plays the game in this folder, and runs in it (what the game
+/// window writes, such as problem_reports/, is looked for there). A game
+/// writes in a file (last_run.log, as when Steam starts it), not to a pipe:
+/// it doesn't depend on Homeport then, however Homeport ends. With a pipe
+/// every version up to 0.4.0 stopped at its next line once Homeport was gone.
+fn run_step(cli: &Path, args: &[OsString], play: Option<&Path>, env: &[(String, String)], sender: &Sender<JobEvent>, child_id: &Mutex<Option<u32>>) -> Result<std::process::ExitStatus, String> {
     use std::io::BufRead;
     use std::process::Stdio;
     let mut command = Command::new(cli);
-    // The game runs in its own folder (the one holding recomp/).
-    if play
-        && let Some(module) = args.iter().position(|a| a == "--module").and_then(|i| args.get(i + 1))
-        && let Some(game) = Path::new(module).parent().and_then(Path::parent)
-    {
+    if let Some(game) = play {
         command.current_dir(game);
     }
     command
@@ -256,18 +309,34 @@ fn run_step(cli: &Path, args: &[OsString], play: bool, env: &[(String, String)],
         // compiler inherits it) so the desktop and this window stay smooth.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-        command.creation_flags(if play {
+        command.creation_flags(if play.is_some() {
             CREATE_NO_WINDOW
         } else {
             CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
         });
     }
-    let _ = play;
+    let log = play.map(|g| g.join("last_run.log"));
+    let in_file = log.as_deref().is_some_and(|log| {
+        // Written at its end, wherever that is (games::cut_log).
+        let Ok(out) = std::fs::File::create(log).and_then(|_| std::fs::OpenOptions::new().append(true).open(log)) else { return false };
+        let Ok(err) = out.try_clone() else { return false };
+        command.stdout(out).stderr(err);
+        true
+    });
     let mut child = command.spawn().map_err(|e| format!("Could not start swrc: {e}"))?;
+    // Its copies of the file go: only the game has it open now.
+    drop(command);
     *child_id.lock().unwrap() = Some(child.id());
+    #[cfg(unix)]
+    if play.is_some() {
+        games::stop_signals::pass_on(child.id());
+    }
     let forward = |stream: Box<dyn std::io::Read + Send>, sender: Sender<JobEvent>| {
         thread::spawn(move || {
-            for line in std::io::BufReader::new(stream).lines().map_while(Result::ok) {
+            // By bytes: a line that isn't UTF-8 ended the reading (and with a
+            // pipe, the program).
+            for line in std::io::BufReader::new(stream).split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned();
                 let event = match line.strip_prefix("@progress ") {
                     Some(rest) => {
                         let mut it = rest.split_whitespace();
@@ -288,11 +357,22 @@ fn run_step(cli: &Path, args: &[OsString], play: bool, env: &[(String, String)],
             }
         })
     };
+    let ended = Arc::new(AtomicBool::new(false));
+    let log = log.filter(|_| in_file);
     let readers = [
         child.stdout.take().map(|s| forward(Box::new(s), sender.clone())),
         child.stderr.take().map(|s| forward(Box::new(s), sender.clone())),
+        log.clone().map(|path| forward(Box::new(Tail { path, at: 0, ended: ended.clone() }), sender.clone())),
     ];
     let status = child.wait().map_err(|e| format!("swrc did not finish: {e}"));
+    #[cfg(unix)]
+    if play.is_some() {
+        games::stop_signals::ended();
+    }
+    if let Some(log) = &log {
+        games::wait_started_again(log);
+    }
+    ended.store(true, Ordering::SeqCst);
     *child_id.lock().unwrap() = None;
     let status = status?;
     for r in readers.into_iter().flatten() {
@@ -365,6 +445,11 @@ struct SwrcApp {
     job_nsp: String,
     job_stop: Arc<AtomicBool>,
     job_child: Arc<Mutex<Option<u32>>>,
+    /// The game itself was started (Play: its shader step may come first),
+    /// or won't be (stop_at_exit).
+    job_game: Arc<AtomicBool>,
+    /// Add to Steam in the background: what it did, once done.
+    steam_adding: Option<Receiver<String>>,
     /// Games to prepare one after another (queue.rs); the Prepare several
     /// games window (games not prepared yet, and which are ticked).
     queue: queue::Queue,
@@ -452,6 +537,8 @@ struct SwrcApp {
     /// Homeport version is open for this game; and a game that stopped
     /// early could go back to a version it worked with.
     versions: Option<PathBuf>,
+    /// The Start with window (a title of several programs): its game.
+    start_with: Option<PathBuf>,
     offer: Option<runtimes::Offer>,
     /// Report a problem: the game it is about, what the player wrote,
     /// whether the save goes in, and what building the report said.
@@ -469,6 +556,21 @@ struct SwrcApp {
     moving: Option<Moving>,
     /// What the last move did.
     move_note: String,
+    /// A portable copy being made (portable.rs); what the last one did
+    /// (for this game); the game Homeport's own picker chooses a place for.
+    portable: Option<Moving>,
+    portable_note: (PathBuf, String),
+    portable_pick_game: Option<PathBuf>,
+    /// Troubleshooting tools > Keep build files: Prepare leaves the C code
+    /// and object files in recomp/ (normally removed when it's done).
+    keep_build_files: bool,
+    /// The player's own SteamGridDB API key (sgdb.rs): Add to Steam's
+    /// pictures. Kept in the settings file only, never logged.
+    sgdb_key: String,
+    /// The one-time offer to remove older versions' build files was
+    /// answered (or there was nothing worth asking about).
+    old_builds_asked: bool,
+    old_builds: buildfiles::OldBuilds,
     /// The Link another computer window is open.
     link_open: bool,
     /// Prepare was pressed for a game Homeport doesn't support yet: the
@@ -561,6 +663,8 @@ impl Default for SwrcApp {
             job_nsp: String::new(),
             job_stop: Default::default(),
             job_child: Default::default(),
+            job_game: Default::default(),
+            steam_adding: None,
             queue: Default::default(),
             several: None,
             several_note: String::new(),
@@ -631,6 +735,7 @@ impl Default for SwrcApp {
             confirm_delete: None,
             properties: None,
             versions: None,
+            start_with: None,
             offer: None,
             reporting: None,
             report_text: String::new(),
@@ -642,6 +747,13 @@ impl Default for SwrcApp {
             picked_library: None,
             moving: None,
             move_note: String::new(),
+            portable: None,
+            portable_note: Default::default(),
+            portable_pick_game: None,
+            keep_build_files: false,
+            sgdb_key: String::new(),
+            old_builds_asked: false,
+            old_builds: Default::default(),
             link_code: None,
             link_input: String::new(),
             net_busy: Default::default(),
@@ -707,6 +819,10 @@ impl SwrcApp {
         // game cleared the working folder, a prepared game still plays.
         if self.output.trim().is_empty() && action != Action::Play {
             return Err("Choose a working folder.".to_owned());
+        }
+        if !matches!(action, Action::Play | Action::Info) {
+            self.not_copying(&output)?;
+            net::not_running(&output)?;
         }
         let exefs = output.join("exefs");
         let recomp = output.join("recomp");
@@ -810,6 +926,10 @@ impl SwrcApp {
                     rc.extend(patches.iter().cloned());
                     c.push(rc);
                     c.push(vec!["build".into(), "--recomp".into(), r.into()]);
+                }
+                // What playing doesn't need goes (buildfiles.rs).
+                if !self.keep_build_files {
+                    c.push(vec!["remove-build-files".into(), "--game".into(), output.clone().into()]);
                 }
                 c
             }
@@ -1520,6 +1640,9 @@ impl SwrcApp {
 
     /// Opens Choose a save for the game in `folder`.
     fn play(&mut self, folder: PathBuf) {
+        if let Err(why) = self.not_copying(&folder) {
+            return self.say(why);
+        }
         // Saves played on another computer come in first; the game window
         // then asks which save to play.
         if let Some(root) = self.sync_root() {
@@ -1618,6 +1741,12 @@ impl SwrcApp {
     /// Plays save slot `id` of the game in `folder` (the log and crash card
     /// work as usual).
     fn play_slot(&mut self, folder: PathBuf, id: String) {
+        if self.running {
+            return;
+        }
+        if let Err(why) = self.not_copying(&folder).and_then(|_| net::start_playing(&folder)) {
+            return self.say(why);
+        }
         let lock = games::lock_saves(&folder);
         let mut slots = games::Slots::load(&folder);
         slots.current = id.clone();
@@ -1625,7 +1754,6 @@ impl SwrcApp {
         drop(lock);
         self.picker = None;
         self.play_slot = id;
-        net::set_playing(&folder, true);
         self.play_target = folder;
         self.start(Action::Play);
         // It didn't start (shown as an error): sync may use its saves.
@@ -2020,7 +2148,7 @@ impl SwrcApp {
             Some(("remove", id)) => {
                 match slots.remove(&folder, &id) {
                     Ok(()) => slots.store(&folder),
-                    Err(e) => self.log = note(e),
+                    Err(e) => self.say(e),
                 }
                 self.confirm_remove = None;
             }
@@ -2131,15 +2259,45 @@ impl SwrcApp {
             sc.name = n.trim().to_owned();
         }
         let icon = steam::icon_jpeg(&sc.start_dir);
-        steam::add(&sc, icon.as_deref())
+        steam::add(&sc, icon.as_deref(), Some(self.sgdb_key.as_str()))
     }
 
-    fn add_to_steam(&mut self, folder: &Path) {
-        self.log = match self.add_to_steam_text(folder, None) {
-            Ok(message) => message,
-            Err(e) => format!("Could not add the game to Steam: {e}"),
-        };
+    /// Add to Steam, in the background (its pictures may be downloaded, up
+    /// to minutes on a bad connection): poll_steam says what happened. What
+    /// to say now.
+    fn add_to_steam(&mut self, folder: &Path) -> String {
+        const FAILED: &str = "Could not add the game to Steam:";
+        if self.steam_adding.is_some() {
+            return "Still adding the last game to Steam. Try again in a moment.".into();
+        }
         self.problem = None;
+        let sc = match self.steam_shortcut(folder) {
+            Ok(sc) => sc,
+            Err(e) => return format!("{FAILED} {e}"),
+        };
+        let (key, name) = (self.sgdb_key.clone(), sc.name.clone());
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let icon = steam::icon_jpeg(&sc.start_dir);
+            let _ = tx.send(steam::add(&sc, icon.as_deref(), Some(key.as_str())).unwrap_or_else(|e| format!("{FAILED} {e}")));
+        });
+        self.steam_adding = Some(rx);
+        format!("Adding {name} to Steam…")
+    }
+
+    fn poll_steam(&mut self, context: &egui::Context) {
+        let Some(rx) = &self.steam_adding else { return };
+        let words = match rx.try_recv() {
+            Ok(words) => words,
+            Err(mpsc::TryRecvError::Empty) => return context.request_repaint_after(Duration::from_millis(250)),
+            Err(mpsc::TryRecvError::Disconnected) => "Could not add the game to Steam.".into(),
+        };
+        self.steam_adding = None;
+        // (While a game runs or is prepared, the log is its own.)
+        if !self.running {
+            self.log = words.clone();
+        }
+        self.say(words);
     }
 
     fn desktop_shortcut(&mut self, folder: &Path) {
@@ -2175,7 +2333,12 @@ impl SwrcApp {
         let cli = if play {
             runtimes::pick(&self.play_target, &commands[0]).map(|p| {
                 runtimes::starting(&self.play_target, &p);
+                let holds = p.holds_its_own();
                 version_env = p.env;
+                if holds {
+                    net::holds_its_own(&self.play_target);
+                    version_env.push(("SWRC_PLAY_LOCK".into(), self.play_target.join(net::RUNNING).display().to_string()));
+                }
                 commands[0] = p.args;
                 self.playing_with = p.version;
                 self.offer = None;
@@ -2195,6 +2358,14 @@ impl SwrcApp {
                 return;
             }
         };
+        // Shaders from an older Prepare (games::shader_refresh): the shader
+        // step again before the game, with the newest swrc.
+        if play
+            && cli_path().is_ok_and(|c| c == cli)
+            && let Some(step) = games::shader_refresh(&self.play_target)
+        {
+            commands.insert(0, step);
+        }
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         self.running = true;
@@ -2215,7 +2386,8 @@ impl SwrcApp {
         self.job_nsp = self.nsp.clone();
         self.job_stop = Default::default();
         self.job_child = Default::default();
-        let (stop, child_id) = (self.job_stop.clone(), self.job_child.clone());
+        self.job_game = Default::default();
+        let (stop, child_id, game_started) = (self.job_stop.clone(), self.job_child.clone(), self.job_game.clone());
         if action != Action::Play && action != Action::Info {
             let folder = PathBuf::from(self.output.trim());
             if !self.output.trim().is_empty() && std::fs::create_dir_all(&folder).is_ok()
@@ -2237,6 +2409,7 @@ impl SwrcApp {
         let preparing = (action == Action::Prepare).then(|| PathBuf::from(self.output.trim()).join(games::PREPARING));
         thread::spawn(move || {
             let count = commands.len();
+            let mut held = None;
             for (index, args) in commands.iter().enumerate() {
                 if stop.load(Ordering::SeqCst) {
                     let _ = sender.send(JobEvent::Cancelled);
@@ -2256,17 +2429,45 @@ impl SwrcApp {
                         let _ = sender.send(JobEvent::Failed(format!("could not write in {}: {e}", p.parent().unwrap_or(p).display())));
                         return;
                     }
+                    // Another Homeport began a portable copy of it since.
+                    if let Err(why) = net::not_copying(p.parent().unwrap_or(p)) {
+                        let _ = std::fs::remove_file(p);
+                        let _ = sender.send(JobEvent::Failed(why));
+                        return;
+                    }
+                }
+                // Held locked while this goes on (net::preparing): the game
+                // isn't moved meanwhile. A marker left by one that stopped
+                // is taken over.
+                if let Some(p) = &preparing
+                    && held.is_none()
+                    && let Ok(f) = std::fs::OpenOptions::new().write(true).open(p)
+                {
+                    let _ = f.try_lock();
+                    held = Some(f);
                 }
                 let _ = sender.send(JobEvent::Step {
                     index,
                     count,
                     name: name.clone(),
+                    at: Instant::now(),
                 });
                 // Compiling on a linked PC: found now, just before the
                 // build (the earlier steps can take a while). If it can't
                 // be reached, this machine compiles, as it would anyway.
+                // Before a game: its shader step again (shader_refresh).
+                // One that fails leaves the game as it was.
+                let refresh = play && name == "shaders";
+                let game = play && !refresh;
+                if game {
+                    // Closed during the shader step (on_exit): no game.
+                    if game_started.swap(true, Ordering::SeqCst) {
+                        let _ = sender.send(JobEvent::Cancelled);
+                        return;
+                    }
+                }
                 let env = match (&helper, name.as_str()) {
-                    _ if play => online::game_env()
+                    _ if game => online::game_env()
                         .into_iter()
                         .chain(version_env.iter().cloned())
                         .chain(warmshare::game_env(&play_folder))
@@ -2280,14 +2481,40 @@ impl SwrcApp {
                     },
                     _ => Vec::new(),
                 };
-                let result = run_step(&cli, args, play, &env, &sender, &child_id);
-                // The pipelines it built, shared (when that's on), beside.
-                if play {
+                let began = Instant::now();
+                let result = run_step(&cli, args, game.then_some(play_folder.as_path()), &env, &sender, &child_id);
+                if game {
+                    // Its session is recorded here, not when the window hears
+                    // of it: the window may be closed by now. Before sync may
+                    // touch the save again (until then a copy from elsewhere
+                    // could pass for newer).
+                    if result.is_ok() {
+                        let slot = games::Slots::load(&play_folder).current;
+                        games::Slots::finish_session(&play_folder, &slot, began.elapsed().as_secs());
+                    }
+                    net::set_playing(&play_folder, false);
+                    // The pipelines it built, shared (when that's on), beside.
                     let folder = play_folder.clone();
-                    thread::spawn(move || warmshare::after_play(&folder));
+                    let share = thread::spawn(move || warmshare::after_play(&folder));
+                    *SHARING.lock().unwrap_or_else(|e| e.into_inner()) = Some(share);
+                    #[cfg(unix)]
+                    if games::stop_signals::asked() {
+                        // Steam's Exit game, or signing out, asked Homeport
+                        // to close as well: it does now.
+                        if !WINDOW_CLOSED.load(Ordering::SeqCst) {
+                            after_session(&play_folder);
+                            std::process::exit(0);
+                        }
+                    } else {
+                        games::stop_signals::put_back();
+                    }
                 }
                 match result {
                     Ok(s) if s.success() => {}
+                    _ if refresh && !stop.load(Ordering::SeqCst) => {
+                        games::mark_shaders_done(&play_folder);
+                        let _ = sender.send(JobEvent::Line("The shader step stopped; the game builds what it needs while it plays.".into()));
+                    }
                     _ if stop.load(Ordering::SeqCst) => {
                         let _ = sender.send(JobEvent::Cancelled);
                         return;
@@ -2310,6 +2537,7 @@ impl SwrcApp {
             if let Some(p) = &preparing {
                 let _ = std::fs::remove_file(p);
             }
+            drop(held);
             let _ = sender.send(JobEvent::Finished {
                 success: true,
                 end: runtimes::End::Closed,
@@ -2331,7 +2559,12 @@ impl SwrcApp {
         let events: Vec<JobEvent> = receiver.try_iter().collect();
         for event in events {
             match event {
-                JobEvent::Step { index, count, name } => {
+                JobEvent::Step { index, count, name, at } => {
+                    // The time played is the game's own, without a shader
+                    // step before it.
+                    if name == "run" {
+                        self.job_started = at;
+                    }
                     let title = match name.as_str() {
                         "extract" => "Extract",
                         "recomp" => "Recompile",
@@ -2339,8 +2572,10 @@ impl SwrcApp {
                         "fonts" => "Console fonts",
                         "check-compiler" => "C compiler",
                         "check-space" => "Disk space",
+                        "shaders" if self.action == Some(Action::Play) => REFRESHING_SHADERS,
                         "shaders" => "Shaders",
                         "nros" => "Code modules",
+                        "remove-build-files" => "Tidy up",
                         "run" => "Play",
                         "info" => "Inspect",
                         other => other,
@@ -2374,12 +2609,9 @@ impl SwrcApp {
                         // without a click.
                         context.send_viewport_cmd(egui::ViewportCommand::Focus);
                         self.focus_until = Some(Instant::now() + Duration::from_secs(3));
-                        // The save chosen in the game window. Its session
-                        // is recorded before sync may touch it again (until
-                        // then a copy from elsewhere could pass for newer).
+                        // The save chosen in the game window (its session
+                        // is recorded already: see `start`).
                         self.play_slot = games::Slots::load(&self.play_target).current;
-                        games::Slots::finish_session(&self.play_target, &self.play_slot, self.job_started.elapsed().as_secs());
-                        net::set_playing(&self.play_target, false);
                         self.offer = runtimes::finished(&self.play_target, &self.playing_with, self.job_started.elapsed().as_secs(), end, &self.log);
                         self.kick_sync();
                         if let Some(root) = self.sync_root()
@@ -2426,6 +2658,9 @@ impl SwrcApp {
                 JobEvent::Cancelled => {
                     self.running = false;
                     self.phase = None;
+                    if self.action == Some(Action::Play) {
+                        net::set_playing(&self.play_target, false);
+                    }
                     let took = duration_text(self.job_started.elapsed());
                     self.log.push_str(&format!("\n■ Stopped after {took}: you pressed Cancel all.\n"));
                 }
@@ -2517,6 +2752,8 @@ impl SwrcApp {
             "sync_folder": self.sync_folder, "library_chosen": self.library_chosen,
             "compile_on": self.compile_on, "full_screen": self.full,
             "hidden_games": self.hidden, "list_filter": self.list_filter.key(),
+            "keep_build_files": self.keep_build_files, "old_builds_asked": self.old_builds_asked,
+            "steamgriddb_key": self.sgdb_key,
         })
         .to_string()
     }
@@ -2536,6 +2773,7 @@ impl SwrcApp {
             ("games_root", &mut self.games_root),
             ("sync_folder", &mut self.sync_folder),
             ("compile_on", &mut self.compile_on),
+            ("steamgriddb_key", &mut self.sgdb_key),
         ] {
             if let Some(x) = get(k) {
                 *field = x;
@@ -2545,6 +2783,8 @@ impl SwrcApp {
             self.update_feed = f;
         }
         self.full = v.get("full_screen").and_then(|x| x.as_bool()).unwrap_or(false);
+        self.keep_build_files = v.get("keep_build_files").and_then(|x| x.as_bool()).unwrap_or(false);
+        self.old_builds_asked = v.get("old_builds_asked").and_then(|x| x.as_bool()).unwrap_or(false);
         if let Some(list) = v.get("hidden_games").and_then(|x| x.as_array()) {
             self.hidden = list.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect();
         }
@@ -2709,7 +2949,7 @@ impl SwrcApp {
                 T::Fonts => self.shared_fonts.clone(),
                 T::Firmware => self.firmware.clone(),
                 T::Prepared | T::Library => self.games_root.clone(),
-                T::SyncFolder | T::ModFolder => String::new(),
+                T::SyncFolder | T::ModFolder | T::Portable => String::new(),
             };
             let mut p = pick::Picker::new(t, &now);
             p.came_from = ctx.memory(|m| m.focused());
@@ -2753,6 +2993,11 @@ impl SwrcApp {
             T::Firmware => self.firmware = text,
             T::Prepared => self.add_prepared_games(first),
             T::Library => self.picked_library = Some(first),
+            T::Portable => {
+                if let Some(game) = self.portable_pick_game.take() {
+                    self.start_portable(game, first);
+                }
+            }
             T::SyncFolder => {
                 self.start_sync(first);
                 self.sync_note = "Sync is on. Choose the same shared folder on your other computer.".to_owned();
@@ -2944,6 +3189,20 @@ impl SwrcApp {
     /// open it).
     fn mods_ui(&mut self, ui: &mut egui::Ui, game: &Path) {
         crate::couch::header(ui, egui::CollapsingHeader::new(egui::RichText::new("Advanced").color(brand::MUTED)).id_salt("advanced-mods"), |ui| {
+            // A title of several programs: what Play starts.
+            if !start::choices(game).is_empty() {
+                ui.label(egui::RichText::new("Start with").strong());
+                let mut chosen = None;
+                Self::start_choices(ui, game, &mut chosen);
+                if let Some(index) = chosen {
+                    let words = match start::choose(game, index) {
+                        Ok(()) => start::said(game, index),
+                        Err(e) => e,
+                    };
+                    self.say(words);
+                }
+                ui.add_space(6.0);
+            }
             ui.label(egui::RichText::new("Mods").strong());
             ui.label(
                 egui::RichText::new(
@@ -3769,7 +4028,7 @@ impl SwrcApp {
             });
         match answer {
             Some(true) => {
-                self.log = match games::delete_build(&folder) {
+                self.log = match self.not_copying(&folder).and_then(|_| games::delete_build(&folder)) {
                     Ok(freed) => format!("Deleted the build of {name} ({freed}). Your saves are still there; Prepare game makes it again."),
                     Err(e) => format!("Could not delete the build: {e}"),
                 };
@@ -4012,6 +4271,50 @@ impl SwrcApp {
         }
     }
 
+    /// Start with: what Play starts in a title of several programs (full
+    /// screen has a menu).
+    fn start_with_window(&mut self, ctx: &egui::Context) {
+        let Some(folder) = self.start_with.clone() else { return };
+        let mut open = true;
+        let mut chosen = None;
+        egui::Window::new(look::strong(format!("Start with: {}", games::name(&folder)), 19.0))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(18)))
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                Self::start_choices(ui, &folder, &mut chosen);
+            });
+        if let Some(index) = chosen {
+            let words = match start::choose(&folder, index) {
+                Ok(()) => start::said(&folder, index),
+                Err(e) => e,
+            };
+            self.say(words);
+        }
+        if !open {
+            self.start_with = None;
+        }
+    }
+
+    /// The choices of what Play starts, as radio buttons; `chosen` is set
+    /// to the one clicked.
+    fn start_choices(ui: &mut egui::Ui, folder: &Path, chosen: &mut Option<u32>) {
+        let words = "This collection's games each start from its menu. Play can start one of them directly instead (the same saves).";
+        ui.label(egui::RichText::new(words).color(brand::TEXT));
+        ui.add_space(10.0);
+        for c in start::choices(folder) {
+            let r = ui.add_enabled(c.ready, egui::RadioButton::new(c.now, egui::RichText::new(&c.label).size(15.0).color(brand::TEXT)));
+            if r.clicked() && !c.now {
+                *chosen = Some(c.index);
+            }
+            ui.indent(&c.label, |ui| ui.label(egui::RichText::new(&c.hint).color(brand::MUTED)));
+            ui.add_space(6.0);
+        }
+    }
+
     /// From its next start, the game plays with `version` (None: the newest).
     fn use_version(&mut self, folder: &Path, version: Option<String>) {
         let name = games::name(folder);
@@ -4062,15 +4365,35 @@ impl SwrcApp {
                         let _ = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(&folder).spawn();
                     }
                     let can = !self.running && self.moving.is_none();
+                    let copying = self.not_copying(&folder).and_then(|_| library::free_to_move(&folder)).err();
                     if ui
-                        .add_enabled(can, egui::Button::new("Move to another drive…"))
-                        .on_disabled_hover_text("Not while a game is running or being prepared.")
+                        .add_enabled(can && copying.is_none(), egui::Button::new("Move to another drive…"))
+                        .on_disabled_hover_text(copying.unwrap_or_else(|| "Not while a game is running or being prepared.".into()))
                         .clicked()
                     {
                         self.move_note.clear();
                         self.open_library_pick(PickFor::Move(folder.clone()));
                     }
+                    let can = can && self.portable.is_none() && games::is_prepared(&folder);
+                    if ui
+                        .add_enabled(can, egui::Button::new("Make a portable copy…"))
+                        .on_hover_text(
+                            "A folder with this game, its saves and the program that plays it, to play without Homeport \
+                             (on a USB drive, or another computer): you choose where it goes.",
+                        )
+                        .on_disabled_hover_text("For a prepared game, and not while a game is running or being prepared.")
+                        .clicked()
+                    {
+                        self.portable_note = (folder.clone(), String::new());
+                        if pick::controller_only() {
+                            self.portable_pick_game = Some(folder.clone());
+                            pick::ask(pick::Target::Portable);
+                        } else if let Some(to) = rfd::FileDialog::new().set_title("Choose where the portable copy goes").pick_folder() {
+                            self.start_portable(folder.clone(), to);
+                        }
+                    }
                 });
+                self.portable_ui(ui, &folder);
                 if let Some(m) = &self.moving
                     && m.from == folder
                 {
@@ -4208,6 +4531,10 @@ impl SwrcApp {
 
     /// Moves the game in `folder` into the library `to` in the background.
     fn start_move(&mut self, folder: PathBuf, to: PathBuf) {
+        if let Err(why) = self.not_copying(&folder).and_then(|_| library::free_to_move(&folder)) {
+            self.move_note = why;
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let from = folder.clone();
         let name = games::file_name_for(&games::name(&folder));
@@ -4307,18 +4634,95 @@ impl eframe::App for SwrcApp {
     /// Closed while a game is being prepared: its step stops too. Left
     /// running, it went on changing the game's folder with nothing to see it
     /// through, and a Prepare started again meanwhile ran beside it. (A game
-    /// being played goes on.)
+    /// being played goes on; one still at its shader step doesn't start.)
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if self.running && self.action != Some(Action::Play) {
-            self.job_stop.store(true, Ordering::SeqCst);
-            if let Some(pid) = *self.job_child.lock().unwrap_or_else(|e| e.into_inner()) {
-                stop_process_tree(pid);
-            }
+        // The game goes on: `main` sees it through without the window.
+        if self.stop_at_exit()
+            && let Some(events) = self.receiver.take()
+        {
+            WINDOW_CLOSED.store(true, Ordering::SeqCst);
+            *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Left { events, folder: self.play_target.clone(), version: self.playing_with.clone() });
         }
     }
 }
 
+/// A game still playing when Homeport's window closed.
+struct Left {
+    events: Receiver<JobEvent>,
+    folder: PathBuf,
+    /// The version of swrc that plays it.
+    version: String,
+}
+
+static LEFT: std::sync::Mutex<Option<Left>> = std::sync::Mutex::new(None);
+static WINDOW_CLOSED: AtomicBool = AtomicBool::new(false);
+/// Sharing what the last game built, in the background.
+static SHARING: std::sync::Mutex<Option<thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+/// The saves of a game that has just ended go to the other computers, now
+/// (Homeport ends after it).
+fn after_session(folder: &Path) {
+    net::sync_now();
+    if let Some(root) = sync::folder() {
+        let _ = sync::push(folder, &root, &games::Slots::load(folder).current);
+    }
+    // Sharing gets 3 seconds more: an unreachable server holds nothing up.
+    let share = SHARING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let until = Instant::now() + Duration::from_secs(3);
+    while share.as_ref().is_some_and(|s| !s.is_finished()) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+impl Left {
+    /// Waits for the game to end, as `--launch` does: its session is
+    /// recorded (by the thread that started it) and its saves are synced.
+    /// Nothing of Homeport shows meanwhile, and nothing is left after: this
+    /// lasts exactly as long as the game's process.
+    fn see_through(self) {
+        let mut began = Instant::now();
+        let mut ended = None;
+        for e in self.events {
+            match e {
+                JobEvent::Step { at, .. } => began = at,
+                JobEvent::Finished { end, .. } => ended = Some(end),
+                _ => {}
+            }
+        }
+        if let Some(end) = ended {
+            // After a crash the question waits for Homeport's next start.
+            let log = std::fs::read(self.folder.join("last_run.log")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            let _ = runtimes::finished(&self.folder, &self.version, began.elapsed().as_secs(), end, &log);
+        }
+        // Syncing has time limits of its own; this process ends whatever
+        // happens there (the next sync goes on with it).
+        let (done, all) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            after_session(&self.folder);
+            drop(done);
+        });
+        let _ = all.recv_timeout(Duration::from_secs(600));
+    }
+}
+
 impl SwrcApp {
+    /// Whether a game goes on playing.
+    fn stop_at_exit(&mut self) -> bool {
+        let play = self.action == Some(Action::Play);
+        // Whoever sets job_game first decides: this, or the game's start.
+        if self.running && !(play && self.job_game.swap(true, Ordering::SeqCst)) {
+            self.job_stop.store(true, Ordering::SeqCst);
+            if let Some(pid) = *self.job_child.lock().unwrap_or_else(|e| e.into_inner()) {
+                stop_process_tree(pid);
+            }
+            if play {
+                net::set_playing(&self.play_target, false);
+            }
+            return false;
+        }
+        self.running && play
+    }
+
     /// In full screen, for a few seconds after it starts or a game closes:
     /// make sure the window really has the focus, so the controller works
     /// without a click.
@@ -4361,6 +4765,10 @@ impl SwrcApp {
         }
         self.save_settings();
         self.keep_focus(context);
+        // One started before this window opened: shown until it ends.
+        if !self.running && self.games.iter().any(|g| net::being_played(Path::new(g))) {
+            context.request_repaint_after(Duration::from_secs(1));
+        }
         if matches!(self.update_state, UpdateState::Checking | UpdateState::Installing(..)) {
             context.request_repaint_after(Duration::from_millis(250));
         }
@@ -4380,10 +4788,14 @@ impl SwrcApp {
         self.delete_build_window(context);
         self.properties_window(context);
         self.versions_window(context);
+        self.start_with_window(context);
         self.report_window(context);
         self.error_window(context);
         self.several_window(context);
         self.poll_move(context);
+        self.poll_portable(context);
+        self.poll_steam(context);
+        self.poll_build_files();
         self.library_pick_window(context);
         self.file_pick_window(context);
     }
@@ -4699,7 +5111,10 @@ impl SwrcApp {
                     Ok(()) => self.start(Action::Prepare),
                 },
                 Some(1) => self.play(output.clone()),
-                Some(2) => self.add_to_steam(&output),
+                Some(2) => {
+                    let words = self.add_to_steam(&output);
+                    self.say(words);
+                }
                 Some(3) => self.desktop_shortcut(&output),
                 Some(4) => self.open_several(),
                 _ => {}
@@ -4733,6 +5148,31 @@ impl SwrcApp {
                     ui.label(egui::RichText::new(status).color(brand::MUTED));
                 });
                 Self::path_row(ui, "Update feed (https address of Homeport's release feed)", &mut self.update_feed, |_| {});
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("SteamGridDB API key (optional)");
+                    ui.add(egui::TextEdit::singleline(&mut self.sgdb_key).password(true).desired_width(280.0))
+                        .on_hover_text("Add to Steam then takes the game's pictures from SteamGridDB instead of making them from its icon");
+                });
+                ui.label(
+                    egui::RichText::new("For Add to Steam's pictures. A free key: sign in at steamgriddb.com, then Preferences > API.")
+                        .size(12.0)
+                        .color(brand::MUTED),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.keep_build_files, "Keep build files (for troubleshooting)").on_hover_text(
+                        "Prepare normally removes the game's code as C and the compiler's output when it's done (about 1 GB a game): \
+                         playing doesn't need them. Keep them to look into a build, or to make a second Prepare of the same game faster.",
+                    );
+                    if ui
+                        .add_enabled(!self.keep_build_files, egui::Button::new("Remove build files now"))
+                        .on_hover_text("From every prepared game in the list that still has them (you're asked first)")
+                        .clicked()
+                    {
+                        self.ask_build_files_now();
+                    }
+                });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label("Single steps:");
@@ -5585,6 +6025,11 @@ fn main() -> eframe::Result {
             }
         }
     }
+    // `swrc-gui --refresh-shaders FOLDER`: the one-time shader step before a
+    // game started that way, with a small window (refresh.rs).
+    if args.get(1).map(String::as_str) == Some("--refresh-shaders") {
+        std::process::exit(args.get(2).map_or(2, |f| refresh::command(Path::new(f))));
+    }
     // `swrc-gui --online host|off|status|join ADDR`: online play, no window
     // (for scripts, over SSH, or a computer without a screen hosting).
     if args.get(1).map(String::as_str) == Some("--online") {
@@ -5725,6 +6170,21 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    // A portable copy's `Play.bat --add-to-steam` (portable.rs). What it
+    // did goes in steam.txt beside this program too (the script shows it:
+    // on Windows this program has no console to print to).
+    if args.get(1).map(String::as_str) == Some("--add-portable-to-steam") {
+        let copy = PathBuf::from(args.get(2).cloned().unwrap_or_else(|| ".".into()));
+        let (text, ok) = match portable::add_to_steam(&copy) {
+            Ok(m) => (m, true),
+            Err(e) => (format!("Could not add the game to Steam: {e}"), false),
+        };
+        println!("{text}");
+        if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+            let _ = std::fs::write(dir.join("steam.txt"), format!("{text}\n"));
+        }
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     if args.get(1).map(String::as_str) == Some("--add-to-steam") {
         let name = args.iter().position(|a| a == "--name").and_then(|i| args.get(i + 1)).cloned();
         let mut app = SwrcApp::default();
@@ -5803,6 +6263,10 @@ fn main() -> eframe::Result {
             if !app.library_chosen {
                 app.open_library_pick(PickFor::Library);
             }
+            // Sessions that were cut off (the computer went down with a game open).
+            for g in &app.games {
+                net::settle(Path::new(g));
+            }
             // Files an earlier update set aside, and a look for a new one.
             if let Ok(dir) = updater::install_dir() {
                 let games: Vec<PathBuf> = app.games.iter().map(PathBuf::from).collect();
@@ -5821,7 +6285,46 @@ fn main() -> eframe::Result {
     if let Err(e) = &result {
         note_crash(&format!("The window could not run: {e}"));
     }
+    // Closed while a game plays: this process stays, without a window, until
+    // the game has ended. Homeport can be opened again meanwhile.
+    let left = LEFT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(left) = left {
+        instance::release();
+        without_a_window(move || left.see_through());
+    }
     result
+}
+
+/// Runs `work` (long) once the window has closed, and returns when it's done.
+/// On Windows the window toolkit leaves a hidden window behind on this
+/// thread: its messages are answered meanwhile, so that signing out (or any
+/// program that asks every window) doesn't wait for this one.
+#[cfg(windows)]
+fn without_a_window(work: impl FnOnce() + Send + 'static) {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, EnumThreadWindows, MSG, PM_REMOVE, PeekMessageW, SW_HIDE, ShowWindow, TranslateMessage};
+    unsafe extern "system" fn hide(w: HWND, _: LPARAM) -> BOOL {
+        unsafe { ShowWindow(w, SW_HIDE) };
+        1
+    }
+    let work = thread::spawn(work);
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(hide), 0) };
+    while !work.is_finished() {
+        unsafe {
+            let mut m: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(not(windows))]
+fn without_a_window(work: impl FnOnce() + Send + 'static) {
+    work();
 }
 
 /// DirectX 12 for the window (Cargo.toml says why). WGPU_BACKEND picks
@@ -5840,6 +6343,68 @@ fn directx() -> eframe::egui_wgpu::WgpuConfiguration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Closed during the shader step before a game: the game won't start,
+    /// so its saves are free for sync again. Closed while it plays: they
+    /// stay its own.
+    #[test]
+    fn closing_during_the_shader_step_frees_the_game() {
+        let g = std::env::temp_dir().join(format!("hp_exit_{}", std::process::id()));
+        std::fs::create_dir_all(&g).unwrap();
+        for started in [false, true] {
+            net::set_playing(&g, true);
+            let mut app = SwrcApp { running: true, action: Some(Action::Play), play_target: g.clone(), ..Default::default() };
+            app.job_game.store(started, Ordering::SeqCst);
+            assert_eq!(app.stop_at_exit(), started);
+            assert_eq!(net::playing(&g), started);
+            assert_eq!(app.job_stop.load(Ordering::SeqCst), !started);
+            // The job's own look before it starts the game.
+            assert!(app.job_game.swap(true, Ordering::SeqCst));
+        }
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    /// A game writes in last_run.log, not to a pipe of Homeport's: all of it
+    /// is still read, as it's written.
+    #[test]
+    fn a_game_writes_in_its_log_file() {
+        let g = std::env::temp_dir().join(format!("hp_runlog_{}", std::process::id()));
+        std::fs::create_dir_all(&g).unwrap();
+        let (shell, args) = if cfg!(windows) { ("cmd", ["/C", "echo one&echo two 1>&2&echo @progress shaders 1 2"]) } else { ("sh", ["-c", "echo one; echo two >&2; echo @progress shaders 1 2"]) };
+        let args: Vec<OsString> = args.iter().map(Into::into).collect();
+        for play in [Some(g.as_path()), None] {
+            let (tx, rx) = mpsc::channel();
+            assert!(run_step(Path::new(shell), &args, play, &[], &tx, &Mutex::new(None)).unwrap().success());
+            drop(tx);
+            let (mut lines, mut progress) = (Vec::new(), 0);
+            for e in rx {
+                match e {
+                    JobEvent::Line(l) => lines.push(l.trim().to_owned()),
+                    JobEvent::Progress { done: 1, total: 2, .. } => progress += 1,
+                    _ => {}
+                }
+            }
+            lines.sort();
+            assert_eq!((lines, progress), (vec!["one".to_owned(), "two".to_owned()], 1), "{play:?}");
+        }
+        assert!(std::fs::read_to_string(g.join("last_run.log")).unwrap().starts_with("one"));
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    /// The minutes of the shader step aren't time played.
+    #[test]
+    fn time_played_starts_with_the_game() {
+        let mut app = SwrcApp { running: true, action: Some(Action::Play), ..Default::default() };
+        let (tx, rx) = mpsc::channel();
+        app.receiver = Some(rx);
+        let start = app.job_started;
+        let at = start + Duration::from_secs(300);
+        for (name, want) in [("shaders", start), ("run", at)] {
+            tx.send(JobEvent::Step { index: 0, count: 2, name: name.into(), at }).unwrap();
+            app.poll(&egui::Context::default());
+            assert_eq!(app.job_started, want, "{name}");
+        }
+    }
 
     /// A library that moved (its folder renamed) is found again: from the
     /// library folder at start, or by "Add a prepared game…" on the folder.
@@ -6559,7 +7124,7 @@ mod tests {
         };
         let names = |s: &[Vec<OsString>]| s.iter().map(|c| c[0].to_string_lossy().into_owned()).collect::<Vec<_>>();
         let golf = steps("0100C9C00E25C000");
-        assert_eq!(names(&golf), ["check-space", "check-compiler", "extract", "shaders", "nros", "recomp", "build"]);
+        assert_eq!(names(&golf), ["check-space", "check-compiler", "extract", "shaders", "nros", "recomp", "build", "remove-build-files"]);
         // The space check has the dump and the games folder, as extract does.
         assert_eq!(golf[0][1..], golf[2][1..]);
         // The later steps read the image (no browsable romfs folder).
@@ -6568,11 +7133,11 @@ mod tests {
         // Recompiling looks for them in `nro` beside the ExeFS.
         let to: &OsString = golf[4].last().unwrap();
         assert_eq!(Path::new(to), out.join("nro"));
-        assert_eq!(names(&steps("01008DB008C2C000")), ["check-space", "check-compiler", "extract", "shaders", "recomp", "build"]);
+        assert_eq!(names(&steps("01008DB008C2C000")), ["check-space", "check-compiler", "extract", "shaders", "recomp", "build", "remove-build-files"]);
         // Kingdom Hearts HD 1.5+2.5 ReMIX: the launcher, then five games,
         // each into programs/<index>/.
         let kh = steps("010090C022978000");
-        assert_eq!(kh.len(), 6 + 5 * 4);
+        assert_eq!(kh.len(), 6 + 5 * 4 + 1);
         assert_eq!(names(&kh[6..10]), ["check-space", "extract", "recomp", "build"]);
         let one = out.join("programs").join("1");
         assert!(kh[7].windows(2).any(|w| w[0] == "--program" && w[1] == "1"));
@@ -6581,6 +7146,20 @@ mod tests {
         assert_eq!(Path::new(&kh[8][2]), one.join("exefs"));
         assert_eq!(Path::new(&kh[9][2]), one.join("recomp"));
         assert!(kh[25].iter().any(|x| Path::new(x) == out.join("programs").join("5").join("recomp")));
+        // Then, once for all of them, the build files go (unless kept).
+        assert_eq!(kh[26], ["remove-build-files".into(), "--game".into(), out.clone().into_os_string()]);
+        let steps_kept = {
+            let nsp = root.join("game [01008DB008C2C000][v0].nsp");
+            let app = SwrcApp {
+                keys: root.join("prod.keys").display().to_string(),
+                nsp: nsp.display().to_string(),
+                output: out.display().to_string(),
+                keep_build_files: true,
+                ..Default::default()
+            };
+            app.commands(Action::Prepare).unwrap()
+        };
+        assert_eq!(names(&steps_kept).last().map(String::as_str), Some("build"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

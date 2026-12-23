@@ -179,6 +179,9 @@ const SWRC: &str = if cfg!(windows) { "swrc.exe" } else { "swrc" };
 /// them in (each old file kept as `<name>.old`). `progress` gets
 /// (files done, files in all).
 pub fn install(release: &Release, dir: &Path, mut progress: impl FnMut(usize, usize)) -> Result<(), String> {
+    // Held until it's done: a Homeport opened meanwhile (this window may be
+    // closed, its process seeing a game through) leaves the files alone.
+    let _busy = busy(dir)?;
     let staging = dir.join(".update");
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|e| format!("could not make {}: {e}", staging.display()))?;
@@ -212,6 +215,23 @@ pub fn install(release: &Release, dir: &Path, mut progress: impl FnMut(usize, us
     put_in_place(release, &staging, dir)?;
     let _ = std::fs::remove_dir_all(&staging);
     Ok(())
+}
+
+/// Locked while an update is being installed (the lock goes with the process).
+const BUSY: &str = ".update.lock";
+
+fn busy(dir: &Path) -> Result<std::fs::File, String> {
+    let path = dir.join(BUSY);
+    let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path).map_err(|e| format!("could not write in {}: {e}", dir.display()))?;
+    // (`clean_up` holds it for a moment as it looks.)
+    for _ in 0..20 {
+        match f.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            // (A drive without locks: as before there were any.)
+            _ => return Ok(f),
+        }
+    }
+    Err("Another Homeport is installing an update already. Try again when it's done.".into())
 }
 
 /// Where the file `name` in `dir` is set aside: `<name>.old`, else (that
@@ -382,6 +402,9 @@ fn recover(dir: &Path) -> Option<String> {
 /// didn't do that), and kept versions that no game in `games` needs go.
 /// An update that stopped part way is finished or undone first (`recover`).
 pub fn clean_up(dir: &Path, games: &[PathBuf]) {
+    if crate::net::locked(&dir.join(BUSY)) {
+        return;
+    }
     if let Some(note) = recover(dir) {
         eprintln!("Homeport: {note}");
     }
@@ -406,6 +429,30 @@ pub fn clean_up(dir: &Path, games: &[PathBuf]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Homeport that opens while another installs an update neither undoes
+    /// it nor installs one of its own.
+    #[test]
+    fn an_update_being_installed_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("hp_update_busy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Half way through its swap.
+        std::fs::write(dir.join("a.old"), b"old").unwrap();
+        std::fs::write(dir.join("a"), b"new").unwrap();
+        std::fs::write(dir.join(JOURNAL), r#"[{"name":"a","old":"a.old","sha256":"00"}]"#).unwrap();
+        let held = busy(&dir).unwrap();
+        clean_up(&dir, &[]);
+        assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"new");
+        assert!(dir.join(JOURNAL).exists());
+        assert!(busy(&dir).unwrap_err().contains("Another Homeport"));
+        // It was cut off: undone at the next start.
+        drop(held);
+        clean_up(&dir, &[]);
+        assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"old");
+        assert!(!dir.join(JOURNAL).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn compares_versions() {

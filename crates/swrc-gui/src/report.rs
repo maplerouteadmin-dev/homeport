@@ -8,7 +8,8 @@
 //! the converter said about the game (unsupported instructions, suspect
 //! switches, code learned at run time); and, when the player allows it, the
 //! save. Never keys, never the game's own files. The player's home folder
-//! is cut out of every path in the text files.
+//! is cut out of every path in the text files, and so is what was typed on
+//! the game's keyboard and the profile's name (older versions logged them).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -148,13 +149,13 @@ fn build_zip(folder: &Path, described: &str, homeport_log: &str, include_save: b
     // The last run, whole when small, else its start (the system, what
     // was opened) and its end (what went wrong).
     if !log.is_empty() {
-        zip.add("last_run.log", scrub(&ends(&log, 400 << 10, 1600 << 10)).as_bytes());
+        zip.add("last_run.log", ends(&scrub(&log), 400 << 10, 1600 << 10).as_bytes());
     }
     if let Some(prepared) = read(&folder.join("prepare.log")).filter(|l| !l.trim().is_empty()) {
-        zip.add("prepare.log", scrub(&ends(&prepared, 200 << 10, 800 << 10)).as_bytes());
+        zip.add("prepare.log", ends(&scrub(&prepared), 200 << 10, 800 << 10).as_bytes());
     }
     if !homeport_log.trim().is_empty() {
-        zip.add("homeport_log.txt", scrub(&ends(homeport_log, 100 << 10, 400 << 10)).as_bytes());
+        zip.add("homeport_log.txt", ends(&scrub(homeport_log), 100 << 10, 400 << 10).as_bytes());
     }
     for c in newest(&folder.join("crash_reports"), |p| p.is_file()).into_iter().take(3) {
         if let (Some(t), Some(n)) = (read(&c), c.file_name()) {
@@ -229,10 +230,48 @@ fn ends(text: &str, head: usize, tail: usize) -> String {
 }
 
 /// The text without the player's home folder (which holds their user
-/// name) in its paths, and without the LAN addresses local play logs.
+/// name) in its paths, without the LAN addresses local play logs, and
+/// without typed text and profile names. (Before `ends` cuts a log: a cut
+/// could part a line from what shows it holds typed text.)
 fn scrub(text: &str) -> String {
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
-    scrub_addresses(&scrub_home(text, &home))
+    scrub_addresses(&scrub_home(&scrub_typed(text), &home))
+}
+
+/// Up to 0.4.0 the log held the text typed on the game's keyboard, the
+/// text it started from and the name of the profile playing: cut out.
+fn scrub_typed(text: &str) -> String {
+    // How such a line goes on, and how it ends: the text (and the game's
+    // question) can hold line breaks.
+    const TYPED: [(&str, &str); 3] = [
+        ("software keyboard asks \"", "\")"),
+        ("software keyboard: the player entered \"", "\""),
+        ("software keyboard answers \"", "\""),
+    ];
+    const MOST_LINES: usize = 20;
+    let mut out = String::with_capacity(text.len());
+    let mut inside: Option<(&str, usize)> = None;
+    for line in text.split_inclusive('\n') {
+        let words = line.trim_end_matches(['\r', '\n']);
+        if let Some((end, left)) = inside {
+            inside = (!words.ends_with(end) && left > 1).then_some((end, left - 1));
+            continue;
+        }
+        if let Some((at, start, end)) = TYPED.iter().find_map(|(s, e)| words.find(s).map(|at| (at, *s, *e))) {
+            let from = at + start.len();
+            out.push_str(&words[..from - 1]);
+            out.push_str("(text left out)\n");
+            inside = (!words[from..].ends_with(end)).then_some((end, MOST_LINES));
+        } else if let Some(at) = words.find("Playing as ").filter(|_| words.ends_with(" profiles)")) {
+            out.push_str(&words[..at]);
+            out.push_str("Playing as (name left out)");
+            out.push_str(words.rfind(" (").map_or("", |i| &words[i..]));
+            out.push('\n');
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 /// Local play's log lines (`ldn:`, `vsock:`) name machines on the player's
@@ -405,6 +444,61 @@ mod tests {
         assert_eq!(u16::from_le_bytes([bytes[end + 10], bytes[end + 11]]), 2);
         let dir = u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap()) as usize;
         assert_eq!(&bytes[dir..dir + 4], b"PK\x01\x02");
+    }
+
+    #[test]
+    fn typed_text_and_names_in_older_logs_are_cut_out() {
+        let log = [
+            "Playing as Sam (the 2nd) (1 of 3 profiles)",
+            "[swrc] applet: software keyboard asks \"Sam's town?\" (up to 12 characters, starting with \"Eevee\")",
+            "kept 1",
+            "[swrc] applet: software keyboard: the player entered \"my \"secret\" word\"",
+            "[swrc] applet: software keyboard: the player entered \"\"",
+            "[swrc] applet: software keyboard asks \"Two",
+            "lines, Sam?\" (up to 9 characters, starting with \"Eevee\")",
+            "[swrc] applet: software keyboard answers \"secret\"",
+            "[swrc] applet: software keyboard: the player cancelled",
+            "[swrc] applet: software keyboard: the player entered 5 characters",
+            "Playing as profile 1 of 3",
+        ];
+        let want = [
+            "Playing as (name left out) (1 of 3 profiles)",
+            "[swrc] applet: software keyboard asks (text left out)",
+            "kept 1",
+            "[swrc] applet: software keyboard: the player entered (text left out)",
+            "[swrc] applet: software keyboard: the player entered (text left out)",
+            "[swrc] applet: software keyboard asks (text left out)",
+            "[swrc] applet: software keyboard answers (text left out)",
+            "[swrc] applet: software keyboard: the player cancelled",
+            "[swrc] applet: software keyboard: the player entered 5 characters",
+            "Playing as profile 1 of 3",
+            "",
+        ];
+        assert_eq!(scrub_typed(&(log.join("\n") + "\n")), want.join("\n"));
+        // Windows line ends, and a log cut off inside the text.
+        assert_eq!(scrub_typed(&(log.join("\r\n") + "\r\n")).replace('\r', ""), want.join("\n"));
+        assert!(!scrub_typed("x software keyboard: the player entered \"sec").contains("sec"));
+    }
+
+    #[test]
+    fn a_report_leaves_typed_text_out_of_every_log() {
+        let dir = std::env::temp_dir().join(format!("homeport_report_typed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mark = dir.join("problem_reports").join("100");
+        std::fs::create_dir_all(&mark).unwrap();
+        std::fs::create_dir_all(dir.join("crash_reports")).unwrap();
+        let typed = "Playing as Zebedee (1 of 1 profiles)\n[swrc] applet: software keyboard: the player entered \"Zebedee\"\n";
+        // Where a long log is cut: inside the typed text's line.
+        let long = format!("{typed}{}{typed}{}", "x".repeat(500 << 10), "y".repeat((1600 << 10) - 10));
+        std::fs::write(dir.join("last_run.log"), long).unwrap();
+        for f in ["prepare.log", "crash_reports/crash_1.txt", "problem_reports/100/diagnostics.txt"] {
+            std::fs::write(dir.join(f), typed).unwrap();
+        }
+        let bytes = std::fs::read(build(&dir, "", typed, false).unwrap()).unwrap();
+        let has = |w: &str| bytes.windows(w.len()).any(|b| b == w.as_bytes());
+        assert!(has("(text left out)") && has("crash_1.txt") && has("homeport_log.txt"));
+        assert!(!has("Zebedee") && !has("bedee\""));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

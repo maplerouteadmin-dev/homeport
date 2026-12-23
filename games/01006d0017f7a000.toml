@@ -1,0 +1,37 @@
+# Mario & Luigi: Brothership: the game profile (docs/process.md). Not read
+# by the tools yet (see the roadmap). Status as of 22 December 2026: the
+# game without an update (1.0.0) plays on the PC at 30 fps (its own cap)
+# with sound. An Unreal Engine 4 game: it reserves 62 GB of address space
+# at start (64 GB alias region) and uses FF Resonance's Unreal GPU
+# settings (quirks.rs unreal_engine). Steam Deck untested.
+
+title_id = "01006D0017F7A000"
+name = "Mario & Luigi: Brothership"
+versions = ["1.0.0"]
+tested_version = "1.0.0"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "Boot: the autosave notice (about two minutes of loading picture first)"
+status = "pass"
+
+[[checkpoint]]
+name = "The opening movie, then a new game on the first island (walk, jump, climb)"
+status = "pass"
+
+[[checkpoint]]
+name = "The first battle: jump attacks, counters, command blocks, the win"
+status = "pass"
+
+[[checkpoint]]
+name = "The autosave, the title's Resume and Load screen, back on the island"
+status = "pass"
+
+[[checkpoint]]
+name = "Shipshape Island, Luigi, the story after the first island"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

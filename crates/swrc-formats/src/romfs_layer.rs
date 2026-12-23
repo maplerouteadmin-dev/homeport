@@ -256,8 +256,13 @@ impl Tree {
                 let src = Src::Host { path, size: meta.len() };
                 match self.find(d, key, false) {
                     Some(f) => {
+                        // A file an earlier mod already replaced or added is
+                        // counted once (the later mod still wins).
+                        let first = matches!(self.files[f].src, Src::Base { .. });
                         self.files[f].src = src;
-                        changes.replaced.push(format!("{guest}/{}", String::from_utf8_lossy(&self.files[f].name)));
+                        if first {
+                            changes.replaced.push(format!("{guest}/{}", String::from_utf8_lossy(&self.files[f].name)));
+                        }
                     }
                     None => {
                         self.dirs[d].files.push(self.files.len());
@@ -647,6 +652,11 @@ mod tests {
         assert_eq!(f.len(), 6);
         assert!(l.changes.added.contains(&"/ui/new/extra.dat".to_string()));
         assert!(l.changes.replaced.contains(&"/ui/title.png".to_string()));
+        // Each file counted once: ui/font.bin is in both mods, but one file
+        // of the game was replaced; ui/new/extra.dat is only added.
+        assert_eq!(l.changes.replaced.iter().filter(|p| p.as_str() == "/ui/font.bin").count(), 1);
+        assert_eq!(l.changes.replaced.len(), 2, "{:?}", l.changes.replaced);
+        assert_eq!(l.changes.added.len(), 2, "{:?}", l.changes.added);
     }
 
     #[test]

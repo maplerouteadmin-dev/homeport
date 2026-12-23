@@ -468,6 +468,12 @@ fn add_new(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thumb: &Pat
 /// Brings in saves played more recently on another machine, and saves
 /// only another machine has. Returns what changed, in plain words.
 pub fn pull(game: &Path, root: &Path) -> Vec<String> {
+    crate::net::settle(game);
+    // Being copied (portable.rs), or played: its saves stay as they are
+    // until then.
+    if crate::net::copying(game) || crate::net::playing(game) {
+        return Vec::new();
+    }
     let Some(dir) = game_dir(game, root) else { return Vec::new() };
     let mut notes = Vec::new();
     let _lock = crate::games::lock_saves(game);

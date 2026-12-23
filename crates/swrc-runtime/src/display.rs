@@ -532,10 +532,11 @@ pub fn set_exit_shot(path: std::path::PathBuf) {
     *EXIT_SHOT.lock().unwrap() = Some(path);
 }
 
-/// The window was closed (or Quit game): the game is asked to exit, and
+/// The window was closed (or Quit game, or a stop request from outside: see
+/// stop_signal): the game is asked to exit, and
 /// stopped after five seconds if it hasn't (games keep running otherwise,
 /// with their sound); its last picture is kept first.
-fn quit(sys: &Arc<crate::services::System>) {
+pub fn quit(sys: &Arc<crate::services::System>) {
     sys.request_exit();
     let sys = sys.clone();
     std::thread::spawn(move || {

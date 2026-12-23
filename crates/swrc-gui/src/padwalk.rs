@@ -807,3 +807,60 @@ fn game_stopped_names_the_missing_file() {
     assert!(d.stage.nodes.iter().any(|n| n.0.starts_with("missing game file") && n.0.contains("swrc_image.bin")), "the missing file isn't named");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Kingdom Hearts (a title of several programs): its menu offers Start
+/// with…, full screen shows the choices as a menu, and choosing one makes
+/// Play start that game directly. Other games have no such item.
+#[test]
+fn pad_start_with_for_a_collection() {
+    let (root, mut games) = library("startwith");
+    let kh = root.join("Kingdom Hearts");
+    std::fs::create_dir_all(kh.join("recomp")).unwrap();
+    std::fs::write(kh.join("meta.json"), r#"{"title_id": "010090c022978000"}"#).unwrap();
+    std::fs::write(games::module_path(&kh), b"x").unwrap();
+    std::fs::write(kh.join("romfs.bin"), b"x").unwrap();
+    std::fs::create_dir_all(kh.join("fonts")).unwrap();
+    std::fs::write(kh.join("fonts").join("a.bfttf"), b"x").unwrap();
+    for n in [1, 3] {
+        let (module, romfs) = start::paths(&kh, n);
+        std::fs::create_dir_all(module.parent().unwrap()).unwrap();
+        std::fs::write(module, b"x").unwrap();
+        std::fs::write(romfs, b"x").unwrap();
+    }
+    games.push(kh.clone());
+    let mut d = Pad::new();
+    let mut app = couch_app(&mut d, &games);
+    let ctx = d.stage.ctx.clone();
+    let entry = |app: &SwrcApp, f: &Path| app.blocks.iter().flatten().find(|e| e.folder == f).unwrap().clone();
+    let items: Vec<String> = app.game_items(&entry(&app, &games[0])).into_iter().map(|i| i.label).collect();
+    assert!(!items.iter().any(|i| i.starts_with("Start with")), "{items:?}");
+    let items = app.game_items(&entry(&app, &kh));
+    let item = items.iter().find(|i| i.label.starts_with("Start with")).expect("Start with in Kingdom Hearts' menu");
+    assert_eq!(item.label, "Start with: The collection's menu…");
+    app.carry_out(&ctx, item.what.clone());
+    d.frames(&mut app, 5);
+    let menu = app.couch.menus.last().expect("a menu");
+    let labels: Vec<&str> = menu.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels[0], "The collection's menu   ·   now");
+    assert_eq!(menu.items.iter().filter(|i| i.on).count(), 3, "the menu, KH1 and KH2 are prepared: {labels:?}");
+    let kh2 = menu.items.iter().find(|i| i.label == "Kingdom Hearts II Final Mix").unwrap().what.clone();
+    app.carry_out(&ctx, kh2);
+    assert!(app.couch.menus.is_empty());
+    assert_eq!(start::chosen(&kh), 3);
+    let slot = games::Slots::load(&kh).slots[0].clone();
+    let args: Vec<String> = games::play_args(&kh, &slot).unwrap().into_iter().map(|a| a.to_string_lossy().replace('\\', "/")).collect();
+    let after = |flag: &str| args[args.iter().position(|a| a == flag).unwrap() + 1].clone();
+    assert!(after("--module").ends_with(&format!("programs/3/recomp/{}", crate::module_file_name())), "{args:?}");
+    assert!(after("--romfs").ends_with("programs/3/romfs.bin"), "{args:?}");
+    // The menu again: the launcher's own module and RomFS, as before.
+    start::choose(&kh, 0).unwrap();
+    let args: Vec<String> = games::play_args(&kh, &slot).unwrap().into_iter().map(|a| a.to_string_lossy().replace('\\', "/")).collect();
+    assert!(args.iter().any(|a| a.ends_with("Kingdom Hearts/romfs.bin")) && !args.iter().any(|a| a.contains("programs/")), "{args:?}");
+    // The window (no full screen): a dialog with the choices.
+    app.full_screen(&ctx, false);
+    app.carry_out(&ctx, Do::StartWith(kh.clone()));
+    assert_eq!(app.start_with.as_deref(), Some(kh.as_path()));
+    d.frames(&mut app, 5);
+    assert!(d.stage.find("Kingdom Hearts II Final Mix", None).is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}
