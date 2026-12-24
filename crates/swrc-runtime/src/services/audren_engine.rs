@@ -527,6 +527,27 @@ fn f32_at(b: &[u8], o: usize) -> f32 {
     f32::from_bits(r32(b, o))
 }
 
+/// The highest volume taken as one. The highest a title was seen to set is
+/// 4.48 (Animal Crossing 3.0.3); a misread one was 785.
+const VOLUME_MAX: f32 = 32.0;
+
+/// The volume at `o`. One that is no number, or far above what titles use,
+/// is something misread: silence (never a blast in someone's headphones),
+/// and logged once for each `of` (what, and its id) with its bytes (`raw`).
+fn volume_at(b: &[u8], o: usize, of: (&'static str, u32), raw: std::ops::Range<usize>) -> f32 {
+    let v = f32_at(b, o);
+    if v.is_finite() && v.abs() <= VOLUME_MAX {
+        return v;
+    }
+    static SEEN: Mutex<Vec<(&str, u32)>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 64 && !seen.contains(&of) {
+        seen.push(of);
+        eprintln!("[audren] {} {}: a volume of {v} taken as 0; bytes {:02x?}", of.0, of.1, b.get(raw).unwrap_or(&[]));
+    }
+    0.0
+}
+
 impl Engine {
     pub fn new(voices: usize) -> Engine {
         Engine {
@@ -544,7 +565,7 @@ impl Engine {
             }
             let mut v = [0f32; 24];
             for (i, x) in v.iter_mut().enumerate() {
-                *x = f32_at(r, 4 + 4 * i);
+                *x = volume_at(r, 4 + 4 * i, ("voice channel", r32(r, 0)), 0..r.len());
             }
             self.resources.insert(r32(r, 0), v);
         }
@@ -582,17 +603,17 @@ impl Engine {
             if r8(m, 0x0C) == 0 {
                 continue;
             }
+            let id = r32(m, 0x10);
             let mut matrix = Box::new([[0f32; 24]; 24]);
             for (i, row) in matrix.iter_mut().enumerate() {
                 for (j, x) in row.iter_mut().enumerate() {
-                    *x = f32_at(m, 0x24 + 4 * (24 * i + j));
+                    *x = volume_at(m, 0x24 + 4 * (24 * i + j), ("mix", id), 0..0x30);
                 }
             }
-            let id = r32(m, 0x10);
             self.mixes.insert(
                 id,
                 Mix {
-                    volume: f32_at(m, 0x00),
+                    volume: volume_at(m, 0x00, ("mix", id), 0..0x30),
                     buffers: r32(m, 0x08).min(24),
                     destination: r32(m, 0x924),
                     destination_splitter: r32(m, 0x928),
@@ -605,7 +626,11 @@ impl Engine {
     /// Takes the splitter section: a header ("SNDH", info count, destination
     /// count, 0x20 bytes), the infos ("SNDI", id, sample rate, destination
     /// count, destination ids, 12 more bytes) and the destinations ("SNDD",
-    /// id, 24 volumes at +8, mix id at +0x68, in use; 0x70 bytes).
+    /// id, 24 volumes at +8, mix id at +0x68, in use at +0x6C; 0x70 bytes).
+    /// Newer renderer revisions have two filters after the mix id, and after
+    /// those: in use, reset the previous volume, 10 spare bytes. (0x90 bytes
+    /// with integer filters, 0xA8 with float ones. The filters aren't
+    /// applied yet.)
     pub fn update_splitters(&mut self, section: &[u8]) {
         if section.len() < 0x20 || &section[0..4] != b"SNDH" {
             return;
@@ -626,32 +651,51 @@ impl Engine {
             let (id, count) = (r32(section, at + 4), r32(section, at + 0xC) as usize);
             let ids: Vec<u32> = (0..count.min(256)).map(|i| r32(section, at + 0x10 + 4 * i)).collect();
             self.splitters.insert(id, ids);
-            // The next entry: after the ids and 12 more bytes (Animal
-            // Crossing 1.0.0's renderer revision), or right after the ids, or
-            // at the next 16-byte boundary, whichever starts one.
+            // The next entry: after the ids and 12 more bytes, at the next
+            // 16-byte boundary in newer renderer revisions and right there in
+            // older ones (Animal Crossing 1.0.0's); or right after the ids,
+            // or at the 16-byte boundary from there; whichever starts one.
+            // The boundary comes first: the padding isn't cleared, and what
+            // is left in it can be a marker too (Animal Crossing 3.0.3: read
+            // from there, "SNDD" became a volume of 785).
             let packed = at + 0x10 + 4 * count;
             let next = |p: usize| matches!(section.get(p..p + 4), Some(b"SNDI") | Some(b"SNDD"));
-            at = [packed + 0xC, packed, packed.next_multiple_of(0x10)]
+            at = [(packed + 0xC).next_multiple_of(0x10), packed + 0xC, packed, packed.next_multiple_of(0x10)]
                 .into_iter()
                 .find(|p| next(*p))
                 .unwrap_or(packed + 0xC);
         }
+        // The entries' length: what fits the section (rounded up to 16
+        // bytes) and has the next entry where it ends.
+        let marker = |p: usize| section.get(p..p + 4) == Some(b"SNDD");
+        let len = [0xA8, 0x90, 0x70]
+            .into_iter()
+            .find(|len| at + len * dests <= section.len() && (dests < 2 || marker(at + len)))
+            .unwrap_or(0x70);
         for _ in 0..dests {
-            if section.get(at..at + 4) != Some(b"SNDD") {
+            if !marker(at) {
                 return;
             }
+            let id = r32(section, at + 4);
             let mut volumes = [0f32; 24];
             for (i, x) in volumes.iter_mut().enumerate() {
-                *x = f32_at(section, at + 8 + 4 * i);
+                *x = volume_at(section, at + 8 + 4 * i, ("splitter destination", id), at..at + len);
             }
-            self.destinations.insert(
-                r32(section, at + 4),
-                SplitterDestination {
-                    mix: r32(section, at + 0x68),
-                    volumes,
-                },
-            );
-            at += 0x70;
+            // One the title has let go of takes no sound. (Only read from
+            // the longer entries: the short ones have always been taken as
+            // they came, and nothing is known to be wrong.)
+            if len > 0x70 && r8(section, at + len - 12) == 0 {
+                self.destinations.remove(&id);
+            } else {
+                self.destinations.insert(
+                    id,
+                    SplitterDestination {
+                        mix: r32(section, at + 0x68),
+                        volumes,
+                    },
+                );
+            }
+            at += len;
         }
     }
 
@@ -803,7 +847,7 @@ impl Engine {
             v.sample_rate = r32(p, 0x0C);
             v.channels = r32(p, 0x18).clamp(1, 6);
             v.pitch = f32_at(p, 0x1C);
-            v.volume = f32_at(p, 0x20);
+            v.volume = volume_at(p, 0x20, ("voice", i as u32), 0..0x68);
             v.data_source = (r64(p, 0x48), r64(p, 0x50));
             v.mix_id = r32(p, 0x58);
             v.splitter_id = r32(p, 0x5C);
@@ -1235,6 +1279,85 @@ mod tests {
             p[w + 0x1A] = *sent as u8;
         }
         p
+    }
+
+    /// Every destination of an update is taken whatever the entries' length,
+    /// one alone too, and one no longer in use is dropped.
+    #[test]
+    fn splitter_destinations_of_every_length() {
+        let update = |size: usize, ids: &[u32], used: u8| {
+            let mut b = vec![0u8; 0x20];
+            b[..4].copy_from_slice(b"SNDH");
+            b[8..12].copy_from_slice(&(ids.len() as u32).to_le_bytes());
+            for id in ids {
+                let mut e = vec![0u8; size];
+                e[..4].copy_from_slice(b"SNDD");
+                e[4..8].copy_from_slice(&id.to_le_bytes());
+                e[8 + 4 * *id as usize..][..4].copy_from_slice(&1f32.to_le_bytes());
+                e[0x68..0x6C].copy_from_slice(&(id + 5).to_le_bytes());
+                let at = if size == 0x70 { 0x6C } else { size - 12 };
+                e[at] = used;
+                b.extend(e);
+            }
+            b.resize(b.len().next_multiple_of(16), 0);
+            b
+        };
+        for size in [0x70usize, 0x90, 0xA8] {
+            let mut eng = Engine::default();
+            eng.update_splitters(&update(size, &[0, 1, 2], 1));
+            eng.update_splitters(&update(size, &[3], 1));
+            for id in 0..4u32 {
+                let d = &eng.destinations[&id];
+                assert_eq!((d.mix, d.volumes[id as usize], d.volumes.iter().sum::<f32>()), (id + 5, 1.0, 1.0), "{size:#x}");
+            }
+            if size > 0x70 {
+                eng.update_splitters(&update(size, &[1], 0));
+                eng.update_splitters(&update(size, &[2, 3], 0));
+                assert_eq!(eng.destinations.keys().copied().collect::<Vec<_>>(), [0], "{size:#x}");
+            }
+        }
+    }
+
+    /// The infos end at a 16-byte boundary in newer revisions; a marker left
+    /// in the padding before it is not taken for the first destination.
+    #[test]
+    fn stale_markers_before_the_destinations_are_skipped() {
+        for ids in 1..=5usize {
+            let mut b = vec![0u8; 0x20];
+            b[..4].copy_from_slice(b"SNDH");
+            b[4..8].copy_from_slice(&2u32.to_le_bytes());
+            b[8..12].copy_from_slice(&2u32.to_le_bytes());
+            for info in 0..2u32 {
+                b.extend(b"SNDI");
+                b.extend([info, 48000, ids as u32].iter().flat_map(|x| x.to_le_bytes()));
+                b.extend((0..ids as u32).flat_map(|i| (i + 10 * info).to_le_bytes()));
+                b.extend([0u8; 0xC]);
+                while b.len() % 16 != 0 {
+                    b.extend(b"SNDD");
+                }
+            }
+            for id in 0..2u32 {
+                let mut e = vec![0u8; 0xA8];
+                e[..4].copy_from_slice(b"SNDD");
+                e[4..8].copy_from_slice(&id.to_le_bytes());
+                e[8..12].copy_from_slice(&0.5f32.to_le_bytes());
+                e[0x9C] = 1;
+                b.extend(e);
+            }
+            let mut eng = Engine::default();
+            eng.update_splitters(&b);
+            assert_eq!(eng.splitters[&1], (0..ids as u32).map(|i| i + 10).collect::<Vec<_>>());
+            assert_eq!([0, 1].map(|d| eng.destinations[&d].volumes[0]), [0.5, 0.5], "{ids} ids");
+            assert_eq!(eng.destinations.len(), 2);
+        }
+    }
+
+    /// A misread volume is silence, not a blast.
+    #[test]
+    fn absurd_volumes_are_silent() {
+        let at = |v: f32| volume_at(&v.to_le_bytes(), 0, ("test", 0), 0..4);
+        assert_eq!([4.48, -1.0, 32.0].map(at), [4.48, -1.0, 32.0]);
+        assert_eq!([785.224, -1570.0, f32::NAN, f32::INFINITY].map(at), [0.0; 4]);
     }
 
     /// The float-biquad layout (0x188) reads as the 0x170 one: the same

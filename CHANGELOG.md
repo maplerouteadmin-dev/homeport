@@ -4,6 +4,16 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.2 (23 December 2026)
+
+- **Fixed: missing sound in Animal Crossing with the 3.0.3 update.**
+  Villagers' speaking voices (tested with Tom Nook) and some background
+  sounds were missing; they're back. Other games with the newest sound
+  system could be affected the same way. *Not tested:* indoors, by the
+  sea, other villagers.
+- Only the program that plays games changed: no game needs to be
+  prepared again.
+
 ## 0.4.1 (23 December 2026)
 
 Five Unity games, Bayonetta 2, Mario & Luigi: Brothership, Super Mario
@@ -104,8 +114,8 @@ it says; "Not tested" means just that.
   weapon.** Prepare it again to get the fix. Not every weapon combination
   is tested.
 - *Known issue:* Animal Crossing: New Horizons 3.0.3 is missing some
-  sound, such as the title music. A fix is being worked on for the next
-  version.
+  sounds: villagers' speaking voices and some background sounds (fixed
+  in 0.4.2).
 - **Faster drawing** in games that let the GPU write many buffers: the
   list of those writes was gone through in full for every new one once it
   held 4096 (Mario Strikers' matches went from 10 to 60 fps).
