@@ -165,6 +165,7 @@ pub fn home(app: &mut SwrcApp) {
     (app.link_open, app.online_open, app.profiles_open) = (false, false, false);
     (app.error_notice, app.several, app.library_pick, app.prepare_refusal) = (None, None, None, None);
     app.file_pick = None;
+    app.stats_ask = None;
 }
 
 pub fn fake_error(app: &mut SwrcApp, folder: &Path) {
@@ -194,6 +195,8 @@ pub fn dialogs() -> Vec<(&'static str, Opener)> {
         ("online", Box::new(|a: &mut SwrcApp| a.online_open = true)),
         ("link", Box::new(|a: &mut SwrcApp| a.link_open = true)),
         ("saves_window", Box::new(|a: &mut SwrcApp| a.picker = Some(a.games.first().map(PathBuf::from).unwrap()))),
+        ("game_stats", Box::new(|a: &mut SwrcApp| a.stats_ask = Some(StatsAsk { example: false, asking: true }))),
+        ("game_stats_example", Box::new(|a: &mut SwrcApp| a.stats_ask = Some(StatsAsk { example: true, asking: true }))),
         ("error", Box::new(|a: &mut SwrcApp| fake_error(a, &a.games.first().map(PathBuf::from).unwrap()))),
         ("several", Box::new(|a: &mut SwrcApp| a.several = Some(a.games.iter().map(|g| (PathBuf::from(g), true)).collect()))),
         ("file_picker", Box::new(|a: &mut SwrcApp| {
@@ -415,6 +418,117 @@ fn pad_has_the_error_and_several_dialogs() {
         assert!(d.focused().is_some_and(|f| !f.is_empty()), "{name}: no control has the controller");
         d.press(&mut app, Nav::Back);
         assert!(!app.dialog_open(), "{name}: B didn't close it");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The game stats question: it waits for a playing game and for other
+/// dialogs, a held A answers nothing, both answers can be reached, and
+/// closing it is no answer. (Its settings are a test's own: gamestats::path.)
+#[test]
+fn pad_answers_the_game_stats_question() {
+    let (root, games) = library("gamestats");
+    let mut d = Pad::new();
+    let mut app = couch_app(&mut d, &games);
+    let _ = gamestats::set(false);
+    app.stats_on = false;
+    // Never over a game, nor over another dialog.
+    app.stats_due = true;
+    (app.running, app.action) = (true, Some(Action::Play));
+    d.frames(&mut app, 5);
+    assert!(app.stats_ask.is_none() && app.stats_due);
+    (app.running, app.action) = (false, None);
+    app.profiles_open = true;
+    d.frames(&mut app, 5);
+    assert!(app.stats_ask.is_none() && app.stats_due);
+    home(&mut app);
+    d.frames(&mut app, 5);
+    assert!(app.stats_ask.is_some() && !app.stats_due);
+    // A game that starts takes it away.
+    (app.running, app.action) = (true, Some(Action::Play));
+    d.frames(&mut app, 5);
+    assert!(app.stats_ask.is_none());
+    (app.running, app.action) = (false, None);
+    d.frames(&mut app, 5);
+
+    let ask = |app: &mut SwrcApp| app.stats_ask = Some(StatsAsk { example: false, asking: true });
+    ask(&mut app);
+    d.frames(&mut app, 5);
+    d.press(&mut app, Nav::Ok);
+    d.press(&mut app, Nav::Ok);
+    assert!(!app.stats_on && !gamestats::on(), "A, pressed twice, said yes");
+    ask(&mut app);
+    d.press(&mut app, Nav::Back);
+    assert!(app.stats_ask.is_none() && !gamestats::on(), "closing it is no yes");
+    ask(&mut app);
+    next_to(&mut d, &mut app, gamestats::SEE);
+    d.press(&mut app, Nav::Ok);
+    assert!(app.stats_ask.as_ref().is_some_and(|a| a.example));
+    assert!(d.stage.nodes.iter().any(|n| n.0.contains("\"mods\": false")), "the example shows");
+    next_to(&mut d, &mut app, "Back");
+    d.press(&mut app, Nav::Ok);
+    next_to(&mut d, &mut app, gamestats::YES);
+    d.press(&mut app, Nav::Ok);
+    assert!(app.stats_ask.is_none() && app.stats_on && gamestats::on());
+    // Off again from the menu, at once; and the question's No.
+    let ctx = d.stage.ctx.clone();
+    app.carry_out(&ctx, Do::GameStats);
+    assert!(!app.stats_on && !gamestats::on() && app.stats_ask.is_none());
+    app.carry_out(&ctx, Do::GameStats);
+    assert!(app.stats_ask.is_some(), "on only with the question");
+    next_to(&mut d, &mut app, gamestats::NO);
+    d.press(&mut app, Nav::Ok);
+    assert!(app.stats_ask.is_none() && !gamestats::on());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Run by hand (a GPU, HOMEPORT_PICTURES and HOMEPORT_TAG): the question,
+/// the example and the switch, in full screen and in the window.
+#[test]
+#[ignore]
+fn pictures_of_game_stats() {
+    let (root, games) = library("gamestatspics");
+    let mut d = Pad::drawn();
+    let mut app = couch_app(&mut d, &games);
+    let ctx = d.stage.ctx.clone();
+    app.stats_on = false;
+    for full in [true, false] {
+        if !full {
+            app.full_screen(&ctx, false);
+        }
+        let name = |n: &str| format!("{}_{n}", if full { "full" } else { "window" });
+        home(&mut app);
+        app.stats_ask = Some(StatsAsk { example: false, asking: true });
+        d.frames(&mut app, 5);
+        if full {
+            next_to(&mut d, &mut app, gamestats::SEE);
+        }
+        d.shot(&mut app, &name("question"));
+        app.stats_ask = Some(StatsAsk { example: true, asking: true });
+        d.shot(&mut app, &name("example"));
+        app.stats_ask = None;
+        if full {
+            d.press(&mut app, Nav::Menu);
+            for _ in 0..4 {
+                d.press(&mut app, Nav::Down);
+            }
+            d.shot(&mut app, &name("menu"));
+        } else {
+            app.carry_out(&ctx, Do::AddGame);
+            d.frames(&mut app, 5);
+            for _ in 0..60 {
+                if d.stage.find(gamestats::SEE, None).is_some_and(|r| r.max.y < 780.0) {
+                    break;
+                }
+                let e = vec![
+                    egui::Event::PointerMoved(egui::pos2(800.0, 400.0)),
+                    egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -40.0), modifiers: Default::default() },
+                ];
+                d.stage.frame(e, false, &mut |ctx| app.frame(ctx));
+                d.frames(&mut app, 3);
+            }
+            d.shot(&mut app, &name("settings"));
+        }
     }
     let _ = std::fs::remove_dir_all(&root);
 }

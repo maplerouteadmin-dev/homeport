@@ -811,6 +811,7 @@ impl Translator {
             }
             let t = Arc::new(load(&work.0.join(format!("{key}.spv")), &work.0.join(format!("{key}.res.json")))?);
             work.publish(&self.dir);
+            crate::session::shader_made();
             if !extra.is_empty() {
                 remember_variant(&self.dir, &p.key(), extra);
             }

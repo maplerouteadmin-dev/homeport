@@ -55,6 +55,9 @@ pub struct Config {
     /// container) whose X-Forwarded-For is believed.
     pub trusted_proxies: Vec<IpAddr>,
     pub limits: Limits,
+    /// Takes game stats too (`gamestats`): where the webhook's address is.
+    /// None: `/v1/stats` isn't there.
+    pub stats: Option<Option<PathBuf>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -602,7 +605,7 @@ impl RateLimiter {
     }
 
     /// IPv6 addresses by their /64 (one home or machine).
-    fn bucket(ip: IpAddr) -> IpAddr {
+    pub(crate) fn bucket(ip: IpAddr) -> IpAddr {
         match ip {
             IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => IpAddr::V4(v6.to_ipv4_mapped().unwrap()),
             IpAddr::V6(v6) => {
@@ -1035,6 +1038,7 @@ struct State {
     uploading: Mutex<HashMap<IpAddr, u32>>,
     behind_proxy: bool,
     trusted: Vec<IpAddr>,
+    stats: Option<crate::gamestats::Stats>,
 }
 
 /// One connection: one request, one answer.
@@ -1049,6 +1053,9 @@ fn serve(conn: &mut TcpStream, sh: &State) {
     let ip = client_ip(peer.ip(), &head.headers, sh.behind_proxy, &sh.trusted);
     if sh.behind_proxy {
         note_address_kind(ip);
+    }
+    if let Some(stats) = sh.stats.as_ref().filter(|_| head.path == swrc_profiles::gamestats::PATH) {
+        return serve_stats(conn, stats, ip, head, start);
     }
     let gzip = head.header("accept-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
     let r = match route(&head.method, &head.path) {
@@ -1085,6 +1092,24 @@ fn serve(conn: &mut TcpStream, sh: &State) {
     write_reply(conn, &reply);
 }
 
+/// A game stats report: the answer is a status and nothing else.
+fn serve_stats(conn: &mut TcpStream, stats: &crate::gamestats::Stats, ip: IpAddr, mut head: Head, start: Instant) {
+    let status = if head.method != "POST" {
+        405
+    } else if let Some(refused) = stats.refuse(ip) {
+        refused
+    } else if !head.body_len().is_ok_and(|n| n <= swrc_profiles::gamestats::MAX_BYTES) {
+        413
+    } else {
+        match read_body(&mut Deadline { s: conn, until: start + HEAD_TIME }, &mut head) {
+            Ok(body) => stats.take(&body, crate::gamestats::today()),
+            Err(0) => return,
+            Err(status) => status,
+        }
+    };
+    write_reply(conn, &Reply::text(status, if status == 200 { "ok" } else { "refused" }));
+}
+
 /// Runs the service until the process ends.
 pub fn run(config: Config) -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.data)?;
@@ -1094,7 +1119,23 @@ pub fn run(config: Config) -> anyhow::Result<()> {
         uploading: Mutex::new(HashMap::new()),
         behind_proxy: config.behind_proxy,
         trusted: config.trusted_proxies.clone(),
+        stats: match &config.stats {
+            Some(webhook) => {
+                let c = crate::gamestats::Config { dir: config.data.join("stats"), webhook: webhook.clone() };
+                Some(crate::gamestats::Stats::open(c, crate::gamestats::today())?)
+            }
+            None => None,
+        },
     });
+    if sh.stats.is_some() {
+        let sh = sh.clone();
+        std::thread::Builder::new().name("stats".into()).spawn(move || {
+            if let Some(s) = &sh.stats {
+                s.run();
+            }
+        })?;
+        crate::log("game stats are taken too (reports kept 30 days)");
+    }
     // Changes are written every few seconds, not per upload.
     {
         let sh = sh.clone();
@@ -1619,6 +1660,7 @@ mod tests {
             behind_proxy: false,
             trusted_proxies: Vec::new(),
             limits: Limits::default(),
+            stats: None,
         };
         std::thread::spawn(move || run(config));
         let ask = |req: &[u8]| -> String {

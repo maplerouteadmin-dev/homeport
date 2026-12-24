@@ -10,6 +10,7 @@
 //! profile's saves) and by Homeport (the Profiles window, save sync).
 
 pub mod avatar;
+pub mod gamestats;
 pub mod shaderprep;
 pub mod support;
 pub mod warmshare;
@@ -51,6 +52,24 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
                 return Err(e);
             }
         }
+    }
+}
+
+/// The text of `path`; None only when there is no such file. Any other error
+/// (another program has it open, a bad card) is tried again for a moment and
+/// then told apart: whoever takes it for "no file" writes a new, empty one
+/// over it. Text that isn't UTF-8 comes back with its bad parts replaced (it
+/// won't parse, and counts as damaged).
+pub fn read_text(path: &Path) -> std::io::Result<Option<String>> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read(path) {
+            Ok(b) => return Ok(Some(String::from_utf8_lossy(&b).into_owned())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if tries == 5 => return Err(e),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+        tries += 1;
     }
 }
 

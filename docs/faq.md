@@ -130,7 +130,13 @@ in step 4 (**Your save**). Your current save is backed up first.
 
 ## Does Homeport collect anything about me?
 
-No. There is no telemetry. Homeport goes online to check for its own
+Not unless you say yes. From 0.4.3 Homeport asks once whether it may send
+**game stats**: how smoothly your games run, whether they crash, and the
+kind of computer you have. No names, no files, no saves, nothing you type;
+off unless you turn it on, and [this page](privacy-stats.md) lists
+everything in it.
+
+Otherwise Homeport goes online to check for its own
 updates, to install a compiler the first time if one is missing, for
 features you turn on yourself (save sync, online play), and for **Share
 shader caches with other players**, which is on by default from 0.4.0

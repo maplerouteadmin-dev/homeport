@@ -63,6 +63,21 @@ const UNKNOWN: Explanation = Explanation {
     suggestions: &["Try the step again.", "Update Homeport if it happens again."],
 };
 
+/// The explanation's kind, for game stats (none of its words).
+pub fn kind(e: &Explanation) -> swrc_profiles::gamestats::PrepareError {
+    use swrc_profiles::gamestats::PrepareError as P;
+    match *e {
+        DISK => P::Disk,
+        MEMORY => P::Memory,
+        KEYS => P::Keys,
+        DUMP => P::Dump,
+        NOT_SUPPORTED => P::NotSupported,
+        COMPILER_MISSING => P::NoCompiler,
+        COMPILER_FAILED => P::CompilerFailed,
+        _ => P::Other,
+    }
+}
+
 /// Turns exit information and familiar log messages into a short explanation.
 pub fn classify(step: &str, exit_code: Option<i32>, log: &str) -> Explanation {
     let text = log.to_ascii_lowercase();

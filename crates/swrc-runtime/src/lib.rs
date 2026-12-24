@@ -48,6 +48,7 @@ pub mod sampler;
 pub mod saveinfo;
 pub mod savepicker;
 pub mod sched;
+pub mod session;
 pub mod smo;
 pub mod stop_signal;
 mod sv_plants;

@@ -992,6 +992,7 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
         .current_dir(&folder)
         .envs(crate::online::game_env())
         .envs(crate::warmshare::game_env(&folder))
+        .envs(crate::gamestats::game_env())
         .envs(picked.env.iter().cloned());
     if picked.holds_its_own() {
         crate::net::holds_its_own(&folder);
@@ -1047,6 +1048,7 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     }
     crate::net::set_playing(&folder, false);
     let status = status.map_err(|e| format!("Could not start the game: {e}"))?;
+    crate::gamestats::after_play(&folder, status.into(), status.code(), &picked.version, secs);
     crate::net::sync_now();
     if let Some(root) = &sync {
         let _ = crate::sync::push(&folder, root, &played);
@@ -1057,6 +1059,7 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     let share = folder.clone();
     std::thread::spawn(move || {
         crate::warmshare::after_play(&share);
+        crate::gamestats::send_waiting();
         let _ = sent_tx.send(());
     });
     // After a crash, perhaps a question. Where there is no box to ask it

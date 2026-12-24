@@ -861,6 +861,7 @@ fn pace(interval: u32) {
     // SWRC_PRESENT_INTERVAL overrides the title's interval (1: 60 fps).
     let interval = crate::envs::var("SWRC_PRESENT_INTERVAL").and_then(|v| v.parse().ok()).unwrap_or(interval);
     let frame = std::time::Duration::from_nanos(16_666_667) * interval.clamp(1, 4);
+    crate::session::interval(interval.clamp(1, 4));
     // With a refresh clock and a whole number of refreshes per frame, frames
     // are due on refreshes: each stays on screen equally long.
     let per = crate::vsync::refreshes_per_frame(frame.as_secs_f64());

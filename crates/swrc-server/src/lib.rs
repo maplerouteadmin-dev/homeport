@@ -12,6 +12,7 @@
 
 pub mod acnh;
 pub mod discover;
+pub mod gamestats;
 pub mod http;
 pub mod nex;
 pub mod natcheck;

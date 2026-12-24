@@ -211,12 +211,15 @@ impl Display {
             PACE_UNTIL.with(|p| p.set(Some(due)));
         }
         self.frames.fetch_add(1, Ordering::Relaxed);
-        if let Some(tx) = self.window.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let window = self.window.lock().unwrap_or_else(|e| e.into_inner());
+        crate::session::frame(window.is_some());
+        if let Some(tx) = window.as_ref() {
             // Bounded (a frame is 8 MB at 1080p): while the window thread is
             // behind, new frames are dropped (it shows the newest anyway)
             // instead of piling up in memory.
             let _ = tx.try_send(frame.clone());
         }
+        drop(window);
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
     }
 
@@ -737,6 +740,7 @@ fn run_window(
                     loading_drawn = Some(Instant::now());
                 } else {
                     loading = None;
+                    crate::session::first_picture(t.elapsed());
                 }
             }
             redraw = true;

@@ -948,11 +948,29 @@ impl Resources {
             // Only the pools the GPU writes: each by itself (AMD on Linux
             // revalidates imported memory on every submission, so the less
             // the better).
-            let (cbase, csize) = if dev.import_all {
+            let (mut cbase, mut csize) = if dev.import_all {
                 Self::chunk_for(dev, mem, base, psize)
             } else {
                 (base, psize)
             };
+            // Moved memory that the new range only partly covers would be
+            // given up for it (`retire`), and the next pool there moved
+            // again, larger: Shining Pearl's world load on a Deck moved the
+            // same few hundred MB back and forth 25 times a frame, each a
+            // new allocation while the last waited to be freed, from 4 to
+            // 7.6 GB of graphics memory (the kernel's limit is 8). The range
+            // grows to cover what is moved around it instead.
+            #[cfg(target_os = "linux")]
+            if dev.export.is_some() {
+                (cbase, csize) = self.hull_of_moved(dev, mem, cbase, csize);
+                // (Moved memory starting where the hull does: replaced too.)
+                if let Some(Some(old)) = self.imported.get(&cbase)
+                    && old.exported
+                    && old.size < csize
+                {
+                    self.retire(cbase, csize);
+                }
+            }
             // A pool freed and made again, larger, at the same address
             // (Smash between matches): its old import doesn't reach the new
             // end, and the storage buffer there was a copy again. It is
@@ -1042,6 +1060,36 @@ impl Resources {
             .read_vec(addr, size as usize)
             .map_err(|e| format!("guest buffer 0x{addr:x}+0x{size:x}: 0x{e:x}"))?;
         self.transient(dev, &bytes)
+    }
+
+    /// [base, base + size) widened to every moved range it overlaps but
+    /// doesn't hold (when the whole is mapped and aligned), so that no moved
+    /// memory is moved again in pieces.
+    #[cfg(target_os = "linux")]
+    fn hull_of_moved(&self, dev: &Device, mem: &GuestMemory, base: u64, size: u64) -> (u64, u64) {
+        let (mut start, mut end) = (base, base + size);
+        for _ in 0..8 {
+            let (mut s, mut e) = (start, end);
+            for (b, i) in self.imported.range(..end) {
+                if let Some(i) = i
+                    && i.exported
+                    && b + i.size > start
+                {
+                    s = s.min(*b);
+                    e = e.max(b + i.size);
+                }
+            }
+            if (s, e) == (start, end) {
+                break;
+            }
+            // (At most what chunk_for takes: a move holds the old memory
+            // and the new at once until the GPU is done with the old.)
+            if e - s > 1 << 30 || !s.is_multiple_of(dev.host_pointer_align.max(1)) || !mem.is_mapped(s, e - s) {
+                return (base, size);
+            }
+            (start, end) = (s, e);
+        }
+        (start, end - start)
     }
 
     /// Before [base, base + size) is moved into new GPU memory (`export`):

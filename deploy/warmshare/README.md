@@ -32,6 +32,8 @@ The first command returns `swrc-warmshare`. The second is a valid title/build
 request and returns HTTP 200 with `"keys":[]` until confirmed keys exist. An
 unsupported title or build returns HTTP 404.
 
+Game stats (off unless started with `--stats`): see GAME-STATS.md.
+
 ## Compose and HTTPS
 
 From this directory, run `docker compose up -d --build`. Data is kept in

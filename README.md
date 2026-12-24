@@ -258,6 +258,10 @@ and the Homeport version.
   no names. The server sees your internet address while it answers, as
   any website does, and doesn't keep it. Without internet, games start and
   play as usual.
+- **Game stats**, only if you say yes: how smoothly your games run and
+  whether they crash, to help us fix them. No names, no files, no saves,
+  nothing you type. [What is sent, and how to turn it
+  off](docs/privacy-stats.md).
 - **Updates and DLC** can be added below the game. Changing either list means
   preparing the game again. **Homeport updates itself** when a new version is
   out (a banner; **Update now**).

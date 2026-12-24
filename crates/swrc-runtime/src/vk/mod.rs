@@ -444,6 +444,7 @@ impl Device {
         }
         let extensions = unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
         let has = |n: &CStr| extensions.iter().any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) } == n);
+        crate::session::card(&instance, physical, has(c"VK_EXT_memory_budget"));
         let depth_clip_control = has(c"VK_EXT_depth_clip_control");
         // Guest memory imported in place (VK_EXT_external_memory_host), except
         // on AMD's Linux drivers: imported memory is "userptr" there, which

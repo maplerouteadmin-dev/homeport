@@ -552,6 +552,7 @@ mod tests {
             behind_proxy: false,
             trusted_proxies: Vec::new(),
             limits: swrc_server::warmshare::Limits::default(),
+            stats: None,
         };
         std::thread::spawn(move || swrc_server::warmshare::run(config));
         let url = format!("http://127.0.0.1:{port}");

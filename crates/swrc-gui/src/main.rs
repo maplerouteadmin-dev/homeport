@@ -100,6 +100,7 @@ mod discord;
 mod errors;
 mod focus;
 mod games;
+mod gamestats;
 mod icon;
 mod instance;
 mod library;
@@ -406,6 +407,12 @@ struct ErrorNotice {
     nsp: String,
 }
 
+/// The game stats question, or only the example (from the settings).
+pub struct StatsAsk {
+    pub example: bool,
+    pub asking: bool,
+}
+
 struct SwrcApp {
     /// Until when full screen keeps taking the keyboard focus (focus.rs), and the last try.
     focus_until: Option<Instant>,
@@ -585,6 +592,11 @@ struct SwrcApp {
     online_addr: String,
     /// Shared warm-up lists (warmshare.json).
     warmshare: warmshare::Settings,
+    /// Game stats: the player's answer, the question while it shows, and
+    /// whether it is still to be shown at this start.
+    stats_on: bool,
+    stats_ask: Option<StatsAsk>,
+    stats_due: bool,
     online_note: String,
     online_mode: online::Mode,
     /// The address typed for friends in other homes, and this computer's
@@ -724,6 +736,9 @@ impl Default for SwrcApp {
             online_found: Default::default(),
             online_addr: String::new(),
             warmshare: warmshare::load(),
+            stats_on: gamestats::on(),
+            stats_ask: None,
+            stats_due: false,
             online_note: String::new(),
             online_mode: online::load(),
             online_host: String::new(),
@@ -2406,6 +2421,7 @@ impl SwrcApp {
         self.phase = None;
         let helper = Some(self.compile_on.clone()).filter(|id| !id.is_empty() && net::peers().iter().any(|p| &p.id == id));
         let play_folder = self.play_target.clone();
+        let played_with = self.playing_with.clone();
         let preparing = (action == Action::Prepare).then(|| PathBuf::from(self.output.trim()).join(games::PREPARING));
         thread::spawn(move || {
             let count = commands.len();
@@ -2471,6 +2487,7 @@ impl SwrcApp {
                         .into_iter()
                         .chain(version_env.iter().cloned())
                         .chain(warmshare::game_env(&play_folder))
+                        .chain(gamestats::game_env())
                         .collect(),
                     (Some(id), "build") => match net::compile_helper_env(id) {
                         Ok(env) => env,
@@ -2494,8 +2511,14 @@ impl SwrcApp {
                     }
                     net::set_playing(&play_folder, false);
                     // The pipelines it built, shared (when that's on), beside.
+                    if let Ok(s) = &result {
+                        gamestats::after_play(&play_folder, (*s).into(), s.code(), &played_with, began.elapsed().as_secs());
+                    }
                     let folder = play_folder.clone();
-                    let share = thread::spawn(move || warmshare::after_play(&folder));
+                    let share = thread::spawn(move || {
+                        warmshare::after_play(&folder);
+                        gamestats::send_waiting();
+                    });
                     *SHARING.lock().unwrap_or_else(|e| e.into_inner()) = Some(share);
                     #[cfg(unix)]
                     if games::stop_signals::asked() {
@@ -2631,6 +2654,9 @@ impl SwrcApp {
                         self.log.push_str("\nThe game is ready: press Play.\n");
                         self.queue.finished(&folder, queue::Outcome::Ready);
                     }
+                    if success && self.action == Some(Action::Prepare) {
+                        gamestats::after_prepare(&self.job_folder, self.job_started.elapsed().as_secs(), None);
+                    }
                     let took = duration_text(self.job_started.elapsed());
                     self.log.push_str(&if success {
                         format!("\n✔ Done in {took}.\n")
@@ -2640,6 +2666,7 @@ impl SwrcApp {
                     if !success {
                         let step = self.step.2.clone();
                         self.show_error(step, code, "");
+                        self.prepare_failed_stats();
                         self.job_error();
                         self.problem = self.error_notice.as_ref().map(|notice| errors::text(notice.explanation));
                     }
@@ -2653,6 +2680,7 @@ impl SwrcApp {
                     self.log.push_str(&format!("\n✘ {message}\n"));
                     let step = self.step.2.clone();
                     self.show_error(step, None, &message);
+                    self.prepare_failed_stats();
                     self.job_error();
                 }
                 JobEvent::Cancelled => {
@@ -3110,6 +3138,119 @@ impl SwrcApp {
         {
             // Still in effect for this session (off stays off); said.
             self.game_note = format!("Couldn't save the shader sharing setting ({e}); it applies until Homeport closes.");
+        }
+    }
+
+    /// A Prepare that failed, for game stats (when the player said yes).
+    fn prepare_failed_stats(&self) {
+        if self.action == Some(Action::Prepare)
+            && let Some(n) = &self.error_notice
+        {
+            gamestats::after_prepare(&self.job_folder, self.job_started.elapsed().as_secs(), Some((&n.step, n.explanation)));
+        }
+    }
+
+    /// Keeps the answer about game stats; the words to say.
+    fn set_stats(&mut self, yes: bool) -> String {
+        let kept = gamestats::set(yes);
+        self.stats_on = yes && kept.is_ok();
+        match kept {
+            Ok(()) if yes => "Game stats are on. Thank you!".into(),
+            Ok(()) => "Game stats are off. Nothing is sent.".into(),
+            Err(e) if yes => format!("Couldn't save the setting, so game stats stay off ({e})."),
+            Err(e) => format!("Couldn't save the setting ({e}); game stats are off until Homeport closes."),
+        }
+    }
+
+    /// Game stats: the switch, off unless the player turns it on.
+    fn stats_ui(&mut self, ui: &mut egui::Ui) {
+        let mut on = self.stats_on;
+        if ui.checkbox(&mut on, gamestats::SWITCH).changed() {
+            let words = self.set_stats(on);
+            self.say(words);
+        }
+        ui.label(egui::RichText::new(gamestats::SWITCH_MORE).size(12.0).color(brand::MUTED));
+        if ui.button(gamestats::SEE).clicked() {
+            self.stats_ask = Some(StatsAsk { example: true, asking: false });
+        }
+    }
+
+    /// The question about game stats: once nothing else is open, never while
+    /// a game plays (one that starts closes it), and not in the way of
+    /// anything: Homeport works on behind it.
+    fn stats_window(&mut self, ctx: &egui::Context) {
+        if !self.stats_due && self.stats_ask.is_none() {
+            return;
+        }
+        if (self.running && self.action == Some(Action::Play)) || self.games.iter().any(|g| net::being_played(Path::new(g))) {
+            self.stats_ask = None;
+            return;
+        }
+        if self.stats_due && !self.dialog_open() && !self.running && self.couch.menus.is_empty() {
+            self.stats_due = false;
+            // Counted before it shows (gamestats::showing).
+            if gamestats::showing() {
+                self.stats_ask = Some(StatsAsk { example: false, asking: true });
+            }
+        }
+        let Some(ask) = &mut self.stats_ask else { return };
+        let (mut open, mut answer, mut back) = (true, None, false);
+        let title = if ask.example { gamestats::SEE } else { gamestats::TITLE };
+        egui::Window::new(look::strong(title, 19.0))
+            .id(egui::Id::new("game stats"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(18)))
+            .show(ctx, |ui| {
+                ui.set_width(560.0_f32.min(ctx.content_rect().width() - 60.0));
+                if ask.example {
+                    ui.label(egui::RichText::new(gamestats::EXAMPLE).color(brand::TEXT));
+                    ui.add_space(6.0);
+                    let most = (ctx.content_rect().height() - 260.0).max(120.0);
+                    egui::ScrollArea::vertical().max_height(most).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(egui::RichText::new(gamestats::example()).monospace().size(11.5).color(brand::SAND));
+                    });
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(gamestats::EXAMPLE_MORE).size(12.0).color(brand::MUTED));
+                    ui.add_space(10.0);
+                    back = ui.add(Self::big(if ask.asking { "Back" } else { "Close" }, brand::MUTED)).clicked();
+                    return;
+                }
+                ui.label(egui::RichText::new(gamestats::QUESTION).size(15.0).color(brand::TEXT));
+                ui.add_space(6.0);
+                ui.label(look::strong(gamestats::NEVER, 15.0).color(brand::TEXT));
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(gamestats::LATER).size(12.0).color(brand::MUTED));
+                ui.add_space(10.0);
+                // First for a controller: a button still held down from
+                // before answers nothing.
+                if ui.button(gamestats::SEE).clicked() {
+                    ask.example = true;
+                }
+                ui.add_space(12.0);
+                // The same size and colour: neither is the one to press.
+                ui.columns(2, |c| {
+                    for (c, (words, yes)) in c.iter_mut().zip([(gamestats::YES, true), (gamestats::NO, false)]) {
+                        if c.add_sized([c.available_width(), 44.0], Self::big(words, brand::TEAL)).clicked() {
+                            answer = Some(yes);
+                        }
+                    }
+                });
+            });
+        if back {
+            ask.example = false;
+            open &= ask.asking;
+        }
+        if let Some(yes) = answer {
+            let words = self.set_stats(yes);
+            self.say(words);
+            open = false;
+        }
+        if !open {
+            self.stats_ask = None;
         }
     }
 
@@ -4791,6 +4932,7 @@ impl SwrcApp {
         self.start_with_window(context);
         self.report_window(context);
         self.error_window(context);
+        self.stats_window(context);
         self.several_window(context);
         self.poll_move(context);
         self.poll_portable(context);
@@ -4925,6 +5067,8 @@ impl SwrcApp {
                 }
                 ui.add_space(4.0);
                 self.warmshare_ui(ui);
+                ui.add_space(4.0);
+                self.stats_ui(ui);
                 if !self.output.trim().is_empty() {
                     ui.label(egui::RichText::new(format!("This game's folder: {}", self.output.trim())).size(12.0).color(brand::MUTED));
                 }
@@ -6040,6 +6184,10 @@ fn main() -> eframe::Result {
     if args.get(1).map(String::as_str) == Some("--warmshare") {
         std::process::exit(warmshare::command(&args[2..]));
     }
+    // `swrc-gui --game-stats on|off|status|example`: the switch, no window.
+    if args.get(1).map(String::as_str) == Some("--game-stats") {
+        std::process::exit(gamestats::command(&args[2..]));
+    }
     // `swrc-gui --sync-helper`: keeps saves in sync in the background.
     if args.get(1).map(String::as_str) == Some("--sync-helper") {
         net::helper();
@@ -6278,6 +6426,12 @@ fn main() -> eframe::Result {
             if warmshare::notice_due() {
                 app.say(warmshare::NOTICE);
                 warmshare::noticed();
+            }
+            // Game stats: asked once Homeport shows and nothing else is
+            // open; for those who said yes, what waits is sent.
+            app.stats_due = gamestats::question_due();
+            if !app.games.iter().any(|g| net::being_played(Path::new(g))) {
+                thread::spawn(gamestats::send_waiting);
             }
             Ok(Box::new(app))
         }),

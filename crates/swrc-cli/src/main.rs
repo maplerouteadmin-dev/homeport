@@ -2669,6 +2669,7 @@ fn run_module(r: &Run) -> Result<i32> {
     }
     say::playing();
     swrc_runtime::playlock::hold();
+    swrc_runtime::session::start();
     eprintln!("{}", build_id());
     // Started from Steam: how long Homeport took first (the saves).
     if let Ok(ms) = std::env::var("SWRC_LAUNCH_WAIT_MS") {
@@ -3073,6 +3074,12 @@ fn run_module(r: &Run) -> Result<i32> {
         // would offer an older version after every game.
         if !(system.exit_requested.load(std::sync::atomic::Ordering::SeqCst) && f.starts_with("svcBreak")) {
             eprintln!("swrc: program stopped: {f}");
+            {
+                // Our own words only pick the kind.
+                use swrc_profiles::gamestats::{CrashKind, Place};
+                let kind = if f.contains("no recompiled function") { CrashKind::NotPrepared } else { CrashKind::GameStopped };
+                swrc_runtime::session::crash(kind, Place::Game, None);
+            }
             exit.exit(101);
         }
         eprintln!("swrc: the game stopped itself while closing: {f}");
@@ -3155,6 +3162,7 @@ static CHILD_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 /// (SWRC_PROGRAMS_BASE names program 0's folder once a later program runs).
 fn run_next_program(r: &Run, index: u32, channel: &[u8]) -> Result<i32> {
     HANDED_OVER.store(true, std::sync::atomic::Ordering::SeqCst);
+    swrc_runtime::session::stop();
     // A program started by the first one hands its request back to it and
     // ends (a game going back to the launcher): only the first process
     // starts programs, so they never nest (each would hold its memory).

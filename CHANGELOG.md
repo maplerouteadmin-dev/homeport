@@ -4,6 +4,19 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.3 (24 December 2026)
+
+- **Shining Pearl and Brilliant Diamond: fixed a freeze on the Steam Deck
+  when loading into the world** (graphics memory doubled while the game
+  moved the same memory back and forth).
+- **"Help make Homeport better?"** Homeport asks once whether it may send
+  game stats: how smoothly a game ran, whether it or Prepare crashed, and
+  the kind of computer you have. They're used only to improve performance
+  and fix crashes. No names, no files, no saves, nothing you type. Nothing
+  is sent unless you say yes, and you can turn it off at any time.
+  docs/privacy-stats.md lists everything that is sent.
+- No game needs to be prepared again.
+
 ## 0.4.2 (23 December 2026)
 
 - **Fixed: missing sound in Animal Crossing with the 3.0.3 update.**

@@ -10,6 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use swrc_profiles::gamestats::{CrashKind, Place};
 
 struct Info {
     module_base: usize,
@@ -25,6 +26,15 @@ pub static GUEST_FNS: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
 
 /// The guest function whose recompiled code holds host address `pc`.
 #[cfg_attr(not(windows), allow(dead_code))]
+/// A crash in the game's recompiled code, for tests (SWRC_TEST_CRASH_GAME):
+/// its first function, called without a CPU or memory.
+pub fn crash_in_game() {
+    if let Some(&(host, _)) = GUEST_FNS.get().and_then(|f| f.first()) {
+        let f: unsafe extern "C" fn(*mut crate::cpu::Cpu, *mut u8) = unsafe { std::mem::transmute(host as usize) };
+        unsafe { f(std::ptr::null_mut(), std::ptr::null_mut()) };
+    }
+}
+
 fn guest_fn_at(pc: u64) -> Option<u64> {
     let fns = GUEST_FNS.get()?;
     let (lo, hi) = (fns.first()?.0, fns.last()?.0);
@@ -812,7 +822,7 @@ pub fn install(module: &Path, symbol: *const std::ffi::c_void, mem_base: usize) 
 /// touched, the guest backtrace), then the default action ends the process.
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{INFO, Info, guest_backtrace};
+    use super::{CrashKind, INFO, Info, Place, guest_backtrace, guest_fn_at};
     use std::path::Path;
 
     pub fn install(module: &Path, symbol: *const std::ffi::c_void, mem_base: usize) {
@@ -886,6 +896,21 @@ mod linux {
                 },
             };
             eprintln!("swrc: host crash in {place}: {what}");
+            let kind = match sig {
+                libc::SIGSEGV | libc::SIGBUS => CrashKind::BadMemory,
+                libc::SIGILL => CrashKind::BadInstruction,
+                _ => CrashKind::Division,
+            };
+            let base = |a: usize| {
+                let mut dl: libc::Dl_info = unsafe { std::mem::zeroed() };
+                (unsafe { libc::dladdr(a as *const _, &mut dl) } != 0).then_some(dl.dli_fbase as usize)
+            };
+            let own = base(handler as *const () as usize);
+            match base(rip) {
+                Some(b) if b == info.module_base => crate::session::crash(kind, Place::Game, guest_fn_at(rip as u64)),
+                Some(b) if own == Some(b) => crate::session::crash(kind, Place::Homeport, Some((rip - b) as u64)),
+                _ => crate::session::crash(kind, Place::Other, None),
+            }
             eprintln!("swrc: guest registers (as last stored): {}", super::guest_registers());
             super::guest_objects(info.mem_base);
             let trace: Vec<String> = guest_backtrace(info.mem_base).iter().map(|a| format!("0x{a:x}")).collect();
@@ -949,6 +974,8 @@ unsafe extern "system" fn handler(ep: *mut windows_sys::Win32::System::Diagnosti
                 .map(|r| function_at(&info.map, r as u64).unwrap_or_else(|| format!("game module +0x{r:x}")))
                 .unwrap_or_else(|| format!("host code 0x{rip:x}"));
             eprintln!("swrc: host stack overflow in {func}");
+            let g = guest_fn_at(rip as u64);
+            crate::session::crash(CrashKind::StackOverflow, if g.is_some() { Place::Game } else { Place::Homeport }, g);
             // Which recompiled functions fill the host stack (no allocation:
             // fixed tables).
             {
@@ -1009,7 +1036,7 @@ unsafe extern "system" fn handler(ep: *mut windows_sys::Win32::System::Diagnosti
         static HOST_REPORTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if code == 0xC000_0005 && HOST_REPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
             use windows_sys::Win32::System::LibraryLoader::{
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
             };
             let mut module = std::ptr::null_mut();
             let mut name = [0u16; 260];
@@ -1027,6 +1054,12 @@ unsafe extern "system" fn handler(ep: *mut windows_sys::Win32::System::Diagnosti
             };
             let file = String::from_utf16_lossy(&name[..n]);
             let file = file.rsplit('\\').next().unwrap_or("?").to_string();
+            let own = unsafe { GetModuleHandleW(std::ptr::null()) };
+            if ok != 0 && module == own {
+                crate::session::crash(CrashKind::BadMemory, Place::Homeport, Some((rip - module as usize) as u64));
+            } else {
+                crate::session::crash(CrashKind::BadMemory, Place::Other, None);
+            }
             let addr = rec.ExceptionInformation[1];
             let rw = if rec.ExceptionInformation[0] == 1 { "writing" } else { "reading" };
             let guest = addr
@@ -1101,6 +1134,12 @@ unsafe extern "system" fn handler(ep: *mut windows_sys::Win32::System::Diagnosti
     let func = function_at(&info.map, rva as u64).unwrap_or_else(|| format!("game module +0x{rva:x}"));
     let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
     eprintln!("swrc: host crash in recompiled code: {what}, in {func}, on thread {thread}");
+    let kind = match code {
+        0xC000_0005 => CrashKind::BadMemory,
+        0xC000_001D => CrashKind::BadInstruction,
+        _ => CrashKind::Division,
+    };
+    crate::session::crash(kind, Place::Game, guest_fn_at(rip as u64));
     eprintln!("swrc: guest registers (as last stored): {}", guest_registers());
     guest_objects(info.mem_base);
     crate::calltrace::flush("host crash");
@@ -1114,6 +1153,44 @@ unsafe extern "system" fn handler(ep: *mut windows_sys::Win32::System::Diagnosti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real crash in Homeport's own code, in a program of its own: noted
+    /// for game stats with its place and address and nothing else, and the
+    /// program still ends by it.
+    #[test]
+    fn a_crash_is_noted_for_game_stats() {
+        use swrc_profiles::gamestats::Crash;
+        const CHILD: &str = "SWRC_TEST_CRASH";
+        if std::env::var_os(CHILD).is_some() {
+            crate::session::start();
+            // The "game" is the system's library: this code is Homeport's.
+            #[cfg(windows)]
+            let game = {
+                use windows_sys::Win32::System::Diagnostics::Debug::{SEM_NOGPFAULTERRORBOX, SetErrorMode};
+                unsafe { SetErrorMode(SEM_NOGPFAULTERRORBOX) };
+                windows_sys::Win32::System::Threading::GetCurrentProcessId as *const std::ffi::c_void
+            };
+            #[cfg(unix)]
+            let game = libc::getpid as *const std::ffi::c_void;
+            install(Path::new("game"), game, 1 << 45);
+            unsafe { std::ptr::null_mut::<u32>().write_volatile(1) };
+            std::process::exit(0);
+        }
+        let file = std::env::temp_dir().join(format!("swrc_crash_{}.json", std::process::id()));
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["crash::tests::a_crash_is_noted_for_game_stats", "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("SWRC_SESSION_STATS", &file)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let noted = file.with_extension("crash");
+        let text = std::fs::read_to_string(&noted).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+        let _ = std::fs::remove_file(noted);
+        let c: Crash = serde_json::from_str(&text).unwrap();
+        assert_eq!((c.kind, c.place), (CrashKind::BadMemory, Place::Homeport), "{text}");
+        assert!(c.address.is_some_and(|a| a.0 > 0 && a.0 < 1 << 32), "{text}");
+    }
 
     #[test]
     fn finds_the_function_in_a_linker_map() {

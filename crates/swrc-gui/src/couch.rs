@@ -47,6 +47,8 @@ pub enum Do {
     Online,
     /// Shared shader caches on or off (Set up a game's box, from a controller).
     ShaderSharing,
+    /// Game stats off, or the question again.
+    GameStats,
     Discord,
     Link,
     SyncNow,
@@ -499,6 +501,16 @@ impl SwrcApp {
                 self.couch.menus.clear();
                 self.say(words);
             }
+            Do::GameStats if self.stats_on => {
+                self.couch.menus.clear();
+                let words = self.set_stats(false);
+                self.say(words);
+            }
+            // On only with the question's words in sight.
+            Do::GameStats => {
+                self.couch.menus.clear();
+                self.stats_ask = Some(crate::StatsAsk { example: false, asking: true });
+            }
             Do::Discord => self.open_discord(ctx),
             Do::Link => self.link_open = true,
             Do::SyncNow => {
@@ -575,6 +587,7 @@ impl SwrcApp {
 
     pub(crate) fn dialog_open(&self) -> bool {
         self.file_pick.is_some()
+            || self.stats_ask.is_some()
             || self.error_notice.is_some()
             || self.several.is_some()
             || self.prepare_refusal.is_some()
@@ -594,7 +607,9 @@ impl SwrcApp {
     /// Back, in a dialog: the one on top closes.
     fn close_dialog(&mut self) {
         // The one drawn on top first.
-        if self.file_pick.take().is_some() || self.error_notice.take().is_some() || self.prepare_refusal.take().is_some() || self.several.take().is_some() {
+        if self.stats_ask.take().is_some() {
+            // No answer: a no for now.
+        } else if self.file_pick.take().is_some() || self.error_notice.take().is_some() || self.prepare_refusal.take().is_some() || self.several.take().is_some() {
             // Closed.
         } else if let Some(p) = self.library_pick.take() {
             // Asked once; Change… is there later.
@@ -704,6 +719,10 @@ impl SwrcApp {
         v.push(
             MenuItem::new(if self.warmshare.on { "Shader sharing: on" } else { "Shader sharing: off" }, Do::ShaderSharing)
                 .hint("Shares the list of shaders each game built (no saves, no names) so new areas stutter less. Choose to turn it on or off"),
+        );
+        v.push(
+            MenuItem::new(if self.stats_on { "Game stats: on" } else { "Game stats: off" }, Do::GameStats)
+                .hint("Numbers that help us make games run better. No names, no files, no saves. Choose to turn it on or off"),
         );
         if !net::peers().is_empty() {
             v.push(MenuItem::new("Sync saves now", Do::SyncNow));

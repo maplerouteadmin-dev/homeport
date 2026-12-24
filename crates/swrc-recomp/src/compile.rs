@@ -1518,7 +1518,7 @@ const GB: u64 = 1 << 30;
 
 /// Physical memory of this machine: (total, available) in bytes; None
 /// where it can't be read (then only SWRC_BUILD_MEM_BUDGET_MB applies).
-pub(crate) fn memory_status() -> Option<(u64, u64)> {
+pub fn memory_status() -> Option<(u64, u64)> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
