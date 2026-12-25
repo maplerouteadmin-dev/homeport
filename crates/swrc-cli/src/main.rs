@@ -379,6 +379,14 @@ fn open_archive(path: &Path, keys: &KeySet) -> Result<OpenedArchive> {
     Ok((file, ncas, contents))
 }
 
+/// An update's NCAs without the Program NCAs of other programs than
+/// `program` (hex title id): every later step takes the first Program NCA.
+fn programs_of(ncas: NcaList, program: &str) -> NcaList {
+    ncas.into_iter()
+        .filter(|(_, n)| n.content_type != ContentType::Program || format!("{:016x}", n.program_id) == program)
+        .collect()
+}
+
 /// An update's NCA: the patch title id (ending 800), or patched sections.
 fn is_update_nca(n: &Nca) -> bool {
     n.program_id & 0xFFF == 0x800 || n.sections.iter().any(|s| matches!(s.encryption_type, 4 | 6))
@@ -413,6 +421,14 @@ fn load(common: &Common) -> Result<Loaded> {
                 program.1.program_id & !0xFFF
             );
         }
+        // An update may patch several programs (Bayonetta 3's 1.2.0: ...000
+        // and ...001), in any order in its file: only the base program's
+        // patch is used (the first found, another program's, made the RomFS
+        // fail its hashes).
+        let ncas = programs_of(ncas, &base_id);
+        let Some(program) = ncas.iter().find(|(_, n)| n.content_type == ContentType::Program) else {
+            bail!("{} has no update program for this game's program {base_id}", up.display());
+        };
         let version = read_version(&mut file, &ncas).unwrap_or(0);
         if loaded.update.is_some() && version <= loaded.meta.version {
             println!(
@@ -512,6 +528,8 @@ fn load_base(common: &Common, keys: &KeySet) -> Result<Loaded> {
         update_hint: None,
         dlc: Vec::new(),
     };
+    // The card's update for this program only (see `programs_of`).
+    let update_ncas = programs_of(update_ncas, &loaded.meta.title_id);
     if let Some((_, up)) = update_ncas.iter().find(|(_, n)| n.content_type == ContentType::Program) {
         // The update in the same file, read through a handle of its own.
         let mut ufile = File::open(&common.nsp)?;
@@ -577,6 +595,36 @@ fn hashes_match(check: swrc_formats::nca::BlockCheck, what: &str) -> Result<()> 
         Some(at) => {
             bail!("{what} do not match the dump's hashes (first difference at 0x{at:x}): the dump is damaged, or the update is for another version of the game")
         }
+    }
+}
+
+/// Why the updated RomFS failed its hashes at image offset `at`, which
+/// comes from the update's own data (`from_update`) or the base game's
+/// RomFS section at `phys`: a damaged update, a damaged base game, or a base
+/// game whose files are whole but not the ones this update patches.
+fn explain_patch_mismatch(loaded: &mut Loaded, base: &Nca, bi: usize, update: &(Entry, Nca), at: u64, from_update: bool, phys: u64) -> String {
+    let base_name = loaded.ncas.iter().find(|(_, n)| n.content_type == ContentType::Program).map(|(e, _)| e.name.clone()).unwrap_or_default();
+    let ids = format!("(base program {base_name}, update program {})", update.0.name);
+    if from_update {
+        return format!(
+            "the updated game's files do not match the dump's hashes (first difference at 0x{at:x}, in the update's own data): the update file is damaged; dump the update again {ids}"
+        );
+    }
+    let block = base.ivfc(bi).ok().and_then(|t| t.levels.last().map(|l| (t.clone(), l.offset, l.block)));
+    let own = block.and_then(|(tree, image_off, len)| {
+        let mut r = base.section_reader(&mut loaded.file, bi).ok()?;
+        phys.checked_sub(image_off).map(|o| tree.check_range(&mut r, o, len))
+    });
+    match own {
+        Some(Ok(None)) => format!(
+            "the updated game's files do not match the dump's hashes (first difference at 0x{at:x}, in data the update takes from the base game): the base game file is whole (its own hashes match) but is not the release this update was made for, or the update is for another version of the game {ids}"
+        ),
+        Some(Ok(Some(_))) => format!(
+            "the updated game's files do not match the dump's hashes (first difference at 0x{at:x}, in data the update takes from the base game): the base game file is damaged (its own hashes fail there); dump the base game again {ids}"
+        ),
+        _ => format!(
+            "the updated game's files do not match the dump's hashes (first difference at 0x{at:x}, in data the update takes from the base game at 0x{phys:x}): the base game file is damaged, or is not the one this update was made for {ids}"
+        ),
     }
 }
 
@@ -705,6 +753,15 @@ fn extract(loaded: Loaded, out: &Path, browse: bool) -> Result<Metadata> {
             check.update(&buf[..n]);
             done += n as u64;
             report("romfs-image", done, size);
+            // A wrong block: no use copying the rest (14 GB for Bayonetta 3).
+            if let Some(at) = check.first_bad() {
+                drop(dst);
+                let _ = fs::remove_file(&image);
+                let bktr = sub.into_inner();
+                let (from_update, phys) = bktr.source(off + at);
+                drop(bktr);
+                bail!("{}", explain_patch_mismatch(&mut loaded, &program.1, bi, &u, at, from_update, phys));
+            }
         }
         if done != size {
             bail!(

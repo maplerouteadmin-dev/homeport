@@ -106,6 +106,7 @@ mod instance;
 mod library;
 mod mods;
 mod look;
+mod mandatory;
 mod net;
 mod pake;
 mod online;
@@ -475,6 +476,16 @@ struct SwrcApp {
     /// The version the player said Later to: not offered again until
     /// Homeport starts again (or they ask).
     update_later: Option<String>,
+    /// An update the feed requires before anything is prepared or played
+    /// (mandatory.rs).
+    update_must: Option<updater::Release>,
+    /// "Play anyway this time", after an update that failed.
+    update_skip: bool,
+    /// The last look at the feed didn't reach it.
+    update_offline: bool,
+    /// Opened by `--launch` for the game in this folder, which waits for a
+    /// required update.
+    launch: Option<PathBuf>,
     /// The last game played or prepared stopped with an error.
     problem: Option<Problem>,
     /// A failed step, shown in plain words with copy/report actions.
@@ -717,6 +728,10 @@ impl Default for SwrcApp {
             shared_fonts: String::new(),
             update_feed: updater::built_in_feed().unwrap_or_default().to_owned(),
             update_state: UpdateState::Off,
+            update_must: None,
+            update_skip: false,
+            update_offline: false,
+            launch: None,
             update_asked: false,
             update_next: None,
             update_later: None,
@@ -2530,6 +2545,12 @@ impl SwrcApp {
         if self.running {
             return;
         }
+        if matches!(action, Action::Prepare | Action::Play)
+            && let Some(r) = self.update_needed()
+        {
+            let v = r.version.clone();
+            return self.say(format!("Homeport {v} is out with fixes. Update to keep playing."));
+        }
         let play = action == Action::Play;
         let mut commands = match self.commands(action) {
             Ok(c) => c,
@@ -2733,17 +2754,26 @@ impl SwrcApp {
                         gamestats::after_play(&play_folder, (*s).into(), s.code(), &played_with, began.elapsed().as_secs());
                     }
                     let folder = play_folder.clone();
+                    let (sent_tx, sent) = std::sync::mpsc::channel::<()>();
                     let share = thread::spawn(move || {
-                        warmshare::after_play(&folder);
+                        // The stats first: small, and Homeport may be about
+                        // to end (Steam's Exit game, below).
                         gamestats::send_waiting();
+                        let _ = sent_tx.send(());
+                        warmshare::after_play(&folder);
                     });
                     *SHARING.lock().unwrap_or_else(|e| e.into_inner()) = Some(share);
+                    #[cfg(not(unix))]
+                    drop(sent);
                     #[cfg(unix)]
                     if games::stop_signals::asked() {
                         // Steam's Exit game, or signing out, asked Homeport
                         // to close as well: it does now.
                         if !WINDOW_CLOSED.load(Ordering::SeqCst) {
                             after_session(&play_folder);
+                            // The report has a moment to go (else it waits
+                            // for the next start of Homeport's window).
+                            let _ = sent.recv_timeout(Duration::from_secs(3));
                             std::process::exit(0);
                         }
                     } else {
@@ -2762,6 +2792,16 @@ impl SwrcApp {
                     }
                     Ok(s) => {
                         let code = s.code();
+                        // Linux: a step ended by SIGKILL that Homeport didn't
+                        // stop was the out-of-memory killer (the kernel's,
+                        // systemd-oomd or earlyoom). 137 as a shell says it,
+                        // which errors.rs reads as out of memory; it was
+                        // "other" before.
+                        #[cfg(unix)]
+                        let code = code.or_else(|| {
+                            use std::os::unix::process::ExitStatusExt;
+                            (s.signal() == Some(libc::SIGKILL)).then_some(137)
+                        });
                         let _ = sender.send(JobEvent::Finished {
                             success: false,
                             end: s.into(),
@@ -3185,6 +3225,7 @@ impl SwrcApp {
             let asked = matches!(msg, UpdateMsg::Checked(_)) && self.update_asked;
             match &msg {
                 UpdateMsg::Checked(r) => {
+                    self.note_required(r);
                     if std::mem::take(&mut self.update_asked) {
                         self.say(match r {
                             Ok(Some(r)) => format!("Homeport {} is out. You have {}.", r.version, updater::VERSION),
@@ -3257,6 +3298,11 @@ impl SwrcApp {
             UpdateState::NotInstalled(why, r) => {
                 install = Some(r.clone());
                 (format!("Homeport couldn't update to {}: {why}\nYou can go on using {}.", r.version, updater::VERSION), brand::WARN)
+            }
+            // Offline: nothing stops play, a small note says so.
+            UpdateState::Failed(_) => {
+                ui.label(egui::RichText::new("Couldn't check for updates.").small().color(brand::MUTED));
+                return;
             }
             _ => return,
         };
@@ -5369,7 +5415,14 @@ impl SwrcApp {
             let on = !self.couch.on;
             self.full_screen(context, on);
         }
-        if self.couch.on {
+        if self.update_screen_due() {
+            self.update_screen(context);
+        } else if self.launch.is_some() && !matches!(self.update_state, UpdateState::Checking) {
+            // A game from Steam that waited for an update that isn't needed
+            // after all (the feed changed): it starts now.
+            *mandatory::PLAY_AFTER.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            context.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if self.couch.on {
             self.couch_frame(context);
         } else {
             self.window_frame(context);
@@ -6669,11 +6722,24 @@ fn main() -> eframe::Result {
     // Homeport's own (desktop shortcuts and Steam on Windows use this).
     if args.get(1).map(String::as_str) == Some("--launch") {
         let Some(folder) = args.get(2) else { std::process::exit(2) };
-        match games::launch(Path::new(folder)) {
+        // An update the feed requires first: Homeport's window opens with
+        // the Update required screen instead (mandatory.rs).
+        let mut settings = SwrcApp::default();
+        settings.load_settings();
+        if let Some(r) = mandatory::launch_gate(&settings.update_feed) {
+            *mandatory::LAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathBuf::from(folder));
+            if instance::claim() == instance::Start::Second {
+                message_box("Homeport", &format!("Homeport {} is out with fixes. Update it in the Homeport window to keep playing.", r.version));
+                std::process::exit(1);
+            }
+            *LAUNCH_MUST.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        } else {
+            match games::launch(Path::new(folder)) {
             Ok(code) => std::process::exit(code),
             Err(e) => {
                 message_box("Homeport", &e);
                 std::process::exit(1);
+            }
             }
         }
     }
@@ -6904,7 +6970,9 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     // One window: a second one brings the first to the front and closes.
-    if instance::claim() == instance::Start::Second {
+    // (A --launch waiting for an update has claimed it already.)
+    let launching = mandatory::LAUNCH.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    if !launching && instance::claim() == instance::Start::Second {
         return Ok(());
     }
     // `swrc-gui --full-screen`: opens for a controller (couch.rs).
@@ -6972,6 +7040,10 @@ fn main() -> eframe::Result {
                 let games: Vec<PathBuf> = app.games.iter().map(PathBuf::from).collect();
                 updater::clean_up(&dir, &games);
             }
+            // A required update known from the last feed read (offline), or
+            // from --launch's look just now.
+            app.launch = mandatory::LAUNCH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            app.update_must = LAUNCH_MUST.lock().unwrap_or_else(|e| e.into_inner()).take().or_else(updater::remembered_required);
             app.check_for_updates();
             // Shader sharing is on by default since 0.4.0: said once, in
             // passing (no box to answer), with where to turn it off.
@@ -7005,8 +7077,24 @@ fn main() -> eframe::Result {
         instance::release();
         without_a_window(move || left.see_through());
     }
+    // "Play anyway this time" in a game started from Steam: it starts now.
+    if *mandatory::PLAY_AFTER.lock().unwrap_or_else(|e| e.into_inner())
+        && let Some(folder) = mandatory::LAUNCH.lock().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        instance::release();
+        match games::launch(&folder) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                message_box("Homeport", &e);
+                std::process::exit(1);
+            }
+        }
+    }
     result
 }
+
+/// The required update `--launch` found, for the window it opens.
+static LAUNCH_MUST: std::sync::Mutex<Option<updater::Release>> = std::sync::Mutex::new(None);
 
 /// Runs `work` (long) once the window has closed, and returns when it's done.
 /// On Windows the window toolkit leaves a hidden window behind on this

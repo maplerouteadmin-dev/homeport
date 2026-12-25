@@ -151,6 +151,14 @@ impl<B: Read + Seek, P: Read + Seek> BktrReader<B, P> {
         }
     }
 
+    /// Where the updated section's byte at `pos` comes from: the update's
+    /// own data (else the base game's), and its offset in that section.
+    pub fn source(&self, pos: u64) -> (bool, u64) {
+        let pos = pos.min(self.len.saturating_sub(1));
+        let (r, _) = self.relocation(pos);
+        (r.from_update, r.physical_offset + (pos - r.virtual_offset))
+    }
+
     /// The relocation covering `pos`, and how many bytes from `pos` it covers.
     fn relocation(&self, pos: u64) -> (Relocation, u64) {
         let i = self.relocations.partition_point(|r| r.virtual_offset <= pos).saturating_sub(1);
@@ -292,6 +300,10 @@ mod tests {
         let mut b = [0u8; 4];
         r.read_exact(&mut b).unwrap();
         assert_eq!(b, [0xAE, 0xAF, 0xB0, 0xB1]);
+        // Where each byte comes from.
+        assert_eq!(r.source(5), (false, 105));
+        assert_eq!(r.source(20), (true, 4));
+        assert_eq!(r.source(63), (false, 23));
     }
 
     #[test]

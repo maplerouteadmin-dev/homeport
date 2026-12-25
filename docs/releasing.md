@@ -47,6 +47,14 @@ them; use a public **releases** repository (GitHub Releases on it work:
 2. Make the feed: `python tools/release_feed.py 0.2.0 https://<host>/v0.2.0 windows=dist/homeport-windows linux=dist/homeport-linux --notes "What changed"`
    → `homeport-feed.json`, listing each file's address and SHA-256, marked
    per platform.
+   It also writes `"min_version"`, the oldest Homeport that may still
+   play: by default the release's own version, so **every update is
+   required** (since 0.4.5). An older Homeport shows "Update required"
+   (Update now, Quit) before it prepares or plays, also for games started
+   from Steam. Offline it isn't stopped (a required update read in the last
+   7 days still counts), and after a failed update it may play once anyway.
+   To make updates optional again, pass `--min-version` with an older
+   version (or `""` for none); a feed without the field changes nothing.
 3. Upload `homeport-feed.json` to the fixed address the builds were given.
    Installed copies see the new version at their next start.
 

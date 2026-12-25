@@ -568,6 +568,9 @@ mod tests {
         assert_eq!(classify("Build", Some(1), "linker stopped"), COMPILER_FAILED);
         assert_eq!(classify("Play", Some(1), ""), GAME_CRASH);
         assert_eq!(classify("Shaders", Some(7), "surprise"), UNKNOWN);
+        // Linux's out-of-memory killer (SIGKILL, passed on as 137): a recompile
+        // stopped this way said "other" in 0.4.4.
+        assert_eq!(kind(&classify("Recompile", Some(137), "Recompiling rtld, main, subsdk0, sdk...")), swrc_profiles::gamestats::PrepareError::Memory);
         // The fonts step: each of swrc fonts' errors its own kind, and an
         // earlier step's words don't count.
         use swrc_profiles::gamestats::PrepareError as P;
@@ -597,6 +600,9 @@ mod tests {
         for dump in [
             "error: the game's files do not match the dump's hashes (first difference at 0x4000): the dump is damaged, or the update is for another version of the game",
             "error: reading the update's ExeFS: hash level 2 does not match at 0x4000: the dump is damaged or the wrong keys were used",
+            "error: the updated game's files do not match the dump's hashes (first difference at 0x10000, in data the update takes from the base game): the base game file is damaged (its own hashes fail there); dump the base game again (base program a.nca, update program b.nca)",
+            "error: the updated game's files do not match the dump's hashes (first difference at 0x10000, in the update's own data): the update file is damaged; dump the update again (base program a.nca, update program b.nca)",
+            "error: D:\\a.nsp has no update program for this game's program 0100abcd12345000",
             "error: D:\\a.nsp is an update for 0100abcd12340000, not this game (0100abcd12345000)",
             "error: D:\\a.nsp is an update, not the base game: choose the base game, and this as its update",
             "error: D:\\a.nsp is DLC for another game (0100abcd12345000)",

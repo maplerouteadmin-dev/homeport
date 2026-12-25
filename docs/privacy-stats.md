@@ -15,7 +15,8 @@ Homeport better?**
 
 ## What is sent
 
-After a game you played for two minutes or more (or one that crashed):
+After every game you play, however short (a game that stops soon after it
+starts is what we most need to know about):
 
 - Homeport's version, and Windows, Linux or Steam Deck.
 - The kind of processor (its series, such as "AMD Ryzen 7 5000", not the
@@ -27,8 +28,8 @@ After a game you played for two minutes or more (or one that crashed):
   its version number, so we can see which games people would like next.
   Nothing else about it: never its name, file or folder. Of a collection,
   only the collection.
-- How long you played, to the nearest 5 minutes, and never more than 4
-  hours.
+- How long you played: "under 2 minutes", or to the nearest 5 minutes (at
+  least 5), and never more than 4 hours.
 - Whether any mod was on (yes or no, never which).
 - Docked or handheld, and the picture's scale.
 - The game's normal frame rate, yours (the middle, the slowest tenth and

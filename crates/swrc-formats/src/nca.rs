@@ -344,6 +344,9 @@ impl<R: Read + Seek> SubReader<R> {
         inner.seek(SeekFrom::Start(base))?;
         Ok(Self { inner, base, len, pos: 0 })
     }
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
 }
 impl<R: Read + Seek> Read for SubReader<R> {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
@@ -474,6 +477,25 @@ impl Ivfc {
         }
         Ok(BlockCheck::new(hashes, image.block as usize))
     }
+
+    /// Whether the image's blocks covering `len` bytes from image offset
+    /// `from` match this tree (`r` reads the section). The offset of the
+    /// first that doesn't, if one doesn't.
+    pub fn check_range<R: Read + Seek>(&self, r: &mut R, from: u64, len: u64) -> Result<Option<u64>> {
+        let image = self.levels.last().ok_or_else(|| invalid("IVFC", "no levels"))?.clone();
+        let all = self.checker(r)?;
+        let first = from / image.block;
+        let end = (from + len.max(1)).min(image.size).div_ceil(image.block).max(first + 1);
+        let hashes = all.hashes.get(first as usize * 32..end as usize * 32).unwrap_or(&[]).to_vec();
+        let mut check = BlockCheck::new(hashes, image.block as usize);
+        let start = first * image.block;
+        let want = ((end - first) * image.block).min(image.size - start.min(image.size));
+        let mut data = vec![0u8; want as usize];
+        r.seek(SeekFrom::Start(image.offset + start))?;
+        r.read_exact(&mut data)?;
+        check.update(&data);
+        Ok(check.finish().map(|at| start + at))
+    }
 }
 
 /// Checks a stream of data, block by block, against a table of SHA-256
@@ -521,6 +543,10 @@ impl BlockCheck {
         }
         self.pending.extend_from_slice(chunks.remainder());
     }
+    /// The offset of the first whole block so far that did not match.
+    pub fn first_bad(&self) -> Option<u64> {
+        self.bad
+    }
     /// The offset of the first block that did not match, if any.
     pub fn finish(mut self) -> Option<u64> {
         if !self.pending.is_empty() {
@@ -529,5 +555,50 @@ impl BlockCheck {
             self.one(&block);
         }
         self.bad
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::io::Cursor;
+
+    /// A two-level tree: 0x200 bytes of hashes, then an image of 6 blocks
+    /// of 0x200 (the last one short).
+    fn tree(image: &[u8]) -> (Ivfc, Vec<u8>) {
+        let hashes: Vec<u8> = image.chunks(0x200).flat_map(|b| {
+            let mut b = b.to_vec();
+            b.resize(0x200, 0);
+            Sha256::digest(&b).to_vec()
+        }).collect();
+        let mut level0 = hashes.clone();
+        level0.resize(0x200, 0);
+        let ivfc = Ivfc {
+            levels: vec![
+                IvfcLevel { offset: 0, size: hashes.len() as u64, block: 0x200 },
+                IvfcLevel { offset: 0x200, size: image.len() as u64, block: 0x200 },
+            ],
+            master_hash: Sha256::digest(&level0).into(),
+        };
+        let mut section = level0;
+        section.extend_from_slice(image);
+        (ivfc, section)
+    }
+
+    #[test]
+    fn checks_one_range_and_stops_at_the_first_bad_block() {
+        let image: Vec<u8> = (0..0xb00u32).map(|i| (i * 7) as u8).collect();
+        let (ivfc, mut section) = tree(&image);
+        assert_eq!(ivfc.check_range(&mut Cursor::new(&section), 0x450, 0x200).unwrap(), None);
+        assert_eq!(ivfc.check_range(&mut Cursor::new(&section), 0xa00, 0x200).unwrap(), None);
+        section[0x200 + 0x610] ^= 1;
+        assert_eq!(ivfc.check_range(&mut Cursor::new(&section), 0x0, 0x200).unwrap(), None);
+        assert_eq!(ivfc.check_range(&mut Cursor::new(&section), 0x500, 0x200).unwrap(), Some(0x600));
+        let mut check = ivfc.checker(&mut Cursor::new(&section)).unwrap();
+        check.update(&section[0x200..0x200 + 0x600]);
+        assert_eq!(check.first_bad(), None);
+        check.update(&section[0x200 + 0x600..0x200 + 0x800]);
+        assert_eq!(check.first_bad(), Some(0x600));
     }
 }

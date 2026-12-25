@@ -172,10 +172,12 @@ pub fn recompile_set_with_patches(inputs: &[(String, &[u8])], cfg: &Config, patc
     let mut insns = 0;
     let mut unimpl = 0;
     for f in prog.functions.values() {
-        for l in f.insns.values() {
+        for (&a, l) in &f.insns {
             insns += 1;
-            if let Some(c) = l.unimpl {
+            if l.unsupported {
                 unimpl += 1;
+                // Analysis keeps no class (see analyze::Insn): lifted again.
+                let c = lift::lift(l.word, a).unimpl.unwrap_or("unknown");
                 *by_class.entry(c.to_string()).or_default() += 1;
             }
         }

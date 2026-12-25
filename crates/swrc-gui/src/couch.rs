@@ -795,7 +795,7 @@ impl SwrcApp {
     }
 
     /// What was pressed since the last frame, from controllers and keys.
-    fn couch_presses(&mut self, ctx: &egui::Context, keys: bool) -> Vec<Nav> {
+    pub(crate) fn couch_presses(&mut self, ctx: &egui::Context, keys: bool) -> Vec<Nav> {
         let mut v = Vec::new();
         for (nav, kind) in self.couch.pads.as_ref().map(Pads::pressed).unwrap_or_default() {
             v.push(nav);
@@ -1275,6 +1275,8 @@ impl SwrcApp {
             &update
         } else if matches!(self.update_state, crate::UpdateState::NotInstalled(..)) {
             "The update didn't go in. The menu can try it again."
+        } else if matches!(self.update_state, crate::UpdateState::Failed(_)) {
+            "Couldn't check for updates."
         } else if let Some(problem) = &self.problem {
             if problem.played { "The last game stopped early. The menu can make a report." } else { "The last Prepare stopped. The menu can make a report." }
         } else if self.running {

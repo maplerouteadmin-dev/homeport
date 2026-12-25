@@ -1,6 +1,10 @@
 """Writes Homeport's update feed for a release.
 
-    python tools/release_feed.py VERSION BASE_URL DIST_DIR [DIST_DIR...] [--notes TEXT] [--out FILE]
+    python tools/release_feed.py VERSION BASE_URL DIST_DIR [DIST_DIR...] [--notes TEXT] [--min-version V] [--out FILE]
+
+--min-version (default: VERSION): a Homeport older than it must update
+before it prepares or plays. Every release sets it to its own version, so
+updates are required; give an older one to relax that, or "" for none.
 
 DIST_DIR may be PLATFORM=DIR (windows=dist/win linux=dist/homeport-linux):
 its files are then marked for that platform only and served from
@@ -23,6 +27,7 @@ def main():
     ap.add_argument("base_url")
     ap.add_argument("dist", nargs="+")
     ap.add_argument("--notes", default="")
+    ap.add_argument("--min-version", default=None)
     ap.add_argument("--out", default="homeport-feed.json")
     a = ap.parse_args()
     if not a.base_url.startswith("https://"):
@@ -48,8 +53,12 @@ def main():
     if not files:
         raise SystemExit("no files in " + " ".join(a.dist))
     with open(a.out, "w", encoding="utf-8") as f:
-        json.dump({"version": a.version, "notes": a.notes, "files": files}, f, indent=2)
-    print(f"wrote {a.out}: {len(files)} files, version {a.version}")
+        feed = {"version": a.version, "notes": a.notes, "files": files}
+        mv = a.version if a.min_version is None else a.min_version
+        if mv:
+            feed["min_version"] = mv
+        json.dump(feed, f, indent=2)
+    print(f"wrote {a.out}: {len(files)} files, version {a.version}, min_version {mv or 'none'}")
 
 
 if __name__ == "__main__":

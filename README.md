@@ -279,7 +279,9 @@ and the Homeport version.
   off](docs/privacy-stats.md).
 - **Updates and DLC** can be added below the game. Changing either list means
   preparing the game again. **Homeport updates itself** when a new version is
-  out (a banner; **Update now**).
+  out: updates are required, so press **Update now** before you play (your
+  games and saves stay as they are; offline you play as usual). See
+  [Do I have to update?](docs/faq.md#do-i-have-to-update).
 - **If an update breaks a game**, that game can stay on the version that
   worked: **More > Homeport version**. Homeport also offers it after a crash.
   Homeport and your other games keep updating.

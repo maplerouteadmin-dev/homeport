@@ -22,8 +22,9 @@
 //! the next Homeport makes its report from the two (`recover`), as stopped
 //! from outside.
 //!
-//! Not sent: sessions under two minutes that didn't crash, and anything
-//! while a test switch (`SWRC_...` in the environment) is set.
+//! Every session is sent, however short (a game that stops at once is
+//! what most needs fixing); one under two minutes as 0 minutes. Not sent:
+//! anything while a test switch (`SWRC_...` in the environment) is set.
 
 use crate::runtimes::End;
 use std::io::Write;
@@ -53,8 +54,19 @@ const TIMES: u64 = 2;
 const MAX_A_DAY: u64 = 6;
 const MAX_WAITING: usize = 20;
 const KEEP_DAYS: u64 = 7;
-/// A shorter session is only sent when it crashed.
+/// A shorter session is sent as 0 minutes ("under 2 min").
 const SHORTEST: u64 = 120;
+
+/// The minutes a session is sent with (rounded to 5 later, in the report):
+/// 0 for one under two minutes, else to the nearest minute and at least 3,
+/// so 5 or more (2 minutes rounded to 5 was 0, which said "under 2" of
+/// sessions that weren't). The server takes both as they are.
+fn played_minutes(secs: u64) -> u32 {
+    if secs < SHORTEST {
+        return 0;
+    }
+    ((secs.saturating_add(30) / 60).min(u32::MAX as u64) as u32).max(3)
+}
 
 fn path() -> Option<PathBuf> {
     // Tests answer the question: never in the player's own settings.
@@ -305,14 +317,12 @@ fn recover(dir: &Path, now: u64, alive: &dyn Fn(u32) -> bool) -> Vec<Report> {
         let Some((started, mut r)) = begun_as else { continue };
         let Some(s) = r.session.as_mut() else { continue };
         let secs = ended.unwrap_or(started).saturating_sub(started);
-        (s.minutes, s.run) = ((secs / 60) as u32, run);
+        (s.minutes, s.run) = (played_minutes(secs), run);
         (s.end, s.crash) = match crash {
             Some(c) => (fmt::End::Crashed, Some(c)),
             None => (fmt::End::Killed, None),
         };
-        if secs >= SHORTEST || s.end == fmt::End::Crashed {
-            found.push(r);
-        }
+        found.push(r);
     }
     found
 }
@@ -376,11 +386,9 @@ pub fn after_play(folder: &Path, end: End, code: Option<i32>, version: &str, sec
     // Absent when an older version (kept for this game) played it.
     let run: Run = serde_json::from_slice(&read(&file)).unwrap_or_default();
     let (end, crash) = ending(end, code, serde_json::from_slice(&read(&file.with_extension("crash"))).ok());
-    if secs >= SHORTEST || end == fmt::End::Crashed {
-        let mut r = report(Version::of(version), game_of(folder));
-        r.session = Some(Session { minutes: (secs / 60) as u32, mods: crate::mods::list(folder).iter().any(|m| m.on), run, end, crash });
-        wait(&r);
-    }
+    let mut r = report(Version::of(version), game_of(folder));
+    r.session = Some(Session { minutes: played_minutes(secs), mods: crate::mods::list(folder).iter().any(|m| m.on), run, end, crash });
+    wait(&r);
 }
 
 /// After a Prepare that ended by itself (not one the player stopped).
@@ -799,7 +807,7 @@ mod tests {
         // Its Homeport still runs; and one whose game still writes.
         session(4002, 30 * 60, 5 * 60);
         session(4003, 30 * 60, 10);
-        // A minute only: not sent, and forgotten.
+        // A minute only: sent too, as 0 minutes.
         session(4004, 3 * 60, 2 * 60);
         // One that crashed.
         session(4005, 10 * 60, 9 * 60);
@@ -807,14 +815,16 @@ mod tests {
         std::fs::write(d.join("playing-4005.crash"), serde_json::to_vec(&crash).unwrap()).unwrap();
         touch(&d.join("playing-4005.crash"), 9 * 60);
         let got = recover(&d, now, &|pid| pid == 4002);
-        assert_eq!(got.len(), 2, "{got:?}");
-        let killed = got.iter().find_map(|r| r.session.filter(|s| s.end == fmt::End::Killed)).unwrap();
+        assert_eq!(got.len(), 3, "{got:?}");
+        let killed = got.iter().find_map(|r| r.session.filter(|s| s.end == fmt::End::Killed && s.minutes > 0)).unwrap();
         assert_eq!((killed.minutes, killed.run, killed.crash), (25, figures, None));
+        let short = got.iter().find_map(|r| r.session.filter(|s| s.end == fmt::End::Killed && s.minutes == 0));
+        assert_eq!(short.map(|s| s.crash), Some(None), "the minute, stopped from outside");
         let crashed = got.iter().find_map(|r| r.session.filter(|s| s.end == fmt::End::Crashed)).unwrap();
-        assert_eq!((crashed.minutes, crashed.crash), (1, Some(crash)));
+        assert_eq!((crashed.minutes, crashed.crash), (0, Some(crash)));
         assert!(got.iter().all(|g| (g.game, g.cpu, g.homeport) == (r.game, r.cpu, r.homeport)));
         assert!(got.iter().all(|g| Report::parse(g.to_json().as_bytes()).is_ok()));
-        // What was reported, and the short one, are gone; the others wait.
+        // What was reported is gone; the others wait.
         let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, ["playing-4002.json", "playing-4002.start", "playing-4003.json", "playing-4003.start"]);
@@ -823,6 +833,34 @@ mod tests {
         assert!(recover(&d, now + (KEEP_DAYS + 1) * 86400, &|_| true).is_empty());
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Under two minutes is 0 ("under 2 min"); from two on never 0, to the
+    /// nearest minute, then 5 (what the server takes).
+    #[test]
+    fn minutes_played_are_never_zero_once_sent() {
+        let sent = |secs: u64| {
+            let mut r = Report::example(Version(0, 4, 5), System::Windows, Cpu::Other, 16);
+            r.session.as_mut().unwrap().minutes = played_minutes(secs);
+            let r = Report::parse(r.to_json().as_bytes()).unwrap();
+            r.session.unwrap().minutes
+        };
+        assert_eq!([120, 150, 179, 299, 7 * 60 + 40, 25 * 60, 5 * 3600].map(sent), [5, 5, 5, 5, 10, 25, 240]);
+        assert_eq!([0, 5, 60, 119].map(sent), [0; 4]);
+        // Short ones as they go: stopped before a first picture, crashed,
+        // closed. (PLAYSTATS_DUMP=<folder>: written there, to try them on
+        // a server.)
+        let mut all = Vec::new();
+        for (end, crash, picture) in [(fmt::End::Killed, None, None), (fmt::End::Crashed, Some(Crash::new(CrashKind::BadMemory, Place::Game, Some(0x8000000))), Some(3)), (fmt::End::Closed, None, Some(9))] {
+            let mut r = report(Version(0, 4, 5).into(), Game::of(0x01008db008c2c000, 458752));
+            r.session = Some(Session { minutes: played_minutes(40), mods: false, run: Run { first_picture_s: picture, ..Run::default() }, end, crash });
+            let json = r.to_json();
+            assert_eq!(Report::parse(json.as_bytes()).map(|p| p.session.unwrap().minutes), Ok(0), "{json}");
+            all.push(json);
+        }
+        if let Some(d) = std::env::var_os("PLAYSTATS_DUMP") {
+            std::fs::write(Path::new(&d).join("short.jsonl"), all.join("\n") + "\n").unwrap();
+        }
     }
 
     #[test]

@@ -43,6 +43,19 @@ list in [compatibility.md](compatibility.md) says so.
 Games you already prepared keep playing, even if a later Homeport moves
 to another version.
 
+## Do I have to update?
+
+Yes, since 0.4.5. When a new Homeport is out, Homeport shows **Update
+required** before it prepares or plays a game, also when you start a game
+from Steam or a shortcut. Press **Update now** (A on a controller); it takes
+a minute, and your games and saves stay as they are. A game you are playing
+is never stopped: the screen waits until it has closed.
+
+Homeport never keeps you from playing because it can't go online: without
+a connection you play as usual (it says "Couldn't check for updates"). If
+the update itself fails, the screen says why, links the download page, and
+lets you **Play anyway this time**.
+
 ## Why isn't my game supported?
 
 Every game needs its own work before it plays well: some just need

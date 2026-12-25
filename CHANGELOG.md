@@ -4,6 +4,35 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.5 (25 December 2026)
+
+Hotfixes for crashes while preparing games, and updates are now required.
+
+- **Updates are now required.** When a new Homeport is out, an older one
+  shows "Update required" (Update now, Quit) before it prepares or plays,
+  also for games started from Steam or a shortcut; a game being played is
+  never stopped. Offline, Homeport plays as before, and if an update fails
+  it says why and lets you play anyway that time. Your games and saves
+  stay as they are.
+- **Smash's recompile step needs much less memory.** On a computer with
+  16 GB it could run out of memory and stop after a few minutes (on Linux
+  the system closed it). Press Prepare game again after updating.
+- **When Linux closes a step because memory ran out,** Homeport now says
+  that it ran out of memory instead of "Homeport could not finish this
+  step".
+- **A game file that doesn't match its update** (a player's Bayonetta 3
+  with 1.2.0): Prepare now stops at once and says which file is damaged,
+  the game or the update, so you know which to dump again. An update file
+  that holds more than one program always patches the game's own one.
+- **Game stats (for those who said yes):** short sessions are counted too
+  (until now only two minutes or more, or a crash), shown as "under 2
+  minutes": a game that stops soon after it starts is what we most need to
+  hear about. A session of two minutes or a little more no longer counts as
+  0 minutes, and the report after a game
+  goes out first, before the shared shader list, so that it is sent even
+  when Homeport closes straight after the game (a Steam shortcut, or
+  Steam's Exit game).
+
 ## 0.4.4 (25 December 2026)
 
 **For this update: have about 500 MB free, and don't switch the computer

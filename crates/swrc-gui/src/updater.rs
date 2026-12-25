@@ -43,6 +43,22 @@ pub struct Release {
     pub version: String,
     pub notes: String,
     pub files: Vec<ReleaseFile>,
+    /// The oldest Homeport that may still play (`min_version` in the feed):
+    /// one older must update first. None: updates stay optional.
+    pub min_version: Option<String>,
+}
+
+impl Release {
+    /// Whether a Homeport of version `have` must update to this release
+    /// before it prepares or plays.
+    pub fn required_for(&self, have: &str) -> bool {
+        newer(&self.version, have) && self.min_version.as_deref().is_some_and(|m| newer(m, have))
+    }
+
+    /// Whether this Homeport must update to it.
+    pub fn required(&self) -> bool {
+        self.required_for(VERSION)
+    }
 }
 
 /// A plain file name (no folders), so a feed can't write elsewhere.
@@ -102,6 +118,7 @@ fn parse_feed_for(json: &str, platform: &str) -> Result<Release, String> {
         version,
         notes: text(&v, "notes").unwrap_or_default(),
         files,
+        min_version: text(&v, "min_version").filter(|m| !m.trim().is_empty()),
     })
 }
 
@@ -195,18 +212,74 @@ fn patient<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
 
 /// Fetches the feed; Some(release) when it offers a newer version.
 pub fn check(feed: &str) -> Result<Option<Release>, String> {
+    check_within(feed, 600)
+}
+
+/// `check`, giving up after `secs` (a game started from Steam waits for it).
+/// A feed that was read is remembered (`remember`), for when Homeport is
+/// offline.
+pub fn check_within(feed: &str, secs: u32) -> Result<Option<Release>, String> {
     if !feed.starts_with("https://") {
         return Err("the update feed must be an https:// address".to_owned());
     }
     let mut c = curl();
-    c.args(["--max-time", "600"]).arg(feed);
+    c.args(["--max-time", &secs.to_string()]).arg(feed);
     let out = run(c)
         .map_err(|e| format!("could not run curl to check for updates: {e}"))?;
     if !out.status.success() {
         return Err(format!("could not reach the update feed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
-    let release = parse_feed(&String::from_utf8_lossy(&out.stdout))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let release = parse_feed(&text)?;
+    if let Some(path) = cache_path() {
+        remember(&path, &text, now_secs());
+    }
     Ok(newer(&release.version, VERSION).then_some(release))
+}
+
+/// How long a required update read from the feed stays required while the
+/// feed can't be reached: after that, nobody offline is kept from playing.
+pub const OFFLINE_DAYS: u64 = 7;
+
+/// Where the last feed read is kept.
+fn cache_path() -> Option<PathBuf> {
+    Some(swrc_profiles::config_dir()?.join("homeport-feed-cache.json"))
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Keeps the feed just read, with when it was read.
+fn remember(path: &Path, feed: &str, now: u64) {
+    let v = serde_json::json!({ "read_at": now, "feed": feed });
+    let _ = swrc_profiles::write_atomic(path, v.to_string().as_bytes());
+}
+
+/// The update the last feed read (in `path`) requires of version `have`,
+/// if it was read in the last OFFLINE_DAYS days.
+fn remembered_for(path: &Path, now: u64, have: &str) -> Option<Release> {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let read_at = v.get("read_at")?.as_u64()?;
+    // (A clock set back: as if read now.)
+    if now.saturating_sub(read_at) > OFFLINE_DAYS * 24 * 3600 {
+        return None;
+    }
+    let release = parse_feed(v.get("feed")?.as_str()?).ok()?;
+    release.required_for(have).then_some(release)
+}
+
+/// The update this Homeport must make, as the last feed read said (offline).
+pub fn remembered_required() -> Option<Release> {
+    remembered_for(&cache_path()?, now_secs(), VERSION)
+}
+
+/// Where a person can download Homeport by hand: the feed's `page`, or the
+/// releases page of the GitHub release the feed comes from.
+pub fn download_page(feed: &str) -> Option<String> {
+    let feed = feed.trim();
+    let base = feed.split_once("/releases/").map(|(b, _)| b)?;
+    base.starts_with("https://").then(|| format!("{base}/releases/latest"))
 }
 
 pub fn sha256_of(path: &Path) -> Result<String, String> {
@@ -625,6 +698,60 @@ mod tests {
     }
 
     #[test]
+    fn reads_min_version() {
+        let sha = "a".repeat(64);
+        let feed = |extra: &str| format!(r#"{{"version":"0.4.6"{extra},"files":[{{"name":"swrc","url":"https://x.org/swrc","sha256":"{sha}"}}]}}"#);
+        // Without it: as before, never required.
+        let r = parse_feed(&feed("")).unwrap();
+        assert_eq!(r.min_version, None);
+        assert!(!r.required_for("0.4.5") && !r.required_for("0.1.0"));
+        let r = parse_feed(&feed(r#","min_version":"0.4.6""#)).unwrap();
+        assert_eq!(r.min_version.as_deref(), Some("0.4.6"));
+        assert!(r.required_for("0.4.5") && r.required_for("0.3.9"));
+        assert!(!r.required_for("0.4.6") && !r.required_for("0.4.7"));
+        // Relaxed later: only versions under it must update.
+        let r = parse_feed(&feed(r#","min_version":"0.4.0""#)).unwrap();
+        assert!(!r.required_for("0.4.5") && r.required_for("0.3.9"));
+        // A min_version above the version offered can't be met by updating.
+        let r = parse_feed(&feed(r#","min_version":"0.9.0""#)).unwrap();
+        assert!(!r.required_for("0.4.6") && r.required_for("0.4.5"));
+        assert_eq!(parse_feed(&feed(r#","min_version":"""#)).unwrap().min_version, None);
+    }
+
+    /// Offline: a required update read from the feed stays required for 7
+    /// days, then they may play; a feed never read requires nothing.
+    #[test]
+    fn a_required_update_is_remembered_for_a_week() {
+        let dir = std::env::temp_dir().join(format!("hp_update_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.json");
+        let sha = "a".repeat(64);
+        let feed = format!(r#"{{"version":"0.4.6","min_version":"0.4.6","files":[{{"name":"swrc","url":"https://x.org/swrc","sha256":"{sha}"}}]}}"#);
+        let day = 24 * 3600;
+        assert!(remembered_for(&path, 1000, "0.4.5").is_none(), "never read");
+        remember(&path, &feed, 1000);
+        assert_eq!(remembered_for(&path, 1000 + 6 * day, "0.4.5").map(|r| r.version), Some("0.4.6".into()));
+        assert!(remembered_for(&path, 1000 + 8 * day, "0.4.5").is_none(), "after a week offline");
+        assert!(remembered_for(&path, 1000 + day, "0.4.6").is_none(), "updated meanwhile");
+        // A clock set back counts as now.
+        assert!(remembered_for(&path, 10, "0.4.5").is_some());
+        std::fs::write(&path, "{ damaged").unwrap();
+        assert!(remembered_for(&path, 1000, "0.4.5").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_the_download_page() {
+        assert_eq!(
+            download_page("https://github.com/o/r/releases/latest/download/homeport-feed.json").as_deref(),
+            Some("https://github.com/o/r/releases/latest")
+        );
+        assert_eq!(download_page("https://github.com/o/r/releases/download/v0.4.5/homeport-feed.json").as_deref(), Some("https://github.com/o/r/releases/latest"));
+        assert_eq!(download_page("https://example.org/feed.json"), None);
+    }
+
+    #[test]
     fn compares_versions() {
         assert!(newer("0.2.0", "0.1.9"));
         assert!(newer("0.10.0", "0.9.9"));
@@ -676,7 +803,7 @@ mod tests {
         // b.txt never arrived in staging.
         std::fs::write(dir.join(".update").join("a.txt"), b"new a").unwrap();
         let file = |name: &str| ReleaseFile { name: name.into(), url: String::new(), sha256: String::new() };
-        let release = Release { version: "9".into(), notes: String::new(), files: vec![file("a.txt"), file("b.txt")] };
+        let release = Release { version: "9".into(), notes: String::new(), min_version: None, files: vec![file("a.txt"), file("b.txt")] };
         let e = put_in_place(&release, &dir.join(".update"), &dir).unwrap_err();
         assert!(e.contains("nothing was changed"), "{e}");
         assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"old a");
@@ -700,7 +827,7 @@ mod tests {
         std::fs::write(dir.join(".update").join("a.txt"), b"new").unwrap();
         assert_eq!(sha256_of(&dir.join("a.txt")).unwrap().len(), 64);
         let file = |name: &str| ReleaseFile { name: name.into(), url: String::new(), sha256: String::new() };
-        let mut release = Release { version: "9".into(), notes: String::new(), files: vec![file("a.txt")] };
+        let mut release = Release { version: "9".into(), notes: String::new(), min_version: None, files: vec![file("a.txt")] };
         let real = std::env::var("HOMEPORT_TEST_SWRC").ok();
         if let Some((old, new)) = real.as_deref().and_then(|r| r.split_once(';')) {
             std::fs::copy(old, dir.join(SWRC)).unwrap();
@@ -748,7 +875,7 @@ mod tests {
             drop(held);
         });
         let file = ReleaseFile { name: "a.exe".into(), url: String::new(), sha256: new_sha.clone() };
-        put_in_place(&Release { version: "9".into(), notes: String::new(), files: vec![file] }, &dir.join(STAGING), &dir).unwrap();
+        put_in_place(&Release { version: "9".into(), notes: String::new(), min_version: None, files: vec![file] }, &dir.join(STAGING), &dir).unwrap();
         scanner.join().unwrap();
         assert_eq!((sha256_of(&a).unwrap(), sha256_of(&dir.join("a.exe.old")).unwrap()), (new_sha.clone(), old_sha.clone()));
         // The new one runs when it finds out that the swap had stopped.
@@ -775,7 +902,7 @@ mod tests {
         // Nobody answers there.
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let file = ReleaseFile { name: "a.txt".into(), url: format!("https://127.0.0.1:{port}/a.txt"), sha256: String::new() };
-        let e = install(&Release { version: "9".into(), notes: String::new(), files: vec![file] }, &dir, |_, _| {}).unwrap_err();
+        let e = install(&Release { version: "9".into(), notes: String::new(), min_version: None, files: vec![file] }, &dir, |_, _| {}).unwrap_err();
         assert!(e.contains("connection was lost") && e.contains("nothing was changed"), "{e}");
         assert!(!dir.join(STAGING).exists() && std::fs::read(dir.join("a.txt")).unwrap() == b"old");
         assert!(download_trouble(Some(23), "").contains("drive is full"));
@@ -845,7 +972,7 @@ mod tests {
         std::fs::write(dir.join("a.txt"), b"old").unwrap();
         std::fs::write(dir.join(STAGING).join("a.txt"), b"new").unwrap();
         let file = ReleaseFile { name: "a.txt".into(), url: String::new(), sha256: String::new() };
-        put_in_place(&Release { version: "9".into(), notes: String::new(), files: vec![file] }, &dir.join(STAGING), &dir).unwrap();
+        put_in_place(&Release { version: "9".into(), notes: String::new(), min_version: None, files: vec![file] }, &dir.join(STAGING), &dir).unwrap();
         assert!(dir.join("a.txt.old").exists() && !dir.join(JOURNAL).exists());
         clean_up(&dir, &[]);
         for f in theirs {

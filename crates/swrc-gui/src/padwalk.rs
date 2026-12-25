@@ -276,7 +276,7 @@ fn walk_every_screen_with_a_pad() {
     d.shot(&mut app, "27_playing");
     (app.running, app.action) = (false, None);
     home(&mut app);
-    app.update_state = UpdateState::Available(updater::Release { version: "9.9.9".into(), notes: "Better things.".into(), files: Vec::new() });
+    app.update_state = UpdateState::Available(updater::Release { version: "9.9.9".into(), notes: "Better things.".into(), files: Vec::new(), min_version: None });
     d.shot(&mut app, "29_home_with_update");
     // The card it opens with: B leaves it to the menu.
     d.press(&mut app, Nav::Back);
@@ -287,7 +287,7 @@ fn walk_every_screen_with_a_pad() {
     d.shot(&mut app, "31_set_up_with_update_banner");
     problems.extend(d.audit(&mut app, "set up with update banner"));
     // The update didn't go in: a card with Try again, and the menu has it too.
-    app.update_state = UpdateState::NotInstalled("nothing was changed".into(), updater::Release { version: "9.9.9".into(), notes: String::new(), files: Vec::new() });
+    app.update_state = UpdateState::NotInstalled("nothing was changed".into(), updater::Release { version: "9.9.9".into(), notes: String::new(), files: Vec::new(), min_version: None });
     d.shot(&mut app, "32_set_up_with_failed_update");
     problems.extend(d.audit(&mut app, "set up with failed update"));
     home(&mut app);
@@ -1080,7 +1080,7 @@ fn pad_start_with_for_a_collection() {
 }
 
 fn release(v: &str) -> updater::Release {
-    updater::Release { version: v.into(), notes: "Better things.".into(), files: Vec::new() }
+    updater::Release { version: v.into(), notes: "Better things.".into(), files: Vec::new(), min_version: None }
 }
 
 /// What a check of the feed found, as if from its thread.
@@ -1177,6 +1177,106 @@ fn updates_are_offered_where_the_player_is() {
     app.update_next = Some(Instant::now() - Duration::from_secs(1));
     app.check_again_when_due(&ctx);
     assert!(matches!(app.update_state, UpdateState::Off), "it looked (no feed set here)");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn required(v: &str) -> updater::Release {
+    updater::Release { min_version: Some(v.into()), ..release(v) }
+}
+
+/// A required update (the feed's min_version): the Update required screen
+/// covers the controller home screen and the window, A updates, B quits;
+/// nothing is prepared or played meanwhile, a game that plays is never
+/// interrupted, and after a failed update X plays anyway this time. A feed
+/// without min_version keeps the old card with Later. (With
+/// HOMEPORT_PICTURES=folder: pictures of each.)
+#[test]
+fn a_required_update_comes_first() {
+    let (root, games) = library("required");
+    let mut d = if std::env::var_os("HOMEPORT_PICTURES").is_some() { Pad::drawn() } else { Pad::new() };
+    let mut app = couch_app(&mut d, &games);
+    let ctx = d.stage.ctx.clone();
+    // Optional (no min_version): the card, as before.
+    found(&mut app, Some("9.9.9"));
+    d.frames(&mut app, 5);
+    assert!(!app.update_screen_due() && app.couch.menus.last().is_some_and(|m| m.title == "Homeport 9.9.9 is ready"));
+    home(&mut app);
+    // Required: the screen, and no card with Later under it.
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(UpdateMsg::Checked(Ok(Some(required("9.9.9"))))).unwrap();
+    app.update_rx = Some(rx);
+    app.poll_updates();
+    app.couch.update_offered = None;
+    d.frames(&mut app, 5);
+    assert!(app.update_screen_due());
+    assert!(app.couch.menus.is_empty(), "a card under the screen");
+    assert!(d.stage.find("Update required", None).is_some(), "no title");
+    assert!(d.stage.find("A  Update now", None).is_some() && d.stage.find("B  Quit", None).is_some(), "no A/B buttons");
+    assert!(d.stage.find("Later", None).is_none());
+    d.shot(&mut app, "required_1_controller");
+    assert_eq!(app.update_choices(), [mandatory::Choice::Update, mandatory::Choice::Quit]);
+    // Nothing starts meanwhile.
+    app.play_target = games[0].clone();
+    app.start(Action::Play);
+    assert!(!app.running);
+    // A game already playing goes on; the screen comes after it.
+    (app.running, app.action) = (true, Some(Action::Play));
+    assert!(!app.update_screen_due());
+    (app.running, app.action) = (false, None);
+    // Being installed, then failed: X plays anyway this time.
+    app.update_state = UpdateState::Installing(1, 4);
+    d.frames(&mut app, 3);
+    assert!(d.stage.find("Updating Homeport", None).is_some());
+    app.update_state = UpdateState::NotInstalled("it may not change its own folder".into(), required("9.9.9"));
+    d.frames(&mut app, 3);
+    assert!(d.stage.find("A  Try again", None).is_some() && d.stage.find("X  Play anyway this time", None).is_some() && d.stage.find("Y  Download page", None).is_some());
+    d.shot(&mut app, "required_2_controller_failed");
+    d.press(&mut app, Nav::Saves);
+    assert!(app.update_skip && !app.update_screen_due(), "X didn't play anyway");
+    d.frames(&mut app, 3);
+    assert!(d.stage.find("Update required", None).is_none());
+    // Play anyway only after a failure.
+    app.update_skip = false;
+    app.update_state = UpdateState::Available(required("9.9.9"));
+    d.frames(&mut app, 3);
+    d.press(&mut app, Nav::Saves);
+    assert!(!app.update_skip);
+    // Installed: Restart Homeport now.
+    app.update_state = UpdateState::Installed("9.9.9".into());
+    d.frames(&mut app, 3);
+    assert!(d.stage.find("A  Restart Homeport now", None).is_some());
+    // The window: the same screen, with buttons.
+    app.update_state = UpdateState::Available(required("9.9.9"));
+    app.full_screen(&ctx, false);
+    d.frames(&mut app, 5);
+    assert!(d.stage.find("Update required", None).is_some() && d.stage.find("Update now", None).is_some());
+    d.shot(&mut app, "required_3_window");
+    // A later look says it's no longer required (min_version relaxed).
+    found(&mut app, Some("9.9.9"));
+    assert!(!app.update_screen_due());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `--launch` for a game whose required update isn't needed any more once
+/// the window has looked (or was let go): the window closes and the game
+/// starts; while it is needed, the screen stays.
+#[test]
+fn a_launch_waits_only_for_a_needed_update() {
+    let (root, games) = library("required_launch");
+    let mut d = Pad::new();
+    let mut app = couch_app(&mut d, &games);
+    app.launch = Some(games[0].clone());
+    app.update_must = Some(required("9.9.9"));
+    app.update_state = UpdateState::Off;
+    d.frames(&mut app, 3);
+    assert!(app.update_screen_due() && !*mandatory::PLAY_AFTER.lock().unwrap());
+    app.update_state = UpdateState::NotInstalled("the drive is full".into(), required("9.9.9"));
+    d.frames(&mut app, 3);
+    d.press(&mut app, Nav::Saves);
+    assert!(*mandatory::PLAY_AFTER.lock().unwrap(), "Play anyway didn't start the game");
+    *mandatory::PLAY_AFTER.lock().unwrap() = false;
+    // No feed at all: nothing to wait for.
+    assert!(mandatory::launch_gate("").is_none());
     let _ = std::fs::remove_dir_all(&root);
 }
 

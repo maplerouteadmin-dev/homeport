@@ -226,7 +226,8 @@ fn emit_function(out: &mut String, prog: &Program, f: &Function) {
             let _ = writeln!(body, "L_{a:x}:;");
         }
         // Analysis keeps no C (see analyze.rs): lifted again here.
-        let code = if l.code.is_empty() { crate::lift::lift(l.word, a).code } else { l.code.clone() };
+        let lifted = crate::lift::lift(l.word, a);
+        let code = lifted.code;
         let (pre, post) = sync_markers(&code);
         let mut s = String::new();
         // A hook site (hooks.rs): the runtime first; nonzero returns here.
@@ -241,7 +242,7 @@ fn emit_function(out: &mut String, prog: &Program, f: &Function) {
             s.push_str(RELOAD);
         }
         let local = |t: u64| f.labels.contains(&t) && f.insns.contains_key(&t);
-        let falls = match &l.flow {
+        let falls = match &lifted.flow {
             Flow::Next => true,
             Flow::Branch(t) => {
                 if local(*t) {

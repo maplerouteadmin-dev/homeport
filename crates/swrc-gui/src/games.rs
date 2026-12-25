@@ -1339,8 +1339,10 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     let (sent_tx, sent) = std::sync::mpsc::channel::<()>();
     let share = folder.clone();
     std::thread::spawn(move || {
-        crate::warmshare::after_play(&share);
+        // The stats first: a few hundred bytes, and this process ends 3
+        // seconds after the game (the pipelines can take longer).
         crate::gamestats::send_waiting();
+        crate::warmshare::after_play(&share);
         let _ = sent_tx.send(());
     });
     // After a crash, perhaps a question. Where there is no box to ask it

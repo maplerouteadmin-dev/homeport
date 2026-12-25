@@ -3,14 +3,14 @@
 use crate::config::Config;
 use crate::image::Image;
 use crate::jumptable;
-use crate::lift::{Flow, Lifted, lift};
+use crate::lift::{Flow, lift};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug)]
 pub struct Function {
     pub start: u64,
     pub name: Option<String>,
-    pub insns: BTreeMap<u64, Lifted>,
+    pub insns: Insns,
     /// Addresses that are targets of in-function branches.
     pub labels: BTreeSet<u64>,
     /// In-function branch targets for `br` instructions, keyed by the `br` address.
@@ -25,6 +25,95 @@ pub struct Function {
     pub resume: BTreeSet<u64>,
     /// One of V8's embedded builtins (or a part of one): config `v8`.
     pub v8: bool,
+}
+
+/// What analysis keeps of an instruction: its word, where it goes and
+/// whether it is supported. The C, the operands in `Flow` and the class of
+/// an unsupported one are made again when needed (emit.rs, lib.rs). Smash
+/// with its NROs has 114 million instructions: kept as `Lifted` in a tree
+/// per function they took more than 12 GB, and Prepare was stopped on 16 GB
+/// computers.
+#[derive(Clone, Copy, Debug)]
+pub struct Insn {
+    pub word: u32,
+    pub unsupported: bool,
+    pub flow: Goes,
+}
+
+/// A function's instructions in address order: a sorted vector, 32 bytes an
+/// instruction (most functions are a few dozen instructions, and a tree of
+/// that size is mostly empty nodes). Built once, at the end of `walk`.
+#[derive(Clone, Debug, Default)]
+pub struct Insns(Vec<(u64, Insn)>);
+
+fn pair(e: &(u64, Insn)) -> (&u64, &Insn) {
+    (&e.0, &e.1)
+}
+
+impl Insns {
+    pub fn get(&self, a: &u64) -> Option<&Insn> {
+        self.0.binary_search_by_key(a, |e| e.0).ok().map(|i| &self.0[i].1)
+    }
+    pub fn contains_key(&self, a: &u64) -> bool {
+        self.get(a).is_some()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&u64, &Insn)> {
+        self.0.iter().map(pair)
+    }
+    pub fn keys(&self) -> impl Iterator<Item = &u64> {
+        self.0.iter().map(|e| &e.0)
+    }
+    pub fn values(&self) -> impl Iterator<Item = &Insn> {
+        self.0.iter().map(|e| &e.1)
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<BTreeMap<u64, Insn>> for Insns {
+    fn from(m: BTreeMap<u64, Insn>) -> Insns {
+        Insns(m.into_iter().collect())
+    }
+}
+
+impl<'a> IntoIterator for &'a Insns {
+    type Item = (&'a u64, &'a Insn);
+    type IntoIter = std::iter::Map<std::slice::Iter<'a, (u64, Insn)>, fn(&(u64, Insn)) -> (&u64, &Insn)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter().map(pair as fn(&(u64, Insn)) -> (&u64, &Insn))
+    }
+}
+
+/// `Flow` without its C operands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Goes {
+    Next,
+    Branch(u64),
+    CondBranch(u64),
+    Call(u64),
+    IndirectCall,
+    IndirectJump,
+    Return,
+    Stop,
+}
+
+impl From<&Flow> for Goes {
+    fn from(f: &Flow) -> Goes {
+        match f {
+            Flow::Next => Goes::Next,
+            Flow::Branch(t) => Goes::Branch(*t),
+            Flow::CondBranch { target, .. } => Goes::CondBranch(*target),
+            Flow::Call(t) => Goes::Call(*t),
+            Flow::IndirectCall(_) => Goes::IndirectCall,
+            Flow::IndirectJump(_) => Goes::IndirectJump,
+            Flow::Return => Goes::Return,
+            Flow::Stop => Goes::Stop,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -277,7 +366,7 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
             for t in new_funcs {
                 // A block of a V8 builtin before the handler that jumps back
                 // to it: a function too (`walk` made it a tail call).
-                let block = || func.insns.values().any(|l| matches!(&l.flow, Flow::Branch(b) | Flow::CondBranch { target: b, .. } if *b == t));
+                let block = || func.insns.values().any(|l| matches!(l.flow, Goes::Branch(b) | Goes::CondBranch(b) if b == t));
                 if img.in_text(t) && (!inline(t) || block()) && queued.insert(t) {
                     queue.push(t);
                 }
@@ -314,7 +403,7 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
             .filter(|f| {
                 f.insns
                     .iter()
-                    .any(|(a, l)| matches!(l.flow, Flow::IndirectJump(_)) && !f.jump_tables.contains_key(a) && tables.contains_key(a))
+                    .any(|(a, l)| matches!(l.flow, Goes::IndirectJump) && !f.jump_tables.contains_key(a) && tables.contains_key(a))
             })
             .map(|f| f.start)
             .collect();
@@ -345,7 +434,7 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
         .flat_map(|f| {
             f.insns
                 .iter()
-                .filter(|(a, l)| matches!(l.flow, Flow::IndirectJump(_)) && !f.jump_tables.contains_key(a))
+                .filter(|(a, l)| matches!(l.flow, Goes::IndirectJump) && !f.jump_tables.contains_key(a))
                 .map(|(a, _)| *a)
         })
         .collect();
@@ -399,7 +488,7 @@ fn walk(
     let mut func = Function {
         start,
         name: img.symbols.get(&start).cloned(),
-        insns: BTreeMap::new(),
+        insns: Insns::default(),
         labels: BTreeSet::new(),
         jump_tables: BTreeMap::new(),
         skipped,
@@ -420,8 +509,10 @@ fn walk(
     let mut todo = vec![start];
     // Addresses right after a call that another function starts at.
     let mut ends: BTreeSet<u64> = BTreeSet::new();
+    // In a tree while they are found, a sorted vector once done (`Insns`).
+    let mut insns: BTreeMap<u64, Insn> = BTreeMap::new();
     while let Some(a) = todo.pop() {
-        if func.insns.contains_key(&a) || !img.in_text(a) {
+        if insns.contains_key(&a) || !img.in_text(a) {
             continue;
         }
         if a != start && (stops.contains(&a) || ends.contains(&a) || padded.contains(&a)) {
@@ -489,11 +580,10 @@ fn walk(
         }
         // The C is made again when the function is written (emit.rs):
         // kept for every instruction it was most of the memory (Smash with
-        // its NROs, 89 million instructions, ran out of 32 GB).
-        let mut l = l;
-        l.code = String::new();
-        func.insns.insert(a, l);
+        // its NROs, 89 million instructions, ran out of 32 GB). See `Insn`.
+        insns.insert(a, Insn { word: l.word, unsupported: l.unimpl.is_some(), flow: (&l.flow).into() });
     }
+    func.insns = insns.into();
     // Code addresses materialised in code (adr, adrp+add) are callbacks:
     // bsearch/qsort comparators, thread entries, vtable-less dispatch.
     new_funcs.extend(code_pointers(img, &func, inline_switch_bases));
@@ -581,7 +671,7 @@ fn setjmp_resumes(img: &Image, prog: &mut Program) {
         let sites: Vec<u64> = f
             .insns
             .iter()
-            .filter(|(_, l)| matches!(l.flow, Flow::Call(t) if targets.contains(&t)))
+            .filter(|(_, l)| matches!(l.flow, Goes::Call(t) if targets.contains(&t)))
             .map(|(a, _)| a + 4)
             .filter(|r| f.insns.contains_key(r))
             .collect();
