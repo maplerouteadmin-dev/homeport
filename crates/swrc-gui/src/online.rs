@@ -25,8 +25,9 @@ pub enum Mode {
     Host { address: String },
     /// Another computer's server: its name, address (host[:port]) and
     /// certificate fingerprint (empty, from before they were looked up for
-    /// typed addresses too: any is taken).
-    Join { name: String, addr: String, pin: String },
+    /// typed addresses too: any is taken), and the invite's key (empty: from
+    /// before 0.4.4, or just an address).
+    Join { name: String, addr: String, pin: String, key: String },
 }
 
 /// A server found on the home network.
@@ -35,6 +36,7 @@ pub struct Found {
     pub name: String,
     pub addr: String,
     pub pin: String,
+    pub key: String,
 }
 
 fn file() -> Option<PathBuf> {
@@ -51,7 +53,7 @@ pub fn load() -> Mode {
     let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
     match text("mode").as_str() {
         "host" => Mode::Host { address: text("address") },
-        "join" if !text("addr").trim().is_empty() => Mode::Join { name: text("name"), addr: text("addr"), pin: text("pin") },
+        "join" if !text("addr").trim().is_empty() => Mode::Join { name: text("name"), addr: text("addr"), pin: text("pin"), key: text("key") },
         _ => Mode::Off,
     }
 }
@@ -60,7 +62,7 @@ pub fn store(mode: &Mode) {
     let v = match mode {
         Mode::Off => serde_json::json!({ "mode": "off" }),
         Mode::Host { address } => serde_json::json!({ "mode": "host", "address": address }),
-        Mode::Join { name, addr, pin } => serde_json::json!({ "mode": "join", "name": name, "addr": addr, "pin": pin }),
+        Mode::Join { name, addr, pin, key } => serde_json::json!({ "mode": "join", "name": name, "addr": addr, "pin": pin, "key": key }),
     };
     if let Some(p) = file() {
         let _ = std::fs::create_dir_all(p.parent().unwrap());
@@ -71,7 +73,7 @@ pub fn store(mode: &Mode) {
 /// This computer's address on the home network (the one its default route
 /// leaves from; nothing is sent).
 pub fn lan_ip() -> Option<Ipv4Addr> {
-    let u = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    let u = UdpSocket::bind((crate::net::any_address(), 0)).ok()?;
     u.connect(("192.0.2.123", 9)).ok()?;
     match u.local_addr().ok()? {
         SocketAddr::V4(a) if !a.ip().is_unspecified() => Some(*a.ip()),
@@ -89,12 +91,16 @@ fn resolve(addr: &str) -> Option<SocketAddrV4> {
     })
 }
 
-/// An invite's two parts: the address, and the start of the server's
-/// certificate fingerprint when the invite has it ("address#code").
-fn split_invite(text: &str) -> (String, String) {
+/// An invite's parts: "address#fingerprint-key". The fingerprint: the start
+/// of the server's certificate's; the key: what the server signs players in
+/// with (none in invites from before 0.4.4; none of either in an address
+/// typed by itself).
+fn split_invite(text: &str) -> (String, String, String) {
     let text = text.trim();
     let (addr, code) = text.split_once('#').unwrap_or((text, ""));
-    (addr.trim().to_owned(), code.trim().to_ascii_lowercase())
+    let (pin, key) = code.split_once('-').unwrap_or((code, ""));
+    let tidy = |s: &str| s.trim().to_ascii_lowercase();
+    (addr.trim().to_owned(), tidy(pin), tidy(key))
 }
 
 /// The ports friends in other homes need to reach on the host's home (with
@@ -155,11 +161,125 @@ fn fingerprint(cert: &[u8]) -> String {
     sha2::Sha256::digest(cert).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// What to send a friend: where this computer is, and enough of its
-/// server's fingerprint (128 bits) to know it's really this one.
+/// The key of this computer's server's invites (it makes one at its first
+/// start).
+fn own_key() -> Option<String> {
+    let k = std::fs::read_to_string(server_dir()?.join("join-key")).ok()?.trim().to_owned();
+    swrc_profiles::online_id::valid_key(&k).then_some(k)
+}
+
+/// What to send a friend: where this computer is, enough of its server's
+/// fingerprint (128 bits) to know it's really this one, and the key.
 pub fn invite(address: &str) -> Option<String> {
     let at = if address.trim().is_empty() { lan_ip()?.to_string() } else { address.trim().to_owned() };
-    Some(format!("{at}#{}", &own_pin()?[..32]))
+    Some(format!("{at}#{}-{}", &own_pin()?[..32], own_key()?))
+}
+
+/// In the server's folder while friends without the key may sign in (the
+/// server makes it when it was there before 0.4.4; see its gate.rs).
+fn old_invites_file() -> Option<PathBuf> {
+    server_dir().map(|d| d.join("accept-old-invites"))
+}
+
+/// Whether friends who joined before 0.4.4 may still sign in here.
+pub fn old_invites() -> bool {
+    old_invites_file().is_some_and(|f| f.exists())
+}
+
+pub fn set_old_invites(on: bool) {
+    let Some(f) = old_invites_file() else { return };
+    let _ = if on { std::fs::write(f, b"") } else { std::fs::remove_file(f) };
+}
+
+/// Lets every player sign in anew here: a friend with a new computer, say,
+/// isn't known by the server any more.
+pub fn forget_players() -> Result<(), String> {
+    let f = server_dir().ok_or("No settings folder.")?.join("players.json");
+    match std::fs::remove_file(f) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
+// --- This player, to the servers ------------------------------------------------------------
+
+/// The secret of this player's computers: servers know a player again by it.
+/// Linked computers share it (net.rs, when they sync).
+#[derive(Clone, Debug, PartialEq)]
+struct PlayerKey {
+    key: String,
+    /// When it was made: of two, the older one stays (it's the one servers
+    /// are likelier to know).
+    made: u64,
+}
+
+impl PlayerKey {
+    fn read(v: &serde_json::Value) -> Option<PlayerKey> {
+        let key = v.get("key")?.as_str()?.to_owned();
+        let good = key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit());
+        good.then_some(PlayerKey { key, made: v.get("made")?.as_u64()? })
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({ "key": self.key, "made": self.made })
+    }
+
+    /// Which of two linked computers' secrets both go on with.
+    fn older(self, other: PlayerKey) -> PlayerKey {
+        if (other.made, &other.key) < (self.made, &self.key) { other } else { self }
+    }
+}
+
+fn player_file() -> Option<PathBuf> {
+    crate::settings_path()?.parent().map(|d| d.join("online-player.json"))
+}
+
+fn keep_player(k: &PlayerKey) {
+    if let Some(p) = player_file() {
+        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        let _ = std::fs::write(&p, k.json().to_string());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+fn player_key() -> PlayerKey {
+    let there = player_file()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| PlayerKey::read(&v));
+    there.unwrap_or_else(|| {
+        let key = crate::seal::random::<32>().iter().map(|b| format!("{b:02x}")).collect();
+        let k = PlayerKey { key, made: crate::games::now_secs() };
+        keep_player(&k);
+        k
+    })
+}
+
+/// For a linked computer (sent encrypted only).
+pub fn player_for_link() -> serde_json::Value {
+    player_key().json()
+}
+
+/// From a linked computer.
+pub fn player_from_link(v: Option<&serde_json::Value>) {
+    let Some(theirs) = v.and_then(PlayerKey::read) else { return };
+    let mine = player_key();
+    let k = mine.clone().older(theirs);
+    if k != mine {
+        keep_player(&k);
+    }
+}
+
+/// What the game proves itself with to the server whose fingerprint is
+/// `pin`: made from the secret, another one for every server, so that no
+/// server's host can pass for the player on another.
+fn player_at(key: &str, pin: &str) -> String {
+    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.as_bytes());
+    ring::hmac::sign(&k, format!("homeport online 1 {pin}").as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// What a look at a friend's server found.
@@ -172,6 +292,9 @@ pub struct Report {
     /// The router here gives every destination another port (many phone
     /// hotspots): two players behind such routers can't reach each other.
     pub strict: bool,
+    /// Whether the server signs in players with this invite. None: it
+    /// doesn't say (before 0.4.4: it signs in anyone).
+    pub welcome: Option<bool>,
 }
 
 /// Takes any certificate, and keeps its fingerprint: the caller compares
@@ -212,8 +335,19 @@ mod look {
     }
 }
 
-/// Opens a secure connection to the server at `at`, for its fingerprint.
-fn server_pin(at: SocketAddrV4) -> Result<String, String> {
+/// Reads the server's answer to "is this invite good?".
+fn read_welcome(answer: &[u8]) -> Option<bool> {
+    let text = String::from_utf8_lossy(answer);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    head.split(' ').nth(1).filter(|s| *s == "200")?;
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let yes = |k: &str| v.get(k).and_then(|x| x.as_bool());
+    Some(yes("invite")? || yes("old_invites").unwrap_or(false))
+}
+
+/// Opens a secure connection to the server at `at`, for its fingerprint,
+/// and if that starts with `pin`, asks whether `key` is good there.
+fn server_pin(at: SocketAddrV4, pin: &str, key: &str) -> Result<(String, Option<bool>), String> {
     #[allow(deprecated)] // ring has no post-quantum key exchange; as in the runtime
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let verifier = std::sync::Arc::new(Look { seen: Default::default(), provider: provider.clone() });
@@ -230,16 +364,42 @@ fn server_pin(at: SocketAddrV4) -> Result<String, String> {
     while c.is_handshaking() {
         c.complete_io(&mut s).map_err(|e| e.to_string())?;
     }
-    let pin = verifier.seen.lock().unwrap().clone();
-    if pin.is_empty() { Err("no certificate".into()) } else { Ok(pin) }
+    let seen = verifier.seen.lock().unwrap().clone();
+    if seen.is_empty() {
+        return Err("no certificate".into());
+    }
+    // (Not told to another server.)
+    let mut welcome = None;
+    if seen.starts_with(pin) {
+        use std::io::{Read, Write};
+        let mut tls = rustls::Stream::new(&mut c, &mut s);
+        let ask = format!("GET /homeport/invite HTTP/1.1\r\nHost: homeport\r\nX-Homeport-Key: {key}\r\n\r\n");
+        let mut got = Vec::new();
+        if tls.write_all(ask.as_bytes()).is_ok() {
+            let mut chunk = [0u8; 2048];
+            // One small answer; the connection stays open after it.
+            while welcome.is_none() && got.len() < 8192 {
+                match tls.read(&mut chunk) {
+                    Ok(n) if n > 0 => got.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+                if got.starts_with(b"HTTP/1.1 404") {
+                    break;
+                }
+                welcome = read_welcome(&got);
+            }
+        }
+    }
+    Ok((seen, welcome))
 }
 
 /// Looks at a friend's server the way a game will: signs in's port, then
 /// the UDP ports.
-pub fn look_at(at: SocketAddrV4) -> Result<Report, String> {
-    let pin = server_pin(at)?;
+/// `pin`, `key`: the invite's.
+pub fn look_at(at: SocketAddrV4, pin: &str, key: &str) -> Result<Report, String> {
+    let (pin, welcome) = server_pin(at, pin, key)?;
     let (mut seen, mut ports) = (Vec::new(), Vec::new());
-    if let Ok(u) = UdpSocket::bind(("0.0.0.0", 0)) {
+    if let Ok(u) = UdpSocket::bind((crate::net::any_address(), 0)) {
         let _ = u.set_read_timeout(Some(crate::ready::FALLBACK));
         // A NAT check request (type 101: answered from the port asked).
         let ask = [0u32, 0, 0, 0].map(|_| [0u8; 4]).concat();
@@ -262,7 +422,7 @@ pub fn look_at(at: SocketAddrV4) -> Result<Report, String> {
             }
         }
     }
-    Ok(Report { pin, closed: UDP_PORTS.into_iter().filter(|p| !seen.contains(p)).collect(), strict: ports.iter().any(|p| *p != ports[0]) })
+    Ok(Report { pin, closed: UDP_PORTS.into_iter().filter(|p| !seen.contains(p)).collect(), strict: ports.iter().any(|p| *p != ports[0]), welcome })
 }
 
 /// Joins the server an invite or address names. It's looked at first, so a
@@ -270,20 +430,25 @@ pub fn look_at(at: SocketAddrV4) -> Result<Report, String> {
 /// fingerprint is kept, so games take no other server for it. Returns the
 /// choice to store, and a warning if something won't work.
 pub fn join(text: &str) -> Result<(Mode, String), String> {
-    let (addr, code) = split_invite(text);
-    if !code.is_empty() && (code.len() < 32 || !code.chars().all(|c| c.is_ascii_hexdigit())) {
+    let (addr, code, key) = split_invite(text);
+    if !code.is_empty() && (code.len() < 32 || !code.chars().all(|c| c.is_ascii_hexdigit())) || !key.is_empty() && !swrc_profiles::online_id::valid_key(&key) {
         return Err("Part of the invite is missing. Copy all of it, or type just the address before the #.".into());
     }
     let at = resolve(&addr).ok_or_else(|| format!("Can't find \"{addr}\". Is the address right, and this computer online?"))?;
-    let r = look_at(at).map_err(|_| {
+    let r = look_at(at, &code, &key).map_err(|_| {
         format!("No answer from {addr}. Is your friend hosting right now? With a VPN, both need it on. Without one, their router has to pass TCP port {} on.", at.port())
     })?;
     if !r.pin.starts_with(&code) {
         return Err("Another server answered there than the one that made this invite. Ask your friend for a new invite.".into());
     }
+    if r.welcome == Some(false) {
+        return Err(NEEDS_INVITE.into());
+    }
     let note = warning(&r);
-    Ok((Mode::Join { name: String::new(), addr, pin: r.pin }, note))
+    Ok((Mode::Join { name: String::new(), addr, pin: r.pin, key }, note))
 }
+
+const NEEDS_INVITE: &str = "This server only signs in players with its invite. Ask your friend for a new one: in their Homeport, Play online with friends > Copy invite.";
 
 fn warning(r: &Report) -> String {
     if !r.closed.is_empty() {
@@ -311,6 +476,20 @@ fn server_dir() -> Option<PathBuf> {
     crate::settings_path()?.parent().map(|d| d.join("online-server"))
 }
 
+/// What the server is started with. `vpn`: only the VPN's address is
+/// listened on, and nobody on the Wi-Fi is told of it.
+fn server_args(ip: Ipv4Addr, vpn: bool, public: Option<String>) -> Vec<String> {
+    let listen = if vpn { ip } else { Ipv4Addr::UNSPECIFIED };
+    let mut args = vec!["--https".to_owned(), format!("{listen}:{HTTPS_PORT}")];
+    if !vpn {
+        args.extend(["--name".to_owned(), crate::sync::device_name()]);
+    }
+    if let Some(p) = public {
+        args.extend(["--public".to_owned(), p]);
+    }
+    args
+}
+
 /// Starts this computer's server if it isn't running (it keeps running
 /// after Homeport closes, so friends can join while a game is played from
 /// Steam; Turn off stops it). `address`: see [`Mode::Host`].
@@ -318,19 +497,32 @@ pub fn ensure_server(address: &str) -> Result<SocketAddrV4, String> {
     let (ip, public) = host_addresses(address)?;
     // Not offered on the Wi-Fi when friends come by VPN: the addresses
     // players give each other are VPN ones, so everyone joins that way.
-    let mut args = vec!["--https".to_owned(), format!("0.0.0.0:{HTTPS_PORT}")];
-    if !is_vpn(address) {
-        args.extend(["--name".to_owned(), crate::sync::device_name()]);
-    }
-    if let Some(p) = public {
-        args.extend(["--public".to_owned(), p]);
-    }
+    // Then it doesn't even listen there.
+    let args = server_args(ip, is_vpn(address), public);
     let at = SocketAddrV4::new(ip, HTTPS_PORT);
-    if answers(at) {
-        return Ok(at);
-    }
-    let exe = server_exe().ok_or("swrc-server wasn't found beside Homeport. Reinstall Homeport.")?;
+    let exe = server_exe();
     let dir = server_dir().ok_or("No settings folder.")?;
+    if answers(at) {
+        // One from before Homeport was updated goes on running: replaced.
+        // (Without this version's server beside us it's left alone.)
+        let version = std::fs::read_to_string(dir.join("server.version")).unwrap_or_default();
+        if version.trim() == env!("CARGO_PKG_VERSION") || exe.is_none() {
+            return Ok(at);
+        }
+        stop_server();
+        let until = Instant::now() + Duration::from_secs(3);
+        while answers(at) {
+            // Not one of ours to stop (started by hand).
+            if Instant::now() > until {
+                return Ok(at);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    } else {
+        // One that listens at an address this computer no longer has.
+        stop_server();
+    }
+    let exe = exe.ok_or("swrc-server wasn't found beside Homeport. Reinstall Homeport.")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     // Linux: a user service, so it outlives the session or game that
     // started it (a game's process tree ends with the game under Steam).
@@ -418,11 +610,16 @@ fn wait_for(at: SocketAddrV4) -> Result<SocketAddrV4, String> {
 pub fn host(mode: &Mode) -> Result<(), String> {
     let Mode::Host { address } = mode else { return Ok(()) };
     host_addresses(address)?;
-    if load() != *mode {
+    let before = load();
+    if before != *mode {
+        let old = match &before {
+            Mode::Host { address } => host_addresses(address).ok().map(|a| a.0),
+            _ => None,
+        };
         stop_server();
         // Until its port is free.
         let until = Instant::now() + Duration::from_secs(3);
-        while lan_ip().is_some_and(|ip| answers(SocketAddrV4::new(ip, HTTPS_PORT))) && Instant::now() < until {
+        while lan_ip().into_iter().chain(old).any(|ip| answers(SocketAddrV4::new(ip, HTTPS_PORT))) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
@@ -463,7 +660,7 @@ pub fn stop_server() {
 
 /// Servers answering on the home network within `wait`.
 pub fn discover(wait: Duration) -> Vec<Found> {
-    let Ok(u) = UdpSocket::bind(("0.0.0.0", 0)) else { return Vec::new() };
+    let Ok(u) = UdpSocket::bind((crate::net::any_address(), 0)) else { return Vec::new() };
     let _ = u.set_broadcast(true);
     let _ = u.set_read_timeout(Some(crate::ready::FALLBACK));
     // Broadcasts, and every address of this /24 asked directly too (many
@@ -493,7 +690,7 @@ pub fn discover(wait: Duration) -> Vec<Found> {
             let addr = format!("{}:{port}", from.ip());
             if !found.iter().any(|f| f.addr == addr) {
                 let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
-                found.push(Found { name: text("name"), addr, pin: text("pin") });
+                found.push(Found { name: text("name"), addr, pin: text("pin"), key: text("key") });
             }
         }
     }
@@ -505,17 +702,17 @@ pub fn discover(wait: Duration) -> Vec<Found> {
 /// when online play is off or the server can't be reached (the game then
 /// plays offline, as before).
 pub fn game_env() -> Vec<(String, String)> {
-    let (at, pin) = match load() {
+    let (at, pin, key) = match load() {
         Mode::Off => return Vec::new(),
         Mode::Host { address } => match ensure_server(&address) {
-            Ok(at) => (at, own_pin().unwrap_or_default()),
+            Ok(at) => (at, own_pin().unwrap_or_default(), own_key().unwrap_or_default()),
             Err(e) => {
                 eprintln!("[online] {e}");
                 return Vec::new();
             }
         },
-        Mode::Join { addr, pin, .. } => match resolve(&addr) {
-            Some(at) => (at, pin),
+        Mode::Join { addr, pin, key, .. } => match resolve(&addr) {
+            Some(at) => (at, pin, key),
             None => {
                 eprintln!("[online] can't find the server {addr}");
                 return Vec::new();
@@ -529,6 +726,9 @@ pub fn game_env() -> Vec<(String, String)> {
         ("SWRC_ONLINE_NAT2_OFFSET".to_owned(), NAT2_OFFSET.to_string()),
     ];
     if !pin.is_empty() {
+        // Only for a server that is really the one: the pin sees to that.
+        env.push(("SWRC_ONLINE_PLAYER".to_owned(), player_at(&player_key().key, &pin)));
+        env.push(("SWRC_ONLINE_KEY".to_owned(), key));
         env.push(("SWRC_ONLINE_PIN".to_owned(), pin));
     }
     env
@@ -549,6 +749,7 @@ pub fn command(args: &[String]) -> i32 {
             if let Some(i) = invite(address) {
                 println!("Invite for friends: {i}");
             }
+            println!("Friends without the invite's key (joined before 0.4.4): {}", if old_invites() { "let in" } else { "not let in" });
         }
         Mode::Join { name, addr, .. } => println!("Online play: joined {} ({addr})", if name.is_empty() { addr } else { name }),
     };
@@ -568,17 +769,25 @@ pub fn command(args: &[String]) -> i32 {
         }
         // What a game would meet at a friend's server, without joining it.
         Some("check") => {
-            let (addr, code) = match (args.get(1), load()) {
+            let (addr, code, key) = match (args.get(1), load()) {
                 (Some(a), _) => split_invite(a),
-                (None, Mode::Join { addr, pin, .. }) => (addr, pin),
+                (None, Mode::Join { addr, pin, key, .. }) => (addr, pin, key),
                 _ => {
                     eprintln!("check needs an address or an invite");
                     return 2;
                 }
             };
-            match resolve(&addr).ok_or_else(|| "no such address".to_owned()).and_then(look_at) {
+            match resolve(&addr).ok_or_else(|| "no such address".to_owned()).and_then(|at| look_at(at, &code, &key)) {
                 Ok(r) => {
                     println!("sign-in (TCP): answers{}", if r.pin.starts_with(&code) { "" } else { ", but it is NOT the server of this invite" });
+                    println!(
+                        "this invite: {}",
+                        match r.welcome {
+                            Some(true) => "good",
+                            Some(false) => "not enough, ask for a new one",
+                            None => "the server doesn't say (before 0.4.4)",
+                        }
+                    );
                     println!("UDP ports without an answer: {}", if r.closed.is_empty() { "none".into() } else { format!("{:?}", r.closed) });
                     println!("this network: {}", if r.strict { "strict (another outside port for each destination)" } else { "fine" });
                     (!r.closed.is_empty() || !r.pin.starts_with(&code)) as i32
@@ -589,6 +798,26 @@ pub fn command(args: &[String]) -> i32 {
                 }
             }
         }
+        // Whether friends who joined before 0.4.4 are still let in.
+        Some("old-friends") => {
+            match args.get(1).map(String::as_str) {
+                Some("on") => set_old_invites(true),
+                Some("off") => set_old_invites(false),
+                _ => {}
+            }
+            println!("{}", if old_invites() { "let in" } else { "not let in" });
+            0
+        }
+        Some("forget-players") => match forget_players() {
+            Ok(()) => {
+                println!("Every player can sign in anew.");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
         Some("off") => {
             if matches!(load(), Mode::Host { .. }) {
                 stop_server();
@@ -605,7 +834,7 @@ pub fn command(args: &[String]) -> i32 {
             // A name or address found on this network gets its pin.
             let found = discover(Duration::from_millis(2500));
             let mode = match found.into_iter().find(|f| &f.name == addr || f.addr.starts_with(addr.as_str())) {
-                Some(f) => Mode::Join { name: f.name, addr: f.addr, pin: f.pin },
+                Some(f) => Mode::Join { name: f.name, addr: f.addr, pin: f.pin, key: f.key },
                 None => match join(addr) {
                     Ok((m, note)) => {
                         if !note.is_empty() {
@@ -642,9 +871,68 @@ mod tests {
 
     #[test]
     fn invites_have_an_address_and_a_code() {
-        assert_eq!(split_invite(" 203.0.113.5#ABCD "), ("203.0.113.5".into(), "abcd".into()));
-        assert_eq!(split_invite("203.0.113.5:9000"), ("203.0.113.5:9000".into(), String::new()));
+        let parts = |a: &str, p: &str, k: &str| (a.to_owned(), p.to_owned(), k.to_owned());
+        assert_eq!(split_invite(" 203.0.113.5#ABCD "), parts("203.0.113.5", "abcd", ""), "from 0.4.0");
+        assert_eq!(split_invite("203.0.113.5:9000"), parts("203.0.113.5:9000", "", ""));
+        assert_eq!(split_invite("host.example#abcd-Key1"), parts("host.example", "abcd", "key1"));
         assert!(join("203.0.113.5#abcd").is_err_and(|e| e.contains("missing")));
+        assert!(join(&format!("203.0.113.5#{}-short", "ab".repeat(16))).is_err_and(|e| e.contains("missing")));
+    }
+
+    /// Homeport 0.4.0 given a new invite: it says part of it is missing and
+    /// offers the address alone (its own check, as it was).
+    #[test]
+    fn an_older_homeport_refuses_a_new_invite_by_itself() {
+        let invite = format!("203.0.113.5#{}-abcdefghijkl012345678901", "ab".repeat(16));
+        let (_, code) = invite.split_once('#').unwrap();
+        assert!(code.len() < 32 || !code.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn a_vpn_host_listens_on_the_vpn_only() {
+        let ip = Ipv4Addr::new(100, 100, 1, 2);
+        let vpn = server_args(ip, true, None);
+        assert_eq!(vpn, ["--https", "100.100.1.2:8443"]);
+        let wifi = server_args(Ipv4Addr::new(192, 168, 1, 5), false, Some("203.0.113.5".into()));
+        assert_eq!(wifi[..3], ["--https", "0.0.0.0:8443", "--name"]);
+        assert_eq!(wifi[4..], ["--public", "203.0.113.5"]);
+    }
+
+    #[test]
+    fn linked_computers_agree_on_one_player_secret() {
+        let k = |c: &str, made| PlayerKey { key: c.repeat(64), made };
+        let (a, b, c) = (k("a", 5), k("b", 3), k("c", 3));
+        assert_eq!(a.clone().older(b.clone()), b);
+        assert_eq!(b.clone().older(a), b);
+        assert_eq!((b.clone().older(c.clone()), c.older(b.clone())), (b.clone(), b.clone()));
+        assert_eq!(PlayerKey::read(&b.json()), Some(b));
+        assert_eq!(PlayerKey::read(&serde_json::json!({ "key": "zz", "made": 1 })), None);
+        assert_ne!(player_at("k", "one"), player_at("k", "two"), "another proof for every server");
+    }
+
+    /// Against the real server: an invite with its key is good, one without
+    /// is not, and a server that gives no answer (0.4.0) is taken as before.
+    #[test]
+    fn asks_the_server_whether_the_invite_is_good() {
+        let dir = std::env::temp_dir().join(format!("hp-online-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let config = swrc_server::Config { https: at.into(), data: dir.clone(), nat2: None, name: None, public: None };
+        std::thread::spawn(move || swrc_server::run(config));
+        let until = Instant::now() + Duration::from_secs(10);
+        while !answers(at) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let key = std::fs::read_to_string(dir.join("join-key")).unwrap();
+        let pin = fingerprint(&std::fs::read(dir.join("server-cert.der")).unwrap());
+        assert_eq!(server_pin(at, &pin, &key), Ok((pin.clone(), Some(true))));
+        assert_eq!(server_pin(at, &pin, ""), Ok((pin.clone(), Some(false))));
+        assert_eq!(server_pin(at, "00", &key), Ok((pin.clone(), None)), "the key isn't told to another server");
+        std::fs::write(dir.join("accept-old-invites"), b"").unwrap();
+        assert_eq!(server_pin(at, &pin, ""), Ok((pin, Some(true))));
+        assert_eq!(read_welcome(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"), None);
+        // (The server's files stay open on Windows: left in the temp folder.)
     }
 
     #[test]

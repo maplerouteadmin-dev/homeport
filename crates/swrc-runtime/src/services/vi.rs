@@ -1,7 +1,7 @@
 //! `vi:u` display services and the binder buffer queue (Android
 //! IGraphicBufferProducer as used on Switch, see libnx display/*.c).
 
-use super::{Ctx, Reply, Service, System, unknown, write_out};
+use super::{Ctx, Reply, Service, System, inline_keyboard, unknown, write_out};
 use crate::display::{self, PixelFormat, Surface};
 use crate::ipc::Request;
 use crate::kernel::{Event, Object};
@@ -435,6 +435,23 @@ impl Service for DisplayService {
             }
             // ConvertScalingMode -> same value
             2102 => Reply::ok().u64(req.arg_u64(0)),
+            // GetIndirectLayerImageMap(width, height, consumer handle) ->
+            // (size, stride) and the picture: the inline keyboard's, clear
+            // (Homeport shows its own keyboard over the window).
+            2450 if inline_keyboard::on() => {
+                let (w, h) = (req.arg_u64(0).min(1920), req.arg_u64(8).min(1080));
+                let (size, _) = inline_keyboard::image_memory(w, h);
+                match write_out(ctx, req, 0, &vec![0u8; size as usize]) {
+                    Ok(_) => Reply::ok().u64(size).u64(w * 4),
+                    Err(e) => Reply::err(e),
+                }
+            }
+            // GetIndirectLayerImageRequiredMemoryInfo(width, height) ->
+            // (size, alignment)
+            2460 if inline_keyboard::on() => {
+                let (size, align) = inline_keyboard::image_memory(req.arg_u64(0).min(1920), req.arg_u64(8).min(1080));
+                Reply::ok().u64(size).u64(align)
+            }
             // GetDisplayVsyncEvent / GetDisplayVsyncEventForDebug
             5202 | 5203 => vsync(),
             c => unknown(ctx, "IApplicationDisplayService", c),

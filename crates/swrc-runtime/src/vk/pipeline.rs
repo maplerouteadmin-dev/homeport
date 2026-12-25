@@ -209,6 +209,9 @@ pub struct Binding {
     /// (`shader::uniform_reach`; u32::MAX: not known). Not part of what
     /// makes two bindings the same: they share their layouts.
     pub reach: u32,
+    /// Storage buffers: the shader writes it. (As `reach`, not part of what
+    /// makes two bindings the same.)
+    pub written: bool,
 }
 
 impl PartialEq for Binding {
@@ -249,6 +252,24 @@ pub const SEPARATE: u32 = 1 << 31;
 /// Their first words in the driver bank, and how many of each there can be.
 const SEPARATE_TEXTURE_WORD: i64 = 0x168 / 4;
 const SEPARATE_SAMPLER_WORD: i64 = 0x568 / 4;
+
+/// A texture slot whose handle is in one of the program's own uniform
+/// buffers: the constant bank in bits 16-20, the handle's word below.
+pub const IN_UNIFORMS: u32 = 1 << 30;
+
+static UNIFORM_HANDLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game: texture handles a program keeps in its own uniform buffers are
+/// read from there. (Taken for words of the driver bank otherwise: another
+/// texture, or none.)
+pub fn set_uniform_handles(on: bool) {
+    UNIFORM_HANDLES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The slot of a texture whose handle is word `word` of uniform bank `bank`.
+fn uniform_slot(bank: u32, word: i64) -> Option<u32> {
+    (0..0x4000).contains(&word).then_some(IN_UNIFORMS | bank << 16 | word as u32)
+}
 
 /// The translator's handle of a texture (or sampler) array indexed by pool
 /// id, for a handle it could not trace to the driver bank (fully bindless).
@@ -300,6 +321,7 @@ pub fn bindings(stage: Stage, t: &Translated) -> Vec<Binding> {
         kind: Kind::Support,
         count: 1,
         reach: u32::MAX,
+        written: false,
     }];
     let reach = super::shader::uniform_reach(&t.spirv);
     for b in &t.cbufs {
@@ -311,6 +333,7 @@ pub fn bindings(stage: Stage, t: &Translated) -> Vec<Binding> {
             // (In steps, so that stages reading one buffer mostly share
             // its copy.)
             reach: reach.get(&b.binding).map_or(u32::MAX, |n| n.next_multiple_of(256).max(256)),
+            written: false,
         });
     }
     for b in &t.sbufs {
@@ -323,6 +346,7 @@ pub fn bindings(stage: Stage, t: &Translated) -> Vec<Binding> {
             },
             count: 1,
             reach: u32::MAX,
+            written: b.written,
         });
     }
     if t.tfe_base >= 0 {
@@ -332,6 +356,7 @@ pub fn bindings(stage: Stage, t: &Translated) -> Vec<Binding> {
             kind: Kind::Feedback(i),
             count: 1,
             reach: u32::MAX,
+            written: true,
         }));
     }
     for b in &t.textures {
@@ -343,17 +368,19 @@ pub fn bindings(stage: Stage, t: &Translated) -> Vec<Binding> {
             (true, _, true) => 1,
             _ => 0,
         };
+        let own = b.bank.filter(|_| UNIFORM_HANDLES.load(std::sync::atomic::Ordering::Relaxed)).and_then(|bank| uniform_slot(bank, b.slot));
         out.push(Binding {
             binding: base + b.binding,
             stage,
             kind: Kind::Texture {
-                slot: if pool { SEPARATE } else { texture_slot(b.slot) },
+                slot: own.unwrap_or_else(|| if pool { SEPARATE } else { texture_slot(b.slot) }),
                 buffer,
                 ty: b.kind,
                 part,
             },
             count: b.count.max(1),
             reach: u32::MAX,
+            written: false,
         });
     }
     for b in &t.images {
@@ -368,6 +395,7 @@ pub fn bindings(stage: Stage, t: &Translated) -> Vec<Binding> {
             },
             count: b.count.max(1),
             reach: u32::MAX,
+            written: false,
         });
     }
     out
@@ -498,12 +526,18 @@ fn warm_list_path() -> std::path::PathBuf {
 
 /// Keys from the warm-up list, without repeats (newest last).
 pub fn warm_list() -> Vec<Key> {
-    let text = std::fs::read_to_string(warm_list_path()).unwrap_or_default();
+    // Opening it first cleans a list with repeated lines (`WarmList::open`).
+    with_warm_list(|_| ());
+    keys_of(&std::fs::read_to_string(warm_list_path()).unwrap_or_default())
+}
+
+/// The keys of a warm-up list's text, without repeats.
+fn keys_of(text: &str) -> Vec<Key> {
     let mut seen = std::collections::HashSet::new();
     text.lines()
-        .filter(|l| seen.insert(*l))
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .filter_map(|v| Key::from_json(&v))
+        .filter(|k| seen.insert(k.clone()))
         .collect()
 }
 
@@ -515,32 +549,151 @@ pub fn warm_list_file() -> std::path::PathBuf {
 /// Adds keys from elsewhere (a shared list) to the warm-up list, after the
 /// ones already in it; returns how many were new.
 pub fn merge_into_warm_list(keys: &[Key]) -> usize {
-    let mut have: std::collections::HashSet<Key> = warm_list().into_iter().collect();
-    let mut added = 0;
-    for k in keys {
-        if have.insert(k.clone()) {
-            remember(k);
-            added += 1;
-        }
-    }
-    added
+    keys.iter().filter(|k| remember(k)).count()
 }
 
-/// Adds a new pipeline's key to the warm-up list.
-fn remember(key: &Key) {
-    static FILE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
-    let mut f = FILE.lock().unwrap();
-    if f.is_none() {
-        let path = warm_list_path();
+/// The warm-up list open for adding to, with the keys it holds: a key is
+/// added once. It used to be added again each time its pipeline was built
+/// on a draw (one built by a draw before the warm-up got to it, or after
+/// the driver's cache lost it), and the file kept growing: one Shining
+/// Pearl list had 17,010 lines for 3,094 pipelines.
+struct WarmList {
+    known: std::collections::HashSet<Key>,
+    file: Option<std::fs::File>,
+}
+
+impl WarmList {
+    /// Reads the list at `path`; one with repeated lines is written again
+    /// without them, once (via a temporary file).
+    fn open(path: &std::path::Path) -> WarmList {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let mut known = std::collections::HashSet::new();
+        let mut lines = std::collections::HashSet::new();
+        let mut kept = String::with_capacity(text.len());
+        let mut dropped = 0usize;
+        for l in text.lines() {
+            // By key (a line of an older version may spell one differently);
+            // a line this version cannot read is kept, once.
+            let new = match serde_json::from_str::<serde_json::Value>(l).ok().and_then(|v| Key::from_json(&v)) {
+                Some(k) => known.insert(k),
+                None => !l.trim().is_empty() && lines.insert(l),
+            };
+            if new {
+                kept.push_str(l);
+                kept.push('\n');
+            } else {
+                dropped += 1;
+            }
+        }
+        if dropped > 0 {
+            let tmp = path.with_extension("list.tmp");
+            if std::fs::write(&tmp, &kept).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+                eprintln!("[vk] warm-up list: {dropped} repeated lines removed, {} kept", known.len());
+            }
+        }
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        *f = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
+        WarmList { known, file }
     }
-    if let Some(f) = f.as_mut() {
-        use std::io::Write;
-        let _ = writeln!(f, "{}", key.to_json());
+
+    /// Adds `key` unless the list has it; whether it was new.
+    fn add(&mut self, key: &Key) -> bool {
+        if !self.known.insert(key.clone()) {
+            return false;
+        }
+        if let Some(f) = self.file.as_mut() {
+            use std::io::Write;
+            let _ = writeln!(f, "{}", key.to_json());
+        }
+        true
     }
+}
+
+fn with_warm_list<R>(f: impl FnOnce(&mut WarmList) -> R) -> R {
+    static LIST: std::sync::Mutex<Option<WarmList>> = std::sync::Mutex::new(None);
+    let mut l = LIST.lock().unwrap();
+    f(l.get_or_insert_with(|| WarmList::open(&warm_list_path())))
+}
+
+/// Adds a built pipeline's key to the warm-up list; whether it was new to
+/// it (one that was not is in the driver's cache too, as a rule).
+fn remember(key: &Key) -> bool {
+    with_warm_list(|l| l.add(key))
+}
+
+/// A pipeline for tests that draw: `wgsl` with a vertex entry `vs__` and a
+/// fragment entry `fs__` (one RGBA8 target), whose one uniform buffer is
+/// group 0, binding 0, for the fragment shader.
+#[cfg(test)]
+pub(crate) fn test_pipeline(dev: &Device, wgsl: &str) -> Arc<Pipeline> {
+    test_pipeline_of(dev, wgsl, false)
+}
+
+#[cfg(test)]
+pub(crate) fn test_pipeline_of(dev: &Device, wgsl: &str, storage: bool) -> Arc<Pipeline> {
+    let d = &dev.device;
+    let parsed = naga::front::wgsl::parse_str(wgsl).unwrap();
+    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+        .validate(&parsed)
+        .unwrap();
+    let module = |stage: naga::ShaderStage, entry: &str| {
+        let po = naga::back::spv::PipelineOptions { shader_stage: stage, entry_point: entry.into() };
+        let words = naga::back::spv::write_vec(&parsed, &info, &naga::back::spv::Options::default(), Some(&po)).unwrap();
+        // (`build` starts every stage at "main".)
+        let words = rename_entry(words, entry);
+        unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }.unwrap()
+    };
+    let stages = [
+        (vk::ShaderStageFlags::VERTEX, module(naga::ShaderStage::Vertex, "vs__")),
+        (vk::ShaderStageFlags::FRAGMENT, module(naga::ShaderStage::Fragment, "fs__")),
+    ];
+    let binding = [vk::DescriptorSetLayoutBinding::default()
+        .binding(0)
+        .descriptor_type(if storage { vk::DescriptorType::STORAGE_BUFFER } else { vk::DescriptorType::UNIFORM_BUFFER })
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+    let push = dev.push.is_some();
+    let flags = if push { vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR } else { vk::DescriptorSetLayoutCreateFlags::empty() };
+    let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&binding), None) }.unwrap();
+    let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]), None) }.unwrap();
+    let key = Key {
+        stages: vec!["test".into()],
+        attribs: Vec::new(),
+        streams: Vec::new(),
+        colors: vec![vk::Format::R8G8B8A8_UNORM],
+        depth: vk::Format::UNDEFINED,
+        stencil: vk::Format::UNDEFINED,
+        blends: Vec::new(),
+        logic_op: None,
+        polygon_mode: 0,
+        topology_class: 2,
+        depth_clamp: false,
+        depth_minus_one: false,
+        patch_points: 0,
+        alpha_to_coverage: false,
+    };
+    let pipeline = build(d, false, vk::PipelineCache::null(), &key, &stages, layout, vk::PipelineCreateFlags::empty()).unwrap();
+    Arc::new(Pipeline {
+        pipeline,
+        layout,
+        set_layout,
+        bindings: vec![Binding { binding: 0, stage: Stage::Fragment, kind: if storage { Kind::Storage { slot: 0, cb: -1 } } else { Kind::Uniform(0) }, count: 1, reach: if storage { u32::MAX } else { 256 }, written: storage }],
+        push,
+        again: None,
+        frag_set_layout: vk::DescriptorSetLayout::null(),
+        linked: false,
+    })
+}
+
+/// The four-letter entry point `from` called "main" in SPIR-V words.
+#[cfg(test)]
+fn rename_entry(mut words: Vec<u32>, from: &str) -> Vec<u32> {
+    let word = |s: &str| u32::from_le_bytes(s.as_bytes().try_into().unwrap());
+    let at = words.windows(2).position(|w| w == [word(from), 0]).expect("the entry point's name");
+    words[at] = word("main");
+    words
 }
 
 /// The driver's part of making a graphics pipeline (its compile, the slow
@@ -999,7 +1152,15 @@ impl Cache {
         if self.vk_cache == vk::PipelineCache::null() && !crate::env_flag!("SWRC_NO_PIPELINE_CACHE") {
             let data = std::fs::read(vk_cache_path()).unwrap_or_default();
             let create = |d: &[u8]| unsafe { dev.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(d), None) };
-            self.vk_cache = create(&data).or_else(|_| create(&[])).unwrap_or(vk::PipelineCache::null());
+            self.vk_cache = match create(&data) {
+                Ok(c) => {
+                    if !data.is_empty() {
+                        *LAST_SAVED.lock().unwrap() = Some(data_id(&data));
+                    }
+                    c
+                }
+                Err(_) => create(&[]).unwrap_or(vk::PipelineCache::null()),
+            };
         }
         self.vk_cache
     }
@@ -1017,8 +1178,10 @@ impl Cache {
     /// ~200 ms to read out and write, a hitch every 16 new pipelines when it
     /// was done on the GPU thread). Skipped while the last save still runs
     /// (the count stays, so the next new pipeline tries again).
+    /// Also skipped while a warm-up pass runs: it saves once at its end
+    /// (`save_after_warm`).
     fn save_in_background(&mut self, d: &ash::Device) {
-        if self.vk_cache == vk::PipelineCache::null() || self.unsaved == 0 {
+        if self.vk_cache == vk::PipelineCache::null() || self.unsaved == 0 || warming() {
             return;
         }
         let mut saver = SAVER.lock().unwrap();
@@ -1035,6 +1198,18 @@ impl Cache {
             .ok();
     }
 
+    /// After the last warm-up pass (`warm_pass_end`): takes in its pipelines
+    /// and saves the cache in the background (only if its data changed).
+    /// If a save still runs, the next new pipeline saves.
+    pub fn save_after_warm(&mut self, dev: &Device) {
+        self.collect(dev);
+        self.unsaved = self.unsaved.max(1);
+        self.save_in_background(&dev.device);
+        if self.unsaved > 0 {
+            self.unsaved = SAVE_EVERY;
+        }
+    }
+
     /// Takes in the warm-up's pipelines and writes the pipeline cache now,
     /// whether or not new pipelines were counted (`nvn::prebuild`).
     pub fn save_now(&mut self, dev: &Device) {
@@ -1043,12 +1218,14 @@ impl Cache {
         self.save(&dev.device);
     }
 
-    /// Writes the pipeline cache to disk now (after any save in progress).
+    /// Writes the pipeline cache to disk now (after any save in progress),
+    /// if its data changed: warm-up pipelines are not counted, so this is
+    /// checked even with none counted.
     pub fn save(&mut self, d: &ash::Device) {
         if let Some(h) = SAVER.lock().unwrap().take() {
             let _ = h.join();
         }
-        if self.vk_cache == vk::PipelineCache::null() || self.unsaved == 0 {
+        if self.vk_cache == vk::PipelineCache::null() {
             return;
         }
         self.unsaved = 0;
@@ -1059,20 +1236,64 @@ impl Cache {
 /// The background pipeline-cache save in progress, if any.
 static SAVER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
 
-/// Reads the pipeline cache out and writes it (via a temporary file).
+/// Warm-up passes running (pipelines of the warm-up list, shader
+/// libraries, Prepare's prebuild). While one runs the cache is not saved
+/// every SAVE_EVERY pipelines: libraries and warm-up pipelines from the
+/// driver's cache were counted as new, and a start wrote the whole cache
+/// (~10 MB) about 190 times; on a Steam Deck's busy SD card that held
+/// Shining Pearl's first picture back for over 8 minutes.
+static WARMING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn warming() -> bool {
+    WARMING.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+/// Before a warm-up pass starts.
+pub fn warm_pass_begin() {
+    WARMING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// After a warm-up pass; whether it was the last one running (then the
+/// cache is to be saved: `Cache::save_after_warm`).
+pub fn warm_pass_end() -> bool {
+    WARMING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) == 1
+}
+
+/// Length and hash of the pipeline cache's data as last read or written.
+static LAST_SAVED: std::sync::Mutex<Option<(usize, u64)>> = std::sync::Mutex::new(None);
+
+fn data_id(data: &[u8]) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut h);
+    (data.len(), h.finish())
+}
+
+/// Writes `data` to `path` (via a temporary file) unless it is what `last`
+/// says the file holds; whether it was written.
+fn write_if_changed(path: &std::path::Path, data: &[u8], last: &mut Option<(usize, u64)>) -> bool {
+    let id = data_id(data);
+    if *last == Some(id) {
+        return false;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, data).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        *last = Some(id);
+        return true;
+    }
+    false
+}
+
+/// Reads the pipeline cache out and writes it, if it changed.
 fn write_cache(d: &ash::Device, cache: vk::PipelineCache) {
-    {
-        let Ok(data) = (unsafe { d.get_pipeline_cache_data(cache) }) else {
-            return;
-        };
-        let path = vk_cache_path();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, &data).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+    let Ok(data) = (unsafe { d.get_pipeline_cache_data(cache) }) else {
+        return;
+    };
+    if write_if_changed(&vk_cache_path(), &data, &mut LAST_SAVED.lock().unwrap()) {
+        eprintln!("[vk] pipeline cache saved ({} KB)", data.len() / 1024);
     }
 }
 
@@ -1269,8 +1490,11 @@ impl Cache {
             self.building.remove(&key);
             match r {
                 Ok(p) => {
-                    remember(&key);
-                    self.unsaved += 1;
+                    // One the warm-up list had came from the driver's cache
+                    // as a rule: nothing new to save.
+                    if remember(&key) {
+                        self.unsaved += 1;
+                    }
                     self.install(key, p);
                 }
                 // A linked pipeline stands in for good.
@@ -1490,6 +1714,129 @@ mod tests {
         assert_eq!(Key::from_json(&none.to_json()), Some(none));
     }
 
+    fn test_key(n: u32) -> Key {
+        Key {
+            stages: vec![format!("vs_{n:04x}"), "ps_4567".into()],
+            attribs: vec![],
+            streams: vec![(0, false)],
+            colors: vec![vk::Format::B8G8R8A8_UNORM],
+            depth: vk::Format::UNDEFINED,
+            stencil: vk::Format::UNDEFINED,
+            blends: vec![],
+            logic_op: None,
+            polygon_mode: 0,
+            topology_class: 2,
+            depth_clamp: false,
+            depth_minus_one: false,
+            patch_points: 0,
+            alpha_to_coverage: false,
+        }
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("swrc-pipeline-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_cache_is_written_only_when_its_data_changed() {
+        let dir = scratch("vkcache");
+        let path = dir.join("pipelines.vkcache");
+        let data = vec![7u8; 100_000];
+        // As read at start: the same data again is not written.
+        std::fs::write(&path, &data).unwrap();
+        let mut last = Some(data_id(&std::fs::read(&path).unwrap()));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..200 {
+            assert!(!write_if_changed(&path, &data, &mut last));
+        }
+        assert!(!path.exists());
+        // New data: written once (whole, no temporary file left).
+        let mut more = data.clone();
+        more.extend_from_slice(b"one new pipeline");
+        assert!(write_if_changed(&path, &more, &mut last));
+        assert!(!write_if_changed(&path, &more, &mut last));
+        assert_eq!(std::fs::read(&path).unwrap(), more);
+        assert!(!path.with_extension("tmp").exists());
+        // Same length, other bytes: written.
+        more[0] = 8;
+        assert!(write_if_changed(&path, &more, &mut last));
+        assert_eq!(std::fs::read(&path).unwrap(), more);
+        // Nothing known yet (no cache at start): written.
+        assert!(write_if_changed(&path, &data, &mut None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_passes_hold_periodic_saves_until_the_last_ends() {
+        // (Other tests do not start warm-up passes.)
+        assert!(!warming());
+        warm_pass_begin();
+        warm_pass_begin();
+        assert!(warming());
+        assert!(!warm_pass_end());
+        assert!(warming());
+        assert!(warm_pass_end());
+        assert!(!warming());
+    }
+
+    #[test]
+    fn the_warm_list_takes_a_key_once() {
+        let dir = scratch("list");
+        let path = dir.join("pipelines.list");
+        let mut l = WarmList::open(&path);
+        assert!(l.add(&test_key(1)));
+        assert!(l.add(&test_key(2)));
+        for _ in 0..50 {
+            assert!(!l.add(&test_key(1)));
+            assert!(!l.add(&test_key(2)));
+        }
+        assert!(l.add(&test_key(3)));
+        drop(l);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 3);
+        assert_eq!(keys_of(&text), [test_key(1), test_key(2), test_key(3)]);
+        // Opened again: still known.
+        let mut l = WarmList::open(&path);
+        assert!(!l.add(&test_key(2)));
+        drop(l);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_list_with_repeats_is_cleaned() {
+        let dir = scratch("oldlist");
+        let path = dir.join("pipelines.list");
+        let line = |n| test_key(n).to_json().to_string();
+        let mut old = String::new();
+        for round in 0..6 {
+            for n in 0..10 {
+                if n % 3 == 0 || round == 0 {
+                    old += &format!("{}\n", line(n));
+                }
+            }
+        }
+        old += "not a key\nnot a key\n\n";
+        std::fs::write(&path, &old).unwrap();
+        let mut l = WarmList::open(&path);
+        let clean = std::fs::read_to_string(&path).unwrap();
+        let want: String = (0..10).map(|n| format!("{}\n", line(n))).collect::<String>() + "not a key\n";
+        assert_eq!(clean, want);
+        assert!(!path.with_extension("list.tmp").exists());
+        assert!(!l.add(&test_key(9)));
+        assert!(l.add(&test_key(10)));
+        drop(l);
+        // A clean list is left as it is.
+        let before = std::fs::read_to_string(&path).unwrap();
+        drop(WarmList::open(&path));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(keys_of(&before).len(), 11);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_target_is_new_for_its_first_frames() {
         let t = |addr: u64| (addr, 432, 110, 0x25, (0, 0));
@@ -1537,6 +1884,9 @@ mod tests {
         assert_eq!(invariant_position(&out), out);
         assert_eq!(texture_slot(8), 0);
         assert_eq!(texture_slot(14), 3);
+        // Tomodachi Life's ground: c3 + 0x9FE0.
+        assert_eq!(uniform_slot(3, 0x9FE0 / 4), Some(IN_UNIFORMS | 3 << 16 | 0x27F8));
+        assert_eq!(uniform_slot(3, 0x4000), None);
         // Civilization VII: separate texture 3 (c2+0x180), sampler 8 (0x5a8).
         assert_eq!(texture_slot(274366560), SEPARATE | 8 << 8 | 3);
         // The sampler's word first: texture 16 (c2+0x1e8), sampler 0 (0x568).

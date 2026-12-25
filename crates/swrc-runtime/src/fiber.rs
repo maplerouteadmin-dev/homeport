@@ -14,7 +14,10 @@
 //! ucontext elsewhere) with a Cpu of its own, and DispatchFiberContext
 //! becomes a switch between host fibers. A fiber may be resumed by another
 //! guest thread: the thread's identity (user pointer, TLS registers) comes
-//! over from the Cpu that switches to it.
+//! over from the Cpu that switches to it. So do FPCR and FPSR: the routine
+//! leaves them alone, so on the console a fiber goes on with whatever the
+//! thread had set (flush-to-zero, say), and the host's setting has to follow
+//! (a host fiber starts with the default, or comes back with its own).
 
 use crate::cpu::Cpu;
 use crate::hle::{GuestCall, Hle};
@@ -139,6 +142,8 @@ fn take_identity(to: &mut Cpu, from: &Cpu) {
     to.user = from.user;
     to.tpidr_el0 = from.tpidr_el0;
     to.tpidrro_el0 = from.tpidrro_el0;
+    to.fpcr = from.fpcr;
+    to.fpsr = from.fpsr;
     to.excl_valid = 0;
     to.halt = from.halt;
 }
@@ -264,6 +269,7 @@ fn dispatch(call: &mut GuestCall) {
     // identity; callee-saved registers are as we left them. The context
     // that switched to us is parked now.
     finish_park();
+    call.cpu.match_host_fp();
     crate::crash::set_current(my_cpu);
     if finished {
         eprintln!("[fiber] BUG: finished fiber resumed: save {save:x} to {to:x} cpu {:x}", my_cpu as usize);
@@ -449,5 +455,80 @@ mod os {
             libc::makecontext(&mut ctx.uc, std::mem::transmute::<extern "C" fn(u32, u32), extern "C" fn()>(f), 2, p as u32, (p >> 32) as u32);
         }
         Box::into_raw(ctx) as usize
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use crate::cpu::host_fp;
+
+    /// Guest addresses: two context slots, and the new fiber's context.
+    const THREAD: u64 = 0x10;
+    const FIBER: u64 = 0x20;
+    const CONTEXT: u64 = 0x100;
+    const FZ: u32 = 1 << 24;
+    const TOWARD_ZERO: u32 = 3 << 22;
+
+    /// What each side found after each switch: (FPCR, MXCSR without its
+    /// exception flags).
+    static SEEN: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+
+    struct Env;
+    impl crate::hle::GuestEnv for Env {
+        fn with_kernel(&self, _: &mut dyn FnMut(&mut crate::kernel::Kernel)) {
+            unreachable!()
+        }
+        fn raw_runner(&self) -> crate::hle::RawRunner {
+            crate::hle::RawRunner { run_fn: fiber, mem: MEM.load(std::sync::atomic::Ordering::SeqCst) }
+        }
+        fn run(&self, _: &mut Cpu, _: u64) -> u32 {
+            unreachable!()
+        }
+    }
+    static MEM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// DispatchFiberContext(save, to), then what it left.
+    fn switch(cpu: &mut Cpu, m: *mut u8, save: u64, to: u64) {
+        (cpu.x[0], cpu.x[1]) = (save, to);
+        dispatch(&mut GuestCall { cpu, m, name: DISPATCH, env: &Env, declined: false });
+        SEEN.lock().unwrap().push((cpu.fpcr, host_fp::get() & !0x3F));
+    }
+
+    fn write_fpcr(cpu: &mut Cpu, v: u32) {
+        cpu.fpcr = v;
+        host_fp::set(host_fp::of_fpcr(v));
+    }
+
+    /// The fiber's guest code.
+    unsafe extern "C" fn fiber(cpu: *mut Cpu, m: *mut u8, _: u64) -> u32 {
+        let cpu = unsafe { &mut *cpu };
+        SEEN.lock().unwrap().push((cpu.fpcr, host_fp::get() & !0x3F));
+        write_fpcr(cpu, TOWARD_ZERO);
+        loop {
+            switch(cpu, m, FIBER, THREAD);
+        }
+    }
+
+    /// FPCR stays the thread's through every switch, and the host calculates
+    /// by it: in a new fiber, back in the thread, and in a resumed fiber.
+    #[test]
+    fn a_fiber_calculates_as_its_thread_is_set() {
+        std::thread::spawn(|| {
+            let mut mem = vec![0u64; 0x100];
+            let m = mem.as_mut_ptr() as *mut u8;
+            MEM.store(m as usize, std::sync::atomic::Ordering::SeqCst);
+            wr64(m, FIBER, CONTEXT);
+            wr64(m, CONTEXT + 0x60, 0x8000);
+            let mut cpu = Cpu::boxed();
+            write_fpcr(&mut cpu, FZ);
+            switch(&mut cpu, m, THREAD, FIBER);
+            write_fpcr(&mut cpu, 0);
+            switch(&mut cpu, m, THREAD, FIBER);
+        })
+        .join()
+        .unwrap();
+        let want = [(FZ, 0x9FC0), (TOWARD_ZERO, 0x7F80), (0, 0x1F80), (0, 0x1F80)];
+        assert_eq!(*SEEN.lock().unwrap(), want);
     }
 }

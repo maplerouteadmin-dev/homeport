@@ -10,19 +10,28 @@
 //! else on the network can send a file to compile or change an object
 //! file on its way back.
 //!
+//! The PC's owner allows it with a switch of its own ("Let linked computers
+//! compile on this PC"), apart from save sync, and a source that could make
+//! the compiler read files on the PC is refused (source_check.rs).
+//!
 //! Homeport passes the helper to `swrc build` in the environment:
 //! SWRC_HELPER (the PC's address), SWRC_HELPER_ID (this machine's link
-//! id) and SWRC_HELPER_SECRET (the link's secret, hex).
+//! id), SWRC_HELPER_SECRET (the link's secret, hex) and SWRC_HELPER_LINKS
+//! (Homeport's list of links, where the secret stands as long as the two
+//! are linked).
 
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 47821;
-const MAX_FRAME: usize = 1 << 30;
+/// One message, after the secret is proved: a packed file. The biggest real
+/// ones (a table of Smash's functions as an object file, an Animal Crossing
+/// file of 354 MB of C) are 73 to 84 MB packed.
+const MAX_FRAME: usize = 256 << 20;
 /// Before the other side has proved it knows the link's secret.
 const MAX_HELLO: usize = 64 << 10;
 
@@ -34,11 +43,25 @@ const MAX_HELLO: usize = 64 << 10;
 const MAX_UNPROVED: usize = 64;
 const MAX_UNPROVED_EACH: usize = 16;
 const MAX_OPEN: usize = 256;
+/// How long a machine may take to prove itself, or to link (both take a
+/// moment). After that its connection is closed as soon as another one
+/// comes, however often it sends a byte.
+const MAX_HANDSHAKE: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 struct Open {
     all: usize,
-    unproved: Vec<IpAddr>,
+    unproved: Vec<Stranger>,
+    next: u64,
+}
+
+/// A connection that hasn't proved itself yet.
+struct Stranger {
+    number: u64,
+    from: IpAddr,
+    since: Instant,
+    /// To close it (None in tests).
+    s: Option<TcpStream>,
 }
 
 /// Counts the open connections of a port that answers other machines.
@@ -48,36 +71,47 @@ pub struct Door(Arc<Mutex<Open>>);
 /// One open connection; counted until dropped.
 pub struct Guest {
     door: Door,
-    unproved: Option<IpAddr>,
+    number: u64,
 }
 
 impl Door {
     /// None: too many are open, this one is to be closed.
     pub fn enter(&self, s: &TcpStream) -> Option<Guest> {
-        self.enter_from(s.peer_addr().ok()?.ip().to_canonical())
+        self.enter_at(s.peer_addr().ok()?.ip().to_canonical(), s.try_clone().ok(), Instant::now())
     }
 
-    fn enter_from(&self, from: IpAddr) -> Option<Guest> {
+    fn enter_at(&self, from: IpAddr, s: Option<TcpStream>, now: Instant) -> Option<Guest> {
         let mut o = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let same = o.unproved.iter().filter(|a| **a == from).count();
+        // Those that took too long make room.
+        o.unproved.retain(|u| {
+            let late = now.saturating_duration_since(u.since) > MAX_HANDSHAKE;
+            if late && let Some(s) = &u.s {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            !late
+        });
+        let same = o.unproved.iter().filter(|u| u.from == from).count();
         if o.all >= MAX_OPEN || o.unproved.len() >= MAX_UNPROVED || same >= MAX_UNPROVED_EACH {
             return None;
         }
         o.all += 1;
-        o.unproved.push(from);
-        Some(Guest { door: self.clone(), unproved: Some(from) })
+        o.next += 1;
+        let number = o.next;
+        o.unproved.push(Stranger { number, from, since: now, s });
+        Some(Guest { door: self.clone(), number })
+    }
+
+    #[cfg(test)]
+    fn enter_from(&self, from: IpAddr) -> Option<Guest> {
+        self.enter_at(from, None, Instant::now())
     }
 }
 
 impl Guest {
     /// The other side proved it knows the link's secret.
     pub fn proved(&mut self) {
-        if let Some(from) = self.unproved.take() {
-            let mut o = self.door.0.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(i) = o.unproved.iter().position(|a| *a == from) {
-                o.unproved.swap_remove(i);
-            }
-        }
+        let mut o = self.door.0.lock().unwrap_or_else(|e| e.into_inner());
+        o.unproved.retain(|u| u.number != self.number);
     }
 }
 
@@ -151,8 +185,11 @@ fn recv_raw(s: &mut TcpStream, most: usize) -> std::io::Result<Vec<u8>> {
     if n > most {
         return Err(std::io::Error::other("frame too large"));
     }
-    let mut b = vec![0u8; n];
-    s.read_exact(&mut b)?;
+    // Memory is set aside as the bytes come, not for what was announced.
+    let mut b = Vec::with_capacity(n.min(1 << 20));
+    if s.take(n as u64).read_to_end(&mut b)? < n {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(b)
 }
 
@@ -200,9 +237,17 @@ fn pack(data: &[u8]) -> Vec<u8> {
     e.finish().unwrap_or_default()
 }
 
-fn unpack(data: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(data.len() * 6);
-    flate2::read::DeflateDecoder::new(data).read_to_end(&mut out)?;
+/// The most a file may be unpacked: a few packed bytes can stand for
+/// thousands. The biggest real ones are 320 to 400 MB (Smash's table with
+/// its 190 MB header; see MAX_FRAME).
+const MAX_FILE: usize = 1 << 30;
+
+fn unpack(data: &[u8], most: usize) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len().saturating_mul(6).min(most).min(64 << 20));
+    flate2::read::DeflateDecoder::new(data).take(most as u64 + 1).read_to_end(&mut out)?;
+    if out.len() > most {
+        return Err(std::io::Error::other("file too large"));
+    }
     Ok(out)
 }
 
@@ -214,9 +259,25 @@ pub struct Helper {
     pub addr: String,
     id: String,
     secret: Vec<u8>,
+    links: Option<PathBuf>,
 }
 
 impl Helper {
+    /// Whether this machine is still linked with the PC. (Without a list, as
+    /// with `swrc compile-helper`: yes. A list that can't be read: no.)
+    pub fn still_linked(&self) -> bool {
+        let Some(p) = &self.links else { return true };
+        // (Homeport replaces the file by renaming: tried again for a moment.)
+        for _ in 0..5 {
+            match std::fs::read_to_string(p) {
+                Ok(t) => return t.contains(&hex(&self.secret)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        false
+    }
+
     pub fn from_env() -> Option<Helper> {
         let addr = std::env::var("SWRC_HELPER").ok().filter(|a| !a.trim().is_empty())?;
         let id = std::env::var("SWRC_HELPER_ID").ok()?;
@@ -225,6 +286,7 @@ impl Helper {
             addr: addr.trim().to_owned(),
             id,
             secret,
+            links: std::env::var_os("SWRC_HELPER_LINKS").filter(|p| !p.is_empty()).map(PathBuf::from),
         })
     }
 
@@ -234,6 +296,7 @@ impl Helper {
             addr: addr.to_owned(),
             id: id.to_owned(),
             secret,
+            links: None,
         })
     }
 
@@ -301,10 +364,13 @@ pub fn compile(c: &mut Conn, flags: &[String], source: &[u8], limit: Option<crat
     }
     let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     let out = r.get("out").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
-    let obj = unpack(&c.recv()?)?;
-    if !ok && out.starts_with(REFUSED) {
+    // A refused file has no object behind it. (One from 0.4.1 or before
+    // sends an empty one; the connection isn't used again.)
+    if r.get("refused").and_then(|v| v.as_bool()) == Some(true) || (!ok && out.starts_with(REFUSED)) {
+        let out = if out.starts_with(REFUSED) { format!("{out}; its Homeport may be older") } else { out };
         return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, out));
     }
+    let obj = unpack(&c.recv()?, MAX_FILE)?;
     Ok(Some((ok, out, obj)))
 }
 
@@ -424,22 +490,53 @@ pub fn listen(port: u16, secret_hex: &str) -> std::io::Result<()> {
             let mut s = s;
             let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
             if json_raw(&mut s).is_ok_and(|h| h.get("kind").and_then(|k| k.as_str()) == Some("compile")) {
-                let _ = serve(s, Some(&secret), &mut guest);
+                let _ = serve(s, Some(&secret), &mut guest, &|| true);
             }
         });
     }
     Ok(())
 }
 
+/// What a linked machine is told when the switch is off (any version shows
+/// it, after "<this PC> can't compile for this machine:").
+pub const SWITCHED_OFF: &str = "compiling for linked computers is switched off there. In Homeport on that PC, open Link another computer and switch on \"Let linked computers compile on this PC\"";
+
+/// Settings of clang that come from the environment: none of them for
+/// another machine's file.
+const CLANG_ENV: &[&str] = &[
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "INCLUDE",
+    "CCC_OVERRIDE_OPTIONS",
+    "CCC_ADD_ARGS",
+    "CL",
+    "_CL_",
+    "DEPENDENCIES_OUTPUT",
+    "SUNPRO_DEPENDENCIES",
+    "CC_PRINT_OPTIONS",
+    "CC_PRINT_HEADERS",
+    "CC_LOG_DIAGNOSTICS",
+];
+
 /// Answers a "compile" connection (its hello already read) from the
 /// linked machine whose secret is `secret`; None when it isn't linked.
 /// `guest`: told when the other side has proved the secret.
-pub fn serve(s: TcpStream, secret: Option<&[u8]>, guest: &mut Guest) -> std::io::Result<()> {
-    serve_with(s, secret, guest, allowed)
+/// `allowed_here`: whether the PC's owner lets linked machines compile here
+/// (asked again for every file).
+pub fn serve(s: TcpStream, secret: Option<&[u8]>, guest: &mut Guest, allowed_here: &dyn Fn() -> bool) -> std::io::Result<()> {
+    serve_with(s, secret, guest, allowed_here, allowed)
+}
+
+/// Refuses a file, and ends the connection without sending an object: this
+/// version reads why, and compiles the file itself. 0.4.0 to 0.4.3 take it
+/// for a PC that went away, and do the same (an object, even an empty one,
+/// would be a compile error to them, which stops Prepare).
+fn refuse(c: &mut Conn, why: String) -> std::io::Result<()> {
+    c.send_json(serde_json::json!({ "ok": false, "refused": true, "out": why }))
 }
 
 /// `serve`, taking the flags `allowed` does.
-fn serve_with(mut s: TcpStream, secret: Option<&[u8]>, guest: &mut Guest, allowed: fn(&str) -> bool) -> std::io::Result<()> {
+fn serve_with(mut s: TcpStream, secret: Option<&[u8]>, guest: &mut Guest, allowed_here: &dyn Fn() -> bool, allowed: fn(&str) -> bool) -> std::io::Result<()> {
     let Some(secret) = secret else {
         return send_raw(&mut s, br#"{"error":"not linked"}"#);
     };
@@ -459,6 +556,9 @@ fn serve_with(mut s: TcpStream, secret: Option<&[u8]>, guest: &mut Guest, allowe
         sent: 0,
         got: 0,
     };
+    if !allowed_here() {
+        return c.send_json(serde_json::json!({ "error": SWITCHED_OFF }));
+    }
     let Some(clang) = helper_clang() else {
         return c.send_json(serde_json::json!({ "error": "this PC has no clang: install LLVM (winget install LLVM.LLVM)" }));
     };
@@ -481,17 +581,26 @@ fn serve_with(mut s: TcpStream, secret: Option<&[u8]>, guest: &mut Guest, allowe
                 .filter_map(|f| f.as_str().map(str::to_owned))
                 .collect();
             let limit = job_limit(&job);
-            let source = unpack(&c.recv()?)?;
-            if let Some(bad) = flags.iter().find(|f| !allowed(f)) {
-                c.send_json(serde_json::json!({ "ok": false, "out": format!("{REFUSED} {bad}") }))?;
-                c.send(&pack(&[]))?;
-                continue;
+            // Switched off since: the other machine compiles the rest.
+            if !allowed_here() {
+                return Ok(());
             }
+            let source = unpack(&c.recv()?, MAX_FILE)?;
+            if let Some(bad) = flags.iter().find(|f| !allowed(f)) {
+                return refuse(&mut c, format!("{REFUSED} {bad}"));
+            }
+            if let Err(why) = crate::source_check::check(&source) {
+                return refuse(&mut c, why);
+            }
+            // Nothing else is in the folder clang works in.
             let src = dir.join("job.i");
             let obj = dir.join("job.o");
             let _ = std::fs::remove_file(&obj);
             std::fs::write(&src, &source)?;
             let mut cmd = crate::compile::quiet(std::process::Command::new(&clang));
+            for v in CLANG_ENV {
+                cmd.env_remove(v);
+            }
             cmd.current_dir(&dir).args(&flags).args(["-x", "cpp-output", "-o"]).arg(&obj).arg(&src);
             // This PC's memory too (its own builds share the check).
             let gate = crate::compile::mem_gate();
@@ -530,11 +639,64 @@ pub(crate) mod tests {
                 std::thread::spawn(move || {
                     let mut s = s;
                     let _ = json_raw(&mut s);
-                    let _ = serve_with(s, Some(&key), &mut guest, takes);
+                    let _ = serve_with(s, Some(&key), &mut guest, &|| true, takes);
                 });
             }
         });
         Helper::new(&format!("127.0.0.1:{port}"), "test", &secret).unwrap()
+    }
+
+    /// How 0.4.0 asks for a file (its `compile`, as it was): an error means
+    /// "compile here instead", (false, ..) stops Prepare.
+    fn ask_0_4_0(c: &mut Conn, flags: &[String], source: &[u8]) -> std::io::Result<(bool, String, Vec<u8>)> {
+        c.send_json(job_message(flags, None))?;
+        c.send(&pack(source))?;
+        let r = c.recv_json()?;
+        let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let out = r.get("out").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+        let obj = unpack(&c.recv()?, MAX_FILE)?;
+        Ok((ok, out, obj))
+    }
+
+    /// 0.4.1's: the same, and a refused flag is an error too.
+    fn ask_0_4_1(c: &mut Conn, flags: &[String], source: &[u8]) -> std::io::Result<(bool, String, Vec<u8>)> {
+        let (ok, out, obj) = ask_0_4_0(c, flags, source)?;
+        if !ok && out.starts_with(REFUSED) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, out));
+        }
+        Ok((ok, out, obj))
+    }
+
+    /// The switch goes off during a build: files that come after are left
+    /// to the asking machine, of any version.
+    #[test]
+    fn switched_off_in_the_middle_of_a_build() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        if helper_clang().is_none() {
+            eprintln!("no clang here: skipped");
+            return;
+        }
+        let key = nonce();
+        type Ask = fn(&mut Conn, &[String], &[u8]) -> std::io::Result<(bool, String, Vec<u8>)>;
+        let asks: [Ask; 3] = [ask_0_4_0, ask_0_4_1, |c, f, s| compile(c, f, s, None).map(|r| r.unwrap())];
+        for ask in asks {
+            let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let at = l.local_addr().unwrap().to_string();
+            ASKED.store(0, Ordering::SeqCst);
+            // On for the connection and the first file.
+            let t = std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let _ = json_raw(&mut s);
+                let mut guest = Door::default().enter(&s).unwrap();
+                serve(s, Some(&key), &mut guest, &|| ASKED.fetch_add(1, Ordering::SeqCst) < 2)
+            });
+            let (mut c, _) = Helper::new(&at, "test", &hex(&key)).unwrap().connect().unwrap();
+            let flags = ["-c".to_string(), "--target=x86_64-unknown-linux-gnu".to_string()];
+            assert!(ask(&mut c, &flags, b"int a;\n").unwrap().0);
+            assert!(ask(&mut c, &flags, b"int b;\n").is_err());
+            t.join().unwrap().unwrap();
+        }
     }
 
     /// The CPU limit goes to the helper beside the clock; an older build's
@@ -584,6 +746,29 @@ pub(crate) mod tests {
         assert!(o.all == 0 && o.unproved.is_empty());
     }
 
+    /// Strangers that send a byte now and then to stay can't keep others out
+    /// for longer than a handshake may take.
+    #[test]
+    fn slow_strangers_are_put_out() {
+        let door = Door::default();
+        let start = Instant::now();
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        a.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let (b, _) = l.accept().unwrap();
+        let slow = door.enter_at(IpAddr::from([10, 0, 0, 1]), Some(b.try_clone().unwrap()), start).unwrap();
+        let mut proved = door.enter_at(IpAddr::from([10, 0, 0, 1]), None, start).unwrap();
+        proved.proved();
+        let _rest: Vec<Guest> = (1..MAX_UNPROVED).map(|i| door.enter_at(IpAddr::from([10, 0, 1, i as u8]), None, start).unwrap()).collect();
+        let you = IpAddr::from([10, 0, 0, 2]);
+        assert!(door.enter_at(you, None, start + Duration::from_secs(5)).is_none(), "full");
+        assert!(door.enter_at(you, None, start + MAX_HANDSHAKE + Duration::from_secs(1)).is_some());
+        // Its connection was closed, though its thread still holds it.
+        assert_eq!(a.read(&mut [0u8; 1]).unwrap(), 0);
+        drop(slow);
+        assert_eq!(door.0.lock().unwrap().unproved.len(), 0);
+    }
+
     /// A message larger than any handshake's is refused by its announced
     /// size, before the secret is proved, by both sides.
     #[test]
@@ -596,7 +781,7 @@ pub(crate) mod tests {
         let (b, _) = l.accept().unwrap();
         b.set_read_timeout(wait).unwrap();
         let mut guest = Door::default().enter(&b).unwrap();
-        let t = std::thread::spawn(move || serve(b, Some(&[1; 32]), &mut guest));
+        let t = std::thread::spawn(move || serve(b, Some(&[1; 32]), &mut guest, &|| true));
         json_raw(&mut a).unwrap();
         a.write_all(&(MAX_HELLO as u32 + 1).to_le_bytes()).unwrap();
         assert!(t.join().unwrap().unwrap_err().to_string().contains("too large"));
@@ -607,6 +792,52 @@ pub(crate) mod tests {
         json_raw(&mut b).unwrap();
         b.write_all(&(MAX_HELLO as u32 + 1).to_le_bytes()).unwrap();
         assert!(t.join().unwrap().unwrap_err().to_string().contains("too large"));
+    }
+
+    /// The owner's switch is off: the asking machine (of any version) gets
+    /// the reason, after both sides proved the link. One that isn't linked
+    /// learns nothing about it.
+    #[test]
+    fn switched_off_says_so() {
+        let key = nonce();
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let at = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let _ = json_raw(&mut s);
+                let mut guest = Door::default().enter(&s).unwrap();
+                let _ = serve(s, Some(&key), &mut guest, &|| false);
+            }
+        });
+        let said = |secret: &[u8]| Helper::new(&at, "test", &hex(secret)).unwrap().connect().err().unwrap().to_string();
+        assert!(said(&key).contains("switched off"));
+        assert!(!said(&nonce()).contains("switched off"));
+    }
+
+    /// This machine's owner unlinks the PC while a build runs.
+    #[test]
+    fn notices_that_the_pc_was_unlinked() {
+        let p = std::env::temp_dir().join(format!("swrc-links-{}.json", std::process::id()));
+        let mut h = Helper::new("127.0.0.1", "deck", &hex(&[7; 32])).unwrap();
+        assert!(h.still_linked(), "no list to look at");
+        h.links = Some(p.clone());
+        assert!(!h.still_linked(), "no links at all");
+        std::fs::write(&p, format!("[{{\"id\":\"pc\",\"secret\":\"{}\"}}]", hex(&[7; 32]))).unwrap();
+        assert!(h.still_linked());
+        // Linked anew: another secret.
+        std::fs::write(&p, format!("[{{\"id\":\"pc\",\"secret\":\"{}\"}}]", hex(&[8; 32]))).unwrap();
+        assert!(!h.still_linked());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_small_packet_cannot_fill_the_memory() {
+        let z = pack(&vec![0u8; 3 << 20]);
+        assert!(z.len() < 64 << 10);
+        assert!(unpack(&z, 2 << 20).is_err());
+        assert_eq!(unpack(&z, 3 << 20).unwrap().len(), 3 << 20);
+        // The biggest real files (measured, see MAX_FRAME) fit twice over.
+        assert!(MAX_FRAME >= 2 * (84 << 20) && MAX_FILE >= 2 * (400 << 20));
     }
 
     /// A helper on this machine compiles a preprocessed file for Linux and
@@ -629,10 +860,36 @@ pub(crate) mod tests {
         let (ok, out, obj) = compile(&mut c, &flags, src, None).unwrap().unwrap();
         assert!(ok, "{out}");
         assert_eq!(&obj[..4], b"ELF");
-        let bad = vec!["-fplugin=evil.so".to_string()];
-        let refused = compile(&mut c, &bad, src, None).unwrap_err();
-        assert_eq!(refused.kind(), std::io::ErrorKind::Unsupported);
-        assert!(refused.to_string().contains("-fplugin=evil.so"));
+        // Refused (flags, and sources that would read a file here): not a
+        // compile error, so the asking machine compiles the file itself.
+        let private = std::env::temp_dir().join(format!("homeport-private-{}", std::process::id()));
+        std::fs::write(&private, b"PRIVATE TEXT").unwrap();
+        let name = private.to_string_lossy().replace('\\', "/");
+        let refused = |flags: &[String], source: &str, why: &str| {
+            let (mut c, _) = h.connect().unwrap();
+            let e = compile(&mut c, flags, source.as_bytes(), None).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
+            assert!(e.to_string().contains(why) && !e.to_string().contains("PRIVATE"), "{source}: {e}");
+            for old in [ask_0_4_0, ask_0_4_1] {
+                let (mut c, _) = h.connect().unwrap();
+                assert!(old(&mut c, flags, source.as_bytes()).is_err(), "an error of the connection, not of the code");
+                let (mut c, _) = h.connect().unwrap();
+                assert!(old(&mut c, &["-c".to_string(), "--target=x86_64-unknown-linux-gnu".to_string()], b"int a;\n").unwrap().0, "others go on");
+            }
+        };
+        refused(&["-fplugin=evil.so".to_string()], "int a;\n", "-fplugin=evil.so");
+        for bad in [
+            format!("__asm__(\".incbin \\\"{name}\\\"\");\n"),
+            format!("__asm__(\"\\056incbin \\\"{name}\\\"\");\n"),
+            format!("#include \"{name}\"\n"),
+            format!("const char a[] = {{\n#embed \"{name}\"\n}};\n"),
+            format!("__asm__\u{a0}(\".incbin \\\"{name}\\\"\");\n"),
+            format!("\u{feff}__asm__(\".incbin \\\"{name}\\\"\");\n"),
+            format!("static void d(void) __attribute__((weakref(\".incbin\")));\nstatic void n(void) __attribute__((weakref(\"{name}\")));\nvoid f(void) {{ __asm__(\"%P0 %P1\" :: \"s\"(d), \"s\"(n)); }}\n"),
+        ] {
+            refused(&flags, &bad, "doesn't compile for linked computers");
+        }
+        let _ = std::fs::remove_file(&private);
         // The wrong secret gets nothing.
         let wrong = Helper::new(&h.addr, "test", &hex(&nonce())).unwrap();
         assert!(wrong.connect().is_err());

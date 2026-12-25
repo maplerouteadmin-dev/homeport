@@ -159,6 +159,48 @@ fn rec() -> &'static Mutex<Rec> {
     R.get_or_init(Default::default)
 }
 
+/// Where a handle's list was, for `State::current`.
+struct Rewritten {
+    region: (u64, u64),
+    /// Its place among the lists of that memory.
+    place: usize,
+    /// The frame it was last called in by this handle (0: never).
+    called: u64,
+}
+
+/// The lists recorded into one piece of command memory, with their places
+/// (the first recorded there is 0). Only those there are: dropped ones left
+/// an empty place each, and Fire Emblem: Three Houses, which adds its memory
+/// once and records into it for ever, went through all of them at each drop.
+#[derive(Default)]
+struct Places {
+    next: usize,
+    /// (list, place), both rising.
+    live: std::collections::VecDeque<(u64, usize)>,
+}
+
+impl Places {
+    fn push(&mut self, h: u64) {
+        self.live.push_back((h, self.next));
+        self.next += 1;
+    }
+
+    fn remove(&mut self, h: u64) {
+        if let Ok(i) = self.live.binary_search_by_key(&h, |l| l.0) {
+            self.live.remove(i);
+        }
+    }
+
+    fn get(&self, place: usize) -> Option<u64> {
+        let i = self.live.binary_search_by_key(&place, |l| l.1).ok()?;
+        Some(self.live[i].0)
+    }
+}
+
+/// The most of them kept (some 10 MB; Breath of the Wild fills 2,500 as it
+/// loads its first field).
+const MOST_REWRITTEN: usize = 1 << 18;
+
 #[derive(Default)]
 struct State {
     /// Command handle -> recorded ops, and the frame it was last recorded,
@@ -168,10 +210,9 @@ struct State {
     recent: crate::fasthash::FastMap<u64, std::collections::VecDeque<u64>>,
     /// Handles by the command memory (pool, offset) they were recorded into:
     /// dropped when that memory is given to a command buffer again.
-    by_region: crate::fasthash::FastMap<(u64, u64), Vec<u64>>,
-    /// Handles dropped that way from small memory -> the memory and their
-    /// place among its lists (see `current`).
-    rewritten: crate::fasthash::FastMap<u64, ((u64, u64), usize)>,
+    by_region: crate::fasthash::FastMap<(u64, u64), Places>,
+    /// Handles dropped that way from small memory (see `current`).
+    rewritten: crate::fasthash::FastMap<u64, Rewritten>,
     /// Where lists lie in command memory.
     spans: Spans,
     /// The memory and use of command buffers when their recording began.
@@ -389,6 +430,7 @@ fn start_completion_watcher(t: Arc<crate::vk::backend::Timeline>) {
     std::thread::Builder::new()
         .name("gpu completions".into())
         .spawn(move || {
+            let _stop = crate::vk::fault::StopOnPanic("GPU completion");
             loop {
                 let next = {
                     let mut p = t.pending.lock().unwrap();
@@ -400,10 +442,16 @@ fn start_completion_watcher(t: Arc<crate::vk::backend::Timeline>) {
                 let sems = [t.semaphore];
                 let values = [next.0];
                 let info = ash::vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values);
-                if unsafe { t.device.wait_semaphores(&info, 100_000_000) }.is_err() {
-                    continue;
+                match unsafe { t.device.wait_semaphores(&info, 100_000_000) } {
+                    Ok(()) => {}
+                    // (Waited for again for ever, every thread behind it.)
+                    Err(e @ ashvk::Result::ERROR_DEVICE_LOST) => crate::vk::fault::lost("vkWaitSemaphores", e),
+                    Err(_) => continue,
                 }
-                let done = unsafe { t.device.get_semaphore_counter_value(t.semaphore) }.unwrap_or(next.0);
+                let done = match unsafe { t.device.get_semaphore_counter_value(t.semaphore) } {
+                    Err(e @ ashvk::Result::ERROR_DEVICE_LOST) => crate::vk::fault::lost("vkWaitSemaphores", e),
+                    r => r.unwrap_or(next.0),
+                };
                 crate::vk::counters::land(done);
                 land_linear_targets();
                 let mut tag = 0;
@@ -472,6 +520,15 @@ fn note_linear_target(t: &Target) {
     if max == 0 {
         return;
     }
+    // SWRC_LINLOG=1: the bigger ones too, once each (not read back).
+    if t.linear_stride != 0 && t.width * t.height > max && crate::env_flag!("SWRC_LINLOG") {
+        static BIG: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        let mut big = BIG.lock().unwrap();
+        if !big.contains(&t.addr) {
+            big.push(t.addr);
+            eprintln!("[linear] too big to read back: {}x{} format 0x{:x} at 0x{:x}", t.width, t.height, t.format, t.addr);
+        }
+    }
     let mut l = LINEAR_TARGETS.lock().unwrap();
     let known = l.iter().position(|a| *a == t.addr);
     match (known, t.linear_stride != 0 && t.width * t.height <= max) {
@@ -538,10 +595,10 @@ pub(super) fn gpu() -> Option<MutexGuard<'static, Backend>> {
                 }
                 let prebuilding = PREBUILDING.load(std::sync::atomic::Ordering::Relaxed);
                 if !crate::env_flag!("SWRC_NO_WARM") && !prebuilding {
-                    let _ = std::thread::Builder::new().name("swrc-pipeline-warm".into()).spawn(warm_pipelines);
+                    warm_pass("swrc-pipeline-warm", warm_pipelines);
                 }
                 if b.dev.gpl && !prebuilding {
-                    let _ = std::thread::Builder::new().name("swrc-pipeline-libs".into()).spawn(compile_libraries);
+                    warm_pass("swrc-pipeline-libs", compile_libraries);
                 }
                 Some(Mutex::new(b))
             }
@@ -625,6 +682,15 @@ struct Queue {
     presents: Mutex<std::collections::VecDeque<u64>>,
 }
 
+/// Adds a job's time to the 60 fps measurement when dropped (headroom.rs).
+struct HeadroomJob(std::time::Instant);
+
+impl Drop for HeadroomJob {
+    fn drop(&mut self) {
+        crate::headroom::gpu_job(self.0);
+    }
+}
+
 /// The GPU queue: one thread runs submissions and presents in order.
 fn queue() -> &'static Queue {
     static Q: OnceLock<Queue> = OnceLock::new();
@@ -633,6 +699,7 @@ fn queue() -> &'static Queue {
         std::thread::Builder::new()
             .name("gpu queue".into())
             .spawn(move || {
+                let _stop = crate::vk::fault::StopOnPanic("graphics");
                 crate::crash::profile_this_thread();
                 let mut executed = 0u64;
                 let completed = |n: u64| {
@@ -691,6 +758,7 @@ fn queue() -> &'static Queue {
                     };
                     executed += 1;
                     LAST_JOB.store(executed, std::sync::atomic::Ordering::Relaxed);
+                    let _ran = HeadroomJob(std::time::Instant::now());
                     match job {
                         Job::Submit(mut x, lists) => {
                             let _t = Timed(&SUBMIT_US, std::time::Instant::now());
@@ -737,6 +805,7 @@ fn queue() -> &'static Queue {
                             None => completed(executed),
                         },
                         Job::Present(mut x, window, index) => {
+                            crate::vk::fault::lose_at(PRESENTS.load(std::sync::atomic::Ordering::Relaxed) + 1);
                             present(&mut x, window, index);
                             // A frame read back from the GPU is shown once
                             // the copy completes; others are shown now.
@@ -855,6 +924,7 @@ fn pace(interval: u32) {
     if shown < until || shown >= from {
         return;
     }
+    crate::headroom::interval(interval);
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap();
     let now = std::time::Instant::now();
@@ -954,10 +1024,13 @@ pub fn after_unlock() {
             if t > now {
                 std::thread::sleep(t - now);
             }
+            crate::headroom::paced(now, std::time::Instant::now());
             frame_time_histogram();
         }
         if let Some(v) = pace_vb {
+            let now = std::time::Instant::now();
             crate::vsync::wait_until(v);
+            crate::headroom::paced(now, std::time::Instant::now());
             frame_time_histogram();
         }
     });
@@ -1899,6 +1972,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     if crate::vk::gpu_copies() && g.fill_buffer(&c.k.mem, addr, size, op.x[3] as u32) {
                         continue;
                     }
+                    g.settle_for_cpu(addr, size);
                 }
                 const PART: u64 = 0x10_0000;
                 let words = (op.x[3] as u32).to_le_bytes().repeat(size.min(PART) as usize / 4);
@@ -1920,6 +1994,8 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     if crate::vk::gpu_copies() && g.copy_buffer(&c.k.mem, op.x[1], op.x[2], op.x[3]) {
                         continue;
                     }
+                    g.settle_for_cpu(op.x[1], op.x[3]);
+                    g.settle_for_cpu(op.x[2], op.x[3]);
                 }
                 if let Err(e) = c.k.mem.copy(op.x[2], op.x[1], op.x[3]) {
                     gpu_error(c, "buffer copy", format!("0x{e:x}"));
@@ -1967,6 +2043,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
             | K::DrawElementsBaseVertex
             | K::DrawElementsInstanced
             | K::DrawElementsIndirect
+            | K::MultiDrawElementsIndirectCount
                 if HIDDEN.load(std::sync::atomic::Ordering::Relaxed) => {}
             // Samples-passed counter (type 1) resets and reports bracket an
             // occlusion test's box (vk/occlusion.rs).
@@ -2154,6 +2231,17 @@ fn texels(c: &mut Call, write: bool, strides: (u64, u64)) {
     let view = if c.arg(1) == 0 { Vec::new() } else { c.k.mem.read_vec(c.arg(1), VIEW_CAPTURE).unwrap_or_default() };
     let (layer, level) = view_sub(&view);
     r.z += layer as i32;
+    if crate::env_flag!("SWRC_COPYLOG") && c.k.hle.first_report(&format!("texels:{write}:{:x}:{level}", t.addr)) {
+        c.k.log_line(format!(
+            "[copy] {} texels 0x{:x} {}x{} fmt 0x{:x} linear stride {} level {level} region {r:?} data 0x{data:x}",
+            if write { "write" } else { "read" },
+            t.addr,
+            t.width,
+            t.height,
+            t.format,
+            t.linear_stride
+        ));
+    }
     // A read waits for the GPU work queued. A write does not: as on the
     // console the bytes are in guest memory at once, and the GPU queue loads
     // them in order with the work before it. (Metroid Dread writes its
@@ -2401,6 +2489,25 @@ impl Drop for Timed {
     }
 }
 
+/// Runs a warm-up pass on a thread of its own; after the last one the
+/// pipeline cache is saved once (during them it is not saved every few
+/// pipelines: `vk::pipeline::warm_pass_begin`).
+fn warm_pass(name: &str, pass: fn()) {
+    crate::vk::pipeline::warm_pass_begin();
+    let run = move || {
+        pass();
+        if crate::vk::pipeline::warm_pass_end()
+            && let Some(mut g) = gpu()
+        {
+            let g = &mut *g;
+            g.res.pipelines.save_after_warm(&g.dev);
+        }
+    };
+    if std::thread::Builder::new().name(name.into()).spawn(run).is_err() {
+        crate::vk::pipeline::warm_pass_end();
+    }
+}
+
 /// Builds the pipelines of earlier runs (the warm-up list) in the
 /// background, so area changes and battle starts find them ready instead of
 /// building dozens in one frame. Only the layout and modules are made under
@@ -2534,6 +2641,8 @@ pub fn prebuild(threads: usize, progress: &(dyn Fn(usize, usize) + Sync)) -> Opt
     let threads = threads.max(1);
     let chunk = 16;
     let next = std::sync::atomic::AtomicUsize::new(0);
+    // Saved once, below.
+    crate::vk::pipeline::warm_pass_begin();
     std::thread::scope(|s| {
         if gpl {
             s.spawn(|| compile_libraries_on(threads.div_ceil(2).max(1)));
@@ -2553,6 +2662,7 @@ pub fn prebuild(threads: usize, progress: &(dyn Fn(usize, usize) + Sync)) -> Opt
             });
         }
     });
+    crate::vk::pipeline::warm_pass_end();
     if let Some(mut g) = gpu() {
         let g = &mut *g;
         g.res.pipelines.save_now(&g.dev);
@@ -2639,12 +2749,46 @@ fn compile_libraries_on(threads: usize) {
     }
 }
 
+/// The frame a live "DELTASCAN" line starts at (0: none).
+pub static DELTA_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The words a live "TRACK" line asked for: (address, words).
+static TRACKED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+pub fn track(list: Vec<(u64, u64)>) {
+    *TRACKED.lock().unwrap() = list;
+}
+
+/// Appends this frame's time (ms) and the tracked words to track.csv.
+fn track_frame(c: &mut Exec, n: u64) {
+    use std::io::Write;
+    static OUT: Mutex<Option<(std::time::Instant, std::io::BufWriter<std::fs::File>)>> = Mutex::new(None);
+    let list = TRACKED.lock().unwrap().clone();
+    let mut out = OUT.lock().unwrap();
+    if list.is_empty() {
+        *out = None;
+        return;
+    }
+    if out.is_none() {
+        *out = std::fs::OpenOptions::new().create(true).append(true).open("track.csv").ok().map(|f| (std::time::Instant::now(), std::io::BufWriter::new(f)));
+    }
+    let Some((t, f)) = out.as_mut() else { return };
+    let mut line = format!("{n},{:.3}", t.elapsed().as_secs_f64() * 1e3);
+    for (a, words) in list {
+        for i in 0..words {
+            line += &format!(",{}", f32::from_bits(c.k.mem.read_u32(a + 4 * i).unwrap_or(0)));
+        }
+    }
+    let _ = writeln!(f, "{line}");
+    let _ = f.flush();
+}
+
 /// Debugging the title's state by its memory (finding its frame step):
 /// SWRC_SCAN=f32:VALUE@N or u32:VALUE@N lists the writable guest addresses
 /// holding VALUE at frame N (to scan_<N>.txt); SWRC_SCAN_KEEP=FILE@N keeps
 /// those of FILE that still hold it at frame N; SWRC_POKE=ADDR=f32:VALUE[,..]
 /// writes values at every frame from SWRC_POKE_FROM (default 1).
 fn memory_tools(c: &mut Exec, n: u64) {
+    track_frame(c, n);
     let parse = |v: &str| -> Option<(bool, u32)> {
         let (ty, val) = v.split_once(':')?;
         match ty {
@@ -2712,9 +2856,9 @@ fn memory_tools(c: &mut Exec, n: u64) {
             crate::crash::arm_watch(a, it.next().and_then(hex).unwrap_or(4));
         }
     }
-    if let Some(spec) = crate::envs::var("SWRC_POKE")
-        && n >= crate::envs::var("SWRC_POKE_FROM").and_then(|v| v.parse().ok()).unwrap_or(1)
-    {
+    let live = crate::input::LIVE_POKE.lock().unwrap().clone();
+    let set = crate::envs::var("SWRC_POKE").filter(|_| n >= crate::envs::var("SWRC_POKE_FROM").and_then(|v| v.parse().ok()).unwrap_or(1));
+    if let Some(spec) = (!live.is_empty()).then_some(live).or(set.map(|s| s.to_string())) {
         for item in spec.split(',') {
             let Some((addr, what)) = item.split_once('=') else { continue };
             let (Ok(addr), Some((_, bits))) = (u64::from_str_radix(addr.trim_start_matches("0x"), 16), parse(what)) else {
@@ -2735,7 +2879,8 @@ fn delta_scan(c: &mut Exec, n: u64) {
     type Snapshot = (u64, Vec<(u64, Vec<u8>)>);
     static SNAP: Mutex<Option<Snapshot>> = Mutex::new(None);
     static CANDS: Mutex<Vec<(u64, u8, f64)>> = Mutex::new(Vec::new());
-    let Some(at) = crate::envs::var("SWRC_DELTA_SCAN").and_then(|v| v.parse::<u64>().ok()) else {
+    let live = DELTA_AT.load(std::sync::atomic::Ordering::Relaxed);
+    let Some(at) = (live != 0).then_some(live).or_else(|| crate::envs::var("SWRC_DELTA_SCAN").and_then(|v| v.parse::<u64>().ok())) else {
         return;
     };
     if n == at {
@@ -2801,7 +2946,7 @@ fn delta_scan(c: &mut Exec, n: u64) {
                 0 => {
                     let v = f32::from_bits(c.k.mem.read_u32(*a).unwrap_or(0));
                     let d = v as f64 - f32::from_bits(p as u32) as f64;
-                    ((d - d0).abs() < 2e-4 + d0.abs() * 1e-3, format!("{v}"))
+                    ((d - d0).abs() < 2e-4 + d0.abs() * if crate::env_flag!("SWRC_DELTA_MOVE") { 0.4 } else { 1e-3 }, format!("{v}"))
                 }
                 1 => {
                     let v = c.k.mem.read_u32(*a).unwrap_or(0);
@@ -2855,6 +3000,7 @@ fn is_draw(k: K) -> bool {
             | K::DrawArraysInstanced
             | K::DrawElementsInstanced
             | K::DrawElementsIndirect
+            | K::MultiDrawElementsIndirectCount
     )
 }
 
@@ -2924,12 +3070,34 @@ impl State {
     /// Breath of the Wild records three small lists of vertex bindings,
     /// records them again for another buffer, and calls them by the first
     /// handles every frame outdoors.
-    fn current(&self, h: u64) -> u64 {
+    fn current(&mut self, h: u64) -> u64 {
         if self.lists.contains_key(&h) {
             return h;
         }
-        let now = self.rewritten.get(&h).and_then(|(region, i)| self.by_region.get(region)?.get(*i));
-        now.copied().unwrap_or(h)
+        let Some(r) = self.rewritten.get_mut(&h) else { return h };
+        r.called = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+        self.by_region.get(&r.region).and_then(|l| l.get(r.place)).unwrap_or(h)
+    }
+
+    /// Remembers where the list `h` was, its memory being recorded into
+    /// again. With `most` of them, a quarter go: those never called since,
+    /// then those called longest ago, the oldest first. (Not simply the
+    /// oldest: Breath of the Wild calls some by their first handles all the
+    /// time. And not the new ones, as it was: late in a long session, what
+    /// was recorded again was missing.)
+    fn remember(&mut self, h: u64, region: (u64, u64), place: usize, most: usize) {
+        if self.rewritten.len() >= most {
+            let mut old: Vec<(u64, u64)> = self.rewritten.iter().map(|(h, r)| (r.called, *h)).collect();
+            let n = (most / 4).max(1).min(old.len());
+            old.select_nth_unstable(n - 1);
+            for (_, h) in &old[..n] {
+                self.rewritten.remove(h);
+            }
+            if crate::env_flag!("SWRC_CMDSTATS") {
+                eprintln!("[cmdstats] {n} of {} old handles forgotten, {} of them called before", old.len(), old[..n].iter().filter(|o| o.0 > 0).count());
+            }
+        }
+        self.rewritten.insert(h, Rewritten { region, place, called: 0 });
     }
 }
 
@@ -3012,9 +3180,9 @@ fn drop_list(s: &mut State, h: u64, now: u64) {
     if let Some(region) = s.spans.remove(h)
         && let Some(hs) = s.by_region.get_mut(&region)
     {
-        // (Its place stays, empty: `current` goes by them.)
-        hs.iter_mut().filter(|x| **x == h).for_each(|x| *x = 0);
-        if hs.iter().all(|x| *x == 0) {
+        // (The others keep their places: `current` goes by them.)
+        hs.remove(h);
+        if hs.live.is_empty() {
             s.by_region.remove(&region);
         }
     }
@@ -3024,24 +3192,47 @@ fn drop_list(s: &mut State, h: u64, now: u64) {
     }
 }
 
+/// Frees recorded lists on a thread of its own: each command owns its
+/// memory, and freeing a frame's lists took the game's main thread 4% of its
+/// time in Bayonetta 3 (with the state lock held, too). Too many waiting:
+/// freed here.
+fn free_later(lists: Vec<Arc<Vec<Op>>>) {
+    static TX: std::sync::LazyLock<Option<std::sync::mpsc::SyncSender<Vec<Arc<Vec<Op>>>>>> = std::sync::LazyLock::new(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Arc<Vec<Op>>>>(256);
+        std::thread::Builder::new().name("nvn-free".into()).spawn(move || rx.into_iter().for_each(drop)).ok().map(|_| tx)
+    });
+    if !lists.is_empty()
+        && let Some(tx) = TX.as_ref()
+    {
+        let _ = tx.try_send(lists);
+    }
+}
+
 /// AddCommandMemory(cmd, pool, offset, size): the lists recorded into that
 /// memory before are gone (it will be written over).
 fn add_command_memory(cb: u64, region: (u64, u64), size: u64) {
+    let mut gone = Vec::new();
     let mut s = state().lock().unwrap();
     if let Some(old) = s.by_region.remove(&region) {
-        for (i, h) in old.into_iter().enumerate().filter(|(_, h)| *h != 0) {
-            if size <= SMALL_COMMANDS && s.rewritten.len() < 1 << 16 {
-                s.rewritten.insert(h, (region, i));
+        for (h, place) in old.live {
+            if size <= SMALL_COMMANDS {
+                // SWRC_REWRITTEN=N: room for N (testing).
+                static MOST: std::sync::LazyLock<usize> =
+                    std::sync::LazyLock::new(|| crate::envs::var("SWRC_REWRITTEN").and_then(|v| v.parse().ok()).unwrap_or(MOST_REWRITTEN));
+                s.remember(h, region, place, *MOST);
             }
             let l = s.lists.remove(&h);
             s.spans.remove(h);
             if crate::env_flag!("SWRC_CMDSTATS") {
                 let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
-                DROPPED.lock().unwrap().insert(h, ("reused", now, l.map_or(0, |l| l.0.iter().filter(|o| is_draw(o.kind)).count()), region));
+                let draws = l.as_ref().map_or(0, |l| l.0.iter().filter(|o| is_draw(o.kind)).count());
+                DROPPED.lock().unwrap().insert(h, ("reused", now, draws, region));
             }
+            gone.extend(l.map(|l| l.0));
         }
     }
     drop(s);
+    free_later(gone);
     let mut r = rec().lock().unwrap();
     let e = r.memory.entry(cb).or_default();
     e.region = region;
@@ -3057,13 +3248,14 @@ fn present(c: &mut Exec, window: u64, index: u32) {
     if n.is_multiple_of(300) && crate::env_flag!("SWRC_CMDSTATS") {
         use std::sync::atomic::Ordering::Relaxed;
         let v: Vec<u64> = CMDSTATS.iter().map(|a| a.swap(0, Relaxed)).collect();
-        let (recording, kept) = {
+        let (recording, kept, places, rewritten) = {
             let s = state().lock().unwrap();
-            (rec().lock().unwrap().recording.len(), s.lists.len())
+            let places = s.by_region.values().map(|l| l.live.len()).max().unwrap_or(0);
+            (rec().lock().unwrap().recording.len(), s.lists.len(), places, s.rewritten.len())
         };
         eprintln!(
-            "[cmdstats] frames to {n}: recorded {} lists ({} draws), submitted {} lists ({} draws); {} buffers recording now, {} lists kept",
-            v[0], v[1], v[2], v[3], recording, kept
+            "[cmdstats] frames to {n}: recorded {} lists ({} draws), submitted {} lists ({} draws); {} buffers recording now, {} lists kept, at most {} in one memory, {} old handles",
+            v[0], v[1], v[2], v[3], recording, kept, places, rewritten
         );
     }
     memory_tools(c, n);
@@ -3263,6 +3455,9 @@ fn present(c: &mut Exec, window: u64, index: u32) {
                     (b - l.1) as f64 / 120.0
                 ));
                 *l = (p, b, d);
+                if crate::vk::updates::pass_log() {
+                    c.k.log_line(format!("[passes] {}", g.pass_log.report(120)));
+                }
                 static SELF: Mutex<(u64, u64)> = Mutex::new((0, 0));
                 let (now, mut l) = ((g.stats.loops, g.stats.self_copies), SELF.lock().unwrap());
                 if now != *l {
@@ -3469,7 +3664,7 @@ fn present(c: &mut Exec, window: u64, index: u32) {
         },
         format,
         block_linear: t.linear_stride == 0,
-        block_height_log2: t.tile_h,
+        block_height_log2: t.tile_h & 0xF,
     };
     let Ok(bytes) = c.k.mem.read_vec(t.addr, surface.byte_size()) else { return };
     let mut frame = crate::display::decode(&surface, &bytes);
@@ -3759,7 +3954,58 @@ fn show_on(system: &crate::services::System, n: u64, frame: crate::display::Fram
 
 #[cfg(test)]
 mod span_tests {
-    use super::Spans;
+    use super::{Places, Spans, State, drop_list};
+
+    /// One memory recorded into for ever, its lists dropped as newer ones
+    /// come: nothing is kept of those that are gone, whatever stays.
+    #[test]
+    fn dropped_lists_leave_nothing_behind() {
+        let mut s = State::default();
+        s.by_region.entry((7, 0)).or_default().push(1);
+        s.spans.add(1, (7, 0), 0, 0);
+        for h in 2..5000u64 {
+            s.by_region.entry((7, 0)).or_default().push(h);
+            s.spans.add(h, (7, 0), 0, 0);
+            if h > 10 {
+                drop_list(&mut s, h - 8, 0);
+            }
+        }
+        let p = &s.by_region[&(7, 0)];
+        // The first list stays all along, in its place; so do the last ones.
+        assert!(p.live.len() < 16, "{}", p.live.len());
+        assert_eq!((p.get(0), p.get(4998), p.get(100)), (Some(1), Some(4999), None));
+    }
+
+    #[test]
+    fn places_stay_when_a_list_before_goes() {
+        let mut p = Places::default();
+        [10, 11, 12].into_iter().for_each(|h| p.push(h));
+        p.remove(11);
+        p.remove(99);
+        p.push(13);
+        assert_eq!([0, 1, 2, 3, 4].map(|i| p.get(i)), [Some(10), None, Some(12), Some(13), None]);
+    }
+
+    /// With the table of rewritten lists full, new ones still get in, and
+    /// those the title calls by their old handles stay.
+    #[test]
+    fn a_full_table_of_rewritten_lists_forgets_the_unused() {
+        let mut s = State::default();
+        // Handle 1's memory now holds list 1_000_000.
+        s.by_region.entry((7, 0)).or_default().push(1_000_000);
+        s.remember(1, (7, 0), 0, 64);
+        s.rewritten.get_mut(&1).unwrap().called = 5;
+        for h in 2..1000 {
+            s.remember(h, (7, 0x100), 0, 64);
+            assert!(s.rewritten.len() <= 64);
+            assert!(s.rewritten.contains_key(&h));
+        }
+        assert_eq!(s.current(1), 1_000_000);
+        // The newest of the others are there, the oldest are not.
+        assert!(s.rewritten.contains_key(&960) && !s.rewritten.contains_key(&2));
+        // A handle nobody knows stays as it is.
+        assert_eq!(s.current(2), 2);
+    }
 
     #[test]
     fn lists_under_newer_ones_are_found() {

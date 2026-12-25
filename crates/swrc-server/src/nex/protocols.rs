@@ -12,6 +12,11 @@ pub const RENDEZ_VOUS_PID: u64 = 257049437023956657;
 
 const CORE_NOT_IMPLEMENTED: u32 = 0x8001_0002;
 const RV_INVALID_USERNAME: u32 = 0x8003_0064;
+const RV_INVALID_PASSWORD: u32 = 0x8003_0065;
+/// RendezVous::PermissionDenied.
+const RV_PERMISSION_DENIED: u32 = 0x8003_006a;
+/// The biggest fighter record kept (Smash's are 25 bytes).
+const MAX_RECORD: usize = 4 << 10;
 const INVALID_ARGUMENT: u32 = 0x8001_000a;
 /// RendezVous::SessionVoid: no such session.
 const RV_SESSION_VOID: u32 = 0x8003_006c;
@@ -42,22 +47,21 @@ pub fn call(server: &GameServer, conn: &mut Conn, port: u8, msg: &[u8]) -> Optio
     match result {
         Ok(data) => {
             log(format!("nex {}: {proto}.{method} -> ok ({} bytes)", server.game, data.len()));
-            if std::env::var_os("SWRC_NEX_TRACE").is_some() {
-                if !params.is_empty() {
+            if crate::trace() {
+                if !params.is_empty() && proto != 10 {
                     log(format!("nex {}:   params {}", server.game, hex(&params[..params.len().min(4000)])));
                 }
-                if !data.is_empty() {
+                if !data.is_empty() && proto != 10 {
                     log(format!("nex {}:   reply {}", server.game, hex(&data[..data.len().min(4000)])));
                 }
             }
             body.u8(1).u32(call_id).u32(method | 0x8000).bytes(&data);
         }
         Err(code) => {
-            log(format!(
-                "nex {}: {proto}.{method} -> error 0x{code:08x}; params {}",
-                server.game,
-                hex(&params[..params.len().min(600)])
-            ));
+            // (A sign-in's parameters hold the player's proof and the
+            // invite's key: never in the log.)
+            let shown = if proto == 10 || !crate::trace() { String::new() } else { format!("; params {}", hex(&params[..params.len().min(600)])) };
+            log(format!("nex {}: {proto}.{method} -> error 0x{code:08x}{shown}", server.game));
             body.u8(0).u32(code).u32(call_id);
         }
     }
@@ -73,11 +77,34 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// The session id a call that changes a session starts with, if the caller
+/// is in that session (or owns it).
+fn own_session(conn: &Conn, p: &[u8]) -> Result<u32, u32> {
+    let gid = In::new(p).u32().ok_or(INVALID_ARGUMENT)?;
+    may_change(conn, gid).map(|()| gid)
+}
+
+fn may_change(conn: &Conn, gid: u32) -> Result<(), u32> {
+    match super::matchmake::is_in(gid, conn.pid) {
+        None => Err(RV_SESSION_VOID),
+        Some(false) => {
+            log(format!("nex: {} may not change session {gid}: not in it", conn.pid));
+            Err(RV_PERMISSION_DENIED)
+        }
+        Some(true) => Ok(()),
+    }
+}
+
 fn dispatch(server: &GameServer, conn: &mut Conn, port: u8, proto: u16, method: u32, p: &[u8]) -> Result<Vec<u8>, u32> {
+    // The sign-in server gives out tickets, the game server is for players
+    // who came with one.
+    if (port == 1) != (proto == 10) || (port != 1 && conn.pid == 0) {
+        return Err(CORE_NOT_IMPLEMENTED);
+    }
     match (port, proto, method) {
         // Ticket service: ValidateAndRequestTicketWithParam.
-        (1, 10, 6) => validate_and_request_ticket(server, p),
-        (1, 10, 3) => request_ticket(server, p),
+        (1, 10, 6) => validate_and_request_ticket(server, conn, p),
+        (1, 10, 3) => request_ticket(server, conn, p),
         // Secure connection: Register / RegisterEx.
         (_, 11, 1 | 4) => register(conn, p),
         // Secure connection: TestConnectivity / UpdateURLs / ReplaceURL / SendReport.
@@ -86,7 +113,7 @@ fn dispatch(server: &GameServer, conn: &mut Conn, port: u8, proto: u16, method: 
             let mut i = In::new(p);
             let (old, new) = (i.string().ok_or(INVALID_ARGUMENT)?, i.string().ok_or(INVALID_ARGUMENT)?);
             keep_station(conn, &new);
-            log(format!("nex {}: {} replaces {old} with {new}", server.game, conn.pid));
+            log(format!("nex {}: {} replaces {} with {}", server.game, conn.pid, crate::plain(&old), crate::plain(&new)));
             Ok(Vec::new())
         }
         (_, 11, 5 | 6 | 8) => Ok(Vec::new()),
@@ -131,8 +158,11 @@ fn dispatch(server: &GameServer, conn: &mut Conn, port: u8, proto: u16, method: 
         (_, 115, 82) => {
             let (_, rec) = In::new(p).structure().ok_or(INVALID_ARGUMENT)?;
             let fighter = *rec.first().ok_or(INVALID_ARGUMENT)?;
-            let key = format!("{}/{}/{fighter}", server.game, conn.pid);
-            server.store.change(|d| d.fighter_records.insert(key, rec.to_vec()));
+            let owner = format!("{}/{}/", server.game, conn.pid);
+            let key = format!("{owner}{fighter}");
+            if rec.len() > MAX_RECORD || server.store.change(|d| d.keep_blob(true, &owner, key, rec.to_vec())).is_err() {
+                log(format!("nex {}: no room for a fighter record of {}", server.game, conn.pid));
+            }
             Ok(Vec::new())
         }
         (_, 115, 84) => {
@@ -182,7 +212,7 @@ fn dispatch(server: &GameServer, conn: &mut Conn, port: u8, proto: u16, method: 
             super::matchmake::find(gid).ok_or(RV_SESSION_VOID)
         }
         (_, 109, 36) => {
-            let gid = In::new(p).u32().ok_or(INVALID_ARGUMENT)?;
+            let gid = own_session(conn, p)?;
             let pw = super::matchmake::set_system_password(gid).ok_or(RV_SESSION_VOID)?;
             let mut o = Out::default();
             o.string(&pw);
@@ -196,7 +226,7 @@ fn dispatch(server: &GameServer, conn: &mut Conn, port: u8, proto: u16, method: 
             let (_, param) = In::new(p).structure().ok_or(INVALID_ARGUMENT)?;
             let code = In::new(param).string().ok_or(INVALID_ARGUMENT)?;
             let found = super::matchmake::by_codeword(&server.game, &code);
-            log(format!("nex {}: arena search for {code:?}: {found:?}", server.game));
+            log(format!("nex {}: arena search for {}: {found:?}", server.game, crate::traced(&code)));
             let mut o = Out::default();
             o.u32(found.ok_or(RV_SESSION_VOID)?);
             Ok(o.0)
@@ -290,7 +320,7 @@ fn dispatch(server: &GameServer, conn: &mut Conn, port: u8, proto: u16, method: 
         }
         // Match making: the participants' station URLs.
         (_, 21, 41) => {
-            let gid = In::new(p).u32().ok_or(INVALID_ARGUMENT)?;
+            let gid = own_session(conn, p)?;
             let urls = super::matchmake::station_urls(gid, conn.pid).ok_or(RV_SESSION_VOID)?;
             let mut o = Out::default();
             o.u32(urls.len() as u32);
@@ -328,9 +358,9 @@ fn dispatch(server: &GameServer, conn: &mut Conn, port: u8, proto: u16, method: 
                     let mut o = Out::default();
                     o.string(&probe);
                     super::post(pid, 3, 2, o.0);
-                    log(format!("nex {}: {} asks {pid} to probe {probe}", server.game, conn.pid));
+                    log(format!("nex {}: {} asks {pid} to probe {}", server.game, conn.pid, crate::plain(&probe)));
                 } else {
-                    log(format!("nex {}: probe target with no player: {t}", server.game));
+                    log(format!("nex {}: probe target with no player: {}", server.game, crate::plain(t)));
                 }
             }
             Ok(Vec::new())
@@ -338,7 +368,7 @@ fn dispatch(server: &GameServer, conn: &mut Conn, port: u8, proto: u16, method: 
         // Match making: UnregisterGathering(s) -> true.
         (_, 21, 2) => {
             let gid = In::new(p).u32().ok_or(INVALID_ARGUMENT)?;
-            super::matchmake::remove(gid);
+            super::matchmake::close(gid, conn.pid);
             Ok(vec![1])
         }
         // Match Making Ext 50.1 EndParticipation(gid, message) -> bool: a
@@ -352,13 +382,15 @@ fn dispatch(server: &GameServer, conn: &mut Conn, port: u8, proto: u16, method: 
             let mut i = In::new(p);
             let n = i.u32().ok_or(INVALID_ARGUMENT)?;
             for _ in 0..n {
-                super::matchmake::remove(i.u32().ok_or(INVALID_ARGUMENT)?);
+                super::matchmake::close(i.u32().ok_or(INVALID_ARGUMENT)?, conn.pid);
             }
             Ok(vec![1])
         }
         // Open/close participation, update session/attributes: accepted.
         // UpdateMatchmakeSessionPart: carries the game's own Dodo Code.
         (_, 109, 44) => {
+            let (_, u) = In::new(p).structure().ok_or(INVALID_ARGUMENT)?;
+            own_session(conn, u)?;
             if super::matchmake::update_part(p).is_none() {
                 log(format!("nex {}: session update not understood", server.game));
             }
@@ -369,7 +401,7 @@ fn dispatch(server: &GameServer, conn: &mut Conn, port: u8, proto: u16, method: 
             let found = super::matchmake::find_code(p)
                 .and_then(|c| super::matchmake::by_codeword(&server.game, &c))
                 .and_then(super::matchmake::find);
-            log(format!("nex {}: search for {:?} -> {}", server.game, super::matchmake::find_code(p), if found.is_some() { "found" } else { "none" }));
+            log(format!("nex {}: search for {} -> {}", server.game, crate::traced(super::matchmake::find_code(p).unwrap_or_default()), if found.is_some() { "found" } else { "none" }));
             let mut o = Out::default();
             o.u32(found.is_some() as u32);
             if let Some(f) = found {
@@ -379,7 +411,7 @@ fn dispatch(server: &GameServer, conn: &mut Conn, port: u8, proto: u16, method: 
         }
         // Close/OpenParticipation (gid).
         (_, 109, 1 | 2) => {
-            let gid = In::new(p).u32().ok_or(INVALID_ARGUMENT)?;
+            let gid = own_session(conn, p)?;
             super::matchmake::edit_head(gid, |h| h.open = (method == 2) as u8);
             Ok(Vec::new())
         }
@@ -387,6 +419,7 @@ fn dispatch(server: &GameServer, conn: &mut Conn, port: u8, proto: u16, method: 
         (_, 109, 8) => {
             let mut i = In::new(p);
             let (gid, at, v) = (i.u32().ok_or(INVALID_ARGUMENT)?, i.u32().ok_or(INVALID_ARGUMENT)?, i.u32().ok_or(INVALID_ARGUMENT)?);
+            may_change(conn, gid)?;
             super::matchmake::edit_head(gid, |h| {
                 if let Some(a) = h.attributes.get_mut(at as usize) {
                     *a = v;
@@ -400,6 +433,7 @@ fn dispatch(server: &GameServer, conn: &mut Conn, port: u8, proto: u16, method: 
             let mut i = In::new(p);
             let gid = i.u32().ok_or(INVALID_ARGUMENT)?;
             let b = i.buffer().ok_or(INVALID_ARGUMENT)?.to_vec();
+            may_change(conn, gid)?;
             super::matchmake::edit_head(gid, |h| h.application_buffer = b);
             Ok(Vec::new())
         }
@@ -409,6 +443,7 @@ fn dispatch(server: &GameServer, conn: &mut Conn, port: u8, proto: u16, method: 
             let gid = i.u32().ok_or(INVALID_ARGUMENT)?;
             let n = i.u32().ok_or(INVALID_ARGUMENT)?;
             let a: Vec<u32> = (0..n).map(|_| i.u32()).collect::<Option<_>>().ok_or(INVALID_ARGUMENT)?;
+            may_change(conn, gid)?;
             super::matchmake::edit_head(gid, |h| h.attributes = a);
             Ok(Vec::new())
         }
@@ -454,19 +489,37 @@ fn empty_list() -> Vec<u8> {
     0u32.to_le_bytes().to_vec()
 }
 
-/// Logs a game in by its id token and hands out a ticket for the secure
-/// server, sealed with a fresh key that goes along with it (no password).
-fn validate_and_request_ticket(server: &GameServer, p: &[u8]) -> Result<Vec<u8>, u32> {
+/// Logs a game in by its id token (see `gate`) and hands out a ticket for
+/// the secure server, sealed with a fresh key that goes along with it.
+fn validate_and_request_ticket(server: &GameServer, conn: &mut Conn, p: &[u8]) -> Result<Vec<u8>, u32> {
     let mut i = In::new(p);
     let (_, param) = i.structure().ok_or(CORE_NOT_IMPLEMENTED)?;
     let mut i = In::new(param);
     let platform = i.u32().unwrap_or(0);
     let user = i.string().unwrap_or_default();
-    let token = i.any().map(|(name, _)| name).unwrap_or_default();
-    log(format!("nex {}: login by {user} (platform {platform}, {token})", server.game));
+    let (kind, object) = i.any().unwrap_or_default();
+    log(format!("nex {}: login by {} (platform {platform}, {})", server.game, crate::plain(&user), crate::plain(&kind)));
     let Ok(pid) = user.parse::<u64>() else {
         return Err(RV_INVALID_USERNAME);
     };
+    match server.gate.check(swrc_profiles::online_id::Token::find(object).as_ref()) {
+        Ok(account) if account == pid => {}
+        Ok(_) => {
+            log(format!("nex {}: {pid} refused: its sign-in names another player", server.game));
+            return Err(RV_INVALID_USERNAME);
+        }
+        Err(why) => {
+            log(format!("nex {}: {pid} refused: {why}", server.game));
+            return Err(RV_INVALID_PASSWORD);
+        }
+    }
+    if !conn.proved.contains(&pid) {
+        conn.proved.push(pid);
+        // (One player signs in per connection; a few in case.)
+        if conn.proved.len() > 8 {
+            conn.proved.remove(0);
+        }
+    }
     let (ticket, source_key) = make_ticket(server, pid, RENDEZ_VOUS_PID);
     // 0.0.0.1 port 1 means "the secure server is where the login was".
     let url = format!("prudps:/address=0.0.0.1;port=1;CID=1;PID={RENDEZ_VOUS_PID};sid=2;stream=10;type=2");
@@ -483,9 +536,13 @@ fn validate_and_request_ticket(server: &GameServer, p: &[u8]) -> Result<Vec<u8>,
 }
 
 /// RequestTicket: another ticket for a logged-in user, for a given target.
-fn request_ticket(server: &GameServer, p: &[u8]) -> Result<Vec<u8>, u32> {
+fn request_ticket(server: &GameServer, conn: &Conn, p: &[u8]) -> Result<Vec<u8>, u32> {
     let mut i = In::new(p);
     let (source, target) = (i.u64().ok_or(CORE_NOT_IMPLEMENTED)?, i.u64().ok_or(CORE_NOT_IMPLEMENTED)?);
+    if !conn.proved.contains(&source) {
+        log(format!("nex {}: no ticket for {source}: not signed in on this connection", server.game));
+        return Err(RV_PERMISSION_DENIED);
+    }
     let (ticket, source_key) = make_ticket(server, source, target);
     let mut r = Out::default();
     r.u32(0x0001_0001).buffer(&ticket).string(&hex(&source_key));
@@ -528,7 +585,12 @@ pub fn secure_login(server: &GameServer, conn: &mut Conn, payload: &[u8]) -> Opt
     k.extend_from_slice(ticket_key);
     let internal = crypto::kerberos_decrypt(&crypto::md5(&k), sealed)?;
     let mut t = In::new(&internal);
-    let _issued = t.u64()?;
+    let issued = t.u64()?;
+    // A ticket is for signing in now, not for keeping (a day, as the
+    // console's servers allow; the server's key is new at each start).
+    if issued < datetime(now_unix() - 24 * 3600) {
+        return None;
+    }
     let pid = t.u64()?;
     let session_key = t.take(32)?;
     let req = crypto::kerberos_decrypt(session_key, request)?;
@@ -551,8 +613,9 @@ fn register(conn: &mut Conn, p: &[u8]) -> Result<Vec<u8>, u32> {
     let mut i = In::new(p);
     let mut urls = Vec::new();
     for _ in 0..i.u32().unwrap_or(0) {
-        if let Some(u) = i.string() {
-            urls.push(u);
+        let Some(u) = i.string() else { break };
+        if urls.len() < 8 && u.len() <= 512 {
+            urls.push(crate::plain(&u));
         }
     }
     log(format!("nex: {} registers stations {urls:?}", conn.pid));
@@ -671,4 +734,149 @@ fn with_ids(url: &str, pid: u64, cid: u32) -> String {
     parts.push(format!("PID={pid}"));
     parts.push(format!("RVCID={cid}"));
     format!("{scheme}:/{}", parts.join(";"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gate::{Gate, tests::{folder, token}};
+    use crate::nex::matchmake::{self, tests::auto_request};
+    use crate::store::Store;
+    use swrc_profiles::online_id::Token;
+
+    fn server(name: &str, older_host: bool) -> (GameServer, std::path::PathBuf) {
+        let d = folder(name);
+        if older_host {
+            std::fs::write(d.join("server-cert.der"), b"x").unwrap();
+        }
+        let gate = std::sync::Arc::new(Gate::open(&d).unwrap());
+        let store = std::sync::Arc::new(Store::open(&d).unwrap());
+        (GameServer { secure_key: crypto::random(16), host: "g0-lp1".into(), store, gate, game: name.replace('-', "") }, d)
+    }
+
+    /// ValidateAndRequestTicketWithParam as games send it (the layout of a
+    /// real one, from Smash and Animal Crossing).
+    fn sign_in(pid: u64, t: &Token) -> Vec<u8> {
+        let mut info = Out::default();
+        info.string(&t.text()).u32(4).u8(2).u32(0);
+        let mut object = Out::default();
+        object.structure(0, &Out::default()).structure(0, &info);
+        let mut param = Out::default();
+        param.u32(3).string(&pid.to_string()).any("AuthenticationInfo", &object).u32(0x9ea5).u32(2);
+        let mut p = Out::default();
+        p.structure(0, &param);
+        p.0
+    }
+
+    /// Signs in all the way: ticket, then the secure server's CONNECT.
+    fn enter(s: &GameServer, pid: u64, t: &Token) -> Result<Conn, u32> {
+        let mut auth = Conn::default();
+        let r = dispatch(s, &mut auth, 1, 10, 6, &sign_in(pid, t))?;
+        let (_, body) = In::new(&r).structure().unwrap();
+        let mut i = In::new(body);
+        assert_eq!(i.u64(), Some(pid));
+        let ticket = i.buffer().unwrap().to_vec();
+        for _ in 0..1 {
+            i.string();
+        }
+        i.u64();
+        i.string();
+        let key = i.string().unwrap();
+        let key: Vec<u8> = (0..key.len() / 2).map(|n| u8::from_str_radix(&key[n * 2..n * 2 + 2], 16).unwrap()).collect();
+        let ticket = crypto::kerberos_decrypt(&key, &ticket).unwrap();
+        let mut t = In::new(&ticket);
+        let session_key = t.take(32).unwrap().to_vec();
+        t.u64();
+        let internal = t.buffer().unwrap().to_vec();
+        let mut req = Out::default();
+        req.u64(pid).u32(0).u32(41);
+        let mut payload = Out::default();
+        payload.buffer(&internal).buffer(&crypto::kerberos_encrypt(&session_key, &req.0));
+        let mut conn = Conn::default();
+        assert_eq!(secure_login(s, &mut conn, &payload.0), Some(41));
+        Ok(conn)
+    }
+
+    #[test]
+    fn signing_in_needs_the_invite_and_the_players_own_proof() {
+        let (s, d) = server("nex-gate", false);
+        let k = s.gate.key().to_owned();
+        assert_eq!(enter(&s, 7001, &token(7001, "ann", &k)).unwrap().pid, 7001);
+        assert_eq!(enter(&s, 7001, &token(7001, "bob", &k)).err(), Some(RV_INVALID_PASSWORD), "another's proof");
+        assert_eq!(enter(&s, 7001, &token(7002, "bob", &k)).err(), Some(RV_INVALID_USERNAME), "his own proof, her number");
+        assert_eq!(enter(&s, 7003, &token(7003, "cat", "")).err(), Some(RV_INVALID_PASSWORD), "no invite");
+        assert_eq!(enter(&s, 7003, &token(7003, "", "")).err(), Some(RV_INVALID_PASSWORD), "Homeport 0.4.0");
+        let _ = std::fs::remove_dir_all(&d);
+        // The same, on a host from before 0.4.4: 0.4.0 plays on.
+        let (s, d) = server("nex-gate-old", true);
+        assert_eq!(enter(&s, 7003, &token(7003, "", "")).unwrap().pid, 7003);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tickets_are_for_the_player_who_signed_in() {
+        let (s, d) = server("nex-ticket", false);
+        let ask = |conn: &mut Conn, pid: u64| {
+            let mut p = Out::default();
+            p.u64(pid).u64(RENDEZ_VOUS_PID);
+            dispatch(&s, conn, 1, 10, 3, &p.0)
+        };
+        let mut auth = Conn::default();
+        assert_eq!(ask(&mut auth, 7101), Err(RV_PERMISSION_DENIED));
+        dispatch(&s, &mut auth, 1, 10, 6, &sign_in(7101, &token(7101, "ann", s.gate.key()))).unwrap();
+        assert!(ask(&mut auth, 7101).is_ok());
+        assert_eq!(ask(&mut auth, 7102), Err(RV_PERMISSION_DENIED));
+        // The game server's calls without having signed in, or on the
+        // sign-in port.
+        assert_eq!(dispatch(&s, &mut Conn::default(), 2, 115, 84, &[]), Err(CORE_NOT_IMPLEMENTED));
+        assert_eq!(dispatch(&s, &mut auth, 1, 115, 84, &[]), Err(CORE_NOT_IMPLEMENTED));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_session_is_changed_by_its_players_only() {
+        let (s, d) = server("nex-session", false);
+        let (owner, guest, stranger) = (7201, 7202, 7203);
+        let conn = |pid| Conn { pid, ..Default::default() };
+        let (_, gid, _, _) = matchmake::auto_matchmake(&s.game, owner, &auto_request(0x5eed_72, 4)).unwrap();
+        matchmake::join(gid, guest).unwrap();
+        let call = |pid, proto, method, extra: &[u8]| dispatch(&s, &mut conn(pid), 2, proto, method, &[&gid.to_le_bytes()[..], extra].concat());
+        for (proto, method, extra) in [(109, 1, &[][..]), (109, 2, &[]), (109, 8, &[0; 8]), (109, 11, &[0; 4]), (109, 12, &[0; 4]), (109, 36, &[]), (21, 41, &[])] {
+            assert_eq!(call(stranger, proto, method, extra), Err(RV_PERMISSION_DENIED), "{proto}.{method}");
+            assert!(call(owner, proto, method, extra).is_ok(), "{proto}.{method}");
+        }
+        call(stranger, 21, 2, &[]).unwrap();
+        assert_eq!(matchmake::participants(gid).unwrap().len(), 2, "a stranger closes nothing");
+        call(guest, 21, 2, &[]).unwrap();
+        assert_eq!(matchmake::participants(gid), Some(vec![owner]), "a guest only leaves");
+        call(owner, 21, 2, &[]).unwrap();
+        assert!(matchmake::participants(gid).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_player_has_few_sessions_and_small_records() {
+        let (s, d) = server("nex-limits", false);
+        let mut conn = Conn { pid: 7301, ..Default::default() };
+        let gids: Vec<u32> = (0..20)
+            .map(|_| {
+                // (A create, not Quickplay: that leaves the one before.)
+                let r = dispatch(&s, &mut conn, 2, 109, 38, &auto_request(0x5eed_73, 4)).unwrap();
+                In::new(In::new(&r).structure().unwrap().1).u32().unwrap()
+            })
+            .collect();
+        assert!(gids.iter().filter(|g| matchmake::participants(**g).is_some()).count() <= 8);
+        assert!(matchmake::participants(gids[19]).is_some(), "the newest stays");
+        let post = |conn: &mut Conn, n: usize| {
+            let mut rec = Out::default();
+            rec.u8(3).bytes(&vec![0; n]);
+            let mut p = Out::default();
+            p.structure(0, &rec);
+            dispatch(&s, conn, 2, 115, 82, &p.0).unwrap();
+            s.store.read(|d| d.fighter_records.values().map(|r| r.len()).sum::<usize>())
+        };
+        assert_eq!(post(&mut conn, 1 << 20), 0);
+        assert_eq!(post(&mut conn, 24), 25);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

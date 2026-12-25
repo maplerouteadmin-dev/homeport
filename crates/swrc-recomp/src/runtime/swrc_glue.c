@@ -88,7 +88,12 @@ void swrc_msr(SwrcCpu *c, uint32_t key, uint64_t v) {
 uint64_t swrc_cntvct(void) {
     struct timespec ts;
     if (g_has_host) return g_host.cntvct(g_host.ctx);
+#ifdef TIME_UTC
     timespec_get(&ts, TIME_UTC);
+#else
+    /* Some C libraries leave out C11's TIME_UTC (seen with gcc on Linux, Dec 2026). */
+    clock_gettime(CLOCK_REALTIME, &ts);
+#endif
     /* 19.2 MHz, the Switch system counter frequency. */
     return (uint64_t)ts.tv_sec * 19200000ull + (uint64_t)ts.tv_nsec * 192ull / 10000ull;
 }

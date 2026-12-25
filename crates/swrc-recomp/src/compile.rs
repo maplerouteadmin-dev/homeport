@@ -104,6 +104,8 @@ pub fn build_with_flags(
     gcc_flags: &[&str],
     progress: crate::Progress,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    stop_on_term::watch();
     // Do this before touching any object files. In particular, a SteamOS
     // compiler can exist but be unusable because the OS image omits /usr/include.
     let tool = working_compiler(kind, opt_level, gcc_flags, progress)?;
@@ -441,7 +443,7 @@ fn working_compiler(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: cr
                 " Distrobox was not found."
             };
             Err(Error::Compile(format!(
-                "SteamOS or this Linux installation has no working C compiler.{chosen} Set Compile on to My PC so a linked PC compiles, or install gcc/clang with the C library headers (for example, build-essential), then press Prepare game again.\n\nCompiler check: {failure}"
+                "SteamOS or this Linux installation has no working C compiler.{chosen} Install gcc/clang with the C library headers (for example, build-essential), then press Prepare game again.\n\nCompiler check: {failure}"
             )))
         }
         CompilerBoxChoice::NoBox => Err(Error::Compile(format!(
@@ -495,6 +497,11 @@ fn install_build_tools(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress:
             ],
         )
     } else {
+        // Not on every Windows (LTSC, a stripped install). Without it no
+        // prompt can appear, so don't ask for a Yes to one.
+        if quiet(Command::new("winget")).arg("--version").output().is_err() {
+            return Err(fail("this Windows has no winget, which Homeport installs them with".into()));
+        }
         (
             PathBuf::from("winget"),
             [
@@ -550,7 +557,7 @@ fn box_failure(step: &str, detail: impl std::fmt::Display) -> Error {
     let detail = detail.to_string().lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join(" ");
     let detail = if detail.is_empty() { "unknown error" } else { &detail };
     Error::Compile(format!(
-        "Homeport couldn't set up its compiler box while {step}: {detail}. Check the internet connection and that Podman works, or set Compile on to My PC so a linked PC compiles."
+        "Homeport couldn't set up its compiler box while {step}: {detail}. Check the internet connection and that Podman works, then press Prepare game again."
     ))
 }
 
@@ -726,7 +733,8 @@ fn run_parallel(
     // PC"): one connection per file it compiles at once. Only for gcc-style
     // compilers (a Linux build); a helper that doesn't answer is skipped.
     let mut remotes: Vec<crate::remote::Conn> = Vec::new();
-    if let Some(h) = helper.filter(|_| tool.is_like_clang()) {
+    let helper = helper.filter(|_| tool.is_like_clang());
+    if let Some(h) = &helper {
         match h.connect() {
             Ok((c, slots)) => {
                 remotes.push(c);
@@ -760,8 +768,8 @@ fn run_parallel(
     std::thread::scope(|sc| {
         let workers: Vec<Option<crate::remote::Conn>> = remotes.into_iter().map(Some).chain((0..threads.max(1)).map(|_| None)).collect();
         for mut remote in workers {
-            let (queue, done, files_done, errors, retry_alone, light, tool_args, lighter_files, here) =
-                (&queue, &done, &files_done, &errors, &retry_alone, &light, &tool_args, &lighter_files, &here);
+            let (queue, done, files_done, errors, retry_alone, light, tool_args, lighter_files, here, helper) =
+                (&queue, &done, &files_done, &errors, &retry_alone, &light, &tool_args, &lighter_files, &here, &helper);
             sc.spawn(move || {
                 loop {
                     let job = {
@@ -773,10 +781,15 @@ fn run_parallel(
                     let mut preprocessed: Option<(Vec<String>, Vec<u8>)> = None;
                     let mut run = |flags: &[&str], limit: Option<Limit>| {
                         if let Some(c) = remote.as_mut() {
-                            match remote_compile(c, tool, dir, src, flags, tool_args, limit, &mut preprocessed) {
+                            let linked = || helper.as_ref().is_some_and(|h| h.still_linked());
+                            match remote_compile(c, &linked, tool, dir, src, flags, tool_args, limit, &mut preprocessed) {
+                                Err(_) if !linked() => {
+                                    eprintln!("{src}: the PC isn't linked any more: compiling here");
+                                    remote = None;
+                                }
                                 Ok(r) => return Ok(r),
                                 Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                                    eprintln!("{src}: the PC can't compile this file ({e}; its Homeport may be older): compiling here instead");
+                                    eprintln!("{src}: the PC doesn't take this file ({e}): compiling here instead");
                                     remote = None;
                                 }
                                 Err(e) => {
@@ -804,6 +817,11 @@ fn run_parallel(
                     // every file takes longer on the clock, and Kirby 1.1.0
                     // built so had a normal file go lighter and the game dip
                     // below 30 fps.
+                    let marked: Option<Vec<&str>> = light
+                        .as_ref()
+                        .filter(|_| is_marked_light(&dir.join(src)))
+                        .map(|l| l.iter().map(String::as_str).collect());
+                    let flags: &[&str] = marked.as_deref().unwrap_or(flags);
                     let mut result = run(flags, light.as_ref().map(|_| Limit::cpu(slow)));
                     let mut level = None;
                     if matches!(result, Ok(None))
@@ -834,28 +852,25 @@ fn run_parallel(
                     }
                     // The compiler itself crashed (clang 18's instruction
                     // scheduler on two of Animal Crossing 3.0.3's largest
-                    // functions, on Linux): once more without that pass,
-                    // then without optimisation, which every compiler
-                    // survives. Only that file runs slower.
+                    // functions, on Linux): once more without optimisation,
+                    // which every compiler survives. Only that file runs
+                    // slower. Not without the scheduler: that crash is clang
+                    // 18.1 tripping over machine code its instruction
+                    // selection already got wrong (-verify-machineinstrs:
+                    // "defs don't dominate all uses"), and with the pass off
+                    // the bad code is kept: Mystery Dungeon DX's
+                    // swrc_f_9bac050 wrote through a register never set and
+                    // crashed at boot on Linux.
                     let crashed = |r: &std::io::Result<Option<(bool, String)>>| {
                         matches!(r, Ok(Some((false, out))) if out.contains("PLEASE submit a bug report") || out.contains("internal compiler error") || out.contains("fatal error C1001") || out.contains("probably out of memory"))
                     };
                     let msvc_style = flags.contains(&"/c");
-                    let retries: [&[&str]; 2] = if msvc_style {
-                        [&["/clang:-mllvm", "/clang:-enable-misched=false"], &["/Od"]]
-                    } else {
-                        [&["-mllvm", "-enable-misched=false"], &["-O0"]]
-                    };
-                    for (n, more) in retries.iter().enumerate() {
-                        if !crashed(&result) || (n == 0 && !tool.is_like_clang()) {
-                            continue;
-                        }
-                        eprintln!("{src}: the compiler crashed: building it again with {}", more.join(" "));
-                        let again: Vec<&str> = flags.iter().chain(more.iter()).copied().collect();
+                    if crashed(&result) {
+                        let none = if msvc_style { "/Od" } else { "-O0" };
+                        eprintln!("{src}: the compiler crashed: building it again with {none}");
+                        let again: Vec<&str> = flags.iter().copied().chain([none]).collect();
                         result = run(&again, None);
-                        if n == 1 {
-                            level = Some(LightLevel::None);
-                        }
+                        level = Some(LightLevel::None);
                     }
                     // Out of memory again: once more on its own, when the
                     // other compilers have finished (the largest files go
@@ -960,6 +975,17 @@ fn run_parallel(
 /// when the PC is quiet (delete their object files) brings them back.
 pub const LIGHT_LIST: &str = "swrc_light_files.txt";
 
+/// The first line of a generated file that is meant to be compiled with
+/// lighter optimisation (Config::light_modules). Not in LIGHT_LIST: nothing
+/// was given up, and a rebuild wouldn't change it.
+pub const LIGHT_MARK: &str = "/* swrc: light */";
+
+fn is_marked_light(path: &Path) -> bool {
+    use std::io::Read;
+    let mut b = [0u8; LIGHT_MARK.len()];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut b)).is_ok() && b == *LIGHT_MARK.as_bytes()
+}
+
 /// How much optimisation a file got in the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LightLevel {
@@ -1024,10 +1050,12 @@ fn minutes(d: std::time::Duration) -> String {
 /// Compiles `src` on the helper behind `c`: preprocessed here (kept in `pre`
 /// with its flags; again for other flags, which the runtime header looks at:
 /// see SWRC_INLINE), the object file written where the compiler here would
-/// have put it.
+/// have put it. `linked`: asked before anything is sent, and again before
+/// what came back is used (it will run here).
 #[allow(clippy::too_many_arguments)]
 fn remote_compile(
     c: &mut crate::remote::Conn,
+    linked: &dyn Fn() -> bool,
     tool: &cc::Tool,
     dir: &Path,
     src: &str,
@@ -1063,7 +1091,15 @@ fn remote_compile(
         .chain(flags.iter().filter(|f| !f.starts_with("-D")).map(|f| f.to_string()))
         .collect();
     let source = pre.as_ref().map_or(&[][..], |(_, data)| data);
-    match crate::remote::compile(c, &all, source, limit)? {
+    let gone = || std::io::Error::other("not linked any more");
+    if !linked() {
+        return Err(gone());
+    }
+    let answer = crate::remote::compile(c, &all, source, limit)?;
+    if !linked() {
+        return Err(gone());
+    }
+    match answer {
         None => Ok(None),
         Some((ok, out, obj)) => {
             if ok {
@@ -1157,6 +1193,13 @@ pub(crate) fn run_limited(mut cmd: Command, limit: Option<Limit>) -> std::io::Re
     // few seconds later, so the stop here comes first).
     if let Some(l) = limit {
         cmd.env("SWRC_CC_LIMIT", (l.wall.as_secs() + 10).to_string());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if stop_on_term::asked() {
+            return Err(std::io::Error::other("stopped"));
+        }
+        cmd.env(stop_on_term::OWNER, std::process::id().to_string());
     }
     let mut child = cmd.spawn()?;
     // Drain both pipes while it runs, so a chatty compiler can't block.
@@ -1378,7 +1421,7 @@ fn run_compiler(mut cmd: Command, dir: &Path, sources: &[String], ext: &str, pro
                 "Homeport's C compiler can't find its system files. Install Visual Studio Build Tools with \"Desktop development with C++\" (keep the Windows SDK ticked), then press Prepare game again."
                     .to_string()
             } else if cfg!(target_os = "linux") {
-                "SteamOS or this Linux installation has no working C compiler. Set Compile on to My PC so a linked PC compiles, or install gcc/clang with the C library headers (for example, build-essential), then press Prepare game again."
+                "SteamOS or this Linux installation has no working C compiler. Install gcc/clang with the C library headers (for example, build-essential), then press Prepare game again."
                     .to_string()
             } else {
                 "Homeport's C compiler is no longer available. Install a working C compiler and its system headers, then try again."
@@ -1472,6 +1515,92 @@ pub(crate) fn quiet(mut c: Command) -> Command {
         });
     }
     c
+}
+
+/// Stopping a build on Linux (Homeport's Cancel, or closing it, sends TERM):
+/// its compilers stop too. On a Steam Deck they run in the build container,
+/// where neither this process's end nor a signal to the wrappers reaches
+/// them, so they went on for up to 20 minutes. The container shares the
+/// computer's process list: each is found by a mark in its environment.
+#[cfg(target_os = "linux")]
+mod stop_on_term {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    /// The build a compiler belongs to: its process id.
+    pub const OWNER: &str = "SWRC_BUILD_OWNER";
+    static ASKED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn on_signal(_: libc::c_int) {
+        ASKED.store(true, Ordering::SeqCst);
+    }
+
+    pub fn asked() -> bool {
+        ASKED.load(Ordering::SeqCst)
+    }
+
+    pub fn watch() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: the handler only sets a flag.
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = on_signal as *const () as usize;
+                sa.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut sa.sa_mask);
+                libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+            }
+            std::thread::spawn(|| {
+                while !asked() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                stop_owned(&std::process::id().to_string());
+                std::process::exit(143);
+            });
+        });
+    }
+
+    /// The running processes marked as `owner`'s.
+    fn owned(owner: &str) -> Vec<libc::pid_t> {
+        let mark = format!("{OWNER}={owner}");
+        let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+        all.filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
+            .filter(|pid| *pid != std::process::id() as libc::pid_t)
+            .filter(|pid| std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == mark.as_bytes())))
+            .collect()
+    }
+
+    /// Asks them to stop, for two seconds, then kills what is left.
+    pub fn stop_owned(owner: &str) {
+        for round in 0..30 {
+            let left = owned(owner);
+            if left.is_empty() {
+                return;
+            }
+            for pid in left {
+                unsafe { libc::kill(pid, if round < 20 { libc::SIGTERM } else { libc::SIGKILL }) };
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// One that left this process's tree and group, as a container's does,
+    /// is stopped; another build's isn't.
+    #[test]
+    fn stops_only_its_own_compilers() {
+        let start = |owner: &str| {
+            let run = std::process::Command::new("sh").args(["-c", "setsid sleep 300 > /dev/null 2>&1 & wait"]).env(OWNER, owner).spawn();
+            run.unwrap()
+        };
+        let (mine, other) = (format!("test-{}", std::process::id()), format!("other-{}", std::process::id()));
+        let (mut a, mut b) = (start(&mine), start(&other));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(owned(&mine).len() >= 2);
+        stop_owned(&mine);
+        assert!(owned(&mine).is_empty() && owned(&other).len() >= 2);
+        stop_owned(&other);
+        let _ = (a.wait(), b.wait());
+    }
 }
 
 /// Puts this process in a job whose processes all end when it does, so the
@@ -1779,17 +1908,19 @@ mod slow_tests {
         assert_eq!(parse_proc_stat("garbage"), None);
     }
 
-    /// A running compiler's own time is seen (Windows and Linux).
+    /// A running compiler's own time is seen (Windows and Linux). It works
+    /// until it is stopped, and is given a minute: on a busy PC a program may
+    /// wait seconds for its turn.
     #[test]
     #[cfg(any(windows, target_os = "linux"))]
     fn compiler_time_is_measured() {
         let mut c = if cfg!(windows) {
             let mut c = Command::new("powershell");
-            c.args(["-NoProfile", "-Command", "$e=(Get-Date).AddSeconds(2); while((Get-Date) -lt $e){}"]);
+            c.args(["-NoProfile", "-Command", "$e=(Get-Date).AddSeconds(90); while((Get-Date) -lt $e){}"]);
             c
         } else {
             let mut c = Command::new("sh");
-            c.args(["-c", "i=0; while [ $i -lt 2000000 ]; do i=$((i+1)); done"]);
+            c.args(["-c", "while :; do :; done"]);
             c
         };
         #[cfg(unix)]
@@ -1798,10 +1929,16 @@ mod slow_tests {
             c.process_group(0);
         }
         let mut child = c.spawn().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        let t = cpu_time(&child);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let enough = |t: Option<std::time::Duration>| t.is_some_and(|t| t >= std::time::Duration::from_millis(300));
+        let mut t = cpu_time(&child);
+        while !enough(t) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            t = cpu_time(&child);
+        }
+        let _ = child.kill();
         let _ = child.wait();
-        assert!(t.is_some_and(|t| t >= std::time::Duration::from_millis(300)), "{t:?}");
+        assert!(enough(t), "{t:?}");
     }
 
     #[test]

@@ -1,0 +1,13 @@
+# Pokemon FireRed and LeafGreen (all twelve titles: see FIRERED_LEAFGREEN in
+# swrc-profiles): recompile settings, used by `swrc recomp`.
+
+# subsdk0 is Nintendo's shader compiler, 18 MB of code beside the emulator's
+# 1.4 MB. It compiles the emulator's few shaders at the start and then never
+# runs again.
+light_modules = ["subsdk0"]
+
+# The shader compiler's switches often load their table's address on one
+# path well above the jump (subsdk0+0xefdda0: `adrp x20` on the way in, `mov
+# x20, xzr` on a path that never reaches it), which the scan up the listing
+# reads wrong.
+follow_paths = true

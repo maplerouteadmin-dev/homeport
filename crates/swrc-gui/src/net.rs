@@ -1,5 +1,5 @@
 //! Homeport-to-Homeport save sync: no account, no other app. Two machines
-//! are linked once with a 6-digit code; after that, whenever they can reach
+//! are linked once with an 8-digit code; after that, whenever they can reach
 //! each other they swap whichever copy of each save is newer (the older one
 //! goes to save_backups first).
 //!
@@ -7,8 +7,10 @@
 //!   says so itself, see `vpn_ip`), addresses typed for it, then a UDP
 //!   broadcast on port 47820 ("who's there?"). Away from home that takes a
 //!   VPN; nothing here opens a router's port.
-//! - Exchange: TCP on port 47821. Linking: the code proves both sides
-//!   typed the same thing, and a shared secret comes out of a key exchange.
+//! - Exchange: TCP on port 47821. Linking: a key exchange that only works
+//!   out when both sides have the same code gives a shared secret (pake.rs).
+//!   Homeport before 0.4.4 linked in an older way: it isn't linked with any
+//!   more, but links made then go on working.
 //!   Syncing: each side proves it has the secret, and everything after that
 //!   is encrypted with keys made for that connection (seal.rs).
 //! - Homeport 0.2.0 knew no encryption: its messages carry an HMAC-SHA256
@@ -16,8 +18,9 @@
 //!   Two newer Homeports can't be talked down to it (`CAN_SEAL`).
 
 use crate::games::{Slots, title_id};
+use crate::pake::{Showing, Typing};
 use crate::seal::{Offer, Sealed, random};
-use crate::sync::{Remote, bring_in};
+use crate::sync::{Fate, Remote, bring_in, fate};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
@@ -56,9 +59,14 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 /// This machine's id and name.
 pub fn me() -> (String, String) {
     let path = settings_dir().map(|d| d.join("device.json"));
-    if let Some(p) = &path
-        && let Some(id) = std::fs::read_to_string(p)
-            .ok()
+    let text = path.as_deref().map(swrc_profiles::read_text);
+    // Not to be read just now: a new id written over it would break the
+    // links with the other computers. This one is for the moment only.
+    if let Some(Err(_)) = text {
+        return (hex(&random::<32>()[..16]), crate::sync::device_name());
+    }
+    if let Some(Ok(Some(text))) = text
+        && let Some(id) = Some(text)
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             .and_then(|v| v.get("id")?.as_str().map(str::to_owned))
     {
@@ -67,7 +75,7 @@ pub fn me() -> (String, String) {
     let id = hex(&random::<32>()[..16]);
     if let Some(p) = &path {
         let _ = std::fs::create_dir_all(p.parent().unwrap());
-        let _ = std::fs::write(p, serde_json::json!({ "id": id }).to_string());
+        let _ = swrc_profiles::write_atomic(p, serde_json::json!({ "id": id }).to_string().as_bytes());
     }
     (id, crate::sync::device_name())
 }
@@ -88,11 +96,25 @@ pub struct Peer {
     /// were then (`stamp`).
     in_step: u64,
     stamp: String,
+    /// How the link was made (`LINK`); 0: before 0.4.4.
+    made: u64,
 }
 
+/// The way of linking this Homeport knows (0.4.4 and newer).
+const LINK: u64 = 3;
+
+/// Shown beside a link made before 0.4.4.
+pub const LINK_AGAIN: &str = "Link again for a safer connection";
+pub const HOW_TO_LINK_AGAIN: &str = "This link was made by an older Homeport. It goes on working. For a safer one, update Homeport on both computers, then link them again: Link another computer on both, with a new code. Nothing else changes, and your saves stay as they are.";
+
 impl Peer {
+    /// The link was made before 0.4.4: better made anew.
+    pub fn older_link(&self) -> bool {
+        self.made < LINK
+    }
+
     fn new(id: String, name: String, secret: Vec<u8>, addr: String) -> Peer {
-        Peer { id, name, secret, addr, last_sync: 0, typed: Vec::new(), told: Vec::new(), in_step: 0, stamp: String::new() }
+        Peer { id, name, secret, addr, last_sync: 0, typed: Vec::new(), told: Vec::new(), in_step: 0, stamp: String::new(), made: LINK }
     }
 
     /// Where it may be, each address once.
@@ -108,12 +130,17 @@ impl Peer {
 }
 
 pub fn peers() -> Vec<Peer> {
-    let Some(p) = settings_dir().map(|d| d.join("peers.json")) else {
-        return Vec::new();
-    };
-    let Some(v) = std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
-        return Vec::new();
-    };
+    read_peers().unwrap_or_default()
+}
+
+/// The links; None when the file is there but can't be read or is damaged.
+fn read_peers() -> Option<Vec<Peer>> {
+    let p = settings_dir()?.join("peers.json");
+    let Some(t) = swrc_profiles::read_text(&p).ok()? else { return Some(Vec::new()) };
+    Some(peers_in(&serde_json::from_str::<serde_json::Value>(&t).ok()?))
+}
+
+fn peers_in(v: &serde_json::Value) -> Vec<Peer> {
     v.as_array()
         .into_iter()
         .flatten()
@@ -131,6 +158,7 @@ pub fn peers() -> Vec<Peer> {
                 told: list("told"),
                 in_step: num("in_step"),
                 stamp: text("stamp"),
+                made: num("made"),
             })
         })
         .filter(|p| !p.id.is_empty() && p.secret.len() == 32)
@@ -149,8 +177,12 @@ fn save_peers(list: &[Peer]) {
     let _ = std::fs::create_dir_all(&dir);
     let v: Vec<serde_json::Value> = list
         .iter()
-        .map(|p| serde_json::json!({ "id": p.id, "name": p.name, "secret": hex(&p.secret), "addr": p.addr, "last_sync": p.last_sync, "typed": p.typed, "told": p.told, "in_step": p.in_step, "stamp": p.stamp }))
+        .map(|p| serde_json::json!({ "id": p.id, "name": p.name, "secret": hex(&p.secret), "addr": p.addr, "last_sync": p.last_sync, "typed": p.typed, "told": p.told, "in_step": p.in_step, "stamp": p.stamp, "made": p.made }))
         .collect();
+    // The list there couldn't be read just now: `list` comes from none.
+    if swrc_profiles::read_text(&dir.join("peers.json")).is_err() {
+        return;
+    }
     // Never half a file: it holds the links.
     let tmp = dir.join(format!("peers.{}.tmp", std::process::id()));
     if std::fs::write(&tmp, serde_json::Value::from(v).to_string()).is_ok() {
@@ -171,6 +203,11 @@ fn lock_peers() -> (std::sync::MutexGuard<'static, ()>, Option<swrc_profiles::Fi
 fn add_peer(mut p: Peer) {
     let _one = lock_peers();
     let mut all = peers();
+    // Never set, but on because of a link from before the switch: it stays
+    // on when that link is made anew.
+    if compile_choice().is_none() && compiled_before(&all) {
+        let _ = set_let_compile(true);
+    }
     if let Some(old) = all.iter().find(|o| o.id == p.id) {
         (p.typed, p.told) = (old.typed.clone(), old.told.clone());
     }
@@ -198,11 +235,131 @@ pub fn set_addresses(id: &str, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Ends a link: from now on, also for what is connected already (in the
+/// sync helper, another process, within a second or two).
 pub fn unlink(id: &str) {
-    let _one = lock_peers();
-    let mut all = peers();
-    all.retain(|p| p.id != id);
-    save_peers(&all);
+    let all = {
+        let _one = lock_peers();
+        let mut all = peers();
+        all.retain(|p| p.id != id);
+        save_peers(&all);
+        all
+    };
+    cut_unlinked(&OPEN_LINKS, &all);
+}
+
+// --- Open connections with linked computers ------------------------------------------------
+
+/// A connection that proved a link's secret, whichever side opened it.
+struct OpenLink {
+    number: u64,
+    id: String,
+    secret: Vec<u8>,
+    s: TcpStream,
+}
+
+/// The open ones of this process.
+#[derive(Default)]
+struct OpenLinks {
+    list: Vec<OpenLink>,
+    next: u64,
+    watched: bool,
+}
+
+static OPEN_LINKS: Mutex<OpenLinks> = Mutex::new(OpenLinks { list: Vec::new(), next: 0, watched: false });
+
+/// Whether `links` still has this link: the same computer with the same
+/// secret (linked anew, it has another one).
+fn has_link(links: &[Peer], id: &str, secret: &[u8]) -> bool {
+    links.iter().any(|p| p.id == id && same(&p.secret, secret))
+}
+
+/// Closes the connections whose link is no more in `links`. Whoever waits
+/// on one, here or on the other computer, gets an error at once.
+fn cut_unlinked(open: &Mutex<OpenLinks>, links: &[Peer]) {
+    guard(open).list.retain(|o| {
+        let keep = has_link(links, &o.id, &o.secret);
+        if !keep {
+            let _ = o.s.shutdown(std::net::Shutdown::Both);
+        }
+        keep
+    });
+}
+
+/// Keeps a connection on the list while it lives.
+struct Listed(&'static Mutex<OpenLinks>, u64);
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        guard(self.0).list.retain(|o| o.number != self.1);
+    }
+}
+
+/// Lists the connection `s` with `peer`, to be closed when the link ends
+/// (perhaps in another process: peers.json is looked at every second while
+/// a connection is open). None: it can't be listed, so don't go on with it.
+fn list_open(peer: &Peer, s: &TcpStream) -> Option<Listed> {
+    let s = s.try_clone().ok()?;
+    let mut o = guard(&OPEN_LINKS);
+    o.next += 1;
+    let number = o.next;
+    o.list.push(OpenLink { number, id: peer.id.clone(), secret: peer.secret.clone(), s });
+    if !std::mem::replace(&mut o.watched, true) {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                {
+                    let mut o = guard(&OPEN_LINKS);
+                    if o.list.is_empty() {
+                        o.watched = false;
+                        return;
+                    }
+                }
+                // (Not when the file can't be read just now.)
+                if let Some(links) = read_peers() {
+                    cut_unlinked(&OPEN_LINKS, &links);
+                }
+            }
+        });
+    }
+    Some(Listed(&OPEN_LINKS, number))
+}
+
+/// Whether the link is still there, asked before anything is given out or
+/// taken in. Can't be told: no.
+fn still_linked(peer: &Peer) -> bool {
+    read_peers().is_some_and(|l| has_link(&l, &peer.id, &peer.secret))
+}
+
+// --- Compiling for linked computers ---------------------------------------------------------
+
+fn compile_file() -> Option<PathBuf> {
+    settings_dir().map(|d| d.join("compile-for-others.json"))
+}
+
+/// What this computer's owner chose; None: never asked. (A file of its own:
+/// the sync helper, another process, looks at it for every request.)
+fn compile_choice() -> Option<bool> {
+    let t = std::fs::read_to_string(compile_file()?).ok()?;
+    serde_json::from_str::<serde_json::Value>(&t).ok()?.get("allow")?.as_bool()
+}
+
+/// Links from before the switch came (0.4.4) could compile here.
+fn compiled_before(links: &[Peer]) -> bool {
+    links.iter().any(|p| p.made == 0)
+}
+
+/// "Let linked computers compile on this PC". Until it's set: off, except
+/// where a computer was linked before there was a switch, so that a Steam
+/// Deck that compiles here goes on doing so.
+pub fn let_compile() -> bool {
+    compile_choice().unwrap_or_else(|| compiled_before(&peers()))
+}
+
+pub fn set_let_compile(on: bool) -> Result<(), String> {
+    let p = compile_file().ok_or("No settings folder.")?;
+    let _ = std::fs::create_dir_all(p.parent().unwrap());
+    std::fs::write(p, serde_json::json!({ "allow": on }).to_string()).map_err(|e| e.to_string())
 }
 
 fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
@@ -303,20 +460,23 @@ impl Conn {
     }
 }
 
-/// Sends the files under `dir` (relative paths), then the picture.
-fn send_files(c: &mut Conn, dir: &Path, thumb: &Path) -> std::io::Result<()> {
-    fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
-        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let p = e.path();
+/// Sends the files under `dir` (relative paths), then the picture. Err, and
+/// the other side takes nothing, when one can't be read or `still` says at
+/// the end that the save isn't what it was.
+fn send_files(c: &mut Conn, dir: &Path, thumb: &Path, still: &dyn Fn() -> bool) -> std::io::Result<()> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> std::io::Result<()> {
+        for e in std::fs::read_dir(dir)? {
+            let p = e?.path();
             if p.is_dir() {
-                walk(base, &p, out);
+                walk(base, &p, out)?;
             } else if let Ok(rel) = p.strip_prefix(base) {
                 out.push((rel.to_string_lossy().replace('\\', "/"), p));
             }
         }
+        Ok(())
     }
     let mut files = Vec::new();
-    walk(dir, dir, &mut files);
+    walk(dir, dir, &mut files)?;
     for (rel, p) in files {
         c.send_json(serde_json::json!({ "file": rel }))?;
         c.send(&std::fs::read(p)?)?;
@@ -325,7 +485,15 @@ fn send_files(c: &mut Conn, dir: &Path, thumb: &Path) -> std::io::Result<()> {
         c.send_json(serde_json::json!({ "thumb": true }))?;
         c.send(&png)?;
     }
+    if !still() {
+        return Err(std::io::Error::other("the save changed while it was sent"));
+    }
     c.send_json(serde_json::json!({ "end": true }))
+}
+
+/// Whether the game in `g` still isn't played, and its save is as in `s`.
+fn as_it_was(g: &Path, s: &crate::games::Slot) -> bool {
+    !in_use(g) && Slots::load(g).slots.iter().any(|n| (&n.uid, n.last_played, n.saved_at) == (&s.uid, s.last_played, s.saved_at))
 }
 
 /// Receives files into a fresh `dir` (paths checked to stay inside it);
@@ -376,6 +544,16 @@ fn local_games() -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+/// Where Homeport's sockets listen: every network of this computer. In a
+/// test only this computer itself: Windows' firewall asks the user about
+/// each new program that listens to others, and every test build is one.
+/// `SWRC_LOCAL_ONLY=1`: the same for a test of the finished program.
+pub fn any_address() -> Ipv4Addr {
+    static LOCAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let local = cfg!(test) || *LOCAL.get_or_init(|| std::env::var_os("SWRC_LOCAL_ONLY").is_some_and(|v| v == "1"));
+    if local { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED }
+}
+
 /// In a game's folder while it's played or moved.
 pub const PLAYING: &str = ".homeport_playing";
 /// In a game's folder while a portable copy is made of it (`copying`).
@@ -397,7 +575,32 @@ pub fn locked(p: &Path) -> bool {
 
 /// Whether a process holds the game in `folder` right now.
 fn held(folder: &Path) -> bool {
-    locked(&folder.join(PLAYING)) || locked(&folder.join(RUNNING))
+    let marker = folder.join(PLAYING);
+    // A swrc from before RUNNING whose Homeport is gone: on Windows its log is
+    // still open to it (on Linux it has the marker's lock: `pass_on`).
+    locked(&marker) || locked(&folder.join(RUNNING)) || (marker.exists() && writes_its_log(folder))
+}
+
+fn writes_its_log(folder: &Path) -> bool {
+    crate::games::log_written(&folder.join("last_run.log"))
+}
+
+/// Lets the game about to be started by `cmd` hold the marker's lock along
+/// with this process, so it stays held when this one is gone (Linux; for a
+/// swrc that doesn't hold RUNNING itself).
+#[cfg(unix)]
+pub fn pass_on(folder: &Path, cmd: &mut std::process::Command) {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((_, f)) = held.iter().find(|(g, _)| g == folder) else { return };
+    write_marker(folder, f, "own");
+    let fd = f.as_raw_fd();
+    // In the child alone: every other program this one runs doesn't get it.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+        });
+    }
 }
 
 /// What an unlocked marker in `folder` says: when it was made (seconds),
@@ -410,7 +613,10 @@ fn marker(folder: &Path) -> Option<(u64, bool)> {
     let modified = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
     let text = std::fs::read_to_string(&p).unwrap_or_default();
     let mut words = text.split_whitespace();
-    let holds_its_own = words.next() == Some("own");
+    // On Windows a game started by this version has its log open for as long
+    // as it runs (`held` looks), so without that it has ended.
+    let what = words.next();
+    let holds_its_own = what == Some("own") || (cfg!(windows) && what == Some("game"));
     let fresh = modified.elapsed().map_or(true, |e| e < Duration::from_secs(12 * 3600));
     let at = words.next().and_then(|w| w.parse().ok()).unwrap_or_else(|| modified.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
     Some((at, fresh && !holds_its_own))
@@ -479,6 +685,8 @@ pub const PLAYING_WORDS: &str = "This game is being played already. Close it fir
 pub fn start_playing(folder: &Path) -> Result<(), String> {
     settle(folder);
     let p = folder.join(PLAYING);
+    // A session that hasn't ended, or whose end nobody saw.
+    let left = p.exists();
     // `held` holds it for a moment as it looks.
     let mut tries = 0;
     let file = loop {
@@ -498,12 +706,12 @@ pub fn start_playing(folder: &Path) -> Result<(), String> {
         }
     };
     // The game itself still runs, though the Homeport that started it is gone.
-    if locked(&folder.join(RUNNING)) {
+    if locked(&folder.join(RUNNING)) || (left && writes_its_log(folder)) {
         return Err(PLAYING_WORDS.into());
     }
     match file {
         Some(f) => {
-            write_marker(&f, "game");
+            write_marker(folder, &f, "game");
             HELD.lock().unwrap_or_else(|e| e.into_inner()).push((folder.to_path_buf(), f));
         }
         None => set_playing(folder, true),
@@ -513,18 +721,21 @@ pub fn start_playing(folder: &Path) -> Result<(), String> {
     not_copying(folder).inspect_err(|_| set_playing(folder, false))
 }
 
-fn write_marker(mut f: &std::fs::File, what: &str) {
+/// "<what> <when> <save folder>:<sum> ...": the sums say later whether a session
+/// nobody saw end wrote any save (Homeport 0.4.1 reads the first two words).
+fn write_marker(folder: &Path, mut f: &std::fs::File, what: &str) {
     use std::io::Seek;
+    let prints: String = Slots::fingerprints(folder).iter().map(|(dir, sum)| format!(" {dir}:{sum}")).collect();
     let _ = f.set_len(0);
     let _ = f.rewind();
-    let _ = writeln!(f, "{what} {}", crate::games::now_secs());
+    let _ = writeln!(f, "{what} {}{prints}", crate::games::now_secs());
 }
 
 /// The game started in `folder` holds RUNNING itself: once neither that nor
 /// the marker is held, it isn't running, whatever happened to Homeport.
 pub fn holds_its_own(folder: &Path) {
     if let Some((_, f)) = HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(g, _)| g == folder) {
-        write_marker(f, "own");
+        write_marker(folder, f, "own");
     }
 }
 
@@ -548,7 +759,16 @@ pub fn settle(folder: &Path) {
     if f.try_lock().is_err() || !locked(&p) {
         return;
     }
-    crate::games::Slots::interrupted(folder, at);
+    // (Through the file that is locked: Windows lets no other read it.)
+    let mut text = String::new();
+    let _ = (&f).read_to_string(&mut text);
+    let prints: Vec<(String, String)> = text.split_whitespace().skip(2).filter_map(|w| w.rsplit_once(':')).map(|(id, sum)| (id.to_owned(), sum.to_owned())).collect();
+    // The list can't be read just now: recorded another time, and until then
+    // sync finds no list to decide by either.
+    if Slots::load(folder).known().is_err() {
+        return;
+    }
+    crate::games::Slots::interrupted(folder, at, &prints);
     let _ = std::fs::remove_file(&p);
     let _ = std::fs::remove_file(folder.join(RUNNING));
 }
@@ -624,7 +844,8 @@ fn lock_for(wait: Duration) -> Option<Lock> {
     loop {
         let stale = std::fs::metadata(&p)
             .and_then(|m| m.modified())
-            .is_ok_and(|t| t.elapsed().is_ok_and(|e| e > Duration::from_secs(300)));
+            // (Or from the future: the clock was put back since.)
+            .is_ok_and(|t| t.elapsed().unwrap_or_else(|e| e.duration()) > Duration::from_secs(300));
         if stale {
             let _ = std::fs::remove_file(&p);
         }
@@ -640,40 +861,216 @@ fn lock_for(wait: Duration) -> Option<Lock> {
 
 // --- Server ------------------------------------------------------------------------------
 
-/// The code on screen while waiting to be linked: (code, until, tries).
-static PAIRING: Mutex<Option<(String, Instant, u32)>> = Mutex::new(None);
+/// The code on screen while waiting to be linked.
+struct Shown {
+    code: Showing,
+    until: Instant,
+    /// Answers given: each lets the other side check one guess.
+    tries: u32,
+    /// Which code this is (the next one shown has another number).
+    number: u64,
+}
+
+/// Tries at one code, from anyone: then it's withdrawn.
+const MAX_TRIES: u32 = 5;
+/// Computers a typed code is tried with: each could be a false one with a
+/// guess of its own.
+const MAX_ASKED: usize = 3;
+/// Numbers in a code. (Up to 0.4.3 there were 6, and those versions take no
+/// other, so a new code is never typed into one.)
+pub const CODE_LEN: usize = 8;
+
+static PAIRING: Mutex<Option<Shown>> = Mutex::new(None);
 /// The name of a machine that just linked with this one (Homeport shows it).
 pub static LINKED: Mutex<Option<String>> = Mutex::new(None);
+/// Why the code on screen won't link, in words for the player.
+pub static LINK_TROUBLE: Mutex<Option<String>> = Mutex::new(None);
 
-/// Shows a 6-digit code for 5 minutes; the other machine types it in.
+const TOO_MANY: &str = "Wrong numbers were tried five times, so that code no longer works. Show a new one.";
+const OLDER_TRIED: &str = "The other computer has an older Homeport, which links in an older way. Update Homeport on both computers to 0.4.4 or newer, then link them.";
+
+fn guard<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A random code. (Taking 64 random bits by the remainder favours none by
+/// more than one part in a hundred thousand million.)
+fn new_code() -> String {
+    let n = 10u64.pow(CODE_LEN as u32);
+    format!("{:0w$}", u64::from_le_bytes(random::<8>()) % n, w = CODE_LEN)
+}
+
+/// The code in two halves, for the screen.
+pub fn code_words(code: &str) -> String {
+    let (a, b) = code.split_at(code.len() / 2);
+    format!("{a} {b}")
+}
+
+fn show(code: &str) -> Option<Shown> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    Some(Shown {
+        code: Showing::new(code)?,
+        until: Instant::now() + Duration::from_secs(300),
+        tries: 0,
+        number: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    })
+}
+
+/// Shows an 8-digit code for 5 minutes; the other machine types it in.
 pub fn start_pairing() -> String {
-    let r = random::<32>();
-    let n = u32::from_le_bytes(r[..4].try_into().unwrap()) % 1_000_000;
-    let code = format!("{n:06}");
-    *PAIRING.lock().unwrap() = Some((code.clone(), Instant::now() + Duration::from_secs(300), 0));
-    *LINKED.lock().unwrap() = None;
+    let code = new_code();
+    *guard(&PAIRING) = show(&code);
+    *guard(&LINKED) = None;
+    *guard(&LINK_TROUBLE) = None;
     serve();
+    if !answering()
+        && let Some(d) = settings_dir()
+    {
+        share_code(&d, &code, crate::games::now_secs() + 300);
+        *guard(&SHARED) = true;
+    }
     code
 }
 
+/// Whether the code last shown can still be typed.
+pub fn showing_code() -> bool {
+    guard(&PAIRING).as_ref().is_some_and(|p| p.until > Instant::now())
+}
+
 pub fn stop_pairing() {
-    *PAIRING.lock().unwrap() = None;
+    *guard(&PAIRING) = None;
+    if std::mem::take(&mut *guard(&SHARED))
+        && let Some(d) = settings_dir()
+    {
+        let _ = std::fs::remove_file(d.join(CODE_FILE));
+    }
+}
+
+// The sync helper (or another Homeport) usually holds the ports, so it is
+// the one the other computer talks to, not the window that shows the code.
+// The window then leaves the code in a file for it, and it leaves word of
+// what came of it.
+
+const CODE_FILE: &str = "linking.json";
+const RESULT_FILE: &str = "linking-result.json";
+/// This process left its code in the file.
+static SHARED: Mutex<bool> = Mutex::new(false);
+
+fn share_code(dir: &Path, code: &str, until: u64) {
+    let _ = std::fs::remove_file(dir.join(RESULT_FILE));
+    let number = u64::from_le_bytes(random::<8>()) >> 1;
+    let p = dir.join(CODE_FILE);
+    let _ = std::fs::write(&p, serde_json::json!({ "code": code, "until": until, "number": number }).to_string());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn file_json(p: &Path) -> Option<serde_json::Value> {
+    serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+}
+
+/// The answering side: takes on the code a window left in `dir` (once), or
+/// drops it when the window has taken it away. `last`: the number of the
+/// one taken on (0: none).
+fn adopt_code(dir: &Path, shown: &Mutex<Option<Shown>>, last: &Mutex<u64>, now: u64) {
+    let there = file_json(&dir.join(CODE_FILE)).and_then(|v| Some((v.get("code")?.as_str()?.to_owned(), v.get("until")?.as_u64()?, v.get("number")?.as_u64()?)));
+    let mut last = guard(last);
+    match there {
+        Some((code, until, number)) if number != *last && until > now && until <= now + 300 => {
+            *last = number;
+            *guard(shown) = show(&code).map(|s| Shown { until: Instant::now() + Duration::from_secs(until - now), ..s });
+        }
+        Some(_) => {}
+        // (Only one that came from a file; a window's own stays.)
+        None if *last != 0 => {
+            *last = 0;
+            *guard(shown) = None;
+        }
+        None => {}
+    }
+}
+
+/// The answering side leaves word for the window: a new link, or trouble.
+fn tell_window(dir: &Path, shown: &Mutex<Option<Shown>>, what: &str, words: &str) {
+    if guard(shown).is_none() {
+        let _ = std::fs::remove_file(dir.join(CODE_FILE));
+    }
+    let tmp = dir.join("linking-result.tmp");
+    if std::fs::write(&tmp, serde_json::json!({ what: words }).to_string()).is_ok() {
+        let _ = std::fs::rename(tmp, dir.join(RESULT_FILE));
+    }
+}
+
+static ADOPTED: Mutex<u64> = Mutex::new(0);
+
+fn adopt() {
+    if let Some(d) = settings_dir() {
+        adopt_code(&d, &PAIRING, &ADOPTED, crate::games::now_secs());
+    }
+}
+
+/// After something happened to the code: said to the window that showed
+/// it, if that's another process.
+fn tell_if_adopted() {
+    let Some(d) = settings_dir().filter(|_| *guard(&ADOPTED) != 0) else { return };
+    if let Some(name) = guard(&LINKED).take() {
+        tell_window(&d, &PAIRING, "linked", &name);
+    } else if let Some(words) = guard(&LINK_TROUBLE).take() {
+        tell_window(&d, &PAIRING, "trouble", &words);
+    }
+}
+
+/// The window that shows a code looks for word of it (every frame: cheap
+/// while no code is shown).
+pub fn poll_linking() {
+    if !*guard(&SHARED) {
+        return;
+    }
+    let Some(d) = settings_dir() else { return };
+    let Some(v) = file_json(&d.join(RESULT_FILE)) else { return };
+    let _ = std::fs::remove_file(d.join(RESULT_FILE));
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
+    if !d.join(CODE_FILE).exists() {
+        *guard(&PAIRING) = None;
+        *guard(&SHARED) = false;
+    }
+    if let Some(name) = text("linked") {
+        *guard(&LINKED) = Some(name);
+    }
+    if let Some(words) = text("trouble") {
+        *guard(&LINK_TROUBLE) = Some(words);
+    }
 }
 
 /// Answers other machines (discovery, linking, syncing) from now on, on
 /// background threads. When another Homeport on this machine already
-/// answers, that one does.
+/// answers, that one does (called again, this one takes over when that one
+/// is gone).
 pub fn serve() {
-    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    STARTED.get_or_init(|| {
-        let (udp, tcp) = ports();
-        if let Ok(u) = UdpSocket::bind(("0.0.0.0", udp)) {
-            std::thread::spawn(move || udp_loop(u));
-        }
-        if let Ok(l) = TcpListener::bind(("0.0.0.0", tcp)) {
-            std::thread::spawn(move || answer_all(l));
-        }
-    });
+    let mut up = guard(&ANSWERING);
+    let (udp, tcp) = ports();
+    if !up.0
+        && let Ok(u) = UdpSocket::bind((any_address(), udp))
+    {
+        up.0 = true;
+        std::thread::spawn(move || udp_loop(u));
+    }
+    if !up.1
+        && let Ok(l) = TcpListener::bind((any_address(), tcp))
+    {
+        up.1 = true;
+        std::thread::spawn(move || answer_all(l));
+    }
+}
+
+/// Which of the two ports (discovery, exchange) this process answers on.
+static ANSWERING: Mutex<(bool, bool)> = Mutex::new((false, false));
+
+fn answering() -> bool {
+    *guard(&ANSWERING) == (true, true)
 }
 
 fn answer_all(l: TcpListener) {
@@ -703,75 +1100,146 @@ fn udp_loop(u: UdpSocket) {
             continue;
         }
         let (id, name) = me();
-        let pairing = PAIRING.lock().unwrap().as_ref().is_some_and(|p| p.1 > Instant::now());
-        let reply = serde_json::json!({ "homeport": 1, "id": id, "name": name, "pairing": pairing }).to_string();
+        adopt();
+        let showing = guard(&PAIRING).as_ref().is_some_and(|p| p.until > Instant::now());
+        let reply = here_i_am(&id, &name, showing).to_string();
         let _ = u.send_to(reply.as_bytes(), from);
     }
+}
+
+/// The answer to "who's there?". "pairing" is what versions before 0.4.4
+/// look at; they link in another way, so it stays false.
+fn here_i_am(id: &str, name: &str, showing: bool) -> serde_json::Value {
+    let mut v = serde_json::json!({ "homeport": 1, "id": id, "name": name, "pairing": false });
+    if showing {
+        v["linking"] = LINK.into();
+    }
+    v
 }
 
 fn handle(mut s: TcpStream, guest: &mut Guest) -> std::io::Result<()> {
     let hello = json_raw(&mut s)?;
     match hello.get("kind").and_then(|k| k.as_str()) {
-        Some("pair") => handle_pair(s, &hello),
+        Some("link") => handle_link(s, &hello),
+        // Homeport before 0.4.4: its way of linking isn't answered. (It
+        // looks for "error"; what it shows is its own.)
+        Some("pair") => {
+            if guard(&PAIRING).is_some() {
+                *guard(&LINK_TROUBLE) = Some(OLDER_TRIED.into());
+                tell_if_adopted();
+            }
+            send_raw(&mut s, br#"{"error":"update Homeport"}"#)
+        }
         Some("sync") => handle_sync(s, &hello, guest),
         Some("compile") => {
             let id = hello.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-            let peer = peers().into_iter().find(|p| p.id == id);
-            swrc_recomp::remote::serve(s, peer.as_ref().map(|p| &p.secret[..]), guest)
+            let Some(peer) = peers().into_iter().find(|p| p.id == id) else {
+                return swrc_recomp::remote::serve(s, None, guest, &|| false);
+            };
+            let Some(_open) = list_open(&peer, &s) else { return Ok(()) };
+            // Asked again for every file: the switch, and the link.
+            swrc_recomp::remote::serve(s, Some(&peer.secret), guest, &|| let_compile() && still_linked(&peer))
         }
         _ => Ok(()),
     }
 }
 
-/// Linking: both sides prove they know the code; each adds a random half
-/// and a throwaway key, and the secret comes out of the key exchange, so
-/// someone listening can't work it out. (With 0.2.0, which sends no key,
-/// the secret is a hash of the code and both halves.) What 6 digits can't
-/// stop is someone already on the home network who meddles during those
-/// minutes; that would take a longer code.
-fn handle_pair(mut s: TcpStream, hello: &serde_json::Value) -> std::io::Result<()> {
-    let code = {
-        let mut p = PAIRING.lock().unwrap();
-        match p.as_mut() {
-            Some((code, until, tries)) if *until > Instant::now() && *tries < 5 => {
-                *tries += 1;
-                code.clone()
-            }
-            _ => return send_raw(&mut s, br#"{"error":"not linking"}"#),
-        }
-    };
-    let text = |k: &str| hello.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_owned();
-    let (their_id, their_name, their_half) = (text("id"), text("name"), unhex(&text("half")).unwrap_or_default());
-    let proof = unhex(&text("proof")).unwrap_or_default();
-    if their_id.is_empty() || their_half.len() != 32 || !same(&proof, &hmac(code.as_bytes(), &[b"pair-a", their_id.as_bytes(), &their_half])) {
-        return send_raw(&mut s, br#"{"error":"wrong code"}"#);
-    }
-    let their_key = unhex(&text("key")).unwrap_or_default();
-    if !their_key.is_empty() && !same(&unhex(&text("proof2")).unwrap_or_default(), &hmac(code.as_bytes(), &[b"pair2-a", their_id.as_bytes(), &their_half, &their_key])) {
-        return send_raw(&mut s, br#"{"error":"wrong code"}"#);
-    }
+/// Linking, on the machine that shows the code.
+fn handle_link(s: TcpStream, hello: &serde_json::Value) -> std::io::Result<()> {
     let (my_id, my_name) = me();
-    let half = random::<32>();
-    let mut reply = serde_json::json!({
-        "id": my_id, "name": my_name, "half": hex(&half),
-        "proof": hex(&hmac(code.as_bytes(), &[b"pair-b", my_id.as_bytes(), &half, &their_half])),
-    });
-    let mix = [code.as_bytes(), &their_half[..], &half[..]].concat();
-    let secret = if their_key.is_empty() {
-        Sha256::digest(&mix).to_vec()
-    } else {
-        let offer = Offer::new();
-        reply["proof2"] = hex(&hmac(code.as_bytes(), &[b"pair2-b", my_id.as_bytes(), &half, &their_half, &offer.public, &their_key])).into();
-        reply["key"] = hex(&offer.public).into();
-        offer.link_secret(&their_key, &mix)?
-    };
-    send_raw(&mut s, reply.to_string().as_bytes())?;
-    let addr = s.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
-    let name: String = their_name.chars().take(60).collect();
-    add_peer(Peer::new(their_id, name.clone(), secret, addr));
-    stop_pairing();
-    *LINKED.lock().unwrap() = Some(name);
+    adopt();
+    if let Some(p) = answer_link(s, hello, (&my_id, &my_name), &PAIRING)? {
+        let name = p.name.clone();
+        add_peer(p);
+        *guard(&LINKED) = Some(name);
+    }
+    tell_if_adopted();
     Ok(())
+}
+
+/// The first `n` characters of a name (it comes from another machine).
+fn short(name: &str, n: usize) -> String {
+    name.chars().take(n).collect()
+}
+
+/// Answers a "link" hello with the code in `shown`: the new link, if the
+/// other side had the same code.
+fn answer_link(mut s: TcpStream, hello: &serde_json::Value, me: (&str, &str), shown: &Mutex<Option<Shown>>) -> std::io::Result<Option<Peer>> {
+    let text = |k: &str| hello.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+    let (their_id, their_name) = (text("id"), text("name"));
+    let answered = match guard(shown).as_mut() {
+        _ if their_id.is_empty() || their_id.len() > 64 => None,
+        Some(p) if p.until > Instant::now() && p.tries < MAX_TRIES => {
+            let a = p.code.answer(&field(hello, "ke1"), (&their_id, &their_name), me).map(|a| (a, p.number));
+            p.tries += a.is_some() as u32;
+            a
+        }
+        _ => None,
+    };
+    let Some(((waiting, answer), number)) = answered else {
+        send_raw(&mut s, br#"{"error":"not linking"}"#)?;
+        return Ok(None);
+    };
+    send_raw(&mut s, serde_json::json!({ "id": me.0, "name": me.1, "ke2": hex(&answer) }).to_string().as_bytes())?;
+    // Nothing comes (the other side saw it was the wrong code) or it's
+    // wrong: that try is gone.
+    let secret = json_raw(&mut s).ok().and_then(|last| waiting.finish(&field(&last, "ke3")));
+    let taken = {
+        let mut p = guard(shown);
+        let current = p.as_ref().is_some_and(|p| p.number == number && p.until > Instant::now());
+        // One link for one code; none left for more wrong ones.
+        let out = p.as_ref().is_some_and(|p| p.tries >= MAX_TRIES);
+        if current && (secret.is_some() || out) {
+            *p = None;
+            if secret.is_none() {
+                *guard(&LINK_TROUBLE) = Some(TOO_MANY.into());
+            }
+        }
+        current
+    };
+    let Some(secret) = secret else { return Ok(None) };
+    if !taken {
+        // Cancelled, or used by another one, in the meantime.
+        send_raw(&mut s, br#"{"error":"not linking"}"#)?;
+        return Ok(None);
+    }
+    send_raw(&mut s, br#"{"ok":true}"#)?;
+    let addr = s.peer_addr().map(|a| a.ip().to_canonical().to_string()).unwrap_or_default();
+    Ok(Some(Peer::new(their_id, short(&their_name, 60), secret, addr)))
+}
+
+/// Linking, on the machine where `code` is typed.
+fn ask_link(mut s: TcpStream, code: &str, me: (&str, &str)) -> Result<Peer, NoLink> {
+    let gone = |_| NoLink::Gone;
+    let (typing, hello) = Typing::new(code).ok_or(NoLink::Gone)?;
+    send_raw(&mut s, serde_json::json!({ "kind": "link", "id": me.0, "name": me.1, "ke1": hex(&hello) }).to_string().as_bytes()).map_err(gone)?;
+    let r = json_raw(&mut s).map_err(gone)?;
+    if r.get("error").is_some() {
+        return Err(NoLink::Withdrawn);
+    }
+    let text = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+    let (their_id, their_name) = (text("id"), text("name"));
+    if their_id.is_empty() || their_id.len() > 64 {
+        return Err(NoLink::Gone);
+    }
+    let (last, secret) = typing.finish(&field(&r, "ke2"), me, (&their_id, &their_name)).ok_or(NoLink::WrongCode)?;
+    send_raw(&mut s, serde_json::json!({ "ke3": hex(&last) }).to_string().as_bytes()).map_err(gone)?;
+    let done = json_raw(&mut s).map_err(gone)?;
+    if done.get("ok").is_none() {
+        return Err(NoLink::Withdrawn);
+    }
+    let addr = s.peer_addr().map(|a| a.ip().to_canonical().to_string()).unwrap_or_default();
+    Ok(Peer::new(their_id, short(&their_name, 60), secret, addr))
+}
+
+/// Why a typed code didn't link.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum NoLink {
+    WrongCode,
+    /// The code there ran out, was cancelled or was tried too often.
+    Withdrawn,
+    /// No sensible answer.
+    Gone,
 }
 
 /// In place of the last bytes of a nonce when the old, unencrypted way is
@@ -887,7 +1355,7 @@ fn ask_handshake(mut s: TcpStream, my_id: &str, peer: &Peer) -> std::io::Result<
 /// when that is in the VPN's range. Nothing is sent.
 pub fn vpn_ip() -> Option<Ipv4Addr> {
     let from = |to: (Ipv4Addr, u16)| {
-        let u = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+        let u = UdpSocket::bind((any_address(), 0)).ok()?;
         u.connect(to).ok()?;
         match u.local_addr().ok()?.ip() {
             IpAddr::V4(a) => Some(a),
@@ -922,11 +1390,15 @@ fn handle_sync(mut s: TcpStream, hello: &serde_json::Value, guest: &mut Guest) -
     };
     let Some(mut c) = answer_handshake(s, hello, &me().0, &peer)? else { return Ok(()) };
     guest.proved();
+    let Some(_open) = list_open(&peer, &c.s) else { return Ok(()) };
     let addr = c.s.peer_addr().map(|a| a.ip().to_canonical().to_string()).unwrap_or_default();
     let mut noted = false;
     let games = local_games();
     loop {
         let Ok(req) = c.recv_json() else { return Ok(()) };
+        if !still_linked(&peer) {
+            return Ok(());
+        }
         if !noted {
             noted = true;
             update_peer(&their_id, |p| {
@@ -938,9 +1410,9 @@ fn handle_sync(mut s: TcpStream, hello: &serde_json::Value, guest: &mut Guest) -
         let game = games.iter().find(|(t, _)| t == tid).map(|(_, g)| g.clone());
         match req.get("op").and_then(|v| v.as_str()) {
             Some("list") => {
+                let known = game.as_ref().filter(|g| !in_use(g)).map(|g| (g, Slots::load(g))).filter(|(_, all)| all.known().is_ok());
                 let reply = match &game {
-                    Some(g) if !in_use(g) => {
-                        let all = Slots::load(g);
+                    Some(_) if let Some((g, all)) = known => {
                         let saves: Vec<serde_json::Value> = all.slots.iter().filter(|s| g.join(&s.dir).is_dir()).map(|s| Remote::of(s).to_json()).collect();
                         serde_json::json!({ "saves": saves, "removed": all.removed })
                     }
@@ -953,11 +1425,13 @@ fn handle_sync(mut s: TcpStream, hello: &serde_json::Value, guest: &mut Guest) -
                 let uid = req.get("uid").and_then(|v| v.as_str()).unwrap_or_default();
                 let slot = game
                     .as_ref()
+                    // Started since `list`: a save may be half written.
+                    .filter(|g| !in_use(g))
                     .and_then(|g| Slots::load(g).slots.into_iter().find(|s| s.uid == uid).map(|s| (g.clone(), s)));
                 match slot {
                     Some((g, s)) => {
                         c.send_json(serde_json::json!({ "ok": Remote::of(&s).to_json() }))?;
-                        send_files(&mut c, &g.join(&s.dir), &crate::games::thumb_path(&g, &s.id))?;
+                        send_files(&mut c, &g.join(&s.dir), &crate::games::thumb_path(&g, &s.id), &|| as_it_was(&g, &s))?;
                     }
                     None => c.send_json(serde_json::json!({ "missing": true }))?,
                 }
@@ -970,10 +1444,18 @@ fn handle_sync(mut s: TcpStream, hello: &serde_json::Value, guest: &mut Guest) -
             // Where else each of the two can be found.
             Some("places") => {
                 note_places(&their_id, &req);
-                c.send_json(serde_json::json!({ "places": my_places() }))?;
+                let mut reply = serde_json::json!({ "places": my_places() });
+                // One player on both: online servers know them by a secret
+                // both have (from 0.4.4; never sent readable).
+                if c.sealed() {
+                    crate::online::player_from_link(req.get("player"));
+                    reply["player"] = crate::online::player_for_link();
+                }
+                c.send_json(reply)?;
             }
             // The other side went through every game: whether all matches.
             Some("done") => {
+                note_have(&games, req.get("have"));
                 if req.get("all").and_then(|v| v.as_bool()) == Some(true) {
                     set_in_step(&their_id);
                 }
@@ -994,6 +1476,8 @@ fn handle_sync(mut s: TcpStream, hello: &serde_json::Value, guest: &mut Guest) -
                     && !in_use(g)
                     && let Some(_lock) = lock_for(Duration::from_secs(20))
                     && !in_use(g)
+                    // (Unlinked while it came: not taken in.)
+                    && still_linked(&peer)
                 {
                     let png = tmp.with_extension("png");
                     if let Some(t) = &thumb {
@@ -1002,7 +1486,7 @@ fn handle_sync(mut s: TcpStream, hello: &serde_json::Value, guest: &mut Guest) -
                     let _saves = crate::games::lock_saves(g);
                     let mut slots = Slots::load(g);
                     note = bring_in(g, &mut slots, &r, &tmp, &png);
-                    taken = slots.removed.contains(&r.uid) || slots.slots.iter().any(|s| s.uid == r.uid && s.last_played >= r.last_played);
+                    taken = slots.removed.contains(&r.uid) || slots.slots.iter().any(|s| s.uid == r.uid && matches!(fate(s, &r), Fate::Same | Fate::Ours));
                     slots.store(g);
                     let _ = std::fs::remove_file(&png);
                 }
@@ -1022,13 +1506,32 @@ pub static INCOMING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 // --- Client ------------------------------------------------------------------------------
 
-/// Homeports answering on this network: (id, name, address, linking now).
-pub fn discover(wait: Duration) -> Vec<(String, String, IpAddr, bool)> {
-    let Ok(u) = UdpSocket::bind(("0.0.0.0", 0)) else { return Vec::new() };
+/// A Homeport answering on this network.
+#[derive(Clone, Debug, PartialEq)]
+struct Found {
+    id: String,
+    name: String,
+    ip: IpAddr,
+    /// It shows a code: the way of linking it knows (1: before 0.4.4).
+    linking: Option<u64>,
+}
+
+impl Found {
+    fn read(v: &serde_json::Value, ip: IpAddr) -> Option<Found> {
+        v.get("homeport")?;
+        let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
+        let old = v.get("pairing").and_then(|p| p.as_bool()).unwrap_or(false).then_some(1);
+        Some(Found { id: text("id"), name: short(&text("name"), 60), ip, linking: v.get("linking").and_then(|x| x.as_u64()).or(old) })
+    }
+}
+
+/// Homeports answering on this network within `wait`.
+fn discover(wait: Duration) -> Vec<Found> {
+    let Ok(u) = UdpSocket::bind((any_address(), 0)) else { return Vec::new() };
     let _ = u.set_broadcast(true);
     let _ = u.set_read_timeout(Some(crate::ready::FALLBACK));
     let (my_id, _) = me();
-    let mut found: Vec<(String, String, IpAddr, bool)> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
     let until = Instant::now() + wait;
     let mut next_ask = Instant::now();
     let mut buf = [0u8; 1024];
@@ -1039,13 +1542,11 @@ pub fn discover(wait: Duration) -> Vec<(String, String, IpAddr, bool)> {
         }
         if let Some((n, from)) = crate::ready::receive(&u, &mut buf, Duration::from_millis(200))
             && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf[..n])
-            && v.get("homeport").is_some()
+            && let Some(f) = Found::read(&v, from.ip())
+            && f.id != my_id
+            && !found.iter().any(|d| d.id == f.id)
         {
-            let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
-            let id = text("id");
-            if id != my_id && !found.iter().any(|d| d.0 == id) {
-                found.push((id, text("name"), from.ip(), v.get("pairing").and_then(|p| p.as_bool()).unwrap_or(false)));
-            }
+            found.push(f);
         }
     }
     found
@@ -1104,7 +1605,7 @@ pub fn compile_helper_env(peer_id: &str) -> Result<Vec<(String, String)>, String
     let ip = first_of(peer.places(), connect)
         .ok()
         .map(|(at, _)| at.ip())
-        .or_else(|| discover(Duration::from_secs(2)).into_iter().find(|d| d.0 == peer.id).map(|d| d.2))
+        .or_else(|| discover(Duration::from_secs(2)).into_iter().find(|d| d.id == peer.id).map(|d| d.ip))
         .ok_or_else(|| {
             format!(
                 "{} isn't answering: start Homeport on it (or its save sync helper), on the same network (or VPN).",
@@ -1118,63 +1619,67 @@ pub fn compile_helper_env(peer_id: &str) -> Result<Vec<(String, String)>, String
         ("SWRC_HELPER".into(), ip.to_string()),
         ("SWRC_HELPER_ID".into(), my_id),
         ("SWRC_HELPER_SECRET".into(), hex(&peer.secret)),
+        // Looked at before and after every file: unlinked here meanwhile,
+        // the PC gets no more code and nothing from it is used.
+        ("SWRC_HELPER_LINKS".into(), settings_dir().ok_or("No settings folder.")?.join("peers.json").to_string_lossy().into_owned()),
     ])
+}
+
+/// The numbers typed, if they can be a code.
+fn typed_code(text: &str) -> Result<String, String> {
+    let code: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+    match code.len() {
+        CODE_LEN => Ok(code),
+        6 => Err("The code has 8 numbers. If the other computer shows 6, its Homeport is older: update Homeport on both computers to 0.4.4 or newer, then show a new code.".into()),
+        _ => Err("The code has 8 numbers.".into()),
+    }
+}
+
+/// Who to try a typed code with. Err: nobody, in words for the player.
+fn who_shows(found: &[Found]) -> Result<Vec<IpAddr>, String> {
+    let mut ips: Vec<IpAddr> = Vec::new();
+    for f in found.iter().filter(|f| f.linking.is_some_and(|l| l >= LINK)) {
+        if !ips.contains(&f.ip) {
+            ips.push(f.ip);
+        }
+    }
+    ips.truncate(MAX_ASKED);
+    if !ips.is_empty() {
+        return Ok(ips);
+    }
+    if let Some(old) = found.iter().find(|f| f.linking.is_some()) {
+        let name = if old.name.is_empty() { "The other computer" } else { &old.name };
+        return Err(format!(
+            "{name} has an older Homeport, which links in an older way. Update Homeport on both computers to 0.4.4 or newer, then show a new code."
+        ));
+    }
+    Err("No other computer is showing a code right now. On the other computer, click \"Show a code\" first, and make sure both are on the same Wi-Fi and have Homeport 0.4.4 or newer.".into())
 }
 
 /// Links with the machine showing `code`. Returns its name.
 pub fn pair_with_code(code: &str) -> Result<String, String> {
-    let code: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
-    if code.len() != 6 {
-        return Err("The code has 6 numbers.".into());
-    }
+    let code = typed_code(code)?;
     serve();
-    let waiting: Vec<_> = discover(Duration::from_secs(3)).into_iter().filter(|d| d.3).collect();
-    if waiting.is_empty() {
-        return Err(
-            "No other computer is showing a code right now. On the other computer, click \"Show a code\" first, and make sure both are on the same Wi-Fi."
-                .into(),
-        );
-    }
     let (my_id, my_name) = me();
-    for (_, _, ip, _) in waiting {
-        let Ok(mut s) = connect(SocketAddr::new(ip, ports().1)) else { continue };
-        let half = random::<32>();
-        let offer = Offer::new();
-        let hello = serde_json::json!({
-            "kind": "pair", "id": my_id, "name": my_name, "half": hex(&half), "key": hex(&offer.public),
-            "proof": hex(&hmac(code.as_bytes(), &[b"pair-a", my_id.as_bytes(), &half])),
-            "proof2": hex(&hmac(code.as_bytes(), &[b"pair2-a", my_id.as_bytes(), &half, &offer.public])),
-        });
-        if send_raw(&mut s, hello.to_string().as_bytes()).is_err() {
-            continue;
-        }
-        let Ok(r) = json_raw(&mut s) else { continue };
-        if r.get("error").is_some() {
-            continue;
-        }
-        let text = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_owned();
-        let (their_id, their_name, their_half) = (text("id"), text("name"), unhex(&text("half")).unwrap_or_default());
-        let proof = unhex(&text("proof")).unwrap_or_default();
-        if their_half.len() != 32 || !same(&proof, &hmac(code.as_bytes(), &[b"pair-b", their_id.as_bytes(), &their_half, &half])) {
-            continue;
-        }
-        let mix = [code.as_bytes(), &half[..], &their_half[..]].concat();
-        let their_key = unhex(&text("key")).unwrap_or_default();
-        let secret = if their_key.is_empty() {
-            Sha256::digest(&mix).to_vec()
-        } else {
-            let proof2 = hmac(code.as_bytes(), &[b"pair2-b", their_id.as_bytes(), &their_half, &half, &their_key, &offer.public]);
-            if !same(&unhex(&text("proof2")).unwrap_or_default(), &proof2) {
-                continue;
+    let mut why = NoLink::Gone;
+    for ip in who_shows(&discover(Duration::from_secs(3)))? {
+        let Ok(s) = connect(SocketAddr::new(ip, ports().1)) else { continue };
+        match ask_link(s, &code, (&my_id, &my_name)) {
+            Ok(p) => {
+                let name = p.name.clone();
+                add_peer(p);
+                return Ok(name);
             }
-            let Ok(s) = offer.link_secret(&their_key, &mix) else { continue };
-            s
-        };
-        let name: String = their_name.chars().take(60).collect();
-        add_peer(Peer::new(their_id, name.clone(), secret, ip.to_string()));
-        return Ok(name);
+            Err(NoLink::Gone) => {}
+            Err(e) => why = e,
+        }
     }
-    Err("That code didn't match. Check the numbers on the other computer and try again.".into())
+    Err(match why {
+        NoLink::WrongCode => "That code didn't match. Check the numbers on the other computer and try again.",
+        NoLink::Withdrawn => "That code no longer works. Show a new one on the other computer.",
+        NoLink::Gone => "The other computer stopped answering. Try again, with a new code if it no longer shows one.",
+    }
+    .into())
 }
 
 /// Opens a connection to a linked machine at `to`, trying for `wait`.
@@ -1234,7 +1739,7 @@ fn sync_with(only: Option<&Path>) -> Outcome {
     let Ok(_one) = BUSY.try_lock() else { return out };
     let Some(lock) = lock_for(Duration::from_secs(5)) else { return out };
     serve();
-    let mut seen: Option<Vec<(String, String, IpAddr, bool)>> = None;
+    let mut seen: Option<Vec<Found>> = None;
     let my_id = me().0;
     for peer in links {
         // Where it was last or may be, else ask the network.
@@ -1244,8 +1749,8 @@ fn sync_with(only: Option<&Path>) -> Outcome {
         if conn.is_err() {
             let look = if only.is_some() { Duration::from_millis(500) } else { Duration::from_millis(1500) };
             let found = seen.get_or_insert_with(|| discover(look));
-            if let Some(d) = found.iter().find(|d| d.0 == peer.id) {
-                let at = SocketAddr::new(d.2, ports().1);
+            if let Some(d) = found.iter().find(|d| d.id == peer.id) {
+                let at = SocketAddr::new(d.ip, ports().1);
                 if let Ok(c) = open_sync(&my_id, &peer, at, wait) {
                     conn = Ok((at, c));
                 }
@@ -1258,6 +1763,8 @@ fn sync_with(only: Option<&Path>) -> Outcome {
                 continue;
             }
         };
+        // Unlinked here while it goes on: closed at once.
+        let Some(_open) = list_open(&peer, &c.s) else { continue };
         let ip = at.ip().to_canonical().to_string();
         if at.port() == ports().1 && ip != peer.addr {
             update_peer(&peer.id, |p| p.addr = ip);
@@ -1267,9 +1774,12 @@ fn sync_with(only: Option<&Path>) -> Outcome {
         let mut all = true;
         if c.sealed() {
             ok = c
-                .send_json(serde_json::json!({ "op": "places", "places": my_places() }))
+                .send_json(serde_json::json!({ "op": "places", "places": my_places(), "player": crate::online::player_for_link() }))
                 .and_then(|_| c.recv_json())
-                .inspect(|r| note_places(&peer.id, r))
+                .inspect(|r| {
+                    note_places(&peer.id, r);
+                    crate::online::player_from_link(r.get("player"));
+                })
                 .is_ok();
         }
         for (tid, game) in local_games() {
@@ -1299,7 +1809,7 @@ fn sync_with(only: Option<&Path>) -> Outcome {
         // connection at an op it doesn't know.
         if ok {
             if c.sealed() {
-                ok = c.send_json(serde_json::json!({ "op": "done", "all": all })).and_then(|_| c.recv_json()).is_ok();
+                ok = c.send_json(serde_json::json!({ "op": "done", "all": all, "have": have(only) })).and_then(|_| c.recv_json()).is_ok();
             }
             if ok && let Ok(n) = sync_profiles(&mut c, &peer.name) {
                 out.notes.extend(n);
@@ -1318,6 +1828,27 @@ fn sync_with(only: Option<&Path>) -> Outcome {
         }
     }
     out
+}
+
+/// The saves here that match the other computers': [game, save, last played].
+fn have(only: Option<&Path>) -> Vec<serde_json::Value> {
+    let games = local_games().into_iter().filter(|(_, g)| only.is_none_or(|f| same_folder(f, g)));
+    let saves = games.flat_map(|(tid, g)| Slots::load(&g).slots.into_iter().map(move |s| (tid.clone(), s)));
+    saves.filter(|(_, s)| s.synced > 0 && s.synced == s.last_played).map(|(tid, s)| serde_json::json!([tid, s.uid, s.last_played])).collect()
+}
+
+/// The other computer has fetched these: ours of the same time match them.
+/// (Not knowing, a session here after it looked like one made apart.)
+fn note_have(games: &[(String, PathBuf)], have: Option<&serde_json::Value>) {
+    for h in have.and_then(|h| h.as_array()).into_iter().flatten() {
+        let word = |i: usize| h.get(i).and_then(|v| v.as_str()).unwrap_or_default();
+        let last = h.get(2).and_then(|v| v.as_u64()).unwrap_or(0);
+        for (_, g) in games.iter().filter(|(t, _)| t == word(0)) {
+            if Slots::load(g).slots.iter().any(|s| s.uid == word(1) && s.last_played == last && s.synced != last) {
+                crate::sync::mark_synced(g, word(1), last);
+            }
+        }
+    }
 }
 
 /// What the saves here are now: which, and when each was last played.
@@ -1402,15 +1933,18 @@ fn sync_game(c: &mut Conn, tid: &str, game: &Path, peer_name: &str) -> std::io::
     // A save removed here stays removed here; the other computer keeps its
     // copy (removing never deletes anything on another computer).
     let mine = Slots::load(game);
+    if mine.known().is_err() {
+        return Ok((Vec::new(), false));
+    }
     let theirs: Vec<Remote> = theirs.into_iter().filter(|t| !mine.removed.contains(&t.uid)).collect();
     // Theirs that are newer (or new here): fetch.
     for t in &theirs {
         let saves = crate::games::lock_saves(game);
         let mut here = Slots::load(game);
-        if let Some(s) = here.slots.iter_mut().find(|s| s.uid == t.uid && s.last_played >= t.last_played) {
+        if let Some(s) = here.slots.iter_mut().find(|s| s.uid == t.uid && !crate::sync::fetch(s, t)) {
             let players = swrc_profiles::union_players(&s.players, &t.players);
-            if (s.last_played == t.last_played && s.synced != t.last_played) || players != s.players {
-                if s.last_played == t.last_played {
+            if (fate(s, t) == Fate::Same && s.synced != t.last_played) || players != s.players {
+                if fate(s, t) == Fate::Same {
                     s.synced = t.last_played;
                 }
                 s.players = players;
@@ -1440,7 +1974,7 @@ fn sync_game(c: &mut Conn, tid: &str, game: &Path, peer_name: &str) -> std::io::
         let _saves = crate::games::lock_saves(game);
         let mut slots = Slots::load(game);
         notes.extend(bring_in(game, &mut slots, &rec, &tmp, &png));
-        whole &= slots.slots.iter().any(|s| s.uid == rec.uid && s.last_played >= rec.last_played);
+        whole &= slots.slots.iter().any(|s| s.uid == rec.uid && matches!(fate(s, &rec), Fate::Same | Fate::Ours));
         slots.store(game);
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_file(&png);
@@ -1452,7 +1986,7 @@ fn sync_game(c: &mut Conn, tid: &str, game: &Path, peer_name: &str) -> std::io::
             continue;
         }
         c.send_json(serde_json::json!({ "op": "put", "tid": tid, "save": Remote::of(&s).to_json() }))?;
-        send_files(c, &here, &crate::games::thumb_path(game, &s.id))?;
+        send_files(c, &here, &crate::games::thumb_path(game, &s.id), &|| as_it_was(game, &s))?;
         // Not taken there (a game or another sync got in between): it goes
         // again next time. Marking it as matching would let a later save
         // from there replace it. (0.2.0 doesn't say.)
@@ -1460,7 +1994,7 @@ fn sync_game(c: &mut Conn, tid: &str, game: &Path, peer_name: &str) -> std::io::
             whole = false;
             continue;
         }
-        crate::sync::mark_synced(game, &s.id);
+        crate::sync::mark_synced(game, &s.uid, s.last_played);
         notes.push(format!("\"{}\" sent to {peer_name}.", s.name));
     }
     Ok((notes, whole))
@@ -1496,12 +2030,164 @@ fn sync_profiles(c: &mut Conn, peer_name: &str) -> std::io::Result<Vec<String>> 
 
 // --- The helper that keeps saves in sync with Homeport closed ------------------------------
 
+/// A test beside the Homeport that is really used (`ports`): that one's
+/// helper is left alone.
+fn beside_another() -> bool {
+    std::env::var_os("SWRC_SYNC_PORT").is_some()
+}
+
+/// Which version's helper started last.
+const HELPER_VERSION: &str = "sync-helper.version";
+
+/// The numbers of the helpers in `list` (lines of number and program) that
+/// run from the folder `exe` is in. (The program of one from before an
+/// update has another name by now, in the same folder.)
+#[cfg(any(windows, test))]
+fn helpers_beside(list: &str, exe: &Path) -> Vec<String> {
+    let folder = |p: &str| {
+        let p = p.trim().replace('/', "\\").to_lowercase();
+        p.strip_prefix(r"\\?\").unwrap_or(&p).rsplit_once('\\').map(|(d, _)| d.to_owned())
+    };
+    let ours = folder(&exe.to_string_lossy());
+    list.lines()
+        .filter_map(|l| l.trim().split_once(' '))
+        .filter(|(pid, p)| pid.parse::<u32>().is_ok_and(|n| n > 4) && ours.is_some() && folder(p) == ours)
+        .map(|(pid, _)| pid.to_owned())
+        .collect()
+}
+
+fn helper_is_ours() -> bool {
+    settings_dir().is_some_and(|d| std::fs::read_to_string(d.join(HELPER_VERSION)).unwrap_or_default().trim() == env!("CARGO_PKG_VERSION"))
+}
+
+fn note_helper_version() {
+    if let Some(d) = settings_dir() {
+        let _ = std::fs::write(d.join(HELPER_VERSION), env!("CARGO_PKG_VERSION"));
+    }
+}
+
+/// After an update the helper of the version before goes on running until
+/// the computer restarts, and answers other computers in its old way (it
+/// links as before 0.4.4, syncs by its own rules, and compiles whatever the
+/// switch says). Such a helper is replaced when Homeport starts, and when a
+/// game starts from Steam or a shortcut.
+/// Only a helper of this same Homeport: one that runs from another folder
+/// belongs to another copy, and is left alone.
+pub fn replace_old_helper() {
+    // (Linux has one service for all copies.)
+    if cfg!(not(windows)) && beside_another() {
+        return helper_debug("not replaced: Linux beside another copy");
+    }
+    if helper_is_ours() {
+        return helper_debug("not replaced: the helper is this version's already");
+    }
+    if peers().is_empty() {
+        return helper_debug("not replaced: no linked computer");
+    }
+    // Not in the middle of a sync.
+    let Some(_lock) = lock_for(Duration::from_secs(60)) else {
+        return helper_debug("not replaced: sync.lock stayed taken for 60 s");
+    };
+    // The window and a game may both be at this: the second is done.
+    if helper_is_ours() {
+        return helper_debug("not replaced: another start did it meanwhile");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let shell = |script: &str| std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script]).creation_flags(0x0800_0000).output();
+        let Ok(exe) = std::env::current_exe() else {
+            return helper_debug("not replaced: no path of this program");
+        };
+        let out = match shell("[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \"Name='swrc-gui.exe'\" | Where-Object { $_.CommandLine -like '*--sync-helper*' } | ForEach-Object { \"$($_.ProcessId) $($_.ExecutablePath)\" }") {
+            Ok(o) => o,
+            Err(e) => return helper_debug(&format!("not replaced: PowerShell didn't start: {e}")),
+        };
+        if !out.status.success() {
+            return helper_debug(&format!("not replaced: the process list failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        let list = String::from_utf8_lossy(&out.stdout);
+        let old = helpers_beside(&list, &exe);
+        helper_debug(&format!("helpers running: {:?}; this program: {}; from this folder: {old:?}", list.trim(), exe.display()));
+        if old.is_empty() {
+            // None runs: the next one to start is this version's.
+            return note_helper_version();
+        }
+        // The new one first, outside the job of whoever started this: Steam
+        // ends a game's job with the game, and the helper would go with it.
+        // Where that isn't allowed the old one stays (tried again the next
+        // time) rather than none. It answers once the old one is gone.
+        const NO_WINDOW_DETACHED_BREAKAWAY: u32 = 0x0800_0000 | 0x0000_0008 | 0x0100_0000;
+        if let Err(e) = std::process::Command::new(&exe).arg("--sync-helper").creation_flags(NO_WINDOW_DETACHED_BREAKAWAY).spawn() {
+            // A job that allows no breakaway (a launcher's, a terminal's):
+            // Windows' own process service starts it instead, outside every
+            // job, with this process's environment.
+            helper_debug(&format!("no breakaway from this job ({e}): started through WMI"));
+            if !start_outside_job(&exe) {
+                return helper_debug("not replaced: the new helper couldn't be started outside this job");
+            }
+        }
+        let _ = shell(&format!("Stop-Process -Id {} -Force", old.join(",")));
+        helper_debug(&format!("replaced {old:?}"));
+        note_helper_version();
+    }
+    #[cfg(not(windows))]
+    {
+        // Only if it runs.
+        let done = std::process::Command::new("systemctl").args(["--user", "try-restart", "homeport-sync.service"]).status();
+        if done.is_ok_and(|s| s.success()) {
+            note_helper_version();
+        }
+    }
+}
+
+/// Starts `exe --sync-helper` through WMI (Win32_Process.Create): the new
+/// process belongs to no job of ours, so it outlives a game started from
+/// Steam. It gets this process's environment.
+#[cfg(windows)]
+fn start_outside_job(exe: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    let script = "$e = [string[]](Get-ChildItem env: | ForEach-Object { \"$($_.Name)=$($_.Value)\" }); \
+                  $si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ EnvironmentVariables = $e; ShowWindow = [uint16]0 }; \
+                  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = ('\"' + $env:HP_EXE + '\" --sync-helper'); CurrentDirectory = (Split-Path $env:HP_EXE); ProcessStartupInformation = $si }; \
+                  if ($r.ReturnValue -ne 0) { exit 1 }";
+    std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("HP_EXE", exe)
+        .creation_flags(0x0800_0000)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// `SWRC_HELPER_DEBUG=1`: why an old helper was or wasn't replaced, into
+/// helper-debug.log in the settings folder (and stderr).
+fn helper_debug(what: &str) {
+    if std::env::var_os("SWRC_HELPER_DEBUG").is_none_or(|v| v != "1") {
+        return;
+    }
+    eprintln!("[helper] {what}");
+    if let Some(d) = settings_dir() {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(d.join("helper-debug.log")) {
+            let _ = writeln!(f, "{} {what}", crate::games::now_secs());
+        }
+    }
+}
+
 /// `swrc-gui --sync-helper`: answers, and syncs every two minutes.
 pub fn helper() -> ! {
     serve();
+    note_helper_version();
     loop {
         let _ = sync_now();
-        std::thread::sleep(Duration::from_secs(120));
+        // Another Homeport may have the ports (the helper this one replaces,
+        // a window, a game): taken over soon after it lets go of them.
+        for _ in 0..24 {
+            if !answering() {
+                serve();
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
     }
 }
 
@@ -1509,6 +2195,9 @@ pub fn helper() -> ! {
 /// window; Linux: a systemd user service, so also in a Steam Deck's Game
 /// Mode), and now.
 pub fn install_helper() -> Result<(), String> {
+    if beside_another() {
+        return Ok(());
+    }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     #[cfg(windows)]
     {
@@ -1645,14 +2334,101 @@ mod tests {
         let s = Slots::load(&g).slots[0].clone();
         assert!(s.last_played.abs_diff(now_secs() - 1000) < 5 && s.last_played > s.synced, "{s:?}");
         assert!(s.play_secs.abs_diff(2000) < 5);
-        // A game that may still run (its swrc says nothing) is left alone.
-        mark(500, "game");
+        // One whose swrc says nothing, and Homeport is gone: it plays on for
+        // as long as it writes its log.
+        #[cfg(windows)]
+        {
+            mark(500, "game");
+            let log = std::fs::File::create(g.join("last_run.log")).unwrap();
+            settle(&g);
+            assert!(playing(&g) && start_playing(&g).is_err());
+            drop(log);
+            assert!(!playing(&g));
+            settle(&g);
+            assert!(!g.join(PLAYING).exists());
+        }
+        // One that may still run (Homeport 0.4.0 started it) is left alone.
+        set_playing(&g, true);
         settle(&g);
         assert!(playing(&g));
         // Until 12 hours have passed.
         aged(&g.join(PLAYING), 13 * 3600);
         settle(&g);
         assert!(!g.join(PLAYING).exists());
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    /// Cut off, with the clock wrong (a Deck whose battery ran down): what was
+    /// saved is told by the files, not by times.
+    #[test]
+    fn a_cut_off_session_is_recorded_whatever_the_clock_said() {
+        use crate::games::{Slots, now_secs};
+        for ahead in [true, false] {
+            let g = session_game(if ahead { "ahead" } else { "behind" });
+            let mut all = Slots::load(&g);
+            let last = now_secs() + if ahead { 0 } else { 86400 };
+            (all.slots[0].last_played, all.slots[0].synced) = (last, last);
+            all.store(&g);
+            let cut = |write: bool| {
+                start_playing(&g).unwrap();
+                holds_its_own(&g);
+                let_go(&g);
+                let text = std::fs::read_to_string(g.join(PLAYING)).unwrap();
+                let mut words: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+                if ahead {
+                    // The clock was a day ahead at the start, and put right.
+                    words[1] = (now_secs() + 86400).to_string();
+                }
+                std::fs::write(g.join(PLAYING), words.join(" ")).unwrap();
+                if write {
+                    std::fs::write(g.join("save/main"), b"saved since").unwrap();
+                }
+                settle(&g);
+                assert!(!g.join(PLAYING).exists());
+                Slots::load(&g).slots[0].clone()
+            };
+            assert_eq!(cut(false).last_played, last, "nothing saved");
+            let s = cut(true);
+            assert!(s.last_played > last && s.synced == last && s.base == last, "{s:?}");
+            let _ = std::fs::remove_dir_all(&g);
+        }
+    }
+
+    /// A save isn't sent (nor put in the sync folder) while the game plays,
+    /// and one played again since stays marked as not sent.
+    #[test]
+    fn a_save_that_changes_is_not_sent() {
+        use crate::games::Slots;
+        let g = session_game("sent");
+        let s = Slots::load(&g).slots[0].clone();
+        assert!(as_it_was(&g, &s));
+        let send = || {
+            let (a, b) = ends();
+            let (g2, s2) = (g.clone(), s.clone());
+            let t = std::thread::spawn(move || send_files(&mut Conn::checked(a, [7; 32]), &g2.join("save"), Path::new("none"), &|| as_it_was(&g2, &s2)).is_ok());
+            let got = recv_files(&mut Conn::checked(b, [7; 32]), &g.join("got")).is_ok();
+            (t.join().unwrap(), got)
+        };
+        assert_eq!(send(), (true, true));
+        start_playing(&g).unwrap();
+        assert_eq!(send(), (false, false));
+        let root = g.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(crate::sync::push(&g, &root, "1").is_err());
+        assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+        set_playing(&g, false);
+        let mut all = Slots::load(&g);
+        (all.slots[0].last_played, all.slots[0].synced) = (300, 100);
+        all.store(&g);
+        // 200 was sent, 300 came after.
+        crate::sync::mark_synced(&g, &s.uid, 200);
+        assert_eq!(Slots::load(&g).slots[0].synced, 200);
+        // The other computer says what it has.
+        let games = [("t".to_owned(), g.clone())];
+        note_have(&games, Some(&serde_json::json!([["t", s.uid, 299], ["t", "other", 300]])));
+        assert_eq!(Slots::load(&g).slots[0].synced, 200);
+        note_have(&games, Some(&serde_json::json!([["t", s.uid, 300]])));
+        assert_eq!(Slots::load(&g).slots[0].synced, 300);
         let _ = std::fs::remove_dir_all(&g);
     }
 
@@ -1719,7 +2495,7 @@ mod tests {
         let t = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut c = Conn::checked(s, key);
-            send_files(&mut c, &s2, &b2.join("t.png")).unwrap();
+            send_files(&mut c, &s2, &b2.join("t.png"), &|| true).unwrap();
         });
         let mut c = Conn::checked(TcpStream::connect(addr).unwrap(), key);
         let thumb = recv_files(&mut c, &base.join("dst")).unwrap();
@@ -1813,6 +2589,226 @@ mod tests {
         while closed(&mut TcpStream::connect(at).unwrap()) {
             assert!(Instant::now() < until, "nobody gets in any more");
         }
+    }
+
+    const DECK: (&str, &str) = ("deck-id", "Deck");
+    const PC: (&str, &str) = ("pc-id", "PC");
+    type Code = std::sync::Arc<Mutex<Option<Shown>>>;
+
+    /// The machine showing a code answers one connection.
+    fn shows(mut s: TcpStream, shown: Code) -> std::thread::JoinHandle<Option<Peer>> {
+        std::thread::spawn(move || {
+            let hello = json_raw(&mut s).unwrap();
+            answer_link(s, &hello, PC, &shown).ok().flatten()
+        })
+    }
+
+    fn try_code(shown: &Code, code: &str) -> (Result<Peer, NoLink>, Option<Peer>) {
+        let (a, b) = ends();
+        let t = shows(b, shown.clone());
+        let r = ask_link(a, code, DECK);
+        (r, t.join().unwrap())
+    }
+
+    #[test]
+    fn a_code_links_two_computers_once() {
+        let shown = Code::new(Mutex::new(show("12345678")));
+        let (wrong, none) = try_code(&shown, "12345670");
+        assert_eq!((wrong.err(), none), (Some(NoLink::WrongCode), None));
+        let (deck, pc) = try_code(&shown, "12345678");
+        let (deck, pc) = (deck.unwrap(), pc.unwrap());
+        assert_eq!((deck.id.as_str(), deck.name.as_str(), pc.id.as_str(), pc.name.as_str()), ("pc-id", "PC", "deck-id", "Deck"));
+        assert_eq!(deck.secret, pc.secret);
+        assert!(deck.secret.len() == 32 && deck.made == LINK);
+        // The secret works for syncing.
+        let (a, b) = ends();
+        let t = new_answers(b, Peer { id: "deck".into(), ..pc });
+        let a = ask_handshake(a, "deck", &Peer { id: "pc".into(), ..deck }).unwrap();
+        talk_both_ways(a, t.join().unwrap().unwrap().unwrap());
+        assert_eq!(try_code(&shown, "12345678").0, Err(NoLink::Withdrawn), "one link for one code");
+    }
+
+    /// Five guesses, also when they come all at once or are broken off.
+    #[test]
+    fn guesses_are_counted() {
+        let shown = Code::new(Mutex::new(show("12345678")));
+        let mut open = Vec::new();
+        for _ in 0..MAX_TRIES {
+            let (mut a, b) = ends();
+            let t = shows(b, shown.clone());
+            let (_, hello) = Typing::new("00000000").unwrap();
+            send_raw(&mut a, serde_json::json!({ "kind": "link", "id": "x", "name": "x", "ke1": hex(&hello) }).to_string().as_bytes()).unwrap();
+            assert!(json_raw(&mut a).unwrap().get("ke2").is_some());
+            open.push((a, t));
+        }
+        assert_eq!(try_code(&shown, "12345678").0, Err(NoLink::Withdrawn), "even the right one, now");
+        for (a, t) in open {
+            drop(a);
+            assert!(t.join().unwrap().is_none());
+        }
+        assert!(shown.lock().unwrap().is_none(), "the code is withdrawn");
+    }
+
+    /// A code that was taken off the screen meanwhile makes no link.
+    #[test]
+    fn a_cancelled_code_makes_no_link() {
+        let shown = Code::new(Mutex::new(show("12345678")));
+        let (mut a, b) = ends();
+        let t = shows(b, shown.clone());
+        let (typing, hello) = Typing::new("12345678").unwrap();
+        send_raw(&mut a, serde_json::json!({ "kind": "link", "id": DECK.0, "name": DECK.1, "ke1": hex(&hello) }).to_string().as_bytes()).unwrap();
+        let r = json_raw(&mut a).unwrap();
+        *shown.lock().unwrap() = show("87654321");
+        let (last, _) = typing.finish(&field(&r, "ke2"), DECK, PC).unwrap();
+        send_raw(&mut a, serde_json::json!({ "ke3": hex(&last) }).to_string().as_bytes()).unwrap();
+        assert!(json_raw(&mut a).unwrap().get("error").is_some());
+        assert!(t.join().unwrap().is_none());
+        assert!(shown.lock().unwrap().is_some(), "the new one stays");
+    }
+
+    /// The window shows the code, the helper (another process) links.
+    #[test]
+    fn the_helper_links_for_the_window() {
+        let dir = std::env::temp_dir().join(format!("hp_linking_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (helper, last) = (Code::new(Mutex::new(None)), Mutex::new(0));
+        adopt_code(&dir, &helper, &last, 1000);
+        assert!(helper.lock().unwrap().is_none(), "no code anywhere");
+        share_code(&dir, "12345678", 1300);
+        adopt_code(&dir, &helper, &last, 1100);
+        assert!(try_code(&helper, "12345678").0.is_ok());
+        adopt_code(&dir, &helper, &last, 1100);
+        assert_eq!(try_code(&helper, "12345678").0, Err(NoLink::Withdrawn), "not taken on a second time");
+        tell_window(&dir, &helper, "linked", "Deck");
+        assert_eq!(file_json(&dir.join(RESULT_FILE)).unwrap()["linked"], "Deck");
+        assert!(!dir.join(CODE_FILE).exists());
+        // A new code; cancelled in the window; one that ran out.
+        share_code(&dir, "87654321", 1300);
+        assert!(!dir.join(RESULT_FILE).exists());
+        adopt_code(&dir, &helper, &last, 1100);
+        assert!(helper.lock().unwrap().is_some());
+        std::fs::remove_file(dir.join(CODE_FILE)).unwrap();
+        adopt_code(&dir, &helper, &last, 1100);
+        assert!(helper.lock().unwrap().is_none());
+        share_code(&dir, "87654321", 1300);
+        adopt_code(&dir, &helper, &last, 1300);
+        assert!(helper.lock().unwrap().is_none());
+        // A code of the process's own isn't touched.
+        let (own, none) = (Code::new(Mutex::new(show("12345678"))), Mutex::new(0));
+        std::fs::remove_file(dir.join(CODE_FILE)).unwrap();
+        adopt_code(&dir, &own, &none, 1100);
+        assert!(own.lock().unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 0.4.0 shows a code and this version is asked to type it: told to
+    /// update, and nothing is sent.
+    #[test]
+    fn linking_with_an_older_homeport_says_to_update_both() {
+        let ip: IpAddr = "192.168.1.5".parse().unwrap();
+        // As 0.4.0 answers "who's there?" while it shows a code.
+        let old = serde_json::json!({ "homeport": 1, "id": "a", "name": "PC", "pairing": true });
+        let idle = serde_json::json!({ "homeport": 1, "id": "b", "name": "Laptop", "pairing": false });
+        let read = |v: &serde_json::Value| Found::read(v, ip).unwrap();
+        let e = who_shows(&[read(&idle), read(&old)]).unwrap_err();
+        assert!(e.starts_with("PC has an older Homeport") && e.contains("both") && e.contains("0.4.4"), "{e}");
+        assert!(who_shows(&[read(&idle)]).unwrap_err().contains("No other computer is showing a code"));
+        assert!(typed_code("123 456").unwrap_err().contains("update Homeport on both"));
+        assert_eq!(typed_code("1234 5678").as_deref(), Ok("12345678"));
+        // With a new one there too, that one is asked; at most three are.
+        let new = here_i_am("c", "Deck", true);
+        assert_eq!(who_shows(&[read(&old), read(&new)]), Ok(vec![ip]));
+        let many: Vec<Found> = (1..9).map(|n| Found::read(&new, IpAddr::from([10, 0, 0, n])).unwrap()).collect();
+        assert_eq!(who_shows(&many).unwrap().len(), MAX_ASKED);
+    }
+
+    /// This version shows a code and 0.4.0 is asked to type it: 0.4.0 takes
+    /// 6 numbers only, isn't told that a code is shown here, and if it
+    /// connects all the same it's refused.
+    #[test]
+    fn an_older_homeport_cannot_link_here() {
+        assert_eq!(new_code().len(), CODE_LEN);
+        assert_ne!(CODE_LEN, 6);
+        assert_eq!(here_i_am("a", "PC", true)["pairing"], false);
+        let (mut a, b) = ends();
+        let t = std::thread::spawn(move || {
+            let mut guest = Door::default().enter(&b).unwrap();
+            handle(b, &mut guest)
+        });
+        let old = serde_json::json!({ "kind": "pair", "id": "a", "name": "Deck", "half": hex(&[1; 32]), "key": hex(&[2; 32]), "proof": hex(&[3; 32]), "proof2": hex(&[4; 32]) });
+        send_raw(&mut a, old.to_string().as_bytes()).unwrap();
+        let r = json_raw(&mut a).unwrap();
+        assert_eq!(r["error"], "update Homeport");
+        assert!(r.get("proof").is_none() && r.get("half").is_none(), "nothing made from the code");
+        t.join().unwrap().unwrap();
+    }
+
+    /// The helper that is replaced is this copy's own, never another's.
+    #[test]
+    fn only_this_copys_helper_is_replaced() {
+        let list = "24448 E:\\live\\swrc-gui.exe\r\n5120 D:\\Home port\\swrc-gui.exe\r\n5121 d:\\home port\\SWRC-GUI.exe.old\r\n77 D:\\Home port\\old\\swrc-gui.exe\r\n88 \r\nx D:\\Home port\\swrc-gui.exe\r\n0 D:\\Home port\\swrc-gui.exe\r\n";
+        assert_eq!(helpers_beside(list, Path::new("D:\\Home port\\swrc-gui.exe")), ["5120", "5121"]);
+        assert_eq!(helpers_beside(list, Path::new("\\\\?\\D:\\Home port\\swrc-gui.exe")), ["5120", "5121"]);
+        assert!(helpers_beside(list, Path::new("E:\\x\\swrc-gui.exe")).is_empty());
+        assert!(helpers_beside(list, Path::new("swrc-gui.exe")).is_empty());
+        // As Windows listed them in a real update test (24 Dec, folders renamed): the old
+        // helper's path keeps its name after it was set aside as .old.
+        let real = "24448 C:\\Games\\Homeport\\swrc-gui.exe\r\n49696 D:\\Apps\\hp\\bin\\swrc-gui.exe";
+        assert_eq!(helpers_beside(real, Path::new("D:\\Apps\\hp\\bin\\swrc-gui.exe")), ["49696"]);
+        assert_eq!(helpers_beside(real, Path::new("D:/Apps/hp/bin/swrc-gui.exe")), ["49696"], "forward slashes");
+        assert!(helpers_beside(real, Path::new("D:\\Apps\\hp\\swrc-gui.exe")).is_empty(), "the folder above");
+    }
+
+    /// A computer that is unlinked is cut off at once, on whichever side it
+    /// happens and whoever opened the connection; others aren't.
+    #[test]
+    fn unlinking_cuts_open_connections() {
+        let (lost, kept) = (peer("lost", &[1; 32]), peer("kept", &[2; 32]));
+        let open = Mutex::new(OpenLinks::default());
+        let mut far = Vec::new();
+        for (n, p) in [&lost, &kept, &lost].into_iter().enumerate() {
+            let (a, b) = ends();
+            guard(&open).list.push(OpenLink { number: n as u64, id: p.id.clone(), secret: p.secret.clone(), s: b.try_clone().unwrap() });
+            far.push((a, b));
+        }
+        cut_unlinked(&open, &[lost.clone(), kept.clone()]);
+        assert_eq!(guard(&open).list.len(), 3, "nothing changed");
+        // One end waits for the next request, as a server does.
+        let (waits, b) = far.remove(0);
+        let t = std::thread::spawn(move || Conn::checked(b, [0; 32]).recv().is_err());
+        let start = Instant::now();
+        cut_unlinked(&open, std::slice::from_ref(&kept));
+        assert!(t.join().unwrap(), "the answering side stops waiting");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let mut c = Conn::checked(waits, [0; 32]);
+        assert!(c.recv().is_err(), "the other computer notices");
+        assert_eq!(guard(&open).list.len(), 1);
+        let (mut a, mut b) = far.remove(0);
+        send_raw(&mut a, b"still here").unwrap();
+        assert_eq!(recv_raw(&mut b, 99).unwrap(), b"still here");
+        // Linked anew: the connection of the old link doesn't count.
+        cut_unlinked(&open, &[peer("kept", &[3; 32])]);
+        assert!(guard(&open).list.is_empty());
+        assert!(recv_raw(&mut a, 99).is_err());
+    }
+
+    #[test]
+    fn older_links_are_pointed_out() {
+        let list = serde_json::json!([
+            { "id": "a", "name": "Deck", "secret": hex(&[1; 32]) },
+            { "id": "b", "name": "Laptop", "secret": hex(&[2; 32]), "made": LINK },
+        ]);
+        let l = peers_in(&list);
+        assert_eq!(l.iter().map(|p| p.older_link()).collect::<Vec<_>>(), [true, false]);
+    }
+
+    /// Compiling stays on for links from before there was a switch.
+    #[test]
+    fn compiling_for_others_starts_off_except_for_older_links() {
+        let new = peer("a", &[0; 32]);
+        assert!(!compiled_before(&[]) && !compiled_before(&[new.clone()]));
+        assert!(compiled_before(&[new.clone(), Peer { made: 0, ..new }]));
     }
 
     #[test]

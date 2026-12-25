@@ -662,6 +662,7 @@ impl Resources {
     }
 
     pub(super) fn host_buffer(dev: &Device, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
+        super::room::check_needed(size)?;
         let d = &dev.device;
         let buffer = unsafe { d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None) }.map_err(|e| format!("vkCreateBuffer: {e}"))?;
         let req = unsafe { d.get_buffer_memory_requirements(buffer) };
@@ -1131,6 +1132,7 @@ impl Resources {
     #[cfg(target_os = "linux")]
     fn export(dev: &Device, fds: &ash::khr::external_memory_fd::Device, mem: &GuestMemory, base: u64, size: u64) -> Result<Imported, String> {
         use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+        super::room::check(size)?;
         let ty = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
         let d = &dev.device;
         let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ty);
@@ -1178,6 +1180,10 @@ impl Resources {
                     }
                     return Ok(i);
                 }
+                // Near the kernel's limit (room.rs): not imported either,
+                // which takes as much of it (and then failed where moved
+                // memory was near: Shining Pearl on a Deck), but copied.
+                Err(e) if e.starts_with("graphics memory") => return Err(e),
                 Err(e) => eprintln!("[vk] moving 0x{base:x}+0x{size:x} into GPU memory: {e}; importing it"),
             }
         }
@@ -1523,6 +1529,8 @@ impl Resources {
 /// list (a hash map per draw showed up in profiles).
 #[derive(Default)]
 pub(crate) struct Views {
+    /// In order of the key: searched by halves, as a table of textures can
+    /// hold thousands (Tomodachi Life's ground).
     list: Vec<((usize, usize), (vk::ImageView, vk::Sampler))>,
     /// The bindings that sample a target of this draw in place, and the
     /// pipeline made for that.
@@ -1532,13 +1540,17 @@ pub(crate) struct Views {
 
 impl Views {
     fn insert(&mut self, k: (usize, usize), v: (vk::ImageView, vk::Sampler)) {
-        match self.list.iter_mut().find(|(x, _)| *x == k) {
-            Some(e) => e.1 = v,
-            None => self.list.push((k, v)),
+        // (Bindings are gone through in order: most entries go at the end.)
+        if self.list.last().is_none_or(|(x, _)| *x < k) {
+            return self.list.push((k, v));
+        }
+        match self.list.binary_search_by_key(&k, |(x, _)| *x) {
+            Ok(i) => self.list[i].1 = v,
+            Err(i) => self.list.insert(i, (k, v)),
         }
     }
     fn get(&self, k: &(usize, usize)) -> Option<&(vk::ImageView, vk::Sampler)> {
-        self.list.iter().find(|(x, _)| x == k).map(|(_, v)| v)
+        self.list.binary_search_by_key(k, |(x, _)| *x).ok().map(|i| &self.list[i].1)
     }
 }
 
@@ -1678,6 +1690,15 @@ pub(crate) fn loop_barrier(dv: &ash::Device, cb: vk::CommandBuffer) {
     unsafe { dv.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().dependency_flags(flags).memory_barriers(&b)) };
 }
 
+/// Where a draw's arguments are on the GPU, and for several draws where
+/// their number is, the most there can be and how far apart they are.
+#[derive(Clone, Copy)]
+pub struct Indirect {
+    pub args: vk::Buffer,
+    pub at: u64,
+    pub multi: Option<(vk::Buffer, u64, u32, u32)>,
+}
+
 /// Records a resolved draw into `cb`: the dynamic state that differs from
 /// what `k` says the command buffer has, the buffer bindings and the draw.
 /// `first` is the first index (indexed) or the first vertex.
@@ -1696,7 +1717,7 @@ pub(crate) fn record_state_and_draw(
     first: u32,
     base_vertex: i32,
     base_instance: u32,
-    indirect: Option<(vk::Buffer, u64)>,
+    indirect: Option<Indirect>,
 ) {
     // State the previous draws in this command buffer left as wanted is
     // not set again (vkCmdSet* calls dominate recording otherwise).
@@ -1803,7 +1824,8 @@ pub(crate) fn record_state_and_draw(
                     dv.cmd_bind_index_buffer(cb, b, o, t);
                 }
                 match indirect {
-                    Some((args, at)) => dv.cmd_draw_indexed_indirect(cb, args, at, 1, 20),
+                    Some(Indirect { args, at, multi: Some((counts, count_at, max, stride)) }) => dv.cmd_draw_indexed_indirect_count(cb, args, at, counts, count_at, max, stride),
+                    Some(Indirect { args, at, multi: None }) => dv.cmd_draw_indexed_indirect(cb, args, at, 1, 20),
                     None => dv.cmd_draw_indexed(cb, count, instances.max(1), first, base_vertex, base_instance),
                 }
             }
@@ -1910,7 +1932,14 @@ impl Backend {
                 continue;
             }
             let Kind::Texture { ty, buffer: false, .. } = b.kind else { continue };
+            // The dummy of this binding, once it is known (a table is mostly
+            // empty).
+            let mut dummy = None;
             for (j, r) in rs.iter().enumerate() {
+                if let (Res::Null, Some(v)) = (r, dummy) {
+                    views.insert((i, j), v);
+                    continue;
+                }
                 let want = view_type(ty);
                 // Ryujinx SamplerType: Shadow = 1 << 10.
                 let shadow = ty & 0x400 != 0;
@@ -1968,6 +1997,7 @@ impl Backend {
                         } else {
                             self.res.dummy_sampler
                         };
+                        dummy = Some((view, s));
                         (view, s)
                     }
                 };
@@ -2047,6 +2077,13 @@ impl Backend {
                                 }
                                 if ty == vk::DescriptorType::STORAGE_BUFFER {
                                     self.gpu_writes(*addr, size);
+                                    if b.written && super::updates::kept_updates() {
+                                        let past = STORAGE_PAST_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+                                        self.storage_written.push((*addr, *addr + size.max(past)));
+                                    }
+                                } else if let Some(r) = self.updated_uniform(mem, *addr, size, b.reach)? {
+                                    buffer_infos.push(r);
+                                    continue;
                                 }
                                 // (See STORAGE_PAST_SIZE.)
                                 let past = STORAGE_PAST_SIZE.load(std::sync::atomic::Ordering::Relaxed);
@@ -2267,8 +2304,187 @@ impl Backend {
         Ok(())
     }
 
+    /// Before a draw, with updates kept back: a pass goes on over updates
+    /// that used to end it, each with a barrier, and so ordered draws around
+    /// a storage buffer (the title's own barrier command does nothing here).
+    /// The pass ends when the draw reads what an earlier one wrote as a
+    /// storage buffer, and when it writes one, which draws before it may be
+    /// reading.
+    fn order_storage(&mut self, mem: &GuestMemory, d: &Draw) {
+        if !super::updates::kept_updates() {
+            return;
+        }
+        let bound = || {
+            let mut offset = 0;
+            d.pipeline.bindings.iter().flat_map(move |b| {
+                let n = b.count as usize;
+                let rs = d.resources.get(offset..offset + n).unwrap_or_default();
+                offset += n;
+                rs.iter().map(move |r| (b, r))
+            })
+        };
+        let past = STORAGE_PAST_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+        let written = &self.storage_written;
+        let meets = |a: u64, n: u64| written.iter().any(|&(s, e)| s < a + n && a < e);
+        let mut writer = false;
+        let mut end = false;
+        for (b, r) in bound() {
+            match (b.descriptor_type(), r) {
+                (vk::DescriptorType::STORAGE_BUFFER, Res::Guest { addr, size }) if *size != 0 => {
+                    writer |= b.written;
+                    end |= b.written || meets(*addr, (*size).max(past));
+                }
+                (vk::DescriptorType::UNIFORM_BUFFER, Res::Guest { addr, size }) if !written.is_empty() => {
+                    end |= meets(*addr, self.uniform_size(mem, *addr, *size, b.reach));
+                }
+                (
+                    vk::DescriptorType::UNIFORM_TEXEL_BUFFER | vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+                    Res::Texture { surface, .. } | Res::Image { surface, .. },
+                ) => end |= meets(surface.addr, surface.width as u64 * 16),
+                _ => {}
+            }
+        }
+        if !written.is_empty() {
+            let (geometry, index) = self.geometry_read(d);
+            end |= geometry.chain(index).any(|(a, n)| meets(a, n));
+        }
+        if super::updates::pass_log() {
+            self.pass_log.writers += writer as u64;
+            self.pass_log.ordered += end as u64;
+        }
+        if end {
+            self.end_pass_in_order();
+        }
+    }
+
+    /// Guest ranges (address, size) a draw reads as vertices, and as indices
+    /// and indirect arguments.
+    fn geometry_read<'a>(&self, d: &'a Draw) -> (impl Iterator<Item = (u64, u64)> + use<'a>, impl Iterator<Item = (u64, u64)> + use<>) {
+        let index = match &d.index {
+            // (With indirect arguments it is bound from its start.)
+            Some(Index::Guest(addr, t)) => {
+                let skipped = self.next_indirect.map_or(0, |(_, first)| first as u64 * index_size(*t));
+                Some((addr.saturating_sub(skipped), d.count as u64 * index_size(*t) + skipped))
+            }
+            _ => None,
+        };
+        let args = self.next_indirect.map(|(a, _)| (a, 20));
+        (d.vertex.iter().map(|(_, addr, size, _)| (*addr, *size)), index.into_iter().chain(args))
+    }
+
+    /// Before a draw: writes the updates kept back to guest memory when the
+    /// draw reads or writes one of their ranges there (updates.rs). Uniform
+    /// buffers are bound as copies instead, unless the rest of one may still
+    /// be written by the GPU.
+    fn settle_updates(&mut self, mem: &GuestMemory, d: &Draw) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        let log = super::updates::pass_log();
+        let (vertex, index) = self.geometry_read(d);
+        if vertex.chain(index).any(|(a, n)| self.deferred.meets(a, n)) {
+            self.pass_log.geometry += log as u64;
+            return self.flush_updates();
+        }
+        let mut offset = 0;
+        for b in &d.pipeline.bindings {
+            let n = b.count as usize;
+            let rs = d.resources.get(offset..offset + n).unwrap_or_default();
+            offset += n;
+            for r in rs {
+                match (b.descriptor_type(), r) {
+                    (vk::DescriptorType::UNIFORM_BUFFER, Res::Guest { addr, size }) => {
+                        let size = self.uniform_size(mem, *addr, *size, b.reach);
+                        // (Also where a copy was made before: a draw may
+                        // have written the rest of the buffer since.)
+                        if self.deferred.meets(*addr, size) && !self.rest_known(*addr, size) {
+                            self.pass_log.unsure += log as u64;
+                            return self.flush_updates();
+                        }
+                    }
+                    (vk::DescriptorType::STORAGE_BUFFER, Res::Guest { addr, size }) => {
+                        let past = STORAGE_PAST_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+                        if self.deferred.meets(*addr, (*size).max(past)) {
+                            self.pass_log.storage += log as u64;
+                            return self.flush_updates();
+                        }
+                    }
+                    (
+                        vk::DescriptorType::UNIFORM_TEXEL_BUFFER | vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+                        Res::Texture { surface, .. } | Res::Image { surface, .. },
+                    ) => {
+                        if self.deferred.meets(surface.addr, surface.width as u64 * 16) {
+                            self.pass_log.storage += log as u64;
+                            return self.flush_updates();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The bytes of a uniform buffer of `size` bytes at `addr` a copy of it
+    /// holds: what the shader can read (`reach`; see UNIFORM_PAST_SIZE).
+    fn uniform_size(&self, mem: &GuestMemory, addr: u64, size: u64, reach: u32) -> u64 {
+        let limit = self.dev.limits.max_uniform_buffer_range as u64;
+        let past = UNIFORM_PAST_SIZE.load(std::sync::atomic::Ordering::Relaxed).min(reach as u64).min(limit);
+        let mut size = size.min(limit);
+        if size != 0 && size < past && mem.is_mapped(addr, past) {
+            size = past;
+        }
+        if crate::env_flag!("SWRC_WHOLE_UNIFORMS") { size } else { size.min(reach as u64) }
+    }
+
+    /// Uniform buffer [addr, addr + size) as the updates kept back leave it
+    /// (updates.rs): a copy, or None when none of them meets it (guest
+    /// memory holds it).
+    fn updated_uniform(&mut self, mem: &GuestMemory, addr: u64, size: u64, reach: u32) -> Result<Option<vk::DescriptorBufferInfo>, String> {
+        if self.deferred.is_empty() {
+            return Ok(None);
+        }
+        let size = self.uniform_size(mem, addr, size, reach);
+        if !self.deferred.meets(addr, size) {
+            return Ok(None);
+        }
+        let log = super::updates::pass_log() as u64;
+        let info = |(buffer, offset)| vk::DescriptorBufferInfo { buffer, offset, range: size };
+        if let Some(r) = self.deferred.copy(addr, size) {
+            self.pass_log.again += log;
+            return Ok(Some(info(r)));
+        }
+        let whole = self.deferred.gaps(addr, size, |_, _| false);
+        let mut bytes = std::mem::take(&mut self.uniform_scratch);
+        bytes.clear();
+        let mut writes = None;
+        if whole {
+            bytes.resize(size as usize, 0);
+        } else {
+            self.take_landed(addr, size);
+            writes = Some(crate::memory::write_count());
+            if mem.is_mapped(addr, size) {
+                bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(mem.host_base().add(addr as usize), size as usize) });
+            } else {
+                bytes = mem
+                    .read_vec(addr, size as usize)
+                    .map_err(|e| format!("uniform buffer 0x{addr:x}+0x{size:x}: 0x{e:x}"))?;
+            }
+            self.landing.over(addr, &mut bytes);
+        }
+        self.deferred.over(addr, &mut bytes);
+        let r = self.res.transient(&self.dev, &bytes);
+        self.uniform_scratch = bytes;
+        let r = r?;
+        self.deferred.remember_copy(addr, size, r, writes);
+        self.pass_log.whole += log & whole as u64;
+        self.pass_log.partial += log & !whole as u64;
+        Ok(Some(info(r)))
+    }
+
     fn draw_inner(&mut self, mem: &GuestMemory, d: &Draw) -> Result<(), String> {
         let p = d.pipeline.clone();
+        self.order_storage(mem, d);
+        self.settle_updates(mem, d);
         let views = crate::stats::span("texture views", || self.texture_views(mem, &p, &d.resources, true))?;
         self.restore_depth(mem)?;
         // Geometry, from the pools' GPU copies where current.
@@ -2285,6 +2501,7 @@ impl Backend {
         // The arguments a compute shader wrote: read in the memory it wrote
         // them to. They add the first index themselves, so the index buffer
         // is bound at its start.
+        let multi = self.next_multi.take();
         let args = self.next_indirect.take().filter(|_| matches!(d.index, Some(Index::Guest(..))));
         let index = match &d.index {
             Some(Index::Guest(addr, t)) => {
@@ -2308,7 +2525,18 @@ impl Backend {
             None => None,
         };
         let indirect = match args {
-            Some((a, _)) => Some(self.res.guest_written(&self.dev, mem, a, 20)?),
+            Some((a, _)) => {
+                let size = multi.map_or(20, |(_, max, stride)| (max.saturating_sub(1) as u64) * stride as u64 + 20);
+                let (args, at) = self.res.guest_written(&self.dev, mem, a, size)?;
+                let multi = match multi {
+                    Some((n, max, stride)) => {
+                        let (b, o) = self.res.guest_written(&self.dev, mem, n, 4)?;
+                        Some((b, o, max, stride))
+                    }
+                    None => None,
+                };
+                Some(Indirect { args, at, multi })
+            }
             None => None,
         };
         let Some(extent) = crate::stats::span("begin rendering", || self.begin_rendering()) else {
@@ -2413,4 +2641,459 @@ fn texel_offset_align(dev: &super::Device, storage: bool, bpp: u64) -> u64 {
     // (A 3-component format's texel is aligned to one component.)
     let texel = if bpp == 12 || bpp == 6 || bpp == 3 { bpp / 3 } else { bpp };
     (if single { bytes.min(texel.max(1)) } else { bytes }).max(1)
+}
+
+#[cfg(test)]
+mod kept_update_tests {
+    use super::*;
+    use crate::memory::{perm, state};
+    use crate::vk::backend::{Clear, Rect};
+    use crate::vk::target::Surface;
+
+    const POOL: u64 = 0x1010_0000;
+
+    /// The bytes behind a copy bound for a uniform buffer.
+    fn bound(b: &Backend, i: &vk::DescriptorBufferInfo) -> Vec<u8> {
+        let c = b.res.chunks.iter().find(|c| c.buffer == i.buffer).expect("a copy in upload memory");
+        unsafe { std::slice::from_raw_parts(c.ptr.add(i.offset as usize), i.range as usize) }.to_vec()
+    }
+
+    /// Updates, uniform binds, GPU copies and fills, passes and submissions
+    /// in random order, over a few hundred bytes so that they keep meeting:
+    /// each bind sees the bytes written before it, updates alone never end
+    /// the pass, and after a submission guest memory holds them all.
+    #[test]
+    fn updates_between_draws_keep_their_order() {
+        if crate::ran_alone("vk::draw::kept_update_tests::updates_between_draws_keep_their_order") {
+            return;
+        }
+        let mut b = match Backend::new() {
+            Ok(b) => b,
+            Err(e) => return eprintln!("SKIPPED: {e}"),
+        };
+        let mut mem = GuestMemory::new().unwrap();
+        mem.map(0x1000_0000, 0x20_0000, state::HEAP, perm::RW).unwrap();
+        crate::vk::backend::register_pool(POOL, 0x10_0000);
+        if b.res.guest_in_place(&b.dev, &mem, POOL, 0x100).is_none() {
+            return eprintln!("SKIPPED: guest memory is not imported on this GPU");
+        }
+        super::super::updates::set_kept_updates(true);
+        let target = Surface {
+            addr: 0x1000_0000,
+            width: 64,
+            height: 32,
+            format: 0x25,
+            tile_h: 0,
+            stride: 256,
+            ..Default::default()
+        };
+        let key = b.image(&mem, target).unwrap();
+        b.set_targets(vec![Some(key)], None);
+        let clear = |b: &mut Backend| {
+            let value = vk::ClearColorValue { float32: [1.0, 0.0, 0.0, 1.0] };
+            b.clear(Clear::Color { index: 0, value }, Rect::full());
+        };
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let size = 0x400u64;
+        let mut truth = vec![0u8; size as usize];
+        let (mut binds, mut kept) = (0, 0);
+        for i in 0..4000u32 {
+            let a = next(size / 4) * 4;
+            let n = ((next(48) + 1) * 4).min(size - a);
+            let (s, e) = (a as usize, (a + n) as usize);
+            match next(40) {
+                0 => {
+                    b.wait_idle();
+                    assert!(b.deferred.is_empty());
+                    assert_eq!(mem.read_vec(POOL, size as usize).unwrap(), truth, "after submission at step {i}");
+                }
+                1 => b.submit(),
+                2 => {
+                    let v = next(1 << 32) as u32;
+                    assert!(b.fill_buffer(&mem, POOL + a, n, v));
+                    truth[s..e].as_chunks_mut::<4>().0.iter_mut().for_each(|w| *w = v.to_le_bytes());
+                }
+                3 => {
+                    let from = next(size / 4) * 4;
+                    let n = n.min(size - from);
+                    if from + n <= a || a + n <= from {
+                        assert!(b.copy_buffer(&mem, POOL + from, POOL + a, n));
+                        truth.copy_within(from as usize..(from + n) as usize, s);
+                    }
+                }
+                4..8 => clear(&mut b),
+                8..24 => {
+                    let data: Vec<u8> = (0..n).map(|k| (i as u8).wrapping_mul(31).wrapping_add(k as u8)).collect();
+                    truth[s..e].copy_from_slice(&data);
+                    let open = b.stats.passes;
+                    clear(&mut b);
+                    assert!(b.update_buffer(&mem, POOL + a, &data));
+                    clear(&mut b);
+                    // (One pass at most for all three.)
+                    kept += (b.stats.passes <= open + 1) as u32;
+                }
+                _ => {
+                    // As a draw does: settled, then bound.
+                    if b.deferred.meets(POOL + a, n) && !b.rest_known(POOL + a, n) {
+                        b.flush_updates();
+                    }
+                    if let Some(info) = b.updated_uniform(&mem, POOL + a, n, 0x1_0000).unwrap() {
+                        assert_eq!(bound(&b, &info), &truth[s..e], "bound at step {i}");
+                        binds += 1;
+                    } else {
+                        // Read in place: nothing may be waiting for it.
+                        assert!(!b.deferred.meets(POOL + a, n));
+                    }
+                }
+            }
+        }
+        b.wait_idle();
+        assert_eq!(mem.read_vec(POOL, size as usize).unwrap(), truth);
+        // An update the CPU makes itself (an odd address) comes after the
+        // kept one, and after one already with the GPU, for the same bytes.
+        for sent in [false, true] {
+            assert!(b.update_buffer(&mem, POOL, &[7; 64]));
+            if sent {
+                b.submit();
+            }
+            assert!(!b.update_buffer(&mem, POOL + 1, &[9; 8]));
+            assert!(!b.deferred.meets(POOL, 64) && !b.landing.meets(POOL, 64), "sent {sent}");
+            mem.write(POOL + 1, &[9; 8]).unwrap();
+            b.wait_idle();
+            let mut want = [7u8; 64];
+            want[1..9].fill(9);
+            assert_eq!(mem.read_vec(POOL, 64).unwrap(), want, "sent {sent}");
+        }
+        // What was flushed is let go of without anyone reading next to it.
+        for i in 0..200u32 {
+            assert!(b.update_buffer(&mem, POOL, &i.to_le_bytes()));
+            b.submit();
+        }
+        assert!(b.landing.kept() <= crate::vk::backend::SLOTS + 1, "{} flushes kept", b.landing.kept());
+        assert!(binds > 100, "{binds} copies bound");
+        assert!(kept > 1000, "{kept} updates kept their pass");
+        // `mem` goes first (declared after `b`): the GPU must be done writing
+        // to it. (A software GPU, as WSL's, still copying wrote to freed
+        // memory under load.)
+        b.wait_idle();
+    }
+
+    const SHADER: &str = r#"
+struct U { color: vec4<f32>, more: vec4<f32> }
+@group(0) @binding(0) var<uniform> u: U;
+@vertex fn vs__(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32((i << 1u) & 2u) * 2.0 - 1.0, f32(i & 2u) * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs__() -> @location(0) vec4<f32> { return u.color + u.more; }
+"#;
+
+    /// Real draws in one pass, each into a cell of its own, with updates of
+    /// what they read between them; the pixels are read back. Above all: a
+    /// draw that read a buffer in guest memory keeps the old bytes when the
+    /// next command updates that buffer, and the draw after it has the new
+    /// ones. The same script on the old path (which ends the pass at every
+    /// update) must give the same picture.
+    #[test]
+    fn draws_see_the_bytes_of_their_place_in_the_stream() {
+        if crate::ran_alone("vk::draw::kept_update_tests::draws_see_the_bytes_of_their_place_in_the_stream") {
+            return;
+        }
+        let mut b = match Backend::new() {
+            Ok(b) => b,
+            Err(e) => return eprintln!("SKIPPED: {e}"),
+        };
+        let mut mem = GuestMemory::new().unwrap();
+        mem.map(0x1000_0000, 0x20_0000, state::HEAP, perm::RW).unwrap();
+        crate::vk::backend::register_pool(POOL, 0x10_0000);
+        if b.res.guest_in_place(&b.dev, &mem, POOL, 0x100).is_none() {
+            return eprintln!("SKIPPED: guest memory is not imported on this GPU");
+        }
+        let pipeline = crate::vk::pipeline::test_pipeline(&b.dev, SHADER);
+        let (w, cell) = (128u32, 8u32);
+        let target = Surface {
+            addr: 0x1000_0000,
+            width: w,
+            height: w,
+            format: 0x25,
+            tile_h: 0,
+            stride: w * 4,
+            ..Default::default()
+        };
+        let cells = (w / cell).pow(2);
+        // `more` stays as the CPU wrote it (zeros), so a buffer whose colour
+        // alone was updated is partly guest memory.
+        let bytes = |c: [u8; 4]| -> Vec<u8> { c.iter().flat_map(|v| (*v as f32 / 255.0).to_le_bytes()).collect() };
+        let slot = |i: u64| POOL + 0x1000 + i * 0x100;
+        let index = POOL;
+        for kept in [false, true] {
+            super::super::updates::set_kept_updates(kept);
+            let key = b.image(&mem, target).unwrap();
+            b.set_targets(vec![Some(key)], None);
+            let mut truth: Vec<[u8; 4]> = (0..4u8).map(|i| [10 + i, 20, 30, 40]).collect();
+            for (i, c) in truth.iter().enumerate() {
+                mem.write(slot(i as u64), &[bytes(*c), vec![0; 16]].concat()).unwrap();
+            }
+            mem.write(index, &[0; 12]).unwrap();
+            // Read in guest memory, not in the copy of its page kept for
+            // geometry (which doesn't see these updates, on either path).
+            b.gpu_writes(index, 12);
+            let mut drawable = false;
+            let black = vk::ClearColorValue { float32: [0.0; 4] };
+            b.clear(Clear::Color { index: 0, value: black }, Rect::full());
+            let mut expected = vec![[0u8; 4]; cells as usize];
+            let mut x = 0x2545_F491_4F6C_DD1Du64;
+            let mut next = move |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % n
+            };
+            let draw = |b: &mut Backend, mem: &GuestMemory, at: u32, s: u64, indexed: bool| {
+                let offset = vk::Offset2D { x: (at % (w / cell) * cell) as i32, y: (at / (w / cell) * cell) as i32 };
+                let ops = (vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::CompareOp::ALWAYS);
+                let dynamic = Dynamic {
+                    viewport: vk::Viewport { x: 0.0, y: 0.0, width: w as f32, height: w as f32, min_depth: 0.0, max_depth: 1.0 },
+                    scissor: vk::Rect2D { offset, extent: vk::Extent2D { width: cell, height: cell } },
+                    cull: vk::CullModeFlags::NONE,
+                    front: vk::FrontFace::CLOCKWISE,
+                    topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                    depth_test: false,
+                    depth_write: false,
+                    depth_op: vk::CompareOp::ALWAYS,
+                    depth_bounds: None,
+                    stencil_test: false,
+                    stencil_ops: [ops; 2],
+                    stencil_values: [(0, 0, 0); 2],
+                    depth_bias: None,
+                    blend_constants: [0.0; 4],
+                    primitive_restart: false,
+                    rasterizer_discard: false,
+                };
+                let d = Draw {
+                    pipeline: pipeline.clone(),
+                    resources: vec![Res::Guest { addr: slot(s), size: 0x100 }],
+                    vertex: Vec::new(),
+                    index: indexed.then_some(Index::Guest(index, vk::IndexType::UINT32)),
+                    count: 3,
+                    first: 0,
+                    base_vertex: 0,
+                    instances: 1,
+                    base_instance: 0,
+                    dynamic,
+                };
+                b.draw(mem, &d).unwrap();
+            };
+            // By hand first: read in place, updated, read again, updated in
+            // part, read again; another buffer untouched throughout.
+            let passes = b.stats.passes;
+            draw(&mut b, &mem, 0, 0, false);
+            expected[0] = truth[0];
+            assert!(b.deferred.is_empty(), "the first draw reads guest memory itself");
+            truth[0] = [200, 100, 50, 25];
+            assert!(b.update_buffer(&mem, slot(0), &bytes(truth[0])));
+            draw(&mut b, &mem, 1, 0, false);
+            expected[1] = truth[0];
+            truth[0][1] = 7;
+            assert!(b.update_buffer(&mem, slot(0) + 4, &bytes(truth[0])[4..8]));
+            draw(&mut b, &mem, 2, 0, false);
+            expected[2] = truth[0];
+            draw(&mut b, &mem, 3, 1, false);
+            expected[3] = truth[1];
+            assert_eq!(b.stats.passes, passes + if kept { 0 } else { 2 }, "passes, kept {kept}");
+            // The CPU writes a buffer once the GPU is done with its last
+            // update (seen as the title sees it, by the timeline alone),
+            // then part of it is updated.
+            b.submit();
+            let t = b.timeline.clone().expect("a timeline");
+            while unsafe { t.device.get_semaphore_counter_value(t.semaphore) }.unwrap() < b.timeline_value {
+                std::thread::yield_now();
+            }
+            truth[0] = [1, 2, 3, 4];
+            mem.write(slot(0), &bytes(truth[0])).unwrap();
+            truth[0][3] = 99;
+            assert!(b.update_buffer(&mem, slot(0) + 12, &bytes(truth[0])[12..]));
+            draw(&mut b, &mem, 4, 0, false);
+            expected[4] = truth[0];
+            // Then at random, with the index buffer among what is updated,
+            // GPU fills of the uniforms and submissions now and then.
+            for at in 5..cells {
+                for _ in 0..next(3) {
+                    let s = next(4) as usize;
+                    let v = next(1 << 32) as u32;
+                    match next(12) {
+                        0 => {
+                            drawable = !drawable;
+                            let list: [u32; 3] = if drawable { [0, 1, 2] } else { [0; 3] };
+                            let list: Vec<u8> = list.iter().flat_map(|i| i.to_le_bytes()).collect();
+                            assert!(b.update_buffer(&mem, index, &list));
+                        }
+                        1 => {
+                            // (1.0 in every channel.)
+                            assert!(b.fill_buffer(&mem, slot(s as u64), 16, 0x3F80_0000));
+                            truth[s] = [255; 4];
+                        }
+                        2 => b.submit(),
+                        3..6 => {
+                            let c = (v % 4) as usize;
+                            truth[s][c] = (v >> 8) as u8;
+                            assert!(b.update_buffer(&mem, slot(s as u64) + 4 * c as u64, &bytes(truth[s])[4 * c..4 * c + 4]));
+                        }
+                        _ => {
+                            truth[s] = v.to_le_bytes();
+                            assert!(b.update_buffer(&mem, slot(s as u64), &bytes(truth[s])));
+                        }
+                    }
+                }
+                let (s, indexed) = (next(4), next(4) == 0);
+                draw(&mut b, &mem, at, s, indexed);
+                expected[at as usize] = if indexed && !drawable { [0; 4] } else { truth[s as usize] };
+            }
+            b.wait_idle();
+            for (i, c) in truth.iter().enumerate() {
+                assert_eq!(mem.read_vec(slot(i as u64), 16).unwrap(), bytes(*c), "buffer {i} in guest memory, kept {kept}");
+            }
+            let made = b.stats.passes - passes;
+            let mut out = GuestMemory::new().unwrap();
+            out.map(0x1000_0000, 0x20_0000, state::HEAP, perm::RW).unwrap();
+            b.download(&mut out, key).unwrap();
+            for at in 0..cells {
+                let (px, py) = (at % (w / cell) * cell + cell / 2, at / (w / cell) * cell + cell / 2);
+                let got = out.read_vec(target.addr + (py * target.stride + px * 4) as u64, 4).unwrap();
+                assert_eq!(got, expected[at as usize], "draw {at}, kept {kept}");
+            }
+            eprintln!("kept {kept}: {cells} draws, {made} more passes");
+        }
+    }
+
+    const WRITER: &str = r#"
+struct S { more: vec4<f32> }
+@group(0) @binding(0) var<storage, read_write> s: S;
+@vertex fn vs__(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32((i << 1u) & 2u) * 2.0 - 1.0, f32(i & 2u) * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs__() -> @location(0) vec4<f32> { s.more = vec4<f32>(0.2); return vec4<f32>(0.0); }
+"#;
+
+    /// REVIEW: draw 1 reads a uniform buffer, draw 2 writes part of it as a
+    /// storage buffer, an unrelated buffer is updated, draw 3 reads it.
+    /// `noted`: the other part of the buffer was updated just before draw 1.
+    fn storage_write_then_read(noted: bool) {
+        let mut b = match Backend::new() {
+            Ok(b) => b,
+            Err(e) => return eprintln!("SKIPPED: {e}"),
+        };
+        let mut mem = GuestMemory::new().unwrap();
+        mem.map(0x1000_0000, 0x20_0000, state::HEAP, perm::RW).unwrap();
+        crate::vk::backend::register_pool(POOL, 0x10_0000);
+        if b.res.guest_in_place(&b.dev, &mem, POOL, 0x100).is_none() {
+            return eprintln!("SKIPPED: guest memory is not imported on this GPU");
+        }
+        let reader = crate::vk::pipeline::test_pipeline(&b.dev, SHADER);
+        let writer = crate::vk::pipeline::test_pipeline_of(&b.dev, WRITER, true);
+        let (w, cell) = (128u32, 8u32);
+        let target = Surface { addr: 0x1000_0000, width: w, height: w, format: 0x25, tile_h: 0, stride: w * 4, ..Default::default() };
+        let v = |x: f32| -> Vec<u8> { [x; 4].iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let (buffer, unrelated) = (POOL + 0x1000, POOL + 0x8000);
+        let mut results = Vec::new();
+        for kept in [false, true] {
+            super::super::updates::set_kept_updates(kept);
+            let key = b.image(&mem, target).unwrap();
+            b.set_targets(vec![Some(key)], None);
+            mem.write(buffer, &[v(0.4), v(0.0), vec![0; 0xE0]].concat()).unwrap();
+            b.clear(Clear::Color { index: 0, value: vk::ClearColorValue { float32: [0.0; 4] } }, Rect::full());
+            let draw = |b: &mut Backend, at: u32, p: &std::sync::Arc<crate::vk::pipeline::Pipeline>, addr: u64, size: u64| {
+                let ops = (vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::CompareOp::ALWAYS);
+                let dynamic = Dynamic {
+                    viewport: vk::Viewport { x: 0.0, y: 0.0, width: w as f32, height: w as f32, min_depth: 0.0, max_depth: 1.0 },
+                    scissor: vk::Rect2D { offset: vk::Offset2D { x: (at * cell) as i32, y: 0 }, extent: vk::Extent2D { width: cell, height: cell } },
+                    cull: vk::CullModeFlags::NONE,
+                    front: vk::FrontFace::CLOCKWISE,
+                    topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                    depth_test: false,
+                    depth_write: false,
+                    depth_op: vk::CompareOp::ALWAYS,
+                    depth_bounds: None,
+                    stencil_test: false,
+                    stencil_ops: [ops; 2],
+                    stencil_values: [(0, 0, 0); 2],
+                    depth_bias: None,
+                    blend_constants: [0.0; 4],
+                    primitive_restart: false,
+                    rasterizer_discard: false,
+                };
+                let d = Draw {
+                    pipeline: p.clone(),
+                    resources: vec![Res::Guest { addr, size }],
+                    vertex: Vec::new(),
+                    index: None,
+                    count: 3,
+                    first: 0,
+                    base_vertex: 0,
+                    instances: 1,
+                    base_instance: 0,
+                    dynamic,
+                };
+                b.draw(&mem, &d).unwrap();
+            };
+            if noted {
+                assert!(b.update_buffer(&mem, buffer, &v(0.6)));
+            }
+            draw(&mut b, 0, &reader, buffer, 0x100);
+            draw(&mut b, 1, &writer, buffer + 0x10, 0x10);
+            let before = b.stats.barriers;
+            assert!(b.update_buffer(&mem, unrelated, &v(1.0)));
+            draw(&mut b, 2, &reader, buffer, 0x100);
+            let barriers = b.stats.barriers - before;
+            b.wait_idle();
+            let mut out = GuestMemory::new().unwrap();
+            out.map(0x1000_0000, 0x20_0000, state::HEAP, perm::RW).unwrap();
+            b.download(&mut out, key).unwrap();
+            let px = |at: u32| out.read_vec(target.addr + ((cell / 2) * target.stride + (at * cell + cell / 2) * 4) as u64, 4).unwrap()[0];
+            eprintln!("REVIEW noted {noted} kept {kept}: draw 1 {}, draw 3 {} (guest memory after: {:?}), barriers between writer and reader {barriers}", px(0), px(2), &mem.read_vec(buffer + 0x10, 4).unwrap());
+            results.push((px(2), barriers));
+        }
+        assert_eq!(results[1].0, results[0].0, "draw 3's colour, kept against old");
+        assert!(results[1].1 > 0, "no barrier between a storage write and its reader");
+    }
+
+    #[test]
+    fn review_stale_copy_after_storage_write() {
+        if crate::ran_alone("vk::draw::kept_update_tests::review_stale_copy_after_storage_write") {
+            return;
+        }
+        storage_write_then_read(true);
+    }
+
+    #[test]
+    fn review_no_barrier_after_storage_write() {
+        if crate::ran_alone("vk::draw::kept_update_tests::review_no_barrier_after_storage_write") {
+            return;
+        }
+        storage_write_then_read(false);
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    /// Entries are found whatever order they came in, and replaced in place.
+    #[test]
+    fn views_are_found_in_any_order() {
+        let mut v = Views { list: Vec::new(), in_loop: Vec::new(), pipeline: None };
+        let view = |n: u64| (<vk::ImageView as vk::Handle>::from_raw(n), vk::Sampler::null());
+        for (k, n) in [((1, 0), 1), ((1, 1), 2), ((4, 0), 3), ((2, 5), 4), ((0, 9), 5), ((1, 1), 6)] {
+            v.insert(k, view(n));
+        }
+        let got = |k| v.get(&k).map(|x| vk::Handle::as_raw(x.0));
+        assert_eq!([(0, 9), (1, 0), (1, 1), (2, 5), (4, 0)].map(got), [Some(5), Some(1), Some(6), Some(4), Some(3)]);
+        assert_eq!(got((2, 4)), None);
+        assert_eq!(v.list.len(), 5);
+    }
 }

@@ -67,7 +67,7 @@ pub fn want_threads(on: bool) {
 }
 
 /// Starts the sampler thread (once).
-fn start_sampler() {
+pub(crate) fn start_sampler() {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("swrc-stats".into()).spawn(|| {
@@ -146,6 +146,13 @@ impl Stats {
         self.worst = Duration::ZERO;
         true
     }
+}
+
+/// This process's GPU use, percent, as last sampled (Windows; None
+/// elsewhere or before the first sample). Starts the sampler.
+pub(crate) fn latest_gpu() -> Option<f64> {
+    start_sampler();
+    LATEST.lock().unwrap().as_ref().and_then(|s| s.gpu)
 }
 
 #[derive(Default, Clone)]
@@ -388,7 +395,7 @@ pub fn thread_use() -> Vec<(String, f64)> {
 
 /// Each thread's CPU time (100 ns units) by id, with its name.
 #[cfg(windows)]
-fn thread_times() -> Vec<(u32, String, u64)> {
+pub(crate) fn thread_times() -> Vec<(u32, String, u64)> {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
     use windows_sys::Win32::System::Threading::*;
@@ -438,7 +445,7 @@ fn thread_times() -> Vec<(u32, String, u64)> {
 /// Linux: each thread's CPU time from /proc/self/task/<id>/stat (100 ns
 /// units, as on Windows), named by its comm.
 #[cfg(not(windows))]
-fn thread_times() -> Vec<(u32, String, u64)> {
+pub(crate) fn thread_times() -> Vec<(u32, String, u64)> {
     let hz = clock_ticks();
     let mut out = Vec::new();
     for e in std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {

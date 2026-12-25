@@ -1,22 +1,29 @@
 //! Game stats, the server's side: takes the reports of players who said yes
 //! (what is in one: `swrc_profiles::gamestats`; in plain words:
-//! docs/privacy-stats.md) and tells Homeport's makers once a day how the
-//! games run, in a private Discord channel.
+//! docs/privacy-stats.md) and posts each one, as it comes, in a private
+//! Discord channel only Homeport's makers can read.
 //!
 //! Part of `swrc-warmshare`, off unless it's started with `--stats`.
 //!
 //! What it keeps, in `<data>/stats`: the day's reports, one a line, sorted
 //! (the order they came in is lost, no time is written), for 30 days; and
-//! `state.json`: the crash kinds seen before and messages not posted yet.
-//! No addresses: the rate limit knows them as a hash whose key is random
-//! per run, for its ten minutes, in memory only, and the log names none.
+//! `state.json`: the crash kinds seen before, messages not posted yet, and
+//! the ids of posted messages, which it deletes from the channel after 30
+//! days too. No addresses: the rate limit knows them as a hash whose key is
+//! random per run, for its ten minutes, in memory only, and the log names
+//! none.
 //!
 //! What it posts is made here from typed values and the words of fixed
 //! lists: nothing a sender writes can get into a message. The webhook's
 //! address is read from a file when something is posted; it is never
 //! logged, and no answer of Discord's reaches a player.
+//!
+//! Posting: one message per report, at most `PER_MINUTE` messages a minute
+//! (Discord takes 30 a minute from a webhook). When more reports wait than
+//! the minute has messages left, several go into one message, so none is
+//! dropped. Once a day, a one-line total of the day before.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::BuildHasher;
 use std::io::Write;
 use std::net::IpAddr;
@@ -24,23 +31,23 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
-use swrc_profiles::gamestats::{Crash, Game, Report, Session, System, Version};
+use swrc_profiles::gamestats::{Crash, End, Game, Place, Report, Run, Session, System, Version};
 
-/// Raw reports are kept this long.
+/// Raw reports, and the messages posted about them, are kept this long.
 pub const KEEP_DAYS: i64 = 30;
 /// Reports kept a day in all, and from one address in `WINDOW`.
 const MAX_A_DAY: usize = 2000;
 const MAX_PER_ADDRESS: u32 = 6;
 const WINDOW: Duration = Duration::from_secs(600);
-/// Messages about a new crash kind a day (made-up ones can't fill the
-/// channel); the others are counted in the summary.
-const MAX_ALERTS: u32 = 5;
-/// Fewer sessions of a kind of machine than this (in one game, one day) and
-/// the summary doesn't name the machine: it could be one person's.
-const FEWEST: usize = 5;
+/// Messages posted a minute at most; past it, reports share messages.
+const PER_MINUTE: usize = 20;
+/// Lines waiting to be posted at most (a day's reports, and a few).
+const MAX_WAITING: usize = MAX_A_DAY + 50;
+/// Posted messages remembered for deleting (more than 30 full days).
+const MAX_POSTED: usize = 70_000;
 /// Crash kinds remembered (the oldest versions' go first).
 const MAX_SEEN: usize = 5000;
-/// A message Discord didn't take is tried again this long.
+/// A line Discord didn't take is tried again this long.
 const POST_DAYS: i64 = 3;
 /// What Discord takes in one message.
 const MAX_MESSAGE: usize = 2000;
@@ -58,14 +65,15 @@ type Seen = (Version, Game, Crash);
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct State {
-    /// The last day whose summary was made.
+    /// The last day whose total was made.
     summed: i64,
-    /// Messages to post: the day they were made, the words.
+    /// Lines to post: the day they were made, the words.
     waiting: Vec<(i64, String)>,
     seen: BTreeSet<Seen>,
-    /// New crash kinds told today, and those not told.
-    alerts: u32,
-    untold: u32,
+    /// Posted messages: the day, Discord's id. Deleted after `KEEP_DAYS`.
+    posted: Vec<(i64, u64)>,
+    /// Lines that found the queue full (their reports are in the file).
+    dropped: u32,
 }
 
 struct Inner {
@@ -167,9 +175,8 @@ impl Stats {
         }
         i.today.push(r);
         i.changed = true;
-        if let Some(c) = r.session.and_then(|s| s.crash) {
-            i.crash(r.homeport, r.game, c);
-        }
+        let new = r.session.and_then(|s| s.crash).is_some_and(|c| i.crash(r.homeport, r.game, c));
+        i.say(report_line(&r, new));
         200
     }
 
@@ -208,7 +215,7 @@ impl Stats {
     }
 
     /// Every few seconds: writes what changed, turns the day, and hands back
-    /// the messages to post.
+    /// the lines to post.
     pub fn tick(&self, now: i64) -> Vec<(i64, String)> {
         lock(&self.limiter).retain(|_, (start, _)| start.elapsed() < WINDOW);
         let mut i = lock(&self.inner);
@@ -225,27 +232,64 @@ impl Stats {
         serde_json::to_vec(s).is_ok_and(|t| swrc_profiles::write_atomic(&self.config.dir.join("state.json"), &t).is_ok())
     }
 
-    /// A message was posted.
-    fn posted(&self, m: &(i64, String)) {
+    /// These lines (the first ones waiting) were posted, as message `id`.
+    fn posted(&self, lines: &[(i64, String)], id: Option<u64>) {
         let mut i = lock(&self.inner);
-        if let Some(at) = i.state.waiting.iter().position(|w| w == m) {
-            i.state.waiting.remove(at);
-            let _ = self.write_state(&i.state);
+        if i.state.waiting.starts_with(lines) {
+            i.state.waiting.drain(..lines.len());
         }
+        if let Some(id) = id {
+            let day = i.day;
+            i.state.posted.push((day, id));
+            let n = i.state.posted.len().saturating_sub(MAX_POSTED);
+            i.state.posted.drain(..n);
+        }
+        let _ = self.write_state(&i.state);
     }
 
-    /// Posts what waits; an error (never the address) ends the round.
-    pub fn post(&self, waiting: &[(i64, String)]) -> Result<(), String> {
-        let Some(file) = &self.config.webhook else { return Ok(()) };
-        for (n, m) in waiting.iter().enumerate() {
+    /// Posted messages `KEEP_DAYS` old or more, oldest first.
+    fn expired(&self, now: i64) -> Vec<u64> {
+        lock(&self.inner).state.posted.iter().filter(|(d, _)| now - d >= KEEP_DAYS).map(|p| p.1).collect()
+    }
+
+    fn deleted(&self, id: u64) {
+        let mut i = lock(&self.inner);
+        i.state.posted.retain(|p| p.1 != id);
+        let _ = self.write_state(&i.state);
+    }
+
+    /// Posts what waits, in `budget` messages at most; an error (never the
+    /// address) ends the round. The number of messages sent.
+    pub fn post(&self, waiting: &[(i64, String)], budget: usize) -> Result<usize, String> {
+        let Some(file) = &self.config.webhook else { return Ok(0) };
+        let (mut at, mut sent) = (0, 0);
+        while at < waiting.len() && sent < budget {
             // Read each time: the owner can change or remove it.
-            let Ok(text) = std::fs::read_to_string(file) else { return Ok(()) };
+            let Ok(text) = std::fs::read_to_string(file) else { return Ok(sent) };
             let url = webhook(&text).ok_or("the webhook file doesn't hold a Discord webhook's address")?;
-            if n > 0 {
+            if sent > 0 {
                 std::thread::sleep(Duration::from_secs(2));
             }
-            send(url, &m.1)?;
-            self.posted(m);
+            let n = lines_in_next(&waiting[at..], budget - sent);
+            let lines = &waiting[at..at + n];
+            let message: Vec<&str> = lines.iter().map(|l| l.1.as_str()).collect();
+            let id = send(url, &message.join("\n"))?;
+            self.posted(lines, id);
+            at += n;
+            sent += 1;
+        }
+        Ok(sent)
+    }
+
+    /// Deletes up to `most` messages posted `KEEP_DAYS` ago or more.
+    fn delete_old(&self, now: i64, most: usize) -> Result<(), String> {
+        let Some(file) = &self.config.webhook else { return Ok(()) };
+        for id in self.expired(now).into_iter().take(most) {
+            let Ok(text) = std::fs::read_to_string(file) else { return Ok(()) };
+            let url = webhook(&text).ok_or("the webhook file doesn't hold a Discord webhook's address")?;
+            delete(url, id)?;
+            self.deleted(id);
+            std::thread::sleep(Duration::from_secs(2));
         }
         Ok(())
     }
@@ -253,12 +297,23 @@ impl Stats {
     /// Runs `tick` and `post` for good, on a thread of its own.
     pub fn run(&self) {
         let mut quiet_until = Instant::now();
+        let mut minute: VecDeque<Instant> = VecDeque::new();
         loop {
             let waiting = self.tick(today());
-            if !waiting.is_empty() && Instant::now() >= quiet_until {
-                if let Err(e) = self.post(&waiting) {
-                    crate::log(format!("stats: not posted ({e}); again in 10 minutes"));
-                    quiet_until = Instant::now() + Duration::from_secs(600);
+            while minute.front().is_some_and(|t| t.elapsed() >= Duration::from_secs(60)) {
+                minute.pop_front();
+            }
+            if Instant::now() >= quiet_until {
+                let budget = PER_MINUTE.saturating_sub(minute.len());
+                let done = if waiting.is_empty() || budget == 0 { Ok(0) } else { self.post(&waiting, budget) };
+                let done = done.and_then(|n| {
+                    minute.extend(std::iter::repeat_n(Instant::now(), n));
+                    // Old messages go when nothing else waits.
+                    if n == 0 && waiting.is_empty() { self.delete_old(today(), 3) } else { Ok(()) }
+                });
+                if let Err(e) = done {
+                    crate::log(format!("stats: not posted ({e}); again in a minute"));
+                    quiet_until = Instant::now() + Duration::from_secs(60);
                 }
             }
             std::thread::sleep(Duration::from_secs(5));
@@ -266,168 +321,184 @@ impl Stats {
     }
 }
 
+/// How many of the waiting lines go into the next message: one each while
+/// the minute has messages enough, else as many as one message holds.
+fn lines_in_next(waiting: &[(i64, String)], budget: usize) -> usize {
+    if waiting.len() <= budget {
+        return 1;
+    }
+    let mut chars = 0;
+    let mut n = 0;
+    for l in waiting {
+        chars += l.1.chars().count() + 1;
+        if n > 0 && chars > MAX_MESSAGE {
+            break;
+        }
+        n += 1;
+    }
+    n.max(1)
+}
+
 impl Inner {
     fn say(&mut self, text: String) {
+        if self.state.waiting.len() >= MAX_WAITING {
+            self.state.dropped += 1;
+            return;
+        }
         self.state.waiting.push((self.day, text));
-        // Never many, even with the channel gone.
-        let n = self.state.waiting.len().saturating_sub(40);
-        self.state.waiting.drain(..n);
     }
 
-    fn crash(&mut self, v: Version, game: Game, c: Crash) {
+    /// Notes a crash kind: whether it is new.
+    fn crash(&mut self, v: Version, game: Game, c: Crash) -> bool {
         if !self.state.seen.insert((v, game, c)) {
-            return;
+            return false;
         }
         while self.state.seen.len() > MAX_SEEN {
             self.state.seen.pop_first();
         }
-        if self.state.alerts >= MAX_ALERTS {
-            self.state.untold += 1;
-            return;
-        }
-        self.state.alerts += 1;
-        // Never the machine: one session is one person's.
-        self.say(format!("New kind of crash: {}", crash_words(v, game, c)));
+        true
     }
 
     fn sum_up(&mut self, day: i64, reports: &[Report]) {
         self.state.summed = day;
-        let untold = std::mem::take(&mut self.state.untold);
-        self.state.alerts = 0;
+        let dropped = std::mem::take(&mut self.state.dropped);
         if !reports.is_empty() {
-            self.say(summary(day, reports, untold));
+            self.say(summary(day, reports, dropped));
         }
     }
 }
 
-fn crash_words(v: Version, game: Game, c: Crash) -> String {
+fn crash_words(c: Crash) -> String {
     let at = c.address.map(|a| format!(" at {:x}", a.0)).unwrap_or_default();
     let place = match c.place {
-        swrc_profiles::gamestats::Place::Game => "the game",
-        swrc_profiles::gamestats::Place::Homeport => "Homeport",
-        swrc_profiles::gamestats::Place::Other => "another program's code",
+        Place::Game => "the game",
+        Place::Homeport => "Homeport",
+        Place::Other => "another program's code",
     };
-    format!("{} {}, Homeport {v}: {} in {place}{at}", game.name(), game.update(), c.kind.text())
+    format!("{} in {place}{at}", c.kind.text())
 }
 
-/// The kind of machine the summary speaks of.
-fn machine(r: &Report, s: &Session) -> String {
-    match (r.system, s.run.gpu) {
-        (System::SteamDeck, _) => "Steam Deck".into(),
-        (sys, gpu) => format!("{} with {}", if sys == System::Windows { "Windows" } else { "Linux" }, gpu.map_or("an unknown card".into(), |g| g.to_string())),
+fn system_words(s: System) -> &'static str {
+    match s {
+        System::Windows => "Windows",
+        System::Linux => "Linux",
+        System::SteamDeck => "Steam Deck",
     }
 }
 
-fn middle(mut v: Vec<u16>) -> Option<u16> {
-    v.sort_unstable();
-    v.get(v.len() / 2).copied()
+/// `between_freezes`: from 0.4.4 on the lowest rate leaves freezes of a
+/// second or more out (they are the freezes); before, they made it 0.
+fn run_words(run: &Run, between_freezes: bool) -> String {
+    let mut p = Vec::new();
+    match (run.fps_median, run.normal_fps) {
+        (Some(m), Some(n)) => p.push(format!("{m} fps of {n}")),
+        (Some(m), None) => p.push(format!("{m} fps")),
+        _ => p.push("no frame rate".into()),
+    }
+    if let Some(l) = run.fps_p10 {
+        p.push(format!("slowest tenth {l}"));
+    }
+    if let Some(l) = run.fps_lowest {
+        p.push(if between_freezes { format!("lowest {l} between freezes") } else { format!("lowest {l}") });
+    }
+    if let Some(b) = run.below_90_percent {
+        p.push(format!("too slow {b}% of the time"));
+    }
+    match run.freezes {
+        0 => p.push("no freezes".into()),
+        n => p.push(format!("{} (longest {:.1} s)", plural(n as usize, "freeze", "freezes"), run.longest_freeze_ms as f32 / 1000.0)),
+    }
+    p.push(format!("{} made", plural(run.shaders_made as usize, "shader", "shaders")));
+    if let Some(m) = run.gpu_memory_mb {
+        p.push(format!("{m} MB graphics memory"));
+    }
+    if let Some(s) = run.first_picture_s {
+        p.push(format!("first picture after {s} s"));
+    }
+    p.join(", ")
 }
 
-fn fps(s: &[&Session]) -> String {
-    let of = |f: fn(&Session) -> Option<u16>| middle(s.iter().filter_map(|s| f(s)).collect());
-    match (of(|s| s.run.fps_median), of(|s| s.run.fps_p10), of(|s| s.run.normal_fps)) {
-        (Some(m), Some(l), Some(n)) => format!("{m} fps of {n}, low {l}"),
-        (Some(m), Some(l), None) => format!("{m} fps, low {l}"),
-        _ => "no frame rates".into(),
+fn session_words(s: &Session, new_crash: bool, between_freezes: bool) -> Vec<String> {
+    let mut p = Vec::new();
+    let mut how: Vec<String> = Vec::new();
+    if let Some(g) = s.run.gpu {
+        how.push(match s.run.driver {
+            Some(d) => format!("{g} (driver {d})"),
+            None => g.to_string(),
+        });
     }
+    if let Some(m) = s.run.mode {
+        how.push(m.text().into());
+    }
+    if let Some(sc) = s.run.scale_percent {
+        how.push(format!("scale {sc}%"));
+    }
+    if !how.is_empty() {
+        p.push(how.join(", "));
+    }
+    p.push(format!("{} min{}", s.minutes, if s.mods { ", mods on" } else { "" }));
+    p.push(run_words(&s.run, between_freezes));
+    p.push(match (s.end, s.crash) {
+        (_, Some(c)) => format!("crashed: {}{}", crash_words(c), if new_crash { " (**new kind of crash**)" } else { "" }),
+        (End::Crashed, None) => "crashed".into(),
+        (End::Closed, None) => "closed".into(),
+        (End::Killed, None) => "stopped from outside".into(),
+    });
+    p
+}
+
+/// One report as one line of a message.
+pub fn report_line(r: &Report, new_crash: bool) -> String {
+    let mut p = vec![
+        format!("**{} {}**", r.game.name(), r.game.update()),
+        format!("Homeport {}", r.homeport),
+        system_words(r.system).to_owned(),
+        format!("{}, {} GB", r.cpu, r.memory_gb),
+    ];
+    if let Some(s) = &r.session {
+        p.extend(session_words(s, new_crash, r.homeport >= Version(0, 4, 4)));
+    }
+    if let Some(pr) = &r.prepare {
+        let how = match pr.failed {
+            Some(f) => {
+                let sizes = match (f.need_gb, f.free_gb) {
+                    (Some(n), Some(free)) => format!(" (needs {n} GB, {free} free)"),
+                    _ => String::new(),
+                };
+                format!("failed at {}: {}{sizes}", f.step.text(), f.error.text())
+            }
+            None if pr.ok => "done".into(),
+            None => "not finished".into(),
+        };
+        p.push(format!("Prepare, {} min, {how}", pr.minutes));
+    }
+    let line = p.join(" · ");
+    // Never past a message, whatever the lists grow to.
+    if line.chars().count() > MAX_MESSAGE { line.chars().take(MAX_MESSAGE - 1).collect::<String>() + "…" } else { line }
 }
 
 fn plural(n: usize, one: &str, more: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { more })
 }
 
-/// One day in one message.
-pub fn summary(day: i64, reports: &[Report], untold: u32) -> String {
+/// One day's total, one line.
+pub fn summary(day: i64, reports: &[Report], dropped: u32) -> String {
     const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     let (y, m, d) = date(day);
-    let sessions: Vec<(&Report, &Session)> = reports.iter().filter_map(|r| Some((r, r.session.as_ref()?))).collect();
-    let mut crashes: BTreeMap<Seen, usize> = BTreeMap::new();
-    for (r, s) in &sessions {
-        if let Some(c) = s.crash {
-            *crashes.entry((r.homeport, r.game, c)).or_default() += 1;
-        }
-    }
-    let crashed = |s: &[&Session]| s.iter().filter(|s| s.crash.is_some() || s.end == swrc_profiles::gamestats::End::Crashed).count();
-    let every: Vec<&Session> = sessions.iter().map(|s| s.1).collect();
-    let mut lines = vec![format!(
-        "**Game stats, {d} {} {y}**: {}, {}, {}",
+    let sessions: Vec<&Session> = reports.iter().filter_map(|r| r.session.as_ref()).collect();
+    let crashed = sessions.iter().filter(|s| s.crash.is_some() || s.end == End::Crashed).count();
+    let failed = reports.iter().filter(|r| r.prepare.is_some_and(|p| p.failed.is_some())).count();
+    let mut t = format!(
+        "**Day total, {d} {} {y} (UTC)**: {}, {}, {} ({failed} failed)",
         MONTHS[(m as usize - 1).min(11)],
-        plural(every.len(), "session", "sessions"),
-        plural(crashed(&every), "crash", "crashes"),
-        plural(reports.len() - every.len(), "Prepare", "Prepares"),
-    )];
-
-    let mut games: BTreeMap<Game, Vec<(&Report, &Session)>> = BTreeMap::new();
-    for (r, s) in &sessions {
-        games.entry(r.game).or_default().push((r, s));
+        plural(sessions.len(), "session", "sessions"),
+        plural(crashed, "crash", "crashes"),
+        plural(reports.len() - sessions.len(), "Prepare", "Prepares"),
+    );
+    if dropped > 0 {
+        t += &format!(". {dropped} reports weren't posted (too many at once); they are in the server's file.");
     }
-    let mut games: Vec<_> = games.into_iter().collect();
-    games.sort_by_key(|(_, s)| std::cmp::Reverse(s.len()));
-    for (game, s) in games {
-        let all: Vec<&Session> = s.iter().map(|s| s.1).collect();
-        let mut line = format!("**{} {}**: {}, {}", game.name(), game.update(), plural(all.len(), "session", "sessions"), fps(&all));
-        let freezes: u32 = all.iter().map(|s| s.run.freezes).sum();
-        if freezes > 0 {
-            let longest = all.iter().map(|s| s.run.longest_freeze_ms).max().unwrap_or(0);
-            line += &format!(", {} (longest {:.1} s)", plural(freezes as usize, "freeze", "freezes"), longest as f32 / 1000.0);
-        }
-        if crashed(&all) > 0 {
-            line += &format!(", {}", plural(crashed(&all), "crash", "crashes"));
-        }
-        let modded = all.iter().filter(|s| s.mods).count();
-        if modded > 0 {
-            line += &format!(", {modded} with mods");
-        }
-        lines.push(line);
-        // By kind of machine, those with enough sessions; the rest unnamed.
-        let mut kinds: BTreeMap<String, Vec<&Session>> = BTreeMap::new();
-        for (r, s) in &s {
-            kinds.entry(machine(r, s)).or_default().push(s);
-        }
-        let (named, few): (Vec<_>, Vec<_>) = kinds.into_iter().partition(|(_, s)| s.len() >= FEWEST);
-        if !named.is_empty() {
-            let few: Vec<&Session> = few.into_iter().flat_map(|(_, s)| s).collect();
-            let rest = (!few.is_empty()).then(|| ("other".to_owned(), few));
-            for (name, s) in named.into_iter().chain(rest) {
-                lines.push(format!("- {name}: {}, {}", s.len(), fps(&s)));
-            }
-        }
-    }
-
-    if untold > 0 {
-        lines.push(format!("{untold} more new kinds of crash weren't told as they came."));
-    }
-    if !crashes.is_empty() {
-        lines.push("**Crashes**".into());
-        let mut v: Vec<_> = crashes.into_iter().collect();
-        v.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-        lines.extend(v.into_iter().map(|((v, g, c), n)| format!("- {n}x {}", crash_words(v, g, c))));
-    }
-    let mut failed: BTreeMap<(Game, &str, &str), usize> = BTreeMap::new();
-    for r in reports {
-        if let Some(f) = r.prepare.and_then(|p| p.failed) {
-            *failed.entry((r.game, f.step.text(), f.error.text())).or_default() += 1;
-        }
-    }
-    if !failed.is_empty() {
-        lines.push("**Prepares that failed**".into());
-        let mut v: Vec<_> = failed.into_iter().collect();
-        v.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-        lines.extend(v.into_iter().map(|((g, step, why), n)| format!("- {n}x {}: {step}, {why}", g.name())));
-    }
-
-    // As many whole lines as one message holds.
-    let total = lines.len();
-    let mut out = String::new();
-    for (n, l) in lines.iter().enumerate() {
-        if out.chars().count() + l.chars().count() + 60 > MAX_MESSAGE {
-            out += &format!("(and {} more lines, in the server's file)", total - n);
-            break;
-        }
-        out += l;
-        out.push('\n');
-    }
-    out.trim_end().to_owned()
+    t
 }
 
 /// The webhook's address in a file's text: Discord's own, or a test's on
@@ -439,29 +510,52 @@ fn webhook(text: &str) -> Option<&str> {
     (plain && known).then_some(url)
 }
 
-/// Posts one message with curl. The address goes in on its standard input:
-/// arguments can be read by other programs.
-fn send(url: &str, text: &str) -> Result<(), String> {
-    // allowed_mentions: nothing in a message can call people.
-    let body = serde_json::json!({ "content": text, "allowed_mentions": { "parse": [] } }).to_string();
-    let quoted = body.replace('\\', "\\\\").replace('"', "\\\"");
-    let config = format!("url = \"{url}\"\nheader = \"Content-Type: application/json\"\ndata-raw = \"{quoted}\"\n");
+/// Runs curl with `config` on its standard input (the address goes in
+/// there: arguments can be read by other programs). The answer's body and
+/// status.
+fn curl(config: &str) -> Result<(String, String), String> {
     let mut c = Command::new("curl");
-    c.args(["-q", "-s", "-o", null(), "-w", "%{http_code}", "--proto", "=http,https", "--connect-timeout", "10", "--max-time", "30", "--config", "-"]);
+    c.args(["-q", "-s", "-w", "\n%{http_code}", "--proto", "=http,https", "--connect-timeout", "10", "--max-time", "30", "--config", "-"]);
     let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| "no curl here")?;
     if let Some(mut i) = child.stdin.take() {
         let _ = i.write_all(config.as_bytes());
     }
     let out = child.wait_with_output().map_err(|_| "curl stopped")?;
-    match String::from_utf8_lossy(&out.stdout).trim() {
-        "200" | "204" => Ok(()),
-        code if code.len() == 3 && code != "000" => Err(format!("Discord answered {}", code.chars().filter(char::is_ascii_digit).collect::<String>())),
-        _ => Err(format!("curl error {}", out.status.code().unwrap_or(-1))),
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (body, code) = text.rsplit_once('\n').unwrap_or(("", &text));
+    let code = code.trim();
+    if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) && code != "000" {
+        Ok((body.to_owned(), code.to_owned()))
+    } else {
+        Err(format!("curl error {}", out.status.code().unwrap_or(-1)))
     }
 }
 
-fn null() -> &'static str {
-    if cfg!(windows) { "NUL" } else { "/dev/null" }
+/// Posts one message; Discord's id for it, to delete it later.
+fn send(url: &str, text: &str) -> Result<Option<u64>, String> {
+    // allowed_mentions: nothing in a message can call people.
+    let body = serde_json::json!({ "content": text, "allowed_mentions": { "parse": [] } }).to_string();
+    let quoted = body.replace('\\', "\\\\").replace('"', "\\\"");
+    let config = format!("url = \"{url}?wait=true\"\nheader = \"Content-Type: application/json\"\ndata-raw = \"{quoted}\"\n");
+    match curl(&config)? {
+        (body, code) if code == "200" || code == "204" => Ok(message_id(&body)),
+        (_, code) => Err(format!("Discord answered {code}")),
+    }
+}
+
+/// The message's own id in Discord's answer.
+fn message_id(body: &str) -> Option<u64> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    v.get("id")?.as_str()?.parse().ok()
+}
+
+/// Deletes one message this webhook posted (gone already counts as done).
+fn delete(url: &str, id: u64) -> Result<(), String> {
+    let config = format!("url = \"{url}/messages/{id}\"\nrequest = \"DELETE\"\n");
+    match curl(&config)? {
+        (_, code) if code == "204" || code == "404" => Ok(()),
+        (_, code) => Err(format!("Discord answered {code} to a delete")),
+    }
 }
 
 /// For tests and looking into something: a day's raw file.
@@ -472,7 +566,7 @@ pub fn day_file(dir: &Path, day: i64) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use swrc_profiles::gamestats::{Cpu, CrashKind, End, Failure, Gpu, Place, Prepare, PrepareError, Step};
+    use swrc_profiles::gamestats::{Cpu, CrashKind, Failure, Gpu, Prepare, PrepareError, Step};
 
     const DAY: i64 = 20_000;
 
@@ -494,6 +588,13 @@ mod tests {
         r
     }
 
+    fn prepare_failed() -> Report {
+        let mut p = report(System::Linux, None);
+        p.session = None;
+        p.prepare = Some(Prepare { minutes: 20, ok: false, failed: Some(Failure::new(Step::Build, PrepareError::Disk)) });
+        p
+    }
+
     #[test]
     fn dates() {
         assert_eq!(date(0), (1970, 1, 1));
@@ -503,62 +604,90 @@ mod tests {
     }
 
     #[test]
-    fn a_new_crash_kind_is_told_once_without_the_machine() {
-        let d = dir("crash");
+    fn each_report_is_one_line_with_how_it_ran_and_ended() {
+        let d = dir("each");
         let s = open(&d, DAY);
-        for _ in 0..3 {
-            assert_eq!(s.take(report(System::SteamDeck, Some(0x8001234)).to_json().as_bytes(), DAY), 200);
-        }
+        assert_eq!(s.take(report(System::SteamDeck, Some(0x8001234)).to_json().as_bytes(), DAY), 200);
+        assert_eq!(s.take(report(System::SteamDeck, Some(0x8001234)).to_json().as_bytes(), DAY), 200);
+        let mut w = report(System::Windows, None);
+        w.session.as_mut().unwrap().run.gpu = Some(Gpu::OtherAmd);
+        s.take(w.to_json().as_bytes(), DAY);
         let w = s.tick(DAY);
-        assert_eq!(w.len(), 1);
-        assert_eq!(w[0].1, "New kind of crash: Pokémon Shield 1.3.2, Homeport 0.4.3: bad memory access in the game at 8001234");
-        // Started again: still known. Made-up ones: five messages a day.
+        assert_eq!(w.len(), 3, "{w:?}");
+        let first = &w[0].1;
+        assert!(first.starts_with("**Pokémon Shield 1.3.2** · Homeport 0.4.3 · Steam Deck · AMD Ryzen 7 5000, 32 GB · "), "{first}");
+        assert!(first.contains(" min") && first.contains("30 fps of 30") && first.contains("made"), "{first}");
+        assert!(first.ends_with("crashed: bad memory access in the game at 8001234 (**new kind of crash**)"), "{first}");
+        // The same kind again: not new (also after a restart).
+        assert!(w[1].1.ends_with("at 8001234"), "{}", w[1].1);
+        assert!(w[2].1.contains("Windows") && w[2].1.contains("other AMD") && w[2].1.ends_with("closed"), "{}", w[2].1);
         drop(s);
         let s = open(&d, DAY);
         s.take(report(System::SteamDeck, Some(0x8001234)).to_json().as_bytes(), DAY);
-        assert_eq!(s.tick(DAY).len(), 1);
-        for a in 0..20 {
-            s.take(report(System::Windows, Some(0x9000000 + a)).to_json().as_bytes(), DAY);
-        }
-        assert_eq!(s.tick(DAY).len(), MAX_ALERTS as usize);
-        let w = s.tick(DAY + 1);
-        assert!(w.last().unwrap().1.contains("16 more new kinds of crash"), "{w:?}");
+        assert!(!s.tick(DAY).last().unwrap().1.contains("new kind"));
         let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
-    fn the_day_is_summed_up_and_the_raw_file_says_no_order_or_time() {
+    fn a_prepare_report_says_how_it_went() {
+        let t = report_line(&prepare_failed(), false);
+        assert!(t.contains("Linux") && t.ends_with("Prepare, 20 min, failed at build: disk full"), "{t}");
+    }
+
+    #[test]
+    fn many_at_once_share_messages_and_none_is_dropped() {
+        let line = |n: usize| (DAY, format!("{n:0>150}"));
+        let few: Vec<_> = (0..5).map(line).collect();
+        assert_eq!(lines_in_next(&few, 20), 1);
+        let many: Vec<_> = (0..100).map(line).collect();
+        // 100 waiting, 20 messages left this minute: as many as fit.
+        let n = lines_in_next(&many, 20);
+        assert_eq!(n, MAX_MESSAGE / 151);
+        let joined: Vec<&str> = many[..n].iter().map(|l| l.1.as_str()).collect();
+        assert!(joined.join("\n").chars().count() <= MAX_MESSAGE);
+        // Packed until what is left fits the minute, then one each.
+        let (mut at, mut budget, mut messages) = (0, 20, 0);
+        while at < many.len() && budget > 0 {
+            at += lines_in_next(&many[at..], budget);
+            budget -= 1;
+            messages += 1;
+        }
+        assert_eq!(at, many.len(), "all 100 posted in {messages} messages");
+        // A full queue drops a line, counts it and says so in the day total.
+        let d = dir("full");
+        let s = open(&d, DAY);
+        lock(&s.inner).state.waiting = vec![(DAY, "x".into()); MAX_WAITING];
+        s.take(report(System::Windows, None).to_json().as_bytes(), DAY);
+        assert_eq!(lock(&s.inner).state.dropped, 1);
+        lock(&s.inner).state.waiting.clear();
+        let w = s.tick(DAY + 1);
+        assert!(w[0].1.contains("1 reports weren't posted"), "{w:?}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_day_total_is_one_line_and_the_raw_file_says_no_order_or_time() {
         let d = dir("day");
         let s = open(&d, DAY);
         for n in 0..6 {
             s.take(report(System::SteamDeck, (n == 0).then_some(0x10)).to_json().as_bytes(), DAY);
         }
-        for _ in 0..4 {
-            s.take(report(System::Windows, None).to_json().as_bytes(), DAY);
-        }
-        let mut p = report(System::Linux, None);
-        p.session = None;
-        p.prepare = Some(Prepare { minutes: 20, ok: false, failed: Some(Failure { step: Step::Build, error: PrepareError::Disk }) });
-        s.take(p.to_json().as_bytes(), DAY);
-        s.tick(DAY);
+        s.take(prepare_failed().to_json().as_bytes(), DAY);
+        let w = s.tick(DAY);
+        s.posted(&w, None);
         let raw = std::fs::read_to_string(day_file(&d, DAY)).unwrap();
         let lines: Vec<&str> = raw.lines().collect();
-        assert_eq!(lines.len(), 11);
+        assert_eq!(lines.len(), 7);
         assert!(lines.is_sorted());
         // The next day (also when the server was off at midnight).
         drop(s);
         let s = open(&d, DAY + 2);
         let w = s.tick(DAY + 2);
-        assert_eq!(w.len(), 2, "{w:?}");
-        let t = &w[1].1;
-        assert!(t.starts_with("**Game stats, 4 October 2024**: 10 sessions, 1 crash, 1 Prepare\n"), "{t}");
-        assert!(t.contains("- Steam Deck: 6, 30 fps of 30, low 29"), "{t}");
-        // Four sessions of one kind of machine: not named.
-        assert!(t.contains("- other: 4,") && !t.contains("RTX") && !t.contains("Windows"), "{t}");
-        assert!(t.contains("- 1x Pokémon Shield: build, disk full"), "{t}");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0].1, "**Day total, 4 October 2024 (UTC)**: 6 sessions, 1 crash, 1 Prepare (1 failed)");
         // Summed up once.
         drop(s);
-        assert_eq!(open(&d, DAY + 2).tick(DAY + 2).len(), 2);
+        assert_eq!(open(&d, DAY + 2).tick(DAY + 2).len(), 1);
         // The raw file goes after 30 days, not before.
         open(&d, DAY + 30).tick(DAY + 30);
         assert!(day_file(&d, DAY).exists());
@@ -568,20 +697,74 @@ mod tests {
     }
 
     #[test]
-    fn a_full_day_still_fits_one_message() {
-        let mut v = Vec::new();
-        for (n, t) in swrc_profiles::support::TESTED.iter().enumerate() {
-            for sys in [System::Windows, System::Linux, System::SteamDeck] {
-                for k in 0..5 {
-                    let mut r = report(sys, Some((n * 100 + k) as u64));
-                    r.game = Game::of(t.title_id, t.allowed()[0].0);
-                    r.session.as_mut().unwrap().run.gpu = Some(Gpu::OtherAmd);
-                    v.push(r);
-                }
-            }
+    fn posted_messages_are_deleted_after_30_days() {
+        let d = dir("posted");
+        let s = open(&d, DAY);
+        s.take(report(System::Windows, None).to_json().as_bytes(), DAY);
+        let w = s.tick(DAY);
+        s.posted(&w, Some(1234));
+        assert!(s.tick(DAY).is_empty());
+        assert!(s.expired(DAY + 29).is_empty());
+        assert_eq!(s.expired(DAY + 30), vec![1234]);
+        drop(s);
+        let s = open(&d, DAY + 30);
+        assert_eq!(s.expired(DAY + 30), vec![1234], "kept across a restart");
+        s.deleted(1234);
+        assert!(s.expired(DAY + 40).is_empty());
+        assert_eq!(message_id(r#"{"type":0,"channel_id":"5","author":{"id":"7"},"id":"1585729591786340423"}"#), Some(1585729591786340423));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn every_game_fits_one_short_line() {
+        for t in swrc_profiles::support::TESTED {
+            let mut r = report(System::Windows, Some(0xffff_ffff_ffff));
+            r.game = Game::of(t.title_id, t.allowed()[0].0);
+            r.session.as_mut().unwrap().run.gpu = Some(Gpu::OtherNvidia);
+            let l = report_line(&r, true);
+            assert!(l.chars().count() < 600 && !l.contains('\n'), "{l}");
         }
-        let t = summary(DAY, &v, 0);
-        assert!(t.chars().count() <= MAX_MESSAGE && t.contains("more lines, in the server's file"), "{t}");
+    }
+
+    /// 0.4.4 names a game Homeport doesn't support by its title ID and
+    /// version; 0.4.3's reports are taken as before.
+    #[test]
+    fn an_unsupported_game_is_named_by_its_title_id_and_version() {
+        let d = dir("unsupported");
+        let s = open(&d, DAY);
+        let mut r = report(System::Windows, None);
+        r.homeport = Version(0, 4, 4);
+        r.session = None;
+        r.prepare = Some(Prepare { minutes: 0, ok: false, failed: Some(Failure::new(Step::Other, PrepareError::NotSupported)) });
+        r.game = Game::of(0x0100_dead_beef_0000, 65536);
+        assert_eq!(s.take(r.to_json().as_bytes(), DAY), 200);
+        r.game = Game::of(0x01008db008c2c000, 77);
+        assert_eq!(s.take(r.to_json().as_bytes(), DAY), 200);
+        let old = r#"{"v":1,"homeport":"0.4.3","system":"windows","cpu":"other","memory_gb":16,"game":{"id":"other","update":"other"},"prepare":{"minutes":0,"ok":false,"failed":{"step":"other","error":"not supported"}}}"#;
+        assert_eq!(s.take(old.as_bytes(), DAY), 200);
+        let old = r#"{"v":1,"homeport":"0.4.3","system":"steam deck","cpu":"steam deck","memory_gb":16,"game":{"id":"01008db008c2c000","update":"1.3.2"},"session":{"minutes":45,"mods":false,"run":{"freezes":0,"longest_freeze_ms":0,"shaders_made":0},"end":"closed"}}"#;
+        assert_eq!(s.take(old.as_bytes(), DAY), 200);
+        for bad in ["0100DEADBEEF0000", "0100deadbeef000", "@everyone", "0000000000000000"] {
+            let body = r.to_json().replace("01008db008c2c000", bad);
+            assert_eq!(s.take(body.as_bytes(), DAY), 400, "{body}");
+        }
+        assert_eq!(s.take(r.to_json().replace("\"version\":77", "\"version\":\"77 zebedee\"").as_bytes(), DAY), 400);
+        let w: Vec<String> = s.tick(DAY).into_iter().map(|l| l.1).collect();
+        assert_eq!(w.len(), 4, "{w:?}");
+        assert!(w[0].starts_with("**Unsupported game 0100deadbeef0000 v65536** · Homeport 0.4.4 · Windows ·"), "{}", w[0]);
+        assert!(w[0].ends_with("failed at other: not supported"), "{}", w[0]);
+        assert!(w[1].starts_with("**Pokémon Shield unsupported v77** · Homeport 0.4.4"), "{}", w[1]);
+        assert!(w[2].starts_with("**Other game other** · Homeport 0.4.3"), "{}", w[2]);
+        assert!(w[3].starts_with("**Pokémon Shield 1.3.2** · Homeport 0.4.3 · Steam Deck"), "{}", w[3]);
+        // The crash kinds seen (with their games) are read back after a restart.
+        let mut c = report(System::Windows, Some(0x10));
+        c.game = Game::of(0x0100_dead_beef_0000, 65536);
+        assert_eq!(s.take(c.to_json().as_bytes(), DAY), 200);
+        s.tick(DAY);
+        drop(s);
+        let s = open(&d, DAY);
+        assert!(lock(&s.inner).state.seen.iter().any(|(_, g, _)| *g == c.game));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

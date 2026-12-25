@@ -95,7 +95,7 @@ impl RawRunner {
     pub fn run(&self, cpu: &mut Cpu, addr: u64) -> u32 {
         crate::suspend::nested(true);
         crate::host::enter_guest();
-        let code = unsafe { (self.run_fn)(cpu, self.mem as *mut u8, addr) };
+        let code = unsafe { cpu.run(self.run_fn, self.mem as *mut u8, addr) };
         crate::host::leave_guest();
         crate::suspend::nested(false);
         code

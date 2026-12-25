@@ -84,20 +84,38 @@ fn set(on: bool) {
     refresh_flag();
 }
 
+/// Held from reading the reasons to writing the flags (`write_flags`).
+static FLAG_LOCK: Mutex<()> = Mutex::new(());
+
 /// Writes the module's flag: set while tracing or while the scheduler has
 /// preemption requests outstanding (function entries then call the host).
 pub fn refresh_flag() {
-    let p = FLAG.load(Ordering::Relaxed);
-    if !p.is_null() {
-        let on = ON.load(Ordering::Relaxed) || crate::sched::pending() || crate::suspend::pending() || crate::diff::active();
-        unsafe { std::ptr::write_volatile(p, on as i32) };
-    }
-    let late = LATE_FLAG.load(Ordering::Relaxed);
-    if !late.is_null() {
-        // A paused thread may be looping through the late module's code.
-        let on = ON.load(Ordering::Relaxed) || crate::suspend::pending();
-        unsafe { std::ptr::write_volatile(late, on as i32) };
-    }
+    let set = |p: &AtomicPtr<i32>, on: bool| {
+        let p = p.load(Ordering::Relaxed);
+        if !p.is_null() {
+            unsafe { std::ptr::write_volatile(p, on as i32) };
+        }
+    };
+    write_flags(
+        || {
+            // A paused thread may be looping through the late module's code.
+            let late = ON.load(Ordering::Relaxed) || crate::suspend::pending();
+            (late || crate::sched::pending() || crate::diff::active(), late)
+        },
+        |(main, late)| {
+            set(&FLAG, main);
+            set(&LATE_FLAG, late);
+        },
+    );
+}
+
+/// Callers change a reason first (each under a lock of its own), then come
+/// here: one at a time, so the last one through has seen every change. Two at
+/// once could each read their own and the older write 0 over the newer's 1: a
+/// thread asked to pause then never noticed.
+fn write_flags<T>(read: impl FnOnce() -> T, write: impl FnOnce(T)) {
+    let _one = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    write(read());
 }
 
 /// A marker line in the trace (SWRC_POLL's changes): `fffe addr old new`.
@@ -186,9 +204,55 @@ pub fn record(thread: u64, addr: u64, x0: u64, x1: u64) {
             crate::input::peek(Some(&format!("{x0:x}")), Some(&len), "peekat.txt");
             crate::input::peek(Some(&format!("{x1:x}")), Some(&len), "peekat.txt");
         }
+        // SWRC_FIRSTCALLS=<file> (debugging): only each function's first
+        // call, with the frame it came in (a timeline of what code starts
+        // running), appended to the file instead of the trace.
+        if let Some(path) = crate::envs::var("SWRC_FIRSTCALLS") {
+            use std::io::Write;
+            static SEEN: Mutex<Option<(std::collections::HashSet<u64>, Option<std::fs::File>)>> = Mutex::new(None);
+            let mut g = SEEN.lock().unwrap();
+            let (seen, file) = g.get_or_insert_with(|| (Default::default(), std::fs::File::create(path).ok()));
+            if seen.insert(addr)
+                && let Some(f) = file
+            {
+                let _ = writeln!(f, "{} {thread:x} {addr:x} {x0:x} {x1:x}", crate::nvn::presents());
+            }
+            return;
+        }
         let mut l = LOG.lock().unwrap();
         if l.len() < 50_000_000 {
             l.push((thread, addr, x0, x1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    /// A thread turning its request off reads "none left", and before it
+    /// writes that another asks for a pause: the pause must win.
+    #[test]
+    fn a_new_request_is_not_overwritten_by_an_older_read() {
+        let (request, flag) = (AtomicBool::new(false), AtomicBool::new(false));
+        let write = |on| flag.store(on, Ordering::SeqCst);
+        let (read_done, wait_read) = channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let read = || {
+                    let on = request.load(Ordering::SeqCst);
+                    read_done.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(50));
+                    on
+                };
+                super::write_flags(read, write);
+            });
+            wait_read.recv().unwrap();
+            request.store(true, Ordering::SeqCst);
+            super::write_flags(|| request.load(Ordering::SeqCst), write);
+        });
+        assert!(flag.load(Ordering::SeqCst));
     }
 }

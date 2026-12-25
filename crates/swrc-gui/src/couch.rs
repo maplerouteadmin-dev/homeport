@@ -23,6 +23,9 @@ pub enum Do {
     CopySave(PathBuf, String),
     AskRemoveSave(PathBuf, String, String),
     RemoveSave(PathBuf, String),
+    /// The game's backups, to choose one to bring back.
+    Backups(PathBuf),
+    RestoreBackup(PathBuf, games::Backup),
     SetUp(PathBuf),
     /// Prepare it when the game being prepared now is done.
     Queue(PathBuf),
@@ -39,6 +42,8 @@ pub enum Do {
     UseStart(PathBuf, u32),
     /// No, to the offer of a version that worked.
     KeepVersion(PathBuf),
+    /// The answer to the offer of 60 fps (sixty.rs): yes, or not now.
+    Sixty(PathBuf, bool),
     /// The answer to the offer to remove older games' build files.
     BuildFiles(bool),
     Report(PathBuf),
@@ -54,6 +59,12 @@ pub enum Do {
     SyncNow,
     CheckUpdates,
     InstallUpdate,
+    /// Later, to the new Homeport: not offered again until the next start.
+    UpdateLater,
+    /// Closes Homeport and opens the one just installed.
+    Restart,
+    /// Stops the Prepare that runs, and the queue.
+    StopPreparing,
     ForgetProblem,
     Leave,
     Quit,
@@ -223,6 +234,13 @@ pub struct Couch {
     was_playing: bool,
     /// The offer of an older version shown already (Back leaves it open).
     asked: Option<runtimes::Offer>,
+    /// The new Homeport offered on the shelf already, and the restart after
+    /// it went in (each once: Back leaves it to the menu).
+    pub update_offered: Option<String>,
+    restart_offered: Option<String>,
+    /// The 60 fps question shown (Back leaves it unanswered until the next
+    /// game closes).
+    pub asked_sixty: Option<crate::sixty::Offer>,
     /// The widget last scrolled to.
     seen_focus: Option<egui::Id>,
     /// The last move the controller made in a dialog, and how many times
@@ -407,6 +425,14 @@ impl SwrcApp {
                     MenuItem::new("Remove it", Do::RemoveSave(f, id)).hint("It goes to the save_backups folder, so it can be brought back."),
                 ],
             )),
+            Do::Backups(f) => match backup_items(&f) {
+                items if items.len() < 2 => self.say("No backups yet: Homeport makes one each time you play."),
+                items => self.couch.menus.push(Menu::new("Restore a backup", items)),
+            },
+            Do::RestoreBackup(f, b) => match games::Slots::restore(&f, &b) {
+                Ok(name) => self.say(format!("Restored as \"{name}\". Your other saves are as they were.")),
+                Err(e) => self.say(e),
+            },
             Do::RemoveSave(f, id) => {
                 let _lock = games::lock_saves(&f);
                 let mut slots = games::Slots::load(&f);
@@ -437,7 +463,6 @@ impl SwrcApp {
             }
             Do::Shortcut(f) => {
                 self.desktop_shortcut(&f);
-                self.say(self.log.clone());
             }
             Do::OpenFolder(f) => {
                 let _ = std::process::Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(f).spawn();
@@ -483,6 +508,12 @@ impl SwrcApp {
                 runtimes::decline(&f);
                 self.offer = None;
             }
+            Do::Sixty(f, yes) => {
+                let words = crate::sixty::answer(&f, yes);
+                self.sixty_offer = None;
+                self.couch.menus.clear();
+                self.say(words);
+            }
             Do::BuildFiles(yes) => self.answer_build_files(yes),
             Do::Report(f) => self.open_report(f),
             Do::AskDeleteBuild(f) => self.confirm_delete = Some(f),
@@ -519,14 +550,21 @@ impl SwrcApp {
                 self.say("Syncing your saves…");
             }
             Do::CheckUpdates => {
-                self.check_for_updates();
-                self.say("Looking for a new Homeport…");
+                self.ask_for_updates();
             }
+            Do::StopPreparing => self.cancel_prepare(),
             Do::InstallUpdate => {
-                if let crate::UpdateState::Available(r) = &self.update_state {
+                if let crate::UpdateState::Available(r) | crate::UpdateState::NotInstalled(_, r) = &self.update_state {
                     self.install_update(r.clone());
                 }
             }
+            Do::UpdateLater => {
+                if let crate::UpdateState::Available(r) | crate::UpdateState::NotInstalled(_, r) = &self.update_state {
+                    let v = r.version.clone();
+                    self.later(&v);
+                }
+            }
+            Do::Restart => self.restart(ctx),
             Do::ForgetProblem => self.problem = None,
             Do::Hide(ids) => {
                 self.hidden.extend(ids);
@@ -706,12 +744,21 @@ impl SwrcApp {
         if !self.hidden.is_empty() {
             v.push(MenuItem::new(format!("Show hidden games ({})", self.hidden.len()), Do::Unhide(self.hidden.iter().cloned().collect())));
         }
-        if self.problem.is_some() {
-            v.push(MenuItem::new("Report what went wrong…", Do::Report(self.play_target.clone())));
+        if self.preparing() {
+            v.push(MenuItem::new(format!("Stop preparing {}", games::name(&self.job_folder)), Do::StopPreparing).hint("Prepare game carries on later where it stopped"));
+        }
+        if let Some(problem) = &self.problem {
+            v.push(MenuItem::new("Report what went wrong…", Do::Report(problem.folder.clone())));
             v.push(MenuItem::new("Never mind the problem", Do::ForgetProblem));
         }
         if let crate::UpdateState::Available(r) = &self.update_state {
             v.push(MenuItem::new(format!("Update Homeport to {}", r.version), Do::InstallUpdate));
+        }
+        if let crate::UpdateState::NotInstalled(_, r) = &self.update_state {
+            v.push(MenuItem::new(format!("Try updating to {} again", r.version), Do::InstallUpdate));
+        }
+        if let crate::UpdateState::Installed(version) = &self.update_state {
+            v.push(MenuItem::new(format!("Restart Homeport to use {version}"), Do::Restart).only_if(!self.running));
         }
         v.push(MenuItem::new("Add a game", Do::AddGame).only_if(!self.running));
         v.push(MenuItem::new("Profiles", Do::Profiles).hint("Who plays: names, pictures and colours"));
@@ -724,10 +771,16 @@ impl SwrcApp {
             MenuItem::new(if self.stats_on { "Game stats: on" } else { "Game stats: off" }, Do::GameStats)
                 .hint("Numbers that help us make games run better. No names, no files, no saves. Choose to turn it on or off"),
         );
-        if !net::peers().is_empty() {
+        let links = net::peers();
+        if !links.is_empty() {
             v.push(MenuItem::new("Sync saves now", Do::SyncNow));
         }
-        v.push(MenuItem::new("Link another computer", Do::Link).hint("Your saves follow you between a PC and a Steam Deck"));
+        let older: Vec<&str> = links.iter().filter(|p| p.older_link()).map(|p| p.name.as_str()).collect();
+        if older.is_empty() {
+            v.push(MenuItem::new("Link another computer", Do::Link).hint("Your saves follow you between a PC and a Steam Deck"));
+        } else {
+            v.push(MenuItem::new(net::LINK_AGAIN, Do::Link).hint(&format!("With {}: update Homeport on both, then link them with a new code", older.join(", "))));
+        }
         v.push(MenuItem::new("Check for updates", Do::CheckUpdates));
         if crate::discord::address().is_some() {
             v.push(MenuItem::new("Discord", Do::Discord).hint("Questions, what works, and votes on the next games"));
@@ -807,6 +860,7 @@ impl SwrcApp {
         self.couch.was_playing = playing;
         if playing {
             self.couch.asked = None;
+            self.couch.asked_sixty = None;
         } else if self.couch.menus.is_empty()
             && self.couch.screen == Screen::Home
             && !self.dialog_open()
@@ -820,6 +874,47 @@ impl SwrcApp {
             ];
             self.couch.menus.push(Menu::new("A version that worked?", items));
             self.couch.asked = Some(o);
+        }
+        // A new Homeport, found at start or while open: offered on the
+        // shelf, never over a game (it waits until the game has closed).
+        // Later first: a button may still be held down from the game.
+        if !playing && self.couch.menus.is_empty() && self.couch.screen == Screen::Home && !self.dialog_open() {
+            if let crate::UpdateState::Available(r) = &self.update_state
+                && self.couch.update_offered.as_deref() != Some(r.version.as_str())
+            {
+                let words = if r.notes.trim().is_empty() { format!("You have {}.", crate::updater::VERSION) } else { r.notes.trim().to_owned() };
+                let items = vec![
+                    MenuItem::new("Later", Do::UpdateLater).hint(format!("Asked again the next time Homeport starts. {words}")),
+                    MenuItem::new("Update now", Do::InstallUpdate).hint(words),
+                ];
+                self.couch.update_offered = Some(r.version.clone());
+                self.couch.menus.push(Menu::new(format!("Homeport {} is ready", r.version), items));
+            } else if let crate::UpdateState::Installed(v) = &self.update_state
+                && self.couch.restart_offered.as_deref() != Some(v.as_str())
+                && !self.game_on()
+            {
+                let items = vec![
+                    MenuItem::new("Later", Do::Back).hint("The new Homeport is used the next time Homeport starts."),
+                    MenuItem::new("Restart Homeport now", Do::Restart).hint("Closes Homeport and opens the new one."),
+                ];
+                self.couch.restart_offered = Some(v.clone());
+                self.couch.menus.push(Menu::new(format!("Homeport {v} is installed"), items));
+            }
+        }
+        // 60 fps (sixty.rs): asked once the game is closed, never during
+        // play. "Not now" first, as above.
+        if !playing
+            && self.couch.menus.is_empty()
+            && self.couch.screen == Screen::Home
+            && !self.dialog_open()
+            && let Some(o) = self.sixty_offer.clone().filter(|o| self.couch.asked_sixty.as_ref() != Some(o))
+        {
+            let items = vec![
+                MenuItem::new("Not now", Do::Sixty(o.folder.clone(), false)).hint(o.words()),
+                MenuItem::new("Yes", Do::Sixty(o.folder.clone(), true)).hint(o.words()),
+            ];
+            self.couch.menus.push(Menu::new(o.title(), items));
+            self.couch.asked_sixty = Some(o);
         }
         // Older games' build files (buildfiles.rs), asked once a run here.
         if !playing
@@ -902,7 +997,7 @@ impl SwrcApp {
                     self.couch.menus.pop();
                 }
                 what => {
-                    if !matches!(what, Do::AskRemoveSave(..) | Do::Versions(_)) {
+                    if !matches!(what, Do::AskRemoveSave(..) | Do::Backups(_) | Do::Versions(_)) {
                         self.couch.menus.clear();
                     }
                     self.carry_out(ctx, what);
@@ -1151,6 +1246,7 @@ impl SwrcApp {
                             MenuItem::new("Play", Do::PlaySave(f.clone(), s.id.clone())),
                             MenuItem::new("Make a copy", Do::CopySave(f.clone(), s.id.clone())).hint("To try something without risking this save"),
                             MenuItem::new("Rename, sync", Do::ManageSaves(f.clone())),
+                            MenuItem::new("Restore a backup…", Do::Backups(f.clone())).hint("An older save comes back beside the others; nothing is replaced"),
                             MenuItem::new("Remove", Do::AskRemoveSave(f, s.id.clone(), s.name.clone())).only_if(slots.slots.len() > 1),
                         ],
                     ));
@@ -1170,8 +1266,17 @@ impl SwrcApp {
         let mark = Rect::from_center_size(pos2(rect.left() + 70.0, y), Vec2::splat(46.0));
         p.image(anchor.id(), mark, look::WHOLE, WHITE);
         p.text(pos2(mark.right() + 14.0, y - 10.0), Align2::LEFT_CENTER, look::greeting(), bold(21.0), WHITE);
-        let line = if self.problem.is_some() {
-            "The last game stopped early. The menu can send a report."
+        let update;
+        let line = if let crate::UpdateState::Installing(i, n) = &self.update_state {
+            update = format!("Downloading the new Homeport: {i} of {n} files. Keep Homeport open.");
+            &update
+        } else if let crate::UpdateState::Installed(v) = &self.update_state {
+            update = format!("Homeport {v} is installed. The menu restarts Homeport to use it.");
+            &update
+        } else if matches!(self.update_state, crate::UpdateState::NotInstalled(..)) {
+            "The update didn't go in. The menu can try it again."
+        } else if let Some(problem) = &self.problem {
+            if problem.played { "The last game stopped early. The menu can make a report." } else { "The last Prepare stopped. The menu can make a report." }
         } else if self.running {
             "Something good is on its way."
         } else if matches!(self.update_state, crate::UpdateState::Available(_)) {
@@ -1545,7 +1650,7 @@ impl SwrcApp {
                 let first = if t.ready() { "Play" } else { "Set it up" };
                 vec![(Nav::Ok, first), (Nav::Saves, "Saves"), (Nav::More, "More"), (Nav::Menu, "Menu")]
             }
-            Screen::Saves(_) => vec![(Nav::Ok, "Play"), (Nav::More, "Copy, rename, remove"), (Nav::Back, "Back")],
+            Screen::Saves(_) => vec![(Nav::Ok, "Play"), (Nav::More, "Copy, restore, remove"), (Nav::Back, "Back")],
             Screen::SetUp => vec![(Nav::Ok, "Choose"), (Nav::Next, "Next"), (Nav::Back, "Back"), (Nav::Menu, "Menu")],
         };
         let p = ui.painter().clone();
@@ -1659,6 +1764,24 @@ impl SwrcApp {
     }
 }
 
+/// The backups menu: "Never mind" first (a stray A does nothing), then the
+/// newest ones, as many as fit a Steam Deck's screen.
+fn backup_items(f: &std::path::Path) -> Vec<MenuItem> {
+    const MOST: usize = 9;
+    let all = games::backups(f);
+    let more = all.len().saturating_sub(MOST);
+    let mut items = vec![MenuItem::new("Never mind", Do::Back)];
+    for b in all.into_iter().take(MOST) {
+        let mut hint = format!("Made {}. It comes back as a new save beside the others.", b.why);
+        if more > 0 {
+            hint += &format!(" {more} older ones are listed in Homeport's window: Rename, sync.");
+        }
+        let label = format!("{}, {}", b.save, ago_text(b.at));
+        items.push(MenuItem::new(label, Do::RestoreBackup(f.to_path_buf(), b)).hint(hint));
+    }
+    items
+}
+
 /// "version 1.2", or "update 12" where only its number is known.
 pub fn version_text(v: &str) -> String {
     if v.starts_with("update") { v.to_owned() } else { format!("version {v}") }
@@ -1747,4 +1870,52 @@ pub fn follow_focus(ui: &egui::Ui, seen: Option<egui::Id>) -> Option<egui::Id> {
         ui.scroll_to_rect(r.rect.expand(90.0), None);
     }
     now
+}
+
+// (padwalk and pictures are there on Windows only.)
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// A backup comes back with the controller alone: Saves, More, Restore a
+    /// backup…, one of them. (With HOMEPORT_PICTURES and a GPU: pictures too.)
+    #[test]
+    fn a_backup_comes_back_with_a_controller() {
+        use crate::padwalk::{Pad, couch_app, library};
+        let (root, list) = library("backup");
+        let g = list[0].clone();
+        std::fs::create_dir_all(g.join("save")).unwrap();
+        std::fs::write(g.join("save/main"), "now").unwrap();
+        let mut d = if std::env::var_os("HOMEPORT_PICTURES").is_some() { Pad::drawn() } else { Pad::new() };
+        let mut app = couch_app(&mut d, &list[..1]);
+        app.carry_out(&d.stage.ctx.clone(), Do::Backups(g.clone()));
+        assert!(app.couch.menus.is_empty() && app.said.take().unwrap().0.contains("No backups yet"));
+        let now = games::now_secs();
+        for i in 0..12u64 {
+            let b = g.join(format!("save_backups/auto_save_{}", now - 90_000 * (12 - i)));
+            std::fs::create_dir_all(&b).unwrap();
+            std::fs::write(b.join("main"), format!("{i}")).unwrap();
+        }
+        d.press(&mut app, Nav::Saves);
+        d.press(&mut app, Nav::More);
+        let at = app.couch.menus[0].items.iter().position(|i| i.label.starts_with("Restore")).unwrap();
+        d.presses(&mut app, &vec![Nav::Down; at]);
+        d.shot(&mut app, "backup_1_save_menu");
+        d.press(&mut app, Nav::Ok);
+        let m = app.couch.menus.last().unwrap();
+        assert_eq!((m.items.len(), m.sel, m.items[0].what.clone()), (10, 0, Do::Back));
+        d.press(&mut app, Nav::Down);
+        d.shot(&mut app, "backup_2_list");
+        // A on "Never mind": back at the save's menu, nothing restored.
+        d.presses(&mut app, &[Nav::Up, Nav::Ok]);
+        assert_eq!((app.couch.menus.len(), games::Slots::load(&g).slots.len()), (1, 1));
+        d.presses(&mut app, &[Nav::Ok, Nav::Down, Nav::Ok]);
+        d.shot(&mut app, "backup_3_restored");
+        assert!(app.couch.menus.is_empty());
+        let all = games::Slots::load(&g);
+        let texts: Vec<String> = all.slots.iter().map(|s| std::fs::read_to_string(g.join(&s.dir).join("main")).unwrap()).collect();
+        assert_eq!(texts, ["now", "11"]);
+        assert_eq!(all.current, all.slots[0].id);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

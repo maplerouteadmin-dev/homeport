@@ -338,7 +338,7 @@ pub fn generate(prog: &Program, img: &Image, insn_budget: usize) -> Vec<OutFile>
 
 /// [`generate`] reporting functions translated.
 pub fn generate_with(prog: &Program, img: &Image, insn_budget: usize, progress: crate::Progress) -> Vec<OutFile> {
-    generate_streamed(prog, img, insn_budget, progress, None).map(|(f, _)| f).unwrap_or_default()
+    generate_streamed(prog, img, insn_budget, progress, None, &[]).map(|(f, _)| f).unwrap_or_default()
 }
 
 /// Writes a generated file unless it already holds these bytes (so the
@@ -356,6 +356,7 @@ pub fn generate_streamed(
     insn_budget: usize,
     progress: crate::Progress,
     stream: Option<&std::path::Path>,
+    light: &[String],
 ) -> std::io::Result<(Vec<OutFile>, Vec<(String, u64)>)> {
     let mut streamed = Vec::new();
     let mut put = |files: &mut Vec<OutFile>, path: String, contents: String| -> std::io::Result<()> {
@@ -401,6 +402,16 @@ pub fn generate_streamed(
     let late: Vec<(u64, u64)> = img.modules.iter().filter(|m| m.late).map(|m| (m.base, m.base + m.size)).collect();
     let is_late = |a: u64| late.iter().any(|&(b, e)| a >= b && a < e);
     let mut late_files = Vec::new();
+    // Files of modules to compile with lighter optimisation (Config::
+    // light_modules) say so in their first line. A granule shared with
+    // another module is compiled as usual.
+    let light: Vec<(u64, u64)> = img.modules.iter().filter(|m| light.contains(&m.name)).map(|m| (m.base, m.base + m.size)).collect();
+    let is_light = |a: u64| light.iter().any(|&(b, e)| a >= b && a < e);
+    let marked = |body: &str, light: bool| {
+        let c = with_declarations(body);
+        if light { format!("{}\n{c}", crate::compile::LIGHT_MARK) } else { c }
+    };
+    let mut all_light = true;
     // Each function goes in the file of the code granule it starts in, so a
     // change to one function only changes that file (incremental builds).
     // Granules are sized from the instruction budget (4 bytes each).
@@ -426,9 +437,10 @@ pub fn generate_streamed(
             if prev.1 {
                 late_files.push(path.clone());
             }
-            put(&mut files, path, with_declarations(&std::mem::take(&mut cur)))?;
+            put(&mut files, path, marked(&std::mem::take(&mut cur), std::mem::replace(&mut all_light, true)))?;
         }
         key = Some(k);
+        all_light &= is_light(f.start);
         emit_function(&mut cur, prog, f);
     }
     let last = key.unwrap_or((0, false));
@@ -436,7 +448,7 @@ pub fn generate_streamed(
     if last.1 {
         late_files.push(path.clone());
     }
-    put(&mut files, path, with_declarations(&cur))?;
+    put(&mut files, path, marked(&cur, all_light && key.is_some()))?;
 
     progress("emit", total, total);
     let (late_fns, main_fns): (Vec<u64>, Vec<u64>) = prog.functions.keys().partition(|&&a| is_late(a));

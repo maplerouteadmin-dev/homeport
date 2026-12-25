@@ -7,7 +7,8 @@ On a Steam Deck the game plays in Game Mode like any other Steam game.
 
 - Preparing a game compiles its converted code with a C compiler. SteamOS
   has none, so Homeport sets up a small **distrobox** compiler container
-  for itself, or a linked PC can compile. Playing needs no compiler.
+  for itself. It needs that box even when a linked PC does most of the
+  compiling. Playing needs no compiler.
 - A game prepared on Windows (`game.dll`) can't run on Linux: prepare it
   again on Linux (`game.so`). Saves, keys and the game dump carry over.
 
@@ -45,8 +46,7 @@ distrobox enter homeport-build -- sudo apt-get update
 distrobox enter homeport-build -- sudo apt-get install -y clang build-essential
 ```
 
-Then press **Prepare game** again. You can instead set **Compile on** to
-**My PC** as described below.
+Then press **Prepare game** again.
 
 ### Preparing takes hours on a Deck: do it overnight
 
@@ -82,11 +82,14 @@ a Deck, then several more for the rest. You only do this once per game
 Have a Windows or Linux PC? It can compile for the Deck many times faster.
 On the PC: install Homeport and LLVM (`winget install LLVM.LLVM` on
 Windows), and link the two once (**Link another computer**, under save
-sync). Then on the Deck, under **Prepare, then play**, set **Compile on**
+sync). In that same window on the PC, switch on **Let linked computers
+compile on this PC** (it's on already if you linked them before 0.4.4).
+Then on the Deck, under **Prepare, then play**, set **Compile on**
 to **My PC** before pressing **Prepare game**.
 
-The Deck still converts the game and links the result, but every C file
-goes to the PC to be compiled, and comes back over your network (the
+The Deck still converts the game and links the result (so it needs its
+compiler box too, which Homeport sets up), but the big C files
+go to the PC to be compiled, and come back over your network (the
 same Wi-Fi; Homeport, or its save sync helper, must be running on the
 PC). Only the two linked machines can use this: each message is checked
 against the secret they made when you linked them, but not encrypted. If the PC can't be
@@ -108,7 +111,19 @@ restart Steam (in Game Mode: Steam button > Power > Restart Steam). The game
 is under Non-Steam in your library.
 
 A portable copy of a game (Properties > Make a portable copy…) adds itself
-the same way: `./play.sh --add-to-steam` in its folder, then restart Steam.
+the same way: run `./play.sh --add-to-steam` in a terminal in its folder
+(Konsole, in Desktop Mode). The first time it asks for your SteamGridDB API
+key: paste it, or press Enter to skip and get pictures made from the icon.
+It checks the key with SteamGridDB (a wrong one: it says so and asks once
+more) and keeps it in the copy's `homeport/settings/homeport.json`, so it
+isn't asked again. `./play.sh --add-to-steam --key YOUR_KEY` gives it at
+once. When you make the copy, **Bring my SteamGridDB key along** (shown when
+a key is set; off unless you tick it) puts your key in the copy, so it asks
+nothing; anyone with the copy can read the key. If that settings file is
+broken, or has the key under another name, it says exactly what to fix. At
+the end it says what it added, where the pictures came from, and that Steam
+must be restarted to show it (switch to Game Mode, or Steam button > Power >
+Restart Steam).
 
 On a Deck the game starts in handheld mode (F1 > Graphics > Console
 mode), and Screen shape keeps the picture 16:9 on the Deck's 16:10 screen
@@ -139,7 +154,7 @@ Deck is in [compatibility.md](compatibility.md).
 
 - A compiler or `string.h` error: press **Prepare game** again after checking
   the Deck is online; Homeport sets up its compiler box by itself. If that
-  fails, use the manual fallback above or set **Compile on** to **My PC**.
+  fails, use the manual fallback above. A linked PC doesn't replace the box.
 - The game isn't in the library: restart Steam. Steam reads its non-Steam
   games only when it starts.
 - Played from Steam, the game's log is `last_run.log` in the working

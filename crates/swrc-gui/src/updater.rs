@@ -138,15 +138,69 @@ fn curl() -> Command {
     c
 }
 
+/// Runs a download, which ends when Homeport does: one that went on held its
+/// files, and a second try right after couldn't write them.
+fn run(mut c: Command) -> std::io::Result<std::process::Output> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: prctl only.
+        unsafe {
+            c.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+    }
+    let child = c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    #[cfg(windows)]
+    end_with_us(&child);
+    child.wait_with_output()
+}
+
+/// Puts `child` in a job that ends with this process.
+#[cfg(windows)]
+fn end_with_us(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    // Its handle stays open on purpose: the system closes it with Homeport.
+    static JOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let job = *JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const info).cast(), size_of_val(&info) as u32);
+        job as usize
+    });
+    unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle() as _) };
+}
+
+/// Does `f` again for up to 3 seconds while Windows says the file is in use:
+/// virus scanners open every new program for a moment.
+fn patient<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let start = std::time::Instant::now();
+    loop {
+        match f() {
+            // Access denied, sharing violation, lock violation.
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) && start.elapsed().as_secs() < 3 => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
+}
+
 /// Fetches the feed; Some(release) when it offers a newer version.
 pub fn check(feed: &str) -> Result<Option<Release>, String> {
     if !feed.starts_with("https://") {
         return Err("the update feed must be an https:// address".to_owned());
     }
-    let out = curl()
-        .args(["--max-time", "600"])
-        .arg(feed)
-        .output()
+    let mut c = curl();
+    c.args(["--max-time", "600"]).arg(feed);
+    let out = run(c)
         .map_err(|e| format!("could not run curl to check for updates: {e}"))?;
     if !out.status.success() {
         return Err(format!("could not reach the update feed: {}", String::from_utf8_lossy(&out.stderr).trim()));
@@ -157,7 +211,7 @@ pub fn check(feed: &str) -> Result<Option<Release>, String> {
 
 pub fn sha256_of(path: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
-    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut f = patient(|| std::fs::File::open(path)).map_err(|e| e.to_string())?;
     let mut h = Sha256::new();
     std::io::copy(&mut f, &mut h).map_err(|e| e.to_string())?;
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
@@ -178,13 +232,49 @@ const SWRC: &str = if cfg!(windows) { "swrc.exe" } else { "swrc" };
 /// Downloads every file into `dir/.update`, verifies them all, then swaps
 /// them in (each old file kept as `<name>.old`). `progress` gets
 /// (files done, files in all).
-pub fn install(release: &Release, dir: &Path, mut progress: impl FnMut(usize, usize)) -> Result<(), String> {
+pub fn install(release: &Release, dir: &Path, progress: impl FnMut(usize, usize)) -> Result<(), String> {
     // Held until it's done: a Homeport opened meanwhile (this window may be
     // closed, its process seeing a game through) leaves the files alone.
     let _busy = busy(dir)?;
-    let staging = dir.join(".update");
+    let staging = dir.join(STAGING);
+    let result = download(release, &staging, progress).and_then(|_| put_in_place(release, &staging, dir));
+    // Also after a failure: what came before the drive was full would keep
+    // it full, and a game couldn't save.
     let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging).map_err(|e| format!("could not make {}: {e}", staging.display()))?;
+    result
+}
+
+/// Where downloads wait until all of them are checked.
+const STAGING: &str = ".update";
+
+/// Why curl stopped, in plain words.
+fn download_trouble(code: Option<i32>, said: &str) -> String {
+    match code {
+        Some(23) => "the drive is full. Free about 500 MB and try again".to_owned(),
+        Some(5..=7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92) => "the connection was lost. Try again when you're online".to_owned(),
+        Some(22) => format!("the file isn't on the server ({said}). Try again later"),
+        _ => format!("the download stopped: {said}"),
+    }
+}
+
+/// Writes `path` (and, on Linux, its folder's list) through to the drive: a
+/// computer that loses power right after an update would otherwise come back
+/// with empty programs.
+fn flush(path: &Path) -> std::io::Result<()> {
+    patient(|| std::fs::OpenOptions::new().write(true).open(path))?.sync_all()
+}
+
+#[cfg(unix)]
+fn flush_folder(dir: &Path) {
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+}
+
+#[cfg(not(unix))]
+fn flush_folder(_: &Path) {}
+
+fn download(release: &Release, staging: &Path, mut progress: impl FnMut(usize, usize)) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(staging);
+    std::fs::create_dir_all(staging).map_err(|e| format!("could not make {}: {e}", staging.display()))?;
     let n = release.files.len();
     for (i, f) in release.files.iter().enumerate() {
         progress(i, n);
@@ -192,28 +282,23 @@ pub fn install(release: &Release, dir: &Path, mut progress: impl FnMut(usize, us
         // No limit on the whole download (on a slow line Homeport's files
         // took longer than 10 minutes, so an update could never finish):
         // it stops when under 1 KB/s for a minute.
-        let out = curl()
-            .args(["--speed-limit", "1024", "--speed-time", "60"])
-            .arg("--output")
-            .arg(&target)
-            .arg(&f.url)
-            .output()
+        let mut c = curl();
+        c.args(["--speed-limit", "1024", "--speed-time", "60"]).arg("--output").arg(&target).arg(&f.url);
+        let out = run(c)
             .map_err(|e| format!("could not run curl: {e}"))?;
         if !out.status.success() {
-            return Err(format!("downloading {} failed: {}", f.name, String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(format!("{}; nothing was changed", download_trouble(out.status.code(), String::from_utf8_lossy(&out.stderr).trim())));
         }
         let got = sha256_of(&target)?;
         if got != f.sha256 {
-            let _ = std::fs::remove_dir_all(&staging);
             return Err(format!(
-                "{} didn't match its checksum (damaged or tampered download); nothing was changed",
+                "{} didn't match its checksum (damaged or tampered download); nothing was changed. Try again",
                 f.name
             ));
         }
+        flush(&target).map_err(|e| format!("could not write {}: {e}; nothing was changed", f.name))?;
     }
     progress(n, n);
-    put_in_place(release, &staging, dir)?;
-    let _ = std::fs::remove_dir_all(&staging);
     Ok(())
 }
 
@@ -222,7 +307,12 @@ const BUSY: &str = ".update.lock";
 
 fn busy(dir: &Path) -> Result<std::fs::File, String> {
     let path = dir.join(BUSY);
-    let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path).map_err(|e| format!("could not write in {}: {e}", dir.display()))?;
+    let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+            format!("it may not change its own folder ({}). Close Homeport, move the whole folder to one of your own, such as Documents, and update there", dir.display())
+        }
+        _ => format!("could not write in {}: {e}", dir.display()),
+    })?;
     // (`clean_up` holds it for a moment as it looks.)
     for _ in 0..20 {
         match f.try_lock() {
@@ -258,6 +348,33 @@ fn old_name(dir: &Path, name: &str) -> PathBuf {
 /// the old files back (or, all new ones being in place, keeps them).
 const JOURNAL: &str = ".update-swap.json";
 
+/// The names a finished update set its old files aside under, until a start
+/// removes them (`clean_up`).
+const SET_ASIDE: &str = ".update-old.json";
+
+/// The programs in Homeport's folder. An updater before 0.4.4 wrote nothing
+/// down about what it set aside: only these names are taken for its files.
+const PROGRAMS: [&str; 4] = ["swrc", "swrc-gui", "swrc-server", "swrc_xlate"];
+
+/// The program that `name` (`<program>.old`, `<program>.<n>.old`) is the old
+/// one of; None: someone else's file, left alone.
+fn old_program(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(".old")?;
+    let base = match stem.rsplit_once('.') {
+        Some((b, n)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => b,
+        _ => stem,
+    };
+    let program = if cfg!(windows) { base.strip_suffix(".exe")? } else { base };
+    PROGRAMS.contains(&program).then_some(base)
+}
+
+/// The names of the old files in a journal (or `SET_ASIDE`).
+fn old_names(list: &str) -> Vec<String> {
+    let v = serde_json::from_str::<serde_json::Value>(list).unwrap_or_default();
+    let old = v.as_array().into_iter().flatten().filter_map(|e| e.get("old")?.as_str().map(str::to_owned));
+    old.filter(|n| plain_name(n) && n.ends_with(".old")).collect()
+}
+
 /// Swaps the checked files in `staging` for the ones in `dir`: all of
 /// them, or (one can't be swapped) none, so Homeport never runs as half one
 /// version and half another.
@@ -279,14 +396,20 @@ fn put_in_place(release: &Release, staging: &Path, dir: &Path) -> Result<(), Str
         })
         .collect();
     swrc_profiles::write_atomic(&dir.join(JOURNAL), serde_json::Value::from(journal).to_string().as_bytes())
-        .map_err(|e| format!("could not start the update in {}: {e}; nothing was changed", dir.display()))?;
+        .and_then(|_| flush(&dir.join(JOURNAL)))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(dir.join(JOURNAL));
+            format!("could not start the update in {}: {e}; nothing was changed", dir.display())
+        })?;
+    // (On the drive before the first file moves.)
+    flush_folder(dir);
     // Swapped so far: (in place, where the old one went, where it came from).
     let mut done: Vec<(PathBuf, Option<PathBuf>, PathBuf)> = Vec::new();
     // Puts back what was swapped; the files it couldn't, named.
     let undo = |done: &[(PathBuf, Option<PathBuf>, PathBuf)]| -> Vec<String> {
         let mut stuck = Vec::new();
         for (dest, old, staged) in done.iter().rev() {
-            let back = std::fs::rename(dest, staged).and_then(|_| old.as_ref().map_or(Ok(()), |old| std::fs::rename(old, dest)));
+            let back = patient(|| std::fs::rename(dest, staged)).and_then(|_| old.as_ref().map_or(Ok(()), |old| patient(|| std::fs::rename(old, dest))));
             if let Err(e) = back {
                 stuck.push(format!("{} ({e})", dest.display()));
             }
@@ -308,39 +431,77 @@ fn put_in_place(release: &Release, staging: &Path, dir: &Path) -> Result<(), Str
     for (f, old) in &plan {
         let dest = dir.join(&f.name);
         let staged = staging.join(&f.name);
-        // A running program can be renamed (not overwritten) on Windows.
+        // Linux: downloads aren't executable; keep the old file's mode, or
+        // make programs (no extension) executable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dest)
+                .map(|m| m.permissions().mode())
+                .unwrap_or(if Path::new(&f.name).extension().is_none() { 0o755 } else { 0o644 });
+            let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode));
+        }
+        // The old one gets a second name, then the new one replaces it in
+        // one go: there is a Homeport to start at every moment. (Windows
+        // lets a running program be replaced that has another name.)
         if let Some(old) = old
-            && let Err(e) = std::fs::rename(&dest, old)
+            && std::fs::hard_link(&dest, old).is_ok()
+        {
+            if patient(|| std::fs::rename(&staged, &dest)).is_ok() {
+                done.push((dest, Some(old.clone()), staged));
+                continue;
+            }
+            let _ = std::fs::remove_file(old);
+        }
+        // Drives without second names, and an older Windows, where a
+        // running program can only be renamed.
+        if let Some(old) = old
+            && let Err(e) = patient(|| std::fs::rename(&dest, old))
         {
             let stuck = undo(&done);
             return Err(fail(format!("could not set {} aside: {e}", dest.display()), stuck));
         }
-        if let Err(e) = std::fs::rename(&staged, &dest) {
+        if let Err(e) = patient(|| std::fs::rename(&staged, &dest)) {
             let mut stuck = Vec::new();
             if let Some(old) = old
-                && let Err(e) = std::fs::rename(old, &dest)
+                && let Err(e) = patient(|| std::fs::rename(old, &dest))
             {
                 stuck.push(format!("{} ({e})", dest.display()));
             }
             stuck.extend(undo(&done));
             return Err(fail(format!("could not put {} in place: {e}", dest.display()), stuck));
         }
-        // Linux: downloads aren't executable; keep the old file's mode, or
-        // make programs (no extension) executable.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = old
-                .as_ref()
-                .and_then(|o| std::fs::metadata(o).ok())
-                .map(|m| m.permissions().mode())
-                .unwrap_or(if Path::new(&f.name).extension().is_none() { 0o755 } else { 0o644 });
-            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode));
-        }
         done.push((dest, old.clone(), staged));
     }
-    let _ = std::fs::remove_file(dir.join(JOURNAL));
+    flush_folder(dir);
+    finish(dir);
     Ok(())
+}
+
+/// The swap is over, the new files stay: the journal becomes the list of what
+/// the next start may remove.
+fn finish(dir: &Path) {
+    if std::fs::rename(dir.join(JOURNAL), dir.join(SET_ASIDE)).is_err() {
+        let _ = std::fs::remove_file(dir.join(JOURNAL));
+    }
+}
+
+/// Puts `old` back as `dest`. The `dest` there may be this very program (the
+/// new Homeport, started after the swap stopped): Windows doesn't replace or
+/// remove that one, only rename it, so it is set aside until a later start.
+fn put_back(dir: &Path, name: &str, old: &Path, dest: &Path) -> bool {
+    if std::fs::rename(old, dest).is_ok() {
+        return true;
+    }
+    let Some(aside) = (1..100).map(|n| dir.join(format!("{name}.{n}.old"))).find(|p| !p.exists()) else { return false };
+    if patient(|| std::fs::rename(dest, &aside)).is_err() {
+        return false;
+    }
+    if patient(|| std::fs::rename(old, dest)).is_err() {
+        let _ = std::fs::rename(&aside, dest);
+        return false;
+    }
+    true
 }
 
 /// At start, before anything set aside is removed: a swap that stopped part
@@ -370,41 +531,46 @@ fn recover(dir: &Path) -> Option<String> {
                 if !old.exists() {
                     continue;
                 }
-                if dest.exists() && std::fs::remove_file(&dest).is_err() {
-                    ok = false;
-                    continue;
-                }
-                ok &= std::fs::rename(&old, &dest).is_ok();
+                ok &= put_back(dir, name, &old, &dest);
             }
             did = Some("An update was stopped part way: the version from before it was put back.".to_owned());
         }
-        if ok {
+        if ok && all_new {
+            finish(dir);
+        } else if ok {
             let _ = std::fs::remove_file(dir.join(JOURNAL));
         }
     }
-    // X.old or X.N.old with no X (an update from before the journal).
+    // A program's X.old or X.N.old with no X (an update from before the
+    // journal).
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        let Some(stem) = name.strip_suffix(".old") else { continue };
-        let base = match stem.rsplit_once('.') {
-            Some((b, n)) if n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty() => b,
-            _ => stem,
-        };
-        if !base.is_empty() && !dir.join(base).exists() && std::fs::rename(e.path(), dir.join(base)).is_ok() {
+        let Some(base) = old_program(&name) else { continue };
+        if !dir.join(base).exists() && std::fs::rename(e.path(), dir.join(base)).is_ok() {
             did = Some(format!("{base} was missing after an update: the one from before it was put back."));
         }
     }
     did
 }
 
-/// At start: removes files an earlier update set aside. The old `swrc` is
+/// At start: removes files an earlier update set aside, and nothing else (the
+/// player may keep files of their own here, also some ending in .old). The old `swrc` is
 /// kept in runtimes/ first (updates made by Homeport 0.2.1 and before
 /// didn't do that), and kept versions that no game in `games` needs go.
 /// An update that stopped part way is finished or undone first (`recover`).
 pub fn clean_up(dir: &Path, games: &[PathBuf]) {
-    if crate::net::locked(&dir.join(BUSY)) {
-        return;
-    }
+    // Held meanwhile, so no update starts under it. (Not there: none ever did.)
+    let _busy = if dir.join(BUSY).exists() {
+        if crate::net::locked(&dir.join(BUSY)) {
+            return;
+        }
+        let Ok(f) = busy(dir) else { return };
+        Some(f)
+    } else {
+        None
+    };
+    // Left by one that was closed during the download.
+    let _ = std::fs::remove_dir_all(dir.join(STAGING));
     if let Some(note) = recover(dir) {
         eprintln!("Homeport: {note}");
     }
@@ -414,15 +580,19 @@ pub fn clean_up(dir: &Path, games: &[PathBuf]) {
     }
     let swrc = dir.join(format!("{SWRC}.old"));
     if swrc.is_file() {
-        if crate::runtimes::keep(dir, &swrc).is_err() {
+        if crate::runtimes::keep_moved(dir, &swrc).is_err() {
             return; // no room now: all of it waits for the next start
         }
         crate::runtimes::prune(dir, games);
     }
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if e.path().extension().is_some_and(|x| x == "old") {
-            let _ = std::fs::remove_file(e.path());
-        }
+    let listed = std::fs::read_to_string(dir.join(SET_ASIDE)).map(|t| old_names(&t)).unwrap_or_default();
+    let programs = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| old_program(n).is_some());
+    for name in listed.iter().cloned().chain(programs) {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+    // (One still running stays, and so does the list.)
+    if !listed.iter().any(|n| dir.join(n).exists()) {
+        let _ = std::fs::remove_file(dir.join(SET_ASIDE));
     }
 }
 
@@ -554,6 +724,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Windows: a running program is replaced, and put back; a file a virus
+    /// scanner has open for a moment is waited for.
+    #[cfg(windows)]
+    #[test]
+    fn programs_in_use_are_replaced_and_put_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("homeport_update_in_use_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(STAGING)).unwrap();
+        let (a, b) = (dir.join("a.exe"), dir.join(STAGING).join("a.exe"));
+        let ping = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("ping.exe");
+        let run = |p: &Path| Command::new(p).args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        std::fs::copy(&ping, &a).unwrap();
+        std::fs::copy(&ping, &b).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&b).unwrap().set_len(std::fs::metadata(&ping).unwrap().len() + 1).unwrap();
+        let (old_sha, new_sha) = (sha256_of(&a).unwrap(), sha256_of(&b).unwrap());
+        let mut first = run(&a);
+        // The scanner: nobody else may touch the new file for a second.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&b).unwrap();
+        let scanner = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            drop(held);
+        });
+        let file = ReleaseFile { name: "a.exe".into(), url: String::new(), sha256: new_sha.clone() };
+        put_in_place(&Release { version: "9".into(), notes: String::new(), files: vec![file] }, &dir.join(STAGING), &dir).unwrap();
+        scanner.join().unwrap();
+        assert_eq!((sha256_of(&a).unwrap(), sha256_of(&dir.join("a.exe.old")).unwrap()), (new_sha.clone(), old_sha.clone()));
+        // The new one runs when it finds out that the swap had stopped.
+        let mut second = run(&a);
+        let journal = serde_json::json!([{ "name": "a.exe", "old": "a.exe.old", "sha256": new_sha }, { "name": "b.exe", "old": null, "sha256": "x" }]);
+        std::fs::write(dir.join(JOURNAL), journal.to_string()).unwrap();
+        assert!(recover(&dir).is_some() && !dir.join(JOURNAL).exists());
+        assert_eq!(sha256_of(&a).unwrap(), old_sha);
+        for c in [&mut first, &mut second] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A download that was cut off leaves nothing behind, neither when it
+    /// fails nor when Homeport was closed during it; and it says what to do.
+    #[test]
+    fn a_failed_download_takes_no_room() {
+        let dir = std::env::temp_dir().join(format!("homeport_update_room_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(STAGING)).unwrap();
+        std::fs::write(dir.join("a.txt"), b"old").unwrap();
+        // Nobody answers there.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let file = ReleaseFile { name: "a.txt".into(), url: format!("https://127.0.0.1:{port}/a.txt"), sha256: String::new() };
+        let e = install(&Release { version: "9".into(), notes: String::new(), files: vec![file] }, &dir, |_, _| {}).unwrap_err();
+        assert!(e.contains("connection was lost") && e.contains("nothing was changed"), "{e}");
+        assert!(!dir.join(STAGING).exists() && std::fs::read(dir.join("a.txt")).unwrap() == b"old");
+        assert!(download_trouble(Some(23), "").contains("drive is full"));
+        std::fs::create_dir_all(dir.join(STAGING)).unwrap();
+        std::fs::write(dir.join(STAGING).join("part"), b"1234").unwrap();
+        clean_up(&dir, &[]);
+        assert!(!dir.join(STAGING).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_stopped_swap_is_undone_at_start() {
         let dir = std::env::temp_dir().join(format!("homeport_update_stop_{}", std::process::id()));
@@ -584,10 +816,46 @@ mod tests {
         clean_up(&dir, &[]);
         assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"new a");
         assert!(!dir.join("a.txt.old").exists());
-        // No journal (an older Homeport): a file missing beside its .old.
-        std::fs::write(dir.join("c.dll.2.old"), b"old c").unwrap();
+        // No journal (an older Homeport): a program missing beside its .old.
+        let server = if cfg!(windows) { "swrc-server.exe" } else { "swrc-server" };
+        std::fs::write(dir.join(format!("{server}.2.old")), b"old c").unwrap();
         clean_up(&dir, &[]);
-        assert_eq!(std::fs::read(dir.join("c.dll")).unwrap(), b"old c");
+        assert_eq!(std::fs::read(dir.join(server)).unwrap(), b"old c");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What an update set aside goes at the next start; the player's own files
+    /// in Homeport's folder stay as they are, whatever they are called.
+    #[test]
+    fn only_homeports_own_old_files_go() {
+        let dir = std::env::temp_dir().join(format!("homeport_update_own_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(STAGING)).unwrap();
+        std::fs::create_dir_all(dir.join("saves.old")).unwrap();
+        let x = if cfg!(windows) { ".exe" } else { "" };
+        let theirs = ["notes.old", "my save.txt.old", "a.txt.bak", "saves.old/main", "swrc-notes.old", "swrc.toml.old", "b.txt.old"];
+        for f in theirs {
+            std::fs::write(dir.join(f), b"mine").unwrap();
+        }
+        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+        // As an updater before 0.4.4 leaves them.
+        for f in [format!("swrc-gui{x}"), format!("swrc-gui{x}.old"), format!("swrc-gui{x}.1.old"), format!("swrc_xlate{x}"), format!("swrc_xlate{x}.old")] {
+            std::fs::write(dir.join(f), b"homeport").unwrap();
+        }
+        std::fs::write(dir.join("a.txt"), b"old").unwrap();
+        std::fs::write(dir.join(STAGING).join("a.txt"), b"new").unwrap();
+        let file = ReleaseFile { name: "a.txt".into(), url: String::new(), sha256: String::new() };
+        put_in_place(&Release { version: "9".into(), notes: String::new(), files: vec![file] }, &dir.join(STAGING), &dir).unwrap();
+        assert!(dir.join("a.txt.old").exists() && !dir.join(JOURNAL).exists());
+        clean_up(&dir, &[]);
+        for f in theirs {
+            assert_eq!(std::fs::read(dir.join(f)).unwrap(), b"mine", "{f}");
+        }
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !theirs.contains(&&**n)).collect();
+        left.sort();
+        let mut want = vec!["a.txt".to_owned(), "b.txt".into(), "saves.old".into(), format!("swrc-gui{x}"), format!("swrc_xlate{x}")];
+        want.sort();
+        assert_eq!(left, want);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -208,10 +208,62 @@ struct Staging {
 /// bytes apart, for guest memory at `addr`.
 struct PendingRead {
     st: Staging,
+    /// Depth stored another way than the guest's: `st` has the depth alone
+    /// (rows of `row_bytes` in the guest's size), this how to join them.
+    depth: Option<DepthRead>,
     addr: u64,
     rows: u64,
     row_bytes: u64,
     stride: u64,
+}
+
+struct DepthRead {
+    stencil: Option<Staging>,
+    guest: u32,
+    host: vk::Format,
+    width: usize,
+}
+
+/// Whether a depth image's texels must be converted between the guest's
+/// bytes and buffer copies: those with a stencil (Vulkan copies one aspect at
+/// a time), and 24-bit depth where the GPU has none (a float then: AMD).
+fn depth_converts(guest: u32, host: vk::Format) -> bool {
+    matches!(guest, 0x35 | 0x36) || (guest == 0x33 && host != vk::Format::X8_D24_UNORM_PACK32)
+}
+
+/// Whether a buffer copy of `host`'s depth is a float (or 24 bits, the lowest
+/// of a word).
+fn depth_is_float(host: vk::Format) -> bool {
+    matches!(host, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT)
+}
+
+/// The guest's bytes for a texel of depth `d` (as copied from the GPU) and
+/// stencil `s`: 24 bits of depth, the lowest, and 8 of stencil; or a float,
+/// the stencil and padding.
+fn guest_depth(guest: u32, host: vk::Format, d: [u8; 4], s: u8, out: &mut Vec<u8>) {
+    if guest == 0x36 {
+        out.extend(d);
+        out.extend([s, 0, 0, 0]);
+        return;
+    }
+    let d = if depth_is_float(host) {
+        (f32::from_le_bytes(d).clamp(0.0, 1.0) as f64 * 0xFF_FFFF as f64).round() as u32
+    } else {
+        u32::from_le_bytes(d) & 0xFF_FFFF
+    };
+    out.extend((d | (s as u32) << 24).to_le_bytes());
+}
+
+/// The depth to copy to the GPU, and the stencil, of a texel of the guest's.
+fn host_depth(guest: u32, host: vk::Format, t: &[u8]) -> ([u8; 4], u8) {
+    let w: [u8; 4] = t[..4].try_into().unwrap();
+    if guest == 0x36 {
+        return (w, t[4]);
+    }
+    let v = u32::from_le_bytes(w);
+    let d = v & 0xFF_FFFF;
+    let d = if depth_is_float(host) { ((d as f64 / 0xFF_FFFF as f64) as f32).to_le_bytes() } else { d.to_le_bytes() };
+    (d, (v >> 24) as u8)
 }
 
 /// Upload staging kept for reuse, at most this many bytes.
@@ -456,7 +508,7 @@ pub struct Backend {
     tags: [u64; SLOTS],
     pub completed_tag: u64,
     pub timeline: Option<Arc<Timeline>>,
-    timeline_value: u64,
+    pub(super) timeline_value: u64,
     /// Guest address -> image.
     images: crate::fasthash::FastMap<u64, Image>,
     /// FSR 1 for showing frames larger than rendered (made on first use;
@@ -518,6 +570,10 @@ pub struct Backend {
     /// (Animal Crossing: ~20 a frame); one shape coming back takes its image
     /// again instead of a new image and an upload. Oldest first, bounded.
     parked: Vec<Image>,
+    /// An image couldn't be made since the last `make_room`.
+    starved: bool,
+    /// Between where `make_room` starts and where it stops.
+    making_room: bool,
     /// Bound render targets.
     colors: Vec<Option<u64>>,
     depth: Option<u64>,
@@ -555,6 +611,17 @@ pub struct Backend {
     /// The next draw's indirect arguments in guest memory (vk::gpu_indirect)
     /// and the first index they give.
     pub(crate) next_indirect: Option<(u64, u32)>,
+    /// With `next_indirect`: several draws, as many as the GPU finds at the
+    /// address (first), but no more than the second, their arguments the
+    /// third apart (MultiDrawElementsIndirectCount).
+    pub(crate) next_multi: Option<(u64, u32, u32)>,
+    /// The render area of a draw with no targets bound (its viewport), for
+    /// the titles that draw so (vk::empty_targets): the fragment shader
+    /// writes storage buffers only.
+    pub(crate) empty_extent: Option<vk::Extent2D>,
+    /// The open pass has no targets: what its draws wrote to storage
+    /// buffers needs a barrier at its end.
+    empty_pass: bool,
     /// Images render passes wrote since the last barrier: a later pass that
     /// renders to or samples one needs a barrier first (others do not).
     unsynced: crate::fasthash::FastSet<u64>,
@@ -593,6 +660,15 @@ pub struct Backend {
     /// still open, and nothing was recorded here since: buffer updates and
     /// barriers go there (`record::tails`).
     rec_tail: bool,
+    /// Buffer updates kept back so the render pass goes on (updates.rs).
+    pub(super) deferred: super::updates::Deferred,
+    pub(super) landing: super::updates::Landing,
+    /// Guest ranges (start, end) draws wrote as storage buffers since the
+    /// last barrier, with updates kept back (`order_storage`).
+    pub(super) storage_written: Vec<(u64, u64)>,
+    pub(super) uniform_scratch: Vec<u8>,
+    /// Why passes ended (SWRC_PASSLOG=1).
+    pub pass_log: super::updates::PassLog,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -690,7 +766,7 @@ pub static WATCH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 pub static WHY: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 impl TexWatch {
-    fn new() -> TexWatch {
+    pub(super) fn new() -> TexWatch {
         TexWatch {
             count: 1,
             decommits: 0,
@@ -761,7 +837,7 @@ impl TexWatch {
 
     /// Whether an overlapping GPU write may still be in flight. This uses
     /// the same conservative completion horizon as `unwritten`.
-    fn gpu_write_pending(&self, addr: u64, len: u64, submit: u64) -> bool {
+    pub(super) fn gpu_write_pending(&self, addr: u64, len: u64, submit: u64) -> bool {
         if len == 0 {
             return false;
         }
@@ -794,6 +870,7 @@ impl TexWatch {
         let pages = mem.texture_pages_written(addr, len);
         WATCH_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let Some(pages) = pages else {
+            self.lost(mem, addr, len);
             return false;
         };
         self.count += 1;
@@ -830,12 +907,30 @@ impl TexWatch {
         ok
     }
 
+    /// A scan of [addr, addr + len) failed, maybe partway: the pages written
+    /// in its first part are watched anew and won't be told again, so all of
+    /// them count as written. Not when its first page can't be asked about
+    /// either: then none was passed. That is every check on Windows, and on a
+    /// Steam Deck every check of a texture in a pool moved to the GPU's
+    /// memory; marked each time, those pages also made the pages 256 MB
+    /// further on (the same slots) look written, and kept meshes there were
+    /// copied again.
+    fn lost(&mut self, mem: &GuestMemory, addr: u64, len: u64) {
+        if mem.texture_pages_written(addr, 1).is_some() {
+            self.count += 1;
+            self.mark(addr, len);
+        }
+    }
+
     /// Asks the kernel which pages of [addr, addr + len) the title wrote
     /// since they were last asked about, and remembers them. None when the
     /// host can't say.
     pub(super) fn scan(&mut self, mem: &GuestMemory, addr: u64, len: u64) -> Option<()> {
         self.take_decommits();
-        let pages = mem.texture_pages_written(addr, len)?;
+        let Some(pages) = mem.texture_pages_written(addr, len) else {
+            self.lost(mem, addr, len);
+            return None;
+        };
         if !pages.is_empty() {
             self.count += 1;
             for p in pages {
@@ -961,6 +1056,8 @@ impl Backend {
             prompt_gen: crate::prompts::generation(),
             retired: std::array::from_fn(|_| Vec::new()),
             parked: Vec::new(),
+            starved: false,
+            making_room: false,
             colors: Vec::new(),
             depth: None,
             depth_surface: None,
@@ -976,6 +1073,9 @@ impl Backend {
             loops: Vec::new(),
             pass_drawn: false,
             next_indirect: None,
+            next_multi: None,
+            empty_extent: None,
+            empty_pass: false,
             unsynced: Default::default(),
             sampled: Default::default(),
             rendering: false,
@@ -990,6 +1090,11 @@ impl Backend {
             seg: None,
             extra: Default::default(),
             rec_tail: false,
+            deferred: Default::default(),
+            landing: Default::default(),
+            storage_written: Vec::new(),
+            uniform_scratch: Vec::new(),
+            pass_log: Default::default(),
             segs_used: 0,
         })
     }
@@ -1091,6 +1196,7 @@ impl Backend {
         self.unsynced.clear();
         self.sampled.clear();
         self.updates.clear();
+        self.storage_written.clear();
         self.stats.barriers += 1;
         if self.rec_tail
             && self.seg.is_none()
@@ -1121,6 +1227,8 @@ impl Backend {
         }
         self.copy_watched();
         self.end_rendering();
+        // (Updates kept back until now, written by `end_rendering`.)
+        self.sync_updates();
         // Texture data the workers are still unpacking for this submission.
         crate::stats::span("submit: unpack wait", unpack_pool::wait);
         let s = self.slot;
@@ -1176,6 +1284,9 @@ impl Backend {
             o.poll(&self.dev.device, self.timeline.as_ref().map(|t| t.semaphore));
         }
         self.in_flight[s] = true;
+        if self.landing.kept() != 0 {
+            self.let_go_landed();
+        }
         self.tags[s] = self.tag;
         self.stats.submits += 1;
         // The next slot: wait for its (oldest) submission, then record there.
@@ -1183,6 +1294,118 @@ impl Backend {
         crate::stats::span("submit: select slot", || self.res.select_slot(s, next));
         self.slot = next;
         crate::stats::span("submit: finish slot", || self.finish(self.slot));
+        if self.stats.submits.is_multiple_of(if self.making_room { 16 } else { 64 }) || self.starved {
+            self.make_room();
+        }
+        if self.stats.submits.is_multiple_of(8) {
+            super::room::stop_in_time();
+        }
+    }
+
+    /// Images are kept by the address of their texture, and a game that
+    /// streams its levels leaves those of areas long gone behind: after a
+    /// long session Bayonetta 3 had the whole graphics memory full of them,
+    /// ran at half speed, and a render target that then couldn't be made
+    /// left the picture black. Near the limit, the images unused for the
+    /// longest go: textures the CPU wrote (loaded again from guest memory
+    /// when used again), and rendered ones whose memory something newer has
+    /// taken over. SWRC_NO_MAKE_ROOM=1: off; SWRC_VRAM_MB=N: as if the limit
+    /// were N MB.
+    fn make_room(&mut self) {
+        let starved = std::mem::take(&mut self.starved);
+        if crate::env_flag!("SWRC_NO_MAKE_ROOM") {
+            return;
+        }
+        static LIMIT: std::sync::LazyLock<Option<u64>> =
+            std::sync::LazyLock::new(|| crate::envs::var("SWRC_VRAM_MB").and_then(|v| v.parse::<u64>().ok()).map(|m| m << 20));
+        let vram = self.dev.vram();
+        super::room::test_used(vram.map_or(0, |v| v.0));
+        let starved = starved | super::room::refused();
+        // The kernel's limit where it has one (super::room: a Steam Deck),
+        // else the driver's.
+        let (usage, start, goal) = match (super::room::levels(), vram) {
+            (Some(l), _) => l,
+            (None, Some((u, b))) => {
+                let b = LIMIT.unwrap_or(b);
+                (u, b / 100 * 85, b / 100 * 75)
+            }
+            (None, None) if starved => (0, u64::MAX, u64::MAX),
+            (None, None) => return,
+        };
+        let taken = usage.saturating_sub(super::target::heap_unused());
+        // From `start` on until `goal` is reached, a part at a time: freeing
+        // a gigabyte in one go would be a hitch of its own.
+        self.making_room = if self.making_room { taken > goal } else { taken >= start };
+        if !self.making_room && !starved {
+            return;
+        }
+        let mut want = if starved { taken.saturating_sub(goal).max(256 << 20) } else { taken.saturating_sub(goal).min(128 << 20) };
+        // Staging buffers kept for the next uploads first: made again in no
+        // time.
+        if super::room::levels().is_some() {
+            for st in self.staging_pool.drain().flat_map(|(_, v)| v) {
+                want = want.saturating_sub(st.class);
+                unsafe {
+                    self.dev.device.destroy_buffer(st.buffer, None);
+                    self.dev.device.free_memory(st.memory, None);
+                }
+            }
+            self.staging_pooled = 0;
+        }
+        // (Submissions: several a frame, so some seconds.)
+        let now = self.stats.submits;
+        let old = |i: &Image| now.saturating_sub(i.used) > if starved { 60 } else { 600 };
+        let bound: Vec<u64> = self.colors.iter().copied().flatten().chain(self.depth).collect();
+        let span = |i: &Image| (i.surface.addr, i.surface.addr + i.surface.total_size(i.bpp));
+        // The spans of the images in use, to find rendered ones overwritten.
+        let mut live: Vec<(u64, u64, u64)> = self.images.values().map(|i| (span(i).0, span(i).1, i.used)).collect();
+        live.sort_unstable();
+        let longest = live.iter().map(|(s, e, _)| e - s).max().unwrap_or(0);
+        let overwritten = |i: &Image| {
+            let (s, e) = span(i);
+            let from = live.partition_point(|l| l.0 + longest <= s);
+            live[from..].iter().take_while(|l| l.0 < e).any(|l| l.1 > s && l.2 > i.used)
+        };
+        let mut gone: Vec<(u64, u64, u64)> = self
+            .images
+            .iter()
+            .filter(|(k, i)| old(i) && !bound.contains(k) && (!(i.rendered || i.dirty || i.depth) || overwritten(i)))
+            .map(|(k, i)| (i.used, *k, i.bytes))
+            .collect();
+        gone.sort_unstable();
+        let (mut n, mut freed) = (0u32, 0u64);
+        let slot = self.slot;
+        while freed < want
+            && let Some(i) = self.parked.iter().position(&old)
+        {
+            let img = self.parked.remove(i);
+            (n, freed) = (n + 1, freed + img.bytes);
+            self.retired[slot].push(img);
+        }
+        want = want.saturating_sub(freed);
+        let mut from_images = 0;
+        for (_, k, bytes) in gone {
+            if from_images >= want {
+                break;
+            }
+            if let Some(img) = self.images.remove(&k) {
+                self.retired[slot].push(img);
+                from_images += bytes;
+                n += 1;
+            }
+        }
+        freed += from_images;
+        super::target::heap_trim(&self.dev.device, 2);
+        static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if (n != 0 || starved) && (TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 || crate::env_flag!("SWRC_MEMLOG")) {
+            eprintln!(
+                "[vk] graphics memory {} MB in use, {} MB wanted{}: {n} images unused for long let go ({} MB)",
+                taken >> 20,
+                goal >> 20,
+                if starved { " and one couldn't be made" } else { "" },
+                freed >> 20
+            );
+        }
     }
 
     /// Waits for slot `s`'s submission and frees what it used.
@@ -1272,6 +1495,7 @@ impl Backend {
     }
 
     fn staging(&self, size: u64, read_back: bool) -> Result<Staging, String> {
+        super::room::check(size)?;
         let d = self.d();
         let buffer = unsafe {
             d.create_buffer(
@@ -1311,6 +1535,7 @@ impl Backend {
         let submit = self.stats.submits;
         let tracked = self.write_tracking;
         if let Some(img) = self.images.get_mut(&s.addr) {
+            img.used = submit;
             if img.surface == s || (img.cube_compatible && img.surface.same_texels(&s)) || img.surface.same_layer(&s) {
                 // A texture the CPU writes (not the GPU): reload it when its
                 // memory changed. With page write tracking that is known
@@ -1506,7 +1731,8 @@ impl Backend {
                 self.retired[self.slot].push(old);
             }
             if let Some(i) = self.parked.iter().position(|p| p.surface == s) {
-                let img = self.parked.remove(i);
+                let mut img = self.parked.remove(i);
+                img.used = submit;
                 self.images.insert(s.addr, img);
                 self.pass_extent = None;
                 self.stats.unparked += 1;
@@ -1519,7 +1745,16 @@ impl Backend {
         if crate::env_flag!("SWRC_SAMPLE") {
             eprintln!("[vk] surface 0x{:x} created: {:?} (parked {})", s.addr, s, self.parked.len());
         }
-        let mut img = Image::new(&self.dev, s)?;
+        let mut img = match Image::new(&self.dev, s) {
+            Ok(i) => i,
+            Err(e) => {
+                // (Out of device memory: room is made at the next submission,
+                // and the next draw to use it finds some.)
+                self.starved = true;
+                return Err(e);
+            }
+        };
+        img.used = submit;
         // A layout transition may not be recorded inside a render pass
         // instance (the image is often first seen by a draw mid-pass). Out
         // of UNDEFINED, RADV initialises the image's compression metadata
@@ -1533,8 +1768,18 @@ impl Backend {
             && self.images[&s.addr].scale == c.2
         {
             self.carry_corner(c, s.addr);
-        } else if !self.images[&s.addr].depth {
-            self.upload(mem, s.addr)?;
+        } else if !self.images[&s.addr].depth
+            && let Err(e) = self.upload(mem, s.addr)
+        {
+            // (No room for its staging buffer: not kept without its texels,
+            // but made again at its next use.)
+            if super::room::levels().is_some()
+                && let Some(img) = self.images.remove(&s.addr)
+            {
+                self.retired[self.slot].push(img);
+                self.starved = true;
+            }
+            return Err(e);
         }
         Ok(s.addr)
     }
@@ -1826,6 +2071,8 @@ impl Backend {
             .map(|i| (i.surface, i.format, i.image))
             .collect();
         list.extend(self.parked.iter().filter(|i| i.rendered && i.depth).map(|i| (i.surface, i.format, i.image)));
+        let only = super::dump::dump_only();
+        list.retain(|(s, _, _)| only.is_empty() || only.contains(&s.addr));
         let mut n = 0;
         for (s, format, image) in list {
             let bpp: u64 = if format == vk::Format::D16_UNORM { 2 } else { 4 };
@@ -1967,7 +2214,9 @@ impl Backend {
     /// title's own icon stays.
     fn prompt_icon(&mut self, addr: u64, s: &super::target::Surface, bpp: u32, guest: &[u8]) -> Option<Vec<u8>> {
         let img = self.images.get(&addr)?;
-        if img.format != vk::Format::BC5_UNORM_BLOCK || s.width != s.height || !matches!(s.width, 42 | 60) || img.levels != 1 {
+        // (0x79, 0x87: ASTC 4x4, plain and sRGB.)
+        let astc = matches!(s.format, 0x79 | 0x87);
+        if !(astc || img.format == vk::Format::BC5_UNORM_BLOCK) || s.width != s.height || !matches!(s.width, 28 | 42 | 60) || img.levels != 1 {
             return None;
         }
         let l0 = s.level(0, 0);
@@ -1978,7 +2227,11 @@ impl Backend {
         }
         let glyph = crate::prompts::glyph_for(icon)?;
         let (red, green) = crate::prompts::draw(glyph, s.width as usize);
-        let packed = crate::prompts::bc5(&red, &green, s.width as usize);
+        let packed = if astc {
+            crate::prompts::astc(&red, &green, s.width as usize)
+        } else {
+            crate::prompts::bc5(&red, &green, s.width as usize)
+        };
         let mut out = guest.to_vec();
         l0.pack(bpp, &packed, &mut out);
         Some(out)
@@ -2051,6 +2304,8 @@ impl Backend {
         let aspect = self.images[&addr].aspect();
         // ASTC the GPU lacks: unpacked blocks are decoded to RGBA8.
         let astc = self.images[&addr].astc;
+        let bc7 = self.images[&addr].bc7;
+        let decoded = |w: u32, h: u32| if bc7 { super::bc7::size(w, h) } else { w as usize * h as usize * 4 };
         let mut jobs = Vec::new();
         let mut regions = Vec::new();
         let mut size = 0usize;
@@ -2067,7 +2322,7 @@ impl Backend {
                 }
                 let (bw, bh) = ls.blocks();
                 let bytes = if astc {
-                    ls.width as usize * ls.height as usize * 4
+                    decoded(ls.width, ls.height)
                 } else {
                     bw as usize * bh as usize * bpp as usize
                 };
@@ -2115,17 +2370,33 @@ impl Backend {
         // Bands of rows across threads for big textures (level loads were
         // a hundred milliseconds when an area streamed in).
         let mut bands: Vec<(super::target::Surface, usize, u32, u32, &mut [u8])> = Vec::new();
-        let mut decodes: Vec<(super::target::Surface, usize, &mut [u8])> = Vec::new();
+        let mut decodes: Vec<(super::target::Surface, usize, &mut [u8], u32, u32)> = Vec::new();
         let mut rest = staging;
         let mut done = 0usize;
         for (ls, start, offset, bh) in jobs {
             if astc {
-                let n = ls.width as usize * ls.height as usize * 4;
+                let n = decoded(ls.width, ls.height);
                 let (_, tail) = std::mem::take(&mut rest).split_at_mut(offset - done);
                 let (part, tail) = tail.split_at_mut(n);
                 rest = tail;
                 done = offset + n;
-                decodes.push((ls, start, part));
+                // As BC7: in bands of rows that begin a block of both kinds,
+                // so that a big texture doesn't hold up a frame on one thread.
+                if bc7 {
+                    let block_h = super::target::block_dims(s.format).1;
+                    let band = super::bc7::band_rows(block_h);
+                    let mut part = part;
+                    let mut y = 0;
+                    while y < ls.height {
+                        let h = band.min(ls.height - y);
+                        let (out, tail) = std::mem::take(&mut part).split_at_mut(super::bc7::size(ls.width, h));
+                        part = tail;
+                        decodes.push((ls, start, out, y / block_h, h));
+                        y += h;
+                    }
+                    continue;
+                }
+                decodes.push((ls, start, part, 0, ls.height));
                 continue;
             }
             let row = ls.blocks().0 as usize * bpp as usize;
@@ -2165,16 +2436,23 @@ impl Backend {
         }
         let (bw, bh) = super::target::block_dims(s.format);
         let srgb = s.format >= 0x79 + 14;
-        for (ls, start, out) in decodes {
+        for (ls, start, out, first, h) in decodes {
             let src = source.clone();
             let out = (out.as_mut_ptr() as usize, out.len());
             unpack_pool::spawn(Box::new(move || {
                 let guest = src.bytes();
                 let out = unsafe { std::slice::from_raw_parts_mut(out.0 as *mut u8, out.1) };
-                let (cols, rows) = ls.blocks();
+                let cols = ls.blocks().0;
+                let rows = h.div_ceil(bh);
                 let mut blocks = vec![0u8; cols as usize * rows as usize * bpp as usize];
-                ls.unpack_rows(bpp, &guest[start..], 0, rows, &mut blocks);
-                super::astc::decode_image(&blocks, ls.width, ls.height, bw, bh, srgb, out);
+                ls.unpack_rows(bpp, &guest[start..], first, first + rows, &mut blocks);
+                if bc7 {
+                    let mut rgba = vec![0u8; ls.width as usize * h as usize * 4];
+                    super::astc::decode_image(&blocks, ls.width, h, bw, bh, srgb, &mut rgba);
+                    super::bc7::encode_image(&rgba, ls.width, h, out);
+                } else {
+                    super::astc::decode_image(&blocks, ls.width, h, bw, bh, srgb, out);
+                }
             }));
         }
         // A scaled image is loaded at the guest size and blitted up.
@@ -2208,6 +2486,10 @@ impl Backend {
         // A decoded ASTC image no longer has the guest's block layout.
         if img.astc {
             return Ok(false);
+        }
+        if img.depth && depth_converts(img.surface.format, img.format) {
+            // (Out of the image: `read_region`.)
+            return if to_image { self.write_depth(mem, key, r, level, addr, row_stride) } else { Ok(false) };
         }
         let (bw, bh) = super::target::block_dims(img.surface.format);
         let bpp = img.bpp as u64;
@@ -2292,21 +2574,87 @@ impl Backend {
         Ok(true)
     }
 
+    /// The copy of level `level` of a region of depth image `key` (one slice
+    /// or layer), for the aspect given, from or to packed rows.
+    fn depth_copy(&self, key: u64, r: Region, level: u32, aspect: vk::ImageAspectFlags) -> vk::BufferImageCopy {
+        let volume = self.images.get(&key).is_some_and(|i| i.kind == Kind::Tex3D);
+        let z = r.z.max(0);
+        vk::BufferImageCopy::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(aspect)
+                    .mip_level(level)
+                    .base_array_layer(if volume { 0 } else { z as u32 })
+                    .layer_count(1),
+            )
+            .image_offset(vk::Offset3D { x: r.x, y: r.y, z: if volume { z } else { 0 } })
+            .image_extent(vk::Extent3D { width: r.w as u32, height: r.h as u32, depth: 1 })
+    }
+
+    /// `copy_guest` into a depth image whose texels are converted.
+    fn write_depth(&mut self, mem: &GuestMemory, key: u64, r: Region, level: u32, addr: u64, row_stride: u64) -> Result<bool, String> {
+        let Some(img) = self.images.get(&key) else { return Ok(false) };
+        let (guest, host, bpp, both) = (img.surface.format, img.format, img.bpp as u64, img.aspect().contains(vk::ImageAspectFlags::STENCIL));
+        if r.d > 1 {
+            return Ok(false);
+        }
+        if r.w <= 0 || r.h <= 0 {
+            return Ok(true);
+        }
+        let (w, h) = (r.w as u64, r.h as u64);
+        let stride = if row_stride != 0 { row_stride } else { w * bpp };
+        if self.guest_write_pending(addr, stride * (h - 1) + w * bpp) {
+            self.wait_idle();
+        }
+        let (depths, stencils) = (self.staging(w * h * 4, false)?, self.staging(w * h, false)?);
+        for y in 0..h {
+            let row = mem.read_vec(addr + y * stride, (w * bpp) as usize).map_err(|e| format!("0x{e:x}"))?;
+            for (x, t) in row.chunks_exact(bpp as usize).enumerate() {
+                let (d, s) = host_depth(guest, host, t);
+                let at = y as usize * w as usize + x;
+                unsafe {
+                    depths.ptr.add(4 * at).copy_from_nonoverlapping(d.as_ptr(), 4);
+                    stencils.ptr.add(at).write(s);
+                }
+            }
+        }
+        self.end_rendering();
+        self.barrier();
+        // (Read: the rest of a scaled image stays.)
+        let image = self.guest_sized(key, true)?;
+        let cb = self.cmd();
+        for (st, aspect) in [(&depths, vk::ImageAspectFlags::DEPTH), (&stencils, vk::ImageAspectFlags::STENCIL)] {
+            if aspect == vk::ImageAspectFlags::DEPTH || both {
+                let copy = self.depth_copy(key, r, level, aspect);
+                unsafe { self.d().cmd_copy_buffer_to_image(cb, st.buffer, image, vk::ImageLayout::GENERAL, &[copy]) };
+            }
+        }
+        self.transient[self.slot].extend([depths, stencils]);
+        self.barrier();
+        self.from_guest_sized(key);
+        if let Some(i) = self.images.get_mut(&key) {
+            i.dirty = true;
+            i.rendered = true;
+        }
+        Ok(true)
+    }
+
     /// Copies a region of image `key` toward guest memory at `addr` (rows
     /// `row_stride` bytes apart, 0: packed) through a buffer of the region's
     /// size; the bytes reach guest memory at `flush_reads`. For guest memory
     /// the GPU can't write in place: reading the whole image back and
     /// converting it for a texel or two took Pokémon Sword/Shield's depth
     /// probes ~14 ms each on a Steam Deck (24 a frame). False when the GPU's
-    /// bytes are not the guest's (decoded ASTC, depth stored in another
-    /// format, several layers): copied on the CPU.
+    /// bytes are not the guest's (decoded ASTC, several layers): copied on
+    /// the CPU. Depth stored another way than the guest's is converted when
+    /// it is there.
     pub fn read_region(&mut self, key: u64, r: Region, level: u32, addr: u64, row_stride: u64) -> Result<bool, String> {
         let Some(img) = self.images.get(&key) else { return Ok(false) };
         let level = level.min(img.levels.saturating_sub(1));
         let f = img.surface.format;
         let same_bytes = super::target::vk_format(f).is_some_and(|(v, _)| v == img.format);
-        // Depth: only formats stored as the guest stores them.
-        if img.astc || !same_bytes || (img.depth && !matches!(f, 0x32 | 0x34)) || r.d > 1 {
+        let converted = img.depth && depth_converts(f, img.format);
+        if img.astc || !(same_bytes || converted) || r.d > 1 {
             return Ok(false);
         }
         let (bw, bh) = super::target::block_dims(f);
@@ -2321,6 +2669,30 @@ impl Backend {
             return Ok(false);
         }
         let stride = if row_stride != 0 { row_stride } else { row_bytes };
+        if converted {
+            let (host, both) = (img.format, img.aspect().contains(vk::ImageAspectFlags::STENCIL));
+            let texels = w as u64 * h as u64;
+            let st = self.staging(texels * 4, true)?;
+            let stencil = if both { Some(self.staging(texels, true)?) } else { None };
+            self.end_rendering();
+            self.barrier();
+            let image = self.guest_sized(key, true)?;
+            let cb = self.cmd();
+            for (st, aspect) in [(Some(&st), vk::ImageAspectFlags::DEPTH), (stencil.as_ref(), vk::ImageAspectFlags::STENCIL)] {
+                let Some(st) = st else { continue };
+                let copy = self.depth_copy(key, r, level, aspect);
+                unsafe { self.d().cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::GENERAL, st.buffer, &[copy]) };
+            }
+            self.pending_reads.push(PendingRead {
+                st,
+                depth: Some(DepthRead { stencil, guest: f, host, width: w as usize }),
+                addr,
+                rows,
+                row_bytes,
+                stride,
+            });
+            return Ok(true);
+        }
         let size = stride * (rows - 1) + row_bytes;
         let copy = vk::BufferImageCopy::default()
             .buffer_row_length(if row_stride != 0 { (row_stride / bpp) as u32 * bw } else { 0 })
@@ -2345,6 +2717,7 @@ impl Backend {
         unsafe { self.d().cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::GENERAL, st.buffer, &[copy]) };
         self.pending_reads.push(PendingRead {
             st,
+            depth: None,
             addr,
             rows,
             row_bytes,
@@ -2367,16 +2740,28 @@ impl Backend {
         self.wait_idle();
         let mut first_err = None;
         for p in std::mem::take(&mut self.pending_reads) {
+            let mut joined = Vec::new();
             for y in 0..p.rows {
-                let bytes = unsafe { std::slice::from_raw_parts(p.st.ptr.add((y * p.stride) as usize), p.row_bytes as usize) };
+                let bytes = if let Some(d) = &p.depth {
+                    joined.clear();
+                    for at in y as usize * d.width..(y as usize + 1) * d.width {
+                        let (z, s) = unsafe { (p.st.ptr.add(4 * at).cast::<[u8; 4]>().read(), d.stencil.as_ref().map_or(0, |s| s.ptr.add(at).read())) };
+                        guest_depth(d.guest, d.host, z, s, &mut joined);
+                    }
+                    &joined[..]
+                } else {
+                    unsafe { std::slice::from_raw_parts(p.st.ptr.add((y * p.stride) as usize), p.row_bytes as usize) }
+                };
                 if let Err(e) = mem.write(p.addr + y * p.stride, bytes) {
                     first_err.get_or_insert(format!("buffer at 0x{:x}: 0x{e:x}", p.addr + y * p.stride));
                     break;
                 }
             }
-            unsafe {
-                self.d().destroy_buffer(p.st.buffer, None);
-                self.d().free_memory(p.st.memory, None);
+            for st in std::iter::once(p.st).chain(p.depth.and_then(|d| d.stencil)) {
+                unsafe {
+                    self.d().destroy_buffer(st.buffer, None);
+                    self.d().free_memory(st.memory, None);
+                }
             }
             self.stats.downloads += 1;
         }
@@ -2585,6 +2970,10 @@ impl Backend {
             unsafe { d.destroy_buffer(buffer, None) };
             return None;
         };
+        if super::room::check(req.size).is_err() {
+            unsafe { d.destroy_buffer(buffer, None) };
+            return None;
+        }
         let memory = match unsafe { d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) } {
             Ok(m) => m,
             Err(_) => {
@@ -2638,6 +3027,40 @@ impl Backend {
     /// new), as vkCmdUpdateBuffer into the imported guest memory. Returns
     /// false when the range isn't imported (the caller writes it itself).
     pub fn update_buffer(&mut self, mem: &GuestMemory, addr: u64, data: &[u8]) -> bool {
+        let done = self.update_on_gpu(mem, addr, data);
+        // The caller writes it now, on the CPU.
+        if !done {
+            self.settle_for_cpu(addr, data.len() as u64);
+        }
+        done
+    }
+
+    /// Ends the pass, with a barrier: what was drawn so far is done before
+    /// the next draw.
+    #[track_caller]
+    pub(super) fn end_pass_in_order(&mut self) {
+        self.end_pass();
+        self.barrier();
+    }
+
+    /// Before the CPU reads or writes guest range [addr, addr + size) in
+    /// command order: updates of it, kept back or on their way to the GPU,
+    /// are older, so they must have landed (one landing after the CPU's
+    /// write would undo it).
+    pub fn settle_for_cpu(&mut self, addr: u64, size: u64) {
+        self.take_landed(addr, size);
+        if self.deferred.meets(addr, size) || self.landing.meets(addr, size) {
+            self.wait_idle();
+            self.let_go_landed();
+            // Every submission has completed now. (The semaphore's counter
+            // may lag its fence a moment on some drivers, WSL's for one,
+            // which left a flush "on its way" after the wait.)
+            self.landing.done(self.timeline_value);
+        }
+    }
+
+    #[track_caller]
+    fn update_on_gpu(&mut self, mem: &GuestMemory, addr: u64, data: &[u8]) -> bool {
         let n = data.len() & !3;
         if n == 0 || n > 0x1_0000 || !addr.is_multiple_of(4) {
             return false;
@@ -2645,6 +3068,18 @@ impl Backend {
         let Some((buf, off)) = self.res.guest_in_place(&self.dev, mem, addr, n as u64) else {
             return false;
         };
+        if super::updates::pass_log() {
+            self.pass_log.updates += 1;
+            self.pass_log.update_bytes += n as u64;
+        }
+        if super::updates::kept_updates() {
+            if self.deferred.noted() + n > super::updates::MAX_NOTED {
+                self.flush_updates();
+            }
+            self.watch.gpu_wrote(addr, n as u64, self.stats.submits);
+            self.deferred.add(addr, &data[..n], buf, off);
+            return true;
+        }
         // Updates in a row share the barriers around them (the one after
         // them is `cmd`'s, before whatever comes next). One that writes the
         // same bytes again starts over.
@@ -2675,11 +3110,94 @@ impl Backend {
         true
     }
 
+    /// Writes the updates kept back (updates.rs) to guest memory, after
+    /// everything recorded so far and before whatever comes next (`cmd` or
+    /// the next pass adds the barrier after them).
+    #[track_caller]
+    pub(super) fn flush_updates(&mut self) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        let kept = std::mem::take(&mut self.deferred);
+        self.end_pass();
+        self.barrier();
+        let pieces = kept.pieces();
+        if super::updates::pass_log() {
+            self.pass_log.flushes += 1;
+            self.pass_log.pieces += pieces.len() as u64;
+        }
+        let mut all: Vec<u8> = Vec::with_capacity(kept.noted());
+        let mut copies: Vec<(vk::Buffer, vk::BufferCopy)> = Vec::with_capacity(pieces.len());
+        for (buffer, offset, data) in &pieces {
+            let region = vk::BufferCopy::default().src_offset(all.len() as u64).dst_offset(*offset).size(data.len() as u64);
+            all.extend_from_slice(data);
+            copies.push((*buffer, region));
+        }
+        let from = self.res.transient(&self.dev, &all);
+        let cb = self.cmd();
+        match from {
+            Ok((from, base)) => {
+                for run in copies.chunk_by(|a, b| a.0 == b.0) {
+                    let regions: Vec<vk::BufferCopy> = run.iter().map(|(_, r)| vk::BufferCopy { src_offset: base + r.src_offset, ..*r }).collect();
+                    unsafe { self.d().cmd_copy_buffer(cb, from, run[0].0, &regions) };
+                }
+            }
+            // (No upload memory left: the bytes go in the command buffer.)
+            Err(_) => {
+                for (buffer, offset, data) in &pieces {
+                    for (i, part) in data.chunks(0x1_0000).enumerate() {
+                        unsafe { self.d().cmd_update_buffer(cb, *buffer, offset + i as u64 * 0x1_0000, part) };
+                    }
+                }
+            }
+        }
+        self.updates = kept.guest_ranges().collect();
+        // (In the submission being recorded, the next one made.)
+        self.deferred = self.landing.keep(self.timeline_value + 1, kept);
+        if self.timeline.is_none() {
+            self.landing.done(u64::MAX);
+        }
+    }
+
+    /// Whether the parts of uniform buffer [addr, addr + size) no kept
+    /// update covers can be known to the CPU now: no GPU write to them on
+    /// its way but updates flushed before (`updates::Landing`).
+    pub(super) fn rest_known(&self, addr: u64, size: u64) -> bool {
+        let now = self.stats.submits;
+        let known = |a, n| match self.timeline {
+            Some(_) => !self.landing.other_pending(a, n, now),
+            None => !self.watch.gpu_write_pending(a, n, now),
+        };
+        self.deferred.gaps(addr, size, known)
+    }
+
+    /// Before the CPU reads guest range [addr, addr + size): lets go of the
+    /// updates that have landed. (In this order: what is still kept after
+    /// this goes over what is read.)
+    pub(super) fn take_landed(&mut self, addr: u64, size: u64) {
+        if self.landing.meets(addr, size) {
+            self.let_go_landed();
+        }
+    }
+
+    fn let_go_landed(&mut self) {
+        if let Some(t) = &self.timeline
+            && let Ok(v) = unsafe { t.device.get_semaphore_counter_value(t.semaphore) }
+        {
+            self.landing.done(v);
+        }
+    }
+
     /// A GPU command that writes guest range [addr, addr + size) is recorded
     /// next, outside a pass: after what came before that range's earlier
     /// users and `read` (a range it reads), sharing barriers as
     /// `update_buffer` does.
     fn begin_buffer_write(&mut self, addr: u64, size: u64, read: Option<(u64, u64)>) -> Vec<(u64, u64)> {
+        self.flush_updates();
+        // (What is read next to an update by the CPU must know of it.)
+        if super::updates::kept_updates() {
+            self.landing.other(addr, size, self.stats.submits);
+        }
         let meets = |&(a, b): &(u64, u64)| a < addr + size && addr < b || read.is_some_and(|(r, n)| a < r + n && r < b);
         if self.updates.is_empty() || self.updates.iter().any(meets) {
             self.end_rendering();
@@ -2767,6 +3285,9 @@ impl Backend {
     /// copies): geometry there is read from guest memory from now on.
     pub fn gpu_writes(&mut self, addr: u64, size: u64) {
         self.watch.gpu_wrote(addr, size, self.stats.submits);
+        if super::updates::kept_updates() {
+            self.landing.other(addr, size, self.stats.submits);
+        }
         let mut found = false;
         for m in self.mirrors.values_mut().flatten() {
             found |= Self::mark_direct(m, addr, size);
@@ -2791,6 +3312,9 @@ impl Backend {
         pending.sort();
         pending.dedup();
         let page = crate::memory::PAGE;
+        if pending.iter().any(|&(base, s, n)| self.deferred.meets(base + s as u64 * page, n as u64 * page)) {
+            self.flush_updates();
+        }
         let cb = self.cmd();
         for (base, s, n) in pending {
             let Some(Some(m)) = self.mirrors.get(&base) else { continue };
@@ -2987,12 +3511,10 @@ impl Backend {
         let mut rows = ROW_BUFFERS.lock().unwrap().pop().unwrap_or_default();
         rows.clear();
         rows.extend_from_slice(unsafe { std::slice::from_raw_parts(r.staging.ptr, r.size as usize) });
-        if self.readbacks.len() < 4 {
-            self.readbacks.push((r.size, r.staging));
-        } else {
+        if let Some(old) = keep_buffer(&mut self.readbacks, r.size, r.staging) {
             unsafe {
-                self.d().destroy_buffer(r.staging.buffer, None);
-                self.d().free_memory(r.staging.memory, None);
+                self.d().destroy_buffer(old.buffer, None);
+                self.d().free_memory(old.memory, None);
             }
         }
         (r.surface, rows)
@@ -3125,11 +3647,15 @@ impl Backend {
         let old = self.images.remove(&s.addr).unwrap();
         self.pass_extent = None;
         if super::target::is_compressed(old.surface.format) != super::target::is_compressed(s.format) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            if s.level_count() > 1 {
+                ONCE.call_once(|| eprintln!("[vk] a compressed texture drawn into, {} mip levels: 0x{:x} {}x{}", s.level_count(), s.addr, s.width, s.height));
+            }
             super::target::copy_blocks(&d, cb, &old, &new);
         } else {
             super::target::copy_all(&d, cb, &old, &new);
         }
-        (new.dirty, new.rendered) = (old.dirty, true);
+        (new.dirty, new.rendered, new.used) = (old.dirty, true, old.used);
         self.images.insert(s.addr, new);
         self.pass_extent = None;
         self.parked.push(old);
@@ -3177,6 +3703,7 @@ impl Backend {
         super::target::blit_all(&d, cb, &old, &new);
         (new.dirty, new.rendered, new.fingerprint, new.checked, new.stable, new.stale) =
             (old.dirty, old.rendered, old.fingerprint, old.checked, old.stable, old.stale);
+        new.used = old.used;
         (new.chunk_fps, new.chunk_next, new.dynamic, new.verify) = (old.chunk_fps.clone(), old.chunk_next, old.dynamic, old.verify);
         self.images.insert(key, new);
         self.pass_extent = None;
@@ -3240,8 +3767,22 @@ impl Backend {
     pub fn mem_report(&self) -> String {
         let retired: usize = self.retired.iter().map(|r| r.len()).sum();
         let transient: usize = self.transient.iter().map(|t| t.len()).sum();
+        let now = self.stats.submits;
+        let mut sizes = [[0u64; 2]; 3];
+        for i in self.images.values() {
+            let kind = if i.depth { 2 } else { (i.rendered || i.dirty) as usize };
+            sizes[kind][(now.saturating_sub(i.used) > 600) as usize] += i.bytes;
+        }
+        let mb = |k: usize| format!("{}+{}", sizes[k][0] >> 20, sizes[k][1] >> 20);
+        let (usage, budget) = self.dev.vram().unwrap_or_default();
         format!(
-            "images {} (shadows {}), retired {retired}, staging in flight {transient}, pooled {} MB, readbacks {}, mirrors {}, {}; {}",
+            "vram {} of {} MB; MB in use + long unused: textures {}, rendered {}, depth {}, parked {} MB; images {} (shadows {}), retired {retired}, staging in flight {transient}, pooled {} MB, readbacks {}, mirrors {}, {}; {}",
+            usage >> 20,
+            budget >> 20,
+            mb(0),
+            mb(1),
+            mb(2),
+            self.parked.iter().map(|i| i.bytes).sum::<u64>() >> 20,
             self.images.len(),
             self.images.values().filter(|i| i.shadow.is_some()).count(),
             self.staging_pooled >> 20,
@@ -3318,6 +3859,9 @@ impl Backend {
                 });
             }
         }
+        if self.colors.iter().all(|c| c.is_none()) && self.depth.is_none() {
+            return self.empty_extent;
+        }
         e
     }
 
@@ -3329,6 +3873,7 @@ impl Backend {
         }
         self.sync_updates();
         let targets: Vec<u64> = self.colors.iter().flatten().copied().chain(self.depth).collect();
+        self.empty_pass = targets.is_empty();
         self.sync_images(&targets);
         // Rendering into something sampled since the last barrier: wait
         // for those reads (SWRC_NO_WAR_SYNC=1: off, comparing).
@@ -3599,17 +4144,24 @@ impl Backend {
 
     /// Ends the render pass and makes everything rendered visible (for
     /// copies, readbacks and other transfers).
+    #[track_caller]
     pub fn end_rendering(&mut self) {
+        let empty = std::mem::take(&mut self.empty_pass) && self.rendering;
         self.end_pass();
-        if !self.unsynced.is_empty() {
+        self.flush_updates();
+        if !self.unsynced.is_empty() || empty {
             self.barrier();
         }
     }
 
     /// Ends the render pass without a barrier: its targets wait for one
     /// until something uses them (`sync_images`).
+    #[track_caller]
     fn end_pass(&mut self) {
         if self.rendering {
+            if super::updates::pass_log() {
+                self.pass_log.end(std::panic::Location::caller());
+            }
             let slot = self.slot;
             if let Some(q) = self.occlusion.as_mut().and_then(|o| o.end_pass(slot)) {
                 self.record_query(q);
@@ -3656,6 +4208,7 @@ impl Backend {
         self.sampled.extend(keys.iter().copied());
     }
 
+    #[track_caller]
     pub fn sync_images(&mut self, keys: &[u64]) {
         if keys.iter().any(|k| self.unsynced.contains(k)) {
             self.end_pass();
@@ -3837,6 +4390,16 @@ impl Backend {
         let s_area = (sr.w.max(0) as u32, sr.h.max(0) as u32);
         let d_area = (dr.w.max(0) as u32, dr.h.max(0) as u32);
         let mirrored = (mirror_x || mirror_y) && !s.depth;
+        // Textures kept as BC7 are copied in whole blocks or not at all (no
+        // title that asks for them copies them so far).
+        if s.bc7 || d.bc7 {
+            let whole = |v: i32| v % 4 == 0;
+            if s.format != d.format || s_area != d_area || mirrored || ![sr.x, sr.y, dr.x, dr.y, sr.w, sr.h].into_iter().all(whole) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| eprintln!("[vk] a copy between an ASTC texture kept as BC7 and another texture is left out"));
+                return;
+            }
+        }
         if (s_area == d_area && s.format == d.format || (s.depth && s_area == d_area)) && !mirrored {
             let w = s_area.0.min(d_area.0);
             let h = s_area.1.min(d_area.1);
@@ -4037,6 +4600,65 @@ mod tests {
         }
     }
 
+    /// Memory that can't be asked about at all marks nothing as written, also
+    /// after something was decommitted: refused addresses everywhere, and all
+    /// of it on Windows, where each texture check marked its pages in vain.
+    #[test]
+    fn a_scan_that_cannot_start_marks_nothing() {
+        if crate::ran_alone("vk::backend::tests::a_scan_that_cannot_start_marks_nothing") {
+            return;
+        }
+        let mut mem = GuestMemory::new().unwrap();
+        mem.map(0x1000_0000, 0x10_0000, state::HEAP, perm::RW).unwrap();
+        mem.map(0x1040_0000, 0x1000, state::HEAP, perm::RW).unwrap();
+        mem.unmap(0x1040_0000, 0x1000).unwrap();
+        let mut w = TexWatch::new();
+        let marked = |w: &TexWatch| w.cpu.iter().filter(|c| **c != 0).count();
+        w.take_decommits();
+        // (What was decommitted counts as written.)
+        let before = marked(&w);
+        assert!(before > 0 && w.count > 1);
+        let refused = u64::MAX - 0x10_0000;
+        let at: &[u64] = if cfg!(windows) { &[refused, 0x1000_0000] } else { &[refused] };
+        for a in at {
+            assert!(w.scan(&mem, *a, 0x8000).is_none());
+            assert!(!w.unwritten(&mem, *a, 0x8000, None, 1));
+        }
+        assert_eq!(marked(&w), before);
+    }
+
+    /// Read-back buffers made while the window goes through five sizes, two
+    /// frames in flight: none any more once a size has settled.
+    #[test]
+    fn a_resized_window_reuses_its_buffers_again() {
+        let mut kept: Vec<(u64, u32)> = Vec::new();
+        let (mut made, mut there) = (0, 0i32);
+        for size in [1u64, 2, 3, 4, 5] {
+            let mut flight = std::collections::VecDeque::new();
+            let mut late = 0;
+            for frame in 0..100 {
+                let b = match kept.iter().position(|(n, _)| *n == size) {
+                    Some(i) => kept.swap_remove(i).1,
+                    None => {
+                        made += 1;
+                        there += 1;
+                        late += (frame > 10) as u32;
+                        made
+                    }
+                };
+                flight.push_back(b);
+                if flight.len() > 2 {
+                    there -= keep_buffer(&mut kept, size, flight.pop_front().unwrap()).is_some() as i32;
+                }
+            }
+            assert_eq!(late, 0, "size {size}");
+            for b in flight {
+                there -= keep_buffer(&mut kept, size, b).is_some() as i32;
+            }
+            assert!(kept.len() <= 4 && there as usize == kept.len());
+        }
+    }
+
     #[test]
     fn reinitialised_textures_are_handed_over_once() {
         take_reinitialised();
@@ -4130,6 +4752,107 @@ mod tests {
     }
 
     #[test]
+    fn depth_texels_convert_both_ways() {
+        use vk::Format as V;
+        for (guest, host) in [(0x33, V::D32_SFLOAT), (0x35, V::D24_UNORM_S8_UINT), (0x35, V::D32_SFLOAT_S8_UINT)] {
+            for d in [0u32, 1, 2, 0x7F_FFFF, 0x80_0000, 0xAB_CDEF, 0xFF_FFFE, 0xFF_FFFF] {
+                let s = if guest == 0x35 { 0xA5 } else { 0 };
+                let t = (d | s << 24).to_le_bytes();
+                let (z, st) = host_depth(guest, host, &t);
+                let mut back = Vec::new();
+                guest_depth(guest, host, z, st, &mut back);
+                assert_eq!(back, t, "{guest:x} {host:?} {d:x}");
+            }
+        }
+        let t = [0, 0, 0x80, 0x3E, 7, 0, 0, 0];
+        let (z, s) = host_depth(0x36, V::D32_SFLOAT_S8_UINT, &t);
+        assert_eq!((f32::from_le_bytes(z), s), (0.25, 7));
+        let mut back = Vec::new();
+        guest_depth(0x36, V::D32_SFLOAT_S8_UINT, z, s, &mut back);
+        assert_eq!(back, t);
+        // As they are: 16-bit, float, and 24-bit where the GPU has it.
+        assert!(!depth_converts(0x32, V::D16_UNORM) && !depth_converts(0x34, V::D32_SFLOAT) && !depth_converts(0x33, V::X8_D24_UNORM_PACK32));
+    }
+
+    /// Depth and stencil copied to a buffer and back, on the GPU.
+    fn depth_copies() {
+        let mut b = match Backend::new() {
+            Ok(b) => b,
+            Err(e) => return eprintln!("SKIPPED: {e}"),
+        };
+        let mut mem = GuestMemory::new().unwrap();
+        mem.map(0x1000_0000, 0x20_0000, state::HEAP, perm::RW).unwrap();
+        for (i, format) in [0x32u32, 0x33, 0x34, 0x35, 0x36].into_iter().enumerate() {
+            let bpp = super::super::target::vk_format(format).unwrap().1 as usize;
+            let s = Surface { addr: 0x1000_0000 + i as u64 * 0x2_0000, width: 32, height: 16, format, tile_h: 1, stride: 0, ..Default::default() };
+            let k = b.image(&mem, s).unwrap();
+            b.set_targets(vec![], Some(k));
+            b.clear(Clear::DepthStencil { depth: Some(0.25), stencil: Some(0x12) }, Rect::full());
+            b.clear(Clear::DepthStencil { depth: Some(1.0), stencil: Some(0xFE) }, Rect { x: 8, y: 4, w: 8, h: 4 });
+            let texel = |d: f64, st: u32| match format {
+                0x32 => ((d * 65535.0).round() as u16).to_le_bytes().to_vec(),
+                0x33 => ((d * 16777215.0).round() as u32).to_le_bytes().to_vec(),
+                0x34 => (d as f32).to_le_bytes().to_vec(),
+                0x35 => ((d * 16777215.0).round() as u32 | st << 24).to_le_bytes().to_vec(),
+                _ => [(d as f32).to_le_bytes(), st.to_le_bytes()].concat(),
+            };
+            // (The top byte of 24-bit depth alone says nothing.)
+            let same = |a: &[u8], b: &[u8]| if format == 0x33 { a[..3] == b[..3] } else { a == b };
+            let copy = |b: &mut Backend, mem: &mut GuestMemory, r: Region, at: u64, stride: u64, to_image: bool| {
+                if !b.copy_guest(mem, k, r, 0, at, stride, 0, to_image).unwrap() {
+                    assert!(!to_image && b.read_region(k, r, 0, at, stride).unwrap(), "format {format:x}");
+                }
+                b.flush_reads(mem).unwrap();
+                b.wait_idle();
+            };
+            // A region across the edge, rows further apart than they are long.
+            let (at, stride) = (0x1010_0000u64, 256u64);
+            let r = Region { x: 6, y: 3, w: 12, h: 6, d: 1, ..Default::default() };
+            copy(&mut b, &mut mem, r, at, stride, false);
+            let px = |mem: &GuestMemory, at: u64, x: u64, y: u64| mem.read_vec(at + y * stride + x * bpp as u64, bpp).unwrap();
+            assert!(same(&px(&mem, at, 0, 0), &texel(0.25, 0x12)), "format {format:x}: {:x?}", px(&mem, at, 0, 0));
+            assert!(same(&px(&mem, at, 2, 1), &texel(1.0, 0xFE)), "format {format:x}: {:x?}", px(&mem, at, 2, 1));
+            assert!(same(&px(&mem, at, 11, 5), &texel(0.25, 0x12)), "format {format:x}");
+            // Other texels into the image, and out again.
+            for y in 0..4 {
+                for x in 0..5 {
+                    mem.write(at + y * stride + x * bpp as u64, &texel(0.5 + x as f64 / 16.0, (16 * y + x) as u32)).unwrap();
+                }
+            }
+            if !depth_converts(format, b.images[&k].format) {
+                // (Stored as the guest's: in place, and there is no pool here.)
+                continue;
+            }
+            copy(&mut b, &mut mem, Region { x: 7, y: 5, w: 5, h: 4, d: 1, ..Default::default() }, at, stride, true);
+            let out = at + 0x8000;
+            copy(&mut b, &mut mem, Region { x: 7, y: 5, w: 6, h: 4, d: 1, ..Default::default() }, out, stride, false);
+            for y in 0..4 {
+                for x in 0..5 {
+                    let want = texel(0.5 + x as f64 / 16.0, (16 * y + x) as u32);
+                    assert!(same(&px(&mem, out, x, y), &want), "format {format:x} at {x},{y}: {:x?} {want:x?}", px(&mem, out, x, y));
+                }
+            }
+            assert!(same(&px(&mem, out, 5, 0), &texel(1.0, 0xFE)), "format {format:x}: the texel beside is as it was");
+        }
+    }
+
+    #[test]
+    fn depth_copies_to_buffers_and_back() {
+        if !crate::ran_alone("vk::backend::tests::depth_copies_to_buffers_and_back") {
+            depth_copies();
+        }
+    }
+
+    /// The same on a GPU without 24-bit depth (AMD).
+    #[test]
+    fn depth_copies_without_24_bit_depth() {
+        if !crate::ran_alone("vk::backend::tests::depth_copies_without_24_bit_depth") {
+            unsafe { std::env::set_var("SWRC_DEPTH32", "1") };
+            depth_copies();
+        }
+    }
+
+    #[test]
     fn masked_clears_preserve_unmasked_channels() {
         if crate::ran_alone("vk::backend::tests::masked_clears_preserve_unmasked_channels") {
             return;
@@ -4158,6 +4881,23 @@ mod tests {
         b.download(&mut mem, key).unwrap();
         assert_eq!(mem.read_vec(surface.addr, 4).unwrap(), [255, 0, 255, 255]);
     }
+}
+
+/// Puts a read-back buffer of `size` bytes with those kept for reuse, four at
+/// most: with four there, in place of the longest kept one of another size.
+/// Returns the one that goes. (Buffers of sizes the window had before stayed
+/// for good, and with four of them each frame made and freed its own.)
+fn keep_buffer<T>(kept: &mut Vec<(u64, T)>, size: u64, buffer: T) -> Option<T> {
+    let gone = if kept.len() < 4 {
+        None
+    } else {
+        match kept.iter().position(|(n, _)| *n != size) {
+            Some(i) => Some(kept.remove(i).1),
+            None => return Some(buffer),
+        }
+    };
+    kept.push((size, buffer));
+    gone
 }
 
 /// Frame read-back buffers, reused (see `Backend::take_rows`).

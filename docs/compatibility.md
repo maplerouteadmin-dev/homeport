@@ -60,15 +60,20 @@ Played a game further than this page says? Tell us in #test-reports on
 | Kingdom Hearts HD 1.5+2.5 ReMIX (Nintendo Switch 2 edition) | 1.0.0 (no update) | 🟡 60 fps in fields | 🟡 Kingdom Hearts Final Mix tested, 44–53 fps |
 | Bayonetta | 1.1 (update needed) | 🟡 55–60 fps, through the Prologue | 🟡 33–45 fps in the Prologue |
 | Bayonetta 2 | 1.2 (update needed) | 🟡 60 fps | 🟡 32–39 fps in the Prologue (before the 0.4.1 switch-table fix) |
+| Bayonetta 3 | 1.2.0 (update needed) | 🟡 55–60 fps in the Prologue, 50–60 in Chapter 1 | 🟡 42–52 fps in the Prologue, 56–60 in Chapter 1 |
 | Pokémon Legends: Z-A | 2.0.2 (update needed) | 🟡 30 fps | 30 fps in Lumiose City |
 | Sports Story | 1.0.5 (update needed) | 🟡 Mostly 55–60 | 🟡 Mostly 30–35 in the town and on the beach |
 | Final Fantasy XV Pocket Edition HD | 1.1.0 (update needed) | 🟡 60 fps | 🟡 About 32 in Hammerhead |
 | Pokémon Shining Pearl | 1.3.0 (update needed; 1.1.1 also works) | 🟡 30 fps | 🟡 Mostly 26–30 in Twinleaf Town |
+| Pokémon Mystery Dungeon: Rescue Team DX | 1.0.2 (update needed) | 🟡 30 fps | 30 fps |
 | Groove Coaster Future Performers | 1.0.15 (update needed) | 🟡 60 fps | Starts, about 38 fps at the title; play not confirmed yet |
 | Mario & Luigi: Brothership | 1.0.0 (no update) | 🟡 30 fps | Not tested yet |
 | Super Mario Bros. Wonder | 1.2.1 (update needed) | 🟡 60 fps (short dips to about 50) | Not tested yet |
 | Super Mario RPG | 1.0.1 (update needed) | 🟡 55–60 fps | Not tested yet |
 | Mario Strikers: Battle League | 1.3.2 (update needed) | 🟡 60 fps in matches | Lessons 60, matches mostly 55–60 (before the 0.4.1 switch-table fix) |
+| Tomodachi Life: Living the Dream | 1.0.4 (update needed) | 🟡 About 30 fps | Not tested yet |
+| Pokémon FireRed and LeafGreen (Nintendo Switch) | 1.0.0 (no update), every language | 🟡 60 fps | 🟡 60 fps |
+| Pokémon: Let's Go, Pikachu! / Let's Go, Eevee! | 1.0.2 (update needed) | 🟡 30 fps | 🟡 30 fps |
 
 Below, each game in more detail.
 
@@ -176,7 +181,8 @@ Below, each game in more detail.
 - **PC:** 🟡 In progress. 30 fps. Tested: the opening, the first stage with
   copy abilities and Car Mouth, the world map, two players, a two-hour run.
   With 1.1.0: a new game, saves from 1.0.0, Waddle Dee Town, the world map
-  and Downtown Grassland.
+  and Downtown Grassland. An experimental 60 fps setting (Advanced, off by
+  default) was tested with 1.0.0 in the first stages.
 - **Steam Deck:** 30 fps with 1.0.0. 1.1.0 is not tested on the Deck yet.
 - **DLC:** the Nintendo Switch 2 Edition and Star-Crossed World are a
   separate purchase and not part of 1.1.0. Homeport doesn't prepare
@@ -283,7 +289,9 @@ Below, each game in more detail.
 - **Version:** the 1.0.1 update (needed).
 - **PC:** 🟡 In progress. 30 fps. Tested: the opening and the village with
   its fires.
-- **Steam Deck:** not tested yet.
+- **Steam Deck:** plays: continuing a save and walking in Twinleaf Town,
+  mostly 30 fps with short dips when a map loads (a short check, graphics
+  memory at most 1.7 GB).
 - **Not tested yet:** the rest of the game.
 
 ## Fire Emblem: Three Houses
@@ -448,6 +456,37 @@ Below, each game in more detail.
 - **Not tested yet:** the end of the Prologue, Chapter I onward, Tag
   Climax.
 
+## Bayonetta 3
+
+- **Title ID:** `01004A4010FEA000`
+- **Version:** the 1.2.0 update (needed).
+- **PC:** 🟡 In progress. 55–60 fps in the Prologue's fights when the PC
+  isn't busy, 50–60 in Chapter 1's first area; cutscenes at 30, as on the
+  Switch. Tested: the title and menus, a new game, the whole Prologue with
+  both bosses to the results screen, Chapter Select, the items and archives
+  screens, the first fight of Chapter 1 and exploring on to the Passage of
+  Mysteries and through the seal behind its waterfall (60 fps while
+  exploring), the Game Over screen and retrying,
+  continuing after a restart, a session of over 11,000 frames in Chapter 1
+  (the picture stayed right; earlier builds turned black). Music, effects
+  and voices play.
+- **Steam Deck:** 42–52 fps in the Prologue's first fight, 56–60 in
+  Chapter 1's first fight and while exploring on to the Passage of
+  Mysteries, with sound; saving and continuing work. Preparing it on the
+  Deck takes about an hour.
+  It uses up to 5.8 GB of graphics memory there, close to the limit, so
+  long Deck sessions are untested.
+- **Good to know:** at a tutorial's end press Minus once: pressed again it
+  opens the items screen. The first time a scene is seen it may pause
+  briefly while its shaders are made (they can't be prepared ahead). As
+  Bayonetta 2, it slows down a lot while something else keeps every core of
+  the PC busy.
+- **Not tested yet:** Chapter 1 from its second Verse on, the rest of the
+  game, playing as Viola, the side chapters. Continuing a Chapter 1 save
+  starts at the Gates of Hell and then its first Verse; in about ten
+  minutes of Chapter 1 the game didn't save again, so a later save point
+  is untested.
+
 ## Pokémon Legends: Z-A
 
 - **Title ID:** `0100F43008C44000`
@@ -504,10 +543,41 @@ Below, each game in more detail.
   Deck (on by itself for this game).
   A first start from an SD card takes about 16–22 seconds when the game
   was prepared with 0.4.1 (its shader translations are read as one file).
-- **Known issue:** colours look paler than on the console (being worked
-  on).
-- **Not tested yet:** the rest of the game. Brilliant Diamond shares its
-  code but isn't in the supported list yet.
+- **Colours:** the same as on the console, checked against Switch footage
+  of the same places. The towns and routes look pale in the morning and
+  richer from noon on, on the console too: the game grades its picture by
+  the hour.
+- **Not tested yet:** the rest of the game.
+
+## Pokémon Brilliant Diamond
+
+- **Title ID:** `0100000011D90000`
+- **Version:** the 1.3.0 update (needed).
+- **PC:** 🟡 In progress. 30 fps, with short dips when a map loads.
+  Tested: the language pick, the intro, a new game with the default name,
+  the bedroom, saving from the menu, the house and Twinleaf Town, meeting
+  Barry, and continuing after a restart (test runs were muted).
+- **Colours:** the same as Shining Pearl's at the same hour (it is the
+  same game; its program is its own build, recompiled on its own, with
+  Shining Pearl's settings and fixes).
+- **Steam Deck:** not tested yet.
+- **Not tested yet:** the rest of the game.
+
+## Pokémon Mystery Dungeon: Rescue Team DX
+
+- **Title ID:** `01003D200BAA2000`
+- **Version:** the 1.0.2 update (needed).
+- **PC:** 🟡 In progress. 30 fps (a short dip when a scene loads).
+  Tested: the language pick, the opening, the title, the personality quiz,
+  choosing a partner, both name keyboards, the forest scene and the first
+  floor of Tiny Woods. The dungeon floors were drawn with black holes
+  before guest memory was copied for this game.
+- **Steam Deck:** 30 fps from the opening to the first floor of Tiny
+  Woods (handheld). It crashed at boot before a file the compiler got
+  wrong was built without optimisation.
+- **Saving and continuing:** the game saves itself in a dungeon, and
+  Continue picks the adventure up again.
+- **Not tested yet:** the rescue base, the rest of the game.
 
 ## Groove Coaster Future Performers
 
@@ -561,7 +631,86 @@ Below, each game in more detail.
 
 ---
 
+## Tomodachi Life: Living the Dream
+
+- **Title ID:** `010051F0207B2000`
+- **Version:** the 1.0.4 update (needed).
+- **PC:** 🟡 In progress. About 30 fps, as on the Switch, with music,
+  voices and sound effects (checked from recordings, not by ear). Tested:
+  a new game, naming the island with Homeport's keyboard, making the first
+  Mii with help, placing its house, buying and giving food, a gift, its
+  first level up, the head rub, the Wishing Fountain with the first Mii
+  News and the island's second level, the title, the residents list with
+  their portraits, hair and glasses in the face editor, a second Mii made
+  with help, saving from the menu, autosaves, and continuing after a
+  restart. Prepare translates the shaders ahead: a new game's opening
+  played after it without waiting for one.
+- **Steam Deck:** starts in seconds after Prepare and plays a new game
+  into the island tutorial at 30 fps; not played further yet.
+- **Not tested yet:** everything between Miis (relationships), the later
+  shops and clothes, drawing your own items, touch, local play, a long
+  session.
+
+---
+
+## Pokémon FireRed and LeafGreen (Nintendo Switch)
+
+- **Title IDs:** a title for each version and language. FireRed: English
+  `0100554023408000`, French `01004B3023412000`, German `01007F8023416000`,
+  Italian `010092302342A000`, Japanese `01006FA0233F8000`, Spanish
+  `0100EB702342C000`. LeafGreen: English `010034D02340E000`, French
+  `010087C02342E000`, German `0100FD6023430000`, Italian
+  `01005C7023432000`, Japanese `0100F1E0233FA000`, Spanish
+  `01002B5023434000`.
+- **Version:** 1.0.0, the game without an update.
+- **PC:** 🟡 In progress. English FireRed: 60 fps with music and sound.
+  Tested: the Game Freak logo, the title, a new game through Professor
+  Oak's introduction and naming, the bedroom and house in Pallet Town,
+  Route 1's grass and Oak's lab, choosing a starter and the first battle
+  with the rival, saving in the game (START, SAVE) and continuing from the
+  save after a restart. English LeafGreen: a new game to the bedroom in
+  Pallet Town and saving, 60 fps with sound.
+- **Steam Deck:** 🟡 In progress. English FireRed in handheld mode: 60 fps
+  for 5 minutes from a save in Oak's lab, under 400 MB of graphics memory.
+  The rest is untested on the Deck.
+- **Good to know:** each title is Nintendo's Game Boy Advance player with
+  one game, and each needs its own preparing (12–20 minutes on our
+  PC).
+- **Other languages:** French, German, Italian, Japanese and Spanish
+  FireRed and LeafGreen each tested from the title through a new game to
+  the bedroom in Pallet Town and saving.
+- **Not tested yet:** the rest of the game.
+
+---
+
+## Pokémon: Let's Go, Pikachu! and Let's Go, Eevee!
+
+- **Title IDs:** `010003F003A34000` (Pikachu), `0100187003A36000` (Eevee)
+- **Version:** the 1.0.2 update (needed) for each. They are the same game
+  with their own builds: each is prepared from its own files.
+- **PC:** 🟡 In progress. Let's Go, Pikachu!: 30 fps, with short dips
+  when a scene loads; music plays. Tested: picking a controller, the
+  intro, a new game, the house, Pallet Town, Professor Oak on Route 1,
+  catching the partner Pikachu, Oak's lab and the Pokédex, Route 1 with
+  wild Pokémon caught in the grass, saving and continuing. Let's Go,
+  Eevee!: the intro, a new game, the rival's visit and saving; 30 fps
+  over a 6-minute run.
+- **Controls:** they take only the console's own controls (or a single
+  Joy-Con); Homeport keeps those connected when docked, so a normal
+  controller works. Throwing a Poké Ball is the A button; aiming by
+  moving the controller isn't supported (the aim stays in the middle),
+  which was enough for the partner's catch. Button hints show your
+  controller's buttons.
+- **Steam Deck:** Let's Go, Pikachu!: 30 fps on Route 1, with short
+  dips when a scene loads; walking in the grass and catching work.
+  Let's Go, Eevee!: 30 fps at home (a short check).
+- **Not tested yet:** battles with trainers, the rest of the game, the
+  Poké Ball Plus.
+
+---
+
 ## Games that aren't on this list
 
-Homeport won't prepare them. Each game needs its own work first. Vote for
-the next one in #vote-next-game on [Discord](https://discord.gg/J3yEhxJBUa).
+Homeport won't prepare them. Each game needs its own work first. Ask for
+yours in #game-requests on [Discord](https://discord.gg/J3yEhxJBUa), or give
+it a thumbs-up there if someone already has.

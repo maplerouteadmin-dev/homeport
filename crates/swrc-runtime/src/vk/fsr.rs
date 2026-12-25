@@ -281,6 +281,7 @@ impl Fsr {
             let mt = dev
                 .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
                 .ok_or("FSR: no device memory")?;
+            super::room::check(req.size)?;
             let memory = d
                 .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None)
                 .map_err(|e| format!("FSR memory: {e}"))?;

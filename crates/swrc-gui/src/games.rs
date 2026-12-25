@@ -25,26 +25,34 @@ pub fn prepare_check(title: Option<u64>, base: Option<u32>, updates: &[(Option<u
     if !is_supported(title) {
         return Err(support::Refusal::NotSupported { title_id: title }.to_string());
     }
-    // The newest update is the one used (as `swrc extract` does).
-    let (version, hint) = if updates.is_empty() {
-        match base {
-            Some(v) => (v, None),
-            None => return Ok(()),
-        }
-    } else if updates.iter().any(|(v, _)| v.is_none()) {
-        return Ok(());
-    } else {
-        updates.iter().filter_map(|(v, h)| Some(((*v)?, h.clone()))).max_by_key(|(v, _)| *v).unwrap()
-    };
+    let Some((version, hint)) = prepare_version(base, updates) else { return Ok(()) };
     support::check(title, version, None, hint.as_deref()).map_err(|r| r.to_string())
 }
 
-/// Games sold as two versions: they share one block in the list (title ids,
-/// the block's name).
-pub const PAIRS: &[([&str; 2], &str)] = &[
-    (["0100abf008968000", "01008db008c2c000"], "Pokémon Sword / Shield"),
-    (["0100a3d008c5c000", "01008f6008c5e000"], "Pokémon Scarlet / Violet"),
+/// The version Prepare uses: the newest chosen update's (as `swrc extract`
+/// does), else the base dump's; with the version in the update's file name.
+/// None: one of them couldn't be read.
+pub fn prepare_version(base: Option<u32>, updates: &[(Option<u32>, Option<String>)]) -> Option<(u32, Option<String>)> {
+    if updates.is_empty() {
+        base.map(|v| (v, None))
+    } else if updates.iter().any(|(v, _)| v.is_none()) {
+        None
+    } else {
+        updates.iter().filter_map(|(v, h)| Some(((*v)?, h.clone()))).max_by_key(|(v, _)| *v)
+    }
+}
+
+/// Games sold as several versions: they share one block in the list (title
+/// ids, the block's name). FireRed and LeafGreen are a title for each
+/// language too: twelve in one block.
+pub const PAIRS: &[Pair] = &[
+    (&["0100abf008968000", "01008db008c2c000"], "Pokémon Sword / Shield"),
+    (&["0100a3d008c5c000", "01008f6008c5e000"], "Pokémon Scarlet / Violet"),
+    (swrc_profiles::support::FIRERED_LEAFGREEN, "Pokémon FireRed / LeafGreen"),
 ];
+
+/// The title ids of a game's versions, and the name of their block.
+pub type Pair = (&'static [&'static str], &'static str);
 
 /// Whether `title_id` shares its place in the list with a game before it in
 /// SUPPORTED (the second of a pair), so the list names the pair once.
@@ -54,7 +62,7 @@ pub fn pair_listed_before(title_id: &str) -> bool {
 }
 
 /// The pair `title_id` belongs to.
-pub fn pair_of(title_id: &str) -> Option<&'static ([&'static str; 2], &'static str)> {
+pub fn pair_of(title_id: &str) -> Option<&'static Pair> {
     PAIRS.iter().find(|(ids, _)| ids.contains(&title_id))
 }
 
@@ -142,7 +150,8 @@ pub fn save_kind(title_id: &str, user: &str) -> String {
 }
 
 /// Deletes a game's build (recomp/, the unpacked RomFS and ExeFS, the
-/// image): its saves, pictures, settings and caches stay. Says how much.
+/// image, its DLC and code modules, and a collection's other programs):
+/// its saves, pictures, settings and caches stay. Says how much.
 pub fn delete_build(folder: &Path) -> Result<String, String> {
     crate::net::not_copying(folder)?;
     crate::net::not_running(folder)?;
@@ -161,7 +170,7 @@ pub fn delete_build(folder: &Path) -> Result<String, String> {
             .sum()
     }
     let mut freed = 0;
-    for part in ["recomp", "romfs", "exefs"] {
+    for part in ["recomp", "romfs", "exefs", "nro", "dlc", "programs"] {
         let p = folder.join(part);
         if p.is_dir() {
             freed += size(&p);
@@ -217,6 +226,11 @@ pub struct Slot {
     pub synced: u64,
     /// When the game last saved into it (recorded by the game window).
     pub saved_at: u64,
+    /// The `last_played` of the copy this one was played on from, when that
+    /// one matched the other computers' (0: not known). It goes along with
+    /// the save: a computer whose copy is newer than this has something the
+    /// save doesn't hold.
+    pub base: u64,
     /// The profiles that have played it (their ids, 32 hex digits; see
     /// swrc_profiles). None recorded: a save from before profiles.
     pub players: Vec<String>,
@@ -478,6 +492,9 @@ pub struct Slots {
     /// Shared ids of saves removed (here or on a linked computer): they're
     /// removed everywhere and never brought back by sync.
     pub removed: Vec<String>,
+    /// The list is there but couldn't be read just now: this stands in for
+    /// it, and is never stored over it.
+    unread: bool,
 }
 
 /// The lock on a game's saves.json, held while it's read, changed and
@@ -493,13 +510,73 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+impl Slot {
+    /// How far this save got: its last recorded session, or a later save of
+    /// the game in one that wasn't recorded (the battery, a power cut).
+    pub fn progress(&self) -> u64 {
+        self.last_played.max(self.saved_at)
+    }
+
+    /// Records progress made on this computer. Always later than before,
+    /// whatever the clock says (the other computer's may be ahead).
+    fn advance(&mut self, to: u64) {
+        if self.synced > 0 && self.synced >= self.last_played {
+            self.base = self.last_played;
+        } else if self.synced == 0 && self.base == 0 {
+            // Never matched with another computer's; one may have it all the
+            // same (the game's folder was copied there).
+            self.base = self.last_played;
+        }
+        self.last_played = to.max(self.last_played + 1).max(self.saved_at);
+        self.device = crate::sync::device_name();
+    }
+}
+
+/// What a game's saves looked like (each file's size and time), to see
+/// whether a session wrote any.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Before(Vec<(PathBuf, u64, Option<std::time::SystemTime>)>);
+
+impl Before {
+    fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64, Option<std::time::SystemTime>)>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => Before::walk(&e.path(), out),
+                Ok(m) => out.push((e.path(), m.len(), m.modified().ok())),
+                Err(_) => {}
+            }
+        }
+    }
+
+    pub fn look(folder: &Path) -> Before {
+        let mut all = Vec::new();
+        for s in Slots::load(folder).slots {
+            Before::walk(&folder.join(s.dir), &mut all);
+        }
+        // (A save made in the game's window isn't listed yet; the folder of
+        // one shared with another isn't walked twice.)
+        all.sort();
+        all.dedup();
+        Before(all)
+    }
+
+    fn of(&self, dir: &Path) -> Vec<&(PathBuf, u64, Option<std::time::SystemTime>)> {
+        self.0.iter().filter(|f| f.0.starts_with(dir)).collect()
+    }
+}
+
 impl Slots {
     const NAME: &'static str = "saves.json";
 
     /// The slots of the game in `folder` (a "Main save" using save/ when
     /// there are none yet).
     pub fn load(folder: &Path) -> Slots {
-        let text = std::fs::read_to_string(folder.join(Self::NAME)).ok();
+        // There, but not to be read just now: the list below stands in for it
+        // and is never stored over it.
+        let (text, unread) = match swrc_profiles::read_text(&folder.join(Self::NAME)) {
+            Ok(t) => (t, false),
+            Err(_) => (None, true),
+        };
         let parsed = text.as_deref().and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
         // A damaged list (from a version that wrote it in place) is kept
         // aside before a new one replaces it: it names the other saves'
@@ -537,6 +614,7 @@ impl Slots {
                     device: text("device"),
                     synced: num("synced"),
                     saved_at: num("saved_at"),
+                    base: num("base"),
                     players: swrc_profiles::parse_players(s.get("players").unwrap_or(&serde_json::Value::Null)),
                 };
                 // Only plain relative folders inside the game's folder (on
@@ -568,23 +646,33 @@ impl Slots {
                 device: String::new(),
                 synced: 0,
                 saved_at: 0,
+                base: 0,
                 players: Vec::new(),
             });
         }
         if !slots.iter().any(|s| s.id == current) {
             current = slots[0].id.clone();
         }
-        let out = Slots { slots, current, removed };
+        let out = Slots { slots, current, removed, unread };
         // New ids (a first load, or records from before ids) are written
         // now, so the same save keeps the same id everywhere.
-        let stored = std::fs::read_to_string(folder.join(Self::NAME)).ok();
-        if folder.is_dir() && stored.as_deref().is_none_or(|t| out.slots.iter().any(|s| !t.contains(&s.uid))) {
+        let stored = text;
+        if !unread && folder.is_dir() && stored.as_deref().is_none_or(|t| out.slots.iter().any(|s| !t.contains(&s.uid))) {
             out.store(folder);
         }
         out
     }
 
+    /// Whether this is the game's list (else it couldn't be read just now,
+    /// and nothing may be decided by it).
+    pub fn known(&self) -> Result<(), String> {
+        if self.unread { Err("This game's list of saves can't be read just now (another program may have it open). Try again in a moment.".into()) } else { Ok(()) }
+    }
+
     pub fn store(&self, folder: &Path) {
+        if self.unread {
+            return;
+        }
         let _lock = lock_saves(folder);
         let list: Vec<serde_json::Value> = self
             .slots
@@ -593,6 +681,9 @@ impl Slots {
                 let mut v = serde_json::json!({ "id": s.id, "name": s.name, "dir": s.dir, "created": s.created, "last_played": s.last_played, "play_secs": s.play_secs, "uid": s.uid, "device": s.device, "synced": s.synced, "saved_at": s.saved_at });
                 // Left out when none are recorded (the first run with
                 // profiles fills it in from the save's users.json).
+                if s.base > 0 {
+                    v["base"] = s.base.into();
+                }
                 if !s.players.is_empty() {
                     v["players"] = s.players.clone().into();
                 }
@@ -628,13 +719,21 @@ impl Slots {
         self.slots.iter().find(|s| s.id == id)
     }
 
-    fn next_id(&self) -> String {
-        (1..).map(|n: u32| n.to_string()).find(|id| !self.slots.iter().any(|s| s.id == *id)).unwrap()
+    /// The first number no save has; nor the folder of one that isn't listed
+    /// any more (the list was damaged): a new save would open it.
+    fn next_id(&self, folder: &Path) -> String {
+        (1..)
+            .map(|n: u32| n.to_string())
+            .find(|id| {
+                let dir = Path::new("saves").join(id);
+                !self.slots.iter().any(|s| s.id == *id || Path::new(&s.dir) == dir) && std::fs::symlink_metadata(folder.join(dir)).is_err()
+            })
+            .unwrap()
     }
 
     /// A new, empty slot (the game starts from the beginning); its id.
     pub fn add(&mut self, folder: &Path, name: &str) -> String {
-        let id = self.next_id();
+        let id = self.next_id(folder);
         let dir = format!("saves/{id}");
         let _ = std::fs::create_dir_all(folder.join(&dir));
         let now = now_secs();
@@ -649,6 +748,7 @@ impl Slots {
             device: String::new(),
             synced: 0,
             saved_at: 0,
+            base: 0,
             players: Vec::new(),
         });
         id
@@ -657,9 +757,14 @@ impl Slots {
     /// A copy of slot `id` (its saves, thumbnail and play time); its id.
     pub fn copy(&mut self, folder: &Path, id: &str) -> Result<String, String> {
         let src = self.get(id).cloned().ok_or("no such save")?;
-        let new = self.next_id();
+        let new = self.next_id(folder);
         let dir = format!("saves/{new}");
-        copy_dir(&folder.join(&src.dir), &folder.join(&dir)).map_err(|e| format!("could not copy the save: {e}"))?;
+        let (from, to) = (folder.join(&src.dir), folder.join(&dir));
+        let copied = if from.exists() { crate::sync::copy_dir(&from, &to) } else { std::fs::create_dir_all(&to) };
+        if let Err(e) = copied {
+            let _ = std::fs::remove_dir_all(&to);
+            return Err(format!("could not copy the save: {e}"));
+        }
         let _ = std::fs::copy(thumb_path(folder, id), thumb_path(folder, &new));
         self.slots.push(Slot {
             id: new.clone(),
@@ -668,6 +773,7 @@ impl Slots {
             created: now_secs(),
             uid: new_uid(),
             synced: 0,
+            base: 0,
             ..src
         });
         Ok(new)
@@ -684,8 +790,7 @@ impl Slots {
         }
         let src = folder.join(&slot.dir);
         if src.exists() {
-            let safe: String = slot.name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
-            let to = folder.join("save_backups").join(format!("removed_{safe}_{}", now_secs()));
+            let to = backup_path(folder, "removed", &slot.name);
             std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
             std::fs::rename(&src, &to).map_err(|e| format!("could not set the save aside: {e}"))?;
         }
@@ -700,10 +805,62 @@ impl Slots {
         Ok(())
     }
 
+    /// Slot `id` holds something new that no session made (an import).
+    pub fn changed(&mut self, id: &str) {
+        if let Some(s) = self.slots.iter_mut().find(|s| s.id == id) {
+            s.advance(now_secs());
+        }
+    }
+
+    /// Brings a backup back as a save of its own: nothing here is replaced,
+    /// so the wrong one does no harm. Its name.
+    pub fn restore(folder: &Path, b: &Backup) -> Result<String, String> {
+        crate::net::not_copying(folder)?;
+        let _lock = lock_saves(folder);
+        let mut all = Slots::load(folder);
+        all.known()?;
+        let name = all.unique_name(&format!("{} (restored)", b.save), "", "");
+        let id = all.next_id(folder);
+        let dir = format!("saves/{id}");
+        let to = folder.join(&dir);
+        let into = b.inside.as_ref().map_or_else(|| to.clone(), |i| to.join(i));
+        let copied = std::fs::create_dir_all(into.parent().unwrap_or(&to)).and_then(|_| crate::sync::copy_dir(&b.dir, &into));
+        if let Err(e) = copied {
+            let _ = std::fs::remove_dir_all(&to);
+            return Err(format!("Could not restore the backup: {e}. Your saves are as they were."));
+        }
+        let uid = new_uid();
+        // Who played it: those of the save it was made of, if that's here.
+        let players = all.slots.iter().find(|s| s.name == b.save).map(|s| s.players.clone()).unwrap_or_default();
+        all.slots.push(Slot {
+            id,
+            name: name.clone(),
+            dir,
+            created: now_secs(),
+            last_played: b.at,
+            play_secs: 0,
+            uid: uid.clone(),
+            device: String::new(),
+            synced: 0,
+            saved_at: 0,
+            base: 0,
+            players,
+        });
+        all.store(folder);
+        // (A full disk: the list stayed as it was.)
+        if !Slots::load(folder).slots.iter().any(|s| s.uid == uid) {
+            let _ = std::fs::remove_dir_all(&to);
+            return Err("Could not restore the backup: the list of saves can't be written. Your saves are as they were.".into());
+        }
+        Ok(name)
+    }
+
     /// Records a session that nobody saw end (net::settle): the game was
     /// started at `from`, and last wrote its save when the newest file in
-    /// it was written. Nothing saved since: nothing to record.
-    pub fn interrupted(folder: &Path, from: u64) {
+    /// it was written. Nothing saved since: nothing to record. `prints`: the
+    /// saves as they were then (`fingerprints`), which tells it whatever the
+    /// clock says; none in a marker of Homeport 0.4.1.
+    pub fn interrupted(folder: &Path, from: u64, prints: &[(String, String)]) {
         fn newest(dir: &Path) -> u64 {
             std::fs::read_dir(dir)
                 .into_iter()
@@ -723,27 +880,74 @@ impl Slots {
         }
         let _lock = lock_saves(folder);
         let mut all = Slots::load(folder);
-        let id = all.current.clone();
-        let Some(s) = all.slots.iter_mut().find(|s| s.id == id) else { return };
-        let last = newest(&folder.join(&s.dir)).max(s.saved_at).min(now_secs());
-        if last < from || last <= s.last_played {
-            return;
+        let now = if prints.is_empty() { Vec::new() } else { Slots::fingerprints(folder) };
+        let current = all.current.clone();
+        let mut any = false;
+        for s in &mut all.slots {
+            let last = newest(&folder.join(&s.dir)).max(s.saved_at).min(now_secs());
+            let wrote = if prints.is_empty() {
+                s.id == current && last >= from && last > s.last_played
+            } else {
+                let print = |l: &[(String, String)]| l.iter().find(|p| p.0 == s.dir).map(|p| p.1.clone());
+                has_files(&folder.join(&s.dir)) && print(prints) != print(&now)
+            };
+            if wrote {
+                s.advance(last);
+                s.play_secs += last.saturating_sub(from).min(24 * 3600);
+                any = true;
+            }
         }
-        s.last_played = last;
-        s.play_secs += (last - from).min(24 * 3600);
-        s.device = crate::sync::device_name();
-        all.store(folder);
+        if any {
+            all.store(folder);
+        }
+    }
+
+    /// Each save folder with a short sum of what its files look like (names,
+    /// sizes, times). By folder, without the list: reading that can write it.
+    pub fn fingerprints(folder: &Path) -> Vec<(String, String)> {
+        use sha2::{Digest, Sha256};
+        let more = std::fs::read_dir(folder.join("saves")).into_iter().flatten().flatten();
+        let more = more.map(|e| format!("saves/{}", e.file_name().to_string_lossy()));
+        std::iter::once("save".to_owned())
+            .chain(more)
+            .map(|name| {
+                let dir = folder.join(&name);
+                let mut files = Vec::new();
+                Before::walk(&dir, &mut files);
+                files.sort();
+                let mut h = Sha256::new();
+                for (p, size, time) in files {
+                    let time = time.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+                    h.update(format!("{}\n{size} {time}\n", p.strip_prefix(&dir).unwrap_or(&p).display()));
+                }
+                (name, h.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect())
+            })
+            .collect()
     }
 
     /// Records a finished session: when, how long, and the last picture
-    /// (the exit screenshot, made small).
-    pub fn finish_session(folder: &Path, id: &str, secs: u64) {
+    /// (the exit screenshot, made small). `before`: the saves as the game
+    /// found them. One that wrote nothing (closed at the title) leaves the
+    /// save as old as it was: taken for new, it replaced what was played
+    /// elsewhere meanwhile.
+    pub fn finish_session(folder: &Path, id: &str, secs: u64, before: &Before) {
+        let after = Before::look(folder);
         let lock = lock_saves(folder);
         let mut all = Slots::load(folder);
+        // Another program has the list open: nobody else records this.
+        for _ in 0..20 {
+            if all.known().is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            all = Slots::load(folder);
+        }
         if let Some(s) = all.slots.iter_mut().find(|s| s.id == id) {
-            s.last_played = now_secs();
+            let dir = folder.join(&s.dir);
+            if before.of(&dir) != after.of(&dir) {
+                s.advance(now_secs());
+            }
             s.play_secs += secs;
-            s.device = crate::sync::device_name();
         }
         all.store(folder);
         drop(lock);
@@ -760,6 +964,77 @@ impl Slots {
     }
 }
 
+/// A copy in save_backups/.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Backup {
+    pub dir: PathBuf,
+    /// The save it is of, and why it was made.
+    pub save: String,
+    pub why: String,
+    /// When (seconds).
+    pub at: u64,
+    /// Where its files go inside a save folder (None: it is a whole one).
+    inside: Option<PathBuf>,
+}
+
+pub fn has_files(p: &Path) -> bool {
+    std::fs::read_dir(p).into_iter().flatten().flatten().any(|e| e.path().is_file() || has_files(&e.path()))
+}
+
+/// A new folder in save_backups/ for a copy of the save called `name`.
+pub fn backup_path(folder: &Path, kind: &str, name: &str) -> PathBuf {
+    let safe: String = name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+    (now_secs()..).map(|t| folder.join("save_backups").join(format!("{kind}_{safe}_{t}"))).find(|p| !p.exists()).unwrap()
+}
+
+/// The backups of the game in `folder`, newest first: copies made before a
+/// session (auto_), before sync replaced a save, before an older Homeport
+/// opened it, before an import, and saves that were removed.
+pub fn backups(folder: &Path) -> Vec<Backup> {
+    let slots = Slots::load(folder).slots;
+    // auto_save_..., auto_2_...: by the save's folder; before_0.4.0_saves_2_....
+    let by_dir = |d: &str| {
+        let is = |s: &&Slot| s.dir.replace(['/', '\\'], "_") == d || Path::new(&s.dir).file_name().is_some_and(|n| n == d);
+        slots.iter().find(is).map_or_else(|| "A save that was removed".to_owned(), |s| s.name.clone())
+    };
+    let by_name = |n: &str| {
+        let safe = |s: &Slot| s.name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect::<String>();
+        slots.iter().find(|s| safe(s) == n).map_or_else(|| n.replace('_', " ").trim().to_owned(), |s| s.name.clone())
+    };
+    let mut all: Vec<Backup> = std::fs::read_dir(folder.join("save_backups"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| has_files(&e.path()))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let (what, time) = name.rsplit_once('_')?;
+            let at = time.split('-').next()?.parse().ok()?;
+            let mut inside = None;
+            let (save, why) = if let Some(d) = what.strip_prefix("auto_") {
+                (by_dir(d), "before a session".to_owned())
+            } else if let Some(n) = what.strip_prefix("before_sync_") {
+                (by_name(n), "before sync replaced it".to_owned())
+            } else if let Some(n) = what.strip_prefix("import_") {
+                (by_name(n), "before an import".to_owned())
+            } else if let Some(n) = what.strip_prefix("removed_") {
+                (by_name(n), "removed".to_owned())
+            } else if let Some((version, d)) = what.strip_prefix("before_").and_then(|r| r.split_once('_')) {
+                (by_dir(d), format!("before Homeport {version} opened it"))
+            } else {
+                // An import by 0.4.1 or before: one player's files only.
+                let tid = clean_title_id(what)?;
+                let user = swrc_profiles::hex(&swrc_profiles::local_user_id(1));
+                inside = Some(Path::new(&tid).join(save_kind(&tid, &user)));
+                ("Main save".to_owned(), "before an import".to_owned())
+            };
+            Some(Backup { dir: e.path(), save, why, at, inside })
+        })
+        .collect();
+    all.sort_by_key(|b| std::cmp::Reverse(b.at));
+    all
+}
+
 /// Where a slot's thumbnail is kept (outside the save folder the game sees).
 pub fn thumb_path(folder: &Path, id: &str) -> PathBuf {
     folder.join("save_thumbs").join(format!("{id}.png"))
@@ -768,19 +1043,6 @@ pub fn thumb_path(folder: &Path, id: &str) -> PathBuf {
 /// Where the game leaves its last picture when it exits (then made small).
 pub fn shot_path(folder: &Path, id: &str) -> PathBuf {
     folder.join("save_thumbs").join(format!("{id}_exit.bmp"))
-}
-
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for e in std::fs::read_dir(from).into_iter().flatten().flatten() {
-        let target = to.join(e.file_name());
-        if e.file_type()?.is_dir() {
-            copy_dir(&e.path(), &target)?;
-        } else {
-            std::fs::copy(e.path(), &target)?;
-        }
-    }
-    Ok(())
 }
 
 /// "4 h 12 min", "35 min", "under a minute".
@@ -910,6 +1172,9 @@ pub fn play_args(folder: &Path, slot: &Slot) -> Result<Vec<OsString>, String> {
     // The window shows the game's name and icon.
     // The mods that are on (Advanced, on the game's page).
     c.extend(crate::mods::run_args(folder));
+    if crate::sixty::on(folder) {
+        c.push("--fps60".into());
+    }
     c.extend(["--title".into(), name(folder).into(), "--choose-save".into()]);
     if let Some(ico) = game_ico(folder) {
         c.extend(["--icon".into(), ico.into()]);
@@ -964,13 +1229,21 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     // The save last played (Homeport's Choose a save picks it).
     let lock = lock_saves(&folder);
     let slots = Slots::load(&folder);
+    slots.known()?;
     let slot = slots.get(&slots.current).cloned().ok_or("no save slot")?;
     slots.store(&folder);
     drop(lock);
     let mut args = play_args(&folder, &slot)?;
     let log = folder.join("last_run.log");
     args.extend(["--log".into(), log.clone().into()]);
-    let picked = runtimes::pick(&folder, &args)?;
+    let mut picked = runtimes::pick(&folder, &args)?;
+    // Before 0.4.1 a log written with --log can't be cut short while the game
+    // writes it: it gets the file from here instead (below).
+    if !picked.holds_its_own()
+        && let Some(i) = picked.args.iter().position(|a| a == "--log")
+    {
+        picked.args.drain(i..(i + 2).min(picked.args.len()));
+    }
     let waited = t0.elapsed();
     // From here on it can't be copied, nor its saves synced.
     crate::net::start_playing(&folder)?;
@@ -987,22 +1260,26 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     }
     runtimes::starting(&folder, &picked);
     let started = std::time::Instant::now();
+    let before = Before::look(&folder);
     let mut cmd = Command::new(&picked.exe);
     cmd.args(&picked.args)
         .current_dir(&folder)
         .envs(crate::online::game_env())
         .envs(crate::warmshare::game_env(&folder))
-        .envs(crate::gamestats::game_env())
+        .envs(crate::gamestats::game_env(&folder, &picked.version))
         .envs(picked.env.iter().cloned());
     if picked.holds_its_own() {
         crate::net::holds_its_own(&folder);
         cmd.env("SWRC_PLAY_LOCK", folder.join(crate::net::RUNNING));
+    } else {
+        #[cfg(unix)]
+        crate::net::pass_on(&folder, &mut cmd);
     }
     // How long the saves took to come in: said in the game's log.
     cmd.env("SWRC_LAUNCH_WAIT_MS", waited.as_millis().to_string());
-    // A version from before --log: its words go to the file all the same.
+    // A version without --log here: its words go to the file all the same.
     if !picked.args.iter().any(|a| a == "--log")
-        && let Ok(f) = std::fs::File::create(&log)
+        && let Ok(f) = std::fs::File::create(&log).and_then(|_| std::fs::OpenOptions::new().append(true).open(&log))
         && let Ok(g) = f.try_clone()
     {
         cmd.stdout(f).stderr(g);
@@ -1015,7 +1292,13 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     // Answers the other computer while the game runs (its saves are left
     // alone until it closes).
     crate::net::serve();
-    let status = cmd.spawn().and_then(|mut child| {
+    // After an update, also for a player who never opens Homeport's window:
+    // the old version's helper would go on syncing by its own rules.
+    std::thread::spawn(crate::net::replace_old_helper);
+    let spawned = cmd.spawn();
+    // Its copies of the log file go (wait_started_again looks who writes it).
+    drop(cmd);
+    let status = spawned.and_then(|mut child| {
         // Steam's Exit game (SIGTERM to the game's process group) reaches
         // the game too, which then closes as closing its window does: this
         // waits for it (passing the request on, should it have come here
@@ -1023,14 +1306,12 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
         #[cfg(unix)]
         stop_signals::pass_on(child.id());
         let (done, ended) = std::sync::mpsc::channel::<()>();
-        if picked.holds_its_own() {
-            let log = log.clone();
-            std::thread::spawn(move || {
-                while ended.recv_timeout(std::time::Duration::from_secs(10)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                    cut_log(&log);
-                }
-            });
-        }
+        let long = log.clone();
+        std::thread::spawn(move || {
+            while ended.recv_timeout(std::time::Duration::from_secs(10)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                cut_log(&long);
+            }
+        });
         let status = child.wait();
         drop(done);
         #[cfg(unix)]
@@ -1044,7 +1325,7 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     // the game, and a copy from elsewhere could pass for newer.
     let played = Slots::load(&folder).current;
     if status.is_ok() {
-        Slots::finish_session(&folder, &played, secs);
+        Slots::finish_session(&folder, &played, secs, &before);
     }
     crate::net::set_playing(&folder, false);
     let status = status.map_err(|e| format!("Could not start the game: {e}"))?;
@@ -1076,6 +1357,24 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     Ok(status.code().unwrap_or(1))
 }
 
+/// Whether some program has `log` open to write in it (Windows, which says
+/// so; elsewhere always false).
+pub fn log_written(log: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARING_VIOLATION: i32 = 32;
+        // Reading, or deleting, by others is fine: only a writer is in the way.
+        let open = std::fs::OpenOptions::new().read(true).share_mode(1 | 4).open(log);
+        open.is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = log;
+        false
+    }
+}
+
 /// Switch profile starts the game again: on Linux as the same process, on
 /// Windows as a new one, which nobody waited for: its session wasn't
 /// recorded and its saves weren't synced. It goes on writing in `log`, so
@@ -1083,22 +1382,15 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
 pub fn wait_started_again(log: &Path) {
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        const SHARING_VIOLATION: i32 = 32;
         let said = std::fs::read(log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         if !said.contains("Switch profile: starting again") && !said.contains("started again by Switch profile") {
             return;
         }
-        // Reading, or deleting, by others is fine: only a writer is in the way.
-        let written = || {
-            let open = std::fs::OpenOptions::new().read(true).share_mode(1 | 4).open(log);
-            open.is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION))
-        };
         // Whatever else may have the file open, a game that says itself that
         // it runs (net::RUNNING) and doesn't any more has ended.
         let running = log.with_file_name(crate::net::RUNNING);
         let mut gone = 0;
-        while written() && gone < 20 {
+        while log_written(log) && gone < 20 {
             gone = if running.exists() && !crate::net::locked(&running) { gone + 1 } else { 0 };
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
@@ -1107,35 +1399,14 @@ pub fn wait_started_again(log: &Path) {
     let _ = log;
 }
 
-/// The most last_run.log may grow to, and what stays of it then: how the
-/// game started, and what it said last.
-const LOG_MOST: u64 = 32 << 20;
-const LOG_START: u64 = 1 << 20;
-const LOG_END: u64 = 3 << 20;
+/// The most last_run.log may grow to while Homeport watches it. (A game
+/// from 0.4.2 on keeps its own log under swrc_profiles::LOG_MOST, also when
+/// Homeport is gone; this is for the ones before.)
+const LOG_MOST: u64 = swrc_profiles::LOG_MOST + (8 << 20);
 
-/// Cuts the middle out of `log` when it has grown long (hours of a chatty
-/// game). For a game that writes at the file's end wherever that is. The
-/// file's new length, if it was cut.
+/// Cuts the middle out of `log` when it has grown long; its new length then.
 pub fn cut_log(log: &Path) -> Option<u64> {
-    cut_log_at(log, LOG_MOST, LOG_START, LOG_END)
-}
-
-fn cut_log_at(log: &Path, most: u64, start: u64, end: u64) -> Option<u64> {
-    use std::io::{Read, Seek, SeekFrom, Write};
-    let len = std::fs::metadata(log).ok()?.len();
-    if len <= most.max(start + end) {
-        return None;
-    }
-    let mut last = Vec::new();
-    let mut f = std::fs::File::open(log).ok()?;
-    f.seek(SeekFrom::Start(len - end)).ok()?;
-    f.read_to_end(&mut last).ok()?;
-    drop(f);
-    std::fs::OpenOptions::new().write(true).open(log).and_then(|f| f.set_len(start)).ok()?;
-    let mut f = std::fs::OpenOptions::new().append(true).open(log).ok()?;
-    let _ = f.write_all(b"\n[...] (Homeport left out what was here: the log had grown long)\n");
-    let _ = f.write_all(&last);
-    std::fs::metadata(log).ok().map(|m| m.len())
+    swrc_profiles::cut_log(log, LOG_MOST)
 }
 
 /// Stop requests (SIGTERM, SIGINT, SIGHUP) while a game launched from
@@ -1350,6 +1621,133 @@ fn shortcut(name: &str, exe: &Path, folder: &Path) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    fn scratch_game(tag: &str) -> PathBuf {
+        let g = std::env::temp_dir().join(format!("hp_slots_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&g);
+        std::fs::create_dir_all(g.join("save")).unwrap();
+        std::fs::write(g.join("save/main"), b"one").unwrap();
+        g
+    }
+
+    /// The other computer's clock was ahead: a session here still counts as
+    /// later. One that wrote nothing doesn't count.
+    #[test]
+    fn a_session_is_always_later_than_the_one_before() {
+        let g = scratch_game("clock");
+        let ahead = now_secs() + 3600;
+        let mut all = Slots::load(&g);
+        (all.slots[0].last_played, all.slots[0].synced) = (ahead, ahead);
+        all.store(&g);
+        let before = Before::look(&g);
+        Slots::finish_session(&g, "1", 60, &before);
+        let s = Slots::load(&g).slots[0].clone();
+        assert_eq!((s.last_played, s.play_secs, s.base), (ahead, 60, 0));
+        std::fs::write(g.join("save/main"), b"longer").unwrap();
+        Slots::finish_session(&g, "1", 60, &before);
+        let s = Slots::load(&g).slots[0].clone();
+        assert_eq!((s.last_played, s.synced, s.base), (ahead + 1, ahead, ahead));
+        // Again before a sync: it still goes on from the same copy.
+        let before = Before::look(&g);
+        std::fs::write(g.join("save/main"), b"longer still").unwrap();
+        Slots::finish_session(&g, "1", 60, &before);
+        assert_eq!(Slots::load(&g).slots[0].base, ahead);
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    /// saves.json there but unreadable: the list in it isn't replaced.
+    #[test]
+    fn a_list_that_cannot_be_read_stays() {
+        let g = scratch_game("unread");
+        let mut all = Slots::load(&g);
+        all.add(&g, "Second");
+        all.store(&g);
+        let list = g.join("saves.json");
+        let was = std::fs::read(&list).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = std::fs::OpenOptions::new().read(true).share_mode(4).open(&list).unwrap();
+            let s = Slots::load(&g);
+            assert!(s.known().is_err());
+            s.store(&g);
+            assert!(Slots::restore(&g, &Backup { dir: g.join("save"), save: "x".into(), why: "".into(), at: 1, inside: None }).is_err());
+            drop(held);
+            assert_eq!(std::fs::read(&list).unwrap(), was);
+        }
+        // On every system: not a file.
+        std::fs::rename(&list, g.join("kept")).unwrap();
+        std::fs::create_dir(&list).unwrap();
+        let s = Slots::load(&g);
+        assert!(s.known().is_err());
+        s.store(&g);
+        assert!(list.is_dir());
+        std::fs::remove_dir(&list).unwrap();
+        std::fs::rename(g.join("kept"), &list).unwrap();
+        assert_eq!(Slots::load(&g), all);
+        assert_eq!(std::fs::read(&list).unwrap(), was);
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    /// The list was damaged: a new save doesn't take the folder of one that
+    /// is no longer listed.
+    #[test]
+    fn a_new_save_never_opens_an_old_one() {
+        let g = scratch_game("ids");
+        std::fs::create_dir_all(g.join("saves/2")).unwrap();
+        std::fs::write(g.join("saves/2/main"), b"a lost save").unwrap();
+        std::fs::write(g.join("saves.json"), b"{oops").unwrap();
+        let mut all = Slots::load(&g);
+        assert_eq!(all.slots.len(), 1);
+        let id = all.add(&g, "New");
+        assert_eq!(id, "3");
+        assert_eq!(all.copy(&g, "1").unwrap(), "4");
+        assert_eq!(std::fs::read(g.join("saves/2/main")).unwrap(), b"a lost save");
+        assert!(!has_files(&g.join("saves/3")));
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    #[test]
+    fn backups_are_listed_in_words_and_come_back() {
+        let g = scratch_game("backups");
+        std::fs::write(g.join("meta.json"), r#"{"title_id":"0100eb500d92e000"}"#).unwrap();
+        let mut all = Slots::load(&g);
+        let two = all.add(&g, "Try it");
+        std::fs::write(g.join("saves/2/main"), b"two").unwrap();
+        all.remove(&g, &two).unwrap();
+        all.store(&g);
+        let put = |name: &str, file: &str| {
+            let d = g.join("save_backups").join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("main"), file).unwrap();
+        };
+        put("auto_save_500", "auto");
+        put("auto_save_500-1", "auto too");
+        put("before_sync_Main_save_400", "sync");
+        put("before_0.4.0_save_300", "older");
+        put("0100eb500d92e000_200", "import");
+        std::fs::create_dir_all(g.join("save_backups/auto_save_600")).unwrap();
+        put("my own folder", "?");
+        let list = backups(&g);
+        let words: Vec<(&str, &str, u64)> = list.iter().skip(1).map(|b| (&*b.save, &*b.why, b.at)).collect();
+        assert_eq!((&*list[0].save, &*list[0].why), ("Try it", "removed"));
+        assert_eq!(&words[2..], [("Main save", "before sync replaced it", 400), ("Main save", "before Homeport 0.4.0 opened it", 300), ("Main save", "before an import", 200)]);
+        assert_eq!((words.len(), words[0], words[1]), (5, ("Main save", "before a session", 500), words[0]));
+        let read = |name: &str, inside: &str| {
+            let all = Slots::load(&g);
+            let s = all.slots.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name}"));
+            std::fs::read_to_string(g.join(&s.dir).join(inside)).unwrap()
+        };
+        assert_eq!(Slots::restore(&g, &list[0]).unwrap(), "Try it (restored)");
+        assert_eq!(read("Try it (restored)", "main"), "two");
+        let import = list.last().unwrap();
+        let name = Slots::restore(&g, import).unwrap();
+        assert_eq!(read(&name, "0100eb500d92e000/user_737772632d6c6f63616c2d7573657231/main"), "import");
+        assert_ne!(Slots::restore(&g, import).unwrap(), name);
+        assert_eq!(read("Main save", "main"), "one");
+        assert_eq!(backups(&g).len(), list.len(), "a backup stays after it is restored");
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
     #[test]
     fn an_old_shader_cache_gets_its_step_again_before_play() {
         let dir = std::env::temp_dir().join(format!("swrc-refresh-{}", std::process::id()));
@@ -1391,6 +1789,29 @@ mod tests {
     }
 
     use super::*;
+
+    /// Everything Prepare made goes, a collection's other games too; the
+    /// saves and what the player set stay.
+    #[test]
+    fn deleting_a_build_leaves_only_what_is_the_players() {
+        let g = std::env::temp_dir().join(format!("homeport_delete_build_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&g);
+        let made = ["recomp/game.dll", "romfs.bin", "exefs/main", "nro/a.nro", "dlc/1/romfs.bin", "programs/1/recomp/game.dll", "programs/5/romfs.bin"];
+        let kept = ["save/a.sav", "saves.json", "save_backups/x", "shader_cache/a", "homeport_game.json", "mods/m/romfs/a"];
+        for f in made.iter().chain(&kept) {
+            let p = g.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"1234").unwrap();
+        }
+        delete_build(&g).unwrap();
+        for f in kept {
+            assert!(g.join(f).is_file(), "{f} went");
+        }
+        for f in made {
+            assert!(!g.join(f.split('/').next().unwrap()).exists(), "{f} stayed");
+        }
+        std::fs::remove_dir_all(&g).unwrap();
+    }
 
     /// Scarlet and Violet share a block, the one last played first; a game
     /// without its other version has a block to itself.
@@ -1503,31 +1924,13 @@ mod tests {
         s3.remove(&dir, &copy).unwrap();
         assert_eq!(s3.current, "1");
         assert!(std::fs::read_dir(dir.join("save_backups")).unwrap().next().is_some());
-        Slots::finish_session(&dir, "1", 125);
+        let before = Before::look(&dir);
+        std::fs::write(dir.join("save").join("session"), b"new").unwrap();
+        Slots::finish_session(&dir, "1", 125, &before);
         assert_eq!(Slots::load(&dir).get("1").unwrap().play_secs, 125);
         assert_eq!(play_time_text(125), "2 min");
         assert_eq!(play_time_text(3 * 3600 + 60), "3 h 1 min");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_long_log_loses_its_middle() {
-        use std::io::Write;
-        let log = std::env::temp_dir().join(format!("hp_long_log_{}", std::process::id()));
-        std::fs::write(&log, b"").unwrap();
-        // The game's own handle, open all along.
-        let mut game = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
-        game.write_all(b"start").unwrap();
-        assert_eq!(cut_log_at(&log, 100, 5, 6), None);
-        game.write_all(&[b'.'; 200]).unwrap();
-        game.write_all(b"\nlast\n").unwrap();
-        let len = cut_log_at(&log, 100, 5, 6).unwrap();
-        game.write_all(b"more").unwrap();
-        let text = std::fs::read_to_string(&log).unwrap();
-        assert!(text.starts_with("start\n[...]") && text.ends_with("\nlast\nmore"), "{text}");
-        assert_eq!(text.len() as u64, len + 4);
-        assert_eq!(std::fs::read(&log).unwrap().iter().filter(|b| **b == 0).count(), 0);
-        let _ = std::fs::remove_file(&log);
     }
 
     /// A damaged saves.json is kept aside before a new list replaces it,
@@ -1598,7 +2001,7 @@ mod tests {
         assert!(e.contains("your files are update 1.2.0."), "{e}");
         // Not supported: refused, whatever the version.
         let e = prepare_check(Some(unsupported), Some(0), &[], false).unwrap_err();
-        assert!(e.contains("isn't supported by Homeport yet") && e.contains("#vote-next-game"), "{e}");
+        assert!(e.contains("isn't supported by Homeport yet") && e.contains("#game-requests"), "{e}");
         // What can't be read here is left to `swrc extract`.
         assert_eq!(prepare_check(None, None, &[], false), Ok(()));
         assert_eq!(prepare_check(Some(arceus), None, &[], false), Ok(()));

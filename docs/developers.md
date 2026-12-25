@@ -185,6 +185,13 @@ MSYS2 on Windows:
 C:\msys64\usr\bin\bash.exe -lc "source /etc/profile.d/devkit-env.sh; make -C tests/homebrew/hello"
 ```
 
+What a PC compiles for a linked Deck is looked through first
+(`swrc-recomp/src/source_check.rs`): code the recompiler emits must pass it.
+After changing what is emitted or the runtime header (inline assembly and
+pragmas above all), preprocess some converted files on Linux (`clang
+-std=c11 -E -o x.i x.c`) and run `SWRC_CHECK_SOURCES=<folder with the .i
+files> cargo test -p swrc-recomp real_files_pass`.
+
 Nothing in the repository tests a retail game: that happens on a
 developer's own dump, with `SWRC_PRESS` scripts, `SWRC_SHOT_EVERY`
 screenshots and the checkpoints in the game's profile (`docs/process.md`).

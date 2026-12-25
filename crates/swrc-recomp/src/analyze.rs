@@ -885,6 +885,22 @@ mod setjmp_tests {
         assert!(c.contains("swrc_f_1010(c, m)"), "{c}");
     }
 
+    /// Only a module named in light_modules is marked for lighter compiling.
+    #[test]
+    fn light_modules_are_marked() {
+        let img = image_at(0x1000, &[0xd65f_03c0]);
+        let name = img.modules[0].name.clone();
+        let marks = |light: &[String]| {
+            let prog = analyze(&img, &Config::parse("pointer_scan = false\n").unwrap());
+            let (files, _) = crate::emit::generate_streamed(&prog, &img, 20_000, &mut |_, _, _| {}, None, light).unwrap();
+            let marked = |p: &str| files.iter().filter(|f| f.path.starts_with(p)).all(|f| f.contents.starts_with(crate::compile::LIGHT_MARK.as_bytes()));
+            (marked("swrc_funcs_"), marked("swrc_table"))
+        };
+        assert_eq!(marks(&[name]), (true, false));
+        assert_eq!(marks(&["another".into()]), (false, false));
+        assert_eq!(marks(&[]), (false, false));
+    }
+
     #[test]
     fn padded_start_doesnt_depend_on_the_path() {
         // cbz x0, 1008; b 1010; bl throw; nop; 1010: a seed (mov x0, x1; ret).

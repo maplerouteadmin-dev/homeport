@@ -107,6 +107,11 @@ pub struct Config {
     /// Functions (by start address) clang compiles for size: long vector
     /// maths it doesn't get through at full optimisation.
     pub small: Vec<u64>,
+    /// Modules (as in the ExeFS: "subsdk0") whose code is compiled with
+    /// lighter optimisation: it runs only while the game starts, and its
+    /// size would make Prepare long (FireRed and LeafGreen: Nintendo's shader
+    /// compiler is 18 MB of code beside the emulator's 1.4 MB).
+    pub light_modules: Vec<String>,
     /// A V8 JavaScript engine linked into the program (see [`V8`]).
     pub v8: Option<V8>,
     /// Approximate number of instructions per generated .c file.

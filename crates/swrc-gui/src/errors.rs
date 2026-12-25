@@ -19,6 +19,15 @@ const MEMORY: Explanation = Explanation {
     reason: "Preparing or playing this game needed more memory than was available.",
     suggestions: &["Close other large apps and try again.", "Restart the computer if memory is still low."],
 };
+const GRAPHICS_MEMORY: Explanation = Explanation {
+    what: "The game was closed because graphics memory was nearly full.",
+    reason: "On this device a game that uses up its graphics memory can freeze the whole device until it is restarted, so Homeport closed the game just before that. A save that was being written was finished first; what was played since the last save is lost.",
+    suggestions: &[
+        "Close other games and programs, then start the game again.",
+        "If you raised Resolution on the Graphics page of the in-game menu, set it lower again.",
+        "Restart the device if it happens again right away.",
+    ],
+};
 const KEYS: Explanation = Explanation {
     what: "Homeport could not open the game with the selected keys.",
     reason: "The keys file may be missing, old, or from a different console setup.",
@@ -34,7 +43,7 @@ const NOT_SUPPORTED: Explanation = Explanation {
     reason: "Each game, and each update of it, needs its own work before it plays. The details say which version it needs.",
     suggestions: &[
         "If the details name an update, add that update file and press Prepare game again.",
-        "For a game Homeport doesn't support yet, vote for it in #vote-next-game on our Discord.",
+        "For a game Homeport doesn't support yet, ask for it in #game-requests on our Discord (or give it a thumbs-up there). #supported-games lists every game and the update it needs.",
     ],
 };
 const COMPILER_MISSING: Explanation = Explanation {
@@ -57,6 +66,50 @@ const GAME_CRASH: Explanation = Explanation {
     reason: "The game or Homeport hit a problem while it was running.",
     suggestions: &["Press Prepare game again.", "Update Homeport, then try once more."],
 };
+const NO_ROOM: Explanation = Explanation {
+    what: "There isn't enough free space on the drive to prepare this game.",
+    reason: "Homeport checks before it writes anything; the details say how much the game needs and how much is free.",
+    suggestions: &["Free up the space the details name, or choose a games folder on a drive with more room.", "Then press Prepare game again."],
+};
+const DUMP_MISSING: Explanation = Explanation {
+    what: "Homeport couldn't open the game's file.",
+    reason: "It may have been moved or renamed, or it is on a drive or SD card that isn't there right now.",
+    suggestions: &["Check that the drive or card with the game is in, or choose the game file again.", "Then press Prepare game again."],
+};
+// The console fonts step (swrc fonts says which of these it was).
+const FONTS_NO_FIRMWARE: Explanation = Explanation {
+    what: "Homeport couldn't find your console's firmware to take the fonts from.",
+    reason: "Games need the Switch's own fonts, and Homeport takes them from console firmware installed in an emulator (Ryujinx or a yuzu-family one), or from a folder you chose.",
+    suggestions: &[
+        "Install your console's firmware in Ryujinx or a yuzu-family emulator.",
+        "Or choose the firmware folder (or a folder of .bfttf fonts) in Troubleshooting tools, then press Prepare game again.",
+    ],
+};
+const FONTS_KEYS: Explanation = Explanation {
+    what: "Homeport couldn't open the console firmware with your keys.",
+    reason: "The firmware is probably newer than your prod.keys file.",
+    suggestions: &["Dump fresh keys from your own console (or install the firmware that matches your keys).", "Then press Prepare game again."],
+};
+const FONTS_NONE: Explanation = Explanation {
+    what: "Homeport found console firmware, but no fonts in it.",
+    reason: "The folder may hold only part of the firmware, or not the console's system files.",
+    suggestions: &["Install the whole firmware again in your emulator.", "Or choose a folder of .bfttf fonts in Troubleshooting tools, then press Prepare game again."],
+};
+const FONTS_UNREADABLE: Explanation = Explanation {
+    what: "Homeport couldn't read the fonts in your console firmware.",
+    reason: "A firmware file may be damaged, or of a newer kind Homeport can't read yet.",
+    suggestions: &["Install the firmware again in your emulator.", "Update Homeport if it happens again."],
+};
+const FONTS_COPY: Explanation = Explanation {
+    what: "Homeport couldn't copy the fonts into the game's folder.",
+    reason: "The folder may be read-only, or another program may hold it.",
+    suggestions: &["Check that the game's folder can be written to.", "Then press Prepare game again."],
+};
+/// What Homeport says when it looked for firmware itself and found none
+/// (before Prepare starts).
+pub const NO_FIRMWARE_MESSAGE: &str = "Homeport needs your console's fonts, and couldn't find console firmware to take them from. \
+                        Install your console's firmware in Ryujinx or a yuzu-family emulator, or choose the firmware \
+                        folder (or a folder of .bfttf fonts) in Troubleshooting tools.";
 const UNKNOWN: Explanation = Explanation {
     what: "Homeport could not finish this step.",
     reason: "Something unexpected stopped it.",
@@ -74,6 +127,13 @@ pub fn kind(e: &Explanation) -> swrc_profiles::gamestats::PrepareError {
         NOT_SUPPORTED => P::NotSupported,
         COMPILER_MISSING => P::NoCompiler,
         COMPILER_FAILED => P::CompilerFailed,
+        NO_ROOM => P::NotEnoughSpace,
+        DUMP_MISSING => P::DumpNotFound,
+        FONTS_NO_FIRMWARE => P::NoFirmware,
+        FONTS_KEYS => P::Keys,
+        FONTS_NONE => P::NoFonts,
+        FONTS_UNREADABLE => P::FirmwareUnreadable,
+        FONTS_COPY => P::CopyFailed,
         _ => P::Other,
     }
 }
@@ -84,12 +144,21 @@ pub fn classify(step: &str, exit_code: Option<i32>, log: &str) -> Explanation {
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
     let code = exit_code.map(|c| c as u32);
 
-    if has(&["no space left", "disk full", "not enough space", "out of disk space"]) || code == Some(112) {
+    // The disk space step's own check, before anything is written.
+    if has(&["to prepare this game: it needs about"]) {
+        NO_ROOM
+    } else if has(&["no space left", "disk full", "not enough space", "not enough free space", "out of disk space"]) || code == Some(112) {
         DISK
+    } else if has(&["graphics memory was nearly full"]) {
+        GRAPHICS_MEMORY
     } else if has(&["out of memory", "cannot allocate memory", "memory allocation", "not enough memory", "bad_alloc"])
         || matches!(code, Some(137 | 0xC000_0017))
     {
         MEMORY
+    } else if let Some(e) = fonts(step, &text) {
+        e
+    } else if dump_missing(step, &text) {
+        DUMP_MISSING
     } else if has(&["only prepares the games"]) {
         NOT_SUPPORTED
     } else if has(&[
@@ -111,6 +180,18 @@ pub fn classify(step: &str, exit_code: Option<i32>, log: &str) -> Explanation {
         "invalid nca",
         "bad nca",
         "title id mismatch",
+        // What swrc says of a damaged dump, and of a file of another kind or
+        // another game.
+        "do not match the dump's hashes",
+        "the dump is damaged",
+        "not this game",
+        "not the base game",
+        "is dlc for another game",
+        "has no add-on content",
+        "has no update program",
+        "contains no program",
+        "not an .nsp or .xci dump",
+        "can't work out the game's size from the dump",
     ]) {
         DUMP
     } else if has(&[
@@ -132,6 +213,44 @@ pub fn classify(step: &str, exit_code: Option<i32>, log: &str) -> Explanation {
     } else {
         UNKNOWN
     }
+}
+
+/// The steps that open the dump (`swrc check-space` and `extract`) said a
+/// file of it isn't there or can't be opened ("opening <file>: ...").
+fn dump_missing(step: &str, text: &str) -> bool {
+    let steps = ["Disk space", "Extract", "Prepare"];
+    if !steps.iter().any(|s| step.eq_ignore_ascii_case(s)) {
+        return false;
+    }
+    text.lines().any(|l| {
+        let l = l.trim_start();
+        let l = l.strip_prefix("error: ").unwrap_or(l);
+        l.starts_with("opening ")
+            && ["(os error 2)", "(os error 3)", "(os error 5)", "(os error 13)", "no such file", "cannot find the", "permission denied", "access is denied"].iter().any(|w| l.contains(w))
+    })
+}
+
+/// Why the console fonts step failed, from what it said (the log from its
+/// heading on; `text` in small letters).
+fn fonts(step: &str, text: &str) -> Option<Explanation> {
+    if !step.eq_ignore_ascii_case("Console fonts") {
+        return None;
+    }
+    let said = text.rfind("── console fonts ──").map_or(text, |at| &text[at..]);
+    let has = |w: &str| said.contains(w);
+    Some(if has("couldn't find console firmware") || has("no console firmware") {
+        FONTS_NO_FIRMWARE
+    } else if has("none of the firmware's files open") {
+        FONTS_KEYS
+    } else if has("no font archives") {
+        FONTS_NONE
+    } else if has("can't read the firmware's") {
+        FONTS_UNREADABLE
+    } else if has("couldn't write the fonts") || has("copying the fonts") {
+        FONTS_COPY
+    } else {
+        return None;
+    })
 }
 
 pub fn game_log_failed(log: &str) -> bool {
@@ -434,12 +553,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_game_closed_for_graphics_memory_is_explained() {
+        // (The start of vk::room::CLOSED in the runtime.)
+        let log = "[vk] 7600 of 8192 MB\nerror: graphics memory was nearly full, so the game was closed\n";
+        let e = classify("Play", Some(1), log);
+        assert!(e.what.contains("graphics memory"));
+        assert!(cause(log).unwrap().starts_with("graphics memory was nearly full"));
+    }
+
+    #[test]
     fn maps_known_failures_and_has_a_friendly_fallback() {
         assert_eq!(classify("Extract", Some(1), "write failed: No space left on device"), DISK);
         assert_eq!(classify("Extract", None, "failed to decrypt NCA: missing key"), KEYS);
         assert_eq!(classify("Build", Some(1), "linker stopped"), COMPILER_FAILED);
         assert_eq!(classify("Play", Some(1), ""), GAME_CRASH);
         assert_eq!(classify("Shaders", Some(7), "surprise"), UNKNOWN);
+        // The fonts step: each of swrc fonts' errors its own kind, and an
+        // earlier step's words don't count.
+        use swrc_profiles::gamestats::PrepareError as P;
+        let fonts = |said: &str| kind(&classify("Console fonts", Some(1), &format!("── Extract ──\nno font archives here\n── Console fonts ──\nerror: {said}")));
+        assert_eq!(fonts("no console firmware: can't read the folder X: not found"), P::NoFirmware);
+        assert_eq!(fonts("no console firmware in X: it has no firmware files (.nca)"), P::NoFirmware);
+        assert_eq!(fonts("none of the firmware's files open with these keys (40 in X): the firmware is perhaps newer than prod.keys"), P::Keys);
+        assert_eq!(fonts("no font archives found in X (is it a firmware folder, and are these the matching keys?)"), P::NoFonts);
+        assert_eq!(fonts("can't read the firmware's archive 0100000000000810 (X): bad section"), P::FirmwareUnreadable);
+        assert_eq!(fonts("couldn't write the fonts: X: Access is denied. (os error 5)"), P::CopyFailed);
+        assert_eq!(fonts("couldn't write the fonts: X: No space left on device (os error 28)"), P::Disk);
+        assert_eq!(fonts("something else"), P::Other);
+        assert_eq!(kind(&classify("Console fonts", None, NO_FIRMWARE_MESSAGE)), P::NoFirmware);
+        // The disk space step: too little room, a dump not there, a dump
+        // that can't be sized; a write that failed is still "disk full".
+        let space = |said: &str| kind(&classify("Disk space", Some(1), &format!("── Disk space ──\nerror: {said}")));
+        assert_eq!(space("Not enough free space on /run/media/x to prepare this game: it needs about 40.2 GB (game files 30.0 GB), and /run/media/x has 12.1 GB free. Free up 28.1 GB there"), P::NotEnoughSpace);
+        assert_eq!(space("opening /run/media/x/Game.nsp: No such file or directory (os error 2)"), P::DumpNotFound);
+        assert_eq!(space("opening D:\\Games\\Game.nsp: The system cannot find the file specified. (os error 2)"), P::DumpNotFound);
+        assert_eq!(space("can't work out the game's size from the dump: section 1 is cut short"), P::Dump);
+        assert_eq!(space("write failed: No space left on device"), P::Disk);
+        assert_eq!(space("something else"), P::Other);
+        assert_eq!(kind(&classify("Build", Some(1), "opening x.c: No such file or directory (os error 2)")), P::CompilerFailed);
+        // What swrc prints (space.rs, main.rs).
+        let space = "error: Not enough free space on D: to prepare this game: it needs about 40.2 GB (game files 14.8 GB, converted code about 9.0 GB, 2.0 GB to spare), and D: has 12.0 GB free. Free up 28.2 GB there, or choose a games folder on a drive with more room. Nothing was written.";
+        assert_eq!(classify("Disk space", Some(1), space), NO_ROOM);
+        for dump in [
+            "error: the game's files do not match the dump's hashes (first difference at 0x4000): the dump is damaged, or the update is for another version of the game",
+            "error: reading the update's ExeFS: hash level 2 does not match at 0x4000: the dump is damaged or the wrong keys were used",
+            "error: D:\\a.nsp is an update for 0100abcd12340000, not this game (0100abcd12345000)",
+            "error: D:\\a.nsp is an update, not the base game: choose the base game, and this as its update",
+            "error: D:\\a.nsp is DLC for another game (0100abcd12345000)",
+            "error: D:\\a.nsp contains no program",
+            "error: reading D:\\a.nsp: not an .nsp or .xci dump: bad magic",
+        ] {
+            assert_eq!(classify("Extract", Some(1), dump), DUMP, "{dump}");
+        }
         let refused = "error: Pokémon Sword needs update 1.3.2; your files are 1.0.0 (no update). Add the 1.3.2 update file and press Prepare game again.\n(Homeport only prepares the games and game versions it supports.)";
         assert_eq!(classify("Prepare", Some(1), refused), NOT_SUPPORTED);
     }

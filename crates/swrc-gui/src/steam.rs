@@ -4,8 +4,9 @@
 //! Steam keeps non-Steam games in `userdata/<account>/config/shortcuts.vdf`
 //! (binary KeyValues). Steam reads it when it starts and writes it back when
 //! shortcuts change, so a running Steam shows the new entry after a restart.
-//! The file is backed up (`shortcuts.vdf.bak`) before every change, and an
-//! entry with the same name is replaced instead of added twice.
+//! The file is backed up (`shortcuts.vdf.bak`) before every change. An entry
+//! Homeport made for the game is brought up to date instead of added twice;
+//! another program's of the same name (an emulator's) stays.
 
 use std::path::{Path, PathBuf};
 
@@ -113,6 +114,10 @@ fn quote(s: &str) -> String {
 }
 
 impl Shortcut {
+    fn options(&self) -> String {
+        self.args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")
+    }
+
     fn entry(&self) -> Vec<(String, Value)> {
         let exe = quote(&self.exe.display().to_string());
         let s = |v: &str| Value::Str(v.as_bytes().to_vec());
@@ -123,7 +128,7 @@ impl Shortcut {
             ("StartDir".into(), s(&quote(&self.start_dir.display().to_string()))),
             ("icon".into(), s(&self.icon.as_ref().map(|i| i.display().to_string()).unwrap_or_default())),
             ("ShortcutPath".into(), s("")),
-            ("LaunchOptions".into(), s(&self.args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "))),
+            ("LaunchOptions".into(), s(&self.options())),
             ("IsHidden".into(), Value::Int(0)),
             ("AllowDesktopConfig".into(), Value::Int(1)),
             ("AllowOverlay".into(), Value::Int(1)),
@@ -138,7 +143,15 @@ impl Shortcut {
     }
 }
 
-/// `shortcuts.vdf` with `sc` added (or replacing the entry of that name).
+/// Whether a shortcut that starts `exe` is one Homeport made: Homeport, its
+/// player (earlier versions), or a portable copy's script.
+fn is_ours(exe: &str) -> bool {
+    let name = exe.trim().trim_matches('"').rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+    ["swrc-gui", "swrc-gui.exe", "swrc", "swrc.exe", "play.bat", "play.sh"].contains(&&*name)
+}
+
+/// `shortcuts.vdf` with `sc` added (or Homeport's entry of that name brought
+/// up to date).
 fn with_shortcut(old: Option<&[u8]>, sc: &Shortcut) -> Result<Vec<u8>, String> {
     let mut root = match old {
         Some(b) if !b.is_empty() => {
@@ -153,14 +166,38 @@ fn with_shortcut(old: Option<&[u8]>, sc: &Shortcut) -> Result<Vec<u8>, String> {
     let Some((_, Value::Map(list))) = root.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("shortcuts")) else {
         return Err("shortcuts.vdf isn't laid out as expected; nothing was changed".into());
     };
+    let text = |m: &[(String, Value)], key: &str| {
+        m.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).and_then(|(_, v)| match v {
+            Value::Str(s) => Some(String::from_utf8_lossy(s).into_owned()),
+            _ => None,
+        })
+    };
     let same = |v: &Value| match v {
-        Value::Map(m) => m
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("AppName") && *v == Value::Str(sc.name.as_bytes().to_vec())),
+        Value::Map(m) => text(m, "AppName").as_deref() == Some(&sc.name) && text(m, "Exe").is_some_and(|e| is_ours(&e)),
         _ => false,
     };
     match list.iter_mut().find(|(_, v)| same(v)) {
-        Some((_, v)) => *v = Value::Map(sc.entry()),
+        // What Homeport doesn't set (hidden, collections, last played, the
+        // overlay) stays as the player has it, and so do launch options
+        // they added to Homeport's own.
+        Some((_, Value::Map(m))) => {
+            let args = sc.options();
+            let theirs = text(m, "LaunchOptions").filter(|o| !args.is_empty() && o.contains(&args));
+            for (k, v) in sc.entry() {
+                if !["appid", "AppName", "Exe", "StartDir", "icon", "LaunchOptions"].contains(&&*k) && m.iter().any(|(o, _)| o.eq_ignore_ascii_case(&k)) {
+                    continue;
+                }
+                let v = match &theirs {
+                    Some(o) if k == "LaunchOptions" => Value::Str(o.clone().into_bytes()),
+                    _ => v,
+                };
+                match m.iter_mut().find(|(o, _)| o.eq_ignore_ascii_case(&k)) {
+                    Some((_, old)) => *old = v,
+                    None => m.push((k, v)),
+                }
+            }
+        }
+        Some(_) => {}
         None => {
             let n = list.len().to_string();
             list.push((n, Value::Map(sc.entry())));
@@ -399,25 +436,58 @@ pub fn add(sc: &Shortcut, icon: Option<&[u8]>, key: Option<&str>) -> Result<Stri
 }
 
 pub fn add_with(sc: &Shortcut, icon: Option<&[u8]>, key: Option<&str>, fetch: &dyn sgdb::Fetch, api: &str, accounts: &[PathBuf]) -> Result<String, String> {
+    let added = add_detail(sc, icon, key, fetch, api, accounts)?;
+    let note = match &added.art {
+        ArtFrom::NoKey => String::new(),
+        ArtFrom::Sgdb(found) => format!(" Its pictures are from SteamGridDB (\"{found}\")."),
+        ArtFrom::SgdbNone => " SteamGridDB had no pictures for it: they're made from the game's icon.".into(),
+        ArtFrom::SgdbFailed(e) => format!(" No pictures from SteamGridDB ({e}): they're made from the game's icon."),
+    };
+    let mut note = note;
+    if added.kept > 0 {
+        note.push_str(&format!(" {} picture{} you set yourself stayed.", added.kept, if added.kept == 1 { "" } else { "s" }));
+    }
+    let restart = if cfg!(windows) {
+        "Restart Steam to see it in your library."
+    } else {
+        "Restart Steam to see it in your library (in Game Mode: Steam button > Power > Restart Steam). It's under Non-Steam."
+    };
+    Ok(format!("Added \"{}\" to Steam. {restart}{note}", added.name))
+}
+
+/// Where a shortcut's pictures came from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ArtFrom {
+    /// No SteamGridDB key: made from the game's icon.
+    NoKey,
+    /// From SteamGridDB, for the game it has under this name.
+    Sgdb(String),
+    /// SteamGridDB answered but had none: made from the icon.
+    SgdbNone,
+    /// SteamGridDB couldn't be asked (why): made from the icon.
+    SgdbFailed(String),
+}
+
+/// What add_detail did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Added {
+    pub name: String,
+    pub art: ArtFrom,
+    /// Pictures the player had set themselves, left alone.
+    pub kept: usize,
+}
+
+/// add_with, saying what happened as data rather than words.
+pub fn add_detail(sc: &Shortcut, icon: Option<&[u8]>, key: Option<&str>, fetch: &dyn sgdb::Fetch, api: &str, accounts: &[PathBuf]) -> Result<Added, String> {
     if accounts.is_empty() {
         return Err("Steam wasn't found (no userdata folder). Install Steam and sign in once, then try again.".into());
     }
-    let mut note = String::new();
-    let mut art = match key.map(str::trim).filter(|k| !k.is_empty()) {
-        None => Vec::new(),
+    let (mut art, from) = match key.map(str::trim).filter(|k| !k.is_empty()) {
+        None => (Vec::new(), ArtFrom::NoKey),
         Some(k) => match sgdb::fetch_art(fetch, api, k, &sc.name) {
-            Ok((found, art)) if !art.is_empty() => {
-                note = format!(" Its pictures are from SteamGridDB (\"{found}\").");
-                art
-            }
-            Ok(_) => {
-                note = " SteamGridDB had no pictures for it: they're made from the game's icon.".into();
-                Vec::new()
-            }
-            Err(e) => {
-                note = format!(" No pictures from SteamGridDB ({e}): they're made from the game's icon.");
-                Vec::new()
-            }
+            Ok((found, art)) if !art.is_empty() => (art, ArtFrom::Sgdb(found)),
+            Ok(_) => (Vec::new(), ArtFrom::SgdbNone),
+            Err(e) => (Vec::new(), ArtFrom::SgdbFailed(e)),
         },
     };
     // What SteamGridDB didn't have, from the icon.
@@ -442,15 +512,28 @@ pub fn add_with(sc: &Shortcut, icon: Option<&[u8]>, key: Option<&str>, fetch: &d
         // Whole or not at all: it holds the player's other shortcuts too.
         swrc_profiles::write_atomic(&path, &new).map_err(|e| format!("could not write {}: {e}", path.display()))?;
     }
-    if kept > 0 {
-        note.push_str(&format!(" {kept} picture{} you set yourself stayed.", if kept == 1 { "" } else { "s" }));
+    Ok(Added { name: sc.name.clone(), art: from, kept })
+}
+
+/// Whether Steam is running here now (then a new shortcut shows only
+/// after it restarts).
+pub fn steam_running() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq steam.exe", "/NH"])
+            .creation_flags(0x0800_0000)
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("steam.exe"))
     }
-    let restart = if cfg!(windows) {
-        "Restart Steam to see it in your library."
-    } else {
-        "Restart Steam to see it in your library (in Game Mode: Steam button > Power > Restart Steam). It's under Non-Steam."
-    };
-    Ok(format!("Added \"{}\" to Steam. {restart}{note}", sc.name))
+    #[cfg(not(windows))]
+    {
+        std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|e| {
+            e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit())
+                && std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| matches!(c.trim(), "steam" | "steamwebhelper"))
+        })
+    }
 }
 
 /// shortcuts.vdf; None only when there is none. One that is there but can't
@@ -772,6 +855,49 @@ mod tests {
         let said = add_with(&sc, Some(&jpeg()), Some("k"), &down, "API", std::slice::from_ref(&acc)).unwrap();
         assert!(said.contains("No pictures from SteamGridDB"), "{said}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Another program's shortcut of the same name stays, and Homeport's own
+    /// keeps what the player set on it.
+    #[test]
+    fn adding_again_keeps_what_is_the_players() {
+        let gui = |to: &str| Shortcut { exe: r"C:\Homeport\swrc-gui.exe".into(), args: vec!["--launch".into(), to.into()], ..sc("Pokemon Shield") };
+        let theirs = Shortcut { exe: r"C:\Emulation\ryujinx.exe".into(), ..sc("Pokemon Shield") };
+        let one = with_shortcut(None, &theirs).unwrap();
+        let two = with_shortcut(Some(&one), &gui("A")).unwrap();
+        let maps = |vdf: &[u8]| -> Vec<Vec<(String, Value)>> {
+            let root = parse_map(vdf, &mut 0).unwrap();
+            let Value::Map(list) = &root[0].1 else { panic!() };
+            list.iter().map(|(_, e)| if let Value::Map(m) = e { m.clone() } else { panic!() }).collect()
+        };
+        assert_eq!(maps(&two).len(), 2);
+        assert_eq!(maps(&two)[0], theirs.entry());
+        // Hidden, in a collection, played, with options before Homeport's.
+        let mut root = parse_map(&two, &mut 0).unwrap();
+        {
+            let Value::Map(list) = &mut root[0].1 else { panic!() };
+            let Value::Map(m) = &mut list[1].1 else { panic!() };
+            for (k, v) in m.iter_mut() {
+                match k.as_str() {
+                    "IsHidden" => *v = Value::Int(1),
+                    "LastPlayTime" => *v = Value::Int(77),
+                    "tags" => *v = Value::Map(vec![("0".into(), Value::Str(b"Favourites".to_vec()))]),
+                    "LaunchOptions" => *v = Value::Str(b"gamemoderun %command% \"--launch\" \"A\"".to_vec()),
+                    _ => {}
+                }
+            }
+        }
+        let mut set = Vec::new();
+        write_map(&root, &mut set);
+        assert_eq!(with_shortcut(Some(&set), &gui("A")).unwrap(), set, "added again: as the player has it");
+        // The game is elsewhere now: its options follow, the rest stays.
+        let moved = maps(&with_shortcut(Some(&set), &gui("B")).unwrap());
+        let get = |k: &str| moved[1].iter().find(|(n, _)| n == k).unwrap().1.clone();
+        assert_eq!(get("LaunchOptions"), Value::Str(b"\"--launch\" \"B\"".to_vec()));
+        assert_eq!((get("IsHidden"), get("LastPlayTime")), (Value::Int(1), Value::Int(77)));
+        for (exe, ours) in [("\"/home/deck/homeport/swrc\"", true), (r"D:\x\Play.bat", true), ("/usr/bin/retroarch", false), ("", false), ("swrc-gui-other", false)] {
+            assert_eq!(is_ours(exe), ours, "{exe}");
+        }
     }
 
     /// Moving Bayonetta leaves Bayonetta 2's shortcut alone.

@@ -42,6 +42,63 @@ pub struct Remote {
     pub device: String,
     /// The profiles that have played it (ids, 32 hex digits).
     pub players: Vec<String>,
+    /// Slot::base: which copy it was played on from. Not there in records of
+    /// Homeport 0.4.1 and before (which leave it out when they pass one on).
+    pub base: Option<u64>,
+}
+
+/// What becomes of a save that is both here and elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fate {
+    /// The same copy.
+    Same,
+    /// Ours goes on from theirs (or theirs says nothing new).
+    Ours,
+    /// Theirs goes on from ours.
+    Theirs,
+    /// Each holds something the other doesn't: both are kept.
+    Both,
+}
+
+/// Compares save `s` here with the copy `r` elsewhere. Which one was closed
+/// last doesn't decide it alone: a game left open while the save was played
+/// on another computer is closed last, and doesn't hold that session.
+pub fn fate(s: &Slot, r: &Remote) -> Fate {
+    if r.last_played == s.last_played && s.progress() == s.last_played {
+        // Two sessions that got the same time by chance (a clock put back, the
+        // same second): made on two computers, and never matched.
+        let chance = s.synced > 0 && s.synced < s.last_played && Remote::of(s).device != r.device;
+        return if chance { Fate::Both } else { Fate::Same };
+    }
+    // Played here since the two last matched (0.4.1 and before could give
+    // that session an earlier time, by a clock that was behind).
+    let ours = s.synced > 0 && (s.progress() > s.synced || s.last_played < s.synced);
+    // Never matched, and nothing says where either comes from: a game's
+    // folder copied to another computer by hand, played on both since.
+    let strangers = s.synced == 0 && s.base == 0 && r.base.is_none() && s.progress() > 0 && r.last_played > 0;
+    if strangers {
+        return Fate::Both;
+    }
+    if r.last_played > s.last_played {
+        // Theirs was played on from a copy older than ours.
+        let past_ours = match r.base {
+            Some(b) => b < s.last_played,
+            // Homeport 0.4.1 and before doesn't say. Its times tell most of
+            // it: played on from ours, it was played for longer in all, by no
+            // more than the time since. (A game left open there from before
+            // the last session here was open for longer than that.)
+            None => r.play_secs < s.play_secs || r.play_secs - s.play_secs > r.last_played - s.last_played + 2,
+        };
+        return if ours || past_ours { Fate::Both } else { Fate::Theirs };
+    }
+    // Older than ours, yet newer than when they last matched, or than the
+    // copy ours was played on from (ours went to the sync folder, but its
+    // list was replaced by the one that has theirs): ours doesn't hold it.
+    let aside = (ours && r.last_played > s.synced) || (s.base > 0 && r.last_played > s.base);
+    // Homeport 0.4.1 and before takes the time from the clock, also when that
+    // is behind ours: played for longer, theirs has a session ours doesn't.
+    let slow_clock = r.base.is_none() && r.play_secs > s.play_secs;
+    if aside || slow_clock { Fate::Both } else { Fate::Ours }
 }
 
 impl Remote {
@@ -53,11 +110,16 @@ impl Remote {
             play_secs: s.play_secs,
             device: if s.device.is_empty() { device_name() } else { s.device.clone() },
             players: s.players.clone(),
+            base: Some(s.base).filter(|b| *b > 0),
         }
     }
 
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({ "uid": self.uid, "name": self.name, "last_played": self.last_played, "play_secs": self.play_secs, "device": self.device, "players": self.players })
+        let mut v = serde_json::json!({ "uid": self.uid, "name": self.name, "last_played": self.last_played, "play_secs": self.play_secs, "device": self.device, "players": self.players });
+        if let Some(b) = self.base {
+            v["base"] = b.into();
+        }
+        v
     }
 
     pub fn from_json(s: &serde_json::Value) -> Option<Remote> {
@@ -71,7 +133,23 @@ impl Remote {
             play_secs: num("play_secs"),
             device: text("device").chars().take(60).collect(),
             players: swrc_profiles::parse_players(s.get("players").unwrap_or(&serde_json::Value::Null)),
+            base: s.get("base").and_then(|x| x.as_u64()),
         })
+    }
+}
+
+/// Whether this computer, linked with the one that has `r`, brings `r` in.
+/// When both were played, one of the two makes the second save (the one
+/// whose copy is older): both doing it at once made every save twice.
+pub fn fetch(s: &Slot, r: &Remote) -> bool {
+    match fate(s, r) {
+        Fate::Same | Fate::Ours => false,
+        Fate::Theirs => true,
+        // Homeport 0.4.1 and before may replace its own with ours, where this
+        // one keeps both.
+        Fate::Both if r.base.is_none() => true,
+        Fate::Both if r.last_played == s.last_played => Remote::of(s).device < r.device,
+        Fate::Both => r.last_played > s.last_played,
     }
 }
 
@@ -259,6 +337,7 @@ fn remote_of(s: &serde_json::Value) -> Option<Remote> {
         play_secs: num("play_secs"),
         device: text("device"),
         players: swrc_profiles::parse_players(s.get("players").unwrap_or(&serde_json::Value::Null)),
+        base: s.get("base").and_then(|x| x.as_u64()),
     })
 }
 
@@ -266,7 +345,7 @@ fn write_listed(dir: &Path, saves: &[Listed]) -> std::io::Result<()> {
     let list: Vec<serde_json::Value> = saves
         .iter()
         .map(|Listed { r, manifest, unread }| {
-            let mut v = serde_json::json!({ "uid": r.uid, "name": r.name, "last_played": r.last_played, "play_secs": r.play_secs, "device": r.device, "players": r.players });
+            let mut v = r.to_json();
             if let Some(m) = manifest {
                 v["manifest"] = m.to_json();
             } else if let Some(u) = unread {
@@ -348,7 +427,9 @@ pub(crate) fn recover(to: &Path) -> std::io::Result<()> {
 
 pub fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
-    for e in std::fs::read_dir(from)?.flatten() {
+    for e in std::fs::read_dir(from)? {
+        // (One that can't be read: the copy fails, rather than lack a file.)
+        let e = e?;
         let target = to.join(e.file_name());
         if e.file_type()?.is_dir() {
             copy_dir(&e.path(), &target)?;
@@ -380,12 +461,17 @@ pub fn bring_in(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thumb:
 
 /// As `bring_in`, taking only the files `only` lists when given.
 fn bring_in_listed(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thumb: &Path, only: Option<&Manifest>) -> Option<String> {
+    // The list here couldn't be read: nothing is decided by it.
+    if slots.known().is_err() {
+        return None;
+    }
     // Removed here: it stays removed here (the other computer keeps it).
     if slots.removed.contains(&r.uid) {
         return None;
     }
-    match slots.slots.iter().position(|s| s.uid == r.uid) {
-        Some(i) if r.last_played > slots.slots[i].last_played && slots.slots[i].synced > 0 && slots.slots[i].last_played > slots.slots[i].synced => {
+    let at = slots.slots.iter().position(|s| s.uid == r.uid);
+    match at.map(|i| (i, fate(&slots.slots[i], r))) {
+        Some((i, Fate::Both)) => {
             // Played here and there since they last matched: neither copy
             // replaces the other. This one carries on under a new id and a
             // name saying where it's from; theirs comes in as itself.
@@ -394,7 +480,8 @@ fn bring_in_listed(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thu
             let forked = slots.unique_name(&format!("{} ({here_name})", mine.name), "", "");
             let s = &mut slots.slots[i];
             s.uid = crate::games::new_uid();
-            s.synced = 0;
+            (s.synced, s.base) = (0, 0);
+            s.last_played = s.progress();
             s.name = forked.clone();
             let added = add_new(game, slots, r, files, thumb, only)?;
             Some(format!(
@@ -402,15 +489,20 @@ fn bring_in_listed(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thu
                 r.name
             ))
         }
-        Some(i) if r.last_played > slots.slots[i].last_played => {
+        Some((i, Fate::Theirs)) => {
             let local = slots.slots[i].clone();
             let here = game.join(&local.dir);
             if here.exists() {
-                let safe: String = local.name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
-                let to = game.join("save_backups").join(format!("before_sync_{safe}_{}", now_secs()));
+                let to = crate::games::backup_path(game, "before_sync", &local.name);
                 if std::fs::create_dir_all(game.join("save_backups")).is_err() || copy_dir(&here, &to).is_err() {
+                    // Half a copy would be offered as a backup.
+                    let _ = std::fs::remove_dir_all(&to);
                     return None;
                 }
+            }
+            // Started while that was copied: the save waits.
+            if crate::net::not_running(game).is_err() {
+                return None;
             }
             replace_dir(files, &here, only).ok()?;
             let _ = std::fs::create_dir_all(game.join("save_thumbs"));
@@ -418,10 +510,11 @@ fn bring_in_listed(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thu
             let name = slots.unique_name(&r.name, &r.uid, &r.device);
             let s = &mut slots.slots[i];
             (s.name, s.last_played, s.play_secs, s.device, s.synced) = (name, r.last_played, r.play_secs, r.device.clone(), r.last_played);
+            (s.base, s.saved_at) = (r.base.unwrap_or(0), s.saved_at.min(r.last_played));
             s.players = swrc_profiles::union_players(&s.players, &r.players);
             Some(format!("\"{}\" brought up to date from {}.", r.name, r.device))
         }
-        Some(i) => {
+        Some((i, _)) => {
             // The same here and there: they match as of now.
             if slots.slots[i].last_played == r.last_played {
                 slots.slots[i].synced = r.last_played;
@@ -459,6 +552,7 @@ fn add_new(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thumb: &Pat
             let _ = std::fs::copy(thumb, thumb_path(game, &id));
             let s = slots.slots.iter_mut().find(|s| s.id == id).unwrap();
             (s.uid, s.last_played, s.play_secs, s.device, s.synced) = (r.uid.clone(), r.last_played, r.play_secs, r.device.clone(), r.last_played);
+            (s.base, s.saved_at) = (r.base.unwrap_or(0), 0);
             s.players = r.players.clone();
             Some(format!("\"{name}\" added from {}.", r.device))
         }
@@ -478,27 +572,41 @@ pub fn pull(game: &Path, root: &Path) -> Vec<String> {
     let mut notes = Vec::new();
     let _lock = crate::games::lock_saves(game);
     let mut slots = Slots::load(game);
+    if slots.known().is_err() {
+        return notes;
+    }
+    let before = slots.clone();
     for Listed { r, manifest, unread } in read_listed(&dir).unwrap_or_default() {
         let files = dir.join(&r.uid);
         if !files.is_dir() || unread.is_some() {
             continue; // not arrived yet (or listed in a way this can't check)
         }
-        // Brought in only when newer (or new) here: then only once all of
+        // Brought in only when it has something new: then only once all of
         // its files have arrived as listed.
-        let wanted = !slots.slots.iter().any(|s| s.uid == r.uid && s.last_played >= r.last_played);
+        let wanted = slots.slots.iter().find(|s| s.uid == r.uid).is_none_or(|s| matches!(fate(s, &r), Fate::Theirs | Fate::Both));
         if wanted && manifest.as_ref().is_some_and(|m| !m.matches(&files)) {
             continue; // not all arrived yet
         }
         notes.extend(bring_in_listed(game, &mut slots, &r, &files, &dir.join(format!("{}.png", r.uid)), manifest.as_ref()));
     }
     slots.store(game);
+    drop(_lock);
+    // Ours of a save kept twice goes there under its new id.
+    for s in &slots.slots {
+        if before.slots.iter().any(|b| b.id == s.id && b.uid != s.uid) && !read_listed(&dir).unwrap_or_default().iter().any(|l| l.r.uid == s.uid) {
+            let _ = push(game, root, &s.id);
+        }
+    }
     notes
 }
 
 /// Puts save `id` into the sync folder (its files, picture and record).
 pub fn push(game: &Path, root: &Path, id: &str) -> Result<(), String> {
+    // Never a save that is being written.
+    crate::net::not_running(game)?;
     let dir = game_dir(game, root).ok_or("prepare the game first")?;
     let slots = Slots::load(game);
+    slots.known()?;
     let s: &Slot = slots.get(id).ok_or("no such save")?;
     let here = game.join(&s.dir);
     if !here.is_dir() {
@@ -507,13 +615,35 @@ pub fn push(game: &Path, root: &Path, id: &str) -> Result<(), String> {
     // A list that can't be read (half arrived, damaged) isn't written
     // over: the other computers' saves are in it.
     let mut remote = read_listed(&dir).ok_or("the sync folder's save list can't be read just now; it syncs next time")?;
-    // Never replace a newer save from elsewhere (it's pulled first).
-    if remote.iter().any(|l| l.r.uid == s.uid && l.r.last_played > s.last_played) {
-        return Ok(());
-    }
+    // Never replace something from elsewhere that this save doesn't hold:
+    // it comes in first (kept beside ours when both were played). Files that
+    // haven't all arrived yet: both wait for the next sync.
+    let news = |s: &Slot, list: &[Listed]| list.iter().any(|l| l.r.uid == s.uid && matches!(fate(s, &l.r), Fate::Theirs | Fate::Both));
+    let brought;
+    let s = if news(s, &remote) {
+        pull(game, root);
+        brought = Slots::load(game);
+        let s = brought.get(id).ok_or("no such save")?;
+        remote = read_listed(&dir).ok_or("the sync folder's save list can't be read just now; it syncs next time")?;
+        if news(s, &remote) || remote.iter().any(|l| l.r.uid == s.uid && l.r.last_played == s.last_played) {
+            return Ok(());
+        }
+        s
+    } else {
+        s
+    };
     let there = dir.join(&s.uid);
+    let as_it_was = || {
+        let now = Slots::load(game);
+        crate::net::not_running(game).is_ok() && now.get(id).is_some_and(|n| (&n.uid, n.last_played, n.saved_at) == (&s.uid, s.last_played, s.saved_at))
+    };
     replace_dir(&here, &there, None).map_err(|e| format!("could not sync the save: {e}"))?;
     let manifest = Manifest::of(&there).map_err(|e| format!("could not sync the save: {e}"))?;
+    // Played, or replaced, while it was copied: not listed (the files there
+    // don't match the list, so nobody takes them); it goes again after.
+    if !as_it_was() {
+        return Err("the save changed while it was copied; it syncs next time".into());
+    }
     let _ = std::fs::copy(thumb_path(game, id), dir.join(format!("{}.png", s.uid)));
     let rec = Listed { r: Remote::of(s), manifest: Some(manifest), unread: None };
     match remote.iter_mut().find(|l| l.r.uid == s.uid) {
@@ -521,16 +651,17 @@ pub fn push(game: &Path, root: &Path, id: &str) -> Result<(), String> {
         None => remote.push(rec),
     }
     write_listed(&dir, &remote).map_err(|e| format!("could not sync the save list: {e}"))?;
-    mark_synced(game, id);
+    mark_synced(game, &s.uid, s.last_played);
     Ok(())
 }
 
-/// Save `id` matches the other computers' copy as of its last play.
-pub fn mark_synced(game: &Path, id: &str) {
+/// The other computers have save `uid` as of `last_played` (what was sent: it
+/// may have been played again since).
+pub fn mark_synced(game: &Path, uid: &str, last_played: u64) {
     let _lock = crate::games::lock_saves(game);
     let mut all = Slots::load(game);
-    if let Some(s) = all.slots.iter_mut().find(|s| s.id == id) {
-        s.synced = s.last_played;
+    if let Some(s) = all.slots.iter_mut().find(|s| s.uid == uid && s.synced != last_played && last_played <= s.last_played) {
+        s.synced = last_played;
         all.store(game);
     }
 }
@@ -687,6 +818,7 @@ mod tests {
             play_secs: 9,
             device: "Steam Deck".into(),
             players: vec![swrc_profiles::hex(&swrc_profiles::local_user_id(2))],
+            base: None,
         };
         let note = bring_in(&game, &mut slots, &theirs, &incoming, &thumb).unwrap();
         assert!(note.contains("both are kept"), "{note}");
@@ -708,6 +840,7 @@ mod tests {
             play_secs: 1,
             device: "Steam Deck".into(),
             players: Vec::new(),
+            base: None,
         };
         bring_in(&game, &mut slots, &other, &incoming, &thumb).unwrap();
         let names: Vec<&str> = slots.slots.iter().map(|s| s.name.as_str()).collect();
@@ -807,6 +940,212 @@ mod tests {
         assert_eq!(std::fs::read(base.join("save").join("other")).unwrap(), b"newer");
         assert!(!base.join("save.replaced").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Which copy goes on from which (times as if the clocks ran 100, 200...).
+    #[test]
+    fn what_becomes_of_a_save() {
+        let slot = |last_played, synced, saved_at| {
+            let mut s = Slots::load(Path::new("nowhere")).slots[0].clone();
+            (s.last_played, s.synced, s.saved_at) = (last_played, synced, saved_at);
+            s
+        };
+        let theirs = |last_played, base| {
+            let mut r = Remote::of(&slot(last_played, 0, 0));
+            r.base = base;
+            r
+        };
+        for (what, s, r, want) in [
+            ("the same", slot(100, 100, 90), theirs(100, None), Fate::Same),
+            ("theirs goes on from ours", slot(100, 100, 90), theirs(200, Some(100)), Fate::Theirs),
+            ("the same, told by 0.4.0", slot(100, 100, 90), theirs(200, None), Fate::Theirs),
+            ("theirs went on twice", slot(100, 100, 90), theirs(300, Some(200)), Fate::Theirs),
+            ("a game left open since before ours", slot(150, 150, 140), theirs(200, Some(100)), Fate::Both),
+            ("ours was left open; theirs is the older", slot(200, 100, 190), theirs(150, Some(100)), Fate::Both),
+            ("both played", slot(150, 100, 0), theirs(200, None), Fate::Both),
+            ("ours goes on from theirs", slot(200, 100, 0), theirs(100, None), Fate::Ours),
+            ("ours was never recorded (the battery)", slot(100, 100, 150), theirs(200, None), Fate::Both),
+            ("theirs is an old copy", slot(200, 200, 0), theirs(150, None), Fate::Ours),
+        ] {
+            assert_eq!(fate(&s, &r), want, "{what}");
+        }
+        // Homeport 0.4.0 doesn't say what its copy was played on from.
+        let mut s = slot(1000, 1000, 0);
+        s.play_secs = 500;
+        for (last, secs, want) in [
+            (2000, 900, Fate::Theirs),
+            (2000, 1500, Fate::Theirs),
+            // Open since before ours was closed.
+            (1100, 700, Fate::Both),
+            // Never had our last session.
+            (2000, 450, Fate::Both),
+        ] {
+            let mut r = theirs(last, None);
+            r.play_secs = secs;
+            assert_eq!(fate(&s, &r), want, "{last} {secs}");
+            assert!(fetch(&s, &r));
+        }
+        assert!(!fetch(&slot(200, 100, 190), &theirs(150, Some(100))) && fetch(&slot(150, 100, 0), &theirs(200, None)));
+        // The same time by chance, on another computer; or our own copy,
+        // pushed when the note of it was lost.
+        let mut r = theirs(150, Some(100));
+        assert_eq!(fate(&slot(150, 100, 0), &r), Fate::Same);
+        r.device = "Another".into();
+        assert_eq!(fate(&slot(150, 100, 0), &r), Fate::Both);
+        assert_eq!(fate(&slot(150, 150, 0), &r), Fate::Same);
+    }
+
+    /// Ways two computers' saves can have parted that only their times don't
+    /// show.
+    #[test]
+    fn sessions_made_apart_are_both_kept() {
+        let slot = |last_played, synced, base, play_secs| {
+            let mut s = Slots::load(Path::new("nowhere")).slots[0].clone();
+            (s.last_played, s.synced, s.base, s.play_secs) = (last_played, synced, base, play_secs);
+            s
+        };
+        // The game's folder was copied to the other computer by hand and
+        // played on both; neither ever synced (Homeport 0.4.1's records).
+        let (pc, deck) = (slot(150, 0, 0, 140), slot(200, 0, 0, 160));
+        assert_eq!((fate(&pc, &Remote::of(&deck)), fate(&deck, &Remote::of(&pc))), (Fate::Both, Fate::Both));
+        // Both went to the sync folder from 100 while offline, and one list
+        // replaced the other: 200 stands here, theirs of 150 is in the folder.
+        let (pc, deck) = (slot(200, 200, 100, 0), slot(150, 150, 100, 0));
+        assert_eq!((fate(&pc, &Remote::of(&deck)), fate(&deck, &Remote::of(&pc))), (Fate::Both, Fate::Both));
+        // A copy ours was played on from.
+        assert_eq!(fate(&slot(200, 200, 150, 0), &Remote::of(&deck)), Fate::Ours);
+        // Homeport 0.4.1 with a clock behind ours: earlier, but played longer.
+        let mut r = Remote::of(&slot(500, 1000, 0, 90));
+        r.base = None;
+        let ours = slot(1000, 1000, 900, 60);
+        assert_eq!((fate(&ours, &r), fetch(&ours, &r)), (Fate::Both, true));
+        // That one after its update to this version.
+        assert_eq!(fate(&slot(500, 1000, 0, 90), &Remote::of(&slot(1100, 1100, 1000, 70))), Fate::Both);
+        // Homeport 0.4.1 there would replace its own: this one takes it in.
+        r.last_played = 950;
+        assert!(fetch(&slot(1000, 900, 0, 95), &r));
+    }
+
+    /// A folder copied by hand, played there only: brought up to date.
+    #[test]
+    fn a_copied_folder_goes_on() {
+        use crate::games::Before;
+        let base = std::env::temp_dir().join(format!("hp_copied_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (pc, deck) = (base.join("pc"), base.join("deck"));
+        std::fs::create_dir_all(pc.join("save")).unwrap();
+        std::fs::write(pc.join("save/main"), "one").unwrap();
+        let mut all = Slots::load(&pc);
+        all.slots[0].last_played = now_secs() - 1000;
+        all.store(&pc);
+        copy_dir(&pc, &deck).unwrap();
+        let play = |g: &Path, what: &str| {
+            let before = Before::look(g);
+            std::fs::write(g.join("save/main"), what).unwrap();
+            Slots::finish_session(g, "1", 5, &before);
+            Slots::load(g).slots[0].clone()
+        };
+        play(&deck, "deck");
+        let d = play(&deck, "deck again");
+        let p = Slots::load(&pc).slots[0].clone();
+        assert_eq!(fate(&p, &Remote::of(&d)), Fate::Theirs);
+        assert_eq!(fate(&d, &Remote::of(&p)), Fate::Ours);
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let p = play(&pc, "pc, too");
+        assert_eq!((fate(&p, &Remote::of(&d)), fate(&d, &Remote::of(&p))), (Fate::Both, Fate::Both));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A file of the save here can't be read: no half backup is left to be
+    /// restored, and the save isn't replaced.
+    #[test]
+    fn half_a_backup_is_none() {
+        let base = std::env::temp_dir().join(format!("hp_half_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (g, files) = (base.join("pc"), base.join("in"));
+        for d in [&g.join("save"), &files] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(g.join("save/a"), "a").unwrap();
+        std::fs::write(g.join("save/b"), "b").unwrap();
+        std::fs::write(files.join("a"), "new").unwrap();
+        #[cfg(windows)]
+        let _held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(g.join("save/b")).unwrap()
+        };
+        // (Root reads anything: a link to nowhere instead.)
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("nowhere", g.join("save/c")).unwrap();
+        let mut slots = Slots::load(&g);
+        (slots.slots[0].last_played, slots.slots[0].synced) = (100, 100);
+        let mut r = Remote::of(&slots.slots[0]);
+        (r.last_played, r.base) = (200, Some(100));
+        assert!(bring_in(&g, &mut slots, &r, &files, &base.join("none.png")).is_none());
+        assert_eq!(std::fs::read(g.join("save/a")).unwrap(), b"a");
+        assert_eq!(slots.slots[0].last_played, 100);
+        assert_eq!(crate::games::backups(&g), []);
+        #[cfg(windows)]
+        drop(_held);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The game stays open here while the save is played elsewhere, and is
+    /// closed last: nothing of either is lost, on either computer.
+    #[test]
+    fn a_game_left_open_replaces_nothing() {
+        use crate::games::Before;
+        for played in [true, false] {
+            let base = std::env::temp_dir().join(format!("hp_open_{played}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let (pc, deck, root) = (base.join("pc"), base.join("deck"), base.join("sync"));
+            for g in [&pc, &deck, &root] {
+                std::fs::create_dir_all(g).unwrap();
+                std::fs::write(g.join("meta.json"), r#"{"title_id":"01008db008c2c000"}"#).unwrap();
+            }
+            let session = |g: &Path, write: Option<&str>| {
+                let id = Slots::load(g).current;
+                let before = Before::look(g);
+                if let Some(w) = write {
+                    let dir = g.join(&Slots::load(g).get(&id).unwrap().dir);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join("main"), w).unwrap();
+                }
+                Slots::finish_session(g, &id, 60, &before);
+                push(g, &root, &id).unwrap();
+            };
+            let all = |g: &Path| {
+                let mut v: Vec<String> = Slots::load(g).slots.iter().map(|s| std::fs::read_to_string(g.join(&s.dir).join("main")).unwrap()).collect();
+                v.sort();
+                v
+            };
+            session(&pc, Some("start"));
+            pull(&deck, &root);
+            assert_eq!(all(&deck), ["start"]);
+            // (These two have one name: only the time tells their sessions apart.)
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            // The PC's game is open from here.
+            let before = Before::look(&pc);
+            session(&deck, Some("the deck's"));
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            if played {
+                std::fs::write(pc.join("save/main"), "the pc's").unwrap();
+            }
+            Slots::finish_session(&pc, "1", 60, &before);
+            push(&pc, &root, "1").unwrap();
+            pull(&deck, &root);
+            pull(&pc, &root);
+            let want: &[&str] = if played { &["the deck's", "the pc's"] } else { &["the deck's"] };
+            assert_eq!((all(&pc), all(&deck)), (want.iter().map(|s| s.to_string()).collect(), want.iter().map(|s| s.to_string()).collect()));
+            // In step now: nothing more happens.
+            assert!(pull(&pc, &root).is_empty() && pull(&deck, &root).is_empty());
+            // And playing on goes from one to the other as always.
+            session(&deck, Some("the deck's, later"));
+            assert_eq!(pull(&pc, &root).len(), 1);
+            assert!(all(&pc).contains(&"the deck's, later".to_owned()));
+            assert_eq!(all(&pc).len(), want.len());
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
     #[test]

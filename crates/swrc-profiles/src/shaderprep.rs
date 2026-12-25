@@ -25,9 +25,14 @@ const VERSIONS: &[(u64, u32)] = &[
     (0x0100_8cf0_1baa_c000, 1), // The Legend of Zelda: Echoes of Wisdom
     (0x0100_1f50_10df_a000, 1), // Pokémon Legends: Arceus
     (0x0100_6bb0_0c6f_0000, 1), // The Legend of Zelda: Link's Awakening
-    (0x0100_6f80_0232_6000, 1), // Animal Crossing: New Horizons
-    (0x0100_2860_0ebd_a000, 1), // Super Mario 3D World + Bowser's Fury
+    // 0.4.4: Animal Crossing's 0x848 shader archives and programs alike,
+    // Sword and Shield's packs, 3D World's agl shaders (SARCs in SARCs).
+    (0x0100_6f80_0232_6000, 2), // Animal Crossing: New Horizons
+    (0x0100_2860_0ebd_a000, 2), // Super Mario 3D World + Bowser's Fury (0.4.4: agl's, a list)
     (0x0100_0000_0001_0000, 1), // Super Mario Odyssey
+    (0x0100_7ef0_0011_e000, 1), // Zelda: Breath of the Wild (0.4.4: agl's)
+    (0x0100_8db0_08c2_c000, 1), // Pokémon Shield
+    (0x0100_abf0_0896_8000, 1), // Pokémon Sword
 ];
 
 /// The shader step's version for `title`.

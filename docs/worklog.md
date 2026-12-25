@@ -3753,3 +3753,62 @@ The Kirby work above (branch kirby-drawdist) moved onto 0.4.1, then widened.
   (Devices::new is only made with a window), so a run with "anisotropy = 1"
   in SWRC_SETTINGS still filtered at 4x, and headless PC runs aren't at the
   PC's 16x. SWRC_ANISOTROPY=<n> now sets it for any run.
+
+# Pokémon Shining Pearl: "pale colours" are the console's own (23 December, branch bdsp-colour)
+
+- No fault and no code change. The note came from comparing a morning
+  picture with one deep-green website picture of unknown origin. Against
+  launch-week Switch footage of the same views at the same time of day the
+  colours are the same (mean RGB; ours at 16x filtering):
+  - afternoon, Twinleaf Town, lawn 141,191,96 on the console, 141,190,93
+    ours; path 183,148,86 and 182,144,85; mean saturation 142 and 142.
+  - night, lawn 78,129,87 and 76,131,91; path 123,102,85 and 126,106,88;
+    saturation 108 and 108.
+  - bedroom, rug 247,173,59 and 247,174,60.
+- The game changes its grading by the hour: at 7:00 and 9:00 the town's
+  mean saturation is 95, from noon 142. Morning footage is as pale (93-108).
+  Its bright tones are 5-9% brighter than ours, but that recording is also
+  5-6% brighter than another console recording in the same indoor room, so
+  most of it is the recording. No second morning recording was found.
+- The first battle was compared with an older 4x picture only: same look,
+  grass 97,166,107 ours and 92,174,104 in that same bright recording.
+- To compare, set the in-game hour with SWRC_TIMEZONE (a POSIX string such
+  as XXX+7). Never judge a day/night game's colours without it.
+
+# Kirby and the Forgotten Land at 60 fps (23-24 December, branch kirby60)
+
+- The engine steps by measured time (in 60ths of a second, averaged over
+  four frames), and its stage scripts already know Fps60. With the setting
+  on, four bytes of basil/Scn.bin are read as other values
+  (quirks::kirby_sixty, fs::edit_file; nothing on disk changes): the start
+  mode, the mode set when the pause menu closes (the game's own pause menu
+  runs at 60 and went back to 30 after it), and Shotzo's and Gigatzo's aim,
+  which counts 30 updates. Those scripts are the same bytes in 1.0.0 and
+  1.1.0; only 1.0.0 was run. nxnative described the controller script.
+- Scripts that still count updates: Sir Kibble's cutter effect, the car's
+  wall hits during a boost, the parade car's culling. A few turns are
+  smoothed per update (queueing Waddle Dees, a big water enemy on a slope,
+  the Warp Star's camera). Left alone; not looked at in play.
+- Below 20 fps the game slows down, at 30 as at 60: a step is at most three
+  60ths.
+- PC, the same buttons by the clock, 30 against 60: jumps the same height
+  (3.389 / 3.391 held, 2.550 / 2.550 tapped, from where Kirby stood) and
+  time in the air; the beach scene's cut at 21.3 and 21.2 s and its sound at
+  the same offset throughout; 104 s from the beach to the first building,
+  pictures every 4 s: Kirby in the same places.
+- Played at 60 by steering (PC, headless): the town's fight, the world map,
+  Downtown Grassland with the vending machine (Mouthful Mode), cannons that
+  fire straight ahead, most of a fight with Wild Edge (three hits on him,
+  not beaten). A save made at 60 loads with the setting off: the game's own
+  rate reads 30 and no byte is changed.
+- Steam Deck, headless: 16.7 ms a frame on the beach, in the forest and in
+  the early town; the first city street 43-50 fps handheld and 40-45 docked.
+  About 920 draws in 65 passes; recording and submitting them takes 12-13 ms
+  handheld, the GPU 4.5 ms. Graphics memory at most 1.4 GB.
+- Shield and Animal Crossing start and hold 30 fps with this build (fs.rs,
+  input.rs and nvn/cmd.rs are shared).
+- Test traps: live.bmp written to the SD card every 60 frames stalled the
+  Deck 200 ms each time; + presses to skip a scene leave the pause menu open
+  or shut by chance, so a scripted route must close it first.
+- Not tested: timed missions, the cannons that turn, a boss to the end, two
+  players at 60, later stages, a real window in Game Mode, 1.1.0 in play.

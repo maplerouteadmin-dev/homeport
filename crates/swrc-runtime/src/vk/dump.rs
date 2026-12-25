@@ -76,8 +76,11 @@ impl Backend {
     pub fn dump_targets(&mut self, mem: &mut GuestMemory, dir: &std::path::Path) -> usize {
         let _ = std::fs::create_dir_all(dir);
         let keys: Vec<u64> = self.rendered();
+        // SWRC_DUMP_ONLY=<hex addr>[,...]: only these targets (dumps after
+        // every draw stay small).
+        let only = dump_only();
         let mut n = 0;
-        for k in keys {
+        for k in keys.into_iter().filter(|k| only.is_empty() || only.contains(k)) {
             // Read into host memory: writing it back to guest memory (as a
             // download does) overwrote data the game had since put there
             // (Animal Crossing crashed after a dump).
@@ -259,5 +262,17 @@ impl Backend {
                 }
             }
         }
+    }
+}
+
+/// SWRC_DUMP_ONLY=<hex addr>[,...]: only these targets are dumped; "bound":
+/// only the draw's own targets (set by SWRC_DUMP_AFTER through DUMP_BOUND).
+pub static DUMP_BOUND: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+pub fn dump_only() -> Vec<u64> {
+    match crate::envs::var("SWRC_DUMP_ONLY") {
+        Some(v) if v.trim() == "bound" => DUMP_BOUND.lock().map(|l| l.clone()).unwrap_or_default(),
+        Some(v) => v.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect(),
+        None => Vec::new(),
     }
 }

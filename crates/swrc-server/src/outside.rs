@@ -45,6 +45,12 @@ fn is_home(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(v4) if v4.is_private() || v4.is_link_local())
 }
 
+/// On this computer or on this home's own network (not a provider's or a
+/// VPN's shared range, where strangers may be).
+pub fn in_this_home(ip: IpAddr) -> bool {
+    is_home(ip) || ip.is_loopback()
+}
+
 /// On this computer, in this home, or on a VPN such as Tailscale
 /// (100.64.0.0/10).
 pub fn is_near(ip: IpAddr) -> bool {

@@ -12,6 +12,7 @@ pub mod jumptable;
 pub mod lift;
 pub mod patch;
 pub mod remote;
+pub mod source_check;
 pub mod tidy;
 
 use serde::Serialize;
@@ -123,7 +124,7 @@ pub fn recompile_set_with_patches(inputs: &[(String, &[u8])], cfg: &Config, patc
     if let Some(d) = &cfg.stream_dir {
         std::fs::create_dir_all(d)?;
     }
-    let (mut files, streamed) = emit::generate_streamed(&prog, &img, cfg.file_insn_budget.unwrap_or(20_000), progress, cfg.stream_dir.as_deref())?;
+    let (mut files, streamed) = emit::generate_streamed(&prog, &img, cfg.file_insn_budget.unwrap_or(20_000), progress, cfg.stream_dir.as_deref(), &cfg.light_modules)?;
     let nro = inputs.len() == 1 && inputs[0].1.get(0x10..0x14) == Some(b"NRO0");
     // Homebrew reads its embedded assets (icon, NACP, RomFS) from its own NRO.
     if nro {

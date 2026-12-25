@@ -582,13 +582,7 @@ fn run_window(
     // Linux: frames presented with Vulkan (see present.rs); drawn with X11
     // when that is not available.
     #[cfg(target_os = "linux")]
-    let mut presenter = match crate::present::Presenter::new(&win) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            eprintln!("[window] Vulkan presentation unavailable ({e}); drawing with X11");
-            None
-        }
-    };
+    let mut screen = crate::present::Screen::new(&win);
     let mut full: Option<fullscreen::Saved> = (cfg!(windows) && crate::graphics::fullscreen()).then_some(fullscreen::Saved);
     // The title shows the figures (Performance > Stats: Title bar).
     let mut titled = false;
@@ -916,23 +910,11 @@ fn run_window(
             crate::graphics::set_shown_size(w, h);
         }
         #[cfg(target_os = "linux")]
-        let presented = match presenter.as_mut() {
-            Some(p) => match p.present(&buf, w, h, crate::graphics::stretch()) {
-                Ok(shown) => {
-                    if let Some((fw, fh)) = shown {
-                        crate::graphics::set_shown_size(fw, fh);
-                    }
-                    win.update();
-                    true
-                }
-                Err(e) => {
-                    eprintln!("[window] Vulkan presentation failed ({e}); drawing with X11");
-                    presenter = None;
-                    false
-                }
-            },
-            None => false,
-        };
+        let presented = screen.present(&win, &buf, w, h, crate::graphics::stretch());
+        #[cfg(target_os = "linux")]
+        if presented {
+            win.update();
+        }
         #[cfg(not(target_os = "linux"))]
         let presented = false;
         let r = if presented {

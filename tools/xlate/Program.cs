@@ -87,7 +87,9 @@ static class SwrcXlate
         public ReadOnlySpan<ulong> GetCode(ulong address, int minimumSize) =>
             MemoryMarshal.Cast<byte, ulong>(new ReadOnlySpan<byte>(_code)[(int)address..]);
         public int QuerySamplerArrayLengthFromPool() => 32;
-        public int QueryTextureArrayLengthFromBuffer(int slot) => 32;
+        // "tex_table" (per game): how many texture handles a table in one of the program's own uniform buffers
+        // holds. An index past the length is clamped to the last entry.
+        public int QueryTextureArrayLengthFromBuffer(int slot) => _job["tex_table"] is JsonNode n ? (int)n : 32;
         public int QueryTextureArrayLengthFromPool() => 32;
 
         string Get(string table, int slot) =>

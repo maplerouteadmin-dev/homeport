@@ -206,7 +206,7 @@ pub fn dialogs() -> Vec<(&'static str, Opener)> {
         ("library_pick", Box::new(|a: &mut SwrcApp| a.open_library_pick(PickFor::Library))),
         ("refusal", Box::new(|a: &mut SwrcApp| {
             (a.page, a.couch.screen) = (Page::SetUp, Screen::SetUp);
-            a.prepare_refusal = Some("Homeport doesn't support this game yet. Vote for it in #vote-next-game.".into());
+            a.prepare_refusal = Some("Homeport doesn't support this game yet. Ask for it on our Discord in #game-requests. #supported-games lists every game Homeport can prepare.".into());
         })),
     ]
 }
@@ -278,12 +278,43 @@ fn walk_every_screen_with_a_pad() {
     home(&mut app);
     app.update_state = UpdateState::Available(updater::Release { version: "9.9.9".into(), notes: "Better things.".into(), files: Vec::new() });
     d.shot(&mut app, "29_home_with_update");
+    // The card it opens with: B leaves it to the menu.
+    d.press(&mut app, Nav::Back);
     d.press(&mut app, Nav::Menu);
     d.shot(&mut app, "30_menu_with_update");
     home(&mut app);
     app.carry_out(&ctx, Do::AddGame);
     d.shot(&mut app, "31_set_up_with_update_banner");
     problems.extend(d.audit(&mut app, "set up with update banner"));
+    // The update didn't go in: a card with Try again, and the menu has it too.
+    app.update_state = UpdateState::NotInstalled("nothing was changed".into(), updater::Release { version: "9.9.9".into(), notes: String::new(), files: Vec::new() });
+    d.shot(&mut app, "32_set_up_with_failed_update");
+    problems.extend(d.audit(&mut app, "set up with failed update"));
+    home(&mut app);
+    d.press(&mut app, Nav::Menu);
+    assert!(app.couch.menus[0].items.iter().any(|i| i.what == Do::InstallUpdate));
+    // While a game is prepared: Cancel on the page, Stop preparing in the menu.
+    app.update_state = UpdateState::Off;
+    (app.running, app.action, app.job_folder) = (true, Some(Action::Prepare), games[1].clone());
+    app.carry_out(&ctx, Do::SetUp(games[3].clone()));
+    d.shot(&mut app, "33_set_up_while_preparing");
+    problems.extend(d.audit(&mut app, "set up while preparing"));
+    home(&mut app);
+    d.press(&mut app, Nav::Menu);
+    d.shot(&mut app, "34_menu_while_preparing");
+    assert!(app.couch.menus[0].items.iter().any(|i| i.what == Do::StopPreparing));
+    app.carry_out(&ctx, Do::StopPreparing);
+    assert!(app.job_stop.load(std::sync::atomic::Ordering::SeqCst));
+    (app.running, app.action) = (false, None);
+    // A Prepare that failed: its report is about that game, not the last one
+    // played.
+    app.play_target = games[0].clone();
+    app.problem = Some(crate::Problem { folder: games[1].clone(), played: false, text: "It stopped.".into() });
+    home(&mut app);
+    d.press(&mut app, Nav::Menu);
+    assert!(app.couch.menus[0].items.iter().any(|i| i.what == Do::Report(games[1].clone())));
+    app.problem = None;
+    home(&mut app);
     // As in Steam's Game Mode: Homeport's own picker, and no other programs.
     pick::force(true);
     home(&mut app);
@@ -907,6 +938,75 @@ fn pad_rings_a_collapsing_header() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Kirby and the Forgotten Land's 60 fps, under Advanced on the game's page:
+/// off to begin with, reached and switched with a controller, given to
+/// `swrc run` while it is on. Other games don't have it. (With
+/// HOMEPORT_PICTURES=folder: pictures of both screens.)
+#[test]
+fn pad_switches_kirbys_sixty() {
+    const LABEL: &str = "60 fps (experimental)";
+    let (root, games) = library("sixty");
+    // (The setting is kept in the settings folder: a test one.)
+    crate::sixty::tests::settings_in(&root);
+    let kirby = games.iter().find(|g| g.ends_with("Kirby and the Forgotten Land")).unwrap().clone();
+    std::fs::write(games::module_path(&kirby), b"x").unwrap();
+    std::fs::create_dir_all(kirby.join("fonts")).unwrap();
+    std::fs::write(kirby.join("fonts").join("a.bfttf"), b"x").unwrap();
+    let given = |f: &Path| {
+        let slot = games::Slots::load(f).slots[0].clone();
+        games::play_args(f, &slot).unwrap().iter().filter(|a| *a == "--fps60").count()
+    };
+    let mut d = if std::env::var_os("HOMEPORT_PICTURES").is_some() { Pad::drawn() } else { Pad::new() };
+    let mut app = couch_app(&mut d, &games);
+    let ctx = d.stage.ctx.clone();
+    let open = |d: &mut Pad, app: &mut SwrcApp, f: &Path| {
+        app.carry_out(&ctx, Do::SetUp(f.to_path_buf()));
+        app.guide = None;
+        d.frames(app, 5);
+        next_to(d, app, "Advanced");
+        d.press(app, Nav::Ok);
+        d.frames(app, 5);
+    };
+    assert_eq!(given(&kirby), 0, "on without being asked");
+    open(&mut d, &mut app, &kirby);
+    next_to(&mut d, &mut app, LABEL);
+    d.shot(&mut app, "sixty_controller_off");
+    d.press(&mut app, Nav::Ok);
+    assert!(sixty::on(&kirby));
+    assert_eq!(given(&kirby), 1);
+    d.shot(&mut app, "sixty_controller_on");
+    // The window has the same switch, clicked with a mouse (tall enough here
+    // to show the whole page).
+    app.full_screen(&ctx, false);
+    d.stage.set_size((1280, 1900));
+    app.carry_out(&ctx, Do::SetUp(kirby.clone()));
+    app.guide = None;
+    let click = |d: &mut Pad, app: &mut SwrcApp, label: &str| {
+        d.frames(app, 5);
+        let at = d.stage.find(label, None).unwrap_or_else(|| panic!("no {label:?} in the window")).center();
+        for events in pictures::Stage::click_events(at) {
+            d.stage.frame(events, false, &mut |ctx| app.frame(ctx));
+        }
+        d.frames(app, 5);
+    };
+    d.frames(&mut app, 5);
+    if d.stage.find(LABEL, None).is_none() {
+        click(&mut d, &mut app, "Advanced");
+    }
+    d.shot(&mut app, "sixty_window_on");
+    click(&mut d, &mut app, LABEL);
+    assert!(!sixty::on(&kirby));
+    assert_eq!(given(&kirby), 0);
+    d.stage.set_size((1280, 800));
+    app.full_screen(&ctx, true);
+    d.frames(&mut app, 5);
+    // Another game's page.
+    home(&mut app);
+    open(&mut d, &mut app, &games[0]);
+    assert!(d.stage.find(LABEL, None).is_none(), "offered in another game");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The game stopped: the window says which file was missing, from swrc's
 /// own error line.
 #[test]
@@ -976,5 +1076,189 @@ fn pad_start_with_for_a_collection() {
     assert_eq!(app.start_with.as_deref(), Some(kh.as_path()));
     d.frames(&mut app, 5);
     assert!(d.stage.find("Kingdom Hearts II Final Mix", None).is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn release(v: &str) -> updater::Release {
+    updater::Release { version: v.into(), notes: "Better things.".into(), files: Vec::new() }
+}
+
+/// What a check of the feed found, as if from its thread.
+fn found(app: &mut SwrcApp, v: Option<&str>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(UpdateMsg::Checked(Ok(v.map(release)))).unwrap();
+    app.update_rx = Some(rx);
+    app.poll_updates();
+}
+
+/// A new Homeport found while Homeport is open: a card on the shelf (Later
+/// first), never over a game; Later hides that version until the next start
+/// (or a check the player asks for); a newer one is offered again; once it
+/// is in, Restart Homeport now. The checks come back every few hours, not
+/// while a game plays.
+#[test]
+fn updates_are_offered_where_the_player_is() {
+    let (root, games) = library("upd");
+    let mut d = Pad::new();
+    let mut app = couch_app(&mut d, &games);
+    let ctx = d.stage.ctx.clone();
+    found(&mut app, Some("9.9.9"));
+    d.frames(&mut app, 5);
+    let menu = app.couch.menus.last().expect("a card for the new Homeport");
+    assert_eq!(menu.title, "Homeport 9.9.9 is ready");
+    assert_eq!((menu.items[0].what.clone(), menu.items[1].what.clone()), (Do::UpdateLater, Do::InstallUpdate));
+    assert_eq!(menu.sel, 0, "Later is chosen first");
+    d.press(&mut app, Nav::Ok);
+    assert!(app.couch.menus.is_empty() && matches!(app.update_state, UpdateState::UpToDate));
+    assert_eq!(app.update_later.as_deref(), Some("9.9.9"));
+    // The next look finds the same one: not offered again...
+    found(&mut app, Some("9.9.9"));
+    d.frames(&mut app, 5);
+    assert!(matches!(app.update_state, UpdateState::UpToDate) && app.couch.menus.is_empty());
+    // ...unless the player asks.
+    app.update_asked = true;
+    found(&mut app, Some("9.9.9"));
+    assert!(matches!(app.update_state, UpdateState::Available(_)));
+    // B on the card closes it; the menu still has the update.
+    home(&mut app);
+    app.couch.update_offered = None;
+    d.frames(&mut app, 5);
+    d.press(&mut app, Nav::Back);
+    assert!(app.couch.menus.is_empty(), "B closes the card");
+    d.frames(&mut app, 5);
+    assert!(app.couch.menus.is_empty(), "and it doesn't come back");
+    d.press(&mut app, Nav::Menu);
+    assert!(app.couch.menus[0].items.iter().any(|i| i.what == Do::InstallUpdate));
+    home(&mut app);
+    // A newer one, found while a game plays: shown once it has closed.
+    (app.running, app.action, app.play_target) = (true, Some(Action::Play), games[0].clone());
+    app.update_state = UpdateState::UpToDate;
+    found(&mut app, Some("9.9.10"));
+    d.frames(&mut app, 10);
+    assert!(app.couch.menus.is_empty(), "nothing over a game");
+    (app.running, app.action) = (false, None);
+    d.frames(&mut app, 5);
+    assert_eq!(app.couch.menus.last().map(|m| m.title.as_str()), Some("Homeport 9.9.10 is ready"));
+    home(&mut app);
+    // Installed: Restart Homeport now (not while a game plays).
+    app.update_state = UpdateState::Installed("9.9.10".into());
+    d.frames(&mut app, 5);
+    let menu = app.couch.menus.last().expect("a card after the update went in");
+    assert_eq!(menu.title, "Homeport 9.9.10 is installed");
+    assert_eq!(menu.items[1].what, Do::Restart);
+    home(&mut app);
+    d.press(&mut app, Nav::Menu);
+    assert!(app.couch.menus[0].items.iter().any(|i| i.what == Do::Restart && i.on));
+    home(&mut app);
+    // The window: the banner has Restart Homeport now, and Later on an offer.
+    app.full_screen(&ctx, false);
+    d.frames(&mut app, 5);
+    assert!(d.stage.find("Restart Homeport now", None).is_some());
+    app.update_state = UpdateState::Available(release("9.9.11"));
+    d.frames(&mut app, 5);
+    assert!(d.stage.find("Update now", None).is_some() && d.stage.find("Later", None).is_some());
+    // The checks again: due, but a game plays -> put off, nothing looked for.
+    app.update_state = UpdateState::UpToDate;
+    app.update_feed = "https://127.0.0.1:9/feed.json".into();
+    (app.running, app.action) = (true, Some(Action::Play));
+    app.update_next = Some(Instant::now() - Duration::from_secs(1));
+    app.check_again_when_due(&ctx);
+    assert!(matches!(app.update_state, UpdateState::UpToDate));
+    assert!(app.update_next.unwrap() > Instant::now() + Duration::from_secs(500));
+    // An answer waits on screen: no check either.
+    (app.running, app.action) = (false, None);
+    app.update_state = UpdateState::Available(release("9.9.11"));
+    app.update_next = Some(Instant::now() - Duration::from_secs(1));
+    app.check_again_when_due(&ctx);
+    assert!(matches!(app.update_state, UpdateState::Available(_)));
+    // Idle: it looks, and the next look is hours away.
+    app.update_feed.clear();
+    app.update_state = UpdateState::Failed("no network".into());
+    app.update_next = Some(Instant::now() - Duration::from_secs(1));
+    app.check_again_when_due(&ctx);
+    assert!(matches!(app.update_state, UpdateState::Off), "it looked (no feed set here)");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Run by hand (a GPU, HOMEPORT_PICTURES): the update card and the restart
+/// card on the shelf, and the window's banners.
+#[test]
+#[ignore]
+fn pictures_of_update_offers() {
+    let (root, games) = library("updpics");
+    let mut d = Pad::drawn();
+    let mut app = couch_app(&mut d, &games);
+    let ctx = d.stage.ctx.clone();
+    app.update_state = UpdateState::Available(release("0.4.4"));
+    d.shot(&mut app, "upd_1_shelf_card");
+    home(&mut app);
+    app.update_state = UpdateState::Installing(2, 4);
+    d.shot(&mut app, "upd_2_shelf_installing");
+    app.update_state = UpdateState::Installed("0.4.4".into());
+    d.shot(&mut app, "upd_3_shelf_restart_card");
+    home(&mut app);
+    d.press(&mut app, Nav::Menu);
+    d.shot(&mut app, "upd_4_menu_restart");
+    home(&mut app);
+    app.full_screen(&ctx, false);
+    app.update_state = UpdateState::Available(release("0.4.4"));
+    d.shot(&mut app, "upd_5_window_banner");
+    app.update_state = UpdateState::Installed("0.4.4".into());
+    d.shot(&mut app, "upd_6_window_restart");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The offer of 60 fps after Kirby measured that this computer holds it:
+/// asked on the controller screen (Not now first, then Yes) and in the
+/// window, never while the game plays, and not again once answered. (With
+/// HOMEPORT_PICTURES=folder: pictures of both.)
+#[test]
+fn pad_answers_the_sixty_offer() {
+    let (root, games) = library("sixty_offer");
+    crate::sixty::tests::settings_in(&root);
+    let kirby = games.iter().find(|g| g.ends_with("Kirby and the Forgotten Land")).unwrap().clone();
+    std::fs::write(games::module_path(&kirby), b"x").unwrap();
+    let names: Vec<String> = games.iter().map(|g| g.display().to_string()).collect();
+    let mut d = if std::env::var_os("HOMEPORT_PICTURES").is_some() { Pad::drawn() } else { Pad::new() };
+    let mut app = couch_app(&mut d, &games);
+    let ctx = d.stage.ctx.clone();
+    assert_eq!(sixty::pending(&names), None, "asked before anything was measured");
+    crate::sixty::tests::measure("Test CPU | Test GPU", env!("CARGO_PKG_VERSION"), 7.0);
+    // While the game plays: not asked.
+    app.sixty_offer = sixty::pending(&names);
+    assert!(app.sixty_offer.is_some());
+    app.running = true;
+    app.action = Some(Action::Play);
+    d.frames(&mut app, 5);
+    assert!(app.couch.menus.is_empty(), "asked during play");
+    app.running = false;
+    app.action = None;
+    d.frames(&mut app, 5);
+    assert_eq!(app.couch.menus.len(), 1, "not asked on the controller screen");
+    d.shot(&mut app, "sixty_offer_controller");
+    assert_eq!(app.couch.menus[0].items.len(), 2);
+    d.press(&mut app, Nav::Down);
+    d.press(&mut app, Nav::Ok);
+    d.frames(&mut app, 5);
+    assert!(sixty::on(&kirby), "Yes didn't switch it on");
+    assert!(app.couch.menus.is_empty() && app.sixty_offer.is_none());
+    assert_eq!(sixty::pending(&names), None, "asked again after Yes");
+    d.shot(&mut app, "sixty_offer_controller_yes");
+    // The window, on other hardware with the setting off: Not now.
+    sixty::set(&kirby, false).unwrap();
+    crate::sixty::tests::measure("Other CPU | Other GPU", env!("CARGO_PKG_VERSION"), 7.0);
+    app.full_screen(&ctx, false);
+    d.stage.set_size((1280, 800));
+    app.sixty_offer = sixty::pending(&names);
+    assert!(app.sixty_offer.is_some(), "not asked on other hardware");
+    d.frames(&mut app, 5);
+    d.shot(&mut app, "sixty_offer_window");
+    let at = d.stage.find("Not now", None).expect("no Not now in the window").center();
+    for events in pictures::Stage::click_events(at) {
+        d.stage.frame(events, false, &mut |ctx| app.frame(ctx));
+    }
+    d.frames(&mut app, 5);
+    assert!(!sixty::on(&kirby) && app.sixty_offer.is_none());
+    assert_eq!(sixty::pending(&names), None, "asked again after Not now");
     let _ = std::fs::remove_dir_all(&root);
 }

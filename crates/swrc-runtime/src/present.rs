@@ -10,6 +10,7 @@
 use ash::khr::{surface, swapchain, xlib_surface};
 use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use std::time::{Duration, Instant};
 
 pub struct Presenter {
     _entry: ash::Entry,
@@ -48,7 +49,110 @@ pub struct Presenter {
 
 unsafe impl Send for Presenter {}
 
-const TIMEOUT: u64 = 1_000_000_000;
+/// How long a frame waits for the window system to take it (it may not while
+/// the Steam menu covers the game or a Steam Deck wakes): then it is left
+/// out and the window goes on.
+const TIMEOUT: u64 = 250_000_000;
+
+/// When presentation that failed is set up again.
+#[derive(Default)]
+struct Retry {
+    tries: u32,
+    at: Option<Instant>,
+    /// When it was last set up.
+    made: Option<Instant>,
+}
+
+impl Retry {
+    const MOST: u32 = 10;
+
+    /// It failed: again at once the first time, then after 1, 2, 4... 32
+    /// seconds, ten times in all. (Counted anew after 10 seconds without.)
+    fn failed(&mut self, now: Instant) {
+        if self.made.take().is_some_and(|m| now.saturating_duration_since(m) >= Duration::from_secs(10)) {
+            self.tries = 0;
+        }
+        self.at = match self.tries {
+            0 => Some(now),
+            n if n < Self::MOST => Some(now + Duration::from_secs(1 << (n - 1).min(5))),
+            _ => None,
+        };
+        self.tries += 1;
+    }
+
+    /// Whether to set it up now.
+    fn due(&mut self, now: Instant) -> bool {
+        self.at.is_some_and(|t| now >= t) && self.at.take().is_some()
+    }
+}
+
+/// The window's Vulkan presentation, set up again when it fails. (It was given
+/// up for good after one frame that took over a second: in a Steam Deck's Game
+/// Mode the picture is then small, in a corner, until the game is restarted.)
+pub struct Screen {
+    presenter: Option<Presenter>,
+    retry: Retry,
+}
+
+impl Screen {
+    /// Without Vulkan here, or with a window it can't present to, it is not
+    /// tried again.
+    pub fn new(win: &minifb::Window) -> Screen {
+        let presenter = Presenter::new(win)
+            .inspect_err(|e| eprintln!("[window] Vulkan presentation unavailable ({e}); drawing with X11"))
+            .ok();
+        let made = presenter.is_some().then(Instant::now);
+        Screen { presenter, retry: Retry { made, ..Default::default() } }
+    }
+
+    /// Shows a frame as `Presenter::present` does. False: draw it with X11.
+    pub fn present(&mut self, win: &minifb::Window, buf: &[u32], w: usize, h: usize, stretch: bool) -> bool {
+        loop {
+            if self.presenter.is_none() {
+                if !self.retry.due(Instant::now()) {
+                    return false;
+                }
+                match Presenter::new(win) {
+                    Ok(p) => {
+                        eprintln!("[window] Vulkan presentation set up again");
+                        self.presenter = Some(p);
+                        self.retry.made = Some(Instant::now());
+                    }
+                    Err(e) => return self.failed(&e),
+                }
+            }
+            let Some(p) = self.presenter.as_mut() else { return false };
+            // SWRC_PRESENT_FAIL_EVERY=N (testing): every Nth frame fails.
+            static FAIL: std::sync::LazyLock<u64> =
+                std::sync::LazyLock::new(|| crate::envs::var("SWRC_PRESENT_FAIL_EVERY").and_then(|v| v.parse().ok()).unwrap_or(0));
+            static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let r = if *FAIL > 0 && FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(*FAIL) {
+                Err("SWRC_PRESENT_FAIL_EVERY".to_string())
+            } else {
+                p.present(buf, w, h, stretch)
+            };
+            match r {
+                Ok(shown) => {
+                    if let Some((fw, fh)) = shown {
+                        crate::graphics::set_shown_size(fw, fh);
+                    }
+                    return true;
+                }
+                Err(e) => {
+                    self.failed(&e);
+                }
+            }
+        }
+    }
+
+    fn failed(&mut self, e: &str) -> bool {
+        // (Gone before another is made for the window.)
+        self.presenter = None;
+        self.retry.failed(Instant::now());
+        eprintln!("[window] Vulkan presentation failed ({e}); {}", if self.retry.at.is_some() { "to be set up again" } else { "drawing with X11" });
+        false
+    }
+}
 
 impl Presenter {
     /// A presenter on `win` (X11). Err: no Vulkan, or no presentable queue.
@@ -297,7 +401,7 @@ impl Presenter {
 
     /// Shows a `w` x `h` frame (0x00RRGGBB pixels). Returns the size the
     /// picture is shown at (the window's, or fitted inside it). Ok(None):
-    /// the window could not take a frame this time (resized, minimised).
+    /// the window could not take a frame this time (resized, minimised, busy).
     pub fn present(&mut self, buf: &[u32], w: usize, h: usize, stretch: bool) -> Result<Option<(usize, usize)>, String> {
         if w == 0 || h == 0 || buf.len() < w * h {
             return Ok(None);
@@ -309,7 +413,11 @@ impl Presenter {
             }
         }
         let dev = self.device.clone();
-        unsafe { dev.wait_for_fences(&[self.fence], true, TIMEOUT) }.map_err(|e| format!("vkWaitForFences: {e}"))?;
+        match unsafe { dev.wait_for_fences(&[self.fence], true, TIMEOUT) } {
+            Ok(()) => {}
+            Err(vk::Result::TIMEOUT) => return Ok(None),
+            Err(e) => return Err(format!("vkWaitForFences: {e}")),
+        }
         if self.source_size != (w as u32, h as u32) {
             self.make_source(w as u32, h as u32)?;
         }
@@ -326,6 +434,8 @@ impl Presenter {
                 self.stale = true;
                 return Ok(None);
             }
+            // (Nothing was acquired: the next frame asks again.)
+            Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => return Ok(None),
             Err(e) => return Err(format!("vkAcquireNextImageKHR: {e}")),
         };
         let target = self.images[index as usize];
@@ -441,5 +551,37 @@ impl Drop for Presenter {
             self.instance.destroy_instance(None);
         }
         let _ = self.family;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_presentation_is_set_up_again() {
+        let s = Duration::from_secs;
+        let t = Instant::now();
+        let mut r = Retry { made: Some(t), ..Default::default() };
+        assert!(!r.due(t));
+        // Once, at once.
+        r.failed(t + s(60));
+        assert!(r.due(t + s(60)) && !r.due(t + s(60)));
+        r.made = Some(t + s(60));
+        // Again soon after: later and later, then no more.
+        let (mut now, mut waits) = (t + s(61), Vec::new());
+        loop {
+            r.failed(now);
+            let Some(at) = r.at else { break };
+            waits.push((at - now).as_secs());
+            assert!(!r.due(now) && r.due(at));
+            now = at;
+            r.made = Some(now);
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 32, 32, 32]);
+        // Unless it has worked for a while.
+        r.made = Some(now);
+        r.failed(now + s(10));
+        assert!(r.due(now + s(10)));
     }
 }

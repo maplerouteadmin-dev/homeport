@@ -47,6 +47,46 @@ impl Cpu {
         // All-zero is a valid initial state (null pointers, zero registers).
         Box::new(unsafe { std::mem::zeroed() })
     }
+
+    /// Makes the calling host thread calculate as this Cpu's FPCR says
+    /// (flush-to-zero, rounding), as the module's swrc_set_fpcr does when the
+    /// game writes it. Needed wherever a host thread or fiber starts or
+    /// changes to running another Cpu: FPCR is a thread's register on the
+    /// console, 0 in a new thread, while on Linux a new host thread starts
+    /// with its starter's setting, and a new Windows fiber with the default.
+    pub fn match_host_fp(&self) {
+        host_fp::set(host_fp::of_fpcr(self.fpcr));
+    }
+
+    /// Runs guest code at `addr` with the module's run entry.
+    ///
+    /// # Safety
+    /// As calling `run`: a loaded module's, with its guest memory `mem`.
+    pub unsafe fn run(&mut self, run: unsafe extern "C" fn(*mut Cpu, *mut u8, u64) -> u32, mem: *mut u8, addr: u64) -> u32 {
+        self.match_host_fp();
+        unsafe { run(self, mem, addr) }
+    }
+}
+
+/// The host's floating-point control register.
+pub mod host_fp {
+    /// The MXCSR for guest FPCR `v` (as swrc_glue.c's swrc_set_fpcr).
+    pub fn of_fpcr(v: u32) -> u32 {
+        const RC: [u32; 4] = [0, 0x4000, 0x2000, 0x6000]; // RN RP RM RZ
+        0x1F80 | RC[(v >> 22 & 3) as usize] | if v & 1 << 24 != 0 { 0x8040 } else { 0 }
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn set(mxcsr: u32) {
+        unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack, readonly)) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn get() -> u32 {
+        let mut v = 0u32;
+        unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &mut v, options(nostack)) };
+        v
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn set(_: u32) {}
 }
 
 #[repr(C)]
@@ -91,6 +131,35 @@ pub const HOST_TABLE_V2_SIZE: usize = std::mem::size_of::<HostTable>() - std::me
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thread's guest code calculates by its own FPCR (0 when new) from
+    /// the first instruction, whatever the thread that started it has set (on
+    /// Linux it starts with that).
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn guest_code_starts_with_its_own_fpcr() {
+        unsafe extern "C" fn guest(_: *mut Cpu, _: *mut u8, _: u64) -> u32 {
+            host_fp::get() & !0x3F
+        }
+        let starts = |fpcr: u32| {
+            std::thread::spawn(move || {
+                let mut cpu = Cpu::boxed();
+                cpu.fpcr = fpcr;
+                unsafe { cpu.run(guest, std::ptr::null_mut(), 0) }
+            })
+            .join()
+            .unwrap()
+        };
+        std::thread::spawn(move || {
+            host_fp::set(host_fp::of_fpcr(1 << 24 | 3 << 22));
+            assert_eq!(host_fp::get() & !0x3F, 0xFFC0);
+            let modes = [0, 1 << 22, 2 << 22, 3 << 22, 1 << 24].map(|v| (v, starts(v)));
+            assert_eq!(modes.map(|m| m.1), [0x1F80, 0x5F80, 0x3F80, 0x7F80, 0x9FC0]);
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn layout_matches_c_header() {
         // Offsets follow from swrc_runtime.h; the module also reports its size at load.

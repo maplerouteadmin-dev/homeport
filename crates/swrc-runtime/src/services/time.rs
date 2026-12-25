@@ -1,7 +1,13 @@
 //! `time:u` / `time:a` / `time:s` (switchbrew "PSC services" / time).
 //!
 //! The clock is the host's UTC time anchored at runtime start; the steady clock
-//! counts seconds since then, matching the 19.2 MHz system tick. Posix time
+//! counts seconds since then: the 19.2 MHz system tick, plus the time the
+//! machine slept. On a console the steady clock goes on through sleep and the
+//! tick doesn't, and Linux's monotonic clock (the tick) stops too (Windows'
+//! counts sleep). So after a sleep the steady clock jumps, and the date with
+//! it; the tick, which games time frames, physics and sound with, does not.
+//! The system clocks' offset stays: a game that compares it (nn::time's
+//! difference "by user") would take a new one for a changed clock. Posix time
 //! stays UTC as on the console; the device location and its time zone rule
 //! are the player's (see `tz`), so local times match the host's.
 
@@ -11,8 +17,8 @@ use super::{Ctx, Reply, Service, unknown, write_out};
 use crate::ipc::Request;
 use crate::kernel::SharedMemory;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tz::{Rule, Zone};
 
@@ -29,9 +35,41 @@ pub struct Clock {
     /// Unix time (seconds) when the runtime started.
     epoch: i64,
     start: Instant,
+    /// Nanoseconds slept since the start: as last seen by `watch`, and as
+    /// the clocks (and the shared memories) show it.
+    slept_seen: AtomicI64,
+    slept: AtomicI64,
+    /// The shared memories handed out.
+    shared: Mutex<Vec<Weak<Mutex<SharedMemory>>>>,
     zone: Zone,
     /// The zone in use has been logged.
     logged: AtomicBool,
+}
+
+/// A sleep shorter than this isn't followed.
+const SLEPT_AT_LEAST: i64 = 1_000_000_000;
+
+/// How far Linux's clock that counts sleep is ahead of the one that doesn't,
+/// in nanoseconds (elsewhere `Instant` counts sleep: 0).
+fn boot_minus_monotonic() -> i64 {
+    #[cfg(target_os = "linux")]
+    {
+        let read = |clock| {
+            let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+            unsafe { libc::clock_gettime(clock, &mut t) };
+            t.tv_sec as i64 * 1_000_000_000 + t.tv_nsec as i64
+        };
+        read(libc::CLOCK_BOOTTIME) - read(libc::CLOCK_MONOTONIC)
+    }
+    #[cfg(not(target_os = "linux"))]
+    0
+}
+
+/// SWRC_TEST_SLEEP=<after s>:<slept s>: as if the machine had slept.
+fn test_sleep() -> Option<(u64, i64)> {
+    let v = crate::envs::var("SWRC_TEST_SLEEP")?;
+    let (after, slept) = v.split_once(':')?;
+    Some((after.parse().ok()?, slept.parse().ok()?))
 }
 
 impl Default for Clock {
@@ -60,6 +98,9 @@ impl Clock {
         Clock {
             epoch,
             start: Instant::now(),
+            slept_seen: AtomicI64::new(0),
+            slept: AtomicI64::new(0),
+            shared: Mutex::default(),
             zone,
             logged: AtomicBool::new(false),
         }
@@ -75,8 +116,56 @@ impl Clock {
             ctx.log.push(format!("[swrc] time: time zone {}", self.zone.note));
         }
     }
+    /// Looks five times a second whether the machine slept (a thread of its
+    /// own, so the games' system calls only compare two numbers).
+    pub fn watch(self: &Arc<Self>) {
+        let test = test_sleep();
+        if !cfg!(target_os = "linux") && test.is_none() {
+            return;
+        }
+        let clock = Arc::downgrade(self);
+        let first = boot_minus_monotonic();
+        let _ = std::thread::Builder::new().name("clock-watch".into()).spawn(move || {
+            while let Some(c) = clock.upgrade() {
+                let test = test.filter(|t| c.start.elapsed().as_secs() >= t.0).map_or(0, |t| t.1 * 1_000_000_000);
+                c.saw_slept(boot_minus_monotonic() - first + test);
+                drop(c);
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+    }
+    /// The machine has slept `ns` in all since the start.
+    fn saw_slept(&self, ns: i64) {
+        if ns - self.slept_seen.load(Ordering::Relaxed) >= SLEPT_AT_LEAST {
+            self.slept_seen.store(ns, Ordering::Relaxed);
+        }
+    }
+    /// After every system call, with the kernel lock: moves the clocks and
+    /// the shared memories on by a sleep `watch` saw.
+    pub fn catch_up(&self, mem: &mut crate::memory::GuestMemory) {
+        let slept = self.slept_seen.load(Ordering::Relaxed);
+        let before = self.slept.load(Ordering::Relaxed);
+        if slept == before {
+            return;
+        }
+        self.slept.store(slept, Ordering::Relaxed);
+        eprintln!("[swrc] time: the machine slept {} s, the clock moves on", (slept - before) / 1_000_000_000);
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| {
+            let Some(m) = m.upgrade() else { return false };
+            let mut m = m.lock().unwrap_or_else(|e| e.into_inner());
+            match m.mapped_at {
+                Some(at) => {
+                    for (off, obj) in self.shared_objects() {
+                        publish(mem, at + off as u64, &obj);
+                    }
+                }
+                None => m.init = self.shared_memory(),
+            }
+            true
+        });
+    }
     pub fn steady_seconds(&self) -> i64 {
-        self.start.elapsed().as_secs() as i64
+        ((self.start.elapsed().as_nanos() as i64 + self.slept.load(Ordering::Relaxed)) / 1_000_000_000).max(0)
     }
     pub fn now(&self) -> i64 {
         self.epoch + self.steady_seconds()
@@ -97,27 +186,48 @@ impl Clock {
     /// counter, padding, then two copies selected by the counter's low bit.
     fn shared_memory(&self) -> Vec<u8> {
         let mut m = vec![0u8; SHMEM_SIZE as usize];
-        let mut put = |off: usize, obj: &[u8]| {
-            m[off + 8..off + 8 + obj.len()].copy_from_slice(obj);
-            m[off + 8 + obj.len()..off + 8 + 2 * obj.len()].copy_from_slice(obj);
-        };
-        // Standard steady clock: base time 0 ns, so time = ticks since start.
-        put(0x00, &self.time_point(0));
-        put(0x38, &self.context());
-        put(0x80, &self.context());
-        put(0xC8, &[0u8]);
-        // ContinuousAdjustmentTimePoint (firmware 15+, as Ryujinx writes
-        // it): clock offset (ns of the tick it was taken at: 0, the steady
-        // clock's start), multiplier 1, divisor shift 0, then a
-        // SystemClockContext { offset 0, steady time point 0 + source id }.
-        // Newer SDKs (Animal Crossing 3.0.x) take the time from here; left
-        // zero, every date read as 1970 ("set a date between 2000 and 2060").
-        let mut adj = vec![0u8; 0x38];
-        adj[0x08..0x10].copy_from_slice(&1i64.to_le_bytes());
-        adj[0x20..0x38].copy_from_slice(&self.time_point(0));
-        put(0xD0, &adj);
+        for (off, obj) in self.shared_objects() {
+            m[off + 8..off + 8 + obj.len()].copy_from_slice(&obj);
+            m[off + 8 + obj.len()..off + 8 + 2 * obj.len()].copy_from_slice(&obj);
+        }
         m
     }
+    /// The shared memory's objects and where each one's counter is.
+    fn shared_objects(&self) -> [(usize, Vec<u8>); 5] {
+        let slept = self.slept.load(Ordering::Relaxed);
+        // ContinuousAdjustmentTimePoint (firmware 15+): start, slope, shift,
+        // first, last, source id. Newer SDKs (Animal Crossing 3.0.x) take the
+        // steady time from here: the tick in ns, t, plus a correction going
+        // from `first` at `start` by the slope to `last`:
+        //   t + min(((t - start) * slope >> shift) + first, last)
+        // (max with a slope under 0; read in 3.0.3's sdk). Left zero, every
+        // date read as 1970 ("set a date between 2000 and 2060"). Here the
+        // correction is all there from the start: the time slept.
+        let mut adj = vec![0u8; 0x38];
+        adj[0x08..0x10].copy_from_slice(&1i64.to_le_bytes());
+        adj[0x18..0x20].copy_from_slice(&slept.to_le_bytes());
+        adj[0x20..0x28].copy_from_slice(&slept.to_le_bytes());
+        adj[0x28..0x38].copy_from_slice(&SOURCE_ID);
+        [
+            // Standard steady clock: base time in ns, so time = ticks since
+            // start, plus the time slept.
+            (0x00, self.time_point(slept)),
+            (0x38, self.context()),
+            (0x80, self.context()),
+            (0xC8, vec![0u8]),
+            (0xD0, adj),
+        ]
+    }
+}
+
+/// Changes an object of the mapped shared memory under its readers: the copy
+/// not in use is written, then the counter (its low bit picks the copy, and a
+/// reader that sees it change reads again).
+fn publish(mem: &mut crate::memory::GuestMemory, at: u64, obj: &[u8]) {
+    let Ok(n) = mem.load_u32(at) else { return };
+    let next = n.wrapping_add(1);
+    let _ = mem.write(at + 8 + (next & 1) as u64 * obj.len() as u64, obj);
+    let _ = mem.store_u32(at, next);
 }
 
 pub struct StaticService {
@@ -147,7 +257,11 @@ impl Service for StaticService {
             // GetSharedMemoryNativeHandle
             20 => {
                 let mut r = Reply::ok();
-                r.copy.push(SharedMemory::object(SHMEM_SIZE, c.shared_memory()));
+                let object = SharedMemory::object(SHMEM_SIZE, c.shared_memory());
+                if let crate::kernel::Object::SharedMemory(m) = &object {
+                    c.shared.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(m));
+                }
+                r.copy.push(object);
                 r
             }
             // IsStandardUserSystemClockAutomaticCorrectionEnabled / IsStandardNetworkSystemClockAccuracySufficient
@@ -458,6 +572,52 @@ mod tests {
         // Tokyo at 23:30 UTC is the next day, 08:30.
         let jst = Rule::from_posix("JST-9").unwrap();
         assert_eq!(&calendar_in(&jst, 1_719_790_200)[2..7], &[7, 1, 8, 30, 0]);
+    }
+
+    /// After a sleep the date is right again in every way a game reads it,
+    /// and the system clocks' offset (a changed clock, to a game) is the same.
+    #[test]
+    fn the_clock_catches_up_after_a_sleep() {
+        const SEC: i64 = 1_000_000_000;
+        let mut mem = crate::memory::GuestMemory::new().unwrap();
+        let at = 0x1000_0000u64;
+        mem.map(at, SHMEM_SIZE, crate::memory::state::SHARED, crate::memory::perm::R).unwrap();
+        let c = Clock::with_zone(Zone::utc());
+        mem.write(at, &c.shared_memory()).unwrap();
+        let object = Arc::new(Mutex::new(SharedMemory { size: SHMEM_SIZE, mapped_at: Some(at), init: Vec::new() }));
+        let unmapped = Arc::new(Mutex::new(SharedMemory { size: SHMEM_SIZE, mapped_at: None, init: Vec::new() }));
+        *c.shared.lock().unwrap() = vec![Arc::downgrade(&object), Arc::downgrade(&unmapped)];
+        // As the SDK reads an object: the copy its counter's low bit picks.
+        let read = |mem: &crate::memory::GuestMemory, off: u64, len: u64| {
+            let n = mem.load_u32(at + off).unwrap();
+            mem.read_vec(at + off + 8 + (n & 1) as u64 * len, len as usize).unwrap()
+        };
+        let (now, context) = (c.now(), read(&mem, 0x38, 0x20));
+
+        c.saw_slept(SEC / 2); // two clocks read a moment apart
+        c.catch_up(&mut mem);
+        assert_eq!((c.slept.load(Ordering::Relaxed), mem.load_u32(at).unwrap()), (0, 0));
+
+        for (slept, count) in [(300 * SEC, 1), (3600 * SEC + 300 * SEC, 2)] {
+            let t = 40 * SEC;
+            c.saw_slept(slept);
+            c.catch_up(&mut mem);
+            c.catch_up(&mut mem);
+            assert!((c.now() - now - slept / SEC).abs() <= 1);
+            assert_eq!(c.steady_seconds() + c.epoch, c.now());
+            assert_eq!(mem.load_u32(at).unwrap(), count);
+            let steady = read(&mem, 0x00, 0x18);
+            assert_eq!((i64_at(&steady, 0), &steady[8..]), (slept, &SOURCE_ID[..]));
+            assert_eq!(read(&mem, 0x38, 0x20), context);
+            assert_eq!(read(&mem, 0x80, 0x20), context);
+            let adj = read(&mem, 0xD0, 0x38);
+            // As Animal Crossing's SDK reckons the steady time from it.
+            let [start, slope, shift, first, last] = std::array::from_fn(|i| i64_at(&adj, 8 * i));
+            let v = (((t - start) * slope) >> shift) + first;
+            assert_eq!((if slope < 0 { v.max(last) } else { v.min(last) }) + t, t + slept);
+            assert_eq!(adj[0x28..], SOURCE_ID);
+            assert_eq!(i64_at(&unmapped.lock().unwrap().init, 8), slept, "one mapped later starts right");
+        }
     }
 
     #[test]

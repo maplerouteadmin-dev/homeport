@@ -24,7 +24,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::{games, library};
+use crate::{games, library, sgdb};
 
 /// What a portable copy is made of: (file in the game folder, where it
 /// goes in the copy's game/), and how many bytes.
@@ -118,7 +118,7 @@ pub fn script_windows(title: &str, exe: &str, args: &[OsString]) -> String {
          rem {title}: plays without Homeport. Double-click this file.\r\n\
          chcp 65001 >nul\r\n\
          if /i \"%~1\"==\"--add-to-steam\" (\r\n\
-         \x20 \"%~dp0homeport\\swrc-gui.exe\" --add-portable-to-steam \"%~dp0.\"\r\n\
+         \x20 \"%~dp0homeport\\swrc-gui.exe\" --add-portable-to-steam \"%~dp0.\" %2 %3\r\n\
          \x20 type \"%~dp0homeport\\steam.txt\"\r\n\
          \x20 pause\r\n\
          \x20 exit /b\r\n\
@@ -145,7 +145,8 @@ pub fn script_unix(title: &str, exe: &str, args: &[OsString]) -> String {
          # {title}: plays without Homeport. Run this file; `play.sh --add-to-steam` adds it to Steam.\n\
          here=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n\
          if [ \"$1\" = \"--add-to-steam\" ]; then\n\
-         \x20 exec \"$here/homeport/swrc-gui\" --add-portable-to-steam \"$here\"\n\
+         \x20 shift\n\
+         \x20 exec \"$here/homeport/swrc-gui\" --add-portable-to-steam \"$here\" \"$@\"\n\
          fi\n\
          cd \"$here/game\" || exit 1\n\
          exec {}\n",
@@ -154,19 +155,29 @@ pub fn script_unix(title: &str, exe: &str, args: &[OsString]) -> String {
     )
 }
 
-fn readme(title: &str, script: &str) -> String {
+fn readme(title: &str, script: &str, has_key: bool) -> String {
     let nl = if cfg!(windows) { "\r\n" } else { "\n" };
     [
         format!("{title}, portable copy"),
         String::new(),
         format!("To play: {}.", if cfg!(windows) { format!("double-click {script}") } else { format!("run {script}") }),
         format!(
-            "To add it to Steam: {}. Restart Steam afterwards to see it{}.",
-            if cfg!(windows) { format!("run \"{script} --add-to-steam\" in a command prompt in this folder") } else { format!("run \"./{script} --add-to-steam\"") },
-            if cfg!(windows) { "" } else { " (on a Steam Deck in Game Mode: Steam button > Power > Restart Steam)" }
+            "To add it to Steam: {}, then restart Steam to see it{}.",
+            if cfg!(windows) { format!("run \"{script} --add-to-steam\" in a command prompt in this folder") } else { format!("run \"./{script} --add-to-steam\" in a terminal in this folder (Konsole, in a Steam Deck's Desktop Mode)") },
+            if cfg!(windows) { "" } else { " (on a Steam Deck: switch to Game Mode, or Steam button > Power > Restart Steam)" }
         ),
-        "Its pictures in Steam come from SteamGridDB if you put your own API key in homeport/settings/homeport.json".into(),
-        "as {\"steamgriddb_key\": \"...\"} (a free key: steamgriddb.com > Preferences > API); otherwise they're made from the game's icon.".into(),
+        "Its pictures in Steam come from SteamGridDB: the first time, it asks for your SteamGridDB API key (free at".into(),
+        "steamgriddb.com > Preferences > API; just paste it) and keeps it in this copy. Press Enter to skip: the pictures".into(),
+        format!(
+            "are then made from the game's icon. You can also give the key at once: {}.",
+            if cfg!(windows) { format!("{script} --add-to-steam --key YOUR_KEY") } else { format!("./{script} --add-to-steam --key YOUR_KEY") }
+        ),
+        "It says at the end what it did, and whether Steam must be restarted.".into(),
+        if has_key {
+            "This copy brought your SteamGridDB key along (in homeport/settings/homeport.json): it isn't asked for. Give the copy only to people you'd give the key.".into()
+        } else {
+            String::new()
+        },
         "Homeport doesn't need to be installed. The folder can be moved, or copied to a USB drive or another computer of the same kind".into(),
         format!("({}).", if cfg!(windows) { "Windows" } else { "Linux or a Steam Deck" }),
         String::new(),
@@ -199,6 +210,9 @@ pub struct Runner {
     pub args: Vec<OsString>,
     pub translator: Option<PathBuf>,
     pub settings: Option<PathBuf>,
+    /// The player's SteamGridDB key, when they chose to bring it along:
+    /// the copy's --add-to-steam then needs nothing.
+    pub sgdb_key: Option<String>,
 }
 
 /// Makes the portable copy of `game` in `parent` (see the module's notes).
@@ -298,6 +312,9 @@ fn fill(game: &Path, to: &Path, plan: &Plan, runner: &Runner, total: u64, progre
             }
         }
     }
+    if let Some(k) = runner.sgdb_key.as_deref().map(sgdb::clean_key).filter(|k| !k.is_empty()) {
+        save_key(to, &k).map_err(|e| format!("could not save the SteamGridDB key: {e}"))?;
+    }
     let args = relative_args(&runner.args, game);
     let title = games::name(game);
     let (script, text) = if cfg!(windows) {
@@ -306,7 +323,7 @@ fn fill(game: &Path, to: &Path, plan: &Plan, runner: &Runner, total: u64, progre
         ("play.sh", script_unix(&title, &format!("../homeport/{exe_name}"), &args))
     };
     std::fs::write(to.join(script), text).map_err(|e| format!("could not write {script}: {e}"))?;
-    std::fs::write(to.join("README.txt"), readme(&title, script)).map_err(|e| e.to_string())?;
+    std::fs::write(to.join("README.txt"), readme(&title, script, runner.sgdb_key.as_deref().is_some_and(|k| !sgdb::clean_key(k).is_empty()))).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -362,33 +379,309 @@ pub fn runner_for(game: &Path) -> Result<Runner, String> {
     let picked = crate::runtimes::pick(game, &play_args(game)?)?;
     let translator = crate::cli_path().ok().and_then(|c| c.parent().and_then(crate::runtimes::translator));
     let gui = std::env::current_exe().ok().filter(|e| e.file_stem().is_some_and(|n| n == "swrc-gui"));
-    Ok(Runner { exe: picked.exe, gui, args: picked.args, translator, settings: swrc_profiles::config_dir() })
+    Ok(Runner { exe: picked.exe, gui, args: picked.args, translator, settings: swrc_profiles::config_dir(), sgdb_key: None })
 }
 
-/// `swrc-gui --add-portable-to-steam <copy>` (the copy's `Play.bat
-/// --add-to-steam`): the copy's launch script as a Steam shortcut, with
-/// art from SteamGridDB when the copy's settings have a key. Run from the
-/// copy's homeport/ folder, whose settings/ is then the settings folder.
-pub fn add_to_steam(copy: &Path) -> Result<String, String> {
+/// The copy's settings file, from the copy's folder, as the player sees it.
+fn settings_rel() -> &'static str {
+    if cfg!(windows) { "homeport\\settings\\homeport.json" } else { "homeport/settings/homeport.json" }
+}
+
+/// How the settings file must read.
+const KEY_SHAPE: &str = "{\"steamgriddb_key\": \"your key\"}";
+
+/// What a copy's settings file says about the SteamGridDB key.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SavedKey {
+    /// No file, or no key in it.
+    None,
+    Key(String),
+    /// The file can't be read as settings (what's wrong and how to fix
+    /// it): nothing may be saved into it either.
+    Broken(String),
+    /// Something that was meant to be the key but isn't where it's looked
+    /// for (what's wrong and how to fix it).
+    NearMiss(String),
+}
+
+/// Reads the copy's SteamGridDB key, saying exactly what's wrong with the
+/// file when it was meant to have one.
+pub fn read_saved_key(copy: &Path) -> SavedKey {
+    let path = copy.join("homeport/settings/homeport.json");
+    let rel = settings_rel();
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(_) => {
+            // The file, but somewhere else (Notepad likes to add .txt).
+            let elsewhere = ["homeport/settings/homeport.json.txt", "homeport/settings/homeport.txt", "homeport/homeport.json", "settings/homeport.json", "homeport.json", "game/homeport.json"];
+            return match elsewhere.iter().find(|r| copy.join(r).is_file()) {
+                Some(r) => SavedKey::NearMiss(format!(
+                    "There's a settings file at {}, but it isn't read there: it must be {rel} (that name exactly, in that folder).",
+                    if cfg!(windows) { r.replace('/', "\\") } else { r.to_string() }
+                )),
+                None => SavedKey::None,
+            };
+        }
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    // Notepad's byte-order mark: harmless.
+    let text = text.trim_start_matches('\u{feff}');
+    let fix = format!("It must read exactly {KEY_SHAPE}: fix it, or delete the file and run --add-to-steam again to be asked for the key.");
+    let v: serde_json::Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(e) => {
+            let t = text.trim();
+            let why = if t.contains(['\u{201c}', '\u{201d}']) {
+                "it has curly quotes (\u{201c} \u{201d}): use straight ones (\")".to_string()
+            } else if !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric()) {
+                "it holds only the key, without the rest around it".to_string()
+            } else if t.contains('\'') && !t.contains('"') {
+                "it uses ' quotes: JSON needs \" quotes".to_string()
+            } else {
+                format!("line {}, column {}: {}", e.line(), e.column(), match e.classify() {
+                    serde_json::error::Category::Eof => "it ends too soon (a missing \" or })".to_string(),
+                    _ => e.to_string().split(" at line").next().unwrap_or("not JSON").to_owned(),
+                })
+            };
+            return SavedKey::Broken(format!("{rel} isn't valid JSON ({why}). {fix}"));
+        }
+    };
+    let Some(map) = v.as_object() else {
+        return SavedKey::Broken(format!("{rel} isn't a list of settings in {{ }}. {fix}"));
+    };
+    match map.get("steamgriddb_key") {
+        Some(serde_json::Value::String(k)) if !sgdb::clean_key(k).is_empty() => return SavedKey::Key(sgdb::clean_key(k)),
+        Some(serde_json::Value::String(_)) | Some(serde_json::Value::Null) | None => {}
+        Some(_) => return SavedKey::NearMiss(format!("In {rel}, steamgriddb_key isn't the key in \" quotes. {fix}")),
+    }
+    let fold = |k: &str| k.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>();
+    let near = map.keys().find(|k| {
+        let f = fold(k);
+        k.as_str() != "steamgriddb_key" && (f.contains("grid") || f.contains("sgdb") || f == "key" || f == "apikey" || f == "api")
+    });
+    match near {
+        Some(k) => SavedKey::NearMiss(format!("{rel} has \"{k}\", but the name must be exactly \"steamgriddb_key\", as in {KEY_SHAPE}.")),
+        None => SavedKey::None,
+    }
+}
+
+/// Saves `key` in the copy's settings file: into what's there (other
+/// settings kept), whole or not at all.
+pub fn save_key(copy: &Path, key: &str) -> Result<(), String> {
+    let path = copy.join("homeport/settings/homeport.json");
+    let mut map = match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(e) => return Err(format!("{} can't be read ({e})", settings_rel())),
+        Ok(b) => match serde_json::from_str::<serde_json::Value>(String::from_utf8_lossy(&b).trim_start_matches('\u{feff}')) {
+            Ok(serde_json::Value::Object(m)) => m,
+            _ => return Err(format!("{} isn't valid settings, so it was left as it is", settings_rel())),
+        },
+    };
+    map.insert("steamgriddb_key".into(), serde_json::Value::String(key.to_owned()));
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("could not make {}: {e}", d.display()))?;
+    }
+    let text = serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_default();
+    swrc_profiles::write_atomic(&path, text.as_bytes()).map_err(|e| format!("could not write {}: {e}", settings_rel()))
+}
+
+/// A terminal the player can answer in.
+pub trait Terminal {
+    /// Asks; None: no answer can come (closed).
+    fn ask(&mut self, question: &str) -> Option<String>;
+    fn say(&mut self, text: &str);
+}
+
+/// The terminal this program was started from, if any.
+pub fn terminal() -> Option<Box<dyn Terminal>> {
+    #[cfg(windows)]
+    {
+        // A windowed program has no console of its own: the one Play.bat
+        // runs in, when there is one.
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == 0 {
+            return None;
+        }
+        let input = std::fs::OpenOptions::new().read(true).write(true).open("CONIN$").ok()?;
+        let output = std::fs::OpenOptions::new().write(true).open("CONOUT$").ok()?;
+        Some(Box::new(Console { input: std::io::BufReader::new(input), output }))
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::IsTerminal;
+        std::io::stdin().is_terminal().then(|| {
+            Box::new(Console { input: std::io::BufReader::new(std::io::stdin()), output: std::io::stdout() }) as Box<dyn Terminal>
+        })
+    }
+}
+
+struct Console<R, W> {
+    input: std::io::BufReader<R>,
+    output: W,
+}
+
+impl<R: std::io::Read, W: std::io::Write> Terminal for Console<R, W> {
+    fn ask(&mut self, question: &str) -> Option<String> {
+        use std::io::BufRead;
+        let _ = write!(self.output, "{question} ");
+        let _ = self.output.flush();
+        let mut line = String::new();
+        match self.input.read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line),
+        }
+    }
+
+    fn say(&mut self, text: &str) {
+        let _ = writeln!(self.output, "{text}");
+        let _ = self.output.flush();
+    }
+}
+
+/// Where Add to Steam gets pictures and finds Steam (stand-ins in tests).
+pub struct SteamPlace<'a> {
+    pub fetch: &'a dyn sgdb::Fetch,
+    pub api: &'a str,
+    pub accounts: &'a [PathBuf],
+    pub running: bool,
+}
+
+const ASK_KEY: &str = "Paste your SteamGridDB API key for the game's pictures (free at steamgriddb.com > Preferences > API), or press Enter to skip:";
+
+/// `swrc-gui --add-portable-to-steam <copy> [--key KEY]` (the copy's
+/// `Play.bat --add-to-steam`): the copy's launch script as a Steam
+/// shortcut, with art from SteamGridDB when there's a key (given, saved
+/// in the copy's settings, or asked for in `term`). Says what happened.
+pub fn add_to_steam(copy: &Path, given: Option<&str>, term: Option<&mut dyn Terminal>) -> Result<String, String> {
+    let accounts = crate::steam::account_dirs();
+    let place = SteamPlace { fetch: &sgdb::Curl, api: &sgdb::api(), accounts: &accounts, running: crate::steam::steam_running() };
+    add_to_steam_with(copy, given, term, &place)
+}
+
+pub fn add_to_steam_with(copy: &Path, given: Option<&str>, term: Option<&mut dyn Terminal>, place: &SteamPlace) -> Result<String, String> {
     let copy = std::path::absolute(copy).map_err(|e| e.to_string())?;
     let game = copy.join("game");
     let script = copy.join(if cfg!(windows) { "Play.bat" } else { "play.sh" });
     if !script.is_file() || !games::is_prepared(&game) {
         return Err(format!("{} isn't a portable copy of a game", copy.display()));
     }
+    let name = games::supported_name(&game).or_else(|| crate::steam::nacp_name(&game)).unwrap_or_else(|| games::name(&game));
+    let rel = settings_rel();
+    let mut notes: Vec<String> = Vec::new();
+    // Why there are no SteamGridDB pictures, when there's no key.
+    let mut why_none = String::new();
+    let check = |k: &str| sgdb::check_key(place.fetch, place.api, k, &name);
+    let keep = |k: &str, notes: &mut Vec<String>| match save_key(&copy, k) {
+        Ok(()) => notes.push(format!("Your SteamGridDB key is saved in {rel}: next time it isn't asked for.")),
+        Err(e) => notes.push(format!("The key wasn't saved: {e}.")),
+    };
+    let key: Option<String> = match given {
+        Some(raw) => {
+            let k = sgdb::clean_key(raw);
+            if k.is_empty() {
+                return Err("--key needs the key after it: --add-to-steam --key YOUR_KEY".into());
+            }
+            match check(&k) {
+                Err(sgdb::KeyCheck::Refused(e)) => {
+                    return Err(format!(
+                        "SteamGridDB didn't take the key given with --key ({e}). Nothing was added. Copy the whole key from steamgriddb.com > Preferences > API and run it again."
+                    ));
+                }
+                Err(sgdb::KeyCheck::NoAnswer(e)) => notes.push(format!("SteamGridDB couldn't be asked whether it takes the key ({e}).")),
+                Ok(()) => {}
+            }
+            keep(&k, &mut notes);
+            Some(k)
+        }
+        None => match read_saved_key(&copy) {
+            SavedKey::Key(k) => Some(k),
+            SavedKey::Broken(p) => {
+                why_none = p;
+                None
+            }
+            saved @ (SavedKey::None | SavedKey::NearMiss(_)) => {
+                let problem = match saved {
+                    SavedKey::NearMiss(p) => Some(p),
+                    _ => None,
+                };
+                match term {
+                    None => {
+                        why_none = match problem {
+                            Some(p) => p,
+                            None => "no SteamGridDB key is saved. Run --add-to-steam in a terminal to be asked for one, or add --key YOUR_KEY".into(),
+                        };
+                        None
+                    }
+                    Some(t) => {
+                        if let Some(p) = &problem {
+                            t.say(p);
+                        }
+                        let mut question = ASK_KEY.to_string();
+                        let mut got = None;
+                        for round in 0..2 {
+                            let k = t.ask(&question).map(|a| sgdb::clean_key(&a)).unwrap_or_default();
+                            if k.is_empty() {
+                                why_none = "you skipped the SteamGridDB key".into();
+                                break;
+                            }
+                            match check(&k) {
+                                Ok(()) => {}
+                                Err(sgdb::KeyCheck::NoAnswer(e)) => t.say(&format!("SteamGridDB couldn't be asked whether it takes the key ({e}); it's kept anyway.")),
+                                Err(sgdb::KeyCheck::Refused(e)) if round == 0 => {
+                                    question = format!(
+                                        "SteamGridDB didn't take that key ({e}). Copy the whole key from steamgriddb.com > Preferences > API and paste it again, or press Enter to skip:"
+                                    );
+                                    continue;
+                                }
+                                Err(sgdb::KeyCheck::Refused(e)) => {
+                                    why_none = format!("SteamGridDB didn't take the key ({e}), so it wasn't saved. Run it again with --key YOUR_KEY once you have the right one");
+                                    break;
+                                }
+                            }
+                            keep(&k, &mut notes);
+                            got = Some(k);
+                            break;
+                        }
+                        got
+                    }
+                }
+            }
+        },
+    };
     let jpeg = crate::steam::icon_jpeg(&game);
     let icon = jpeg.as_ref().and_then(|j| {
         let path = game.join("control").join("icon.png");
         image::load_from_memory_with_format(j, image::ImageFormat::Jpeg).ok()?.save(&path).ok()?;
         Some(path)
     });
-    let key = crate::settings_path()
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("steamgriddb_key").and_then(|k| k.as_str()).map(str::to_owned));
-    let name = games::supported_name(&game).or_else(|| crate::steam::nacp_name(&game)).unwrap_or_else(|| games::name(&game));
     let sc = crate::steam::Shortcut { name, exe: script, start_dir: copy.clone(), args: Vec::new(), icon };
-    crate::steam::add(&sc, jpeg.as_deref(), key.as_deref())
+    let added = crate::steam::add_detail(&sc, jpeg.as_deref(), key.as_deref(), place.fetch, place.api, place.accounts)?;
+    let from_icon = "made from the game's icon";
+    let pictures = match &added.art {
+        crate::steam::ArtFrom::Sgdb(found) => format!("Pictures: from SteamGridDB (\"{found}\")."),
+        crate::steam::ArtFrom::NoKey => format!("Pictures: {from_icon}, because {}.", why_none.trim_end_matches('.')),
+        crate::steam::ArtFrom::SgdbNone => format!("Pictures: {from_icon}: SteamGridDB has none for it."),
+        crate::steam::ArtFrom::SgdbFailed(e) if e == sgdb::BAD_KEY || e.starts_with("SteamGridDB said") => format!(
+            "Pictures: {from_icon}: SteamGridDB didn't take the saved key ({}). To replace it, run --add-to-steam --key YOUR_KEY.",
+            if e == sgdb::BAD_KEY { "it doesn't know it" } else { e.as_str() }
+        ),
+        crate::steam::ArtFrom::SgdbFailed(e) => format!("Pictures: {from_icon}: SteamGridDB couldn't be reached ({e}). Run --add-to-steam again later for its pictures."),
+    };
+    let mut out = vec![format!("Added \"{}\" to Steam.", added.name), pictures];
+    if added.kept > 0 {
+        out.push(format!("{} picture{} you set yourself stayed.", added.kept, if added.kept == 1 { "" } else { "s" }));
+    }
+    out.extend(notes);
+    let deck = if cfg!(windows) { "" } else { " (on the Deck: switch to Game Mode or restart)" };
+    if place.running {
+        out.push(format!("Steam is running, so it must be restarted: restart Steam{deck} to see it."));
+    } else {
+        out.push(format!("Restart Steam{deck} to see it."));
+    }
+    if !cfg!(windows) {
+        out.push("It's under Non-Steam.".into());
+    }
+    Ok(out.join("\n"))
 }
 
 impl crate::SwrcApp {
@@ -408,7 +701,13 @@ impl crate::SwrcApp {
             return;
         }
         let runner = match runner_for(&game) {
-            Ok(r) => r,
+            Ok(mut r) => {
+                // Only when asked for: the key is the player's own.
+                if self.portable_bring_key && !self.sgdb_key.trim().is_empty() {
+                    r.sgdb_key = Some(self.sgdb_key.clone());
+                }
+                r
+            }
             Err(e) => {
                 self.portable_note = (game, e);
                 return;
@@ -578,8 +877,8 @@ mod tests {
         let sh = script_unix("Kirby's 100% Fun", "../homeport/swrc", &args);
         assert!(sh.starts_with("#!/bin/sh\n"));
         assert!(sh.contains("cd \"$here/game\" || exit 1\n"), "{sh}");
-        assert!(sh.contains("exec \"$here/homeport/swrc-gui\" --add-portable-to-steam \"$here\"\n"), "{sh}");
-        assert!(bat.contains("if /i \"%~1\"==\"--add-to-steam\" (\r\n  \"%~dp0homeport\\swrc-gui.exe\" --add-portable-to-steam \"%~dp0.\"\r\n"), "{bat}");
+        assert!(sh.contains("  shift\n  exec \"$here/homeport/swrc-gui\" --add-portable-to-steam \"$here\" \"$@\"\n"), "{sh}");
+        assert!(bat.contains("if /i \"%~1\"==\"--add-to-steam\" (\r\n  \"%~dp0homeport\\swrc-gui.exe\" --add-portable-to-steam \"%~dp0.\" %2 %3\r\n"), "{bat}");
         assert!(sh.contains("exec '../homeport/swrc' 'run' '--title' 'Kirby'\\''s 100% Fun' '--saves' 'save'\n"), "{sh}");
     }
 
@@ -593,7 +892,7 @@ mod tests {
         let (game, to, exe) = (var("HP_PORTABLE_GAME"), var("HP_PORTABLE_TO"), var("HP_PORTABLE_RUNNER"));
         let translator = exe.parent().and_then(crate::runtimes::translator);
         let gui = std::env::var_os("HP_PORTABLE_GUI").map(PathBuf::from);
-        let runner = Runner { exe, gui, args: play_args(&game).unwrap(), translator, settings: None };
+        let runner = Runner { exe, gui, args: play_args(&game).unwrap(), translator, settings: None, sgdb_key: None };
         let made = make(&game, &to, &runner, &mut |d, t| {
             if d == t {
                 println!("copied {}", library::size_text(t));
@@ -606,7 +905,7 @@ mod tests {
     fn bare(root: &Path) -> Runner {
         let exe = root.join("bin").join("swrc.exe");
         write(&exe, 40);
-        Runner { exe, gui: None, args: vec!["run".into()], translator: None, settings: None }
+        Runner { exe, gui: None, args: vec!["run".into()], translator: None, settings: None, sgdb_key: None }
     }
 
     #[test]
@@ -717,6 +1016,7 @@ mod tests {
             args: vec!["run".into(), "--module".into(), g.join("recomp").join(crate::module_file_name()).into()],
             translator: Some(bin.join("swrc_xlate.exe")),
             settings: Some(settings.clone()),
+            sgdb_key: None,
         };
         let out = root.join("out");
         let mut last = (0, 0);
@@ -743,7 +1043,7 @@ mod tests {
         // A translator that needs .NET: its whole folder, as xlate/.
         write(&bin.join("xlate/swrc_xlate.dll"), 5);
         write(&bin.join("xlate/de/x.resources.dll"), 5);
-        let dotnet = Runner { translator: Some(bin.join("xlate/swrc_xlate.dll")), ..Runner { exe: runner.exe.clone(), gui: None, args: runner.args.clone(), translator: None, settings: None } };
+        let dotnet = Runner { translator: Some(bin.join("xlate/swrc_xlate.dll")), ..Runner { exe: runner.exe.clone(), gui: None, args: runner.args.clone(), translator: None, settings: None, sgdb_key: None } };
         let to3 = make(&g, &root.join("out3"), &dotnet, &mut |_, _| {}).unwrap();
         assert!(to3.join("homeport/xlate/swrc_xlate.dll").is_file() && to3.join("homeport/xlate/de/x.resources.dll").is_file());
         assert!(!to3.join("homeport/settings/profiles.json").exists());
@@ -758,6 +1058,220 @@ mod tests {
         assert!(e.contains("Nothing of the game was changed"), "{e}");
         assert!(!root.join("out2").join("My Game (portable)").exists());
         assert_eq!(library::folder_size(&g), before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A portable copy of game(), and a Steam account folder beside it.
+    fn copy_and_account(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = scratch(name);
+        let g = game(&root);
+        let to = make(&g, &root.join("out"), &bare(&root), &mut |_, _| {}).unwrap();
+        let acc = root.join("steam/userdata/1/config");
+        std::fs::create_dir_all(&acc).unwrap();
+        (root, to, acc)
+    }
+
+    /// SteamGridDB stand-in: takes any key (or none), knows the game.
+    fn sgdb_ok() -> sgdb::tests::Fake {
+        let mut f = sgdb::tests::fake();
+        f.answers[0] = ("API/search".into(), Ok(br#"{"success":true,"data":[{"id":2,"name":"My Game"}]}"#.to_vec()));
+        f
+    }
+
+    fn sgdb_refuses() -> sgdb::tests::Fake {
+        sgdb::tests::Fake { answers: vec![("API/search".into(), Ok(br#"{"success":false,"errors":["Invalid API key"]}"#.to_vec()))], asked: Default::default() }
+    }
+
+    /// A terminal with these answers; records what was asked and said.
+    struct Script {
+        answers: Vec<&'static str>,
+        asked: Vec<String>,
+        said: Vec<String>,
+    }
+
+    impl Terminal for Script {
+        fn ask(&mut self, q: &str) -> Option<String> {
+            self.asked.push(q.to_owned());
+            (!self.answers.is_empty()).then(|| self.answers.remove(0).to_owned())
+        }
+        fn say(&mut self, t: &str) {
+            self.said.push(t.to_owned());
+        }
+    }
+
+    fn script(answers: &[&'static str]) -> Script {
+        Script { answers: answers.to_vec(), asked: Vec::new(), said: Vec::new() }
+    }
+
+    fn settings_of(copy: &Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(copy.join("homeport/settings/homeport.json")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn no_terminal_no_key_adds_with_icon_pictures_and_says_why() {
+        let (root, to, acc) = copy_and_account("steam_plain");
+        let f = sgdb_ok();
+        let place = SteamPlace { fetch: &f, api: "API", accounts: std::slice::from_ref(&acc), running: false };
+        let said = add_to_steam_with(&to, None, None, &place).unwrap();
+        assert!(said.starts_with("Added \""), "{said}");
+        assert!(said.contains("made from the game's icon, because no SteamGridDB key is saved"), "{said}");
+        assert!(said.contains("--key YOUR_KEY"), "{said}");
+        assert!(said.contains("Restart Steam") && !said.contains("Steam is running"), "{said}");
+        assert!(f.asked.borrow().is_empty(), "nothing asked of SteamGridDB");
+        assert!(acc.join("shortcuts.vdf").is_file());
+        assert!(!to.join("homeport/settings/homeport.json").exists());
+        // Steam running: it says it must be restarted.
+        let running = SteamPlace { running: true, ..place };
+        let said = add_to_steam_with(&to, None, None, &running).unwrap();
+        assert!(said.contains("Steam is running, so it must be restarted"), "{said}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn asks_once_checks_and_saves_the_key() {
+        let (root, to, acc) = copy_and_account("steam_ask");
+        let f = sgdb_ok();
+        let place = SteamPlace { fetch: &f, api: "API", accounts: std::slice::from_ref(&acc), running: false };
+        let mut t = script(&["  \"abc123 \"\r\n"]);
+        let said = add_to_steam_with(&to, None, Some(&mut t), &place).unwrap();
+        assert_eq!(t.asked, [ASK_KEY]);
+        assert!(said.contains("Pictures: from SteamGridDB (\"My Game\")"), "{said}");
+        assert!(said.contains("key is saved"), "{said}");
+        assert_eq!(settings_of(&to)["steamgriddb_key"], "abc123");
+        // Next time: not asked again.
+        let mut t2 = script(&[]);
+        let said = add_to_steam_with(&to, None, Some(&mut t2), &place).unwrap();
+        assert!(t2.asked.is_empty() && said.contains("from SteamGridDB"), "{said}");
+        // Enter skips.
+        std::fs::remove_file(to.join("homeport/settings/homeport.json")).unwrap();
+        let mut t3 = script(&[""]);
+        let said = add_to_steam_with(&to, None, Some(&mut t3), &place).unwrap();
+        assert!(said.contains("because you skipped the SteamGridDB key"), "{said}");
+        assert!(!to.join("homeport/settings/homeport.json").exists());
+        // A bad key: said plainly, asked again once, then given up.
+        let bad = sgdb_refuses();
+        let refusing = SteamPlace { fetch: &bad, ..place };
+        let mut t4 = script(&["wrong", "wrong again", "never asked"]);
+        let said = add_to_steam_with(&to, None, Some(&mut t4), &refusing).unwrap();
+        assert_eq!(t4.asked.len(), 2);
+        assert!(t4.asked[1].starts_with("SteamGridDB didn't take that key"), "{:?}", t4.asked);
+        assert!(said.contains("wasn't saved"), "{said}");
+        assert!(!to.join("homeport/settings/homeport.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn takes_a_key_given_with_dash_dash_key() {
+        let (root, to, acc) = copy_and_account("steam_key");
+        let f = sgdb_ok();
+        let place = SteamPlace { fetch: &f, api: "API", accounts: std::slice::from_ref(&acc), running: false };
+        let mut t = script(&["never asked"]);
+        let said = add_to_steam_with(&to, Some(" k3y "), Some(&mut t), &place).unwrap();
+        assert!(t.asked.is_empty());
+        assert!(said.contains("from SteamGridDB"), "{said}");
+        assert_eq!(settings_of(&to)["steamgriddb_key"], "k3y");
+        // A refused one: nothing added, nothing saved over the good one.
+        let bad = sgdb_refuses();
+        let e = add_to_steam_with(&to, Some("nope"), None, &SteamPlace { fetch: &bad, ..place }).unwrap_err();
+        assert!(e.contains("didn't take the key given with --key") && e.contains("Nothing was added"), "{e}");
+        assert_eq!(settings_of(&to)["steamgriddb_key"], "k3y");
+        assert!(add_to_steam_with(&to, Some("  "), None, &place).unwrap_err().contains("--key needs the key"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn says_what_is_wrong_with_a_broken_settings_file() {
+        let (root, to, acc) = copy_and_account("steam_broken");
+        let file = to.join("homeport/settings/homeport.json");
+        for (text, says) in [
+            ("{\"steamgriddb_key\": \"abc\"", "ends too soon"),
+            ("{\"steamgriddb_key\": \"abc\",}", "line 1"),
+            ("{\u{201c}steamgriddb_key\u{201d}: \u{201c}abc\u{201d}}", "curly quotes"),
+            ("{'steamgriddb_key': 'abc'}", "' quotes"),
+            ("abc123def456", "only the key"),
+            ("[\"abc\"]", "isn't a list of settings"),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let SavedKey::Broken(p) = read_saved_key(&to) else { panic!("{text}: {:?}", read_saved_key(&to)) };
+            assert!(p.contains(says) && p.contains("{\"steamgriddb_key\": \"your key\"}"), "{text}: {p}");
+        }
+        // Not asked for (it couldn't be saved), the problem said at the end,
+        // the file left as it was.
+        let f = sgdb_ok();
+        let place = SteamPlace { fetch: &f, api: "API", accounts: std::slice::from_ref(&acc), running: false };
+        let mut t = script(&["never asked"]);
+        let said = add_to_steam_with(&to, None, Some(&mut t), &place).unwrap();
+        assert!(t.asked.is_empty());
+        assert!(said.contains("isn't a list of settings"), "{said}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[\"abc\"]");
+        // A byte-order mark is fine.
+        std::fs::write(&file, "\u{feff}{\"steamgriddb_key\": \"abc\"}").unwrap();
+        assert_eq!(read_saved_key(&to), SavedKey::Key("abc".into()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn says_when_the_key_is_under_another_name_or_file() {
+        let (root, to, acc) = copy_and_account("steam_near");
+        let file = to.join("homeport/settings/homeport.json");
+        for name in ["steamgriddb", "SteamGridDB_key", "sgdb_key", "api_key", "steamgriddb-api-key"] {
+            std::fs::write(&file, format!("{{\"{name}\": \"abc\"}}")).unwrap();
+            let SavedKey::NearMiss(p) = read_saved_key(&to) else { panic!("{name}") };
+            assert!(p.contains(&format!("has \"{name}\"")) && p.contains("exactly \"steamgriddb_key\""), "{p}");
+        }
+        std::fs::write(&file, "{\"steamgriddb_key\": 5}").unwrap();
+        assert!(matches!(read_saved_key(&to), SavedKey::NearMiss(_)));
+        std::fs::write(&file, "{\"other\": 1}").unwrap();
+        assert_eq!(read_saved_key(&to), SavedKey::None);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(to.join("homeport/settings/homeport.json.txt"), "{\"steamgriddb_key\": \"abc\"}").unwrap();
+        let SavedKey::NearMiss(p) = read_saved_key(&to) else { panic!() };
+        assert!(p.contains("homeport.json.txt") && p.contains("isn't read there"), "{p}");
+        // No terminal: said at the end. A terminal: said, then asked.
+        std::fs::write(&file, "{\"sgdb_key\": \"abc\", \"other\": 1}").unwrap();
+        let f = sgdb_ok();
+        let place = SteamPlace { fetch: &f, api: "API", accounts: std::slice::from_ref(&acc), running: false };
+        let said = add_to_steam_with(&to, None, None, &place).unwrap();
+        assert!(said.contains("because") && said.contains("has \"sgdb_key\""), "{said}");
+        let mut t = script(&["good"]);
+        add_to_steam_with(&to, None, Some(&mut t), &place).unwrap();
+        assert!(t.said[0].contains("has \"sgdb_key\""), "{:?}", t.said);
+        assert_eq!(t.asked.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saving_the_key_keeps_the_other_settings() {
+        let root = scratch("savekey");
+        let file = root.join("homeport/settings/homeport.json");
+        // No folder, no file: both made.
+        save_key(&root, "one").unwrap();
+        assert_eq!(settings_of(&root), serde_json::json!({"steamgriddb_key": "one"}));
+        std::fs::write(&file, "{\"full_screen\": true, \"steamgriddb_key\": \"old\", \"games\": [1, 2]}").unwrap();
+        save_key(&root, "two").unwrap();
+        assert_eq!(settings_of(&root), serde_json::json!({"full_screen": true, "steamgriddb_key": "two", "games": [1, 2]}));
+        // A broken file isn't saved over.
+        std::fs::write(&file, "{oops").unwrap();
+        assert!(save_key(&root, "three").is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{oops");
+        // Nothing half-written left behind.
+        let left: Vec<_> = std::fs::read_dir(file.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copy_brings_the_key_only_when_asked() {
+        let root = scratch("bringkey");
+        let g = game(&root);
+        let to = make(&g, &root.join("without"), &bare(&root), &mut |_, _| {}).unwrap();
+        assert!(!to.join("homeport/settings/homeport.json").exists());
+        assert!(!std::fs::read_to_string(to.join("README.txt")).unwrap().contains("brought your SteamGridDB key"));
+        let with = Runner { sgdb_key: Some(" secret ".into()), ..bare(&root) };
+        let to = make(&g, &root.join("with"), &with, &mut |_, _| {}).unwrap();
+        assert_eq!(settings_of(&to), serde_json::json!({"steamgriddb_key": "secret"}));
+        assert_eq!(read_saved_key(&to), SavedKey::Key("secret".into()));
+        assert!(std::fs::read_to_string(to.join("README.txt")).unwrap().contains("brought your SteamGridDB key"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

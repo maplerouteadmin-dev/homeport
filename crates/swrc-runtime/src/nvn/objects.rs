@@ -774,9 +774,18 @@ pub fn handler(name: &str) -> Option<Handler> {
             c.w64(b + tb::OFF, c.arg(2));
         }),
         "nvnTextureBuilderSetPackagedTextureData" => h(|c| c.w64(c.arg(0) + tb::PKG_DATA, c.arg(1))),
-        // SetPackagedTextureLayout(builder, const NVNpackagedTextureLayout *): byte 0 is log2 of the block height.
+        // SetPackagedTextureLayout(builder, const NVNpackagedTextureLayout *): byte 0 is log2 of the block height, byte 1
+        // of the GOB columns rows are padded to (layout::Layout::tile_w).
         "nvnTextureBuilderSetPackagedTextureLayout" => h(|c| {
-            let v = if c.arg(1) == 0 { 0 } else { (c.r32(c.arg(1)) & 0xFF) + 1 };
+            let v = if c.arg(1) == 0 { 0 } else {
+                let layout = c.r32(c.arg(1));
+                (layout & 0xFF) + 1 | (layout & 0xFF00) << 8
+            };
+            if crate::env_flag!("SWRC_TEXINITLOG") && c.arg(1) != 0 {
+                let b = c.arg(0);
+                let (w, h) = (c.r32(b + tb::WIDTH), c.r32(b + tb::HEIGHT));
+                eprintln!("[texlayout] builder 0x{b:x} {w}x{h}: {:08x} {:08x}", c.r32(c.arg(1)), c.r32(c.arg(1) + 4));
+            }
             c.w32(c.arg(0) + tb::PKG_BLOCK, v)
         }),
         "nvnTextureBuilderSetGLTextureName" => h(|_| {}),
@@ -793,6 +802,15 @@ pub fn handler(name: &str) -> Option<Handler> {
             h(|c| c.ret(0))
         }
         "nvnTextureBuilderGetDevice" => h(|c| c.ret(c.r64(c.arg(0)))),
+        // GetSwizzle(texture, r, g, b, a): the component each is read from.
+        "nvnTextureBuilderGetSwizzle" | "nvnTextureGetSwizzle" => h(|c| {
+            let v = c.r32(c.arg(0) + tb::SWIZZLE);
+            for i in 0..4 {
+                if c.arg(1 + i) != 0 {
+                    c.w32(c.arg(1 + i), v >> (8 * i) & 0xFF);
+                }
+            }
+        }),
         "nvnTextureBuilderGetFlags" | "nvnTextureGetFlags" => h(|c| c.ret(c.r32(c.arg(0) + tb::FLAGS) as u64)),
         "nvnTextureBuilderGetTarget" | "nvnTextureGetTarget" => h(|c| c.ret(c.r32(c.arg(0) + tb::TARGET) as u64)),
         "nvnTextureBuilderGetWidth" | "nvnTextureGetWidth" => h(|c| c.ret(c.r32(c.arg(0) + tb::WIDTH) as u64)),
@@ -812,9 +830,13 @@ pub fn handler(name: &str) -> Option<Handler> {
             let l = layout::layout(&d);
             let addr = storage_addr(c, b);
             let pkg = c.r64(b + tb::PKG_DATA);
+            // SWRC_TEXINITLOG=1: what each texture is made with.
+            if crate::env_flag!("SWRC_TEXINITLOG") {
+                eprintln!("[texinit] 0x{addr:x} pkg 0x{pkg:x} {d:?} -> {l:?}");
+            }
             c.copy(t, b, tb::LEN);
             c.w32(t + tex::MAGIC, MAGIC_TEXTURE);
-            c.w32(t + tex::TILE_H, l.tile_h);
+            c.w32(t + tex::TILE_H, l.tile_h | l.tile_w << 4);
             c.w64(t + tex::ADDR, addr);
             c.w64(t + tex::SIZE, l.size);
             c.w64(t + tex::LAYER_SIZE, l.layer_size);

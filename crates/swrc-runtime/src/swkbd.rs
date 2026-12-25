@@ -69,6 +69,11 @@ pub fn ask(prompt: Prompt, reply: Reply) -> Result<(), Reply> {
     Ok(())
 }
 
+/// Takes the open request back: the game no longer wants an answer.
+pub fn withdraw() {
+    *PENDING.lock().unwrap() = None;
+}
+
 /// The open request: its number and what it asks.
 pub fn current() -> Option<(u64, Prompt)> {
     let p = PENDING.lock().unwrap();

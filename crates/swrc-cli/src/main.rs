@@ -48,7 +48,7 @@ enum Command {
     Control(Extract),
     /// Check that OUT's drive has room for what `extract` (and the rest of
     /// a Prepare) writes, without writing anything
-    CheckSpace(Extract),
+    CheckSpace(CheckSpace),
     /// Remove a prepared game's browsable romfs folder (the game runs from
     /// romfs.bin; earlier versions left both)
     RemoveRomfsFolder(RemoveRomfsFolder),
@@ -204,6 +204,9 @@ struct Run {
     /// protocol, UDP and TCP port 11452). Same as SWRC_LDN=1
     #[arg(long)]
     local_play: bool,
+    /// 60 fps in a game that has that setting (Kirby and the Forgotten Land; off by default)
+    #[arg(long)]
+    fps60: bool,
     /// This machine's address for local play, and what its sockets bind to
     /// (two copies on one PC: 127.0.0.1 and 127.0.0.2). Same as SWRC_LDN_IP
     #[arg(long, value_name = "A.B.C.D")]
@@ -272,6 +275,15 @@ struct Extract {
     /// does the same.
     #[arg(long)]
     browse: bool,
+}
+#[derive(Args)]
+struct CheckSpace {
+    #[command(flatten)]
+    extract: Extract,
+    /// Count this many programs of the title (a launcher and the games it
+    /// starts), the later ones in OUT/programs/<index>
+    #[arg(long, value_name = "COUNT", default_value_t = 1)]
+    programs: u64,
 }
 #[derive(Args)]
 struct RemoveRomfsFolder {
@@ -595,8 +607,10 @@ fn safe_name(name: &str) -> Result<&str> {
     }
     Ok(name)
 }
-fn extract(mut loaded: Loaded, out: &Path, browse: bool) -> Result<Metadata> {
-    space::check(&mut loaded, out, browse)?;
+fn extract(loaded: Loaded, out: &Path, browse: bool) -> Result<Metadata> {
+    let mut one = [(loaded, out.to_path_buf())];
+    space::check(&mut one, browse)?;
+    let [(mut loaded, _)] = one;
     fs::create_dir_all(out)?;
     // An earlier extract's browsable copy is out of date now (and as large
     // as the game): gone first, so its room is there for the new image.
@@ -976,18 +990,26 @@ fn sarc_files(b: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// Whether a file that starts with `b` (21 bytes are enough) is of a kind
+/// `shader_files` looks in. What a Yaz0 stream holds shows in its first four
+/// bytes, which it can only give as they are.
+/// ("YB", a little-endian BYML: Tomodachi Life keeps each effect file as
+/// binary data in one, Effect/*.esetb.byml.zs.)
+fn may_hold_shaders(b: &[u8]) -> bool {
+    let kind = if b.get(0..4) == Some(b"Yaz0") { b.get(17..21) } else { b.get(0..4) };
+    kind.is_some_and(|k| k.starts_with(b"YB") || [b"SARC", b"BAHS", b"BNSH", b"FSHA", b"VFXB"].iter().any(|m| k == *m))
+}
+
 /// The shader files in `b`: itself, or those in the archives it is made of.
 /// Breath of the Wild keeps its own in SARCs within SARCs, each of them and
 /// each file in them a Yaz0 stream or not (Pack/Bootup_Graphics.pack >
 /// agl_resource.Nin_NX_NVN.release.ssarc > agl_technique.sharcb).
 fn shader_files(b: &[u8], depth: u32, found: &mut impl FnMut(&[u8])) {
-    // What a Yaz0 stream holds shows in its first four bytes, which it can
-    // only give as they are: nothing else is decompressed.
+    if !may_hold_shaders(b) {
+        return;
+    }
     let yaz = b.get(0..4) == Some(b"Yaz0");
     let kind = if yaz { b.get(17..21) } else { b.get(0..4) };
-    let Some(b"SARC" | b"BAHS" | b"BNSH" | b"FSHA" | b"VFXB") = kind.and_then(|k| k.first_chunk::<4>()) else {
-        return;
-    };
     let plain = if yaz { yaz0(b) } else { None };
     let b = match &plain {
         Some(p) => p,
@@ -1003,12 +1025,61 @@ fn shader_files(b: &[u8], depth: u32, found: &mut impl FnMut(&[u8])) {
     }
 }
 
+/// The files in a Game Freak pack ("GFLXPACK": Pokémon Sword and Shield's
+/// .gfpak): the count at 0x10, the file table's offset at 0x18, and 0x18
+/// bytes for each file (u16 level, u16 compression: 0 none, 1 zlib, 2 an
+/// LZ4 block, 3 Oodle (not read); u32 size, u32 stored size, u32 padding,
+/// u64 offset).
+fn gfpak_members(b: &[u8]) -> Vec<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    if b.get(0..8) != Some(b"GFLXPACK") {
+        return out;
+    }
+    let u32at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
+    let u64at = |o: usize| b.get(o..o + 8).map(|x| u64::from_le_bytes(x.try_into().unwrap()) as usize);
+    let (Some(n), Some(table)) = (u32at(0x10), u64at(0x18)) else {
+        return out;
+    };
+    for i in 0..n.min(1 << 20) {
+        let e = table + 0x18 * i;
+        let (Some(kind), Some(size), Some(stored), Some(off)) =
+            (b.get(e + 2..e + 4).map(|x| u16::from_le_bytes([x[0], x[1]])), u32at(e + 4), u32at(e + 8), u64at(e + 0x10))
+        else {
+            break;
+        };
+        let Some(data) = off.checked_add(stored).and_then(|end| b.get(off..end)) else {
+            continue;
+        };
+        let plain = match kind {
+            0 => Some(data.to_vec()),
+            1 => {
+                let mut v = Vec::new();
+                flate2::read::ZlibDecoder::new(data).take(1 << 30).read_to_end(&mut v).ok().map(|_| v)
+            }
+            2 if size <= 1 << 30 => lz4_flex::block::decompress(data, size).ok(),
+            _ => None,
+        };
+        // Only those that may hold shaders.
+        if let Some(p) = plain.filter(|p| p.windows(8).any(|w| w == b"BNSH\0\0\0\0")) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 /// `b` decompressed when it starts as a zstd stream, an LZ4 frame or a zlib
 /// stream (up to 1 GB). None for anything else.
 fn unpack_by_magic(b: &[u8]) -> Option<Vec<u8>> {
+    unpack_up_to(b, 1 << 30)
+}
+
+/// The first `limit` bytes of what `unpack_by_magic` gives. A zstd stream
+/// gives them block by block: its first 128 KB and a little are enough for
+/// the first bytes, and the rest isn't decompressed.
+fn unpack_up_to(b: &[u8], limit: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut out = Vec::new();
-    let limit = 1 << 30;
     match b.get(0..4)? {
         [0x28, 0xb5, 0x2f, 0xfd] => {
             ruzstd::decoding::StreamingDecoder::new(b).ok()?.take(limit).read_to_end(&mut out).ok()?;
@@ -1128,24 +1199,33 @@ fn embedded_bnsh_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
     out
 }
 
-/// The NVN programs in a SHAB shader archive ("BAHS", version 9: Super Mario
+/// The NVN programs in a SHAB shader archive ("BAHS", version 9 or 11: Super Mario
 /// Odyssey's al*Shader.szs, Breath of the Wild's .sharcb). The file is a region of records and control
 /// sections (its size is the word at 0x1C), then the code. Each stage of
 /// each program variation has a record:
 ///   +0x00 the record's size, +0x04 the stage (0 vertex, 1 fragment,
 ///   2 geometry, 3 compute), +0x08 0, +0x0C the size less 0x10,
 ///   +0x10 the code's offset in the code region, +0x14 0, +0x18 0x7D1
-///   (0x7D0 in Breath of the Wild's, of an older SDK),
+///   (0x7D0 in Breath of the Wild's, of an older SDK; 0x880 or 0x88C in
+///   version 11, Tomodachi Life's .sharcb, otherwise the same; 0x848 in
+///   Animal Crossing's and BotW's agl_*.sharcb, Park_Proc and
+///   gsys_resource: 62 and 81 of the shaders a cold run drew with, missed
+///   until 0.4.4; SHAB_848),
 ///   +0x1C where the control section is, from +0x10 (0x60 when it follows
 ///   the record; negative when the variation shares an earlier one).
 /// The code's length is in the control section (0x704), as in a BNSH.
 /// Worked out from the files and the shaders a run asked for (their code
 /// and control sections kept by SWRC_KEEP_SHADER_CODE).
+/// Whether bahs_programs reads records saying 0x848: for games with a list
+/// and BotW. Odyssey's files have 7,000 more programs with them that its
+/// play didn't use (17,131 of the 18,336 it did are found either way).
+static SHAB_848: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn bahs_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
     use swrc_runtime::vk::shader::{CONTROL_SIZE, Program, Stage};
     let u32at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
     let mut out = Vec::new();
-    if b.get(0..4) != Some(b"BAHS") || u32at(4) != Some(9) {
+    if b.get(0..4) != Some(b"BAHS") || !matches!(u32at(4), Some(9 | 11)) {
         return out;
     }
     let Some(base) = u32at(0x1c).filter(|&n| n <= b.len()) else {
@@ -1153,7 +1233,7 @@ fn bahs_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
     };
     let mut seen = std::collections::HashSet::new();
     for r in (0..base.saturating_sub(0x20)).step_by(4) {
-        if !matches!(u32at(r + 0x18), Some(0x7d0 | 0x7d1)) || u32at(r + 8) != Some(0) || u32at(r + 0x14) != Some(0) {
+        if !(matches!(u32at(r + 0x18), Some(0x7d0 | 0x7d1 | 0x880 | 0x88c)) || (u32at(r + 0x18) == Some(0x848) && SHAB_848.load(std::sync::atomic::Ordering::Relaxed))) || u32at(r + 8) != Some(0) || u32at(r + 0x14) != Some(0) {
             continue;
         }
         let (Some(size), Some(stage), Some(less), Some(code), Some(rel)) = (u32at(r), u32at(r + 4), u32at(r + 0xc), u32at(r + 0x10), u32at(r + 0x1c)) else {
@@ -1189,6 +1269,34 @@ fn bahs_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
     out
 }
 
+/// sead's primitive drawer shaders (SystemData/primitive_drawer_nvn_shader.bin,
+/// 3D World's Bowser's Fury draws with them): four words, where the vertex
+/// and fragment programs' control sections are and where their code is.
+const PRIMITIVE_DRAWER: &str = "primitive_drawer_nvn_shader.bin";
+
+fn primitive_drawer_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
+    use swrc_runtime::vk::shader::{CONTROL_SIZE, Program};
+    let u32at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
+    let mut out = Vec::new();
+    for (c, k) in [(0, 8), (4, 12)] {
+        let (Some(ctl), Some(code)) = (u32at(c), u32at(k)) else {
+            continue;
+        };
+        let (Some(control), Some(length)) = (b.get(ctl..ctl + CONTROL_SIZE), u32at(ctl + 0x704)) else {
+            continue;
+        };
+        if control[0..4] != [0x34, 0x12, 0x76, 0x98] {
+            continue;
+        }
+        if let Some(code) = b.get(code..code + length)
+            && let Ok(p) = Program::parse_as(control, code, None)
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
 fn no_shab() -> bool {
     std::env::var("SWRC_NO_SHAB").is_ok_and(|v| v == "1")
 }
@@ -1206,7 +1314,9 @@ fn shaders(s: &Shaders) -> Result<()> {
     type Item = (PathBuf, Option<(u64, u64)>);
     fn kind(p: &Path) -> u8 {
         let ext = p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-        if ext.starts_with("bnsh") {
+        if p.file_name().is_some_and(|n| n == PRIMITIVE_DRAWER) {
+            3
+        } else if ext.starts_with("bnsh") {
             1
         } else if ext == "szs" {
             2
@@ -1216,6 +1326,8 @@ fn shaders(s: &Shaders) -> Result<()> {
             5
         } else if matches!(ext.as_str(), "cmp" | "cmpbin") {
             4
+        } else if ext == "gfpak" {
+            6
         } else {
             0
         }
@@ -1240,6 +1352,28 @@ fn shaders(s: &Shaders) -> Result<()> {
     // So do other games' settings (quirks::set_shader_keys).
     if let Some(t) = title {
         swrc_runtime::quirks::set_shader_keys(t);
+    }
+    // SWRC_ALIKE_OF=<folder of programs kept in play (SWRC_KEEP_SHADER_CODE:
+    // <key>.bin, .ctl, .c1)>: prints "<key>\t<alike key>" for each (for a
+    // game's list), and stops.
+    if let Some(dir) = std::env::var_os("SWRC_ALIKE_OF").map(PathBuf::from) {
+        use swrc_runtime::vk::shader::{Program, Stage};
+        for e in fs::read_dir(&dir)?.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Some(key) = name.strip_suffix(".bin").filter(|k| !k.contains("_v")) else {
+                continue;
+            };
+            let (Some(stage), Ok(code), Ok(control), Ok(c1)) =
+                (Stage::from_key(key), fs::read(e.path()), fs::read(dir.join(format!("{key}.ctl"))), fs::read(dir.join(format!("{key}.c1"))))
+            else {
+                continue;
+            };
+            let p = Program { stage, control, code, c1: c1.into(), untrimmed: None };
+            // (A check that the parts are the program's.)
+            let mark = if p.key() == key { "" } else { "\tkey differs" };
+            println!("{key}\t{}{mark}", p.alike_key());
+        }
+        return Ok(());
     }
     // The image (romfs.bin, what Prepare leaves) is read in place; an
     // unpacked folder (extract --browse) file by file.
@@ -1287,13 +1421,22 @@ fn shaders(s: &Shaders) -> Result<()> {
     }
     // SWRC_SHADER_LIST=<file>: a list of program keys to use instead of
     // the game's own (for making one).
-    let known = match std::env::var_os("SWRC_SHADER_LIST") {
-        Some(f) => fs::read_to_string(f).unwrap_or_default().lines().filter(|l| !l.is_empty()).map(str::to_string).collect(),
-        None => title.map(known_shaders).unwrap_or_default(),
+    let list_text = match std::env::var_os("SWRC_SHADER_LIST") {
+        Some(f) => fs::read_to_string(f).unwrap_or_default(),
+        None => title.map(known_shaders_text).unwrap_or_default(),
     };
+    // A list's lines: a key, or "<key>\t<alike key>" for a program the
+    // game changes a little once loaded (Program::alike_key).
+    let known: std::collections::HashSet<String> = list_text.split_whitespace().map(str::to_string).collect();
+    let aliases: Vec<(String, String)> =
+        list_text.lines().filter_map(|l| l.split_once('\t')).map(|(k, a)| (k.to_string(), a.trim().to_string())).collect();
     let hal = !known.is_empty();
     BOTH_READINGS.store(hal, std::sync::atomic::Ordering::Relaxed);
+    SHAB_848.store(hal || title == Some(swrc_runtime::quirks::BREATH_OF_THE_WILD), std::sync::atomic::Ordering::Relaxed);
     let (mut files, mut archives, mut nested, mut packed, mut sniffed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // Programs in SARCs within an archive's SARCs (see the archives below).
+    let mut deep: Vec<swrc_runtime::vk::shader::Program> = Vec::new();
+    let mut gfpaks = Vec::new();
     for item in all {
         match kind(&item.0) {
             1 => files.push(item),
@@ -1303,6 +1446,7 @@ fn shaders(s: &Shaders) -> Result<()> {
             // game with a list of the programs it uses (they hold many more).
             5 if hal => sniffed.push(item),
             4 if hal => packed.push(item),
+            6 if hal => gfpaks.push(item),
             // Every other file of such a game, up to 512 MB, by what it
             // starts with (a SARC, an effect file, a shader archive, or
             // one of those compressed: Echoes of Wisdom's .arc, .ptcl and
@@ -1337,12 +1481,28 @@ fn shaders(s: &Shaders) -> Result<()> {
             continue;
         };
         let before = programs.len();
-        for inner in sarc_files(&sarc) {
+        let mut add = |b: &[u8]| {
             // SWRC_NO_SHAB=1: BNSH files only (as before SHAB was read).
-            let shab = if no_shab() { Vec::new() } else { bahs_programs(inner) };
-            for p in embedded_bnsh_programs(inner).into_iter().chain(shab) {
+            let shab = if no_shab() { Vec::new() } else { bahs_programs(b) };
+            for p in embedded_bnsh_programs(b).into_iter().chain(shab) {
                 if keys.insert(p.key()) {
                     programs.push(p);
+                }
+            }
+        };
+        for inner in sarc_files(&sarc) {
+            add(inner);
+            // A SARC in it, for a game with a list (3D World's
+            // SystemData/AglResource.szs > agl_resource...release.sarc >
+            // agl_*.sharcb: 33 of the shaders a cold run drew with).
+            // Only those on the list are kept (deep below).
+            if inner.get(0..4) == Some(b"SARC") && SHAB_848.load(std::sync::atomic::Ordering::Relaxed) {
+                for deeper in sarc_files(inner) {
+                    shader_files(deeper, 2, &mut |b: &[u8]| {
+                        for p in bahs_programs(b).into_iter().chain(embedded_bnsh_programs(b)) {
+                            deep.push(p);
+                        }
+                    });
                 }
             }
         }
@@ -1362,7 +1522,13 @@ fn shaders(s: &Shaders) -> Result<()> {
                 }
             }
         };
-        if f.0.extension().is_some_and(|e| e == "elf") {
+        if f.0.file_name().is_some_and(|n| n == PRIMITIVE_DRAWER) {
+            for p in primitive_drawer_programs(&b) {
+                if keys.insert(p.key()) {
+                    programs.push(p);
+                }
+            }
+        } else if f.0.extension().is_some_and(|e| e == "elf") {
             add(&b);
         } else {
             shader_files(&b, 0, &mut add);
@@ -1374,9 +1540,36 @@ fn shaders(s: &Shaders) -> Result<()> {
     // What the files every game is read for hold (those above) is kept
     // whether or not it's on a game's list.
     let standard = keys.clone();
+    for p in deep.drain(..) {
+        if keys.insert(p.key()) {
+            programs.push(p);
+        }
+    }
+    // Game Freak's packs (Pokémon Sword and Shield: 59,262 BNSH files in
+    // 7,699 .gfpak, LZ4 blocks), read for a game with a list (filtered by it:
+    // 36,110 programs, of which our play drew with a few hundred).
+    for (i, f) in gfpaks.iter().enumerate() {
+        report("shader archives", i as u64, gfpaks.len() as u64);
+        let before = programs.len();
+        for m in gfpak_members(&read(f)?) {
+            for p in embedded_bnsh_programs(&m) {
+                if keys.insert(p.key()) {
+                    programs.push(p);
+                }
+            }
+        }
+        if programs.len() > before {
+            files.push(f.clone());
+        }
+    }
     for (i, f) in sniffed.iter().enumerate() {
         report("shader archives", i as u64, sniffed.len() as u64);
         let b = read(f)?;
+        // (Tomodachi Life has 40,000 textures as zstd streams: only the
+        // start of each is decompressed, to see that it is one.)
+        if unpack_up_to(&b, 21).is_some_and(|start| !may_hold_shaders(&start)) {
+            continue;
+        }
         let plain = unpack_by_magic(&b);
         let before = programs.len();
         shader_files(plain.as_deref().unwrap_or(&b), 0, &mut |b: &[u8]| {
@@ -1419,14 +1612,29 @@ fn shaders(s: &Shaders) -> Result<()> {
     if let Some(f) = std::env::var_os("SWRC_SHADERS_FOUND") {
         let _ = fs::write(f, programs.iter().map(|p| p.key() + "\n").collect::<String>());
     }
+    // SWRC_SHADER_DUMP=<dir>: each program found as <key>.bin (code), .ctl
+    // (control section) and .c1, as the runtime's SWRC_KEEP_SHADER_CODE
+    // keeps those it translates (to see how a game changes its programs).
+    if let Some(d) = std::env::var_os("SWRC_SHADER_DUMP").map(PathBuf::from) {
+        let _ = fs::create_dir_all(&d);
+        for p in &programs {
+            let k = p.key();
+            let _ = fs::write(d.join(format!("{k}.bin")), &p.code);
+            let _ = fs::write(d.join(format!("{k}.ctl")), &p.control);
+            let _ = fs::write(d.join(format!("{k}.c1")), &p.c1[..]);
+        }
+    }
     if hal {
         let all = programs.len();
         let alternate = ALTERNATE.lock().unwrap();
+        // A list holds keys from play and, for programs a game changes a
+        // little once loaded, the keys they have alike (shorter).
+        let on_list = |p: &swrc_runtime::vk::shader::Program| known.contains(&p.key()) || known.contains(&p.alike_key());
         programs.retain(|p| {
             let k = p.key();
-            known.contains(&k) || (standard.contains(&k) && !alternate.contains(&k))
+            on_list(p) || (standard.contains(&k) && !alternate.contains(&k))
         });
-        let listed = programs.iter().filter(|p| known.contains(&p.key())).count();
+        let listed = programs.iter().filter(|p| on_list(p)).count();
         println!("{listed} of the {all} programs found are on the list of those the game draws with ({} listed); {} in all", known.len(), programs.len());
     }
     // Not those whose header disagrees with itself (see Program::header_agrees).
@@ -1444,10 +1652,24 @@ fn shaders(s: &Shaders) -> Result<()> {
     let todo: Vec<_> = programs.iter().filter(|p| !cached(&p.key())).collect();
     let (mut ok, mut failed) = (0, 0);
     let mut worked = false;
+    // Programs alike (the same code, a word of the control section the
+    // translation doesn't use apart: Sword and Shield's 8,648 listed are a
+    // few hundred) are translated once and copied.
+    let mut made: HashMap<String, String> = HashMap::new();
     for (i, p) in todo.iter().enumerate() {
         report("shaders", i as u64, todo.len() as u64);
+        let alike = p.alike_key();
+        if let Some(first) = made.get(&alike)
+            && ["spv", "res.json"].iter().all(|ext| fs::copy(s.out.join(format!("{first}.{ext}")), s.out.join(format!("{}.{ext}", p.key()))).is_ok())
+        {
+            ok += 1;
+            continue;
+        }
         match t.translate(p) {
-            Ok(_) => ok += 1,
+            Ok(_) => {
+                made.insert(alike, p.key());
+                ok += 1
+            }
             Err(e) => {
                 // The first few, to see why.
                 if failed < 3 {
@@ -1461,13 +1683,38 @@ fn shaders(s: &Shaders) -> Result<()> {
     worked |= ok > 0;
     let mut broken = failed > 0;
     println!("Prepared {ok} shaders ahead of play ({failed} could not be translated; the game translates those when it needs them).");
+    // The keys a list names for a program found alike (its key in play):
+    // the translation copied to it, so the warm-up list's pipelines that
+    // use it are built ahead too, and its variants made below.
+    let by_alike: HashMap<String, &swrc_runtime::vk::shader::Program> = programs.iter().map(|p| (p.alike_key(), p)).collect();
+    let copy_translation = |from: &str, to: &str| {
+        cached(from)
+            && !cached(to)
+            && ["res.json", "spv"].iter().all(|ext| fs::copy(s.out.join(format!("{from}.{ext}")), s.out.join(format!("{to}.{ext}"))).is_ok())
+    };
+    let mut alias_of: HashMap<String, &swrc_runtime::vk::shader::Program> = HashMap::new();
+    for (k, a) in &aliases {
+        if let Some(p) = by_alike.get(a) {
+            copy_translation(&p.key(), k);
+            alias_of.insert(k.clone(), *p);
+        }
+    }
+    // A program the game changes a little once loaded (in parts of its
+    // control section the translation doesn't use) finds its translation
+    // by what it is made from (vk::shader::ALIKE).
+    if let Err(e) = swrc_runtime::vk::shader::write_alike(&s.out, &programs) {
+        println!("Could not write {} ({e}).", swrc_runtime::vk::shader::ALIKE);
+    }
     // Variants of them for the state they are drawn with (integer vertex
     // inputs or colour targets, the alpha test...): those our own play of
     // the game needed and those of earlier plays here (variants.list).
     let mut text = title.map(known_variants).unwrap_or_default();
     text.push('\n');
     text.push_str(&fs::read_to_string(swrc_runtime::vk::shader::variants_list(&s.out)).unwrap_or_default());
-    let by_key: std::collections::HashMap<String, &swrc_runtime::vk::shader::Program> = programs.iter().map(|p| (p.key(), p)).collect();
+    let mut by_key: std::collections::HashMap<String, &swrc_runtime::vk::shader::Program> = programs.iter().map(|p| (p.key(), p)).collect();
+    for (k, p) in &alias_of {
+        by_key.entry(k.clone()).or_insert(*p);
+    }
     // And those of the warm-up list's pipelines (our own play's, and the
     // game's earlier plays here), worked out from each one's state: most of
     // its pipelines have such a stage, and couldn't be built ahead without.
@@ -1484,16 +1731,23 @@ fn shaders(s: &Shaders) -> Result<()> {
         .chain(from_list)
         .filter_map(|(k, extra)| {
             let p = *by_key.get(&k)?;
-            let key = swrc_runtime::vk::shader::Translator::variant_key(p, &extra);
-            (!cached(&key) && seen.insert(key)).then_some((p, extra))
+            // (For a list's key of a program alike: under that key too.)
+            let key = swrc_runtime::vk::shader::Translator::variant_key_of(&k, &extra);
+            (!cached(&key) && seen.insert(key.clone())).then_some((p, extra, key))
         })
         .collect();
     if !variants.is_empty() {
         let (mut ok, mut failed) = (0, 0);
-        for (i, (p, extra)) in variants.iter().enumerate() {
+        for (i, (p, extra, key)) in variants.iter().enumerate() {
             report("shader variants", i as u64, variants.len() as u64);
             match t.translate_with(p, extra) {
-                Ok(_) => ok += 1,
+                Ok(_) => {
+                    let made = swrc_runtime::vk::shader::Translator::variant_key(p, extra);
+                    if made != *key {
+                        copy_translation(&made, key);
+                    }
+                    ok += 1
+                }
                 Err(_) => failed += 1,
             }
         }
@@ -1545,9 +1799,12 @@ const PREBUILD_TITLES: &[u64] = &[
     swrc_runtime::quirks::KIRBY_FORGOTTEN_LAND,
     0x0100_8cf0_1baa_c000, // Echoes of Wisdom: 1,083 of 1,083
     0x0100_1f50_10df_a000, // Pokémon Legends: Arceus: 1,027 of 1,032
-    0x0100_6f80_0232_6000, // Animal Crossing: 1,599 of 3,775
+    0x0100_6f80_0232_6000, // Animal Crossing: 1,736 of 3,775
     0x0100_2860_0ebd_a000, // Super Mario 3D World: 862 of 957
     0x0100_0000_0001_0000, // Super Mario Odyssey: 963 of 2,455
+    0x0100_8db0_08c2_c000, // Pokémon Shield: 161 of 199
+    0x0100_abf0_0896_8000, // Pokémon Sword (Shield's list)
+    0x0100_51f0_207b_2000, // Tomodachi Life: Living the Dream: 1,394 of 1,428
 ];
 
 /// Runs `swrc prebuild` on `cache`. If the graphics driver crashes in it,
@@ -1603,8 +1860,12 @@ const KNOWN_PIPELINES: &[(&str, &[u8])] = &[
     ("0100000000010000", include_bytes!("../../../games/pipelines/0100000000010000.list.gz")),
     ("01001f5010dfa000", include_bytes!("../../../games/pipelines/01001f5010dfa000.list.gz")),
     ("010028600ebda000", include_bytes!("../../../games/pipelines/010028600ebda000.list.gz")),
+    ("01003d200baa2000", include_bytes!("../../../games/pipelines/01003d200baa2000.list.gz")),
     ("01004d300c5ae000", include_bytes!("../../../games/pipelines/01004d300c5ae000.list.gz")),
+    // FireRed and LeafGreen (list_title): what their own shader compiler makes at the start.
+    ("0100554023408000", include_bytes!("../../../games/pipelines/0100554023408000.list.gz")),
     ("010069401adb8000", include_bytes!("../../../games/pipelines/010069401adb8000.list.gz")),
+    ("010051f0207b2000", include_bytes!("../../../games/pipelines/010051f0207b2000.list.gz")),
     ("01006a800016e000", include_bytes!("../../../games/pipelines/01006a800016e000.list.gz")),
     ("01006bb00c6f0000", include_bytes!("../../../games/pipelines/01006bb00c6f0000.list.gz")),
     ("01006f8002326000", include_bytes!("../../../games/pipelines/01006f8002326000.list.gz")),
@@ -1617,39 +1878,65 @@ const KNOWN_PIPELINES: &[(&str, &[u8])] = &[
     ("0100bde00862a000", include_bytes!("../../../games/pipelines/0100bde00862a000.list.gz")),
     ("0100c3601518c000", include_bytes!("../../../games/pipelines/0100c3601518c000.list.gz")),
     ("0100c9c00e25c000", include_bytes!("../../../games/pipelines/0100c9c00e25c000.list.gz")),
+    // Pokémon: Let's Go, Pikachu! and Eevee! (one list: the same shaders).
+    ("010003f003a34000", include_bytes!("../../../games/pipelines/010003f003a34000.list.gz")),
+    ("0100187003a36000", include_bytes!("../../../games/pipelines/010003f003a34000.list.gz")),
 ];
 
 /// The shader variants (program key and extra job fields, as in a
 /// variants.list: vk::shader::variants_list) our own runs of each game
 /// translated while playing: Prepare translates them ahead.
-const KNOWN_VARIANTS: &[(&str, &[u8])] = &[("01004d300c5ae000", include_bytes!("../../../games/variants/01004d300c5ae000.list.gz"))];
+const KNOWN_VARIANTS: &[(&str, &[u8])] = &[
+    ("010028600ebda000", include_bytes!("../../../games/variants/010028600ebda000.list.gz")),
+    ("01004d300c5ae000", include_bytes!("../../../games/variants/01004d300c5ae000.list.gz")),
+    ("010051f0207b2000", include_bytes!("../../../games/variants/010051f0207b2000.list.gz")),
+];
 
 /// The shader programs (keys) our own runs of each game translated, for
 /// games whose files hold many more than they use, or keep them where
 /// other games' files aren't read (Pokémon Legends: Arceus, Kirby, Link's
-/// Awakening, Animal Crossing, Echoes of Wisdom): of what only these games
-/// are read for, Prepare translates only these.
+/// Awakening, Animal Crossing, Echoes of Wisdom, 3D World, Pokémon Sword and Shield:
+/// their .gfpak hold 36,110): of what only these games are read for,
+/// Prepare translates only these. Keys of programs a game changes a little
+/// once loaded are here alike too (`Program::alike_key`, shorter). Sword's
+/// is Shield's (the same shaders; not checked on Sword).
 const KNOWN_SHADERS: &[(&str, &[u8])] = &[
     ("01001f5010dfa000", include_bytes!("../../../games/shaders/01001f5010dfa000.list.gz")),
+    ("010028600ebda000", include_bytes!("../../../games/shaders/010028600ebda000.list.gz")),
     ("01004d300c5ae000", include_bytes!("../../../games/shaders/01004d300c5ae000.list.gz")),
+    ("010051f0207b2000", include_bytes!("../../../games/shaders/010051f0207b2000.list.gz")),
     ("01006bb00c6f0000", include_bytes!("../../../games/shaders/01006bb00c6f0000.list.gz")),
     ("01006f8002326000", include_bytes!("../../../games/shaders/01006f8002326000.list.gz")),
     ("01008cf01baac000", include_bytes!("../../../games/shaders/01008cf01baac000.list.gz")),
+    ("01008db008c2c000", include_bytes!("../../../games/shaders/01008db008c2c000.list.gz")),
+    ("0100abf008968000", include_bytes!("../../../games/shaders/0100abf008968000.list.gz")),
 ];
 
-fn known_shaders(title: u64) -> std::collections::HashSet<String> {
-    use std::io::Read;
+/// The title id a game's known lists are kept under: FireRed and LeafGreen's
+/// twelve titles run the same emulator with the same shaders, listed once
+/// under English FireRed.
+fn list_title(title: u64) -> String {
     let id = format!("{title:016x}");
+    if swrc_profiles::support::FIRERED_LEAFGREEN.contains(&id.as_str()) {
+        return swrc_profiles::support::FIRERED_LEAFGREEN[0].to_string();
+    }
+    id
+}
+
+fn known_shaders_text(title: u64) -> String {
+    use std::io::Read;
+    let id = list_title(title);
     let mut text = String::new();
     if let Some((_, gz)) = KNOWN_SHADERS.iter().find(|(t, _)| *t == id) {
         let _ = flate2::read::GzDecoder::new(*gz).read_to_string(&mut text);
     }
-    text.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()
+    text
 }
+
 
 fn known_variants(title: u64) -> String {
     use std::io::Read;
-    let id = format!("{title:016x}");
+    let id = list_title(title);
     let mut text = String::new();
     if let Some((_, gz)) = KNOWN_VARIANTS.iter().find(|(t, _)| *t == id) {
         let _ = flate2::read::GzDecoder::new(*gz).read_to_string(&mut text);
@@ -1661,7 +1948,7 @@ fn known_variants(title: u64) -> String {
 /// (pipelines.list), leaving out those already there. Returns how many.
 fn add_known_pipelines(title: u64, cache: &Path) -> usize {
     use std::io::{Read, Write};
-    let id = format!("{title:016x}");
+    let id = list_title(title);
     let Some((_, gz)) = KNOWN_PIPELINES.iter().find(|(t, _)| *t == id) else { return 0 };
     let mut text = String::new();
     if flate2::read::GzDecoder::new(*gz).read_to_string(&mut text).is_err() {
@@ -1710,9 +1997,16 @@ fn run() -> Result<()> {
             let meta = extract(loaded, &e.out, browse)?;
             println!("extracted title {} to {}", meta.title_id, e.out.display());
         }
-        Command::CheckSpace(e) => {
-            let mut loaded = load(&e.common)?;
-            space::check(&mut loaded, &e.out, e.browse || swrc_runtime::envs::flag("SWRC_BROWSE"))?;
+        Command::CheckSpace(CheckSpace { extract: mut e, programs }) => {
+            let mut all = vec![(load(&e.common)?, e.out.clone())];
+            // The first step of a Prepare: a game or version Homeport can't
+            // prepare is refused here, before a compiler is installed.
+            check_supported(&mut all[0].0)?;
+            for index in 1..programs {
+                e.common.program = Some(index);
+                all.push((load(&e.common)?, e.out.join("programs").join(index.to_string())));
+            }
+            space::check(&mut all, e.browse || swrc_runtime::envs::flag("SWRC_BROWSE"))?;
         }
         Command::RemoveRomfsFolder(r) => remove_romfs_folder(&r)?,
         Command::RemoveBuildFiles(r) => remove_build_files(&r),
@@ -1736,6 +2030,8 @@ fn run() -> Result<()> {
             };
             let files = extract_control(file, &nca, &e.out.join("control"))?;
             println!("extracted {files} control files to {}", e.out.join("control").display());
+            // For Homeport: a cartridge dump's file doesn't show its id.
+            println!("title {}", loaded.meta.title_id);
         }
         Command::Recomp(r) => recomp(&r)?,
         Command::Build(b) => build(&b)?,
@@ -1814,7 +2110,7 @@ fn backup_save(root: &Path, backups: &Path) {
     }
     let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "save".into());
     let prefix = format!("auto_{name}_");
-    let stamp = std::time::SystemTime::now()
+    let mut stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
@@ -1834,6 +2130,13 @@ fn backup_save(root: &Path, backups: &Path) {
     {
         eprintln!("swrc: the save is as in its last copy ({}): no new copy", newest.display());
         return;
+    }
+    // The copies are kept by the time in their names: after a clock that ran
+    // ahead was put right, this one still counts as the newest (as the
+    // oldest it was removed at once).
+    let stamp_of = |p: &PathBuf| p.file_name()?.to_str()?.strip_prefix(&prefix)?.split('-').next()?.parse::<u64>().ok();
+    if let Some(last) = autos().iter().filter_map(stamp_of).max() {
+        stamp = stamp.max(last + 1);
     }
     // A folder of its own (two copies in one second get `-1`, `-2`, ...):
     // a failed copy then never removes an earlier, whole one.
@@ -2022,20 +2325,29 @@ const SYSTEM_DATA: [u64; 4] = [0x0100_0000_0000_0802, 0x0100_0000_0000_0806, 0x0
 
 /// Copies the .bfttf files out of the firmware's font archives, and the
 /// system data archives in SYSTEM_DATA.
+/// Its errors start with words Homeport tells apart (errors::classify, for
+/// the player and for game stats): "no console firmware", "none of the
+/// firmware's files open", "no font archives", "can't read the firmware's",
+/// "couldn't write the fonts".
 fn fonts(f: &Fonts) -> Result<()> {
     let keys = KeySet::from_prod_file(&f.keys).with_context(|| format!("reading {}", f.keys.display()))?;
-    fs::create_dir_all(&f.out)?;
+    let write = |what: &Path| format!("couldn't write the fonts: {}", what.display());
+    fs::create_dir_all(&f.out).with_context(|| write(&f.out))?;
     let mut found = Vec::new();
-    for e in fs::read_dir(&f.firmware).with_context(|| format!("reading {}", f.firmware.display()))? {
-        let path = e?.path();
+    let (mut ncas, mut opened) = (0, 0);
+    let entries = fs::read_dir(&f.firmware).with_context(|| format!("no console firmware: can't read the folder {}", f.firmware.display()))?;
+    for e in entries {
+        let path = e.with_context(|| format!("no console firmware: can't read the folder {}", f.firmware.display()))?.path();
         if !path.to_string_lossy().to_ascii_lowercase().ends_with(".nca") {
             continue;
         }
         // Emulators keep each NCA as a folder "<id>.nca" containing "00".
         let file_path = if path.is_dir() { path.join("00") } else { path.clone() };
         let Ok(mut file) = File::open(&file_path) else { continue };
+        ncas += 1;
         let len = file.metadata()?.len();
         let Ok(nca) = Nca::parse(&mut file, 0, len, &keys, None) else { continue };
+        opened += 1;
         let wanted = SYSTEM_DATA.contains(&nca.program_id);
         if !FONT_ARCHIVES.contains(&nca.program_id) && !wanted {
             continue;
@@ -2043,32 +2355,40 @@ fn fonts(f: &Fonts) -> Result<()> {
         let Some(ri) = nca.sections.iter().position(|s| s.fs_type == 0 && s.hash_type == 3) else {
             continue;
         };
+        let unreadable = || format!("can't read the firmware's archive {:016x} ({})", nca.program_id, file_path.display());
+        let (off, size) = nca.romfs_region(ri).with_context(unreadable)?;
+        let sr = nca.section_reader(&mut file, ri).with_context(unreadable)?;
+        let mut sub = SubReader::new(sr, off, size).with_context(unreadable)?;
         if wanted {
-            let (off, size) = nca.romfs_region(ri)?;
-            let sr = nca.section_reader(&mut file, ri)?;
-            let mut sub = SubReader::new(sr, off, size)?;
             let dir = f.out.join("sysdata");
-            fs::create_dir_all(&dir)?;
+            fs::create_dir_all(&dir).with_context(|| write(&dir))?;
             let out = dir.join(format!("{:016x}.romfs", nca.program_id));
-            std::io::copy(&mut sub, &mut File::create(&out)?)?;
+            let mut to = File::create(&out).with_context(|| write(&out))?;
+            copy_from_firmware(&mut sub, &mut to).map_err(|(e, reading)| anyhow::Error::new(e).context(if reading { unreadable() } else { write(&out) }))?;
             println!("System data {:016x} -> {}", nca.program_id, out.display());
             continue;
         }
-        let (off, size) = nca.romfs_region(ri)?;
-        let sr = nca.section_reader(&mut file, ri)?;
-        let mut sub = SubReader::new(sr, off, size)?;
-        let rom = RomFs::parse(&mut sub)?;
+        let rom = RomFs::parse(&mut sub).with_context(unreadable)?;
         let tmp = f.out.join(format!(".archive-{:016x}", nca.program_id));
-        rom.extract(&mut sub, &tmp, |_, _| {})?;
-        for entry in fs::read_dir(&tmp)? {
-            let p = entry?.path();
+        rom.extract(&mut sub, &tmp, |_, _| {}).with_context(unreadable)?;
+        for entry in fs::read_dir(&tmp).with_context(|| write(&tmp))? {
+            let p = entry.with_context(|| write(&tmp))?.path();
             if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("bfttf")) {
                 let name = p.file_name().unwrap().to_owned();
-                fs::copy(&p, f.out.join(&name))?;
+                fs::copy(&p, f.out.join(&name)).with_context(|| write(&f.out.join(&name)))?;
                 found.push(name.to_string_lossy().into_owned());
             }
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+    if ncas == 0 {
+        bail!("no console firmware in {}: it has no firmware files (.nca)", f.firmware.display());
+    }
+    if opened == 0 {
+        bail!(
+            "none of the firmware's files open with these keys ({ncas} in {}): the firmware is perhaps newer than prod.keys",
+            f.firmware.display()
+        );
     }
     if found.is_empty() {
         bail!(
@@ -2082,6 +2402,21 @@ fn fonts(f: &Fonts) -> Result<()> {
         println!("  {name}");
     }
     Ok(())
+}
+
+/// Copies `from` to `to`; an error says whether it was reading (true) or
+/// writing.
+fn copy_from_firmware(from: &mut impl Read, to: &mut impl Write) -> std::result::Result<(), (std::io::Error, bool)> {
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err((e, true)),
+        };
+        to.write_all(&buf[..n]).map_err(|e| (e, false))?;
+    }
 }
 
 fn build(b: &Build) -> Result<()> {
@@ -2147,10 +2482,17 @@ fn choose_save(game: &Path, title: &str, who: &swrc_profiles::Uid, multi: bool, 
         .unwrap_or(0);
     let text = |s: &serde_json::Value, k: &str| s.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
     let num = |s: &serde_json::Value, k: &str| s.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-    let load = || -> serde_json::Value {
-        fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| {
+    let load = || -> Result<serde_json::Value> {
+        // There but unreadable: not taken for a game without saves, whose new
+        // list would replace this one.
+        let text = swrc_profiles::read_text(&path).with_context(|| format!("the game's list of saves can't be read just now: {}", path.display()))?;
+        let list = text.as_deref().and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok()).filter(serde_json::Value::is_object);
+        if list.is_none() && text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            let _ = fs::copy(&path, game.join(format!("saves.json.damaged-{now}")));
+        }
+        Ok(list.unwrap_or_else(|| {
             serde_json::json!({ "current": "1", "slots": [{ "id": "1", "name": "Main save", "dir": "save", "created": 0, "last_played": 0, "play_secs": 0, "uid": "", "device": "" }] })
-        })
+        }))
     };
     let who_name = profiles.get(who).map(|p| p.name.clone()).unwrap_or_default();
     let kind = if multi { "Island" } else { "Save" };
@@ -2158,7 +2500,7 @@ fn choose_save(game: &Path, title: &str, who: &swrc_profiles::Uid, multi: bool, 
     let mut moving_in = false;
     let mut note = String::new();
     let (mut v, chosen) = loop {
-        let v = load();
+        let v = load()?;
         let current = text(&v, "current");
         let slots: Vec<serde_json::Value> = v.get("slots").and_then(|s| s.as_array()).cloned().unwrap_or_default();
         let (mine, others) = slots_for(&slots, who, profiles);
@@ -2256,7 +2598,7 @@ fn choose_save(game: &Path, title: &str, who: &swrc_profiles::Uid, multi: bool, 
                     // Changed as the list is now (Homeport's sync helper may
                     // have written it while the name was typed).
                     let _lock = swrc_profiles::FileLock::acquire(&path, swrc_profiles::LOCK_WAIT);
-                    let mut v = load();
+                    let mut v = load()?;
                     if !name.is_empty()
                         && let Some(s) = v
                             .get_mut("slots")
@@ -2270,7 +2612,7 @@ fn choose_save(game: &Path, title: &str, who: &swrc_profiles::Uid, multi: bool, 
             }
             Choice::Delete(id) => match {
                 let _lock = swrc_profiles::FileLock::acquire(&path, swrc_profiles::LOCK_WAIT);
-                remove_slot(game, &path, load(), &id)
+                remove_slot(game, &path, load()?, &id)
             } {
                 Ok(name) => note = format!("Deleted {name}. {who_name}: choose {what}"),
                 Err(e) => note = e,
@@ -2304,7 +2646,7 @@ fn choose_save(game: &Path, title: &str, who: &swrc_profiles::Uid, multi: bool, 
     // it, nothing else of this (older) copy is kept.
     let lock = swrc_profiles::FileLock::acquire(&path, swrc_profiles::LOCK_WAIT);
     {
-        let mut fresh = load();
+        let mut fresh = load()?;
         let have: Vec<String> = fresh.get("slots").and_then(|s| s.as_array()).into_iter().flatten().map(|s| text(s, "id")).collect();
         let new: Vec<serde_json::Value> = v
             .get("slots")
@@ -2668,6 +3010,7 @@ fn run_module(r: &Run) -> Result<i32> {
         swrc_runtime::logfile::log_to_file(log).with_context(|| format!("opening the log file {}", log.display()))?;
     }
     say::playing();
+    swrc_runtime::logfile::keep_short(r.log.as_deref());
     swrc_runtime::playlock::hold();
     swrc_runtime::session::start();
     eprintln!("{}", build_id());
@@ -2689,6 +3032,9 @@ fn run_module(r: &Run) -> Result<i32> {
     }
     // Local play settings travel as the runtime reads them (set before any
     // thread starts).
+    swrc_runtime::quirks::set_sixty(r.fps60);
+    // Played (not a headless test): measured at 30 for the 60 fps offer.
+    swrc_runtime::headroom::allow(!r.headless);
     if r.local_play {
         unsafe { std::env::set_var("SWRC_LDN", "1") };
     }
@@ -3163,6 +3509,8 @@ static CHILD_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 fn run_next_program(r: &Run, index: u32, channel: &[u8]) -> Result<i32> {
     HANDED_OVER.store(true, std::sync::atomic::Ordering::SeqCst);
     swrc_runtime::session::stop();
+    // The next program has the same save data: none of it still open here.
+    swrc_runtime::saveinfo::on_drive(std::time::Duration::from_secs(10));
     // A program started by the first one hands its request back to it and
     // ends (a game going back to the launcher): only the first process
     // starts programs, so they never nest (each would hold its memory).
@@ -3312,15 +3660,23 @@ const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     ("010025b0100d0000", include_str!("../../../games/010025b0100d0000.recomp.toml")),
     ("010068f00aa78000", include_str!("../../../games/010068f00aa78000.recomp.toml")),
     ("0100bc0018138000", include_str!("../../../games/0100bc0018138000.recomp.toml")),
+    // Pokémon: Let's Go, Pikachu! (addresses of update 1.0.2's code).
+    ("010003f003a34000", include_str!("../../../games/010003f003a34000.recomp.toml")),
+    // Let's Go, Eevee! (the same code, its own build's addresses).
+    ("0100187003a36000", include_str!("../../../games/0100187003a36000.recomp.toml")),
     // Brilliant Diamond and Shining Pearl share their code.
     ("0100000011d90000", include_str!("../../../games/010018e011d92000.recomp.toml")),
     ("010018e011d92000", include_str!("../../../games/010018e011d92000.recomp.toml")),
+    ("01003d200baa2000", include_str!("../../../games/01003d200baa2000.recomp.toml")),
     // Groove Coaster Future Performers: addresses of update 1.0.15's code.
     ("01003f80212d8000", include_str!("../../../games/01003f80212d8000.recomp.toml")),
     ("010015100b514000", include_str!("../../../games/010015100b514000.recomp.toml")),
     ("01007960049a0000", include_str!("../../../games/01007960049a0000.recomp.toml")),
     ("010076f0049a2000", include_str!("../../../games/010076f0049a2000.recomp.toml")),
     ("010019401051c000", include_str!("../../../games/010019401051c000.recomp.toml")),
+    // Tomodachi Life: Living the Dream: addresses of update 1.0.4's code.
+    ("010051f0207b2000", include_str!("../../../games/010051f0207b2000.recomp.toml")),
+    ("01004a4010fea000", include_str!("../../../games/01004a4010fea000.recomp.toml")),
     // Kingdom Hearts HD 1.5+2.5 ReMIX: its launcher and its five games (one
     // program each) share the libraries the settings are about.
     ("010090c022978000", include_str!("../../../games/010090c022978000.recomp.toml")),
@@ -3340,6 +3696,10 @@ fn builtin_config(input: &Path) -> Option<(&'static str, &'static str)> {
     let meta = fs::read_to_string(input.parent()?.join("meta.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&meta).ok()?;
     let tid = v.get("title_id")?.as_str()?.to_ascii_lowercase();
+    if let Some(t) = swrc_profiles::support::FIRERED_LEAFGREEN.iter().find(|t| **t == tid) {
+        // Twelve titles, one program: one file of settings.
+        return Some((*t, include_str!("../../../games/0100554023408000.recomp.toml")));
+    }
     BUILTIN_CONFIGS.iter().find(|(t, _)| *t == tid).copied()
 }
 
@@ -3500,6 +3860,39 @@ mod tests {
         }
     }
 
+    /// A Game Freak pack's files come out stored, LZ4 and zlib packed; only
+    /// those holding a BNSH are kept.
+    #[test]
+    fn gfpak_members_are_unpacked() {
+        use std::io::Write;
+        let shader = [b"BNSH\0\0\0\0".as_slice(), &[7u8; 40]].concat();
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&shader).unwrap();
+        let stored: Vec<(u16, Vec<u8>, usize)> = vec![
+            (0, shader.clone(), shader.len()),
+            (2, lz4_flex::block::compress(&shader), shader.len()),
+            (1, z.finish().unwrap(), shader.len()),
+            (0, vec![1, 2, 3], 3),
+            (3, vec![9; 8], 40),
+        ];
+        let table = 0x60;
+        let mut b = vec![0u8; table + 0x18 * stored.len()];
+        b[0..8].copy_from_slice(b"GFLXPACK");
+        b[0x10..0x14].copy_from_slice(&(stored.len() as u32).to_le_bytes());
+        b[0x18..0x20].copy_from_slice(&(table as u64).to_le_bytes());
+        for (i, (kind, data, size)) in stored.iter().enumerate() {
+            let e = table + 0x18 * i;
+            let off = b.len();
+            b[e + 2..e + 4].copy_from_slice(&kind.to_le_bytes());
+            b[e + 4..e + 8].copy_from_slice(&(*size as u32).to_le_bytes());
+            b[e + 8..e + 12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            b[e + 0x10..e + 0x18].copy_from_slice(&(off as u64).to_le_bytes());
+            b.extend_from_slice(data);
+        }
+        assert_eq!(gfpak_members(&b), vec![shader.clone(), shader.clone(), shader]);
+        assert!(gfpak_members(b"not a pack").is_empty());
+    }
+
     /// The variants of our own play's pipelines are worked out from their
     /// state (nvn::list_variants): each one found has the key the list names.
     #[test]
@@ -3528,7 +3921,8 @@ mod tests {
 
     #[test]
     fn a_program_started_directly_knows_its_index() {
-        let base = Path::new("G:/Games/Kingdom Hearts");
+        // (Absolute where the test runs.)
+        let base = Path::new(if cfg!(windows) { "G:/Games/Kingdom Hearts" } else { "/games/Kingdom Hearts" });
         assert_eq!(program_of(&base.join("programs").join("3").join("romfs.bin"), base), 3);
         assert_eq!(program_of(&base.join("romfs.bin"), base), 0);
         assert_eq!(program_of(Path::new("G:/elsewhere/programs/3/romfs.bin"), base), 0);
@@ -3540,7 +3934,8 @@ mod tests {
     /// folder, not programs/<N>/.
     #[test]
     fn every_program_of_a_collection_uses_its_folder() {
-        let base = Path::new("G:/Games/Kingdom Hearts");
+        // (Absolute where the test runs.)
+        let base = Path::new(if cfg!(windows) { "G:/Games/Kingdom Hearts" } else { "/games/Kingdom Hearts" });
         let module = |dir: &Path| dir.join("recomp").join("game.dll");
         assert_eq!(game_folder(&module(base)).as_deref(), Some(base));
         assert_eq!(game_folder(&module(&base.join("programs").join("3"))).as_deref(), Some(base));
@@ -3548,7 +3943,7 @@ mod tests {
         // Not a program folder: the module's own game folder.
         let other = base.join("programs").join("extra");
         assert_eq!(game_folder(&module(&other)).as_deref(), Some(other.as_path()));
-        let plain = Path::new("G:/Games/3");
+        let plain = Path::new(if cfg!(windows) { "G:/Games/3" } else { "/games/3" });
         assert_eq!(game_folder(&module(plain)).as_deref(), Some(plain));
     }
 
@@ -3584,6 +3979,11 @@ mod tests {
         shader_files(&pack, 0, &mut |b: &[u8]| got.push(b.to_vec()));
         assert_eq!(got, [b"BAHS-one".to_vec(), b"FSHA-two".to_vec(), b"BNSH-three".to_vec()]);
         shader_files(b"Yaz0", 0, &mut |_: &[u8]| panic!("cut short"));
+        // A BYML (an effect set) is looked in whole; other files aren't.
+        let mut got = 0;
+        shader_files(b"YB\x05\0..VFXB", 0, &mut |_: &[u8]| got += 1);
+        shader_files(b"BWAV....", 0, &mut |_: &[u8]| got += 1);
+        assert_eq!(got, 1);
     }
 
     #[test]

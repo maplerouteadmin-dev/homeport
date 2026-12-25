@@ -8,8 +8,13 @@ page is `docs/privacy-stats.md`.
 **Order:** the server first, then the release of Homeport that asks the
 question. (An app without a server to answer keeps its reports for a week
 and drops them.) After adding games or words to the lists in `swrc-profiles`,
-update the server before the app too: it reads a game it doesn't know as
-"other" and refuses a crash kind it doesn't know.
+update the server before the app too: it names a game it doesn't know by
+its title ID ("Unsupported game 0100... v65536") and refuses a crash kind it
+doesn't know. From consent 2 (0.4.4) a report may carry `"version"` beside
+`"update":"other"`: the version number of a game or update the app's table
+doesn't have. The server takes only 16 lowercase hex digits as an `id` (or
+"other") and only a number as `version`; 0.4.3's server refuses that field,
+so it must be updated before 0.4.4 goes out.
 
 ## 1. The channel and its webhook
 
@@ -52,8 +57,10 @@ docker exec stats-try curl -s -w '%{http_code}\n' -H 'Content-Type: application/
   http://127.0.0.1:8787/v1/stats
 ```
 
-It answers `ok` and `200`. Within ten seconds the channel shows "New kind of
-crash: Other game other, Homeport 0.0.1: unknown in another program's code".
+It answers `ok` and `200`. Within ten seconds the channel shows the report
+as one line: "**Other game other** · Homeport 0.0.1 · Linux · other, 16 GB ·
+5 min · no frame rate, no freezes, 0 shaders made · crashed: unknown in
+another program's code (**new kind of crash**)".
 Delete that message, then `docker rm -f stats-try`. If nothing comes,
 `docker logs stats-try` says why (never the address).
 
@@ -71,8 +78,12 @@ Delete that message, then `docker rm -f stats-try`. If nothing comes,
    `/v1/stats` answers a GET with 405 (without `--stats`: 404).
 5. `docker logs homeport-warmshare` says "game stats are taken too".
 
-Reports are in `/data/stats/<date>.jsonl` (UTC) for 30 days. The day's
-summary is posted soon after midnight UTC. A backup of the data folder must
+Reports are in `/data/stats/<date>.jsonl` (UTC) for 30 days. Each one is
+posted as it comes (at most 20 messages a minute; past that, several
+reports share a message), and one line with the day's totals soon after
+midnight UTC. The server deletes its own posts after 30 days (it keeps their
+ids in `/data/stats/state.json`; posts made before that file are not
+deleted by it). A backup of the data folder must
 not keep those files longer than the 30 days players are promised: leave
 `stats` out of it.
 
@@ -81,9 +92,11 @@ not keep those files longer than the 30 days players are promised: leave
 - **Another channel, or the webhook got out:** delete the webhook in
   Discord, make a new one, replace the file. It is read at every post; no
   restart.
-- **Stop posting, keep collecting:** remove the file.
+- **Stop posting, keep collecting:** remove the file. (Then old posts aren't
+  deleted either until it is back: delete them by hand if it stays off.)
 - **Stop:** start the container without `--stats`, and delete
   `/data/stats`. Apps keep trying for a week per report and nobody notices.
 - **Made-up reports:** anyone can send some. Limits: 6 in ten minutes per
-  address, 2000 a day in all, 5 "new crash" messages a day, and only values
-  from the lists. They can bend the numbers, not write in the channel.
+  address, 2000 a day in all, and only values from the lists. They can
+  bend the numbers and fill the channel with lines made of list words, not
+  write their own words in it.

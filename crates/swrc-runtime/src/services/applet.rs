@@ -2,7 +2,7 @@
 //! application. The applet is always in focus; the message queue delivers a
 //! single FocusStateChanged message, which is what libnx waits for at startup.
 
-use super::{Ctx, Reply, Service, System, unknown};
+use super::{Ctx, Reply, Service, System, inline_keyboard, unknown};
 use crate::ipc::Request;
 use crate::kernel::{Event, Object};
 use std::collections::VecDeque;
@@ -612,7 +612,11 @@ impl Service for LibraryAppletCreator {
                     ));
                 }
                 ctx.log.push(format!("[swrc] applet: library applet 0x{id:x} (built in)"));
-                Reply::ok().move_service(Box::new(LibraryApplet::new(id)))
+                let mut applet = LibraryApplet::new(id);
+                if id == APPLET_SWKBD && inline_keyboard::wanted(req.arg_u32(4)) {
+                    applet.inline = Some(inline_keyboard::Session::new());
+                }
+                Reply::ok().move_service(Box::new(applet))
             }
             // TerminateAllLibraryApplets / AreAnyLibraryAppletsLeft
             1 => Reply::ok(),
@@ -654,6 +658,8 @@ struct LibraryApplet {
     /// Shared with the keyboard's answer, which comes from the window.
     output: Arc<Mutex<VecDeque<Vec<u8>>>>,
     started: bool,
+    /// The keyboard in its inline form, which runs beside the game.
+    inline: Option<inline_keyboard::Session>,
 }
 
 impl LibraryApplet {
@@ -664,6 +670,7 @@ impl LibraryApplet {
             out: Arc::new(Event::default()),
             output: Arc::new(Mutex::new(VecDeque::new())),
             started: false,
+            inline: None,
         }
     }
 
@@ -729,6 +736,47 @@ impl Service for LibraryApplet {
             r.copy.push(Object::Event(e.clone()));
             r
         };
+        if let Some(k) = &self.inline {
+            match req.cmd {
+                // IsCompleted: once the game has ended it.
+                1 => return Reply::ok().u32(self.finished.is_signaled() as u32),
+                // Start: it runs until the game ends it.
+                10 => {
+                    self.started = true;
+                    ctx.log.push("[swrc] applet: inline keyboard started".to_string());
+                    return Reply::ok();
+                }
+                // PushInteractiveInData: a request, in the storage the game
+                // made for it just before.
+                103 => {
+                    let last = RECENT_STORAGES.lock().unwrap_or_else(|e| e.into_inner()).back().cloned();
+                    if let Some(d) = last {
+                        let d = d.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if k.push(&d) {
+                            self.finished.signal();
+                        }
+                    }
+                    return Reply::ok();
+                }
+                // PopInteractiveOutData / GetPopInteractiveOutDataEvent
+                104 => {
+                    return match k.pop() {
+                        Some(d) => Reply::ok().move_service(Box::new(Storage::new(d))),
+                        None => Reply::err(am_err(2)),
+                    };
+                }
+                106 => return event(&k.out),
+                // RequestExit / Terminate
+                20 | 25 => {
+                    crate::swkbd::withdraw();
+                    self.finished.signal();
+                    return Reply::ok();
+                }
+                // GetIndirectLayerConsumerHandle: for its picture (vi).
+                160 => return Reply::ok().u64(1),
+                _ => {}
+            }
+        }
         match req.cmd {
             // GetAppletStateChangedEvent / IsCompleted
             0 => event(&self.finished),

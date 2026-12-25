@@ -12,6 +12,7 @@ pub mod hid;
 pub mod hwopus;
 pub mod ro;
 pub mod ldn;
+pub mod inline_keyboard;
 pub mod mii;
 pub mod online;
 pub mod nvdrv;
@@ -208,6 +209,8 @@ pub struct System {
     pub audio_outs: std::sync::Mutex<Vec<std::sync::Arc<crate::audio::AudioOut>>>,
     /// Local wireless play (`ldn:u`, `bsd`): settings and the session.
     pub net: std::sync::Arc<crate::net::Net>,
+    /// The clocks of `time:u` and the like (caught up after a sleep).
+    pub clock: std::sync::OnceLock<std::sync::Arc<time::Clock>>,
 }
 
 impl System {
@@ -218,6 +221,7 @@ impl System {
     pub fn with_net(net: std::sync::Arc<crate::net::Net>) -> Self {
         System {
             net,
+            clock: Default::default(),
             nv: Default::default(),
             display: crate::display::Display::new(),
             applet_event: std::sync::Arc::new(crate::kernel::Event::default()),
@@ -260,8 +264,12 @@ impl System {
             None => None,
         }
     }
-    /// Writes the current controller state into the guest's hid shared memory.
+    /// Writes the current controller state into the guest's hid shared memory
+    /// (after every system call; the clocks catch up here too).
     pub fn update_input(&self, mem: &mut crate::memory::GuestMemory) {
+        if let Some(c) = self.clock.get() {
+            c.catch_up(mem);
+        }
         let addr = match self.hid_shmem.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             Some(shm) => shm.lock().unwrap_or_else(|e| e.into_inner()).mapped_at,
             None => None,
@@ -310,6 +318,8 @@ impl Registry {
         r.register("set:sys", || Box::new(set::SetSys));
         r.register("set", || Box::new(set::Set));
         let clock = std::sync::Arc::new(time::Clock::with_fonts(cfg.shared_fonts.as_deref()));
+        clock.watch();
+        let _ = r.system.clock.set(clock.clone());
         for name in ["time:u", "time:a", "time:s"] {
             let clock = clock.clone();
             r.register(name, move || Box::new(time::StaticService::new(name, clock.clone())));

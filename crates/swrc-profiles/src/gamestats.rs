@@ -18,7 +18,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 /// The version of what players are asked to agree to. Raise it when a
 /// report gets a new kind of data: everyone who said yes is asked again
 /// before anything more is sent.
-pub const CONSENT: u32 = 1;
+pub const CONSENT: u32 = 2;
 /// The report's format (`v`).
 pub const FORMAT: u8 = 1;
 /// Where the server takes reports.
@@ -113,6 +113,22 @@ words!(
         NotSupported = "not supported",
         NoCompiler = "no compiler",
         CompilerFailed = "compiler failed",
+        /// The disk space step: the drive is too small for this game
+        /// (found before anything is written; "disk full" is a write that
+        /// failed).
+        NotEnoughSpace = "not enough space",
+        /// The game's file (or its update or DLC) isn't there, or can't be
+        /// opened: a card or drive not mounted, a file moved.
+        DumpNotFound = "dump can't be opened",
+        /// The fonts step: no console firmware where Homeport looked (or a
+        /// folder without its files).
+        NoFirmware = "firmware not found",
+        /// The firmware's files open, but none has the fonts.
+        NoFonts = "fonts not in firmware",
+        /// A font archive of the firmware that couldn't be read.
+        FirmwareUnreadable = "firmware unreadable",
+        /// The fonts (or system data) couldn't be written to the game's folder.
+        CopyFailed = "copy failed",
         Other = "other",
     }
 );
@@ -124,9 +140,13 @@ pub enum Cpu {
     /// Ryzen Z1, Z2 (other handhelds).
     RyzenZ,
     RyzenAi,
+    /// Ryzen AI Max (Strix Halo: the big built-in graphics).
+    RyzenAiMax,
     Threadripper,
     /// Class (3, 5, 7, 9) and thousands (5: the 5000 series).
     Ryzen(u8, u8),
+    /// Class and hundreds, for three-digit names (2: the 200 series).
+    RyzenHundreds(u8, u8),
     OtherAmd,
     /// Class (3, 5, 7, 9) and generation.
     Core(u8, u8),
@@ -139,9 +159,10 @@ const CLASSES: [u8; 4] = [3, 5, 7, 9];
 
 impl Cpu {
     pub fn all() -> Vec<Cpu> {
-        let mut v = vec![Cpu::SteamDeck, Cpu::RyzenZ, Cpu::RyzenAi, Cpu::Threadripper, Cpu::OtherAmd, Cpu::CoreUltra, Cpu::OtherIntel, Cpu::Other];
+        let mut v = vec![Cpu::SteamDeck, Cpu::RyzenZ, Cpu::RyzenAi, Cpu::RyzenAiMax, Cpu::Threadripper, Cpu::OtherAmd, Cpu::CoreUltra, Cpu::OtherIntel, Cpu::Other];
         for c in CLASSES {
             v.extend((1..=9).map(|s| Cpu::Ryzen(c, s)));
+            v.extend((1..=9).map(|h| Cpu::RyzenHundreds(c, h)));
             v.extend((4..=14).map(|g| Cpu::Core(c, g)));
         }
         v
@@ -152,8 +173,10 @@ impl Cpu {
             Cpu::SteamDeck => "Steam Deck".into(),
             Cpu::RyzenZ => "AMD Ryzen Z".into(),
             Cpu::RyzenAi => "AMD Ryzen AI".into(),
+            Cpu::RyzenAiMax => "AMD Ryzen AI Max".into(),
             Cpu::Threadripper => "AMD Threadripper".into(),
             Cpu::Ryzen(c, s) => format!("AMD Ryzen {c} {s}000"),
+            Cpu::RyzenHundreds(c, h) => format!("AMD Ryzen {c} {h}00"),
             Cpu::OtherAmd => "other AMD".into(),
             Cpu::Core(c, g) => format!("Intel Core i{c} gen {g}"),
             Cpu::CoreUltra => "Intel Core Ultra".into(),
@@ -162,34 +185,46 @@ impl Cpu {
         }
     }
 
-    /// The entry for the name a processor gives itself.
+    /// The entry for the name a processor gives itself (as cpuid and
+    /// /proc/cpuinfo's "model name" say it; some, like the Ryzen AI Max's
+    /// "AMD RYZEN AI MAX+ 395", in capitals).
     pub fn of(name: &str) -> Cpu {
         let known = |c: Cpu| Some(c).filter(|c| Cpu::all().contains(c));
-        // The first number after `after`, and how many digits it has.
+        let up = name.to_ascii_uppercase();
+        // The first number after `after` (in capitals), and how many digits
+        // it has.
         let number = |after: &str| -> Option<(u32, usize)> {
-            let at = name.find(after)? + after.len();
-            let rest = name[at..].trim_start_matches(|c: char| !c.is_ascii_digit());
+            let at = up.find(after)? + after.len();
+            let rest = up[at..].trim_start_matches(|c: char| !c.is_ascii_digit());
             let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
             Some((digits.parse().ok()?, digits.len()))
         };
-        if name.contains("AMD Custom APU") {
+        if up.contains("AMD CUSTOM APU") {
             return Cpu::SteamDeck;
         }
-        if name.contains("AMD") {
-            if name.contains("Threadripper") {
+        if up.contains("AMD") {
+            if up.contains("THREADRIPPER") {
                 return Cpu::Threadripper;
             }
-            if name.contains("Ryzen AI") {
+            if up.contains("RYZEN AI MAX") {
+                return Cpu::RyzenAiMax;
+            }
+            if up.contains("RYZEN AI") {
                 return Cpu::RyzenAi;
             }
-            if name.contains("Ryzen Z") {
+            if up.contains("RYZEN Z") {
                 return Cpu::RyzenZ;
             }
             return CLASSES
                 .iter()
                 .find_map(|c| {
-                    let (n, len) = number(&format!("Ryzen {c} "))?;
-                    known(Cpu::Ryzen(*c, (n / 1000) as u8)).filter(|_| len == 4)
+                    let (n, len) = number(&format!("RYZEN {c} "))?;
+                    match len {
+                        4 => known(Cpu::Ryzen(*c, (n / 1000) as u8)),
+                        // Ryzen 7 260: the 200 series.
+                        3 => known(Cpu::RyzenHundreds(*c, (n / 100) as u8)),
+                        _ => None,
+                    }
                 })
                 .unwrap_or(Cpu::OtherAmd);
         }
@@ -200,7 +235,7 @@ impl Cpu {
             return CLASSES
                 .iter()
                 .find_map(|c| {
-                    let (n, len) = number(&format!(" i{c}-"))?;
+                    let (n, len) = number(&format!(" I{c}-"))?;
                     let g = match len {
                         // i7-1065G7: the tenth, in four digits.
                         4 if (1000..1500).contains(&n) => n / 100,
@@ -255,6 +290,18 @@ const CARDS: &[&str] = &[
     "Radeon RX 7600", "Radeon RX 7600 XT", "Radeon RX 7700 XT", "Radeon RX 7800 XT", "Radeon RX 7900 GRE", "Radeon RX 7900 XT",
     "Radeon RX 7900 XTX", "Radeon RX 9060 XT", "Radeon RX 9070", "Radeon RX 9070 XT", "Radeon 680M", "Radeon 780M", "Radeon 890M",
     "Radeon Graphics", "Arc A380", "Arc A580", "Arc A750", "Arc A770", "Arc B570", "Arc B580", "Iris Xe Graphics", "UHD Graphics",
+    // More desktop cards (the plain RX 6700 and 7700 among them).
+    "Radeon RX 550", "Radeon RX 560", "Radeon RX Vega 56", "Radeon RX Vega 64", "Radeon VII", "Radeon RX 5500", "Radeon RX 6500",
+    "Radeon RX 6700", "Radeon RX 6750 GRE", "Radeon RX 7650 GRE", "Radeon RX 7700", "Radeon RX 9060", "Radeon RX 9070 GRE",
+    // Laptop Radeons (named so: no "Laptop" in them).
+    "Radeon RX 5500M", "Radeon RX 5600M", "Radeon RX 6500M", "Radeon RX 6550M", "Radeon RX 6600M", "Radeon RX 6650M", "Radeon RX 6700M",
+    "Radeon RX 6800M", "Radeon RX 6850M XT", "Radeon RX 6600S", "Radeon RX 6700S", "Radeon RX 6800S", "Radeon RX 7600M", "Radeon RX 7600M XT",
+    "Radeon RX 7600S", "Radeon RX 7700S", "Radeon RX 7800M", "Radeon RX 7900M",
+    // Built-in Radeons: laptops, desktop APUs, Strix Halo (8060S).
+    "Radeon 610M", "Radeon 660M", "Radeon 740M", "Radeon 760M", "Radeon 840M", "Radeon 860M", "Radeon 880M", "Radeon 8040S",
+    "Radeon 8050S", "Radeon 8060S", "Radeon Vega 3", "Radeon Vega 6", "Radeon Vega 7", "Radeon Vega 8", "Radeon Vega 10", "Radeon Vega 11",
+    // Intel, as Mesa's driver names them too.
+    "Arc A310", "Arc A530M", "Arc A550M", "Arc A730M", "Arc A770M", "Arc 130V", "Arc 140V", "Arc Graphics",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -291,7 +338,9 @@ impl Gpu {
         if name.contains("VANGOGH") || name.contains("AMD Custom GPU") {
             return Gpu::SteamDeck;
         }
-        let plain = name.replace("(TM)", "").replace("(R)", "");
+        // "(TM)" on Windows, "(tm)" in Mesa's names ("Intel(R) Arc(tm) A770
+        // Graphics (DG2)").
+        let plain = ["(TM)", "(tm)", "(R)", "(r)"].iter().fold(name.to_owned(), |n, mark| n.replace(mark, ""));
         let whole = |card: &str| {
             plain.match_indices(card).any(|(at, _)| {
                 let next = plain[at + card.len()..].chars().next();
@@ -365,39 +414,66 @@ impl<'de> Deserialize<'de> for Version {
     }
 }
 
-/// A game and update of the supported table, or "other": which one isn't
-/// said. Of a collection, the collection.
+/// A game and update of the supported table. A game or update the table
+/// doesn't have (from consent 2 on): its title ID and version number, and
+/// nothing else about it. "other": no game (an old report, or none known).
+/// Of a collection, the collection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Game {
     title: u64,
+    /// A version in the table.
     version: Option<u32>,
+    /// The version number when the table doesn't have it (or the game).
+    number: Option<u32>,
 }
 
 impl Game {
-    pub const OTHER: Game = Game { title: 0, version: None };
+    pub const OTHER: Game = Game { title: 0, version: None, number: None };
 
+    /// `version`: u32::MAX when it isn't known yet.
     pub fn of(title: u64, version: u32) -> Game {
-        match support::tested(title).filter(|_| support::is_supported(title)) {
-            Some(t) => Game { title, version: t.shown(version).map(|_| version) },
-            None => Game::OTHER,
+        let number = (version != u32::MAX).then_some(version);
+        if title == 0 {
+            return Game::OTHER;
+        }
+        match Self::listed(title).and_then(|t| t.shown(version)) {
+            Some(_) => Game { title, version: Some(version), number: None },
+            None => Game { title, version: None, number },
         }
     }
 
-    /// The name in the table, for people.
-    pub fn name(self) -> &'static str {
-        let id = format!("{:016x}", self.title);
-        support::SUPPORTED.iter().find(|(t, _)| *t == id).map_or("Other game", |(_, n)| *n)
+    fn listed(title: u64) -> Option<&'static support::Tested> {
+        support::tested(title).filter(|_| support::is_supported(title))
     }
 
-    pub fn update(self) -> &'static str {
-        self.version.and_then(|v| support::tested(self.title)?.shown(v)).unwrap_or("other")
+    /// The name in the table, for people; else the title ID.
+    pub fn name(self) -> String {
+        match (self.title, Self::listed(self.title).and_then(|_| support::name(self.title))) {
+            (0, _) => "Other game".into(),
+            (_, Some(n)) => n.into(),
+            (t, None) => format!("Unsupported game {t:016x}"),
+        }
+    }
+
+    /// The update as players know it; else its number.
+    pub fn update(self) -> String {
+        if let Some(s) = self.version.and_then(|v| Self::listed(self.title)?.shown(v)) {
+            return s.into();
+        }
+        match (self.number, Self::listed(self.title).is_some()) {
+            (Some(n), true) => format!("unsupported v{n}"),
+            (Some(n), false) => format!("v{n}"),
+            (None, _) => "other".into(),
+        }
     }
 }
 
 #[derive(Serialize)]
 struct GameOut {
     id: String,
-    update: &'static str,
+    update: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -407,22 +483,41 @@ struct GameIn {
     id: String,
     #[serde(deserialize_with = "word")]
     update: String,
+    #[serde(default)]
+    version: Option<u32>,
 }
 
 impl Serialize for Game {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let id = if self.title == 0 { "other".into() } else { format!("{:016x}", self.title) };
-        GameOut { id, update: self.update() }.serialize(s)
+        let update = match self.version.and_then(|v| Self::listed(self.title)?.shown(v)) {
+            Some(s) => s.into(),
+            None => "other".into(),
+        };
+        GameOut { id, update, version: self.number }.serialize(s)
     }
 }
 
 impl<'de> Deserialize<'de> for Game {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let g = GameIn::deserialize(d)?;
-        // A game or update this program's table doesn't have yet: "other".
-        let Some(t) = u64::from_str_radix(&g.id, 16).ok().filter(|_| g.id.len() == 16).and_then(support::tested) else { return Ok(Game::OTHER) };
-        let version = t.allowed().into_iter().find(|(_, shown)| *shown == g.update).map(|(n, _)| n);
-        Ok(Game { version, ..Game::of(t.title_id, 0) })
+        if g.id == "other" {
+            return match (g.update.as_str(), g.version) {
+                ("other", None) => Ok(Game::OTHER),
+                _ => Err(D::Error::custom("no game, but a version")),
+            };
+        }
+        // Only a title ID: 16 hex digits, as Homeport writes them.
+        let hex = g.id.len() == 16 && g.id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        let Some(title) = u64::from_str_radix(&g.id, 16).ok().filter(|t| hex && *t != 0) else { return Err(D::Error::custom("not a title ID")) };
+        // A number only for a version the sender's table doesn't have.
+        if g.version.is_some() && g.update != "other" {
+            return Err(D::Error::custom("an update and a version"));
+        }
+        // An update this program's table doesn't have yet (a newer
+        // Homeport's): not known, the word not kept.
+        let version = Self::listed(title).and_then(|t| t.allowed().into_iter().find(|(_, shown)| *shown == g.update)).map(|(n, _)| n);
+        Ok(Game { title, version, number: if version.is_some() { None } else { g.version } })
     }
 }
 
@@ -517,6 +612,24 @@ pub struct Session {
 pub struct Failure {
     pub step: Step,
     pub error: PrepareError,
+    /// Not enough space: what the game needed and the drive had, GB
+    /// (rounded: `Failure::rounded`). From consent 2 on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub need_gb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_gb: Option<u32>,
+}
+
+impl Failure {
+    pub fn new(step: Step, error: PrepareError) -> Failure {
+        Failure { step, error, need_gb: None, free_gb: None }
+    }
+
+    /// Sizes only with "not enough space"; whole GB up to 20, then 5s.
+    fn rounded(self) -> Failure {
+        let gb = |g: Option<u32>| g.filter(|_| self.error == PrepareError::NotEnoughSpace).map(|g| if g <= 20 { g } else { nearest(g.min(4000), 5) });
+        Failure { need_gb: gb(self.need_gb), free_gb: gb(self.free_gb), ..self }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -610,7 +723,7 @@ impl Report {
             }),
             prepare: self.prepare.map(|p| Prepare {
                 minutes: if p.minutes <= 30 { p.minutes } else { nearest(p.minutes, 5).min(600) },
-                failed: p.failed.filter(|_| !p.ok),
+                failed: p.failed.filter(|_| !p.ok).map(Failure::rounded),
                 ..p
             }),
             ..self
@@ -711,9 +824,74 @@ mod tests {
             assert!(json.contains("\"other nvidia\""), "{json}");
         }
         assert_eq!(Version::of("zebedee"), None);
-        // A game not in the table, and an update not in it.
-        assert_eq!(Game::of(0x0100_dead_beef_0000, 0), Game::OTHER);
-        assert_eq!(Game::of(0x01008db008c2c000, 77).update(), "other");
+        // A game not in the table, and an update not in it: their numbers.
+        assert_eq!(Game::of(0x0100_dead_beef_0000, 0).name(), "Unsupported game 0100deadbeef0000");
+        assert_eq!(Game::of(0x01008db008c2c000, 77).update(), "unsupported v77");
+    }
+
+    #[test]
+    fn an_unsupported_game_sends_its_title_id_and_version_only() {
+        let game_json = |g: Game| {
+            let json = Report { game: g, ..example() }.to_json();
+            let at = json.find("\"game\":").unwrap();
+            (json[at..json[at..].find('}').unwrap() + at + 1].to_owned(), json)
+        };
+        let back = |json: &str| Report::parse(json.as_bytes()).map(|r| r.game);
+        // Not in the table.
+        let g = Game::of(0x0100_dead_beef_0000, 65536);
+        let (part, json) = game_json(g);
+        assert_eq!(part, r#""game":{"id":"0100deadbeef0000","update":"other","version":65536}"#);
+        assert_eq!(back(&json), Ok(g));
+        assert_eq!((g.name(), g.update()), ("Unsupported game 0100deadbeef0000".to_owned(), "v65536".to_owned()));
+        // A supported game, a version not in the table.
+        let g = Game::of(0x01008db008c2c000, 77);
+        let (part, json) = game_json(g);
+        assert_eq!(part, r#""game":{"id":"01008db008c2c000","update":"other","version":77}"#);
+        assert_eq!(back(&json), Ok(g));
+        assert_eq!((g.name(), g.update()), ("Pokémon Shield".to_owned(), "unsupported v77".to_owned()));
+        // A version not known yet: only the title ID.
+        let g = Game::of(0x0100_dead_beef_0000, u32::MAX);
+        let (part, json) = game_json(g);
+        assert_eq!(part, r#""game":{"id":"0100deadbeef0000","update":"other"}"#);
+        assert_eq!(back(&json), Ok(g));
+        assert_eq!(g.update(), "other");
+        // A supported version: as before, no number.
+        let (part, _) = game_json(Game::of(0x01008db008c2c000, 458752));
+        assert_eq!(part, r#""game":{"id":"01008db008c2c000","update":"1.3.2"}"#);
+        // No game: as before.
+        let (part, json) = game_json(Game::OTHER);
+        assert_eq!(part, r#""game":{"id":"other","update":"other"}"#);
+        assert_eq!(back(&json), Ok(Game::OTHER));
+        // Anything else is refused: only 16 hex digits and a number.
+        let (_, good) = game_json(Game::of(0x0100_dead_beef_0000, 65536));
+        let refused = |from: &str, to: &str| {
+            assert!(good.contains(from), "{from}");
+            let bad = good.replacen(from, to, 1);
+            assert!(Report::parse(bad.as_bytes()).is_err(), "{bad}");
+        };
+        refused("0100deadbeef0000", "0100DEADBEEF0000");
+        refused("0100deadbeef0000", "0100deadbeef000");
+        refused("0100deadbeef0000", "0100deadbeef00000");
+        refused("0100deadbeef0000", "0100deadbeefzzzz");
+        refused("0100deadbeef0000", "0000000000000000");
+        refused("0100deadbeef0000", "zebedee");
+        refused("\"version\":65536", "\"version\":\"65536\"");
+        refused("\"version\":65536", "\"version\":-1");
+        refused("\"version\":65536", "\"version\":1.5");
+        refused("\"version\":65536", "\"version\":4294967296");
+        refused("\"version\":65536", "\"version\":65536,\"name\":\"zebedee\"");
+        refused("\"update\":\"other\",\"version\":65536", "\"update\":\"1.3.2\",\"version\":65536");
+        refused("\"id\":\"0100deadbeef0000\"", "\"id\":\"other\"");
+        // A report of 0.4.3 (no version, "other" for a game it doesn't know)
+        // is read as before.
+        let old = r#"{"v":1,"homeport":"0.4.3","system":"windows","cpu":"other","memory_gb":16,"game":{"id":"other","update":"other"},"prepare":{"minutes":0,"ok":false,"failed":{"step":"extract","error":"not supported"}}}"#;
+        assert_eq!(back(old), Ok(Game::OTHER));
+        let old = r#"{"v":1,"homeport":"0.4.3","system":"windows","cpu":"other","memory_gb":16,"game":{"id":"01008db008c2c000","update":"1.3.2"},"prepare":{"minutes":3,"ok":true}}"#;
+        assert_eq!(back(old), Ok(Game::of(0x01008db008c2c000, 458752)));
+        // An update a newer Homeport knows and this table doesn't: not kept.
+        let newer = old.replace("1.3.2", "9.9.9");
+        let g = back(&newer).unwrap();
+        assert_eq!((g.name(), g.update()), ("Pokémon Shield".to_owned(), "other".to_owned()));
     }
 
     #[test]
@@ -739,7 +917,8 @@ mod tests {
             (0x10de, "NVIDIA GeForce RTX 4070 Laptop GPU", "GeForce RTX 4070 Laptop"),
             (0x10de, "NVIDIA TITAN V", "other NVIDIA"),
             (0x1002, "AMD Radeon RX 6600 XT (RADV NAVI23)", "Radeon RX 6600 XT"),
-            (0x1002, "AMD Radeon RX 6600M", "other AMD"),
+            (0x1002, "AMD Radeon RX 6600M", "Radeon RX 6600M"),
+            (0x1002, "AMD Radeon Pro W6800", "other AMD"),
             (0x1002, "AMD Custom GPU 0405 (RADV VANGOGH)", "Steam Deck"),
             (0x1002, "AMD Radeon(TM) Graphics", "Radeon Graphics"),
             (0x8086, "Intel(R) Arc(TM) A770 Graphics", "Arc A770"),
@@ -748,6 +927,58 @@ mod tests {
             assert_eq!(Gpu::of(vendor, name).to_string(), want, "{name}");
         }
         let _ = Cpu::here();
+    }
+
+    /// The names a Linux computer gives: /proc/cpuinfo's "model name" (the
+    /// same words as cpuid's) and Mesa's Vulkan drivers ("(RADV <chip>)",
+    /// "(tm)" in small letters).
+    #[test]
+    fn linux_names_find_their_place_too() {
+        for (name, want) in [
+            ("AMD Ryzen 7 5800X3D 8-Core Processor", "AMD Ryzen 7 5000"),
+            ("AMD Ryzen 7 7800X3D 8-Core Processor", "AMD Ryzen 7 7000"),
+            ("AMD Ryzen 9 9950X 16-Core Processor", "AMD Ryzen 9 9000"),
+            ("AMD Ryzen 7 9800X3D 8-Core Processor", "AMD Ryzen 7 9000"),
+            ("AMD Ryzen 5 8600G w/ Radeon 760M Graphics", "AMD Ryzen 5 8000"),
+            ("AMD Ryzen 7 8845HS w/ Radeon 780M Graphics", "AMD Ryzen 7 8000"),
+            ("AMD Ryzen 5 7600 6-Core Processor", "AMD Ryzen 5 7000"),
+            ("AMD Ryzen 7 260 w/ Radeon 780M Graphics", "AMD Ryzen 7 200"),
+            ("AMD RYZEN AI MAX+ 395 w/ Radeon 8060S", "AMD Ryzen AI Max"),
+            ("AMD Ryzen AI 9 HX 370 w/ Radeon 890M", "AMD Ryzen AI"),
+            ("AMD Ryzen Threadripper PRO 7995WX 96-Cores", "AMD Threadripper"),
+            ("AMD Athlon Silver 3050U with Radeon Graphics", "other AMD"),
+            ("13th Gen Intel(R) Core(TM) i5-13600K", "Intel Core i5 gen 13"),
+        ] {
+            assert_eq!(Cpu::of(name).to_string(), want, "{name}");
+        }
+        for (vendor, name, want) in [
+            (0x1002, "AMD Radeon RX 6800 (RADV NAVI21)", "Radeon RX 6800"),
+            (0x1002, "AMD Radeon RX 6700 (RADV NAVI22)", "Radeon RX 6700"),
+            (0x1002, "AMD Radeon RX 7900 XTX (RADV NAVI31)", "Radeon RX 7900 XTX"),
+            (0x1002, "AMD Radeon RX 9070 XT (RADV GFX1201)", "Radeon RX 9070 XT"),
+            (0x1002, "AMD Radeon RX 6800 XT (RADV NAVI21, LLVM 15.0.7)", "Radeon RX 6800 XT"),
+            (0x1002, "AMD Radeon Graphics (RADV RAPHAEL_MENDOCINO)", "Radeon Graphics"),
+            (0x1002, "AMD Radeon 780M Graphics (RADV PHOENIX)", "Radeon 780M"),
+            (0x1002, "AMD Radeon 760M Graphics (RADV PHOENIX)", "Radeon 760M"),
+            (0x1002, "AMD Radeon 8060S Graphics (RADV GFX1151)", "Radeon 8060S"),
+            (0x1002, "AMD Radeon Vega 8 Graphics (RADV RAVEN)", "Radeon Vega 8"),
+            (0x1002, "AMD Radeon RX 7600S (RADV NAVI33)", "Radeon RX 7600S"),
+            (0x1002, "AMD Custom GPU 0932 (RADV VANGOGH)", "Steam Deck"),
+            (0x1002, "AMD Unknown (RADV GFX1200)", "other AMD"),
+            (0x10de, "NVIDIA GeForce RTX 3060", "GeForce RTX 3060"),
+            (0x10de, "NVIDIA GeForce RTX 4060 Laptop GPU", "GeForce RTX 4060 Laptop"),
+            (0x8086, "Intel(R) Arc(tm) A770 Graphics (DG2)", "Arc A770"),
+            (0x8086, "Intel(R) UHD Graphics 770 (ADL-S GT1)", "UHD Graphics"),
+            (0x8086, "Intel(R) Iris(R) Xe Graphics (TGL GT2)", "Iris Xe Graphics"),
+            (0x8086, "Intel(R) Graphics (RPL-P)", "other Intel"),
+        ] {
+            assert_eq!(Gpu::of(vendor, name).to_string(), want, "{name}");
+        }
+        assert!(CARDS.len() < 255, "a card's place is a u8");
+        let mut names = CARDS.to_vec();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), CARDS.len(), "a card listed twice");
     }
 
     #[test]
@@ -772,7 +1003,7 @@ mod tests {
                 assert_eq!(serde_json::from_str::<Game>(&serde_json::to_string(&g).unwrap()).unwrap(), g);
             }
         }
-        let p = Report { session: None, prepare: Some(Prepare { minutes: 47, ok: false, failed: Some(Failure { step: Step::Build, error: PrepareError::Disk }) }), ..r };
+        let p = Report { session: None, prepare: Some(Prepare { minutes: 47, ok: false, failed: Some(Failure::new(Step::Build, PrepareError::Disk)) }), ..r };
         assert_eq!(Report::parse(p.to_json().as_bytes()), Ok(p.rounded()));
     }
 
@@ -803,6 +1034,23 @@ mod tests {
         // A plain word a list doesn't have: "other", the word not kept.
         let r = Report::parse(good.replace("GeForce RTX 3070", "GeForce RTX 6070").as_bytes()).unwrap();
         assert_eq!(r.session.unwrap().run.gpu, Some(Gpu::Other));
+    }
+
+    #[test]
+    fn a_drive_too_small_says_how_much_roughly() {
+        let p = |error, need, free| {
+            let r = Report { session: None, prepare: Some(Prepare { minutes: 0, ok: false, failed: Some(Failure { need_gb: need, free_gb: free, ..Failure::new(Step::Space, error) }) }), ..example() };
+            let r = Report::parse(r.to_json().as_bytes()).unwrap();
+            let f = r.prepare.unwrap().failed.unwrap();
+            (f.need_gb, f.free_gb)
+        };
+        assert_eq!(p(PrepareError::NotEnoughSpace, Some(43), Some(12)), (Some(45), Some(12)));
+        assert_eq!(p(PrepareError::NotEnoughSpace, Some(9000), Some(22)), (Some(4000), Some(20)));
+        // Only for that error.
+        assert_eq!(p(PrepareError::Disk, Some(43), Some(12)), (None, None));
+        let good = Report { session: None, prepare: Some(Prepare { minutes: 0, ok: false, failed: Some(Failure { need_gb: Some(45), free_gb: Some(12), ..Failure::new(Step::Space, PrepareError::NotEnoughSpace) }) }), ..example() }.to_json();
+        assert!(good.contains(r#""need_gb":45,"free_gb":12"#), "{good}");
+        assert!(Report::parse(good.replace("\"need_gb\":45", "\"need_gb\":43").as_bytes()).is_err());
     }
 
     #[test]

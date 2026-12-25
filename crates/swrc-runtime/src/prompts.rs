@@ -64,7 +64,7 @@ impl PromptStyle {
 /// The title's prompt icons, by the FNV-1a 64 hash of their texture data as
 /// the title stores it (block-linear, level 0). Found in every layout
 /// archive with the same contents.
-pub const ICONS: [(u64, Icon); 12] = [
+pub const ICONS: [(u64, Icon); 19] = [
     (0xbcc6_b534_8e10_a19f, Icon::A),
     (0x82c0_0865_43aa_377f, Icon::B),
     (0x5d9b_e88a_42cc_11fe, Icon::X),
@@ -77,6 +77,15 @@ pub const ICONS: [(u64, Icon); 12] = [
     (0x67fc_33fb_4013_0f79, Icon::StickL),
     (0x0018_d7d1_9388_af9e, Icon::StickR),
     (0x55b3_26a5_e6a8_f38e, Icon::Capture),
+    // Pokémon: Let's Go, Pikachu! and Eevee!: 28x28; A, B, X, Y and + are
+    // ASTC 4x4 (white and alpha), the others BC5 as above.
+    (0xdae3_2087_c4a8_62f8, Icon::A),
+    (0x73b8_cf8a_4429_540d, Icon::B),
+    (0x6939_0676_a714_25b5, Icon::X),
+    (0xe64d_7a68_4815_ae5f, Icon::Y),
+    (0x0716_6e0a_be5e_34fc, Icon::R),
+    (0xbd2f_dc84_3f6d_a4b5, Icon::Plus),
+    (0xb941_1a4d_aab0_1fac, Icon::Minus),
 ];
 
 /// A prompt icon of the title.
@@ -450,9 +459,71 @@ pub fn bc5(red: &[u8], green: &[u8], size: usize) -> Vec<u8> {
     out
 }
 
+/// One ASTC 4x4 block of brightness and alpha: a weight for each texel and
+/// channel (two planes, four levels) between endpoints of their own.
+fn astc_block(l: &[u8; 16], a: &[u8; 16]) -> [u8; 16] {
+    let ends = |v: &[u8; 16]| (*v.iter().min().unwrap(), *v.iter().max().unwrap());
+    let ((l0, l1), (a0, a1)) = (ends(l), ends(a));
+    // Block mode: a 4x4 grid of 2-bit weights in two planes (0x442); one
+    // partition; colour endpoint mode 4 (brightness and alpha, direct).
+    let mut bits = 0x442u128 | 4 << 13;
+    for (i, e) in [l0, l1, a0, a1].into_iter().enumerate() {
+        bits |= (e as u128) << (17 + 8 * i);
+    }
+    // The second plane is alpha's.
+    bits |= 3 << 62;
+    let weight = |v: u8, (lo, hi): (u8, u8)| if hi == lo { 0 } else { ((v - lo) as u32 * 6 + (hi - lo) as u32) / (2 * (hi - lo) as u32) };
+    // Weights are read from the block's last bit down.
+    for k in 0..16 {
+        for (plane, w) in [weight(l[k], (l0, l1)), weight(a[k], (a0, a1))].into_iter().enumerate() {
+            let at = 127 - (k * 4 + plane * 2);
+            bits |= ((w & 1) as u128) << at | ((w >> 1) as u128) << (at - 1);
+        }
+    }
+    bits.to_le_bytes()
+}
+
+/// The fill and outline of `size` x `size` as ASTC 4x4 blocks (brightness
+/// and alpha), rows of blocks tightly packed.
+pub fn astc(fill: &[u8], outline: &[u8], size: usize) -> Vec<u8> {
+    let blocks = size.div_ceil(4);
+    let mut out = Vec::with_capacity(blocks * blocks * 16);
+    for by in 0..blocks {
+        for bx in 0..blocks {
+            let cell = |ch: &[u8]| -> [u8; 16] {
+                std::array::from_fn(|k| ch[(by * 4 + k / 4).min(size - 1) * size + (bx * 4 + k % 4).min(size - 1)])
+            };
+            out.extend_from_slice(&astc_block(&cell(fill), &cell(outline)));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn astc_icons_decode_to_what_was_drawn() {
+        let (fill, outline) = draw(Glyph::XboxB, 28);
+        let mut rgba = vec![0u8; 28 * 28 * 4];
+        crate::vk::astc::decode_image(&astc(&fill, &outline, 28), 28, 28, 4, 4, false, &mut rgba);
+        for (i, p) in rgba.as_chunks::<4>().0.iter().enumerate() {
+            // Four levels a block: at most a sixth of the range off.
+            assert!(p[0].abs_diff(fill[i]) <= 45 && p[0] == p[1] && p[1] == p[2], "brightness at {i}: {p:?} for {}", fill[i]);
+            assert!(p[3].abs_diff(outline[i]) <= 45, "alpha at {i}: {p:?} for {}", outline[i]);
+        }
+    }
+
+    /// SWRC_ASTC_PREVIEW=file: 28x28 ASTC blocks (rows tightly packed) as a
+    /// PGM pair beside it, to look at a title's own icon.
+    #[test]
+    fn astc_preview() {
+        let Some(file) = std::env::var_os("SWRC_ASTC_PREVIEW") else { return };
+        let mut rgba = vec![0u8; 28 * 28 * 4];
+        crate::vk::astc::decode_image(&std::fs::read(&file).unwrap(), 28, 28, 4, 4, false, &mut rgba);
+        std::fs::write(std::path::Path::new(&file).with_extension("rgba"), &rgba).unwrap();
+    }
 
     #[test]
     fn bc4_round_trips_flat_and_two_level_blocks() {

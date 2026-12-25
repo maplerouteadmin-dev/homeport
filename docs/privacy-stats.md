@@ -22,14 +22,17 @@ After a game you played for two minutes or more (or one that crashed):
   exact model) and memory as 8, 16, 32 or 64 GB.
 - The graphics card, if it is a common one (else only "other NVIDIA",
   "other AMD" or "other Intel"), and its driver's main version number.
-- The game and its update, if Homeport supports them (else only "other").
-  Of a collection, only the collection.
+- The game and its update. For a game or update Homeport doesn't support
+  yet, only its title ID (the 16-character code every Switch game has) and
+  its version number, so we can see which games people would like next.
+  Nothing else about it: never its name, file or folder. Of a collection,
+  only the collection.
 - How long you played, to the nearest 5 minutes, and never more than 4
   hours.
 - Whether any mod was on (yes or no, never which).
 - Docked or handheld, and the picture's scale.
 - The game's normal frame rate, yours (the middle, the slowest tenth and
-  the lowest), and how much of the time it was too slow.
+  the lowest, freezes left out), and how much of the time it was too slow.
 - How many freezes there were and how long the longest was, how many
   shaders were made while you played, the most graphics memory used, and
   the seconds until the first picture. All rounded.
@@ -37,9 +40,11 @@ After a game you played for two minutes or more (or one that crashed):
   kind (from a fixed list) and the place in the game's or Homeport's own
   code, as a number.
 
-After preparing a game: the version, system, processor, memory and game as
-above, how many minutes it took, and if it failed, at which step and why
-(both from fixed lists).
+After preparing a game (or trying to prepare one Homeport doesn't support):
+the version, system, processor, memory and game as above, how many minutes
+it took, and if it failed, at which step and why (both from fixed lists). When it stopped because the drive was too small:
+how many GB the game needed and how many were free, rounded (whole GB up
+to 20, then to 5 GB).
 
 You can read a real example in Homeport: **See exactly what is sent**, in
 the question and beside the switch.

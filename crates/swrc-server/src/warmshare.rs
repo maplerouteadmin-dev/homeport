@@ -12,12 +12,16 @@
 //!
 //! What it keeps: per game build, the confirmed keys, and the keys seen
 //! from fewer than `min_uploaders` players with those players' uploader ids
-//! (random numbers, one per install and game) until enough have sent them.
+//! (random numbers, one per install and game), the day, and how many IPv4,
+//! IPv6 and local networks they came from, until enough have sent them.
 //! A key is served only once that many distinct uploaders sent it, from as
 //! many different networks (an IPv4 /24 or IPv6 /48; on this computer or a
 //! local network, each address or uploader counts apart), so one broken or
 //! junk-sending client, or one person making up uploader ids, can't put keys
-//! in everyone's list. No addresses are written anywhere: networks are
+//! in everyone's list. A home with both IPv4 and IPv6 has a network of each
+//! kind, and nothing here can tell that they are one home; so the two kinds
+//! aren't added up: a key needs that many networks of the same kind. A key
+//! nobody else sent in `Limits::pending_days` is forgotten. No addresses are written anywhere: networks are
 //! told apart by a keyed hash whose key is random per run and never stored,
 //! held in memory next to the waiting keys only; the rate limiter remembers
 //! each address for its window (ten minutes) in memory only; the log never
@@ -26,9 +30,11 @@
 //! Built for the open internet: requests are size-limited and must arrive
 //! within a deadline (a slow sender can't hold a connection), uploads are
 //! rate-limited per address and per uploader id and only a few are read at
-//! once, each network may have only so many keys waiting per game build,
-//! and the whole store has a size limit (`Limits::max_total_bytes`) so the
-//! disk and memory never fill.
+//! once, each network may have only so many keys waiting per game build and
+//! so much waiting text in all, each game build has a size limit, and so has
+//! the whole store (`Limits::max_total_bytes`): the disk and memory never
+//! fill. When the store is full, the network with the most waiting makes
+//! room, so nobody can stop sharing for everyone by filling it.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
@@ -77,11 +83,22 @@ pub struct Limits {
     /// list a game makes, about 13 000): one network can't push everyone
     /// else's waiting keys out.
     pub max_pending_per_source: usize,
+    /// Text of waiting keys one network may have, every game build together
+    /// (one game's whole list is some 8 MB).
+    pub max_source_bytes: usize,
+    /// Key text kept per game build, waiting and confirmed.
+    pub max_game_bytes: usize,
+    /// Days a key waits for another network before it's forgotten.
+    pub pending_days: u32,
     /// Key text kept in all (every game build, waiting and confirmed): the
     /// data folder stays about this size, memory about one and a half times it.
     pub max_total_bytes: usize,
-    /// Game builds kept.
+    /// Game builds kept (one that isn't confirmed by anyone makes room for
+    /// a new one when full).
     pub max_games: usize,
+    /// Game builds one network may be the first to send while nobody else
+    /// has: build ids of supported games can be made up.
+    pub max_new_games_per_source: usize,
     /// Addresses and uploader ids the rate limiter remembers at once (past
     /// that, new ones wait for old ones' windows to end).
     pub max_tracked: usize,
@@ -97,8 +114,12 @@ impl Default for Limits {
             uploads_per_uploader: 3,
             window: Duration::from_secs(600),
             max_pending_per_source: 20_000,
+            max_source_bytes: 32 << 20,
+            max_game_bytes: 64 << 20,
+            pending_days: 30,
             max_total_bytes: 256 << 20,
             max_games: 256,
+            max_new_games_per_source: 24,
             max_tracked: 100_000,
         }
     }
@@ -115,11 +136,44 @@ fn short_id(uploader: &str) -> String {
     uploader.get(..16).unwrap_or(uploader).to_string()
 }
 
+/// How many networks, by kind.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Kinds(u32, u32, u32);
+
+impl Kinds {
+    fn add(&mut self, source: u64) {
+        match source >> KIND_SHIFT {
+            KIND_V4 => self.0 += 1,
+            KIND_V6 => self.1 += 1,
+            _ => self.2 += 1,
+        }
+    }
+
+    /// Networks that are surely different homes: one IPv4 and one IPv6
+    /// network may be the same one.
+    fn homes(self) -> usize {
+        (self.2 + self.0.max(self.1)) as usize
+    }
+}
+
+/// A source's top two bits: the kind of network (`Pool::source`).
+const KIND_SHIFT: u32 = 62;
+const KIND_V4: u64 = 1;
+const KIND_V6: u64 = 2;
+
 struct Pending {
     /// Uploader ids, one per network (`sources`, same order).
     ids: Vec<String>,
     sources: Vec<u64>,
+    /// The networks counted so far (kept in the file; `sources` aren't).
+    kinds: Kinds,
     seq: u64,
+    /// The day (since 1970) it was last counted.
+    day: u32,
+}
+
+fn today() -> u32 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| (d.as_secs() / 86_400) as u32).unwrap_or(0)
 }
 
 /// A served list, made when first asked after a change (kept compressed
@@ -207,7 +261,8 @@ impl Game {
                 s.push_str(id);
                 s.push('"');
             }
-            s.push_str("]]");
+            // (Versions before these two read past them.)
+            s.push_str(&format!("],{},[{},{},{}]]", p.day, p.kinds.0, p.kinds.1, p.kinds.2));
         }
         s.push_str("]}");
         s
@@ -231,8 +286,12 @@ pub struct Pool {
     data: Option<PathBuf>,
     /// Key text held, every game build.
     total_bytes: usize,
+    /// Waiting key text by the network that sent each key first.
+    by_source: HashMap<u64, usize>,
     /// The key that tells networks apart: random per run, never stored.
     secret: std::collections::hash_map::RandomState,
+    /// Files of game builds dropped since the last save.
+    gone: Vec<PathBuf>,
     /// Whether "full" was logged (once per run).
     told_full: bool,
 }
@@ -247,7 +306,9 @@ impl Pool {
             limits,
             data,
             total_bytes: 0,
+            by_source: HashMap::new(),
             secret: Default::default(),
+            gone: Vec::new(),
             told_full: false,
         };
         if let Some(dir) = pool.data.clone() {
@@ -264,10 +325,22 @@ impl Pool {
                     continue;
                 }
                 let g = load(&Self::file(&dir, title, build), &pool.secret);
+                if g.confirmed.is_empty() && g.pending.is_empty() {
+                    // Empty, or damaged: no place taken, and the file is
+                    // left as it is (someone may want to repair it).
+                    if std::fs::metadata(Self::file(&dir, title, build)).is_ok_and(|m| m.len() > 64) {
+                        crate::log(format!("nothing could be read from {name}: left alone"));
+                    }
+                    continue;
+                }
                 pool.total_bytes += g.bytes;
+                for (k, p) in &g.pending {
+                    *pool.by_source.entry(p.sources[0]).or_insert(0) += k.len();
+                }
                 pool.games.insert((title.to_string(), build.to_string()), g);
             }
         }
+        pool.expire(today());
         pool
     }
 
@@ -290,7 +363,8 @@ impl Pool {
             IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
         };
         if ip.is_loopback() || ip.is_unspecified() {
-            return self.secret.hash_one(("uploader", short_id(uploader)));
+            // (The top bits say the kind: neither IPv4 nor IPv6.)
+            return self.secret.hash_one(("uploader", short_id(uploader))) >> 2;
         }
         let net = match ip {
             _ if local => ip,
@@ -303,7 +377,117 @@ impl Pool {
                 IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0))
             }
         };
-        self.secret.hash_one(("net", net))
+        let kind = match ip {
+            _ if local => 0,
+            IpAddr::V4(_) => KIND_V4,
+            IpAddr::V6(_) => KIND_V6,
+        };
+        (self.secret.hash_one(("net", net)) >> 2) | (kind << KIND_SHIFT)
+    }
+
+    /// A key that no longer waits: its first network's room is free again.
+    fn give_back(by_source: &mut HashMap<u64, usize>, p: &Pending, len: usize) {
+        if let Some(n) = by_source.get_mut(&p.sources[0]) {
+            *n = n.saturating_sub(len);
+            if *n == 0 {
+                by_source.remove(&p.sources[0]);
+            }
+        }
+    }
+
+    /// Forgets the waiting keys `gone` picks; how many.
+    fn forget(&mut self, mut gone: impl FnMut(&Pending) -> bool) -> usize {
+        let mut n = 0;
+        for g in self.games.values_mut() {
+            let keys: Vec<String> = g.pending.iter().filter(|(_, p)| gone(p)).map(|(k, _)| k.clone()).collect();
+            for k in keys {
+                if let Some(p) = g.drop_pending(&k) {
+                    Self::give_back(&mut self.by_source, &p, k.len());
+                    g.bytes -= k.len();
+                    self.total_bytes -= k.len();
+                    g.dirty = true;
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Forgets keys that waited too long (`day`: today). A clock that was
+    /// wrong for a while doesn't empty the store: days to come count as today.
+    pub fn expire(&mut self, day: u32) {
+        let most = self.limits.pending_days;
+        let n = self.forget(|p| p.day < day && day - p.day > most);
+        if n > 0 {
+            crate::log(format!("{n} keys that nobody else sent in {most} days forgotten"));
+        }
+        // A game build with nothing left takes no place.
+        let empty: Vec<(String, String)> = self.games.iter().filter(|(_, g)| g.confirmed.is_empty() && g.pending.is_empty()).map(|(id, _)| id.clone()).collect();
+        for id in empty {
+            self.forget_game(&id);
+        }
+    }
+
+    /// The store is full: makes room by the older half of what the network
+    /// with the most waiting has, if that's more than `source` has itself.
+    fn make_room(&mut self, source: u64) -> bool {
+        let mine = self.by_source.get(&source).copied().unwrap_or(0);
+        let Some((big, most)) = self.by_source.iter().max_by_key(|(_, n)| **n).map(|(s, n)| (*s, *n)) else { return false };
+        if big == source || most <= mine {
+            return false;
+        }
+        // (Sequence numbers are per game build: the older half of each.)
+        let mut half: HashMap<(String, String), u64> = HashMap::new();
+        for (id, g) in &self.games {
+            let mut seqs: Vec<u64> = g.pending.values().filter(|p| p.sources[0] == big).map(|p| p.seq).collect();
+            if !seqs.is_empty() {
+                let mid = (seqs.len() - 1) / 2;
+                half.insert(id.clone(), *seqs.select_nth_unstable(mid).1);
+            }
+        }
+        let mut freed = 0;
+        for (id, last) in half {
+            let g = self.games.get_mut(&id).unwrap();
+            let keys: Vec<String> = g.pending.iter().filter(|(_, p)| p.sources[0] == big && p.seq <= last).map(|(k, _)| k.clone()).collect();
+            for k in keys {
+                if let Some(p) = g.drop_pending(&k) {
+                    Self::give_back(&mut self.by_source, &p, k.len());
+                    g.bytes -= k.len();
+                    freed += k.len();
+                    g.dirty = true;
+                }
+            }
+        }
+        self.total_bytes -= freed;
+        freed > 0
+    }
+
+    /// How many game builds have waiting keys of this network and nothing
+    /// from anyone else.
+    fn only_from(&self, source: u64) -> usize {
+        self.games.values().filter(|g| g.confirmed.is_empty() && g.per_source.len() == 1 && g.per_source.contains_key(&source)).count()
+    }
+
+    /// Room for another game build: of those without a confirmed key, one
+    /// with the fewest networks goes, the oldest first.
+    fn drop_a_game(&mut self) -> bool {
+        let newest = |g: &Game| g.pending.values().map(|p| p.day).max().unwrap_or(0);
+        let Some(id) = self.games.iter().filter(|(_, g)| g.confirmed.is_empty()).min_by_key(|(id, g)| (g.per_source.len(), newest(g), (*id).clone())).map(|(id, _)| id.clone()) else {
+            return false;
+        };
+        self.forget_game(&id);
+        true
+    }
+
+    fn forget_game(&mut self, id: &(String, String)) {
+        let Some(g) = self.games.remove(id) else { return };
+        for (k, p) in &g.pending {
+            Self::give_back(&mut self.by_source, p, k.len());
+        }
+        self.total_bytes -= g.bytes;
+        if let Some(d) = &self.data {
+            self.gone.push(Self::file(d, &id.0, &id.1));
+        }
     }
 
     /// Counts an upload's keys (already checked: `Upload::parse`), sent
@@ -314,60 +498,99 @@ impl Pool {
         let mut added = Added { counted: 0, confirmed: 0 };
         let id = (u.title.clone(), u.build.clone());
         if !self.games.contains_key(&id) {
-            if self.games.len() >= limits.max_games {
+            if u.keys.is_empty() || self.only_from(source) >= limits.max_new_games_per_source {
+                return added;
+            }
+            if self.games.len() >= limits.max_games && !self.drop_a_game() {
                 self.tell_full("game builds");
                 return added;
             }
             self.games.insert(id.clone(), Game::default());
         }
-        let mut total = self.total_bytes;
+        let day = today();
         let mut full = false;
-        let g = self.games.get_mut(&id).unwrap();
-        for k in &u.keys {
-            if g.confirmed_set.contains(k.as_str()) {
-                continue;
+        // Keys that wait here already first: confirming them takes no room.
+        // (Told apart once: a key confirmed past `max_confirmed` is dropped,
+        // and must not come in again as a new one.)
+        let held: HashSet<&str> = {
+            let g = &self.games[&id];
+            u.keys.iter().map(|k| k.as_str()).filter(|k| g.pending.contains_key(*k)).collect()
+        };
+        for fresh in [false, true] {
+            if fresh {
+                let g = &self.games[&id];
+                let new: usize = u.keys.iter().filter(|k| !g.confirmed_set.contains(k.as_str()) && !g.pending.contains_key(*k)).map(|k| k.len()).sum();
+                let new = new.min(limits.max_source_bytes).min(limits.max_game_bytes);
+                while self.total_bytes + new > limits.max_total_bytes && self.make_room(source) {}
             }
-            let quota_left = g.per_source.get(&source).copied().unwrap_or(0) < limits.max_pending_per_source;
-            let reached = match g.pending.get_mut(k) {
-                Some(p) => {
-                    // One uploader, and one per network.
-                    if p.ids.contains(&who) || p.sources.contains(&source) || !quota_left {
-                        continue;
-                    }
-                    p.ids.push(who.clone());
-                    p.sources.push(source);
-                    p.sources.len() >= min
+            let mut total = self.total_bytes;
+            let mut theirs = self.by_source.get(&source).copied().unwrap_or(0);
+            let by_source = &mut self.by_source;
+            let g = self.games.get_mut(&id).unwrap();
+            for k in &u.keys {
+                if g.confirmed_set.contains(k.as_str()) || held.contains(k.as_str()) == fresh {
+                    continue;
                 }
-                None => {
-                    if !quota_left {
-                        continue;
+                let quota_left = g.per_source.get(&source).copied().unwrap_or(0) < limits.max_pending_per_source;
+                let reached = match g.pending.get_mut(k) {
+                    Some(p) => {
+                        // One uploader, and one per network.
+                        if p.ids.contains(&who) || p.sources.contains(&source) || !quota_left {
+                            continue;
+                        }
+                        p.ids.push(who.clone());
+                        p.sources.push(source);
+                        p.kinds.add(source);
+                        p.day = day;
+                        p.kinds.homes() >= min
                     }
-                    if total + k.len() > limits.max_total_bytes {
-                        full = true;
-                        continue;
+                    None => {
+                        if !quota_left {
+                            continue;
+                        }
+                        if theirs + k.len() > limits.max_source_bytes || g.bytes + k.len() > limits.max_game_bytes {
+                            continue;
+                        }
+                        if total + k.len() > limits.max_total_bytes {
+                            full = true;
+                            continue;
+                        }
+                        g.seq += 1;
+                        let mut kinds = Kinds::default();
+                        kinds.add(source);
+                        g.pending.insert(k.clone(), Pending { ids: vec![who.clone()], sources: vec![source], kinds, seq: g.seq, day });
+                        total += k.len();
+                        theirs += k.len();
+                        *by_source.entry(source).or_insert(0) += k.len();
+                        g.bytes += k.len();
+                        min <= 1
                     }
-                    g.seq += 1;
-                    g.pending.insert(k.clone(), Pending { ids: vec![who.clone()], sources: vec![source], seq: g.seq });
-                    total += k.len();
-                    g.bytes += k.len();
-                    min <= 1
-                }
-            };
-            *g.per_source.entry(source).or_insert(0) += 1;
-            added.counted += 1;
-            if reached {
-                g.drop_pending(k);
-                if g.confirmed.len() < limits.max_confirmed {
-                    let k: Arc<str> = k.as_str().into();
-                    g.confirmed.push(k.clone());
-                    g.confirmed_set.insert(k);
-                    added.confirmed += 1;
-                } else {
-                    total -= k.len();
-                    g.bytes -= k.len();
+                };
+                *g.per_source.entry(source).or_insert(0) += 1;
+                added.counted += 1;
+                if reached {
+                    if let Some(p) = g.drop_pending(k) {
+                        if p.sources[0] == source {
+                            theirs -= k.len();
+                        }
+                        Self::give_back(by_source, &p, k.len());
+                    }
+                    if g.confirmed.len() < limits.max_confirmed {
+                        let k: Arc<str> = k.as_str().into();
+                        g.confirmed.push(k.clone());
+                        g.confirmed_set.insert(k);
+                        added.confirmed += 1;
+                    } else {
+                        total -= k.len();
+                        g.bytes -= k.len();
+                    }
                 }
             }
+            self.total_bytes = total;
         }
+        let mut total = self.total_bytes;
+        let by_source = &mut self.by_source;
+        let g = self.games.get_mut(&id).unwrap();
         if g.pending.len() > limits.max_pending {
             // The oldest tenth goes.
             let mut order: Vec<u64> = g.pending.values().map(|p| p.seq).collect();
@@ -376,7 +599,9 @@ impl Pool {
             let last = *newest_gone;
             let gone: Vec<String> = g.pending.iter().filter(|(_, p)| p.seq <= last).map(|(k, _)| k.clone()).collect();
             for k in gone {
-                g.drop_pending(&k);
+                if let Some(p) = g.drop_pending(&k) {
+                    Self::give_back(by_source, &p, k.len());
+                }
                 total -= k.len();
                 g.bytes -= k.len();
             }
@@ -467,7 +692,18 @@ impl Pool {
         let data = self.data.clone()?;
         let g = self.games.get_mut(id).filter(|g| g.dirty)?;
         g.dirty = false;
-        Some((Self::file(&data, &id.0, &id.1), g.file_text()))
+        let file = Self::file(&data, &id.0, &id.1);
+        // (Dropped and sent again since: the file stays.)
+        self.gone.retain(|f| *f != file);
+        Some((file, g.file_text()))
+    }
+
+    /// Deletes the files of dropped game builds (after a save: one sent
+    /// again meanwhile has its file written).
+    fn delete_gone(&mut self) {
+        for f in std::mem::take(&mut self.gone) {
+            let _ = std::fs::remove_file(f);
+        }
     }
 
     fn unsaved(&mut self, id: &(String, String)) {
@@ -485,6 +721,7 @@ impl Pool {
                 self.unsaved(&id);
             }
         }
+        self.delete_gone();
     }
 }
 
@@ -510,6 +747,7 @@ pub fn save_now(pool: &Mutex<Pool>) {
             lock(pool).unsaved(&id);
         }
     }
+    lock(pool).delete_gone();
 }
 
 fn gunzip(z: &[u8]) -> Arc<Vec<u8>> {
@@ -523,7 +761,31 @@ struct SavedIn {
     #[serde(default)]
     confirmed: Vec<KeyIn>,
     #[serde(default)]
-    pending: Vec<(KeyIn, Vec<String>)>,
+    pending: Vec<PendingIn>,
+}
+
+/// `[key, [ids], day, [IPv4, IPv6, other networks]]`; the last two are
+/// missing in files from before they were kept.
+struct PendingIn(KeyIn, Vec<String>, Option<u32>, Option<Kinds>);
+
+impl<'de> serde::Deserialize<'de> for PendingIn {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = PendingIn;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a waiting key")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut s: A) -> Result<PendingIn, A::Error> {
+                let short = || serde::de::Error::custom("too short");
+                let (k, ids) = (s.next_element()?.ok_or_else(short)?, s.next_element()?.ok_or_else(short)?);
+                let (day, kinds) = (s.next_element()?, s.next_element()?);
+                while s.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(PendingIn(k, ids, day, kinds))
+            }
+        }
+        d.deserialize_seq(V)
+    }
 }
 
 /// A game build's file (missing or unreadable: empty). Keys are checked
@@ -534,10 +796,11 @@ fn load(path: &Path, secret: &std::collections::hash_map::RandomState) -> Game {
     let Ok(text) = std::fs::read(path) else { return g };
     // Typed (memory about the file's size); a file with an odd entry is
     // read again entry by entry.
-    let (confirmed, pending): (Vec<String>, Vec<(String, Vec<String>)>) = match serde_json::from_slice::<SavedIn>(&text) {
+    type Waiting = (String, Vec<String>, Option<u32>, Option<Kinds>);
+    let (confirmed, pending): (Vec<String>, Vec<Waiting>) = match serde_json::from_slice::<SavedIn>(&text) {
         Ok(s) => (
             s.confirmed.iter().filter_map(KeyIn::canonical).collect(),
-            s.pending.iter().filter_map(|(k, ids)| Some((k.canonical()?, ids.clone()))).collect(),
+            s.pending.into_iter().filter_map(|PendingIn(k, ids, day, kinds)| Some((k.canonical()?, ids, day, kinds))).collect(),
         ),
         Err(_) => {
             let Ok(v) = serde_json::from_slice::<serde_json::Value>(&text) else { return g };
@@ -550,7 +813,9 @@ fn load(path: &Path, secret: &std::collections::hash_map::RandomState) -> Game {
                 .flatten()
                 .filter_map(|p| {
                     let ids = p.get(1)?.as_array()?.iter().filter_map(|i| i.as_str().map(str::to_owned)).collect();
-                    Some((canon(p.get(0)?)?, ids))
+                    let day = p.get(2).and_then(|d| d.as_u64()).map(|d| d as u32);
+                    let kinds = p.get(3).and_then(|k| serde_json::from_value(k.clone()).ok());
+                    Some((canon(p.get(0)?)?, ids, day, kinds))
                 })
                 .collect();
             (confirmed, pending)
@@ -564,11 +829,12 @@ fn load(path: &Path, secret: &std::collections::hash_map::RandomState) -> Game {
             g.confirmed.push(k);
         }
     }
-    for (k, ids) in pending {
+    let day_now = today();
+    for (k, ids, day, kinds) in pending {
         if g.confirmed_set.contains(k.as_str()) || g.pending.contains_key(&k) {
             continue;
         }
-        let mut p = Pending { ids: Vec::new(), sources: Vec::new(), seq: 0 };
+        let mut p = Pending { ids: Vec::new(), sources: Vec::new(), kinds: Kinds::default(), seq: 0, day: day.unwrap_or(day_now).min(day_now) };
         for id in ids.into_iter().filter(|i| i.len() == 16 && i.bytes().all(|b| b.is_ascii_hexdigit())) {
             if !p.ids.contains(&id) {
                 p.sources.push(secret.hash_one(("loaded", &id)));
@@ -578,6 +844,9 @@ fn load(path: &Path, secret: &std::collections::hash_map::RandomState) -> Game {
         if p.ids.is_empty() {
             continue;
         }
+        // Never more networks than ids; without a count, each its own.
+        let ids = p.ids.len() as u32;
+        p.kinds = kinds.filter(|k| (1..=ids).contains(&k.0.saturating_add(k.1).saturating_add(k.2))).unwrap_or(Kinds(0, 0, ids));
         for s in &p.sources {
             *g.per_source.entry(*s).or_insert(0) += 1;
         }
@@ -952,6 +1221,12 @@ fn client_ip(peer: IpAddr, headers: &[(String, String)], behind_proxy: bool, tru
     peer
 }
 
+/// Behind a proxy, but it didn't say whose request it passed on: such an
+/// upload can't be told from another network's, so it isn't taken.
+fn whose_is_unknown(peer: IpAddr, headers: &[(String, String)], behind_proxy: bool, trusted: &[IpAddr]) -> bool {
+    behind_proxy && client_ip(peer, headers, true, trusted) == peer
+}
+
 /// Counts something while alive (connections, uploads being read).
 struct Slot<'a>(&'a AtomicUsize);
 
@@ -1062,6 +1337,13 @@ fn serve(conn: &mut TcpStream, sh: &State) {
         Ok(r) => r,
         Err(reply) => return write_reply(conn, &reply),
     };
+    if matches!(r, Route::Post(..)) && whose_is_unknown(peer.ip(), &head.headers, sh.behind_proxy, &sh.trusted) {
+        static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !TOLD.swap(true, Ordering::Relaxed) {
+            crate::log("an upload without the player's address was refused: the proxy must pass X-Forwarded-For (see --trusted-proxy)");
+        }
+        return write_reply(conn, &Reply::text(400, "no player address"));
+    }
     // Counted before any body is read: a refused sender costs nothing more.
     if r != Route::Root && !lock(&sh.limiter).allow(ip, matches!(r, Route::Post(..)), Instant::now()) {
         return write_reply(conn, &Reply::text(429, "too many requests: try later"));
@@ -1140,8 +1422,13 @@ pub fn run(config: Config) -> anyhow::Result<()> {
     {
         let sh = sh.clone();
         std::thread::spawn(move || {
+            let mut looked = Instant::now();
             loop {
                 std::thread::sleep(Duration::from_secs(10));
+                if looked.elapsed() > Duration::from_secs(3600) {
+                    looked = Instant::now();
+                    lock(&sh.pool).expire(today());
+                }
                 save_now(&sh.pool);
             }
         });
@@ -1258,6 +1545,132 @@ mod tests {
         assert_eq!(served(&mut p), vec![key(1)]);
     }
 
+    /// A home's IPv4 and IPv6 networks may be one home: together they count
+    /// once, also over a restart.
+    #[test]
+    fn a_home_with_ipv4_and_ipv6_counts_once() {
+        let dir = temp_dir("kinds");
+        let mut p = Pool::new(2, Limits::default(), Some(dir.clone()));
+        let net = |p: &Pool, ip: &str| p.source(ip.parse().unwrap(), "x");
+        let (v4, v6) = (net(&p, "198.51.100.7"), net(&p, "2001:db8:1::1"));
+        assert_eq!(p.add(&upload('a', &[1, 2]), v4).confirmed, 0);
+        assert_eq!(p.add(&upload('b', &[1, 2]), v6), Added { counted: 2, confirmed: 0 }, "maybe the same home");
+        // Another network of either kind settles it.
+        let other = net(&p, "2001:db8:2::1");
+        assert_eq!(p.add(&upload('c', &[1]), other).confirmed, 1);
+        p.save();
+        let mut q = Pool::new(2, Limits::default(), Some(dir.clone()));
+        assert_eq!(served(&mut q), vec![key(1)], "two of two kinds aren't two homes after a restart either");
+        let third = net(&q, "203.0.113.9");
+        assert_eq!(q.add(&upload('d', &[2]), third).confirmed, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waiting_keys_are_forgotten_after_a_while() {
+        let dir = temp_dir("days");
+        let mut p = Pool::new(2, Limits::default(), Some(dir.clone()));
+        add(&mut p, 'a', &[1, 2]);
+        add(&mut p, 'b', &[2, 3]);
+        p.save();
+        // The day is in the file: a restart doesn't start it anew.
+        let mut p = Pool::new(2, Limits::default(), Some(dir.clone()));
+        p.expire(today() + 30);
+        assert_eq!(game(&p).pending.len(), 2);
+        p.expire(today() + 31);
+        assert_eq!(game(&p).pending.len(), 0);
+        assert_eq!(served(&mut p), vec![key(2)], "confirmed keys stay");
+        assert_eq!((p.total_bytes(), p.by_source.len(), game(&p).per_source.len()), (key(2).len(), 0, 0));
+        p.save();
+        assert_eq!(game(&Pool::new(2, Limits::default(), Some(dir.clone()))).pending.len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A data file from the version before, and this one's read the way
+    /// that version did (to go back to it if need be).
+    #[test]
+    fn data_files_work_both_ways() {
+        let dir = temp_dir("files");
+        let file = Pool::file(&dir, SHIELD, BUILD);
+        std::fs::write(&file, format!(r#"{{"format":{FORMAT},"confirmed":[{}],"pending":[[{},["aaaaaaaaaaaaaaaa"]]]}}"#, key(1), key(2))).unwrap();
+        let mut p = Pool::new(2, Limits::default(), Some(dir.clone()));
+        assert_eq!(served(&mut p), vec![key(1)]);
+        assert_eq!((game(&p).pending[&key(2)].day, game(&p).pending[&key(2)].kinds), (today(), Kinds(0, 0, 1)), "its days start now");
+        assert_eq!(add(&mut p, 'b', &[2, 3]), Added { counted: 2, confirmed: 1 });
+        p.save();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let old: Vec<(bool, usize)> = v["pending"].as_array().unwrap().iter().map(|p| (p.get(0).is_some_and(|k| k.is_object()), p.get(1).unwrap().as_array().unwrap().len())).collect();
+        assert_eq!(old, [(true, 1)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_network_cannot_fill_the_store() {
+        let one = key(1).len();
+        // Its own limit, over all games together.
+        let limits = Limits { max_source_bytes: one * 5, ..Limits::default() };
+        let mut p = Pool::new(2, limits, None);
+        assert_eq!(p.add(&upload_for(BASE, 'a', &[1, 2, 3]), 1).counted, 3);
+        assert_eq!(p.add(&upload('a', &[1, 2, 3]), 1).counted, 2);
+        assert_eq!(p.add(&upload('b', &[1, 2, 3]), 2), Added { counted: 3, confirmed: 2 });
+        assert_eq!(p.add(&upload('a', &[7, 8, 9]), 1).counted, 2, "room again");
+        // One game's limit.
+        let mut p = Pool::new(2, Limits { max_game_bytes: one * 4, ..Limits::default() }, None);
+        assert_eq!(p.add(&upload('a', &(0..9).collect::<Vec<_>>()), 1).counted, 4);
+        assert_eq!(p.add(&upload_for(BASE, 'a', &[1]), 1).counted, 1);
+        // The store is full of one network's keys: they make room.
+        let mut p = Pool::new(2, Limits { max_total_bytes: one * 10, ..Limits::default() }, None);
+        assert_eq!(p.add(&upload('a', &(0..20).collect::<Vec<_>>()), 1).counted, 10);
+        assert_eq!(p.add(&upload('b', &[100, 101, 102]), 2).counted, 3);
+        assert!(p.total_bytes() <= one * 10 && game(&p).pending.contains_key(&key(9)) && !game(&p).pending.contains_key(&key(0)), "its oldest went");
+        assert_eq!(p.by_source.values().sum::<usize>(), p.total_bytes());
+        assert_eq!(p.add(&upload('a', &(30..60).collect::<Vec<_>>()), 1).counted, 2, "but not the other way round");
+        assert!(game(&p).pending.contains_key(&key(101)));
+    }
+
+    /// Build ids of a supported game can be made up: neither one network
+    /// nor many can keep real game builds out with them.
+    #[test]
+    fn made_up_game_builds_keep_nobody_out() {
+        let dir = temp_dir("builds");
+        let limits = Limits { max_games: 10, max_new_games_per_source: 4, ..Limits::default() };
+        let mut p = Pool::new(2, limits, Some(dir.clone()));
+        let made_up = |n: u32| format!("{n:040X}");
+        p.add(&upload('a', &[1]), 1);
+        p.add(&upload('b', &[1]), 2);
+        assert_eq!((0..50).filter(|n| p.add(&upload_for(&made_up(*n), 'x', &[1]), 9).counted > 0).count(), 4, "one network");
+        // Its own real games are among those: more come once others have them.
+        assert_eq!(p.add(&upload_for(&made_up(0), 'y', &[2]), 8).counted, 1);
+        assert_eq!(p.add(&upload_for(&made_up(70), 'x', &[1]), 9).counted, 1);
+        p.save();
+        for n in 100..200u32 {
+            assert_eq!(p.add(&upload_for(&made_up(n), 'z', &[1]), 1000 + n as u64).counted, 1, "always room for a new one");
+        }
+        assert_eq!(p.games.len(), 10);
+        assert_eq!(served(&mut p), vec![key(1)], "a confirmed game stays");
+        assert!(p.games.contains_key(&(SHIELD.to_string(), made_up(0))), "and the one two networks sent");
+        assert_eq!(p.total_bytes(), p.games.values().map(|g| g.bytes).sum::<usize>());
+        assert_eq!(p.by_source.values().sum::<usize>(), p.games.values().flat_map(|g| g.pending.keys()).map(|k| k.len()).sum::<usize>());
+        p.save();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 10, "files of dropped ones are gone");
+        // Nothing left after their days: no place taken, no file.
+        p.expire(today() + 31);
+        p.save();
+        assert_eq!((p.games.len(), std::fs::read_dir(&dir).unwrap().count()), (1, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_proxy_must_say_whose_upload_it_is() {
+        let (here, far) = ("127.0.0.1".parse().unwrap(), "198.51.100.7".parse().unwrap());
+        let with = |v: &str| vec![("x-forwarded-for".to_string(), v.to_string())];
+        assert!(whose_is_unknown(here, &[], true, &[]));
+        assert!(whose_is_unknown(here, &with("nonsense"), true, &[]));
+        assert!(!whose_is_unknown(here, &with("203.0.113.9"), true, &[]));
+        assert!(!whose_is_unknown(here, &[], false, &[]), "no proxy: a test on one computer");
+        assert!(whose_is_unknown(far, &with("203.0.113.9"), true, &[]), "not our proxy");
+    }
+
     #[test]
     fn networks_are_told_apart_by_a_24_or_48_and_locally_by_address() {
         let p = Pool::new(2, Limits::default(), None);
@@ -1273,6 +1686,14 @@ mod tests {
         assert_ne!(s("fd00::1", &a), s("fd00::2", &a));
         assert_ne!(s("127.0.0.1", &a), s("127.0.0.1", &b));
         assert_eq!(s("127.0.0.1", &a), s("::1", &a));
+        // Each source says its kind, whatever the rest of the hash is.
+        for n in 0..64 {
+            let who = format!("{n:064x}").chars().rev().collect::<String>();
+            assert_eq!(s("127.0.0.1", &who) >> KIND_SHIFT, 0);
+            assert_eq!(s(&format!("192.168.1.{n}"), &who) >> KIND_SHIFT, 0);
+            assert_eq!(s(&format!("198.51.{n}.1"), &who) >> KIND_SHIFT, KIND_V4);
+            assert_eq!(s(&format!("2001:db8:{n:x}::1"), &who) >> KIND_SHIFT, KIND_V6);
+        }
         // The key is random per run: nothing to look an address up by.
         let q = Pool::new(2, Limits::default(), None);
         assert_ne!(s("198.51.100.7", &a), q.source("198.51.100.7".parse().unwrap(), &a));
@@ -1335,6 +1756,15 @@ mod tests {
         assert_eq!(p.total_bytes(), key(1).len() * 5);
     }
 
+    /// Confirmed with the list full: dropped, and counted once.
+    #[test]
+    fn a_key_dropped_when_confirmed_is_counted_once() {
+        let mut p = Pool::new(2, Limits { max_confirmed: 1, ..Limits::default() }, None);
+        add(&mut p, 'a', &[1, 2]);
+        assert_eq!(add(&mut p, 'b', &[1, 2]), Added { counted: 2, confirmed: 1 });
+        assert_eq!((game(&p).pending.len(), p.total_bytes()), (0, key(1).len()));
+    }
+
     #[test]
     fn game_builds_are_capped() {
         let limits = Limits { max_games: 1, ..Limits::default() };
@@ -1363,11 +1793,14 @@ mod tests {
         assert_eq!(q.add(&upload('a', &[1]), 99).counted, 0, "a's id was kept for key 1");
         assert_eq!(q.add(&upload('c', &[1]), 3).confirmed, 1);
         // A damaged file costs only itself; stray files are left alone.
-        std::fs::write(dir.join(format!("{SHIELD}_{BASE}.json")), b"{\"confirmed\":[{\"s\":").unwrap();
+        let damaged = dir.join(format!("{SHIELD}_{BASE}.json"));
+        std::fs::write(&damaged, b"{\"confirmed\":[{\"s\":").unwrap();
         std::fs::write(dir.join("0100000000000000_x.json"), b"{}").unwrap();
         std::fs::write(dir.join("notes.txt"), b"x").unwrap();
-        let r = Pool::new(2, Limits::default(), Some(dir.clone()));
-        assert_eq!(r.games.len(), 2);
+        let mut r = Pool::new(2, Limits::default(), Some(dir.clone()));
+        assert_eq!(r.games.len(), 1);
+        r.save();
+        assert!(damaged.exists(), "it can still be repaired");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

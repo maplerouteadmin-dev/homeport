@@ -19,7 +19,7 @@ mod cmd;
 pub use cmd::{download_image, download_image_late, land_linear_targets, occlusion_on, set_command_fences, set_command_memory_wraps, set_count_small_blocks, set_texture_copies_to_memory, set_zero_layer_views_whole, set_linear_read_back, set_occlusion, set_whole_window};
 pub use draw::set_sampler_snapshot;
 pub use draw::{exact_depth_equal, follow_depth_direction, set_capture_runs};
-pub use cmd::{after_unlock, prebuild, PREBUILD_JOURNAL, pace_foreign_present, show_foreign_frame, last_job, texture_info, write_texture_rows};
+pub use cmd::{track, DELTA_AT, after_unlock, prebuild, PREBUILD_JOURNAL, pace_foreign_present, show_foreign_frame, last_job, texture_info, write_texture_rows};
 mod draw;
 pub use draw::set_missing_input_w_one;
 pub use draw::list_variants;
@@ -74,6 +74,30 @@ pub fn set_api_version_for_sdk(sdk: Option<(u32, u32)>) {
     };
     *API_VERSION.lock().unwrap() = version;
     eprintln!("[nvn] API version {}.{} ({why})", version.0, version.1);
+}
+
+/// Device properties a game is told instead of DEVICE_INFO's (quirks.rs),
+/// and SWRC_NVN_INFO=<index>=<value>,... (hex index, decimal value) for
+/// trying others.
+static INFO_OVERRIDES: std::sync::Mutex<Vec<(usize, i32)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn set_device_info_override(index: usize, value: i32) {
+    INFO_OVERRIDES.lock().unwrap().push((index, value));
+}
+
+fn info_override(index: usize) -> Option<i32> {
+    static ENV: std::sync::LazyLock<Vec<(usize, i32)>> = std::sync::LazyLock::new(|| {
+        crate::envs::var("SWRC_NVN_INFO")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|kv| {
+                let (k, v) = kv.split_once('=')?;
+                Some((usize::from_str_radix(k.trim().trim_start_matches("0x"), 16).ok()?, v.trim().parse().ok()?))
+            })
+            .collect()
+    });
+    let pick = |list: &[(usize, i32)]| list.iter().rev().find(|(i, _)| *i == index).map(|(_, v)| *v);
+    pick(&ENV).or_else(|| pick(&INFO_OVERRIDES.lock().unwrap()))
 }
 
 /// A game whose SDK's driver reported another version than its SDK number
@@ -170,10 +194,19 @@ fn implemented(name: &str) -> Option<Handler> {
             }
             // Three more properties follow the table in API 55 (values as
             // Project Dodo read them from the SDK 16.2 driver).
+            if let Some(v) = info_override(what) {
+                return wr32(c, c.arg(2), v as u32);
+            }
             let v = match what {
                 0x60 => Some(0xFFFF),
                 0x61 => Some(1),
                 0x62 => Some(0),
+                // Six more by SDK 20.5, whose driver answers so (FireRed and
+                // LeafGreen's emulator reads every property at its start).
+                0x63 | 0x67 => Some(256),
+                0x64 => Some(16),
+                0x65 | 0x66 => Some(65535),
+                0x68 => Some(16383),
                 _ => DEVICE_INFO.get(what).copied(),
             };
             match v {

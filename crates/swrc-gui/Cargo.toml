@@ -1,6 +1,6 @@
 [package]
 name = "swrc-gui"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 
 [dependencies]
@@ -15,6 +15,10 @@ sha2.workspace = true
 # joining it (both already in the server and the runtime).
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Linking two computers with a short code (pake.rs): OPAQUE, RFC 9807.
+# Apache-2.0 or MIT, by Meta; reviewed by NCC Group in 2021.
+opaque-ke = { version = "4.0.1", default-features = false, features = ["ristretto255", "std"] }
+rand = { version = "0.8", default-features = false, features = ["getrandom"] }
 # Steam library artwork from the game's icon (JPEG in, PNG out).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp"] }
 # Paste in the right-click menu (already part of the window toolkit).
@@ -30,7 +34,7 @@ path = "src/main.rs"
 # showed frames half drawn (the window flashed black as the mouse moved).
 [target.'cfg(windows)'.dependencies]
 # Waiting for a UDP answer (ready.rs), as the runtime does.
-windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock", "Win32_Foundation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock", "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_Console"] }
 eframe = { workspace = true, features = ["wgpu"] }
 
 [target.'cfg(unix)'.dependencies]

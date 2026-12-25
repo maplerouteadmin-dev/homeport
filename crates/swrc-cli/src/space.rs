@@ -3,7 +3,7 @@
 //! not after copying tens of GB.
 
 use super::{ContentType, Loaded, exefs_index, pfs0_for_section};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::{
     fs,
     io::{Read, Seek, SeekFrom},
@@ -33,12 +33,26 @@ pub(crate) struct Need {
     /// What an earlier Prepare left there that this one replaces.
     pub reclaim: u64,
 }
+impl std::ops::AddAssign for Need {
+    /// Another program of the same title, prepared after this one.
+    fn add_assign(&mut self, o: Need) {
+        self.romfs += o.romfs;
+        self.browse += o.browse;
+        self.dlc += o.dlc;
+        self.code += o.code;
+        self.reclaim += o.reclaim;
+        // One at a time.
+        self.expand = self.expand.max(o.expand);
+        self.spare = self.spare.max(o.spare);
+    }
+}
 impl Need {
     pub fn total(&self) -> u64 {
         (self.romfs + self.expand + self.browse + self.dlc + self.code + self.spare).saturating_sub(self.reclaim)
     }
     /// The message for a drive with `free` bytes, or None when it fits.
-    pub fn shortfall(&self, drive: &str, free: u64) -> Option<String> {
+    /// `later`: a later program of a title, the ones before it are there.
+    pub fn shortfall(&self, drive: &str, free: u64, later: bool) -> Option<String> {
         let need = self.total();
         if free >= need {
             return None;
@@ -55,11 +69,12 @@ impl Need {
         let reused = if self.reclaim > 0 { format!(", less {} an earlier Prepare left that this one replaces", gb(self.reclaim)) } else { String::new() };
         Some(format!(
             "Not enough free space on {drive} to prepare this game: it needs about {} ({}{reused}), and {drive} has {} free. \
-             Free up {} there, or choose a games folder on a drive with more room. Nothing was written.",
+             Free up {} there, or choose a games folder on a drive with more room. {}",
             gb(need),
             parts.join(", "),
             gb(free),
             gb(need - free),
+            if later { "The parts already prepared are kept." } else { "Nothing was written." }
         ))
     }
 }
@@ -228,18 +243,23 @@ fn free_space(path: &Path) -> Option<(u64, String)> {
     Some((avail.trim().parse().ok()?, target.trim().to_string()))
 }
 
-/// Stops when `out`'s drive can't hold what extracting `loaded` writes.
-/// SWRC_NO_SPACE_CHECK=1 skips it.
-pub(crate) fn check(loaded: &mut Loaded, out: &Path, browse: bool) -> Result<()> {
+/// Stops when the drive can't hold what preparing `all` writes: the
+/// programs of a title, each with its folder. SWRC_NO_SPACE_CHECK=1 skips it.
+pub(crate) fn check(all: &mut [(Loaded, PathBuf)], browse: bool) -> Result<()> {
     if swrc_runtime::envs::flag("SWRC_NO_SPACE_CHECK") {
         return Ok(());
     }
-    let need = estimate(loaded, out, browse)?;
+    let mut need = Need::default();
+    for (loaded, out) in all.iter_mut() {
+        need += estimate(loaded, out, browse).context("can't work out the game's size from the dump")?;
+    }
+    let Some((_, out)) = all.first() else { return Ok(()) };
+    let later = out.parent().and_then(Path::file_name).is_some_and(|n| n == "programs");
     let Some((free, drive)) = free_at(out) else {
         println!("Note: the free space on the drive for {} could not be read; going on.", out.display());
         return Ok(());
     };
-    if let Some(message) = need.shortfall(&drive, free) {
+    if let Some(message) = need.shortfall(&drive, free, later) {
         bail!(message);
     }
     println!("Disk space: this game needs about {} on {drive}, which has {} free.", gb(need.total()), gb(free));
@@ -254,8 +274,8 @@ mod tests {
     fn says_the_drive_and_the_sizes_when_it_doesnt_fit() {
         let need = Need { romfs: 56 * GB, code: 4 * GB, spare: 2 * GB, ..Default::default() };
         assert_eq!(need.total(), 62 * GB);
-        assert_eq!(need.shortfall("drive A:", 70 * GB), None);
-        let m = need.shortfall("drive A:", 41 * GB).unwrap();
+        assert_eq!(need.shortfall("drive A:", 70 * GB, false), None);
+        let m = need.shortfall("drive A:", 41 * GB, false).unwrap();
         assert!(m.starts_with("Not enough free space on drive A: to prepare this game: it needs about 62.0 GB"), "{m}");
         assert!(m.contains("game files 56.0 GB") && m.contains("drive A: has 41.0 GB free") && m.contains("Free up 21.0 GB"), "{m}");
     }
@@ -264,7 +284,22 @@ mod tests {
     fn an_earlier_prepare_counts_as_room() {
         let need = Need { romfs: 10 * GB, browse: 10 * GB, code: GB, spare: 2 * GB, reclaim: 21 * GB, ..Default::default() };
         assert_eq!(need.total(), 2 * GB);
-        assert!(need.shortfall("x", GB).unwrap().contains("less 21.0 GB an earlier Prepare left"));
+        assert!(need.shortfall("x", GB, false).unwrap().contains("less 21.0 GB an earlier Prepare left"));
+    }
+
+    /// Kingdom Hearts' six programs: all of them counted, room to spare once;
+    /// a later one's message doesn't say nothing was written.
+    #[test]
+    fn a_collection_is_checked_as_a_whole() {
+        let one = || Need { romfs: 10 * GB, expand: 3 * GB, code: 2 * GB, spare: 2 * GB, ..Default::default() };
+        let mut all = Need::default();
+        for _ in 0..6 {
+            all += one();
+        }
+        assert_eq!(all.total(), 77 * GB);
+        assert!(all.shortfall("D:", 40 * GB, false).unwrap().contains("Nothing was written."));
+        let m = one().shortfall("D:", GB, true).unwrap();
+        assert!(!m.contains("Nothing was written") && m.contains("are kept"), "{m}");
     }
 
     #[test]

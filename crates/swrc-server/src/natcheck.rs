@@ -35,6 +35,10 @@ static SEEN: Mutex<Vec<(IpAddr, u16, Instant)>> = Mutex::new(Vec::new());
 fn saw(from: SocketAddr) {
     let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     g.retain(|(ip, p, at)| at.elapsed() < Duration::from_secs(60) && (*ip, *p) != (from.ip(), from.port()));
+    // (A flood from made-up addresses: the oldest go.)
+    if g.len() >= 4096 {
+        g.remove(0);
+    }
     g.push((from.ip(), from.port(), Instant::now()));
 }
 
@@ -131,7 +135,11 @@ fn start_pair(sets: &[(IpAddr, IpAddr, u16)], PRIMARY: u16, SECONDARY: u16) -> a
                 let me = socks[i][p].clone();
                 let mut buf = [0u8; 2048];
                 loop {
-                    let Ok((n, from)) = me.recv_from(&mut buf) else { continue };
+                    let Ok((n, from)) = me.recv_from(&mut buf) else {
+                        // (A VPN that was switched off gives errors only.)
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    };
                     if n != 16 {
                         // Not a check request: a game's Pia packet. Its
                         // header names the game's station (variable id).

@@ -11,9 +11,12 @@
 //! and host-side GPU waits. A thread wanting a core held by a lower-priority
 //! thread asks for preemption: the module's call-trace flag makes every
 //! function entry call into the host, where the holder hands the core over.
-//! A holder that ignores the request for a while (a loop with no calls) has
-//! the core taken from it, so nothing deadlocks; it waits for the core again
-//! at its next call.
+//! A holder that ignores the request for a while (a loop with no calls, a long
+//! host call) has the core taken from it, so nothing deadlocks; it waits for
+//! the core again before it goes on in guest code: at its next function entry
+//! (the flag stays up until then), or on its way back from the host. (Without
+//! that, SWRC_NO_CORE_HOLD=1, it runs on beside the new holder until it next
+//! blocks.)
 
 use crate::kernel::GuestThread;
 use parking_lot::{Condvar, Mutex};
@@ -28,6 +31,10 @@ const STEAL_AFTER: Duration = Duration::from_millis(20);
 /// How long an equal-or-lower priority waiter waits before taking the core
 /// from a holder that never blocks (a safety net, logged once).
 const STARVE_AFTER: Duration = Duration::from_millis(500);
+/// How long a thread that took its core after STARVE_AFTER keeps it before a
+/// higher-priority one (likely the one it was taken from) may ask for it back:
+/// at once, it would get nothing done.
+const STARVED_TURN: Duration = Duration::from_millis(20);
 
 struct Thread {
     g: Arc<GuestThread>,
@@ -40,8 +47,15 @@ struct Thread {
     queued: Option<usize>,
     /// Another thread asked this one to give its core up, since when.
     preempt_since: Option<Instant>,
-    /// The core was taken from this thread while it ran.
+    /// The core was taken from this thread while it ran, and it hasn't
+    /// stopped for it yet.
     stolen: bool,
+    /// Counted in PENDING: function entries must poll for it.
+    polled_for: bool,
+    /// `poll` has something to do (read by the thread itself, without SCHED).
+    called: Arc<AtomicBool>,
+    /// Took its core after waiting too long: no one asks for it until then.
+    turn_until: Option<Instant>,
     waiting_since: Option<Instant>,
 }
 
@@ -82,17 +96,29 @@ static SCHED: Mutex<Sched> = Mutex::new(Sched {
     starved_logged: false,
 });
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
-/// Preemption requests outstanding; while nonzero the module's trace flag
-/// is set so function entries poll.
+/// Threads that must stop at their next function entry (asked for their core,
+/// or running on after losing it); while nonzero the module's trace flag is
+/// set so function entries poll.
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static CURRENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The calling thread's `Thread::called`.
+    static CALLED: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether a thread that lost its core stops until it has it again.
+fn holds_back() -> bool {
+    !crate::env_flag!("SWRC_NO_CORE_HOLD")
 }
 
 static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 pub fn enabled() -> bool {
+    #[cfg(test)]
+    if tests::ON.with(|on| on.get()) {
+        return true;
+    }
     *ON.get_or_init(|| crate::env_flag!("SWRC_CORES"))
 }
 
@@ -135,6 +161,9 @@ pub fn register(g: &Arc<GuestThread>) {
             queued: None,
             preempt_since: None,
             stolen: false,
+            polled_for: false,
+            called: Arc::default(),
+            turn_until: None,
             waiting_since: None,
         },
     );
@@ -159,19 +188,40 @@ pub fn shutdown() {
 
 fn set_pending(s: &mut Sched, id: u64, on: bool) {
     let Some(t) = s.threads.get_mut(&id) else { return };
-    match (t.preempt_since.is_some(), on) {
-        (false, true) => {
-            t.preempt_since = Some(Instant::now());
-            PENDING.fetch_add(1, Ordering::SeqCst);
-            crate::calltrace::refresh_flag();
-        }
-        (true, false) => {
-            t.preempt_since = None;
-            PENDING.fetch_sub(1, Ordering::SeqCst);
-            crate::calltrace::refresh_flag();
-        }
-        _ => {}
+    if on != t.preempt_since.is_some() {
+        t.preempt_since = on.then(Instant::now);
+        call(t, on);
     }
+}
+
+/// The core was taken from `id` (or, `on` false, it has stopped for it). A
+/// thread is either asked for its core or has lost it, never both.
+fn set_stolen(s: &mut Sched, id: u64, on: bool) {
+    let Some(t) = s.threads.get_mut(&id) else { return };
+    if t.stolen == on || on && !holds_back() {
+        return;
+    }
+    t.stolen = on;
+    t.called.store(on, Ordering::SeqCst);
+    // In the host it sees `called` on its way back (`returning`): every
+    // thread's function entries needn't call here for as long as that takes
+    // (compiling a pipeline, say).
+    call(t, on && !crate::suspend::in_host(id));
+}
+
+/// Tells `t` whether to stop at its next function entry.
+fn call(t: &mut Thread, poll: bool) {
+    t.called.store(t.stolen || t.preempt_since.is_some(), Ordering::SeqCst);
+    if t.polled_for == poll {
+        return;
+    }
+    t.polled_for = poll;
+    if poll {
+        PENDING.fetch_add(1, Ordering::SeqCst);
+    } else {
+        PENDING.fetch_sub(1, Ordering::SeqCst);
+    }
+    crate::calltrace::refresh_flag();
 }
 
 /// Hands a free core to its best waiter.
@@ -188,8 +238,10 @@ fn grant(s: &mut Sched, core: usize) {
             t.queued = None;
             t.holds = Some(core);
             t.waiting_since = None;
+            t.turn_until = None;
             t.cv.notify_one();
         }
+        set_stolen(s, w, false);
     }
 }
 
@@ -200,14 +252,17 @@ fn take(s: &mut Sched, id: u64, core: usize) {
         t.holds = Some(core);
         t.queued = None;
         t.waiting_since = None;
+        t.turn_until = None;
     }
+    set_stolen(s, id, false);
 }
 
 fn release_locked(s: &mut Sched, id: u64) {
+    // It stops here: running on without its core is over.
+    set_stolen(s, id, false);
     let Some(core) = s.threads.get(&id).and_then(|t| t.holds) else { return };
     if let Some(t) = s.threads.get_mut(&id) {
         t.holds = None;
-        t.stolen = false;
     }
     set_pending(s, id, false);
     if s.cores[core].holder == Some(id) {
@@ -279,9 +334,10 @@ fn acquire_timed(yielded: bool) {
 
 fn acquire_core(id: u64, yielded: bool) {
     let mut s = SCHED.lock();
-    if !s.threads.contains_key(&id) {
-        return;
-    }
+    let Some(called) = s.threads.get(&id).map(|t| &t.called) else { return };
+    CALLED.with(|c| {
+        c.borrow_mut().get_or_insert_with(|| called.clone());
+    });
     if yielded {
         let seq = s.next_seq;
         s.next_seq += 1;
@@ -311,7 +367,7 @@ fn acquire_core(id: u64, yielded: bool) {
         };
         let now = Instant::now();
         let (mine, theirs) = (prio(&s, id), prio(&s, h));
-        if mine < theirs {
+        if mine < theirs && s.threads.get(&h).and_then(|t| t.turn_until).is_none_or(|t| now >= t) {
             set_pending(&mut s, h, true);
         }
         let ignored = s
@@ -327,12 +383,23 @@ fn acquire_core(id: u64, yielded: bool) {
                     "[swrc] sched: thread {h:x} (priority {theirs}) held core {core} for {STARVE_AFTER:?} without blocking; thread {id:x} (priority {mine}) takes it"
                 );
             }
+            // SWRC_SCHEDLOG=1: each core taken.
+            if crate::env_flag!("SWRC_SCHEDLOG") {
+                eprintln!(
+                    "[sched] thread {id:x} (priority {mine}) takes core {core} from {h:x} (priority {theirs}), {}, {}",
+                    if ignored { "which didn't answer" } else { "having waited too long" },
+                    if crate::suspend::in_host(h) { "in a host call" } else { "in guest code" }
+                );
+            }
             if let Some(ht) = s.threads.get_mut(&h) {
                 ht.holds = None;
-                ht.stolen = true;
             }
             set_pending(&mut s, h, false);
+            set_stolen(&mut s, h, true);
             take(&mut s, id, core);
+            if !ignored && holds_back() {
+                s.threads.get_mut(&id).unwrap().turn_until = Some(now + STARVED_TURN);
+            }
             return;
         }
         if !s.cores[core].waiters.contains(&id) {
@@ -349,10 +416,17 @@ fn acquire_core(id: u64, yielded: bool) {
     }
 }
 
+/// Back from the host, about to run guest code: as `poll`.
+pub fn returning() {
+    if enabled() && holds_back() {
+        poll();
+    }
+}
+
 /// Called at a function entry while the trace flag is set: a thread asked to
 /// give up its core does so, and a thread whose core was taken waits for it.
 pub fn poll() {
-    if !enabled() {
+    if !enabled() || !CALLED.with(|c| c.borrow().as_ref().is_some_and(|c| c.load(Ordering::SeqCst))) {
         return;
     }
     let id = current();
@@ -367,7 +441,7 @@ pub fn poll() {
                 true
             }
             Some(t) if t.stolen => {
-                s.threads.get_mut(&id).unwrap().stolen = false;
+                set_stolen(&mut s, id, false);
                 true
             }
             _ => false,
@@ -405,11 +479,209 @@ pub fn unregister() {
         return;
     }
     let id = current();
+    CALLED.with(|c| *c.borrow_mut() = None);
     let mut s = SCHED.lock();
     release_locked(&mut s, id);
     if let Some(t) = s.threads.remove(&id)
         && let Some(q) = t.queued
     {
         s.cores[q].waiters.retain(|&x| x != id);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use std::thread;
+
+    thread_local! {
+        /// The mode is on for this test's threads only.
+        pub static ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The last thread to have reached guest code (`guest`): holding its core
+    /// it may still be on its way there.
+    static RUNNING: AtomicU64 = AtomicU64::new(0);
+
+    fn runs(id: u64) -> bool {
+        RUNNING.load(Ordering::SeqCst) == id
+    }
+
+    /// PENDING is process-wide: one test at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// Waits for its turn; what a failed test left behind is gone.
+    pub fn alone() -> parking_lot::MutexGuard<'static, ()> {
+        let g = SERIAL.lock();
+        let mut s = SCHED.lock();
+        s.threads.clear();
+        s.cores = Default::default();
+        PENDING.store(0, Ordering::SeqCst);
+        crate::calltrace::refresh_flag();
+        g
+    }
+
+    fn wait_until(what: &str, f: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < Duration::from_secs(10), "{what}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// For loops that wait for the other thread: a failed check there must
+    /// fail the test, not hang it (a scope waits for its threads).
+    pub fn in_time(t: &Instant) -> bool {
+        thread::yield_now();
+        t.elapsed() < Duration::from_secs(20)
+    }
+
+    /// The calling thread is guest thread `id`, running guest code on core 3.
+    pub fn guest(id: u64, priority: u32, cpu: &mut crate::cpu::Cpu) {
+        ON.with(|on| on.set(true));
+        register(&Arc::new(GuestThread::new(id, 0, 0, 0, 0, priority, 3)));
+        crate::suspend::register(id, cpu);
+        acquire(false);
+        crate::suspend::entering();
+        returning();
+        RUNNING.store(id, Ordering::SeqCst);
+    }
+
+    pub fn gone(id: u64) {
+        crate::suspend::left();
+        crate::suspend::unregister(id);
+        unregister();
+    }
+
+    pub fn holder() -> Option<u64> {
+        SCHED.lock().cores[3].holder
+    }
+
+    pub fn queued(id: u64) -> bool {
+        SCHED.lock().cores[3].waiters.contains(&id)
+    }
+
+    /// Someone asked for the calling thread's core.
+    pub fn asked() -> bool {
+        CALLED.with(|c| c.borrow().as_ref().is_some_and(|c| c.load(Ordering::SeqCst)))
+    }
+
+    /// A holds the core without a function entry, so B takes it. From A's
+    /// next function entry on it must not run until B lets the core go.
+    #[test]
+    fn a_thread_that_lost_its_core_stops_at_its_next_function_entry() {
+        let _s = alone();
+        let (loops, b_runs, b_done) = (AtomicBool::new(true), AtomicBool::new(false), AtomicBool::new(false));
+        let steps = AtomicU64::new(0);
+        thread::scope(|s| {
+            s.spawn(|| {
+                let mut cpu = crate::cpu::Cpu::boxed();
+                guest(0x7101, 44, &mut cpu);
+                let t = Instant::now();
+                while loops.load(Ordering::SeqCst) && in_time(&t) {}
+                while !b_done.load(Ordering::SeqCst) && in_time(&t) {
+                    poll();
+                    steps.fetch_add(1, Ordering::SeqCst);
+                }
+                poll();
+                assert_eq!(holder(), Some(0x7101), "it has its core back");
+                gone(0x7101);
+            });
+            wait_until("A runs", || runs(0x7101));
+            s.spawn(|| {
+                let mut cpu = crate::cpu::Cpu::boxed();
+                guest(0x7102, 20, &mut cpu);
+                b_runs.store(true, Ordering::SeqCst);
+                wait_until("the test", || !loops.load(Ordering::SeqCst));
+                thread::sleep(Duration::from_millis(60));
+                // A is at a function entry by now: once more at most.
+                assert_eq!(steps.load(Ordering::SeqCst), 0, "A ran beside B");
+                assert!(!pending(), "A has stopped: no more polling");
+                b_done.store(true, Ordering::SeqCst);
+                gone(0x7102);
+            });
+            wait_until("B runs", || b_runs.load(Ordering::SeqCst));
+            assert_eq!(holder(), Some(0x7102));
+            assert!(pending(), "A's function entries must poll");
+            loops.store(false, Ordering::SeqCst);
+        });
+        assert!(!pending() && holder().is_none());
+    }
+
+    /// The same when A is in a long host call: it stops on its way back to
+    /// guest code, and until then no function entry polls for it.
+    #[test]
+    fn a_thread_that_lost_its_core_in_a_host_call_waits_before_guest_code() {
+        let _s = alone();
+        let (in_call, host_call) = (AtomicBool::new(false), AtomicBool::new(true));
+        let (back, b_runs) = (AtomicBool::new(false), AtomicBool::new(false));
+        thread::scope(|s| {
+            s.spawn(|| {
+                let mut cpu = crate::cpu::Cpu::boxed();
+                guest(0x7103, 44, &mut cpu);
+                crate::suspend::left();
+                in_call.store(true, Ordering::SeqCst);
+                wait_until("the test", || !host_call.load(Ordering::SeqCst));
+                crate::suspend::entering();
+                returning();
+                back.store(true, Ordering::SeqCst);
+                assert_eq!(holder(), Some(0x7103));
+                gone(0x7103);
+            });
+            wait_until("A is in its host call", || in_call.load(Ordering::SeqCst));
+            s.spawn(|| {
+                let mut cpu = crate::cpu::Cpu::boxed();
+                guest(0x7104, 20, &mut cpu);
+                b_runs.store(true, Ordering::SeqCst);
+                assert!(!pending());
+                wait_until("the test", || !host_call.load(Ordering::SeqCst));
+                thread::sleep(Duration::from_millis(60));
+                assert!(!back.load(Ordering::SeqCst), "A ran guest code beside B");
+                gone(0x7104);
+            });
+            wait_until("B runs", || b_runs.load(Ordering::SeqCst));
+            host_call.store(false, Ordering::SeqCst);
+        });
+        assert!(back.load(Ordering::SeqCst) && !pending() && holder().is_none());
+    }
+
+    /// A lower-priority thread that took the core after waiting too long gets
+    /// a turn before the one it took it from has it again.
+    #[test]
+    fn a_starved_thread_gets_a_turn() {
+        let _s = alone();
+        let done = AtomicBool::new(false);
+        thread::scope(|s| {
+            s.spawn(|| {
+                let mut cpu = crate::cpu::Cpu::boxed();
+                guest(0x7105, 20, &mut cpu);
+                let t = Instant::now();
+                while !done.load(Ordering::SeqCst) && in_time(&t) {
+                    poll();
+                }
+                gone(0x7105);
+            });
+            wait_until("A runs", || runs(0x7105));
+            let mut cpu = crate::cpu::Cpu::boxed();
+            let t = Instant::now();
+            guest(0x7106, 59, &mut cpu);
+            assert!(t.elapsed() >= STARVE_AFTER);
+            // (By the scheduler's own note: a busy PC may stop this thread for
+            // longer than its turn.)
+            let turn = SCHED.lock().threads[&0x7106].turn_until.expect("a turn");
+            assert!(turn >= t + STARVE_AFTER + STARVED_TURN);
+            let t = Instant::now();
+            while !asked() {
+                assert!(t.elapsed() < Duration::from_secs(5), "A never asked for its core back");
+                thread::yield_now();
+            }
+            assert!(Instant::now() >= turn, "asked for before its turn was over");
+            done.store(true, Ordering::SeqCst);
+            gone(0x7106);
+        });
+        ON.with(|on| on.set(false));
+        CURRENT.with(|c| c.set(0));
+        assert!(!pending());
     }
 }

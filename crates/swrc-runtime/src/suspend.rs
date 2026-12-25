@@ -282,6 +282,16 @@ pub fn entering() {
     }
 }
 
+/// Whether guest thread `id` is in the host now (false if not known), for
+/// the scheduler: one that enters guest code after this sees what the caller
+/// wrote before it (as for a pause).
+pub fn in_host(id: u64) -> bool {
+    if !heavy_barrier() {
+        fence(Ordering::SeqCst);
+    }
+    state(id).is_some_and(|s| s.outside.load(Ordering::SeqCst) > 0)
+}
+
 /// The thread waits in the host with its core let go (sched::release): it
 /// doesn't touch its `Cpu` until `waking`.
 #[inline]

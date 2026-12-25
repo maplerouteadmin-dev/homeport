@@ -2,7 +2,7 @@
 
 `swrc-warmshare` shares confirmed pipeline warm-up lists between players. It
 stores confirmed keys and, while a key is waiting, shortened random uploader
-IDs. It never writes player IP addresses to disk. By default a key is shared
+IDs, the day, and how many IPv4 and IPv6 networks sent it. It never writes player IP addresses to disk. By default a key is shared
 only after two different uploaders send it.
 
 ## Unraid
@@ -90,8 +90,10 @@ What each part is for:
   but Docker's log file must not grow without end either.
 - `--max-storage-mb 256`: all game builds together. A game makes at most
   about 13 000 keys of under 600 bytes (some 8 MB), so this is room for
-  every supported game many times over. When full, new keys are not kept
-  (logged once); keys already waiting can still be confirmed.
+  every supported game many times over. When full, the network with the
+  most waiting keys loses its older half to make room for others; a network
+  that has the most itself gets no more (logged once). Keys already waiting
+  can still be confirmed.
 
 `/mnt/user/appdata/homeport-warmshare` must be writable by the image's
 `warmshare` user (it is, if the container has written there before).
@@ -106,9 +108,40 @@ Built-in limits besides the above (see `Limits` in
 the request head must arrive within 10 s and the whole request within 60 s;
 per address (IPv6: per /64) 6 uploads and 60 downloads per 10 minutes, per
 uploader id 3 uploads per 10 minutes, at most 2 uploads being read at once;
-per game build 100 000 confirmed and 100 000 waiting keys, of which one
-network may have at most 20 000 waiting; at most 256 game builds. A key is
-served only after `--min-uploaders` uploaders from as many different
-networks (IPv4 /24, IPv6 /48) sent it, so one person inventing uploader ids
-can't confirm keys alone. Raise `--min-uploaders` to 3 once there are enough
-players.
+per game build 100 000 confirmed and 100 000 waiting keys and 64 MB, of
+which one network may have at most 20 000 waiting; one network at most 32 MB
+of waiting keys, all game builds together; at most 256 game builds, of which
+one network may have 24 that nobody else sent yet (build ids can be made
+up; when all 256 are taken, one without a confirmed key makes room). A key
+that no other network sent in 30 days is forgotten.
+
+A key is served only after `--min-uploaders` uploaders from as many
+different networks (IPv4 /24, IPv6 /48) sent it, so one person inventing
+uploader ids can't confirm keys alone. A home that has both IPv4 and IPv6 is
+on one network of each kind, and the service can't see that the two belong
+together. So it doesn't add them up: two IPv4 networks confirm a key, or two
+IPv6 ones, but one of each doesn't. What remains: someone with two internet
+connections (a home and a phone, say) counts as two, and since networks are
+never stored, a network counts anew after a restart. Raise
+`--min-uploaders` to 3 once there are enough players.
+
+With `--behind-proxy`, an upload that comes without the player's address
+(no usable `X-Forwarded-For` from this computer or a `--trusted-proxy`) is
+refused with 400, since it can't be told apart from others.
+
+## Updating a running service
+
+Data files work both ways: a new version reads the old files (keys waiting
+in them get 30 days from then on), and the version before reads new ones.
+
+1. Look in the log for `first request from the internet`. If it says
+   another kind of address, the proxy doesn't pass players' addresses on:
+   sort that out first, or uploads will be refused.
+2. Build the new image under a new tag and keep the old one.
+3. Copy the data folder.
+4. Stop and recreate the container with the same settings, then the
+   sidecar (see above).
+5. Check the log's first line (game builds and MB kept, as before), a
+   download, and after a while that uploads are counted and no
+   `no player address` lines come.
+6. To go back: recreate with the old image, same data folder.

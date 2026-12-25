@@ -1,0 +1,72 @@
+# Bayonetta 3: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 23 December 2026:
+# plays from a new game through the Prologue into Chapter 1; with the 1.2.0
+# update. What it needed: NVN 55.15 and a wide GLSLC version range at start;
+# no stored open users (or it starts in Chapter Select); GPU culling
+# (MultiDrawElementsIndirectCount, its count read by the GPU); draws with no
+# target bound (its exposure); no forced anisotropic filtering on its colour
+# strip; guest memory imported on a Steam Deck; the switch tables in
+# 01004a4010fea000.recomp.toml. Wwise sound, VP9 movies.
+
+title_id = "01004A4010FEA000"
+name = "Bayonetta 3"
+versions = ["1.2.0"]
+tested_version = "1.2.0"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "Boot to the title screen (1.2.0 in its corner), not to Chapter Select"
+status = "pass"
+
+[[checkpoint]]
+name = "The Prologue's first fight on the ship: no red dots in dark areas"
+status = "pass"
+
+[[checkpoint]]
+name = "The end of the Prologue's first boss (0x80c9f78's switch) and the second boss to the results screen"
+status = "pass"
+
+[[checkpoint]]
+name = "The items screen (Minus): Bayonetta complete"
+status = "pass"
+
+[[checkpoint]]
+name = "Continue after a restart, from a checkpoint and from Chapter Select"
+status = "pass"
+
+[[checkpoint]]
+name = "Chapter 1, Verse 1 to its medal"
+status = "pass"
+
+[[checkpoint]]
+name = "Chapter 1, Verse 1 after a long session: not black (11,500 frames, graphics memory limited to 4.5 GB)"
+status = "pass"
+
+[[checkpoint]]
+name = "Chapter 1: hedges, trees and the narration's clouds cut out, no magenta patches, 50-60 fps, about 4.6 GB of graphics memory"
+status = "pass"
+
+[[checkpoint]]
+name = "Chapter 1: exploring to Thule: Passage of Mysteries and through the seal behind the waterfall (60 fps, sound clean)"
+status = "pass"
+
+[[checkpoint]]
+name = "Chapter 1: an autosave after Verse 1, then Continue from it (none in ~10 minutes of play, Dec 25)"
+status = "open"
+
+[[checkpoint]]
+name = "The rest of Chapter 1 and beyond"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck: the first fight at 42-52 fps, saving and continuing"
+status = "pass"
+
+[[checkpoint]]
+name = "Steam Deck: Chapter 1 from a save, Verse 1 and exploring to the Passage of Mysteries at 56-60 fps, sound clean, graphics memory peak 5.8 GB"
+status = "pass"
+
+[[checkpoint]]
+name = "Empty shader cache: no draws left out"
+status = "pass"

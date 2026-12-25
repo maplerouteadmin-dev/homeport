@@ -8,6 +8,7 @@
 
 pub mod astc;
 pub mod backend;
+pub mod bc7;
 pub mod draw;
 pub mod dump;
 pub mod fsr;
@@ -16,12 +17,14 @@ pub mod geometry;
 pub mod masked_clear;
 pub mod gpuprof;
 pub mod counters;
-mod fault;
+pub mod fault;
 pub mod occlusion;
 pub mod pipeline;
 pub mod record;
+pub mod room;
 pub mod shader;
 pub mod target;
+pub mod updates;
 
 use ash::vk;
 use std::ffi::{CStr, c_char};
@@ -50,6 +53,20 @@ pub fn warp32_stages() -> vk::ShaderStageFlags {
     vk::ShaderStageFlags::from_raw(WARP32_STAGES.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+static ASTC_BC7: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game: ASTC textures on a GPU without ASTC are kept as BC7 (`bc7`), a
+/// quarter of the memory of RGBA8, for a few milliseconds more a texture on
+/// the threads that decode them. SWRC_ASTC_BC7=1 for any title,
+/// SWRC_NO_ASTC_BC7=1 off.
+pub fn set_astc_bc7(on: bool) {
+    ASTC_BC7.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn astc_bc7() -> bool {
+    (ASTC_BC7.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_ASTC_BC7")) && !crate::env_flag!("SWRC_NO_ASTC_BC7")
+}
+
 static HOST_IMPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Per game: guest memory imported in place even on AMD's Linux drivers
@@ -57,6 +74,18 @@ static HOST_IMPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// Set before the device is made. SWRC_NO_HOST_IMPORT=1: off.
 pub fn set_host_import(on: bool) {
     HOST_IMPORT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+static COPY_GUEST_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game: guest memory copied to the GPU at record time, never imported
+/// in place (as on a Steam Deck, or SWRC_NO_HOST_IMPORT=1). Mystery Dungeon
+/// DX rewrites the ring its dungeon floor's vertices come from before an
+/// imported read reaches them: the floor's later quads were lost (black
+/// rooms on a PC; the Deck copies anyway). Set before the device is made.
+/// SWRC_HOST_IMPORT=1: imported.
+pub fn set_copy_guest_memory(on: bool) {
+    COPY_GUEST_MEMORY.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 static IMPORT_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -103,6 +132,21 @@ pub fn layered_targets() -> bool {
 }
 
 static STORAGE_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static EMPTY_TARGETS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Draws with no colour or depth target bound are run in a pass with no
+/// attachments, as big as their viewport, for what their fragment shaders
+/// write to storage buffers (Bayonetta 3 works out its exposure so). Off,
+/// they are skipped. Per game (quirks.rs); SWRC_EMPTY_TARGETS=1 for any,
+/// SWRC_NO_EMPTY_TARGETS=1 off.
+pub fn set_empty_targets(on: bool) {
+    EMPTY_TARGETS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn empty_targets() -> bool {
+    (EMPTY_TARGETS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_EMPTY_TARGETS")) && !crate::env_flag!("SWRC_NO_EMPTY_TARGETS")
+}
 
 /// Storage images: textures bound with nvnCommandBufferBindImage(s) are
 /// bound to the shaders that load, store and do atomics on them, and the
@@ -399,9 +443,25 @@ pub struct Device {
     /// pipeline::Libraries) while the optimised one is built in the
     /// background. SWRC_NO_GPL=1: off.
     pub gpl: bool,
+    /// VK_EXT_memory_budget: how much device memory is in use and allowed.
+    pub budget: bool,
 }
 
 impl Device {
+    /// This process's device memory in use, and what it may use before the
+    /// system moves some of it out (None: the driver doesn't say).
+    pub fn vram(&self) -> Option<(u64, u64)> {
+        if !self.budget {
+            return None;
+        }
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.physical, &mut p) };
+        let heaps = &self.memory.memory_heaps[..self.memory.memory_heap_count as usize];
+        let (i, _) = heaps.iter().enumerate().filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|(_, h)| h.size)?;
+        (b.heap_budget[i] != 0).then_some((b.heap_usage[i], b.heap_budget[i]))
+    }
+
     /// Creates a device on the best GPU (discrete first) with a graphics queue.
     pub fn new() -> Result<Device, String> {
         let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan is not available: {e}"))?;
@@ -435,6 +495,7 @@ impl Device {
         let props = unsafe { instance.get_physical_device_properties(physical) };
         target::probe_depth_formats(&instance, physical);
         let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy().into_owned();
+        crate::headroom::set_gpu(&name);
         if props.api_version < vk::API_VERSION_1_3 {
             return Err(format!(
                 "{name} supports Vulkan {}.{}; 1.3 is needed",
@@ -461,13 +522,19 @@ impl Device {
                     vk::DriverId::MESA_RADV | vk::DriverId::AMD_OPEN_SOURCE | vk::DriverId::AMD_PROPRIETARY
                 )
         };
+        room::init(amd_linux);
         let import_wanted = if crate::env_flag!("SWRC_HOST_IMPORT") {
             true
         } else if HOST_IMPORT.load(std::sync::atomic::Ordering::Relaxed) {
             !crate::env_flag!("SWRC_NO_HOST_IMPORT")
+        } else if COPY_GUEST_MEMORY.load(std::sync::atomic::Ordering::Relaxed) {
+            false
         } else {
             !amd_linux && !crate::env_flag!("SWRC_NO_HOST_IMPORT")
         };
+        if COPY_GUEST_MEMORY.load(std::sync::atomic::Ordering::Relaxed) && !import_wanted && !amd_linux {
+            eprintln!("[vk] guest memory is copied to the GPU, not imported (this game; SWRC_HOST_IMPORT=1 imports)");
+        }
         if amd_linux && !import_wanted {
             eprintln!("[vk] AMD on Linux: guest memory is copied to the GPU, not imported (SWRC_HOST_IMPORT=1 imports)");
         }
@@ -724,6 +791,7 @@ impl Device {
             precise_queries: core.occlusion_query_precise != 0,
             feedback_loop,
             gpl,
+            budget: has(c"VK_EXT_memory_budget"),
         })
     }
 

@@ -39,6 +39,10 @@ pub const VIOLET: u64 = 0x0100_8F60_08C5_E000;
 pub const LEGENDS_ZA: u64 = 0x0100_F430_08C4_4000;
 /// Pokémon Legends: Arceus (the engine's step between Sword and Scarlet).
 pub const ARCEUS: u64 = 0x0100_1F50_10DF_A000;
+/// Pokémon: Let's Go, Pikachu! and Let's Go, Eevee! (one code base, a build
+/// for each).
+const LETS_GO_PIKACHU: u64 = 0x0100_03F0_03A3_4000;
+const LETS_GO_EEVEE: u64 = 0x0100_1870_03A3_6000;
 
 /// Sid Meier's Civilization VII.
 pub const CIVILIZATION_7: u64 = 0x0100_c360_1518_c000;
@@ -67,6 +71,8 @@ const KINGDOM_HEARTS_1525: u64 = 0x0100_90C0_2297_8000;
 /// Pokémon Brilliant Diamond and Shining Pearl (one program, Unity).
 const BRILLIANT_DIAMOND: u64 = 0x0100_0000_11D9_0000;
 const SHINING_PEARL: u64 = 0x0100_18E0_11D9_2000;
+/// Pokémon Mystery Dungeon: Rescue Team DX (Unity).
+const RESCUE_TEAM_DX: u64 = 0x0100_3D20_0BAA_2000;
 
 /// One of the collection's programs.
 fn kingdom_hearts_1525(program_id: u64) -> bool {
@@ -74,10 +80,24 @@ fn kingdom_hearts_1525(program_id: u64) -> bool {
 }
 /// Final Fantasy XV Pocket Edition HD (Unity 5.6, NintendoSDK 3.5).
 const FFXV_POCKET: u64 = 0x0100_68F0_0AA7_8000;
+/// Pokémon FireRed and LeafGreen, any language (one emulator, NintendoSDK
+/// 20.5).
+fn firered_leafgreen(program_id: u64) -> bool {
+    let t = format!("{program_id:016x}");
+    swrc_profiles::support::FIRERED_LEAFGREEN.contains(&t.as_str())
+}
+/// Bayonetta 3 (update 1.1.0).
+const BAYONETTA_3: u64 = 0x0100_4A40_10FE_A000;
 /// An Unreal Engine 5 title (NintendoSDK 20.5).
 const UE5_0100606026F12000: u64 = 0x0100_6060_26F1_2000;
 /// Mario & Luigi: Brothership (Unreal Engine 4, NintendoSDK 12.3).
 const MARIO_LUIGI_BROTHERSHIP: u64 = 0x0100_6D00_17F7_A000;
+
+/// Tomodachi Life: Living the Dream (update 1.0.4).
+const TOMODACHI_LIFE: u64 = 0x0100_51F0_207B_2000;
+/// Its ground's uniform buffer starts with 160 rows of 256 bytes, one for
+/// each kind of ground: colours, and the handles of its textures.
+const TOMODACHI_GROUND_TABLE: u32 = 160 * 256 / 8;
 
 /// The Unreal Engine games that share 0100606026F12000's fixes (its 62 GB
 /// address region and the GPU settings in `apply`). Brothership:
@@ -100,6 +120,9 @@ pub fn set_shader_keys(title: u64) {
     if title == CIVILIZATION_7 {
         crate::vk::shader::set_tex_from_images(true);
     }
+    if title == TOMODACHI_LIFE {
+        crate::vk::shader::set_texture_table(TOMODACHI_GROUND_TABLE);
+    }
     if matches!(title, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
         crate::vk::shader::set_feedback(true);
     }
@@ -108,6 +131,72 @@ pub fn set_shader_keys(title: u64) {
 fn unreal_engine(program_id: u64) -> bool {
     program_id == UE5_0100606026F12000
         || (program_id == MARIO_LUIGI_BROTHERSHIP && !crate::env_flag!("SWRC_NO_UE_QUIRKS"))
+}
+
+/// Whether the player turned on the game's 60 fps setting (`swrc run
+/// --fps60`; off by default). Only Kirby and the Forgotten Land has it.
+static SIXTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_sixty(on: bool) {
+    SIXTY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Kirby and the Forgotten Land's 60 fps. Its engine steps by time, not by
+/// frame, and already has the mode: the script that controls the stages'
+/// frame rate (Scn.Step.PerformanceCtrl in basil/Scn.bin, HAL's scripts)
+/// knows Fps30 and Fps60 and starts in Fps30. The game itself uses Fps60
+/// while it is paused, and Fps30 again when the pause menu closes. Both
+/// places set Fps60 here instead: one byte each, the constant's index. (A
+/// figure looked at from the pause menu stays at the game's own 30.) That
+/// this script decides was described by the nxnative project; the edits are
+/// worked out from the scripts themselves.
+///
+/// Of the scripts, nearly all count time. Two count updates where a player
+/// would see it: Shotzo's and Gigatzo's cannons turn towards Kirby in 30
+/// updates, 1 s at 30 fps; that is 60 updates here.
+///
+/// The scripts are the same in 1.0.0 and 1.1.0. If the first isn't as
+/// expected (another version, a mod), nothing is changed.
+fn kirby_sixty(scn: &[u8]) -> Result<Vec<(usize, u8)>, String> {
+    // _currentMode = constants[2] (0, Fps30); return.
+    const SET: [u8; 16] = [0x0b, 0x02, 0x08, 0, 0x55, 0, 0x02, 0xff, 0x6a, 0xff, 0x04, 0, 0x11, 0xff, 0xff, 0];
+    let find = |hay: &[u8], what: &[u8]| hay.windows(what.len()).position(|w| w == what);
+    let word = |o: usize| scn.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let mut edits = Vec::new();
+    // InfoHideAndWait: _modules.PerformanceCtrl._currentMode = constants[4]
+    // (0, Fps30).
+    const RESUME: [u8; 16] = [0x6a, 0xff, 0xa0, 0, 0x0b, 0x0a, 0x10, 0, 0x55, 0x0b, 0x0a, 0xff, 0x6a, 0xff, 0xa1, 0];
+    let (mut found, mut resumes) = (false, false);
+    let mut at = 0;
+    while let Some(i) = scn.get(at + 1..).and_then(|rest| find(rest, b"XBIN4\x12\x02")) {
+        at += 1 + i;
+        // A script: its size, then where its name is (length, text).
+        let (Some(size), Some(name)) = (word(at + 8), word(at + 0x10)) else { break };
+        let name = at + name as usize;
+        let Some(name) = word(name).and_then(|n| scn.get(name + 4..name + 4 + n as usize)) else { continue };
+        // Its constants: their size, then each.
+        let constants = |want: &[u32]| (0..want.len()).all(|i| word(at + 0x28 + 4 * i) == Some(want[i]));
+        match name {
+            b"Scn.Step.PerformanceCtrl" => {
+                let code = scn.get(at..at + size as usize).ok_or("cut short")?;
+                let set = find(code, &SET).filter(|i| find(&code[i + 1..], &SET).is_none() && constants(&[0x1c, 1, 2, 0, 30, 60]));
+                let set = set.ok_or("another frame rate script")?;
+                edits.push((at + set + 2, 0)); // constants[0]: 1, Fps60
+                found = true;
+            }
+            b"Scn.Step.GamePause.Manager" => {
+                let code = scn.get(at..at + size as usize).ok_or("cut short")?;
+                let set = find(code, &RESUME).filter(|i| find(&code[i + 1..], &RESUME).is_none() && word(at + 0x3c) == Some(0) && word(at + 0x40) == Some(1));
+                edits.push((at + set.ok_or("another pause menu")? + 6, 0x14)); // constants[5]: 1, Fps60
+                resumes = true;
+            }
+            b"Scn.Step.Actor.Chara.Shotzo.StateAim" | b"Scn.Step.Actor.Chara.Gigatzo.StateAim" if constants(&[0x34, 1, 30]) => {
+                edits.push((at + 0x30, 60));
+            }
+            _ => {}
+        }
+    }
+    if found && resumes { Ok(edits) } else { Err("no frame rate script".into()) }
 }
 
 /// Registers handlers for the build-specific sites in swrc-recomp's
@@ -158,10 +247,12 @@ fn skyward_audio_catchup_target(c: &mut GuestCall) {
 /// left open for the one it starts next (nn::account::PopOpenUsers). The
 /// console lists none unless a program stored them first. Given one,
 /// Civilization VII takes its id but never keeps the handle, and crashes
-/// using it. Other games get what they always got: of those tried here only
-/// Breath of the Wild 1.9 asks.
+/// using it. Bayonetta 3 takes a stored user as "the game restarted
+/// itself" and starts in its Chapter Select (pc20) instead of the title, a
+/// collage that never takes input. Other games get what they always got:
+/// of those tried here only Breath of the Wild 1.9 asks.
 pub fn lists_stored_users(program_id: u64) -> bool {
-    program_id != CIVILIZATION_7
+    !matches!(program_id, CIVILIZATION_7 | BAYONETTA_3)
 }
 
 /// Whether an asynchronous nn::friends call tells the program when it is done
@@ -314,6 +405,54 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::movie::set_video_outputs(8);
         k.log_line("[quirks] Mario Strikers: Battle League: 8 movie output buffers".to_string());
     }
+    if firered_leafgreen(k.program_id) {
+        // Its shaders are GLSL, compiled at its start by its own GLSLC, which
+        // makes GPU code 1.16. Above the 1.14 the table reports, the set-up
+        // (main+0x62604) leaves the compiler object as it was allocated, and
+        // the first compile read a wild pointer from it.
+        crate::nvn::set_device_info_override(0x30, 16);
+    }
+    if k.program_id == BAYONETTA_3 {
+        // NintendoSDK 13.3 (the SDK rule gives 53.313), but its start-up
+        // wants NVN 55 with a minor version of 12 or more (0x8d1b6c8) and
+        // otherwise skips its graphics set-up, then crashes shutting down
+        // (a null read in 0x8b885a0).
+        crate::nvn::set_api_version_for_game((55, 15), "Bayonetta 3 wants NVN 55");
+        // Its shader binaries are newer than the GLSLC GPU code versions
+        // the table reports (minor 5 to 14): every program was refused
+        // (nvnProgramInitialize, then Finalize without SetShaders) and the
+        // same crash followed. A wide range lets them load (the shaders
+        // are translated, whatever the version).
+        crate::nvn::set_device_info_override(0x30, 99);
+        crate::nvn::set_device_info_override(0x31, 0);
+        // Its scene is drawn by MultiDrawElementsIndirectCount with
+        // arguments its culling compute shaders (DispatchComputeIndirect)
+        // write: buffer copies and clears in GPU order, indirect dispatches
+        // executed, instance counts read on the GPU.
+        crate::vk::set_gpu_copies(true);
+        crate::vk::set_gpu_indirect(true);
+        // Some of its draws write images.
+        crate::vk::set_storage_images(true);
+        // Its exposure is worked out by draws with no target bound (their
+        // fragment shaders write it to a storage buffer). Skipped, it stayed
+        // 0 and the frame's composite (colour * 1/exposure) came out black.
+        crate::vk::set_empty_targets(true);
+        // Its colour-grading table is a 256x16 strip of 16 slices (one mip
+        // level). With forced anisotropic filtering the dark parts of the
+        // picture were full of red dots: the end of the slice before was
+        // averaged in where two pixels read different slices.
+        crate::vk::set_plain_flat_textures(true);
+        k.log_line("[quirks] Bayonetta 3: GPU buffer copies, indirect dispatches and draws, storage images (SWRC_NO_GPU_COPIES=1 / SWRC_NO_GPU_INDIRECT=1 / SWRC_NO_STORAGE_IMAGES=1: off)".to_string());
+        // Its depth pre-pass cuts leaves, hair and paper to shape; the colour
+        // pass (depth EQUAL) draws the whole card and relies on the test.
+        // Loosened, hedges, trees and the narration's clouds were solid cards.
+        crate::nvn::exact_depth_equal();
+        k.log_line("[quirks] Bayonetta 3: depth EQUAL kept exact".to_string());
+        // Nearly all its textures are ASTC: decoded to RGBA8 they took 9 GB
+        // on a PC after some minutes, and more than a Steam Deck may use.
+        crate::vk::set_astc_bc7(true);
+        k.log_line("[quirks] Bayonetta 3: ASTC textures kept as BC7 (SWRC_NO_ASTC_BC7=1: RGBA8)".to_string());
+    }
     if k.program_id == ACNH {
         acnh_budget(k, layout);
         // Its font engine (nn::fontll, no lock) raced between threads the
@@ -432,6 +571,15 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::nvn::exact_depth_equal();
         k.log_line("[quirks] Pokémon Sword/Shield: depth EQUAL kept exact".to_string());
     }
+    if matches!(k.program_id, LETS_GO_PIKACHU | LETS_GO_EEVEE) {
+        // They take the console's own controls, a single Joy-Con or a Poké
+        // Ball Plus (npad styles 0x5a), never a full controller or a pair:
+        // docked, no controller was left.
+        crate::input::handheld_when_docked();
+        // They read the motion sensor all the time too.
+        crate::input::motion_at_rest();
+        k.log_line("[quirks] Pokémon: Let's Go: the handheld controls stay connected when docked, their motion sensor lies still".to_string());
+    }
     if k.program_id == SPORTS_STORY {
         // Unity asks for each npad's vibration devices with its style set,
         // which nn::hid asserts holds one style (as Smash, below): with Pro
@@ -487,7 +635,24 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // first frame; importing all of guest memory draws them, at about
         // the same speed (median 28.6 fps in Twinleaf). No change on a PC.
         crate::vk::set_host_import(true);
+        // Constants updated between draws ended the render pass every time
+        // (536 passes of 555 draws a frame on Route 201).
+        crate::vk::updates::set_kept_updates(true);
         k.log_line("[quirks] Pokémon Brilliant Diamond / Shining Pearl: one npad style per controller, no forced anisotropy on single-level textures, guest memory imported on a Steam Deck".to_string());
+    }
+    if k.program_id == RESCUE_TEAM_DX {
+        // Unity, as Shining Pearl: one style per controller, and no forced
+        // anisotropic filtering on single-level textures (colour-grading
+        // strips).
+        crate::input::single_style();
+        crate::vk::set_plain_flat_textures(true);
+        // Its dungeon floors are quads whose vertices it writes into a
+        // ring buffer; imported in place, the GPU read that memory after
+        // the game had moved on and the later quads were lost (black room
+        // shapes, now and then a huge green triangle). Copied when the
+        // draws are recorded, as a Steam Deck does, they are complete.
+        crate::vk::set_copy_guest_memory(true);
+        k.log_line("[quirks] Pokémon Mystery Dungeon: Rescue Team DX: one npad style per controller, no forced anisotropy on single-level textures, guest memory copied (SWRC_HOST_IMPORT=1: imported)".to_string());
     }
     if k.program_id == LUIGIS_MANSION_3 {
         // Dynamic resolution: its temporal anti-aliasing draws into a
@@ -496,6 +661,14 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // held no picture: the image went dark, then black for good.
         crate::vk::set_view_carry(true);
         k.log_line("[quirks] Luigi's Mansion 3: smaller textures of a target get its corner (SWRC_NO_VIEW_CARRY=1: off)".to_string());
+    }
+    let sixty = SIXTY.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_FPS60");
+    if sixty && k.program_id == KIRBY_FORGOTTEN_LAND {
+        crate::services::fs::edit_file("/basil/Scn.bin", kirby_sixty);
+        k.log_line("[quirks] Kirby and the Forgotten Land: 60 fps in the stages (the player's setting)".to_string());
+    }
+    if k.program_id == KIRBY_FORGOTTEN_LAND && crate::headroom::start(k.program_id, sixty) {
+        k.log_line("[quirks] Kirby and the Forgotten Land: measuring whether 60 fps would hold (headroom.rs; nothing changes)".to_string());
     }
     if k.program_id == KIRBY_FORGOTTEN_LAND {
         // It too passes GetNpadStyleSet's result to
@@ -646,6 +819,21 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // black frames at each new scene).
         crate::vk::pipeline::set_draws_wait(true);
         k.log_line("[quirks] Bayonetta 2: draws wait for their shaders and pipelines (SWRC_BAYO_ASYNC=1: off)".to_string());
+    }
+    if k.program_id == BAYONETTA_3 {
+        // Where guest memory is copied to the GPU (a Steam Deck), the
+        // copies ran it out of graphics memory (8 GB) at the first fight's
+        // loading ("Not enough memory for command submission", GPU lost),
+        // and what its shaders write to storage buffers was lost. Imported
+        // in place: 42-52 fps in that fight. No change on a PC.
+        crate::vk::set_host_import(true);
+        k.log_line("[quirks] Bayonetta 3: guest memory imported on a Steam Deck (SWRC_NO_HOST_IMPORT=1: off)".to_string());
+    }
+    if k.program_id == BAYONETTA_3 && !crate::env_flag!("SWRC_BAYO_ASYNC") {
+        // The same engine again: its shaders sit in its own archives, so
+        // none are made ahead of play.
+        crate::vk::pipeline::set_draws_wait(true);
+        k.log_line("[quirks] Bayonetta 3: draws wait for their shaders and pipelines (SWRC_BAYO_ASYNC=1: off)".to_string());
     }
     if matches!(k.program_id, ODYSSEY | BREATH_OF_THE_WILD) {
         // Docked they draw 900 rows at most (SWRC_SIZESTATS) and stretch
@@ -1003,6 +1191,46 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::services::fs::set_foreign_saves_must_exist(true);
         k.log_line("[quirks] Unicorn Overlord: the demo's save is only found if there is one".to_string());
     }
+    if k.program_id == TOMODACHI_LIFE {
+        // It offers to transfer the demo's save when it can open one, as
+        // Unicorn Overlord does.
+        crate::services::fs::set_foreign_saves_must_exist(true);
+        // Names are typed with the keyboard that runs beside the game; with
+        // the other form's answer it started one again every frame.
+        crate::services::inline_keyboard::set(true);
+        k.log_line("[quirks] Tomodachi Life: the demo's save is only found if there is one; inline keyboard".to_string());
+    }
+    if k.program_id == TOMODACHI_LIFE {
+        // The island's ground picks its textures from a table of handles in
+        // the ground's uniform buffer; without them the island was black.
+        crate::vk::pipeline::set_uniform_handles(true);
+        crate::vk::shader::set_texture_table(TOMODACHI_GROUND_TABLE);
+        // Each Mii's face is drawn as plain RGBA8 and worn as sRGB, one
+        // texture seen in two formats; without its texels it was black.
+        crate::vk::set_format_aliases(true);
+        // What the cursor points at is drawn: each object in a colour of its
+        // own, and the 63x63 pixels around the cursor copied to a linear
+        // picture the CPU reads. Unread, nothing on the island could be
+        // chosen (A over the food mart did nothing).
+        crate::nvn::set_linear_read_back(256 * 256);
+        k.log_line("[quirks] Tomodachi Life: small linear targets read back (what the cursor points at); texture handles read from the game's uniform buffers; pictures keep their texels across formats".to_string());
+    }
+    if k.program_id == TOMODACHI_LIFE {
+        // Cut-out models (a Mii's face, food in the hand, the ring at a
+        // door): a depth pre-pass drops the texels outside the shape, and
+        // the colour pass (depth EQUAL) draws the whole card and relies on
+        // the test. Loosened to LESS_OR_EQUAL, each Mii in a menu had a
+        // black plate behind its head and an apple a white one.
+        crate::nvn::exact_depth_equal();
+        k.log_line("[quirks] Tomodachi Life: depth EQUAL kept exact".to_string());
+    }
+    if k.program_id == TOMODACHI_LIFE && !crate::env_flag!("SWRC_TOMO_ASYNC") {
+        // The island's ground map (1952x1312) and each Mii's face are drawn
+        // once, then kept; skipped while their shaders are being made they
+        // would stay empty (2,048 draws were left out on the first start).
+        crate::vk::pipeline::set_draws_wait(true);
+        k.log_line("[quirks] Tomodachi Life: draws wait for their shaders and pipelines (SWRC_TOMO_ASYNC=1: off)".to_string());
+    }
     if k.program_id == LINKS_AWAKENING && crate::sched::enable() {
         // Its job workers (0x93c62b0) reset a job (vtable slot 0x10) while
         // another thread still runs it (slot 0x38): on the console those
@@ -1077,5 +1305,54 @@ fn fine_timer() {
         if !crate::env_flag!("SWRC_COARSE_TIMER") {
             unsafe { timeBeginPeriod(1) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A script as HAL's archives hold it: header, constants, code, name.
+    fn script(name: &str, constants: &[u32], code: &[u8]) -> Vec<u8> {
+        let mut u = b"XBIN4\x12\x02\0".to_vec();
+        u.resize(0x28, 0);
+        u.extend((4 * constants.len() as u32).to_le_bytes());
+        u.extend(constants.iter().flat_map(|c| c.to_le_bytes()));
+        u.extend(code);
+        let at = u.len() as u32;
+        u[0x10..0x14].copy_from_slice(&at.to_le_bytes());
+        u.extend((name.len() as u32).to_le_bytes());
+        u.extend(name.as_bytes());
+        u.resize(u.len().next_multiple_of(4), 0);
+        let size = u.len() as u32;
+        u[8..12].copy_from_slice(&size.to_le_bytes());
+        u
+    }
+
+    #[test]
+    fn kirby_sixty_changes_only_the_frame_rate_and_the_cannons() {
+        const SET: [u8; 16] = [0x0b, 0x02, 0x08, 0, 0x55, 0, 0x02, 0xff, 0x6a, 0xff, 0x04, 0, 0x11, 0xff, 0xff, 0];
+        let rate = script("Scn.Step.PerformanceCtrl", &[1, 2, 0, 30, 60, 0x4040_0000, 4], &SET);
+        let mut cannon = vec![1, 30];
+        cannon.resize(13, 0);
+        let shotzo = script("Scn.Step.Actor.Chara.Shotzo.StateAim", &cannon, &[]);
+        let resume = [0x6a, 0xff, 0xa0, 0, 0x0b, 0x0a, 0x10, 0, 0x55, 0x0b, 0x0a, 0xff, 0x6a, 0xff, 0xa1, 0];
+        let pause = script("Scn.Step.GamePause.Manager", &[256, 2, 3, 4, 0, 1], &resume);
+        let other = script("Scn.Step.Actor.Chara.Other.StateAim", &cannon, &[]);
+        let scn = [vec![0u8; 16], other.clone(), shotzo, pause.clone(), rate.clone()].concat();
+        let edits = super::kirby_sixty(&scn).unwrap();
+        let mut now = scn.clone();
+        for (i, b) in &edits {
+            now[*i] = *b;
+        }
+        assert_eq!(edits.len(), 3);
+        let paused = scn.len() - rate.len() - pause.len();
+        assert_eq!(now[paused + 0x44..paused + 0x4c], [0x6a, 0xff, 0xa0, 0, 0x0b, 0x0a, 0x14, 0]);
+        assert_eq!(now[16 + other.len() + 0x30], 60);
+        let rate_at = scn.len() - rate.len();
+        assert_eq!(now[rate_at + 0x48..rate_at + 0x4c], [0x0b, 0x02, 0, 0]);
+        // Another version's script, or none: nothing changes.
+        let another = script("Scn.Step.PerformanceCtrl", &[1, 2, 0, 20, 60, 0x4040_0000, 4], &SET);
+        assert!(super::kirby_sixty(&another).is_err());
+        assert!(super::kirby_sixty(&other).is_err());
+        assert!(super::kirby_sixty(&rate).is_err());
     }
 }

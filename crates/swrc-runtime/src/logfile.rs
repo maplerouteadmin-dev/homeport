@@ -15,6 +15,23 @@ pub fn log_to_file(path: &Path) -> std::io::Result<()> {
     redirect(std::fs::OpenOptions::new().append(true).open(path)?)
 }
 
+/// Keeps the log this process writes from growing without end, also when the
+/// Homeport that started it is gone: `log` (--log), or the file Homeport sent
+/// the output to (SWRC_LOG_FILE).
+pub fn keep_short(log: Option<&Path>) {
+    let Some(path) = log.map(Path::to_path_buf).or_else(|| std::env::var_os("SWRC_LOG_FILE").map(Into::into)) else { return };
+    // A later program of its title: the first one, which waits for it, does it.
+    if std::env::var_os("SWRC_PROGRAMS_BASE").is_some() {
+        return;
+    }
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            swrc_profiles::cut_log(&path, swrc_profiles::LOG_MOST);
+        }
+    });
+}
+
 #[cfg(unix)]
 fn redirect(file: std::fs::File) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;

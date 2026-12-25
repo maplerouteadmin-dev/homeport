@@ -18,6 +18,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const CONTROL_SIZE: usize = 0x880;
 const CODE_SKIP: usize = 0x30;
@@ -258,6 +259,9 @@ impl Program {
         if bindless_predicated() {
             job.insert("bindless_predicated".into(), true.into());
         }
+        if self.stage == Stage::Fragment && texture_table() != 0 {
+            job.insert("tex_table".into(), texture_table().into());
+        }
         if let Some((strides, locs)) = self.tfb_layout() {
             let hex = |l: &[u8; 128]| l.iter().map(|b| format!("{b:02x}")).collect::<String>();
             job.insert(
@@ -298,6 +302,28 @@ impl Program {
         self.untrimmed.as_deref().map(|c| self.key_with(c))
     }
 
+    /// A key from only what the translation is made from: the stage, the
+    /// code, c1 and the job's fields (from a few words of the control
+    /// section), not the rest of the control section. Games change parts
+    /// of it that the translation doesn't use once they have loaded a
+    /// shader file: Animal Crossing's agl and Park_Proc programs are
+    /// followed by a record holding addresses, Pokémon Sword/Shield write
+    /// a word of their own at 0x7D0 (the same in the file for 59 programs
+    /// with the same code). Their keys in play differ from Prepare's; this
+    /// one doesn't (for finding Prepare's translation, `ALIKE`).
+    pub fn alike_key(&self) -> String {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        "alike".hash(&mut h);
+        self.stage.hash(&mut h);
+        tex_from_images().hash(&mut h);
+        keep_memory_loads().hash(&mut h);
+        bindless_predicated().hash(&mut h);
+        serde_json::Value::Object(self.job_fields()).to_string().hash(&mut h);
+        self.code.hash(&mut h);
+        self.c1.hash(&mut h);
+        format!("{}_{:016x}", self.stage.name(), h.finish())
+    }
+
     fn key_with(&self, control: &[u8]) -> String {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.stage.hash(&mut h);
@@ -317,6 +343,9 @@ impl Program {
         }
         if bindless_predicated() {
             "bindless handles through predicated moves".hash(&mut h);
+        }
+        if self.stage == Stage::Fragment && texture_table() != 0 {
+            ("texture tables in uniform buffers", texture_table()).hash(&mut h);
         }
         // Translations that store captured outputs are kept apart.
         if self.tfb_layout().is_some() {
@@ -383,6 +412,21 @@ fn may_wait_in_background(p: &Program) -> bool {
 
 static BINDLESS_PREDICATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static TEXTURE_TABLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Per game (quirks.rs): the entries (8 bytes each) of a table of texture
+/// handles in one of the game's own uniform buffers that a pixel shader
+/// indexes. The translator takes 32, and clamps the index to the last one:
+/// Tomodachi Life's ground, whose first handle is entry 32, had one texture
+/// for grass, paving and markings alike. 0: as before.
+pub fn set_texture_table(entries: u32) {
+    TEXTURE_TABLE.store(entries, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn texture_table() -> u32 {
+    TEXTURE_TABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Per game (quirks.rs): a bindless texture handle set by predicated moves
 /// (one per predicate, the texture instruction under the same one) is
 /// followed to its constant buffer words (the translator's
@@ -410,6 +454,12 @@ pub struct Binding {
     pub cb_offset: i64,
     /// Textures: an image without its sampler (a separate texture).
     pub separate: bool,
+    /// Storage buffers: written by the shader (flags bit 0; not said: yes).
+    pub written: bool,
+    /// Textures: the constant bank their handle is read from, where it is
+    /// one of the program's own uniform buffers and not the driver's (`slot`
+    /// is the handle's word in it).
+    pub bank: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -496,6 +546,10 @@ fn parse_res(json: &[u8]) -> Result<Translated, String> {
                             .map(|w| w * 4)
                             .unwrap_or(-1),
                         separate: e["separate"].as_bool().unwrap_or(false),
+                        written: e["flags"].as_u64().is_none_or(|f| f & 1 != 0),
+                        // (A handle joined from two words has two banks: not
+                        // seen from uniform buffers.)
+                        bank: e["cbuf_slot"].as_i64().filter(|b| (3..0x20).contains(b)).map(|b| b as u32),
                     })
                     .collect()
             })
@@ -516,15 +570,79 @@ fn parse_res(json: &[u8]) -> Result<Translated, String> {
 }
 
 struct Service {
-    _child: Child,
+    child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+}
+
+impl Service {
+    /// One request, one answer line. An error: the process is gone.
+    fn ask(&mut self, req: &str) -> std::io::Result<String> {
+        writeln!(self.stdin, "{req}")?;
+        self.stdin.flush()?;
+        let mut line = String::new();
+        self.stdout.read_line(&mut line)?;
+        // (Cut off, or nothing at all: it ended.)
+        if !line.ends_with('\n') {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(line)
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// What the errors of a swrc_xlate that died (or didn't start) begin with:
+/// they say nothing about the shader, which is asked for again later.
+const STOPPED: &str = "swrc_xlate stopped";
+
+/// Calls in a row without an answer after which Prepare's translator gives
+/// up on swrc_xlate (it can't leave a shader for later).
+const GIVE_UP: u32 = 8;
+
+/// How long something that failed is left alone: 1, 2, 4... up to 32
+/// seconds.
+#[derive(Clone, Copy, Default)]
+struct Backoff {
+    failures: u32,
+    until: Option<Instant>,
+}
+
+impl Backoff {
+    fn failed(&mut self, now: Instant) {
+        self.until = Some(now + Duration::from_secs(1 << self.failures.min(5)));
+        self.failures += 1;
+    }
+
+    fn left(&self, now: Instant) -> Duration {
+        self.until.map_or(Duration::ZERO, |t| t.saturating_duration_since(now))
+    }
+}
+
+/// Shaders at which swrc_xlate stopped, and when each may be tried again.
+static AGAIN: std::sync::Mutex<Option<HashMap<String, Backoff>>> = std::sync::Mutex::new(None);
+
+fn try_again_later(key: &str) {
+    AGAIN.lock().unwrap().get_or_insert_with(HashMap::new).entry(key.to_string()).or_default().failed(Instant::now());
+}
+
+fn must_wait(key: &str) -> bool {
+    AGAIN.lock().unwrap().as_ref().and_then(|m| m.get(key)).is_some_and(|b| !b.left(Instant::now()).is_zero())
 }
 
 /// Translates programs, with memory and disk caches.
 pub struct Translator {
     tool: Option<PathBuf>,
     service: Option<Service>,
+    /// swrc_xlate stopped, or didn't start, twice running.
+    restart: Backoff,
+    /// On a thread of its own, which sleeps until swrc_xlate may start again.
+    sleeps: bool,
     dir: PathBuf,
     cache: HashMap<String, Arc<Translated>>,
     /// Shaders not translated yet go to background translators, and this
@@ -564,6 +682,8 @@ fn translate_in_background(dir: &Path, job: Job) {
                 let mut t = Translator {
                     tool: find_tool(),
                     service: None,
+                    restart: Backoff::default(),
+                    sleeps: true,
                     dir,
                     cache: HashMap::new(),
                     background: false,
@@ -586,8 +706,14 @@ fn translate_in_background(dir: &Path, job: Job) {
                     }
                     // A failure is retried on its next use, synchronously
                     // reported then by the main translator.
-                    if let Err(e) = r {
-                        FAILED.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.clone(), e);
+                    // (Where swrc_xlate stopped: translated again, after a
+                    // while.)
+                    match r {
+                        Err(e) if e.starts_with(STOPPED) => try_again_later(&key),
+                        Err(e) => {
+                            FAILED.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.clone(), e);
+                        }
+                        Ok(_) => {}
                     }
                     IN_FLIGHT.lock().unwrap().get_or_insert_with(Default::default).remove(&key);
                 }
@@ -659,6 +785,8 @@ impl Translator {
         Translator {
             tool: find_tool(),
             service: None,
+            restart: Backoff::default(),
+            sleeps: false,
             dir: dir.to_path_buf(),
             cache: HashMap::new(),
             background: !crate::env_flag!("SWRC_SYNC_SHADERS"),
@@ -684,9 +812,39 @@ impl Translator {
             let mut child = cmd.spawn().map_err(|e| format!("starting swrc_xlate: {e}"))?;
             let stdin = child.stdin.take().ok_or("swrc_xlate stdin")?;
             let stdout = BufReader::new(child.stdout.take().ok_or("swrc_xlate stdout")?);
-            self.service = Some(Service { _child: child, stdin, stdout });
+            self.service = Some(Service { child, stdin, stdout });
         }
         Ok(self.service.as_mut().unwrap())
+    }
+
+    /// Sends a job to swrc_xlate and returns its answer. One that died (a
+    /// Steam Deck out of memory, say) is started again, once in a call and
+    /// then ever more rarely: it never was, and each shader the game still
+    /// needed was missing until the game was closed.
+    fn ask(&mut self, req: &str) -> Result<String, String> {
+        if self.tool.is_none() {
+            return self.service().map(|_| String::new());
+        }
+        let left = self.restart.left(Instant::now());
+        if self.sleeps {
+            std::thread::sleep(left);
+        } else if self.background && !left.is_zero() || !self.background && self.restart.failures >= GIVE_UP {
+            return Err(format!("{STOPPED}; not started again yet"));
+        }
+        let mut why = String::new();
+        for _ in 0..2 {
+            match self.service().and_then(|s| s.ask(req).map_err(|e| e.to_string())) {
+                Ok(line) => {
+                    self.restart = Backoff::default();
+                    return Ok(line);
+                }
+                Err(e) => why = e,
+            }
+            self.service = None;
+            eprintln!("[shaders] {STOPPED} ({why})");
+        }
+        self.restart.failed(Instant::now());
+        Err(format!("{STOPPED}: {why}"))
     }
 
     /// The SPIR-V and resource map of `p`.
@@ -716,6 +874,28 @@ impl Translator {
     /// A translation cached under `old` (the key before trimming), taken
     /// over as `key`: its files renamed, so that later runs find it under
     /// the new key and leave the old one's pipelines out of the warm-up.
+    /// A translation `swrc shaders` made from the shader's file, under the
+    /// key it has there (ALIKE), copied to the key the game's program has.
+    fn adopt_alike(&mut self, p: &Program, extra: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<Arc<Translated>> {
+        let file_key = alike(&self.dir).get(&p.alike_key())?.clone();
+        let old = Self::variant_of(file_key, extra);
+        let (spv, res) = (self.dir.join(format!("{old}.spv")), self.dir.join(format!("{old}.res.json")));
+        let preloaded = PRELOADED.lock().unwrap().as_ref().and_then(|m| m.get(&old).cloned());
+        let t = match preloaded {
+            Some(t) => t,
+            None => Arc::new(load(&spv, &res).ok()?),
+        };
+        // Copied, not moved: another program may be alike.
+        for (from, ext) in [(&spv, "spv"), (&res, "res.json")] {
+            if from.is_file() {
+                let _ = std::fs::copy(from, self.dir.join(format!("{key}.{ext}")));
+            }
+        }
+        PRELOADED.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.to_string(), t.clone());
+        self.cache.insert(key.to_string(), t.clone());
+        Some(t)
+    }
+
     fn adopt(&mut self, old: &str, key: &str) -> Option<Arc<Translated>> {
         let (spv, res) = (self.dir.join(format!("{old}.spv")), self.dir.join(format!("{old}.res.json")));
         let preloaded = PRELOADED.lock().unwrap().as_ref().and_then(|m| m.get(old).cloned());
@@ -762,9 +942,17 @@ impl Translator {
         {
             return Ok(t);
         }
+        if !(spv.is_file() && res.is_file())
+            && let Some(t) = self.adopt_alike(p, extra, &key)
+        {
+            return Ok(t);
+        }
         if !(spv.is_file() && res.is_file()) {
             if let Some(e) = FAILED.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()) {
                 return Err(e);
+            }
+            if self.background && must_wait(&key) {
+                return Err(PENDING.to_string());
             }
             if self.background && may_wait_in_background(p) && self.tool.is_some() {
                 translate_in_background(&self.dir, (key, p.clone(), extra.clone()));
@@ -785,6 +973,7 @@ impl Translator {
             std::fs::write(&code, &p.code).map_err(|e| format!("shader cache: {e}"))?;
             if keep {
                 let _ = std::fs::write(self.dir.join(format!("{key}.ctl")), &p.control);
+                let _ = std::fs::write(self.dir.join(format!("{key}.c1")), &p.c1[..]);
             }
             let mut job = serde_json::json!({
                 "key": key, "stage": p.stage.name(), "code": code.to_string_lossy(),
@@ -797,11 +986,14 @@ impl Translator {
                 job[k] = v.clone();
             }
             let req = serde_json::json!({ "job": job, "out": work.0.to_string_lossy() });
-            let svc = self.service()?;
-            writeln!(svc.stdin, "{req}").map_err(|e| format!("swrc_xlate: {e}"))?;
-            svc.stdin.flush().map_err(|e| format!("swrc_xlate: {e}"))?;
-            let mut line = String::new();
-            svc.stdout.read_line(&mut line).map_err(|e| format!("swrc_xlate: {e}"))?;
+            let line = match self.ask(&req.to_string()) {
+                // (The draw asks again, as for one still being translated.)
+                Err(e) if self.background && e.starts_with(STOPPED) => {
+                    try_again_later(&key);
+                    return Err(PENDING.to_string());
+                }
+                r => r?,
+            };
             // SWRC_KEEP_SHADER_CODE=1 keeps the Maxwell code beside the SPIR-V.
             if !keep {
                 let _ = std::fs::remove_file(&code);
@@ -910,6 +1102,40 @@ static PRELOADED: std::sync::Mutex<Option<HashMap<String, Arc<Translated>>>> = s
 /// title (7,300 files, 93 MB); one LZ4 file reads in a fraction of that.
 /// The single files stay beside it (what's translated later is only there).
 pub const PACK: &str = "translations.pack";
+
+/// In a shader cache: "<alike key>\t<key>" for each program `swrc shaders`
+/// translated (`Program::alike_key`): a program the game changed a little
+/// after loading it finds its translation by it. Animal Crossing's 62 such
+/// shaders were all translated while playing (on a Steam Deck, 15 s
+/// frozen in a cold first play).
+pub const ALIKE: &str = "alike.list";
+
+/// The cache's ALIKE index, read once.
+fn alike(dir: &Path) -> &'static HashMap<String, String> {
+    static MAP: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        std::fs::read_to_string(dir.join(ALIKE))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(a, k)| (a.to_string(), k.to_string()))
+            .collect()
+    })
+}
+
+/// Writes the ALIKE index of `programs` into the cache `dir`; how many.
+pub fn write_alike(dir: &Path, programs: &[Program]) -> std::io::Result<usize> {
+    let mut out = String::new();
+    let mut n = 0;
+    for p in programs {
+        out += &format!("{}\t{}\n", p.alike_key(), p.key());
+        n += 1;
+    }
+    if n > 0 {
+        std::fs::write(dir.join(ALIKE), out)?;
+    }
+    Ok(n)
+}
 const PACK_MAGIC: &[u8; 8] = b"SWRCTP1\n";
 
 /// Writes every translation in `dir` (a .res.json and its .spv) into its
@@ -1071,6 +1297,125 @@ mod tests {
         (control, code)
     }
 
+    /// A stand-in for swrc_xlate that ends at its first `deaths` requests
+    /// and answers the rest; each start adds a line to `starts`.
+    fn mortal_tool(dir: &Path, deaths: u32) -> PathBuf {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        #[cfg(windows)]
+        let (name, text) = (
+            "tool.cmd",
+            format!(
+                "@echo off\r\ncd /d \"%~dp0\"\r\necho x>>starts\r\nset n=0\r\nfor /f %%a in (starts) do set /a n+=1 >nul\r\n\
+                 :next\r\nset line=\r\nset /p line=\r\nif not defined line exit\r\nif %n% leq {deaths} exit\r\necho no such shader\r\ngoto next\r\n"
+            ),
+        );
+        #[cfg(not(windows))]
+        let (name, text) = (
+            "tool.sh",
+            format!(
+                "#!/bin/sh\ncd \"$(dirname \"$0\")\"\necho x >> starts\nn=$(wc -l < starts)\n\
+                 while read -r line; do [ $n -le {deaths} ] && exit; echo no such shader; done\n"
+            ),
+        );
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    }
+
+    fn starts(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("starts")).unwrap_or_default().lines().count()
+    }
+
+    fn translator(dir: &Path, tool: PathBuf, background: bool) -> Translator {
+        Translator {
+            tool: Some(tool),
+            service: None,
+            restart: Backoff::default(),
+            sleeps: false,
+            dir: dir.to_path_buf(),
+            cache: HashMap::new(),
+            background,
+        }
+    }
+
+    #[test]
+    fn a_translator_that_died_is_started_again() {
+        let dir = std::env::temp_dir().join(format!("swrc-died-{}", std::process::id()));
+        let mut t = translator(&dir, mortal_tool(&dir, 1), true);
+        assert_eq!(t.ask("{}").unwrap().trim(), "no such shader");
+        assert_eq!(starts(&dir), 2);
+        // The one that lives is kept, and killed by someone else it is
+        // started again too.
+        assert!(t.ask("{}").is_ok());
+        assert_eq!(starts(&dir), 2);
+        let _ = t.service.as_mut().unwrap().child.kill();
+        let _ = t.service.as_mut().unwrap().child.wait();
+        assert!(t.ask("{}").is_ok());
+        assert_eq!(starts(&dir), 3);
+        drop(t);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_translator_that_keeps_dying_is_left_alone_for_a_while() {
+        let dir = std::env::temp_dir().join(format!("swrc-dying-{}", std::process::id()));
+        let mut t = translator(&dir, mortal_tool(&dir, 1000), true);
+        assert!(t.ask("{}").unwrap_err().starts_with(STOPPED));
+        // Not started for every draw that asks.
+        for _ in 0..100 {
+            assert!(t.ask("{}").unwrap_err().starts_with(STOPPED));
+        }
+        assert_eq!(starts(&dir), 2);
+        // Once the wait is over it is.
+        t.restart.until = None;
+        assert!(t.ask("{}").is_err());
+        assert_eq!(starts(&dir), 4);
+        // Prepare's asks on at once, for so long.
+        let mut t = translator(&dir, dir.join(if cfg!(windows) { "tool.cmd" } else { "tool.sh" }), false);
+        for _ in 0..GIVE_UP + 5 {
+            assert!(t.ask("{}").is_err());
+        }
+        assert_eq!(starts(&dir), 4 + 2 * GIVE_UP as usize);
+        drop(t);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shader_the_translator_died_at_is_asked_for_again() {
+        let dir = std::env::temp_dir().join(format!("swrc-again-{}", std::process::id()));
+        let (control, code) = program(2 | 3 << 5 | 5 << 10, 0x200, 0x180);
+        let p = Program::parse(&control, &code).unwrap();
+        let mut t = translator(&dir, mortal_tool(&dir, 2), false);
+        let extra = serde_json::Map::new();
+        assert!(t.translate_with(&p, &extra).unwrap_err().starts_with(STOPPED));
+        // The shader itself is not marked as one that can't be translated.
+        assert!(!FAILED.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&p.key())));
+        assert!(t.translate_with(&p, &extra).unwrap_err().contains("no such shader"));
+        // For the draws it is one still to come until it may be tried again.
+        let key = "ps_again_test";
+        assert!(!must_wait(key));
+        try_again_later(key);
+        assert!(must_wait(key));
+        let now = Instant::now();
+        let mut b = Backoff::default();
+        let waits: Vec<u64> = (0..8)
+            .map(|_| {
+                b.failed(now);
+                b.left(now).as_secs()
+            })
+            .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 32, 32]);
+        assert!(b.left(now + Duration::from_secs(32)).is_zero());
+        drop(t);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_pack_gives_back_its_translations() {
         let dir = std::env::temp_dir().join(format!("swrc-pack-{}", std::process::id()));
@@ -1126,6 +1471,31 @@ mod tests {
     }
 
     #[test]
+    fn programs_alike_but_for_words_the_translation_skips_share_an_alike_key() {
+        let (control, code) = program(2 | 3 << 5 | 5 << 10, 0x200, 0x180);
+        let a = Program::parse(&control, &code).unwrap();
+        // Sword and Shield's own word at 0x7D0; what follows a short
+        // section (Animal Crossing's: addresses).
+        let mut changed = control.clone();
+        changed[0x7d0..0x7d8].copy_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
+        changed[0x850..0x858].copy_from_slice(&0x1_1d53_f177u64.to_le_bytes());
+        let b = Program::parse(&changed, &code).unwrap();
+        assert_ne!(a.key(), b.key());
+        assert_eq!(a.alike_key(), b.alike_key());
+        // Other code: another translation.
+        let mut other = code.clone();
+        other[0x60] ^= 1;
+        assert_ne!(Program::parse(&control, &other).unwrap().alike_key(), a.alike_key());
+        // Prepare's index finds the one it translated.
+        let dir = std::env::temp_dir().join(format!("swrc-alike-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(write_alike(&dir, std::slice::from_ref(&a)).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(dir.join(ALIKE)).unwrap(), format!("{}\t{}\n", b.alike_key(), a.key()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn compute_shared_memory_from_the_control_section() {
         let (mut control, code) = program(0, 0x100, 0x100);
         control[0x748..0x74C].copy_from_slice(&64u32.to_le_bytes());
@@ -1160,7 +1530,9 @@ mod tests {
                 kind: 0,
                 count: 1,
                 cb_offset: -1,
-                separate: false
+                separate: false,
+                written: true,
+                bank: None,
             }]
         );
         assert_eq!(t.textures[0].slot, 45);

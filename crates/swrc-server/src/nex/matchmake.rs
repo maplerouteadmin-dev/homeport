@@ -167,8 +167,19 @@ pub fn auto_matchmake(game: &str, pid: u64, p: &[u8]) -> Option<(Vec<u8>, u32, u
     Some((reply, gid, pid, 1))
 }
 
+/// Sessions one player may have open (games have one or two).
+const PER_PLAYER: usize = 8;
+
 /// Stores a new session the player owns, hosts and is in.
 fn open_session(game: &str, pid: u64, mut s: Session) -> (Vec<u8>, u32) {
+    // Too many: the player's oldest ones end.
+    with(|m| {
+        let mut mine: Vec<(u64, u32)> = m.values().filter(|s| s.owner == pid).map(|s| (s.started, s.gid)).collect();
+        mine.sort();
+        for (_, gid) in mine.iter().take((mine.len() + 1).saturating_sub(PER_PLAYER)) {
+            m.remove(gid);
+        }
+    });
     let gid = with(|m| {
         let mut gid = 0;
         while gid == 0 || m.contains_key(&gid) {
@@ -181,7 +192,7 @@ fn open_session(game: &str, pid: u64, mut s: Session) -> (Vec<u8>, u32) {
     s.host = pid;
     s.participants = vec![pid];
     s.session_key = crypto::random(32);
-    if std::env::var_os("SWRC_NEX_TRACE").is_some() {
+    if crate::trace() {
         log(format!("nex {game}: session key {}", s.session_key.iter().map(|b| format!("{b:02x}")).collect::<String>()));
     }
     s.started = datetime(now_unix());
@@ -196,7 +207,7 @@ fn open_session(game: &str, pid: u64, mut s: Session) -> (Vec<u8>, u32) {
             break c;
         }
     });
-    log(format!("nex {game}: session {gid} created by {pid}, code {}", s.codeword));
+    log(format!("nex {game}: session {gid} created by {pid}, code {}", crate::traced(&s.codeword)));
     let mut o = Out::default();
     s.encode(&mut o);
     with(|m| m.insert(gid, s));
@@ -325,7 +336,7 @@ pub fn update_part(p: &[u8]) -> Option<u32> {
             s.max = max;
         }
         if flag & 0x4000 != 0 && !code.is_empty() {
-            s.codeword = code.clone();
+            s.codeword = code.chars().filter(|c| !c.is_control()).take(64).collect();
         }
         let mut o = Out::default();
         o.u32(old_mode).u32(old_attrs.len() as u32);
@@ -334,7 +345,7 @@ pub fn update_part(p: &[u8]) -> Option<u32> {
         }
         o.u8(old_open).u32(system_type).buffer(&old_app);
         s.head = o.0;
-        log(format!("nex {}: session {gid} updated (flags 0x{flag:x}): open {old_open}, code {}", s.game, s.codeword));
+        log(format!("nex {}: session {gid} updated (flags 0x{flag:x}): open {old_open}, code {}", s.game, crate::traced(&s.codeword)));
         Some(gid)
     })
 }
@@ -344,7 +355,7 @@ pub fn update_part(p: &[u8]) -> Option<u32> {
 pub fn set_codeword(gid: u32, code: &str) -> bool {
     with(|m| match m.get_mut(&gid) {
         Some(s) => {
-            log(format!("nex {}: session {gid} code {} -> {code}", s.game, s.codeword));
+            log(format!("nex {}: session {gid} code {} -> {}", s.game, crate::traced(&s.codeword), crate::traced(code)));
             s.codeword = code.to_string();
             true
         }
@@ -375,6 +386,11 @@ pub fn join(gid: u32, pid: u64) -> Option<(Vec<u8>, u64, usize)> {
     })
 }
 
+/// Whether a player is in a session or owns it. None: no such session.
+pub fn is_in(gid: u32, pid: u64) -> Option<bool> {
+    with(|m| m.get(&gid).map(|s| s.owner == pid || s.host == pid || s.participants.contains(&pid)))
+}
+
 pub fn participants(gid: u32) -> Option<Vec<u64>> {
     with(|m| m.get(&gid).map(|s| s.participants.clone()))
 }
@@ -386,6 +402,13 @@ static STATIONS: Mutex<Option<HashMap<u64, Vec<String>>>> = Mutex::new(None);
 pub fn set_station(pid: u64, urls: Vec<String>) {
     let mut g = STATIONS.lock().unwrap_or_else(|e| e.into_inner());
     g.get_or_insert_with(HashMap::new).insert(pid, urls);
+}
+
+/// A player who signed out can't be reached any more.
+pub fn forget_station(pid: u64) {
+    if let Some(m) = STATIONS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.remove(&pid);
+    }
 }
 
 /// The value of a key in a station URL.
@@ -497,7 +520,7 @@ pub fn leave_all(pid: u64) {
         m.retain(|gid, s| {
             let keep = !s.participants.is_empty() && s.owner != pid;
             if !keep {
-                log(format!("nex {}: session {gid} ({}) ended", s.game, s.codeword));
+                log(format!("nex {}: session {gid} ended", s.game));
             }
             keep
         });
@@ -512,13 +535,25 @@ pub fn leave(gid: u32, pid: u64) {
         if s.participants.is_empty() { m.remove(&gid) } else { None }
     });
     if let Some(s) = ended {
-        log(format!("nex {}: session {gid} ({}) ended", s.game, s.codeword));
+        log(format!("nex {}: session {gid} ended", s.game));
     }
 }
 
-pub fn remove(gid: u32) {
+/// `pid` closes a session: its owner ends it; so does a player left in it
+/// when the owner is gone. Any other player in it only leaves; one who
+/// isn't in it changes nothing.
+pub fn close(gid: u32, pid: u64) {
+    let ends = with(|m| m.get(&gid).map(|s| s.owner == pid || (s.participants.contains(&pid) && !s.participants.contains(&s.owner))));
+    match ends {
+        Some(true) => remove(gid),
+        Some(false) => leave(gid, pid),
+        None => {}
+    }
+}
+
+fn remove(gid: u32) {
     if let Some(s) = with(|m| m.remove(&gid)) {
-        log(format!("nex {}: session {gid} ({}) closed", s.game, s.codeword));
+        log(format!("nex {}: session {gid} closed", s.game));
     }
 }
 
@@ -533,7 +568,7 @@ pub fn set_system_password(gid: u32) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
@@ -596,7 +631,7 @@ mod tests {
 
     /// An AutoMatchmakeParam request around a session in this game mode
     /// for up to `max` players.
-    fn auto_request(mode: u32, max: u16) -> Vec<u8> {
+    pub fn auto_request(mode: u32, max: u16) -> Vec<u8> {
         let mut g = Out::default();
         g.u32(0).u64(0).u64(0).u16(2).u16(max).u32(0).u32(0).u32(0).u32(0).string("");
         let mut m = Out::default();

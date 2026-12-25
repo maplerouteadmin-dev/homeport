@@ -3,8 +3,8 @@
 //! ChaCha20-Poly1305); here it's only put together.
 //!
 //! The link's secret alone isn't enough to keep the traffic private: up to
-//! 0.2.0 it was made from a 6-digit code and two numbers sent in the open,
-//! so someone who recorded the linking could work it out. Each connection
+//! 0.2.0 it was made from a 6-digit code and two numbers sent in the open
+//! (links are made in pake.rs now), so someone who recorded the linking could work it out. Each connection
 //! therefore also does a key exchange with throwaway keys: a recording is
 //! worth nothing, even to someone who learns the secret later. The secret's
 //! part is to prove who is at the other end.
@@ -25,13 +25,6 @@ pub struct Offer {
     pub public: Vec<u8>,
 }
 
-struct Len32;
-impl hkdf::KeyType for Len32 {
-    fn len(&self) -> usize {
-        32
-    }
-}
-
 impl Offer {
     pub fn new() -> Offer {
         let mine = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &ring::rand::SystemRandom::new()).expect("a new key");
@@ -45,14 +38,6 @@ impl Offer {
             hkdf::Salt::new(hkdf::HKDF_SHA256, secret).extract(shared)
         })
         .map_err(|_| Error::other("bad key"))
-    }
-
-    /// A new link's secret (`mix`: the code and both sides' numbers).
-    pub fn link_secret(self, theirs: &[u8], mix: &[u8]) -> Result<Vec<u8>> {
-        let prk = self.agree(theirs, mix)?;
-        let mut out = vec![0u8; 32];
-        prk.expand(&[b"homeport link 2"], Len32).and_then(|o| o.fill(&mut out)).map_err(|_| Error::other("no key"))?;
-        Ok(out)
     }
 
     /// The sealed channel of one connection. `about` is a hash of
@@ -143,14 +128,5 @@ mod tests {
         let (mut a, _) = pair(b"secret", b"secret", b"about");
         let (_, mut b) = pair(b"secret", b"secret", b"about");
         assert!(b.open(a.seal(b"x").unwrap()).is_err(), "another connection's keys");
-    }
-
-    #[test]
-    fn both_sides_of_a_link_get_one_secret() {
-        let (a, b) = (Offer::new(), Offer::new());
-        let (pa, pb) = (a.public.clone(), b.public.clone());
-        let (sa, sb) = (a.link_secret(&pb, b"mix").unwrap(), b.link_secret(&pa, b"mix").unwrap());
-        assert_eq!(sa, sb);
-        assert_eq!(sa.len(), 32);
     }
 }

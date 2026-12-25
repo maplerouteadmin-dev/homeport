@@ -109,12 +109,50 @@ impl Fetch for Curl {
         if !out.status.success() {
             let why = String::from_utf8_lossy(&out.stderr);
             if key.is_some() && (why.contains(" 401") || why.contains(" 403")) {
-                return Err("it didn't take the API key: check it in Troubleshooting tools".into());
+                return Err(BAD_KEY.into());
             }
             // curl's words name the address at most, never the key.
             return Err(why.trim().lines().last().unwrap_or("no answer").to_owned());
         }
         Ok(out.stdout)
+    }
+}
+
+/// What Curl says when SteamGridDB turns the key away (401/403).
+pub const BAD_KEY: &str = "it didn't take the API key: check it in Troubleshooting tools";
+
+/// A key as pasted, cleaned up: no spaces or line breaks anywhere (a
+/// paste can bring them), no quotes around it, no "Bearer " before it.
+pub fn clean_key(raw: &str) -> String {
+    let k: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let k = k.trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    let k = k.strip_prefix("Bearer").or_else(|| k.strip_prefix("bearer")).unwrap_or(k);
+    k.to_owned()
+}
+
+/// Why a key couldn't be confirmed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeyCheck {
+    /// SteamGridDB turned it away (its words, or ours).
+    Refused(String),
+    /// SteamGridDB couldn't be asked (no connection, ...).
+    NoAnswer(String),
+}
+
+/// Asks SteamGridDB whether it takes `key` (a search for `name`).
+pub fn check_key(f: &dyn Fetch, api: &str, key: &str, name: &str) -> Result<(), KeyCheck> {
+    if key.is_empty() {
+        return Err(KeyCheck::Refused("it's empty".into()));
+    }
+    let bytes = match f.get(&format!("{api}/search/autocomplete/{}", encode(name)), Some(key)) {
+        Ok(b) => b,
+        Err(e) if e == BAD_KEY => return Err(KeyCheck::Refused("SteamGridDB doesn't know this key".into())),
+        Err(e) => return Err(KeyCheck::NoAnswer(e)),
+    };
+    match json(&bytes) {
+        Ok(_) => Ok(()),
+        Err(e) if e.starts_with("SteamGridDB said") => Err(KeyCheck::Refused(e)),
+        Err(e) => Err(KeyCheck::NoAnswer(e)),
     }
 }
 
@@ -254,6 +292,21 @@ pub mod tests {
         assert!(fetch_art(&none, "API", "k", "Nothing").unwrap_err().contains("no game named"));
         let down = Fake { answers: vec![], asked: RefCell::new(Vec::new()) };
         assert!(fetch_art(&down, "API", "k", "X").is_err());
+    }
+
+    #[test]
+    fn cleans_and_checks_a_pasted_key() {
+        assert_eq!(clean_key("  \"abc 123\n def\"\r\n"), "abc123def");
+        assert_eq!(clean_key("Bearer abc"), "abc");
+        let ok = fake();
+        assert_eq!(check_key(&ok, "API", "k", "Pokémon Shield"), Ok(()));
+        let bad = Fake { answers: vec![("API/search".into(), Ok(br#"{"success":false,"errors":["Invalid API key"]}"#.to_vec()))], asked: RefCell::new(Vec::new()) };
+        assert!(matches!(check_key(&bad, "API", "k", "X"), Err(KeyCheck::Refused(_))));
+        let refused = Fake { answers: vec![("API/search".into(), Err(BAD_KEY.into()))], asked: RefCell::new(Vec::new()) };
+        assert!(matches!(check_key(&refused, "API", "k", "X"), Err(KeyCheck::Refused(_))));
+        let down = Fake { answers: vec![], asked: RefCell::new(Vec::new()) };
+        assert!(matches!(check_key(&down, "API", "k", "X"), Err(KeyCheck::NoAnswer(_))));
+        assert!(matches!(check_key(&ok, "API", "", "X"), Err(KeyCheck::Refused(_))));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct Request {
     pub method: String,
@@ -53,6 +53,8 @@ fn reason(status: u16) -> &'static str {
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        413 => "Payload Too Large",
+        507 => "Insufficient Storage",
         404 => "Not Found",
         500 => "Internal Server Error",
         _ => "Unknown",
@@ -62,7 +64,13 @@ fn reason(status: u16) -> &'static str {
 /// Limits, so nobody who reaches the port can fill this computer's memory:
 /// far above what games send.
 const MAX_HEAD: usize = 64 << 10;
-const MAX_BODY: usize = 32 << 20;
+/// (Animal Crossing's biggest, a passport with its picture: about 41 KB.)
+const MAX_BODY: usize = 512 << 10;
+/// A request that has begun must be all here within this: a sender of a
+/// byte now and then can't hold a connection.
+const REQUEST_TIME: Duration = Duration::from_secs(30);
+/// How long a connection may wait for its next request.
+const IDLE_TIME: Duration = Duration::from_secs(60);
 
 /// Serves one connection until the client closes it.
 /// Something to read and write (the TLS stream), for upgraded connections.
@@ -74,13 +82,17 @@ impl<T: Read + Write> Duplex for T {}
 pub type Upgrade<'a> = &'a dyn Fn(&mut dyn Duplex, Vec<u8>, &Request) -> anyhow::Result<()>;
 
 pub fn serve(tcp: TcpStream, tls: Arc<ServerConfig>, handler: &dyn Fn(&Request) -> Response, upgrade: Upgrade) -> anyhow::Result<()> {
-    tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
+    tcp.set_read_timeout(Some(IDLE_TIME))?;
+    tcp.set_write_timeout(Some(REQUEST_TIME))?;
     let conn = ServerConnection::new(tls)?;
     let mut s = StreamOwned::new(conn, tcp);
     let mut buf: Vec<u8> = Vec::new();
     loop {
         // Headers.
+        let mut begun = (!buf.is_empty()).then(Instant::now);
+        let late = |begun: &Option<Instant>| begun.is_some_and(|t| t.elapsed() > REQUEST_TIME);
         let head_end = loop {
+            anyhow::ensure!(!late(&begun), "request took too long");
             anyhow::ensure!(buf.len() <= MAX_HEAD, "request headers too large");
             if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 break p;
@@ -101,6 +113,7 @@ pub fn serve(tcp: TcpStream, tls: Arc<ServerConfig>, handler: &dyn Fn(&Request) 
                 Err(e) => return Err(e.into()),
             };
             buf.extend_from_slice(&chunk[..n]);
+            begun.get_or_insert_with(Instant::now);
         };
         anyhow::ensure!(head_end <= MAX_HEAD, "request headers too large");
         let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
@@ -120,6 +133,7 @@ pub fn serve(tcp: TcpStream, tls: Arc<ServerConfig>, handler: &dyn Fn(&Request) 
         anyhow::ensure!(len <= MAX_BODY, "request too large ({len} bytes)");
         let start = head_end + 4;
         while buf.len() < start + len {
+            anyhow::ensure!(!late(&begun), "request took too long");
             let mut chunk = [0u8; 8192];
             let n = s.read(&mut chunk)?;
             if n == 0 {

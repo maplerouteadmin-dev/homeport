@@ -4,6 +4,244 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.4 (25 December 2026)
+
+**For this update: have about 500 MB free, and don't switch the computer
+off during it.** It's still done by the updater you have now; from this
+version on, a full drive or a power cut in the middle does no harm.
+
+Safer saves, linking and online play. After updating:
+
+- **Update Homeport on all your computers.** Homeport 0.4.3 and older don't
+  note enough about a save for a newer one to be sure. Until all have
+  0.4.4, close a game on one computer before you play it on another: if it
+  was open on both, the one closed last can still replace the other's
+  progress. You may also see a save twice where one would do. If progress
+  is missing, look under Restore a backup on the computer you played it on.
+- **Link your computers again** once all of them have 0.4.4 (both need it
+  for that). The old link goes on working meanwhile; the new one is safer.
+- **Online play with friends:** if someone hosts for the first time with
+  0.4.4, everyone who joins needs 0.4.4 too. If you hosted before, your
+  friends can go on as they are; ask them to update, then send them the new
+  invite (see Hosting online play below).
+
+What is new:
+
+- **A save played on two computers is kept twice in more cases.** Before,
+  the game you closed last could replace the other computer's progress:
+  for example a game left open on the PC while you played on the Deck, a
+  clock that was wrong, a battery that ran out before the session was
+  noted, or a game folder you copied to the other computer by hand.
+- **Restore a backup.** Saves… now lists the copies Homeport makes before
+  each session, before sync or an import replaces a save, and when you
+  remove one. With a controller: More on a save, then Restore a backup….
+  A backup comes back as a new save beside the others, so nothing you
+  have now is replaced.
+- **A game can't be started twice at once,** also when an older version
+  plays it, or Homeport was closed or crashed meanwhile. Saves aren't
+  synced, imported or sent while the game runs.
+- **Opening a game and closing it at the title** no longer counts as
+  playing: "Last played" stays as it was, and that save doesn't replace a
+  newer one from another computer.
+- **Import save** goes to the profile that plays the save, not always to
+  the first one, and copies the whole save to your backups first.
+- **Lists and settings are safer.** When another program has the list of
+  saves, your profiles, the links with other computers or Homeport's
+  settings open, or the drive is full, Homeport leaves the file as it is
+  instead of starting a new one.
+- **Add to Steam** leaves another program's shortcut of the same name
+  alone, and keeps what you set on Homeport's own (hidden, collections,
+  launch options).
+- **A portable copy's `--add-to-steam` is hard to get wrong.** It asks for
+  your SteamGridDB key the first time (paste it, or press Enter to skip),
+  checks it and keeps it in the copy; `--add-to-steam --key YOUR_KEY` works
+  too. A broken settings file or a key under the wrong name is pointed out
+  with what to fix, and at the end it says what it added, where the
+  pictures came from, and that Steam must be restarted. Make a portable
+  copy… can bring your key along (off unless you tick it).
+- **Preparing and updating say more, and stop when asked.** A Prepare can
+  be cancelled, with a controller too, and its compilers stop at once. A
+  full drive, a damaged dump or a version Homeport can't prepare is named
+  before the long part begins. Updating says how it went, in Game Mode
+  too.
+- **Updating Homeport is safer.** A download that fails or is closed half
+  way leaves nothing on the drive, a power cut during the swap doesn't
+  break Homeport, and messages say what happened and what to do. Your own
+  files in Homeport's folder are never touched, also ones ending in .old.
+- **A new Homeport is offered where you are.** Homeport looks again every
+  6 hours while it's open (never while a game plays). In full screen a
+  card offers Update now or Later; in the window the banner does. Later
+  waits until Homeport starts again. Once the update is in, Restart
+  Homeport now opens the new one.
+- **Updating is safer on Windows.** A download stops when Homeport closes,
+  a virus scanner looking at a new file is waited for, there is always a
+  Homeport to start during the swap, and a folder Homeport may not change
+  is said so.
+- **Finding your games:** Find automatically lists every dump, Browse…
+  finds the game's updates and DLC, and two dumps with the same file name
+  get a folder each.
+- **Delete build** also removes a collection's other games and the DLC it
+  made; your saves and settings stay.
+- **Tomodachi Life: Living the Dream** (1.0.4 update needed) starts and
+  plays. *Tested on PC:* a new game with name entry, the first Mii and its
+  house, the food shop, feeding, a gift and the first level up, the
+  Wishing Fountain and the first Mii News, the face editor, a second Mii,
+  saving and continuing after a restart; about 30 fps, with sound. Prepare
+  translates its shaders ahead, so a first play doesn't wait for them.
+  *Not tested:* relationships between Miis, the later shops, drawing your own items,
+  touch, local play, more than the start of a new game on the Steam Deck.
+- **Pokémon FireRed and LeafGreen** (the Nintendo Switch releases, every
+  version and language, no update) can be prepared. *Tested on PC with
+  English FireRed:* the title, a new game through Professor Oak's
+  introduction, Pallet Town, Oak's lab, the first battle, saving in the
+  game and continuing, 60 fps with sound; English LeafGreen and both
+  games in French, German, Italian, Japanese and Spanish: a new game to
+  Pallet Town and saving. *Steam Deck:* English FireRed at 60 fps in
+  handheld mode. *Not tested:* the rest of the game.
+- **Pokémon: Let's Go, Pikachu! and Let's Go, Eevee!** (1.0.2 update
+  needed for each) start and play at 30 fps with music. *Tested on PC
+  (Pikachu):* the intro, a new game, the house, Pallet Town, Professor Oak
+  on Route 1, catching the partner, Oak's lab and the Pokédex, catching
+  wild Pokémon on Route 1, saving and continuing. *Eevee:* the intro, a
+  new game and saving. *Steam Deck:* both at 30 fps (short checks). They
+  only take the console's own controls; Homeport keeps those connected
+  when docked, so a normal controller works, and throwing a Poké Ball is
+  the A button (aiming by motion isn't supported). *Not tested:* battles
+  with trainers, the rest of the game.
+- **Pokémon Mystery Dungeon: Rescue Team DX** (1.0.2 update needed)
+  starts and plays at 30 fps. *Tested on PC:* the opening, the personality
+  quiz, choosing a partner, naming and the first floor of Tiny Woods, and
+  continuing from the game's own dungeon save. *Steam Deck:* 30 fps to the
+  first floor of Tiny Woods. *Not tested:* the rescue base. (Fixed on the
+  way: dungeon floors drawn with black holes, now and then a huge green
+  triangle; a crash at boot on Linux.)
+- **Pokémon Brilliant Diamond** (1.3.0 update needed) starts and plays at
+  30 fps, with Shining Pearl's fixes and colours. *Tested on PC:* the
+  language pick, the intro, a new game, the bedroom, saving, Twinleaf Town
+  and meeting Barry, and continuing after a restart. *Steam Deck:* mostly
+  30 fps continuing in Twinleaf Town (a short check). *Not tested:* the
+  rest of the game.
+- **Bayonetta 3** (1.2.0 update needed) starts and plays. *Tested on PC:*
+  the title and menus, a new game, the whole Prologue with its fights and
+  both bosses to the results screen, Chapter Select, the items and archives
+  screens, the first fight of Chapter 1 and exploring on to the Passage of
+  Mysteries and through the seal behind its waterfall (60 fps while
+  exploring), dying and retrying, continuing after a restart, a session of over 11,000 frames in Chapter 1 (the
+  picture stayed right); 55-60 fps in the Prologue's fights when the PC
+  isn't busy, 50-60 in Chapter 1's first area, cutscenes 30; music,
+  effects and voices play. Hedges, trees and clouds are cut out as on the
+  Switch, without magenta patches. *Tested on Steam Deck:* 42-52 fps in the
+  Prologue's first fight, 56-60 in Chapter 1's first fight and while
+  exploring, saving and continuing; preparing it there took about an hour.
+  *Not tested:* Chapter 1 from its second Verse on and the rest of the
+  game, playing as Viola, the side chapters, a save point later in
+  Chapter 1. On the Steam Deck it uses up to 5.8 GB of graphics memory, close to the
+  limit: long Deck sessions are untested.
+- **Kirby and the Forgotten Land** can run at 60 fps (experimental, off by
+  default; Advanced on the game's page). On a PC it plays at normal speed
+  in the first stages we tested; on a Steam Deck it reaches 60 in lighter
+  areas and drops to the 40s in busy ones, so 30 is smoother there. *Not
+  tested:* timed missions, later bosses, two players at 60.
+  While you play at 30, Homeport measures whether 60 would hold on your
+  computer (15 minutes of real play, busy places included). If it would, it
+  asks you once, after the game has closed: Yes switches to 60 from the next
+  start; Not now asks again only after a Homeport update or on new hardware.
+  It never switches by itself during play.
+- **Fewer freezes the first time you play** (the one-time shader step runs
+  again before the next start of these games; nothing else is redone):
+  - *Super Mario 3D World + Bowser's Fury:* Prepare now finds every shader
+    a new game's first minutes draw with. It missed 84 of 407 (Animal
+    Crossing-style shaders kept in archives inside archives, and the
+    shaders sead draws simple shapes with). Graphics pipelines built ahead:
+    951 of 957 (was 862). A new player's first run on a PC: no shader made
+    while playing (was 105), frames over 45 ms 10.8 s → 5.8 s in all, the
+    worst 2.9 s → 0.9 s (what's left is loading textures).
+  - *Animal Crossing: New Horizons:* the 62 shaders Prepare missed (in
+    archives it didn't read, and changed a little once loaded) are found.
+    A cold run on a Steam Deck: 25 shaders made while playing → 1, frames
+    over 45 ms 30.8 s → 18.9 s, the worst 7.8 s → 1.2 s.
+  - *Pokémon Shield and Sword:* Prepare reads their .gfpak packs. A cold
+    run on a PC: 364 shaders made while playing → 18, frames over 45 ms
+    15.5 s → 4.9 s; on a Steam Deck 77.5 s → 56.2 s. Sword uses Shield's
+    list (not checked on Sword).
+  - *Zelda: Breath of the Wild:* 530 of the 534 shaders a cold run uses are
+    found (was 449).
+- **Linux builds:** after a compiler crash, Prepare now builds that file
+  again without optimisation. Before, the compiler was retried with one
+  of its steps switched off, which could keep wrongly compiled code
+  (Mystery Dungeon DX crashed at boot on the Steam Deck).
+- **Prepare no longer fails with 'TIME_UTC undeclared'** on Linux PCs that
+  build with gcc.
+- **Saves:** renaming or deleting save files right after saving no longer
+  fails on Windows; maths settings are set correctly for every game thread.
+- **Games no longer rewrite their shader cache file over and over while
+  starting;** repeated lines in the shader list are cleaned up once. Less
+  writing to the SD card on the Steam Deck.
+- **Graphics fixes:** missing shaders are retried when their translator
+  restarts; a lost graphics card ends the game cleanly after trying to
+  save; Breath of the Wild no longer drops long-unused command lists in
+  long sessions; fixes for moving shapes on the Steam Deck, depth copies
+  and window resizes.
+- **Steam Deck: a game that needs too much graphics memory no longer
+  freezes the whole Deck.** SteamOS lets all programs together have half of
+  the RAM (8 GB) for graphics; past that its graphics driver could lock up,
+  picture and buttons included, until a restart. Homeport now stays below:
+  textures not used for a while make room first, and as a last resort the
+  game closes with a message.
+- **Long sessions no longer fill the graphics memory.** Textures of areas
+  left long ago were kept until the game was closed; when the memory ran
+  out, games slowed down and pictures could turn black. They now make room
+  when it gets tight, on every system.
+- **Shining Pearl draws much more efficiently:** on a Steam Deck it now uses
+  about 1.6 GB of graphics memory instead of 4.2 GB.
+- **Shining Pearl:** colours checked against the console; they match, and
+  mornings are paler there too.
+- **Linking two computers is safer.** The code now has 8 numbers, and both
+  computers need 0.4.4 or newer to link; with an older one Homeport says to
+  update both. Computers that are linked already stay linked and go on
+  syncing, also with an older Homeport on one of them. Homeport shows
+  **Link again for a safer connection** beside such a link: once both are
+  updated, link them again with a new code. It takes a minute, and your
+  saves stay as they are.
+- **Unlink** now takes effect at once, also while the other computer is
+  syncing or having something compiled.
+- **Compiling for a linked Steam Deck** has a switch of its own on the PC:
+  Link another computer > Let linked computers compile on this PC. It
+  starts on if you had linked computers before, else off. The PC also
+  refuses code that could make its compiler read files on the PC; the Deck
+  then compiles that file itself.
+- **Hosting online play:** the invite now has a key in it, and the server
+  signs in only players who have it. It also knows each player again, so
+  nobody can play as someone else, and has limits on what it takes and
+  keeps. Hosting with a VPN's address, it listens on the VPN only. *If you
+  hosted before:* your friends can go on playing with what they have. Send
+  them the new invite once they've updated, then switch off Who can join >
+  Let in friends who joined before Homeport 0.4.4.
+- **Two players online with the same number:** people without a profile, or
+  with one from before Homeport had profiles, share a number and count as
+  one player. The second can't sign in (before, they threw the first out).
+  A new profile on one side solves it.
+- **Mods:** the page says plainly that a code patch can do anything a
+  program can, so only use ones you trust.
+- **Game stats** (for players who said yes) are more useful: a session
+  still counts when Homeport was stopped with the game (Steam's Exit game,
+  the power going), sent the next time Homeport starts; the lowest frame
+  rate leaves freezes out (they are counted on their own); more processors
+  and graphics cards are named (Ryzen AI Max and Ryzen 200, built-in and
+  laptop Radeons, the plain RX 6700 and 7700, Arc on Linux), and a
+  Prepare that fails at the console fonts or the disk space check says
+  why (no firmware, keys older than the firmware, no fonts in it, the copy
+  failed; a drive too small, with the GB needed and free, rounded, or a
+  game file that isn't there). A game Homeport doesn't support yet (or an
+  update it doesn't support) is sent as its title ID and version number,
+  instead of only "other", so we can see which games people want. The
+  sizes and the title ID are new in a report, so players who said yes are
+  asked once more.
+- **A game Homeport can't prepare yet** now points to our Discord: ask for
+  it in #game-requests (or give it a thumbs-up there), and #supported-games
+  lists every game and the update each one needs. The message has an
+  Open Discord button.
+
 ## 0.4.3 (24 December 2026)
 
 - **Shining Pearl and Brilliant Diamond: fixed a freeze on the Steam Deck

@@ -26,7 +26,16 @@ enum Wake {
     Exiting,
 }
 
+/// SWRC_NO_LOOK_FIRST=1: a blocked thread takes its emulated core back at
+/// every look (`block`), as before 0.4.2.
+fn looks_first() -> bool {
+    !crate::env_flag!("SWRC_NO_LOOK_FIRST")
+}
+
 /// Blocks until `ready` holds, the deadline passes, or the process exits.
+/// What it waits for is looked at under the kernel lock alone, and the
+/// emulated core taken only once the wait is over: a waiting thread that took
+/// its core every 10 ms just to look took it from the one running.
 /// Re-checks at least every 10 ms, so state changed outside the kernel lock
 /// (events signalled by the host) is noticed.
 /// SWRC_LEGACY_WAKE: every blocked thread waits on one condition variable
@@ -35,27 +44,66 @@ pub static LEGACY_CV: Condvar = Condvar::new();
 
 fn block(g: &mut Guard, cv: &Condvar, deadline: Option<Instant>, mut ready: impl FnMut(&mut Kernel) -> bool) -> Wake {
     let cv = if crate::env_flag!("SWRC_LEGACY_WAKE") { &LEGACY_CV } else { cv };
-    loop {
+    let mut waits = false;
+    let wake = loop {
         if ready(g) {
-            return Wake::Ready;
+            break Wake::Ready;
         }
         if g.exiting {
-            return Wake::Exiting;
+            break Wake::Exiting;
         }
         let slice = match deadline {
             Some(d) => {
                 let now = Instant::now();
                 if now >= d {
-                    return Wake::TimedOut;
+                    break Wake::TimedOut;
                 }
                 (d - now).min(SLICE)
             }
             None => SLICE,
         };
         // Blocking: the emulated core goes to another thread meanwhile.
-        crate::sched::release();
+        if !waits {
+            crate::sched::release();
+        }
         cv.wait_for(g, slice);
+        waits = looks_first();
+        if !waits {
+            MutexGuard::unlocked(g, || crate::sched::acquire(false));
+        }
+    };
+    if waits {
         MutexGuard::unlocked(g, || crate::sched::acquire(false));
+        // Woken while it waited for its core after giving up: the wake-up is
+        // used up (it is off the queue, the mutex may be its own), so it
+        // counts.
+        if matches!(wake, Wake::TimedOut) && ready(g) {
+            return Wake::Ready;
+        }
+    }
+    wake
+}
+
+/// Waiting threads are woken by the events they wait on (`Event::signal`).
+/// SWRC_NO_EVENT_WAKE=1: only the vsync clock and movies wake them, and other
+/// host signals (the audio frame, a played sound buffer) are seen at the next
+/// look, up to 10 ms later, as before 0.4.2.
+fn event_wakes() -> bool {
+    !crate::env_flag!("SWRC_NO_EVENT_WAKE")
+}
+
+thread_local! {
+    /// What the calling thread sleeps on in WaitSynchronization.
+    static SYNC_CV: Arc<Condvar> = Arc::default();
+}
+/// The threads in WaitSynchronization, for what isn't an event: a thread's
+/// end, a cancelled wait, the process exiting.
+static SYNC_WAITERS: parking_lot::Mutex<Vec<Arc<Condvar>>> = parking_lot::const_mutex(Vec::new());
+
+/// Has every thread in WaitSynchronization look again.
+pub fn wake_sync_waiters() {
+    for cv in SYNC_WAITERS.lock().iter() {
+        cv.notify_one();
     }
 }
 
@@ -164,6 +212,18 @@ pub fn dispatch(g: &mut Guard, cv: &Condvar, cpu: &mut Cpu, imm: u32) -> bool {
         }
         return r;
     }
+    if matches!(imm, 0x0B | 0x18 | 0x1A | 0x1C | 0x34) && crate::headroom::on() && !(imm == 0x0B && (cpu.x[0] as i64) <= 0) {
+        // Sleeps and waits, for the 60 fps measurement (headroom.rs).
+        let id = current_id(cpu);
+        crate::headroom::wait_begin(id);
+        let r = dispatch_inner(g, cv, cpu, imm);
+        crate::headroom::wait_end(id, imm);
+        return r;
+    }
+    if imm == 0x0B && crate::headroom::on() {
+        // (A yield: counted for SWRC_HEADROOM_LOG only.)
+        crate::headroom::yielded(current_id(cpu));
+    }
     if matches!(imm, 0x0B | 0x18 | 0x1A | 0x1C | 0x34) && crate::env_flag!("SWRC_WAITLOG") {
         let t = Instant::now();
         let r = dispatch_inner(g, cv, cpu, imm);
@@ -271,6 +331,7 @@ fn dispatch_inner(g: &mut Guard, cv: &Condvar, cpu: &mut Cpu, imm: u32) -> bool 
                 Some(t) => {
                     t.cancel.store(true, Ordering::SeqCst);
                     cv.notify_all();
+                    wake_sync_waiters();
                     0
                 }
                 None => result::INVALID_HANDLE as u64,
@@ -400,13 +461,24 @@ fn wait_synchronization(g: &mut Guard, cv: &Condvar, cpu: &mut Cpu) {
     let me_thread = g.threads.get(&me).cloned();
     let mut index = None;
     let mut cancelled = false;
+    let signalled = objs.iter().any(|o| matches!(o, Waitable::Event(e) if e.is_signaled()));
+    // It has to wait: known to its events before it looks at them.
+    let own = (timeout != 0 && !signalled && event_wakes()).then(|| SYNC_CV.with(|c| c.clone()));
+    if let Some(own) = &own {
+        SYNC_WAITERS.lock().push(own.clone());
+        for o in &objs {
+            if let Waitable::Event(e) = o {
+                e.add_waiter(own);
+            }
+        }
+    }
     // The kernel's order (KSynchronizationObject::Wait): a signalled object
     // first, then a zero timeout, then a pending CancelSynchronization. A
     // poll (timeout 0) leaves the cancel for the next real wait: taking it
     // there lost the wakeup that nn::os::MultiWait relies on when an event
     // is signalled while it is about to wait (Animal Crossing's movie
     // player stalled; found by Project Dodo).
-    let wake = block(g, cv, deadline(timeout), |_| {
+    let wake = block(g, own.as_deref().unwrap_or(cv), deadline(timeout), |_| {
         index = objs.iter().position(|o| match o {
             Waitable::Event(e) => e.is_signaled(),
             Waitable::Thread(t) => t.exited.load(Ordering::SeqCst),
@@ -424,6 +496,14 @@ fn wait_synchronization(g: &mut Guard, cv: &Condvar, cpu: &mut Cpu) {
         }
         false
     });
+    if let Some(own) = &own {
+        SYNC_WAITERS.lock().retain(|c| !Arc::ptr_eq(c, own));
+        for o in &objs {
+            if let Waitable::Event(e) = o {
+                e.remove_waiter(own);
+            }
+        }
+    }
     match wake {
         Wake::Ready if cancelled => cpu.x[0] = result::CANCELLED as u64,
         Wake::Ready => {
@@ -645,4 +725,149 @@ fn wait_process_wide_key(g: &mut Guard, cpu: &mut Cpu, mutex: u64, key: u64, tag
         break;
     }
     cpu.x[0] = rc as u64;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{GuestMemory, perm, state};
+    use crate::sched::tests::{alone, asked, gone, guest, holder, queued};
+    use parking_lot::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    const MEM: u64 = 0x1000_0000;
+
+    fn kernel() -> Mutex<Kernel> {
+        let mut m = GuestMemory::new().unwrap();
+        m.map(MEM, 0x1000, state::HEAP, perm::RW).unwrap();
+        Mutex::new(Kernel::new(m))
+    }
+
+    fn cpu(id: u64, x: [u64; 4]) -> Box<Cpu> {
+        let mut c = Cpu::boxed();
+        c.user = id as usize as *mut std::ffi::c_void;
+        c.x[..4].copy_from_slice(&x);
+        c
+    }
+
+    fn wait_until(what: &str, f: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < Duration::from_secs(10), "{what}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// An event signalled by a host thread (the sound clock) wakes the thread
+    /// waiting on it at once, not at its next look; so does a thread's end.
+    #[test]
+    fn a_host_signal_wakes_the_waiting_thread() {
+        let k = kernel();
+        let cv = Condvar::new();
+        let events: Vec<_> = (0..2).map(|_| Arc::new(crate::kernel::Event::default())).collect();
+        let ended = Arc::new(GuestThread::new(0x7110, 0, 0, 0, 0, 44, 0));
+        {
+            let mut g = k.lock();
+            let objects = [Object::Event(events[0].clone()), Object::Event(events[1].clone()), Object::Thread(ended.clone())];
+            for (i, o) in objects.into_iter().enumerate() {
+                let h = g.add_handle(o);
+                g.mem.write_u32(MEM + 4 * i as u64, h).unwrap();
+            }
+        }
+        let mut late = Vec::new();
+        for round in 0..31 {
+            let which = round % 3;
+            let woken = thread::scope(|s| {
+                let waiter = s.spawn(|| {
+                    let mut c = cpu(0x7111, [0, MEM, 3, -1i64 as u64]);
+                    assert!(dispatch(&mut k.lock(), &cv, &mut c, 0x18));
+                    let at = Instant::now();
+                    assert_eq!((c.x[0], c.x[1]), (0, which));
+                    at
+                });
+                wait_until("waiting", || events[1].is_waited_on());
+                thread::sleep(Duration::from_millis(2));
+                let at = Instant::now();
+                if which == 2 {
+                    ended.exited.store(true, Ordering::SeqCst);
+                    wake_sync_waiters();
+                } else {
+                    events[which as usize].signal();
+                }
+                waiter.join().unwrap().duration_since(at)
+            });
+            late.push(woken);
+            events.iter().for_each(|e| e.clear());
+            ended.exited.store(false, Ordering::SeqCst);
+            assert!(events.iter().all(|e| !e.is_waited_on()));
+        }
+        late.sort();
+        assert!(late[15] < Duration::from_millis(4), "median {:?}", late[15]);
+    }
+
+    /// A blocked higher-priority thread doesn't ask for its core while it
+    /// waits (it did, every 10 ms, only to look).
+    #[test]
+    fn a_blocked_thread_leaves_its_core_alone() {
+        let _s = alone();
+        let k = kernel();
+        let cv = Condvar::new();
+        let waiting = AtomicBool::new(false);
+        thread::scope(|s| {
+            s.spawn(|| {
+                let mut c = cpu(0x7112, [MEM, 2, 0, 400_000_000]);
+                guest(0x7112, 20, &mut c);
+                let mut g = k.lock();
+                waiting.store(true, Ordering::SeqCst);
+                let t = Instant::now();
+                assert!(dispatch(&mut g, &cv, &mut c, 0x34));
+                drop(g);
+                assert_eq!(c.x[0], result::TIMED_OUT as u64);
+                assert!(t.elapsed() >= Duration::from_millis(400));
+                assert_eq!(holder(), Some(0x7112), "back with its core");
+                gone(0x7112);
+            });
+            wait_until("it waits", || waiting.load(Ordering::SeqCst));
+            let t = Instant::now();
+            let mut c = cpu(0x7113, [0; 4]);
+            guest(0x7113, 50, &mut c);
+            while !asked() {
+                assert!(t.elapsed() < Duration::from_secs(10));
+                thread::yield_now();
+            }
+            assert!(t.elapsed() > Duration::from_millis(150), "asked after {:?}", t.elapsed());
+            crate::sched::poll();
+            gone(0x7113);
+        });
+    }
+
+    /// A wait that gave up, signalled while it waits for its core: the signal
+    /// took it off the queue, so the wait must not say it timed out.
+    #[test]
+    fn a_signal_after_the_timeout_is_not_lost() {
+        let _s = alone();
+        let k = kernel();
+        let cv = Condvar::new();
+        let signalled = AtomicBool::new(false);
+        thread::scope(|s| {
+            s.spawn(|| {
+                let mut c = cpu(0x7114, [MEM, 2, 0, 5_000_000]);
+                guest(0x7114, 44, &mut c);
+                assert!(dispatch(&mut k.lock(), &cv, &mut c, 0x34));
+                assert!(signalled.load(Ordering::SeqCst));
+                assert_eq!(c.x[0], 0, "woken, not timed out");
+                gone(0x7114);
+            });
+            wait_until("it waits", || !k.lock().arb_waiters.is_empty());
+            let mut c = cpu(0x7115, [MEM, 0, 0, 1]);
+            // Of equal priority: it isn't asked for the core.
+            guest(0x7115, 44, &mut c);
+            wait_until("it gave up and waits for its core", || queued(0x7114));
+            assert!(dispatch(&mut k.lock(), &cv, &mut c, 0x35));
+            signalled.store(true, Ordering::SeqCst);
+            assert_eq!(c.x[0], 0);
+            gone(0x7115);
+        });
+    }
 }

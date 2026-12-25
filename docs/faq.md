@@ -46,8 +46,9 @@ to another version.
 ## Why isn't my game supported?
 
 Every game needs its own work before it plays well: some just need
-testing, others need weeks of fixes. Vote for the next one in
-#vote-next-game on [Discord](https://discord.gg/J3yEhxJBUa).
+testing, others need weeks of fixes. Ask for yours in #game-requests on
+[Discord](https://discord.gg/J3yEhxJBUa) (or give it a thumbs-up there);
+#supported-games lists every game Homeport can prepare.
 
 ## Will there be an Android (or Mac, or iPhone) version?
 
@@ -82,11 +83,21 @@ Prepare again to apply them**. A patch made for another version of the
 game is named on the page and left out. There's no mod editor or mod
 browser.
 
+**Only use code patches you trust.** A code patch becomes part of the game's
+program, and can do anything a program can do on your computer: read and
+change your files, or go online. Homeport can't tell a good one from a bad
+one. Mods that only replace the game's files (pictures, sounds, text) are
+much safer.
+
 ## Why is my game 30 fps? Can it run at 60?
 
 Homeport runs each game at the speed it was made for. Running faster
-needs work for each game, so it isn't there yet. Some games have 60 fps
-patches made for emulators; you can add them as a mod (see above). We
+needs work for each game. Kirby and the Forgotten Land has it as an
+experiment: **60 fps (experimental)** under Advanced on the game's page,
+off by default. Only the first stages were tested at 60, not timed
+missions, later bosses or two players. A Steam Deck holds 60 in
+light areas but drops to the 40s in busy places, such as the first city
+street: 30 stays the better choice there. Some other games have 60 fps patches made for emulators; you can add them as a mod (see above). We
 haven't tested them, and they can break a game.
 
 ## Do I need a powerful PC?

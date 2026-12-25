@@ -10,6 +10,8 @@
 //! profile's saves) and by Homeport (the Profiles window, save sync).
 
 pub mod avatar;
+pub mod headroom;
+pub mod online_id;
 pub mod gamestats;
 pub mod shaderprep;
 pub mod support;
@@ -73,6 +75,37 @@ pub fn read_text(path: &Path) -> std::io::Result<Option<String>> {
     }
 }
 
+/// The most last_run.log may grow to, and what stays of it then: how the
+/// game started, and what it said last.
+pub const LOG_MOST: u64 = 32 << 20;
+const LOG_START: u64 = 1 << 20;
+const LOG_END: u64 = 3 << 20;
+
+/// Cuts the middle out of `log` when it has grown long (hours of a chatty
+/// game). For a game that writes at the file's end wherever that is. The
+/// file's new length, if it was cut.
+pub fn cut_log(log: &Path, most: u64) -> Option<u64> {
+    cut_log_at(log, most, LOG_START, LOG_END)
+}
+
+fn cut_log_at(log: &Path, most: u64, start: u64, end: u64) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let len = std::fs::metadata(log).ok()?.len();
+    if len <= most.max(start + end) {
+        return None;
+    }
+    let mut last = Vec::new();
+    let mut f = std::fs::File::open(log).ok()?;
+    f.seek(SeekFrom::Start(len - end)).ok()?;
+    f.read_to_end(&mut last).ok()?;
+    drop(f);
+    std::fs::OpenOptions::new().write(true).open(log).and_then(|f| f.set_len(start)).ok()?;
+    let mut f = std::fs::OpenOptions::new().append(true).open(log).ok()?;
+    let _ = f.write_all(b"\n[...] (Homeport left out what was here: the log had grown long)\n");
+    let _ = f.write_all(&last);
+    std::fs::metadata(log).ok().map(|m| m.len())
+}
+
 /// Held while a file is read, changed and written back (saves.json,
 /// peers.json): Homeport, its sync helper, a Steam launch and the game's
 /// launcher are separate programs, and each used to read the file, change
@@ -106,7 +139,8 @@ impl FileLock {
         if nested {
             return Some(FileLock { path });
         }
-        let until = std::time::Instant::now() + wait;
+        let start = std::time::Instant::now();
+        let until = start + wait;
         loop {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut f) => {
@@ -118,12 +152,17 @@ impl FileLock {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let stale = std::fs::metadata(&path)
                         .and_then(|m| m.modified())
-                        .is_ok_and(|t| t.elapsed().is_ok_and(|e| e > LOCK_STALE));
+                        // (Or from the future: the clock was put back since.)
+                        .is_ok_and(|t| t.elapsed().unwrap_or_else(|e| e.duration()) > LOCK_STALE);
                     if stale {
                         let _ = std::fs::remove_file(&path);
                         continue;
                     }
                 }
+                // Windows, while the holder's file is just being removed: it
+                // is free in a moment. (Taken for a read-only folder, the
+                // caller went on without the lock.)
+                Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied && start.elapsed() < std::time::Duration::from_millis(500) => {}
                 // No folder, read-only: there is nothing to guard.
                 Err(_) => return None,
             }
@@ -378,6 +417,9 @@ pub struct Store {
     pub last: Option<Uid>,
     /// The players of earlier versions (users.json) were made profiles.
     pub migrated: bool,
+    /// The file is there but couldn't be read: this isn't what is in it, so
+    /// it's never written over it.
+    unread: bool,
 }
 
 impl Store {
@@ -386,6 +428,7 @@ impl Store {
             profiles: from_list(v.get("profiles").unwrap_or(&Value::Null)),
             last: v.get("last").and_then(|x| x.as_str()).and_then(parse),
             migrated: v.get("migrated").and_then(|x| x.as_bool()).unwrap_or(false),
+            unread: false,
         }
     }
 
@@ -398,16 +441,24 @@ impl Store {
     }
 
     pub fn load(path: &Path) -> Store {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .map(|v| Store::from_json(&v))
-            .unwrap_or_default()
+        let text = match read_text(path) {
+            Ok(t) => t.filter(|t| !t.trim().is_empty()),
+            Err(_) => return Store { unread: true, ..Store::default() },
+        };
+        let parsed = text.as_deref().map(|t| serde_json::from_str::<Value>(t).ok().filter(Value::is_object));
+        // A damaged one is kept aside before a new one replaces it.
+        if let Some(None) = parsed {
+            let _ = std::fs::copy(path, path.with_extension("json.damaged"));
+        }
+        parsed.flatten().map(|v| Store::from_json(&v)).unwrap_or_default()
     }
 
     /// Writes the store (through a temporary file, so a reader never sees
     /// half of it).
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if self.unread {
+            return Err(std::io::Error::other("the profiles couldn't be read just now"));
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -756,6 +807,61 @@ mod tests {
     /// Read-change-write under the lock from several threads (as from
     /// several programs: each thread takes the file lock itself): no
     /// change is lost.
+    #[test]
+    fn a_long_log_loses_its_middle() {
+        use std::io::Write;
+        let log = std::env::temp_dir().join(format!("hp_long_log_{}", std::process::id()));
+        std::fs::write(&log, b"").unwrap();
+        // The game's own handle, open all along.
+        let mut game = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        game.write_all(b"start").unwrap();
+        assert_eq!(super::cut_log_at(&log, 100, 5, 6), None);
+        game.write_all(&[b'.'; 200]).unwrap();
+        game.write_all(b"\nlast\n").unwrap();
+        let len = super::cut_log_at(&log, 100, 5, 6).unwrap();
+        game.write_all(b"more").unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.starts_with("start\n[...]") && text.ends_with("\nlast\nmore"), "{text}");
+        assert_eq!(text.len() as u64, len + 4);
+        assert_eq!(std::fs::read(&log).unwrap().iter().filter(|b| **b == 0).count(), 0);
+        let _ = std::fs::remove_file(&log);
+    }
+
+    /// Profiles there but unreadable: not replaced by a new "Player".
+    #[test]
+    fn profiles_that_cannot_be_read_stay() {
+        let d = std::env::temp_dir().join(format!("hp_profiles_unread_{}", std::process::id()));
+        let path = d.join("profiles.json");
+        std::fs::create_dir_all(&path).unwrap();
+        let mut s = super::Store::load(&path);
+        s.ensure_one();
+        assert!(s.save(&path).is_err() && path.is_dir());
+        std::fs::remove_dir(&path).unwrap();
+        // None, or damaged (kept aside): a new list may be written.
+        let mut s = super::Store::load(&path);
+        s.ensure_one();
+        s.save(&path).unwrap();
+        assert_eq!(super::Store::load(&path), s);
+        std::fs::write(&path, b"{oops").unwrap();
+        let mut s = super::Store::load(&path);
+        s.ensure_one();
+        s.save(&path).unwrap();
+        assert_eq!(std::fs::read(path.with_extension("json.damaged")).unwrap(), b"{oops");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A lock from the future (the clock was put back) doesn't hold for ever.
+    #[test]
+    fn a_lock_from_the_future_is_stale() {
+        let d = std::env::temp_dir().join(format!("hp_lock_future_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let lock = std::fs::File::create(d.join("x.lock")).unwrap();
+        lock.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(86400)).unwrap();
+        drop(lock);
+        assert!(super::FileLock::acquire(&d.join("x"), std::time::Duration::ZERO).is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn locked_updates_are_not_lost() {
         let d = temp("lock");

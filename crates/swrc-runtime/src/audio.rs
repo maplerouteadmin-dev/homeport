@@ -445,7 +445,12 @@ fn start_device(out: Arc<AudioOut>) {
         let mut failures = 0u32;
         while !stop.load(Ordering::Relaxed) && weak.strong_count() > 0 {
             match play_device(&weak, &stop) {
-                Ok(()) => failures = 0,
+                // Straight on to the new default device.
+                Ok(End::Moved) => {
+                    failures = 0;
+                    continue;
+                }
+                Ok(End::Lost) => failures = 0,
                 Err(e) => {
                     failures += 1;
                     if failures <= 3 || failures.is_multiple_of(30) {
@@ -458,9 +463,53 @@ fn start_device(out: Arc<AudioOut>) {
     });
 }
 
-/// Opens the default device and plays until `stop` or the stream is lost.
+/// Why a device's stream ended.
+#[derive(Debug, PartialEq)]
+enum End {
+    /// It failed, or the output is done.
+    Lost,
+    /// The system's default output is another device now.
+    Moved,
+}
+
+/// Tells when the default device has become another one: the same other one
+/// at two looks (while something is plugged in it may change back and forth,
+/// or be none for a moment).
+struct Follow<D> {
+    playing: D,
+    other: Option<D>,
+}
+
+impl<D: PartialEq> Follow<D> {
+    fn moved(&mut self, now: Option<D>) -> bool {
+        let now = now.filter(|d| *d != self.playing);
+        let again = now.is_some() && now == self.other;
+        self.other = now;
+        again
+    }
+}
+
+/// The device as `Follow` compares it (cpal tells Windows' devices apart by
+/// their ids; two may have the same name).
+#[cfg(windows)]
+fn followed(d: cpal::Device) -> Option<cpal::platform::WasapiDevice> {
+    let cpal::platform::DeviceInner::Wasapi(d) = d.into_inner();
+    Some(d)
+}
+#[cfg(not(windows))]
+fn followed(_: cpal::Device) -> Option<()> {
+    None
+}
+
+/// How often the default device is looked up.
+const FOLLOW_EVERY: Duration = Duration::from_millis(500);
+
+/// Opens the default device and plays until `stop`, the stream is lost or
+/// the system's default device changes (Windows: a stream stays on the
+/// device it was opened on; on Linux the default is the sound server, which
+/// moves it itself). SWRC_NO_AUDIO_FOLLOW=1: stays on the device.
 /// cpal streams are not Send on every platform: this runs on its own thread.
-fn play_device(weak: &std::sync::Weak<AudioOut>, stop: &AtomicBool) -> Result<(), String> {
+fn play_device(weak: &std::sync::Weak<AudioOut>, stop: &AtomicBool) -> Result<End, String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or("no default output device")?;
@@ -543,16 +592,30 @@ fn play_device(weak: &std::sync::Weak<AudioOut>, stop: &AtomicBool) -> Result<()
         cpal::BufferSize::Default => String::new(),
     };
     eprintln!("swrc: audio output: {name} ({rate} Hz, {channels} channels{period})");
+    let mut follow = followed(device).map(|playing| Follow { playing, other: None });
+    if crate::env_flag!("SWRC_NO_AUDIO_FOLLOW") {
+        follow = None;
+    }
+    let mut looked = Instant::now();
     while !stop.load(Ordering::Relaxed) && weak.strong_count() > 0 {
         std::thread::sleep(Duration::from_millis(50));
+        if let Some(f) = follow.as_mut()
+            && looked.elapsed() >= FOLLOW_EVERY
+        {
+            looked = Instant::now();
+            if f.moved(host.default_output_device().and_then(followed)) {
+                eprintln!("swrc: the default audio output is another device now");
+                return Ok(End::Moved);
+            }
+        }
         let now = started.elapsed().as_millis() as u64;
         let quiet = now.saturating_sub(last.load(Ordering::Relaxed));
         if lost.load(Ordering::Relaxed) || quiet > 2000 {
             eprintln!("swrc: audio output lost (no callback for {quiet} ms or an error); reopening");
-            return Ok(());
+            return Ok(End::Lost);
         }
     }
-    Ok(())
+    Ok(End::Lost)
 }
 
 #[cfg(test)]
@@ -657,6 +720,24 @@ mod tests {
         assert!(out.contains(7) && out.contains(8));
         assert_eq!(out.take_released(8), [7, 8]);
         assert!(!out.contains(7));
+    }
+
+    #[test]
+    fn follows_the_default_device_once_it_has_settled() {
+        let mut f = Follow { playing: "speakers", other: None };
+        let looks = [
+            (Some("speakers"), false),
+            (Some("headset"), false),
+            (Some("speakers"), false), // changed back
+            (Some("tv"), false),
+            (Some("headset"), false),
+            (None, false), // none for a moment
+            (Some("headset"), false),
+            (Some("headset"), true),
+        ];
+        for (i, (now, moved)) in looks.into_iter().enumerate() {
+            assert_eq!(f.moved(now), moved, "look {i}");
+        }
     }
 
     #[test]

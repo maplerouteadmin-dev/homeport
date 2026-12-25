@@ -1,0 +1,11 @@
+# Pokémon Mystery Dungeon: Rescue Team DX: recompile settings, used by
+# `swrc recomp` for this title id.
+#
+# A Unity 2018.3 (IL2CPP) game. Its C# methods, mostly known only from the
+# method pointer tables (hence end_at_pointed), often end in a call that
+# never returns (a throw helper, __assert_fail, _Unwind_Resume). The space up
+# to the next method (16-byte aligned) is zeros, not nops as in Shining
+# Pearl; with no space left the next method follows the call directly, and
+# would be lifted as part of this one (some 4,000 places in 1.0.2).
+end_at_starts = true
+end_at_pointed = true

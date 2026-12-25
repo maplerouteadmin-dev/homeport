@@ -56,16 +56,46 @@ pub struct Event {
     /// Stays signalled when cleared (vsync, "buffer available"): waits on it
     /// always complete, matching a consumer that is never behind.
     pub sticky: bool,
+    /// The threads waiting on it (their condition variables), and how many:
+    /// signalling wakes them, whichever host thread does it.
+    waiters: parking_lot::Mutex<Vec<Arc<parking_lot::Condvar>>>,
+    waiting: std::sync::atomic::AtomicUsize,
 }
 impl Event {
     pub fn sticky() -> Self {
         Event {
             signaled: AtomicBool::new(true),
             sticky: true,
+            ..Default::default()
         }
     }
     pub fn signal(&self) {
-        self.signaled.store(true, Ordering::SeqCst)
+        self.signaled.store(true, Ordering::SeqCst);
+        if self.waiting.load(Ordering::SeqCst) > 0 {
+            for cv in self.waiters.lock().iter() {
+                cv.notify_one();
+            }
+        }
+    }
+    /// `cv` (a thread's, waited on with the kernel lock) is notified by each
+    /// signal until `remove_waiter`. The thread looks at the event after this.
+    /// (A signal without the kernel lock just between its look and its sleep
+    /// is missed; it looks again within 10 ms.)
+    pub fn add_waiter(&self, cv: &Arc<parking_lot::Condvar>) {
+        let mut w = self.waiters.lock();
+        w.push(cv.clone());
+        self.waiting.store(w.len(), Ordering::SeqCst);
+    }
+    #[cfg(test)]
+    pub fn is_waited_on(&self) -> bool {
+        self.waiting.load(Ordering::SeqCst) > 0
+    }
+    pub fn remove_waiter(&self, cv: &Arc<parking_lot::Condvar>) {
+        let mut w = self.waiters.lock();
+        if let Some(i) = w.iter().position(|c| Arc::ptr_eq(c, cv)) {
+            w.swap_remove(i);
+        }
+        self.waiting.store(w.len(), Ordering::SeqCst);
     }
     pub fn clear(&self) {
         if !self.sticky {

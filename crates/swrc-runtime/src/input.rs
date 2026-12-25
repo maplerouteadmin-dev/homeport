@@ -45,6 +45,10 @@ pub static LIVE_DRAWLOG: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub static LIVE_OPLOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static LIVE_OPLOG_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// What the live script's POKE line writes every frame (as SWRC_POKE), until
+/// another line "POKE" changes or empties it.
+pub static LIVE_POKE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 /// The frame the live script's DUMP line asked for (0: none).
 pub static LIVE_DUMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -175,6 +179,15 @@ pub fn wait_live_change() {
 /// to when it was read) is added, for driving a running game step by step.
 /// None when no script is set.
 pub fn scripted(frame: u64) -> Option<Held> {
+    // SWRC_PRESS_CLOCK=1: scripts count 1/30 s of real time (since the
+    // first frame) instead of frames, so the same script presses the same
+    // moments at 30 and at 60 fps.
+    let frame = if crate::env_flag!("SWRC_PRESS_CLOCK") && frame > 0 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        (START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 30.0) as u64 + 1
+    } else {
+        frame
+    };
     static SCRIPT: std::sync::OnceLock<Vec<Press>> = std::sync::OnceLock::new();
     /// The live script file's modification time and script.
     static LIVE: std::sync::Mutex<(Option<std::time::SystemTime>, Vec<Press>)> = std::sync::Mutex::new((None, Vec::new()));
@@ -208,6 +221,22 @@ pub fn scripted(frame: u64) -> Option<Held> {
                 if w.next() == Some("PEEK") {
                     peek(w.next(), w.next(), w.next().unwrap_or("peek.txt"));
                 }
+                // "TRACK <hex address>[:words] ...": from now on every frame's
+                // time and those words as floats go to track.csv (none:
+                // stop). "DELTASCAN": SWRC_DELTA_SCAN at the next frame.
+                let mut w = l.split_whitespace();
+                if w.next() == Some("TRACK") {
+                    crate::nvn::track(
+                        w.filter_map(|a| {
+                            let (a, n) = a.split_once(':').unwrap_or((a, "1"));
+                            Some((u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()?, n.parse().ok()?))
+                        })
+                        .collect(),
+                    );
+                }
+                if l.trim() == "DELTASCAN" {
+                    crate::nvn::DELTA_AT.store(PRESENTED.load(std::sync::atomic::Ordering::Relaxed) + 2, std::sync::atomic::Ordering::Relaxed);
+                }
                 // "WATCH <hex address> [length]": log guest writes there
                 // (as SWRC_WATCH, armed while running; debugging).
                 let mut w = l.split_whitespace();
@@ -220,18 +249,21 @@ pub fn scripted(frame: u64) -> Option<Held> {
             // A line "DRAWLOG": the next frame's draws are logged (as
             // SWRC_DRAWLOG).
             if text.lines().any(|l| l.trim() == "DRAWLOG") {
-                LIVE_DRAWLOG.store(PRESENTED.load(std::sync::atomic::Ordering::Relaxed) + 2, std::sync::atomic::Ordering::Relaxed);
+                LIVE_DRAWLOG.store(crate::nvn::presents() + 2, std::sync::atomic::Ordering::Relaxed);
             }
             // A line "OPLOG [frames]": the next frames' GPU commands,
             // submissions and syncs are logged (as SWRC_OPLOG).
             if let Some(n) = text.lines().find_map(|l| l.trim().strip_prefix("OPLOG")) {
                 LIVE_OPLOG_FRAMES.store(n.trim().parse().unwrap_or(1), std::sync::atomic::Ordering::Relaxed);
-                LIVE_OPLOG.store(PRESENTED.load(std::sync::atomic::Ordering::Relaxed) + 2, std::sync::atomic::Ordering::Relaxed);
+                LIVE_OPLOG.store(crate::nvn::presents() + 2, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(spec) = text.lines().find_map(|l| l.trim().strip_prefix("POKE")) {
+                *LIVE_POKE.lock().unwrap() = spec.trim().to_string();
             }
             // A line "DUMP": the next frame's textures and render targets
             // are written to targets/ (as SWRC_DUMP_TEXTURES/TARGETS).
             if text.lines().any(|l| l.trim() == "DUMP") {
-                LIVE_DUMP.store(PRESENTED.load(std::sync::atomic::Ordering::Relaxed) + 2, std::sync::atomic::Ordering::Relaxed);
+                LIVE_DUMP.store(crate::nvn::presents() + 2, std::sync::atomic::Ordering::Relaxed);
             }
             // A line "THREADS" prints every guest thread's backtrace (a game
             // that waits for something).
@@ -303,6 +335,25 @@ pub static CONNECTED_PLAYERS: std::sync::atomic::AtomicUsize = std::sync::atomic
 /// One controller sample: (buttons, left stick, right stick).
 pub type PadSample = (u64, (i32, i32), (i32, i32));
 
+/// When a player last pressed a button or moved a stick (milliseconds after
+/// `since_start`'s start; 0: never): headroom.rs counts only frames played.
+static LAST_ACTIVE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn since_start() -> Duration {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed()
+}
+
+fn note_active() {
+    LAST_ACTIVE_MS.store(since_start().as_millis() as u64 + 1, Ordering::Relaxed);
+}
+
+/// Whether a player pressed or moved something within `d`.
+pub fn active_within(d: Duration) -> bool {
+    let last = LAST_ACTIVE_MS.load(Ordering::Relaxed);
+    last != 0 && (since_start().as_millis() as u64 + 1).saturating_sub(last) <= d.as_millis() as u64
+}
+
 #[derive(Default)]
 struct PlayerSlot {
     connected: AtomicBool,
@@ -344,6 +395,9 @@ impl InputState {
         let n = self.players.iter().filter(|q| q.connected.load(Ordering::Relaxed)).count();
         CONNECTED_PLAYERS.store(n, Ordering::Relaxed);
         p.buttons.store(b, Ordering::Relaxed);
+        if b != 0 || [l.0, l.1, r.0, r.1].iter().any(|v| v.unsigned_abs() > 8000) {
+            note_active();
+        }
         for (slot, v) in p.stick.iter().zip([l.0, l.1, r.0, r.1]) {
             slot.store(v, Ordering::Relaxed);
         }
@@ -505,6 +559,21 @@ pub fn no_handheld() {
 static STICK_GYRO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn stick_gyro() {
     STICK_GYRO.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The console's own controls report a motion sensor lying still
+/// (quirks.rs): for titles that read it all the time in handheld mode and
+/// have buttons for the same thing (Pokémon: Let's Go aims with the left
+/// stick too). Without samples nn::hid leaves the caller's state unfilled.
+static MOTION_AT_REST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn motion_at_rest() {
+    MOTION_AT_REST.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The right stick as the motion sensor sees it: its deflection with
+/// stick_gyro, centred with motion_at_rest, None for no samples.
+fn motion_input(r: [i32; 2], stick: bool, at_rest: bool) -> Option<[i32; 2]> {
+    if stick { Some(r) } else { at_rest.then_some([0, 0]) }
 }
 
 pub fn quiet_style_events() {
@@ -731,7 +800,11 @@ impl HidWriter {
                     push_idle(mem, handheld + HANDHELD_LIFO, &mut self.handheld);
                 }
                 if let Some((_, _, r)) = sample
-                    && STICK_GYRO.load(std::sync::atomic::Ordering::Relaxed)
+                    && let Some(r) = motion_input(
+                        r,
+                        STICK_GYRO.load(std::sync::atomic::Ordering::Relaxed),
+                        MOTION_AT_REST.load(std::sync::atomic::Ordering::Relaxed),
+                    )
                 {
                     self.motion[1].write(mem, handheld, r, &[SIXAXIS_HANDHELD]);
                 }
@@ -992,6 +1065,41 @@ mod tests {
         input.set_player(1, None);
         w.update(&mut mem, shm, &input);
         assert_eq!(mem.read_u32(entry(1) + STYLE_SET).unwrap(), 0);
+    }
+
+    #[test]
+    fn motion_at_rest_ignores_the_stick() {
+        assert_eq!(motion_input([5000, -5000], false, false), None);
+        assert_eq!(motion_input([5000, -5000], false, true), Some([0, 0]));
+        assert_eq!(motion_input([5000, -5000], true, false), Some([5000, -5000]));
+        // The samples of a sensor lying still: gravity down, nothing turned.
+        let mut mem = GuestMemory::new().unwrap();
+        let shm = 0x10_0000;
+        mem.map(shm, 0x40000, state::SHARED, perm::RW).unwrap();
+        let mut m = Motion::default();
+        for _ in 0..3 {
+            m.write(&mut mem, shm, [0, 0], &[SIXAXIS_HANDHELD]);
+        }
+        let lifo = shm + SIXAXIS_HANDHELD;
+        let tail = mem.read_u64(lifo + 16).unwrap();
+        let state = lifo + LIFO_STORAGE + tail * SIXAXIS_STORAGE + 8;
+        let f = |i: u64| f32::from_bits(mem.read_u32(state + 16 + 4 * i).unwrap());
+        assert_eq!([f(0), f(1), f(2)], [0.0, 0.0, -1.0]);
+        for i in 3..9 {
+            assert_eq!(f(i), 0.0);
+        }
+        assert_eq!([f(9), f(13), f(17)], [1.0, 1.0, 1.0]);
+    }
+
+    /// A game without full controllers or Joy-Con pairs (Pokémon: Let's Go,
+    /// styles 0x5a) has none for any player: a second controller plugged in
+    /// takes nothing away from player 1's handheld controls.
+    #[test]
+    fn single_joy_con_titles_have_no_full_controllers() {
+        let cfg = NpadConfig { style_set: Some(0x5a), ids: Some(vec![0x20, 0, 1]), ..Default::default() };
+        for p in 0..MAX_PLAYERS {
+            assert!(player_style(&cfg, p).is_none());
+        }
     }
 
     #[test]

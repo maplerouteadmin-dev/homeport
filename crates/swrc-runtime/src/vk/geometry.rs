@@ -83,6 +83,37 @@ impl Block {
         });
         self.runs.push((start, end));
     }
+
+    /// Asks (`scan`) about the block's runs. One that can't be answered is
+    /// let go (part of it is memory the watch no longer covers: a pool moved
+    /// into the GPU's memory): the rest are asked about all the same, and
+    /// its meshes one by one when they are next drawn.
+    fn scan(&mut self, scan: &mut impl FnMut(u64, u64) -> bool) {
+        self.runs.retain(|&(s, e)| scan(s, e - s));
+    }
+}
+
+/// Asks about the pages of [addr, addr + size), with those of every other
+/// mesh in the same blocks the first time in submission `submit`. False: not
+/// known.
+fn ask(blocks: &mut crate::fasthash::FastMap<u64, Block>, addr: u64, size: u64, submit: u64, scan: &mut impl FnMut(u64, u64) -> bool) -> bool {
+    let page = crate::memory::PAGE;
+    let (start, end) = (addr & !(page - 1), (addr + size).next_multiple_of(page));
+    for n in start / BLOCK..=(end - 1) / BLOCK {
+        let (s, e) = (start.max(n * BLOCK), end.min((n + 1) * BLOCK));
+        let b = blocks.entry(n).or_default();
+        if b.scanned != submit {
+            b.scanned = submit;
+            b.scan(scan);
+        }
+        if !b.holds(s, e) {
+            if !scan(s, e - s) {
+                return false;
+            }
+            b.add(s, e);
+        }
+    }
+    true
 }
 
 /// A kept copy found in this submission, beside the big table (whose every
@@ -190,29 +221,6 @@ impl GeometryCache {
         }
     }
 
-    /// Asks about the pages of [addr, addr + size), with those of every other
-    /// mesh in the same blocks the first time in submission `submit`.
-    fn ask(&mut self, watch: &mut super::backend::TexWatch, mem: &GuestMemory, addr: u64, size: u64, submit: u64) -> Option<()> {
-        let page = crate::memory::PAGE;
-        let (start, end) = (addr & !(page - 1), (addr + size).next_multiple_of(page));
-        for n in start / BLOCK..=(end - 1) / BLOCK {
-            let (s, e) = (start.max(n * BLOCK), end.min((n + 1) * BLOCK));
-            let b = self.blocks.entry(n).or_default();
-            let known = b.holds(s, e);
-            if b.scanned != submit {
-                b.scanned = submit;
-                for &(s, e) in &b.runs {
-                    watch.scan(mem, s, e - s)?;
-                }
-            }
-            if !known {
-                watch.scan(mem, s, e - s)?;
-                b.add(s, e);
-            }
-        }
-        Some(())
-    }
-
     /// The GPU must be idle.
     pub fn destroy(&mut self, d: &ash::Device) {
         for a in self.arenas.drain(..) {
@@ -275,12 +283,23 @@ impl Backend {
         if submit < m.skip_until {
             return None;
         }
-        m.checked = submit;
         let writes = crate::memory::write_count();
-        m.writes = writes;
         STATS[0].fetch_add(1, Relaxed);
-        g.ask(&mut self.watch, mem, addr, size, submit)?;
+        let watch = &mut self.watch;
+        if !ask(&mut g.blocks, addr, size, submit, &mut |a, n| watch.scan(mem, a, n).is_some()) {
+            // Whether the title wrote it is not known: its copy goes (it was
+            // used for the submission's other draws, however old).
+            let m = g.meshes.get_mut(&(addr, size))?;
+            m.seen = None;
+            m.changes += 1;
+            m.skip_until = submit + (16u64 << m.changes.min(7));
+            let at = m.at.take();
+            g.free(at, size, submit);
+            return None;
+        }
         let m = g.meshes.get_mut(&(addr, size))?;
+        m.checked = submit;
+        m.writes = writes;
         let before = m.seen;
         let (unwritten, now) = self.watch.cpu_unwritten(addr, size, before);
         m.seen = Some(now);
@@ -316,5 +335,92 @@ impl Backend {
         }
         g.free(at, size, submit);
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pool moved into the GPU's memory can't be asked about any more: the
+    /// meshes beside it in its block still must be, or their old copies are
+    /// drawn (animated meshes standing still after a load, on a Steam Deck).
+    #[test]
+    fn a_run_that_cannot_be_asked_about_hides_no_other() {
+        let mut blocks = Default::default();
+        let (moved, a, b) = (0x1000u64, 0x10_000u64, 0x20_000u64);
+        for m in [moved, a, b] {
+            assert!(ask(&mut blocks, m, 0x800, 1, &mut |_, _| true));
+        }
+        let mut asked = Vec::new();
+        let mut scan = |s: u64, n: u64| {
+            asked.push((s, n));
+            s != moved
+        };
+        // The next submission, one mesh after the other.
+        assert!(ask(&mut blocks, a, 0x800, 2, &mut scan));
+        assert!(ask(&mut blocks, b, 0x800, 2, &mut scan));
+        assert!(asked.contains(&(a, 0x1000)) && asked.contains(&(b, 0x1000)), "{asked:x?}");
+        // The moved one is not known, the first time and the next.
+        for _ in 0..2 {
+            assert!(!ask(&mut blocks, moved, 0x800, 2, &mut |s, _| s != moved));
+        }
+        // And is asked about with the others no more.
+        let mut asked = Vec::new();
+        assert!(ask(&mut blocks, a, 0x800, 3, &mut |s, _| {
+            asked.push(s);
+            s != moved
+        }));
+        asked.sort();
+        assert_eq!(asked, [a, b]);
+    }
+
+    /// Meshes that touch are asked about in one run: with a part of it moved,
+    /// each is asked about by itself.
+    #[test]
+    fn a_run_partly_moved_is_split() {
+        let mut blocks = Default::default();
+        for m in [0x1000u64, 0x2000] {
+            assert!(ask(&mut blocks, m, 0x1000, 1, &mut |_, _| true));
+        }
+        let mut works = |s: u64, n: u64| !(s < 0x2000 && s + n > 0x1000);
+        assert!(ask(&mut blocks, 0x2000, 0x1000, 2, &mut works));
+        assert!(!ask(&mut blocks, 0x1000, 0x1000, 2, &mut works));
+        assert!(blocks[&0].holds(0x2000, 0x3000) && !blocks[&0].holds(0x1000, 0x2000));
+    }
+
+    /// The same with real memory and the kernel's answers: a pool's pages
+    /// replaced, then the mesh next to it written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_write_beside_a_moved_pool_is_seen() {
+        use crate::memory::{GuestMemory, moved, perm, state};
+        use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+        let mut mem = GuestMemory::new().unwrap();
+        mem.map(0x20_0000, 0x10_0000, state::HEAP, perm::RW).unwrap();
+        if mem.texture_pages_written(0x20_0000, 0x1000).is_none() {
+            eprintln!("no write watching here: nothing to test");
+            return;
+        }
+        let (moved_mesh, mesh) = (0x20_1000u64, 0x20_8000u64);
+        let mut watch = super::super::backend::TexWatch::new();
+        let mut blocks = Default::default();
+        let mut look = |watch: &mut super::super::backend::TexWatch, a: u64, submit: u64| ask(&mut blocks, a, 0x800, submit, &mut |a, n| watch.scan(&mem, a, n).is_some());
+        assert!(look(&mut watch, moved_mesh, 1));
+        assert!(look(&mut watch, mesh, 1));
+        let (_, seen) = watch.cpu_unwritten(mesh, 0x800, None);
+        let fd = unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"moved".as_ptr(), 0)) };
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 0x2000) }, 0);
+        // (mapped_now looks at the memory made last: other tests make some.)
+        if moved::replace(&mem, 0x20_1000, 0x2000, fd.as_fd()).is_err() {
+            eprintln!("not moved: nothing to test");
+            return;
+        }
+        assert!(mem.texture_pages_written(moved_mesh, 0x800).is_none(), "moved memory is not watched");
+        // The title's own store, then the next submission draws both.
+        unsafe { *mem.host_base().add(mesh as usize + 0x10) = 7 };
+        assert!(!look(&mut watch, moved_mesh, 2));
+        assert!(look(&mut watch, mesh, 2));
+        assert!(!watch.cpu_unwritten(mesh, 0x800, Some(seen)).0, "the old copy would be drawn");
     }
 }

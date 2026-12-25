@@ -65,8 +65,10 @@ again from your console. Big files copied between drives can get
 damaged: if it keeps failing, copy the dump again from where you first
 saved it.
 
-**"Homeport doesn't prepare this game."** It isn't supported yet. Vote for
-it in #vote-next-game on Discord.
+**"Homeport doesn't prepare this game."** It isn't supported yet (or your
+files are another version). Ask for it in #game-requests on Discord, or
+give it a thumbs-up there if someone already has; #supported-games lists
+every game Homeport can prepare and the update each one needs.
 
 **Changed the update or DLC?** That always means preparing the game again.
 
@@ -194,8 +196,9 @@ Read [steam-deck.md](steam-deck.md) first. The common problems:
 
 - **A compiler or `string.h` error while preparing.** Make sure the Deck is
   online and press **Prepare game** again. Homeport sets up its own
-  compiler box the first time (about 5 minutes, a 300 MB download). Or set
-  **Compile on** to **My PC** and let a linked PC compile.
+  compiler box the first time (about 5 minutes, a 300 MB download). It is
+  needed with **Compile on: My PC** too. If the setup keeps failing, the
+  guide says how to make the box by hand.
 - **Preparing stops overnight.** The Deck went to sleep. Keep it plugged in
   and stop it from sleeping (the guide says how), then press **Prepare
   game** again: it carries on where it stopped.
@@ -235,8 +238,15 @@ Read [steam-deck.md](steam-deck.md) first. The common problems:
   or Homeport closed during it. That's on purpose: a half-done Prepare
   could play old code with new files. Press **Prepare game**; it carries
   on.
-- **An update said nothing was changed.** A file was in use (often a game
+- **"Homeport couldn't update … nothing was changed".** A file was in use (often a game
   still running). Close your games and update again.
+- **Homeport won't start after an update.** In Homeport's folder, rename
+  `swrc-gui.old` (Windows: `swrc-gui.exe.old`) back to `swrc-gui`
+  (`swrc-gui.exe`), then start Homeport: it finishes or undoes the update
+  by itself. This only happens if the PC or Steam Deck loses power, or
+  Homeport is killed, in the middle of an update.
+- **Homeport crashed while a game was running.** The game goes on. Close it
+  before you start it again, so two copies don't write the same save.
 - **Opening Homeport again only shows the window that's already open.**
   Only one Homeport runs at a time, so two can't change the same game.
 
@@ -255,6 +265,12 @@ emulators. For a Switch save, export it with JKSV or Checkpoint and
 **Manage saves.** Right-click the game > **Saves…** to rename, copy or
 remove them.
 
+**Get an older save back.** In **Saves…**, press **Restore a backup…**
+(with a controller: More on a save, then **Restore a backup…**).
+Homeport copies a save before each session, before sync or an import
+replaces it, and when you remove it. A backup comes back as a new save
+beside the others, so nothing you have now is replaced.
+
 **Back up a game.** A prepared game's folder is complete. Copy it anywhere,
 and bring it back later with **Add a prepared game…** (under "Where to keep
 your games"), with no preparing again. Tick **Keep Homeport's settings in
@@ -264,8 +280,18 @@ moving games, press **Add to Steam** again.
 
 **Saves on two computers.** Linked computers sync saves by themselves on
 the same Wi-Fi. A save played on both since they last matched is kept as
-two, so nothing is lost. Look for **up to date on both** before you take
-the Deck out. Away from home, see [away-from-home.md](away-from-home.md).
+two, so nothing is lost. The same goes for a game you left open on one
+while you played on the other. Look for **up to date on both** before you
+take the Deck out. Away from home, see
+[away-from-home.md](away-from-home.md).
+
+**Update Homeport on all your computers.** Homeport 0.4.3 and older don't
+note enough about a save for a newer one to be sure. Until all have 0.4.4
+or newer, close a game on one computer before you play it on another: if
+it was open on both, the one closed last can replace the other's progress.
+You may also see a save twice where one would do; remove the one you
+don't need. If progress is missing, look under **Restore a backup…** on
+the computer you played it on.
 
 **A save hasn't come over yet.** With a sync folder (Syncthing, a cloud
 drive), Homeport only takes a save once all its files have arrived. If it

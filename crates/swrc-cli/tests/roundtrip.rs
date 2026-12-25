@@ -175,6 +175,19 @@ fn cli_extracts_synthetic_nsp() {
     let err = String::from_utf8_lossy(&refused.stderr);
     assert!(err.contains("isn't supported by Homeport yet") && err.contains("only prepares the games"), "{err}");
     assert!(!out.join("exefs").exists());
+    // Already by the first step of a Prepare, the space check.
+    let refused = Command::new(bin)
+        .args(["check-space", "--keys"])
+        .arg(&keys_path)
+        .arg("--nsp")
+        .arg(&nsp_path)
+        .arg("--out")
+        .arg(&out)
+        .env_remove("SWRC_ALLOW_UNSUPPORTED")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("only prepares the games"));
     // ...unless the developer override is set.
     let status = Command::new(bin)
         .args(["extract", "--keys"])

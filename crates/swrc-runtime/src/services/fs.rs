@@ -136,6 +136,22 @@ impl FspSrv {
     /// The program's own RomFS: the image, or with mods the layered image
     /// (the plain image if laying them over fails: said in the log).
     fn own_storage(&self, ctx: &mut Ctx, path: &Path) -> std::io::Result<Storage> {
+        let mut s = self.laid_over(ctx, path)?;
+        let edits = EDITS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if !edits.is_empty() {
+            static FOUND: std::sync::OnceLock<Edits> = std::sync::OnceLock::new();
+            s.edits = FOUND
+                .get_or_init(|| {
+                    let (bytes, log) = find_edits(&s, &edits);
+                    ctx.log.extend(log);
+                    std::sync::Arc::new(bytes)
+                })
+                .clone();
+        }
+        Ok(s)
+    }
+
+    fn laid_over(&self, ctx: &mut Ctx, path: &Path) -> std::io::Result<Storage> {
         if !self.mods.folders.is_empty() {
             let image = self.mods.image.get_or_init(|| {
                 let t = std::time::Instant::now();
@@ -166,7 +182,7 @@ impl FspSrv {
                 }
             });
             if let Some(l) = image {
-                return Ok(Storage { size: l.size(), src: Src::Layered(l.clone()) });
+                return Ok(Storage { size: l.size(), src: Src::Layered(l.clone()), edits: Default::default() });
             }
         }
         Storage::open(path)
@@ -221,6 +237,84 @@ impl FspSrv {
 struct Storage {
     src: Src,
     size: u64,
+    /// Bytes read as another value (`edit_file`).
+    edits: Edits,
+}
+
+/// (offset in the image, the byte the game reads there), in order.
+type Edits = std::sync::Arc<Vec<(u64, u8)>>;
+
+/// What to change in a file, from its contents: (offset, byte), or why not.
+pub type Edit = fn(&[u8]) -> Result<Vec<(usize, u8)>, String>;
+
+static EDITS: std::sync::Mutex<Vec<(&'static str, Edit)>> = std::sync::Mutex::new(Vec::new());
+
+/// The game reads the RomFS file `path` with a few bytes changed (a per-game
+/// setting, quirks.rs). Nothing on disk changes, and a mod's copy of the
+/// file is changed the same way.
+pub fn edit_file(path: &'static str, edit: Edit) {
+    EDITS.lock().unwrap_or_else(|e| e.into_inner()).push((path, edit));
+}
+
+/// `Read` + `Seek` over a storage, for the RomFS tables.
+struct Reader<'a>(&'a Storage, u64);
+
+impl Read for Reader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = (buf.len() as u64).min(self.0.size.saturating_sub(self.1)) as usize;
+        self.0.src.read_at(self.1, &mut buf[..n], &mut Vec::new())?;
+        self.1 += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Reader<'_> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.1 = match to {
+            SeekFrom::Start(n) => n,
+            SeekFrom::End(n) => self.0.size.saturating_add_signed(n),
+            SeekFrom::Current(n) => self.1.saturating_add_signed(n),
+        };
+        Ok(self.1)
+    }
+}
+
+/// The bytes `edits` change, as offsets in the image, and what to log. A
+/// file that isn't there or isn't as expected stays as it is.
+fn find_edits(s: &Storage, edits: &[(&'static str, Edit)]) -> (Vec<(u64, u8)>, Vec<String>) {
+    let (mut out, mut log) = (Vec::new(), Vec::new());
+    for (path, edit) in edits {
+        let found = || -> Result<Vec<(u64, u8)>, String> {
+            let mut r = Reader(s, 0);
+            let (off, size) = swrc_formats::romfs_layer::lookup(&mut r, path).map_err(|e| e.to_string())?.ok_or("not in the game's files")?;
+            let mut base = [0u8; 8];
+            s.src.read_at(0x48, &mut base, &mut Vec::new()).map_err(|e| e.to_string())?;
+            let at = u64::from_le_bytes(base) + off;
+            if size > 256 << 20 {
+                return Err("too big".into());
+            }
+            let mut data = vec![0u8; size as usize];
+            s.src.read_at(at, &mut data, &mut Vec::new()).map_err(|e| e.to_string())?;
+            Ok(edit(&data)?.into_iter().map(|(i, b)| (at + i as u64, b)).collect())
+        };
+        match found() {
+            Ok(b) => {
+                log.push(format!("[fs] {path}: {} byte(s) read as another value (a setting)", b.len()));
+                out.extend(b);
+            }
+            Err(why) => log.push(format!("[fs] {path}: left as it is ({why})")),
+        }
+    }
+    out.sort_unstable();
+    (out, log)
+}
+
+fn apply_edits(edits: &[(u64, u8)], offset: u64, data: &mut [u8]) {
+    let from = edits.partition_point(|(at, _)| *at < offset);
+    let end = offset + data.len() as u64;
+    for (at, b) in edits[from..].iter().take_while(|(at, _)| *at < end) {
+        data[(at - offset) as usize] = *b;
+    }
 }
 
 #[derive(Clone)]
@@ -255,7 +349,7 @@ fn read_log(offset: u64, len: usize) {
 impl Storage {
     fn open(path: &Path) -> std::io::Result<Storage> {
         let file = File::open(path)?;
-        Ok(Storage { size: file.metadata()?.len(), src: Src::File(std::sync::Arc::new(file)) })
+        Ok(Storage { size: file.metadata()?.len(), src: Src::File(std::sync::Arc::new(file)), edits: Default::default() })
     }
 }
 
@@ -316,6 +410,7 @@ impl Service for Storage {
                 let n = size.min(b.size).min(self.size.saturating_sub(offset)) as usize;
                 let addr = b.addr;
                 let asked = std::time::Instant::now();
+                let edits = self.edits.clone();
                 let read = move |file: &Src| {
                     let mut data = vec![0u8; n];
                     let t = std::time::Instant::now();
@@ -323,7 +418,10 @@ impl Service for Storage {
                         delay_read(n);
                     }
                     let mut first = Vec::new();
-                    file.read_at(offset, &mut data, &mut first).map(|()| (data, t.elapsed(), first))
+                    file.read_at(offset, &mut data, &mut first).map(|()| {
+                        apply_edits(&edits, offset, &mut data);
+                        (data, t.elapsed(), first)
+                    })
                 };
                 let done = move |ctx: &mut Ctx, r: std::io::Result<(Vec<u8>, std::time::Duration, Vec<PathBuf>)>| match r {
                     Ok((data, took, first)) => {
@@ -484,7 +582,8 @@ impl Service for FspSrv {
 }
 
 /// IMultiCommitManager. Writes go straight to the host files, so a commit
-/// has nothing left to do except count the save.
+/// has nothing left to do except count the save and have it put on the drive
+/// (saveinfo.rs).
 struct MultiCommitManager {
     added: u32,
 }
@@ -554,6 +653,12 @@ impl Service for FileSystem {
 }
 
 impl FileSystem {
+    /// Does `change` (a removal, a rename); on save data, again once the last
+    /// commit is on the drive if Windows refused it (`saveinfo::settled`).
+    fn settled(&self, mut change: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+        if self.save { crate::saveinfo::settled(change) } else { change() }
+    }
+
     fn run(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
         let p = self.path(ctx, req, 0);
         match req.cmd {
@@ -562,15 +667,25 @@ impl FileSystem {
                 if p.exists() {
                     return Reply::err(PATH_ALREADY_EXISTS);
                 }
-                match File::create(&p).and_then(|f| f.set_len(req.arg_u64(8))) {
-                    Ok(()) => Reply::ok(),
-                    Err(e) => Reply::err(io_err(&e)),
+                let r = File::create(&p).and_then(|f| f.set_len(req.arg_u64(8)));
+                if self.save {
+                    crate::saveinfo::changed_file(&p);
+                    crate::saveinfo::changed_entry(&p);
                 }
+                unit(r)
             }),
-            1 => reply(p, |p| unit(fs::remove_file(p))),
-            2 => reply(p, |p| unit(fs::create_dir(p))),
-            3 => reply(p, |p| unit(fs::remove_dir(p))),
-            4 => reply(p, |p| unit(fs::remove_dir_all(p))),
+            1..=4 => reply(p, |p| {
+                let r = self.settled(|| match req.cmd {
+                    1 => fs::remove_file(&p),
+                    2 => fs::create_dir(&p),
+                    3 => fs::remove_dir(&p),
+                    _ => fs::remove_dir_all(&p),
+                });
+                if self.save {
+                    crate::saveinfo::changed_entry(&p);
+                }
+                unit(r)
+            }),
             // RenameFile / RenameDirectory(old, new)
             5 | 6 => {
                 let to = self.path(ctx, req, 1);
@@ -578,7 +693,11 @@ impl FileSystem {
                     if b.exists() {
                         Reply::err(PATH_ALREADY_EXISTS)
                     } else {
-                        unit(fs::rename(a, b))
+                        let r = self.settled(|| fs::rename(&a, &b));
+                        if self.save && r.is_ok() {
+                            crate::saveinfo::renamed(&a, &b);
+                        }
+                        unit(r)
                     }
                 })
             }
@@ -594,7 +713,7 @@ impl FileSystem {
                 match f {
                     Ok(f) if f.metadata().map(|m| m.is_file()).unwrap_or(false) => Reply::ok().move_service(Box::new(OpenFile {
                         file: f,
-                        save: self.save.then(|| self.root.clone()),
+                        save: self.save.then(|| (self.root.clone(), p.clone())),
                     })),
                     Ok(_) => Reply::err(PATH_NOT_FOUND),
                     Err(e) => Reply::err(io_err(&e)),
@@ -621,7 +740,10 @@ impl FileSystem {
                 Ok(rd) => {
                     for e in rd.flatten() {
                         let path = e.path();
-                        let r = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+                        if self.save {
+                            crate::saveinfo::changed_entry(&path);
+                        }
+                        let r = self.settled(|| if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) });
                         if let Err(e) = r {
                             return Reply::err(io_err(&e));
                         }
@@ -666,15 +788,19 @@ fn unit(r: std::io::Result<()>) -> Reply {
 
 struct OpenFile {
     file: File,
-    /// The save data it belongs to.
-    save: Option<PathBuf>,
+    /// The save data it belongs to, and its path.
+    save: Option<(PathBuf, PathBuf)>,
 }
 
 impl OpenFile {
     fn change(&mut self, f: impl FnOnce(&mut File) -> std::io::Result<()>) -> Reply {
         let file = &mut self.file;
         match &self.save {
-            Some(root) => crate::saveinfo::write(root, || unit(f(file))).unwrap_or_else(Reply::ok),
+            Some((root, path)) => crate::saveinfo::write(root, || {
+                crate::saveinfo::changed_file(path);
+                unit(f(file))
+            })
+            .unwrap_or_else(Reply::ok),
             None => unit(f(file)),
         }
     }

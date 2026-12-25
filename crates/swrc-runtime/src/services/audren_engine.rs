@@ -226,8 +226,7 @@ impl Voice {
                     }
                 }
             }
-            self.offset += step;
-            self.played_samples += 1;
+            self.play_on(step);
         }
     }
 }
@@ -243,6 +242,17 @@ impl Voice {
             return 1.0;
         }
         self.sample_rate as f64 * self.pitch.max(0.0) as f64 / out_rate as f64
+    }
+
+    /// Moves on by `by` source samples in the current buffer, at most to its
+    /// end. What the title reads as played counts source samples: at 48 kHz
+    /// out, a 32 kHz voice's second is 32000 (counting the output's samples
+    /// told a title reading its position from it one and a half times that).
+    fn play_on(&mut self, by: f64) {
+        let len = self.length(self.current) as f64;
+        let to = self.offset + by;
+        self.played_samples += (to.min(len) as u64).saturating_sub(self.offset as u64);
+        self.offset = to;
     }
 
     /// The sample count of buffer `i` (end - start).
@@ -292,11 +302,10 @@ impl Voice {
             let len = self.length(self.current) as f64;
             let room = (len - self.offset).max(0.0);
             if left < room {
-                self.offset += left;
-                self.played_samples += left as u64;
+                self.play_on(left);
                 left = 0.0;
             } else {
-                self.played_samples += room as u64;
+                self.play_on(room);
                 left -= room;
                 let b = self.buffers[self.current];
                 if b.looping && (b.loop_count < 0 || self.loops_done < b.loop_count) {
@@ -313,14 +322,20 @@ impl Voice {
     }
 
     /// Stop: every queued buffer counts as consumed and playback restarts
-    /// from the first sample.
+    /// from the first sample of the next one queued. The title goes on
+    /// filling the slots in turn, so the current one moves past those dropped
+    /// (as the console's renderer): staying, a voice stopped with buffers
+    /// queued and started again waited at a slot already dropped, silent
+    /// until the title came round to it.
     fn flush_all(&mut self) {
         for i in 0..4 {
             if self.valid[i] {
                 self.valid[i] = false;
                 self.consumed = self.consumed.wrapping_add(1);
+                self.current = (self.current + 1) % 4;
             }
         }
+        self.dec = None;
         self.offset = 0.0;
         self.loops_done = 0;
         self.played_samples = 0;
@@ -1595,5 +1610,64 @@ mod tests {
         e.voice_status(&mut out);
         assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 2);
         assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 0);
+    }
+
+    /// Mapped memory with `n` stereo PCM16 frames of `v` at 0x1000 (where
+    /// `voice_in`'s buffers point).
+    fn sound(n: usize, v: i16) -> GuestMemory {
+        use crate::memory::{perm, state};
+        let mut m = GuestMemory::new().unwrap();
+        m.map(0x1000, 0x4000, state::HEAP, perm::RW).unwrap();
+        let bytes: Vec<u8> = std::iter::repeat_n(v.to_le_bytes(), n * 2).flatten().collect();
+        m.write(0x1000, &bytes).unwrap();
+        m
+    }
+
+    /// Stopped with two buffers queued and started again, its next buffer in
+    /// the next slot: it plays (it waited at slot 0, silent).
+    #[test]
+    fn a_stopped_voice_plays_its_next_buffer() {
+        let m = sound(480, 8192);
+        let taps = vec![vec![(0usize, 1.0f32)], vec![]];
+        let play = |e: &mut Engine| {
+            let mut out = vec![0.0f32; 240];
+            e.voices[0].render(&m, &mut out, 240, 48000, &taps);
+            out
+        };
+        let mut e = Engine::new(1);
+        e.update_voices(&voice_in(true, STARTED, 48000, &[(480, false), (480, false)]));
+        assert!(play(&mut e).iter().all(|s| *s == 0.25));
+        e.update_voices(&voice_in(false, STOPPED, 48000, &[(480, true), (480, true)]));
+        assert_eq!((e.voices[0].consumed, e.voices[0].current), (2, 2));
+        e.update_voices(&voice_in(false, STARTED, 48000, &[(480, true), (480, true), (480, false)]));
+        assert!(play(&mut e).iter().all(|s| *s == 0.25));
+        // Stopped while its second-last buffer plays: past the ones left only.
+        play(&mut e);
+        play(&mut e);
+        assert_eq!((e.voices[0].consumed, e.voices[0].current), (3, 3));
+        e.update_voices(&voice_in(false, STOPPED, 48000, &[(480, true), (480, true), (480, true), (480, true)]));
+        assert_eq!((e.voices[0].consumed, e.voices[0].current), (3, 3));
+    }
+
+    /// The played count is in the voice's own samples, mixed or not.
+    #[test]
+    fn played_samples_are_the_voices_own() {
+        let m = sound(4000, 1);
+        let taps = vec![vec![(0usize, 1.0f32)], vec![]];
+        for (rate, want) in [(32000, 3200u64), (44100, 4410), (48000, 4800), (96000, 9600)] {
+            // 100 ms in 5 ms frames, over buffers of 2000 samples.
+            let mut mixed = Engine::new(1);
+            let mut silent = Engine::new(1);
+            let long: &[(u32, bool)] = &[(2000, false), (2000, false), (2000, false), (4000, false)];
+            mixed.update_voices(&voice_in(true, STARTED, rate, long));
+            silent.update_voices(&voice_in(true, STARTED, rate, long));
+            for _ in 0..20 {
+                mixed.voices[0].render(&m, &mut vec![0.0f32; 240], 240, 48000, &taps);
+                silent.voices[0].advance(240, 48000, |_| {});
+            }
+            for (how, v) in [("mixed", &mixed.voices[0]), ("silent", &silent.voices[0])] {
+                assert!(v.played_samples.abs_diff(want) <= 3, "{how} at {rate} Hz: {} samples", v.played_samples);
+            }
+        }
     }
 }

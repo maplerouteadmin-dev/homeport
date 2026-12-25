@@ -191,6 +191,19 @@ pub fn keep(install: &Path, file: &Path) -> std::io::Result<()> {
     }
 }
 
+/// `keep` for one that isn't needed where it is: moved, so that it takes no
+/// more room (with a full drive the copy failed, and everything the update
+/// had set aside stayed there too).
+pub fn keep_moved(install: &Path, file: &Path) -> std::io::Result<()> {
+    let Some(v) = version_of(file) else { return Ok(()) };
+    let dir = install.join("runtimes");
+    let to = file_in(&dir, &v);
+    if !to.exists() && std::fs::create_dir_all(&dir).and_then(|_| std::fs::rename(file, &to)).is_ok() {
+        return Ok(());
+    }
+    keep_as(&dir, file, &v)
+}
+
 /// Removes old kept versions: all but the newest few, and never one a game
 /// in `games` uses or last worked with. A game that can't be asked (its
 /// drive isn't plugged in) may need any of them, so then all stay.
@@ -349,6 +362,8 @@ pub fn pick(folder: &Path, args: &[OsString]) -> Result<Picked, String> {
         Some(Some(v)) => Some(format!("This game last worked with {v}. Open Homeport to use that version for it.")),
         _ => None,
     });
+    // Also the offer of 60 fps (sixty.rs), as a note when the game starts.
+    let hint = hint.or_else(|| crate::sixty::asks(folder).then(crate::sixty::notice));
     let env = hint.map(|h| ("SWRC_NOTICE".to_owned(), h)).into_iter().collect();
     Ok(Picked { exe: cli, version: now, args: args.to_vec(), env, note, older: false })
 }
@@ -438,7 +453,12 @@ fn copy_saves(folder: &Path, version: &str) {
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
-                let (_, time) = name.strip_prefix("before_")?.split_once(&format!("_{save}_"))?;
+                let (version, time) = name.strip_prefix("before_")?.split_once(&format!("_{save}_"))?;
+                // Not a copy sync made ("before_sync_Main_save_..."): those
+                // aren't of an older version, and stay.
+                if version.contains('_') || !version.starts_with(|c: char| c.is_ascii_digit()) {
+                    return None;
+                }
                 Some((time.parse().ok()?, e.path()))
             })
             .collect();

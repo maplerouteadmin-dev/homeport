@@ -80,7 +80,7 @@ pub struct RecDraw {
     pub first: u32,
     pub base_vertex: i32,
     pub base_instance: u32,
-    pub indirect: Option<(vk::Buffer, u64)>,
+    pub indirect: Option<super::draw::Indirect>,
     pub dynamic: Dynamic,
     /// The scissor, already clamped to the targets.
     pub scissor: vk::Rect2D,
@@ -296,6 +296,7 @@ impl Recorder {
         let thread = std::thread::Builder::new()
             .name("gpu record".into())
             .spawn(move || {
+                let _stop = super::fault::StopOnPanic("GPU recording");
                 crate::crash::profile_this_thread();
                 w.run(rx, back_tx);
             })

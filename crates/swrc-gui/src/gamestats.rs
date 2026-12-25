@@ -15,6 +15,13 @@
 //! is done after the game, on a thread of its own; an error is one line in
 //! Homeport's own output and nothing else.
 //!
+//! A session whose end Homeport didn't see (Homeport itself was stopped:
+//! Steam's Exit game ending everything, the power going, Task Manager)
+//! isn't lost: what it was is written when the game starts
+//! (`playing-<pid>.start`, beside the figures the game keeps writing), and
+//! the next Homeport makes its report from the two (`recover`), as stopped
+//! from outside.
+//!
 //! Not sent: sessions under two minutes that didn't crash, and anything
 //! while a test switch (`SWRC_...` in the environment) is set.
 
@@ -28,7 +35,7 @@ use swrc_profiles::gamestats::{self as fmt, Cpu, Crash, CrashKind, Failure, Game
 
 /// The question, as players see it.
 pub const TITLE: &str = "Help make Homeport better?";
-pub const QUESTION: &str = "If you say yes, Homeport sends us a short report after you play or prepare a game: which game, how smoothly it ran, whether it crashed, and what kind of computer you have. We only use it to improve performance and fix crashes, and it really helps us, since we can't test every computer ourselves.";
+pub const QUESTION: &str = "If you say yes, Homeport sends us a short report after you play or prepare a game: which game (for one Homeport doesn't support yet, its title ID and version number), how smoothly it ran, whether it crashed, how much space it needed if your drive was too small, and what kind of computer you have. We only use it to improve performance and fix crashes, and it really helps us, since we can't test every computer ourselves.";
 pub const NEVER: &str = "No names, no files, no saves, nothing you type.";
 pub const LATER: &str = "You can change this at any time: Set up a game, or Menu > Game stats in full screen.";
 pub const SEE: &str = "See exactly what is sent";
@@ -36,7 +43,7 @@ pub const YES: &str = "Yes, send stats";
 pub const NO: &str = "No, don't send";
 /// Over and under the example.
 pub const EXAMPLE: &str = "An example with a made-up session and graphics card. After you play, this and nothing else is sent:";
-pub const EXAMPLE_MORE: &str = "After preparing a game: the part above \"session\", how long it took, and if it failed, at which step and why. Numbers are rounded, and an unusual graphics card or game is only \"other\". Our server sees your internet address while it answers, as any website does, and doesn't store it.";
+pub const EXAMPLE_MORE: &str = "After preparing a game: the part above \"session\", how long it took, and if it failed, at which step and why (for a drive too small, the GB needed and free). Numbers are rounded, and an unusual graphics card is only \"other\". A game Homeport doesn't support yet is only its title ID and version number, never its name or file. Our server sees your internet address while it answers, as any website does, and doesn't store it.";
 /// Beside the switch.
 pub const SWITCH: &str = "Send game stats";
 pub const SWITCH_MORE: &str = "Off unless you tick it. Sends how smoothly your games run and whether they crash, with the kind of computer you have. No names, no files, no saves, nothing you type. Unticking it deletes what wasn't sent yet.";
@@ -212,16 +219,131 @@ fn figures() -> Option<PathBuf> {
 }
 
 /// What a game starts with when the player said yes (else nothing).
-pub fn game_env() -> Vec<(String, String)> {
+/// `folder`: the game's; `version`: the Homeport version that plays it.
+pub fn game_env(folder: &Path, version: &str) -> Vec<(String, String)> {
     if !sending() {
         return Vec::new();
     }
     let Some(file) = figures() else { return Vec::new() };
     let _ = file.parent().map(std::fs::create_dir_all);
-    for old in [file.clone(), file.with_extension("crash")] {
+    for old in [file.clone(), file.with_extension("crash"), file.with_extension("start")] {
         let _ = std::fs::remove_file(old);
     }
+    // The report as far as it is known now, should this Homeport not see
+    // the game end.
+    let mut r = report(Version::of(version), game_of(folder));
+    r.session = Some(Session { minutes: 0, mods: crate::mods::list(folder).iter().any(|m| m.on), run: Run::default(), end: fmt::End::Killed, crash: None });
+    let _ = swrc_profiles::write_atomic(&file.with_extension("start"), begun(&r, unix_now()).as_bytes());
     vec![("SWRC_SESSION_STATS".to_owned(), file.display().to_string())]
+}
+
+/// A `.start` file: the report so far, and when the game started (on
+/// this computer only; never sent).
+fn begun(r: &Report, started: u64) -> String {
+    serde_json::json!({ "started": started, "report": serde_json::from_str::<serde_json::Value>(&r.to_json()).unwrap_or_default() }).to_string()
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn unix_of(t: std::io::Result<std::time::SystemTime>) -> Option<u64> {
+    t.ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
+}
+
+/// The game hasn't written its figures for this long: it has ended.
+const STILL_WRITING: u64 = 60;
+
+/// Reports of sessions whose Homeport ended before its game did, or with
+/// it (`alive`: whether a process still runs), from what they left in
+/// `dir`. One whose Homeport still runs, or whose game still writes, is
+/// left for later.
+fn recover(dir: &Path, now: u64, alive: &dyn Fn(u32) -> bool) -> Vec<Report> {
+    let mut found = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let start = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        let written = |p: &Path| unix_of(std::fs::metadata(p).and_then(|m| m.modified()));
+        let Some(pid) = name.strip_prefix("playing-").and_then(|n| n.strip_suffix(".start")).and_then(|n| n.parse::<u32>().ok()) else {
+            // Figures without a start (left by Homeport 0.4.3): a day on, gone.
+            let alone = name.starts_with("playing-") && !start.with_extension("start").exists() && !start.with_extension("recovering").exists();
+            if alone && written(&start).is_some_and(|t| now.saturating_sub(t) > 86400) {
+                let _ = std::fs::remove_file(&start);
+            }
+            continue;
+        };
+        let figures = start.with_extension("json");
+        let crash_file = start.with_extension("crash");
+        let last = [&start, &figures, &crash_file].into_iter().filter_map(|p| written(p)).max().unwrap_or(0);
+        let forget = || {
+            for p in [&start, &figures, &crash_file, &start.with_extension("new")] {
+                let _ = std::fs::remove_file(p);
+            }
+        };
+        if now.saturating_sub(last) > KEEP_DAYS * 86400 {
+            forget();
+            continue;
+        }
+        if pid == std::process::id() || alive(pid) || now.saturating_sub(last) < STILL_WRITING {
+            continue;
+        }
+        // Claimed by its new name: another Homeport can't report it too.
+        let claimed = start.with_extension("recovering");
+        if std::fs::rename(&start, &claimed).is_err() {
+            continue;
+        }
+        let begun_as: Option<(u64, Report)> = std::fs::read(&claimed).ok().and_then(|b| {
+            let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
+            Some((v.get("started")?.as_u64()?, Report::parse(v.get("report")?.to_string().as_bytes()).ok()?))
+        });
+        let run: Run = std::fs::read(&figures).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let crash: Option<Crash> = std::fs::read(&crash_file).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        // Until the game last wrote: its figures every ten seconds.
+        let ended = written(&figures).max(crash.and(written(&crash_file)));
+        forget();
+        let _ = std::fs::remove_file(&claimed);
+        let Some((started, mut r)) = begun_as else { continue };
+        let Some(s) = r.session.as_mut() else { continue };
+        let secs = ended.unwrap_or(started).saturating_sub(started);
+        (s.minutes, s.run) = ((secs / 60) as u32, run);
+        (s.end, s.crash) = match crash {
+            Some(c) => (fmt::End::Crashed, Some(c)),
+            None => (fmt::End::Killed, None),
+        };
+        if secs >= SHORTEST || s.end == fmt::End::Crashed {
+            found.push(r);
+        }
+    }
+    found
+}
+
+/// Whether the process `pid` still runs.
+fn process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            // Gone, or not ours to look at (then it isn't Homeport's).
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        // 259: STILL_ACTIVE.
+        ok && code == 259
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 /// How a session ended, from how its program did and what it noted itself.
@@ -249,6 +371,8 @@ pub fn after_play(folder: &Path, end: End, code: Option<i32>, version: &str, sec
         let _ = std::fs::remove_file(p);
         t
     };
+    // Seen to the end here: nothing to recover.
+    let _ = std::fs::remove_file(file.with_extension("start"));
     // Absent when an older version (kept for this game) played it.
     let run: Run = serde_json::from_slice(&read(&file)).unwrap_or_default();
     let (end, crash) = ending(end, code, serde_json::from_slice(&read(&file.with_extension("crash"))).ok());
@@ -260,17 +384,66 @@ pub fn after_play(folder: &Path, end: End, code: Option<i32>, version: &str, sec
 }
 
 /// After a Prepare that ended by itself (not one the player stopped).
-pub fn after_prepare(folder: &Path, secs: u64, failed: Option<(&str, crate::errors::Explanation)>) {
+/// `log`: what the steps said (only the disk space check's two sizes are
+/// read from it).
+pub fn after_prepare(folder: &Path, secs: u64, failed: Option<(&str, crate::errors::Explanation)>, log: &str) {
     if !sending() {
         return;
     }
     let mut r = report(None, game_of(folder));
-    let failed = failed.map(|(step, why)| Failure { step: step_of(step), error: error_of(&why) });
+    let failed = failed.map(|(step, why)| {
+        let mut f = Failure::new(step_of(step), error_of(&why));
+        if f.error == PrepareError::NotEnoughSpace {
+            (f.need_gb, f.free_gb) = space_sizes(log).unzip();
+        }
+        f
+    });
     r.prepare = Some(Prepare { minutes: (secs / 60) as u32, ok: failed.is_none(), failed });
     std::thread::spawn(move || {
         wait(&r);
         send_waiting();
     });
+}
+
+/// Prepare refused before it started: a game, or a version of it, that
+/// Homeport doesn't prepare. Sent: the game's title ID and `version` (the
+/// dump's, None when it couldn't be read), once per game and version while
+/// Homeport runs (pressing Prepare again isn't news).
+pub fn after_refusal(title: Option<u64>, version: Option<u32>) {
+    static SENT: Mutex<Vec<Game>> = Mutex::new(Vec::new());
+    if !sending() {
+        return;
+    }
+    let Some(r) = refusal(title, version, &mut SENT.lock().unwrap_or_else(|e| e.into_inner())) else { return };
+    std::thread::spawn(move || {
+        wait(&r);
+        send_waiting();
+    });
+}
+
+fn refusal(title: Option<u64>, version: Option<u32>, sent: &mut Vec<Game>) -> Option<Report> {
+    let game = title.map_or(Game::OTHER, |t| Game::of(t, version.unwrap_or(u32::MAX)));
+    if sent.contains(&game) {
+        return None;
+    }
+    sent.push(game);
+    let mut r = report(None, game);
+    r.prepare = Some(Prepare { minutes: 0, ok: false, failed: Some(Failure::new(Step::Other, PrepareError::NotSupported)) });
+    Some(r)
+}
+
+/// The disk space check's "it needs about 40.2 GB (...), and <drive> has
+/// 12.1 GB free": the two numbers, whole GB up (needed) and down (free).
+fn space_sizes(log: &str) -> Option<(u32, u32)> {
+    let line = log.lines().rev().find(|l| l.contains("to prepare this game: it needs about "))?;
+    let number = |after: &str, before: &str| -> Option<f64> {
+        let rest = &line[line.find(after)? + after.len()..];
+        rest[..rest.find(before)?].trim().parse().ok()
+    };
+    let need = number("it needs about ", " GB")?;
+    // (A drive's name may say "has" too: the last one.)
+    let free = line.rsplit_once(" GB free")?.0.rsplit_once(" has ")?.1.trim().parse::<f64>().ok()?;
+    Some((need.ceil() as u32, free.floor() as u32))
 }
 
 fn step_of(title: &str) -> Step {
@@ -343,6 +516,9 @@ pub fn send_waiting() {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(d) = folder().filter(|_| sending()) {
+        for r in recover(&d, unix_now(), &process_alive) {
+            wait_in(&d, &r.to_json(), day());
+        }
         send_from(&d, day(), &mut |json| on().then(|| post(&address(), json)));
     }
 }
@@ -359,7 +535,9 @@ fn send_from(dir: &Path, today: u64, post: &mut dyn FnMut(&str) -> Option<Sent>)
     // One a process that ended was sending: perhaps it arrived. Not twice.
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|t| t.as_secs() > 3600));
-        if old && e.path().extension().is_some_and(|x| x == "sending" || x == "crash" || x == "new" || x == "tmp") {
+        // (A session's files are `recover`'s.)
+        let session = e.file_name().to_string_lossy().starts_with("playing-") && e.path().extension().is_none_or(|x| x != "recovering");
+        if old && !session && e.path().extension().is_some_and(|x| x == "sending" || x == "crash" || x == "new" || x == "tmp" || x == "recovering") {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -545,6 +723,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// Prepare refused a game: one report of its title ID and version,
+    /// once; the server reads it back.
+    #[test]
+    fn a_refused_game_is_counted_once_with_its_title_id_and_version() {
+        let mut sent = Vec::new();
+        let r = refusal(Some(0x0100_dead_beef_0000), Some(65536), &mut sent).unwrap();
+        let json = r.to_json();
+        assert!(json.contains(r#""game":{"id":"0100deadbeef0000","update":"other","version":65536}"#), "{json}");
+        assert!(json.contains(r#""failed":{"step":"other","error":"not supported"}"#), "{json}");
+        assert_eq!(Report::parse(json.as_bytes()).map(|r| r.game), Ok(Game::of(0x0100_dead_beef_0000, 65536)));
+        assert!(refusal(Some(0x0100_dead_beef_0000), Some(65536), &mut sent).is_none());
+        // Another version of it, a supported game's unsupported update, and
+        // a dump whose version couldn't be read.
+        assert!(refusal(Some(0x0100_dead_beef_0000), Some(131072), &mut sent).is_some());
+        let r = refusal(Some(0x01008db008c2c000), Some(77), &mut sent).unwrap();
+        assert!(r.to_json().contains(r#""game":{"id":"01008db008c2c000","update":"other","version":77}"#));
+        let r = refusal(Some(0x0100_dead_beef_0000), None, &mut sent).unwrap();
+        assert!(r.to_json().contains(r#""game":{"id":"0100deadbeef0000","update":"other"}"#));
+    }
+
     /// A folder, a mod and a dump named after someone: nothing of it is in
     /// the report.
     #[test]
@@ -556,7 +754,7 @@ mod tests {
         std::fs::write(g.join("meta.json"), r#"{"title_id":"01008db008c2c000","version":458752,"name":"zebedee"}"#).unwrap();
         std::fs::write(g.join("last_run.log"), "zebedee: host crash").unwrap();
         let game = game_of(&g);
-        assert_eq!((game.name(), game.update()), ("Pokémon Shield", "1.3.2"));
+        assert_eq!((game.name().as_str(), game.update().as_str()), ("Pokémon Shield", "1.3.2"));
         let mut r = report(Version::of("0.4.3 zebedee"), game);
         let (end, crash) = ending(End::Crashed, Some(101), None);
         r.session = Some(Session { minutes: 3, mods: crate::mods::list(&g).iter().any(|m| m.on), run: Run::default(), end, crash });
@@ -566,9 +764,64 @@ mod tests {
         let low = json.to_lowercase();
         assert!(!low.contains("zebedee") && !low.contains('\\') && !low.contains('/') && !low.contains('@'), "{json}");
         assert!(user.len() < 3 || user == "root" || !low.contains(&user), "{json}");
-        // A game that isn't in the table: only that.
-        std::fs::write(g.join("meta.json"), r#"{"title_id":"0100deadbeef0000","version":1}"#).unwrap();
-        assert_eq!(game_of(&g), Game::OTHER);
+        // A game that isn't in the table: its title ID and version only.
+        std::fs::write(g.join("meta.json"), r#"{"title_id":"0100deadbeef0000","version":1,"name":"zebedee"}"#).unwrap();
+        assert_eq!(game_of(&g), Game::of(0x0100_dead_beef_0000, 1));
+        let mut r = report(Version::of("0.4.4"), game_of(&g));
+        r.session = Some(Session { minutes: 3, mods: false, run: Run::default(), end: fmt::End::Closed, crash: None });
+        let json = r.to_json();
+        assert!(json.contains(r#""game":{"id":"0100deadbeef0000","update":"other","version":1}"#) && !json.to_lowercase().contains("zebedee"), "{json}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Homeport stopped with its game (Steam's Exit game ending both, the
+    /// power gone): the next one reports the session from its files.
+    #[test]
+    fn a_session_whose_end_homeport_missed_is_still_reported() {
+        let d = dir("recover");
+        std::fs::create_dir_all(&d).unwrap();
+        let now = unix_now();
+        let ago = |s: u64| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(now - s);
+        let touch = |p: &Path, s: u64| std::fs::File::options().write(true).open(p).unwrap().set_modified(ago(s)).unwrap();
+        let mut r = Report::example(Version(0, 4, 4), System::Linux, Cpu::Other, 16);
+        r.session = Some(Session { minutes: 0, mods: false, run: Run::default(), end: fmt::End::Killed, crash: None });
+        let figures = Run { fps_median: Some(60), normal_fps: Some(60), freezes: 3, shaders_made: 12, ..Run::default() };
+        let session = |pid: u32, played: u64, last: u64| {
+            let start = d.join(format!("playing-{pid}.start"));
+            std::fs::write(&start, begun(&r, now - played)).unwrap();
+            touch(&start, played);
+            let f = start.with_extension("json");
+            std::fs::write(&f, serde_json::to_vec(&figures).unwrap()).unwrap();
+            touch(&f, last);
+        };
+        // Played 25 minutes, the figures last written 5 minutes ago.
+        session(4001, 30 * 60, 5 * 60);
+        // Its Homeport still runs; and one whose game still writes.
+        session(4002, 30 * 60, 5 * 60);
+        session(4003, 30 * 60, 10);
+        // A minute only: not sent, and forgotten.
+        session(4004, 3 * 60, 2 * 60);
+        // One that crashed.
+        session(4005, 10 * 60, 9 * 60);
+        let crash = Crash::new(CrashKind::BadMemory, Place::Game, Some(0x8000000));
+        std::fs::write(d.join("playing-4005.crash"), serde_json::to_vec(&crash).unwrap()).unwrap();
+        touch(&d.join("playing-4005.crash"), 9 * 60);
+        let got = recover(&d, now, &|pid| pid == 4002);
+        assert_eq!(got.len(), 2, "{got:?}");
+        let killed = got.iter().find_map(|r| r.session.filter(|s| s.end == fmt::End::Killed)).unwrap();
+        assert_eq!((killed.minutes, killed.run, killed.crash), (25, figures, None));
+        let crashed = got.iter().find_map(|r| r.session.filter(|s| s.end == fmt::End::Crashed)).unwrap();
+        assert_eq!((crashed.minutes, crashed.crash), (1, Some(crash)));
+        assert!(got.iter().all(|g| (g.game, g.cpu, g.homeport) == (r.game, r.cpu, r.homeport)));
+        assert!(got.iter().all(|g| Report::parse(g.to_json().as_bytes()).is_ok()));
+        // What was reported, and the short one, are gone; the others wait.
+        let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["playing-4002.json", "playing-4002.start", "playing-4003.json", "playing-4003.start"]);
+        assert!(recover(&d, now, &|pid| pid == 4002).is_empty(), "not twice");
+        // A week on, its Homeport still there or not: gone, unsent.
+        assert!(recover(&d, now + (KEEP_DAYS + 1) * 86400, &|_| true).is_empty());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -580,6 +833,11 @@ mod tests {
         assert_eq!(ending(End::Crashed, None, Some(noted)).1, Some(noted));
         assert_eq!(ending(End::Crashed, Some(101), None).1.unwrap().kind, CrashKind::Homeport);
         assert_eq!(step_of("Build"), Step::Build);
+        let said = "error: Not enough free space on drive D: to prepare this game: it needs about 40.2 GB (game files 14.8 GB, converted code about 9.0 GB, 2.0 GB to spare), and drive D: has 12.6 GB free. Free up 27.6 GB there.";
+        assert_eq!(space_sizes(&format!("── Disk space ──\n{said}\n")), Some((41, 12)));
+        let linux = "error: Not enough free space on /run/media/deck/My Card (has 2 GB) to prepare this game: it needs about 7.5 GB (game files 5.0 GB), and /run/media/deck/My Card (has 2 GB) has 0.9 GB free.";
+        assert_eq!(space_sizes(linux), Some((8, 0)));
+        assert_eq!(space_sizes("nothing"), None);
     }
 
     #[test]
@@ -639,11 +897,12 @@ mod tests {
         assert!(waiting(&queue).is_empty(), "taken");
         assert_eq!(post(&url, "{\"user\":\"zebedee\"}"), Sent::Done, "refused for good");
         assert_eq!(post(&url, &"x".repeat(5000)), Sent::Done);
-        // The new crash kind reaches "Discord", and nothing about the sender.
+        // The report reaches "Discord" as it comes, its new crash kind
+        // marked, and nothing about the sender.
         let got = posts.recv_timeout(std::time::Duration::from_secs(40)).expect("a message");
-        assert!(got.contains("New kind of crash: Pok") && got.contains("8001234") && got.contains("\"parse\":[]"), "{got}");
+        assert!(got.contains("Pok") && got.contains("8001234") && got.contains("new kind of crash") && got.contains("\"parse\":[]"), "{got}");
         assert!(got.contains("POST /api/webhooks/1/secret-token"), "{got}");
-        assert!(!got.contains("GeForce") && !got.contains("zebedee"), "{got}");
+        assert!(!got.contains("zebedee"), "{got}");
         // Six in ten minutes from one address (three so far).
         let later: Vec<Sent> = (0..5).map(|_| post(&url, &json_report())).collect();
         assert_eq!(later.iter().filter(|s| **s == Sent::Done).count(), 3);

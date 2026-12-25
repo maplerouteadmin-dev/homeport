@@ -15,7 +15,7 @@ use super::cmd::{K, Op};
 use super::objects::{mp, prog, tdesc};
 use crate::vk::backend::Backend;
 use crate::vk::draw::{Draw, Dynamic, Index, Res};
-use crate::vk::pipeline::{self, Attrib, Blend, Key, Kind, SEPARATE, StageInput};
+use crate::vk::pipeline::{self, Attrib, Blend, IN_UNIFORMS, Key, Kind, SEPARATE, StageInput};
 use crate::vk::shader::{self, Program, Stage as ShaderStage, Translated, Translator};
 use crate::vk::target::Surface;
 use ash::vk;
@@ -131,7 +131,15 @@ pub struct DrawState {
 
 impl DrawState {
     /// The handle in texture slot `slot + j` (see `SEPARATE`: the two joined).
-    fn texture_handle(&self, ns: usize, slot: u32, j: u32) -> u64 {
+    fn texture_handle(&self, mem: &crate::memory::GuestMemory, ns: usize, slot: u32, j: u32) -> u64 {
+        if slot & (SEPARATE | IN_UNIFORMS) == IN_UNIFORMS {
+            let (bank, at) = ((slot >> 16 & 0x1F) as usize, ((slot & 0xFFFF) * 4 + j * 8) as u64);
+            let Some(&(addr, size)) = bank.checked_sub(3).and_then(|i| self.ubos[ns].get(i)) else { return 0 };
+            if addr == 0 || at + 8 > size {
+                return 0;
+            }
+            return mem.read_vec(addr + at, 8).map(|b| u64_at(&b, 0)).unwrap_or(0);
+        }
         if slot & SEPARATE == 0 {
             return self.textures[ns].get((slot + j) as usize).copied().unwrap_or(0);
         }
@@ -139,6 +147,24 @@ impl DrawState {
         let texture = s.textures[ns].get((slot & 0xFF) as usize + j as usize).copied().unwrap_or(0);
         let sampler = s.samplers[ns].get((slot >> 8 & 0xFF) as usize).copied().unwrap_or(0);
         texture & 0xF_FFFF | sampler & 0xFFF0_0000
+    }
+
+    /// The handles of a table in one of the program's own uniform buffers
+    /// (`IN_UNIFORMS`), 8 bytes each. A row of it can hold numbers besides
+    /// the handles: a word that can't be a handle (an id outside the pools,
+    /// or one of those NVN keeps for itself) gives 0, no texture.
+    fn handle_table(&self, mem: &crate::memory::GuestMemory, ns: usize, slot: u32, count: u32) -> Vec<u64> {
+        let (bank, at) = ((slot >> 16 & 0x1F) as usize, (slot & 0xFFFF) as u64 * 4);
+        let mut out = vec![0; count as usize];
+        let Some(&(addr, size)) = bank.checked_sub(3).and_then(|i| self.ubos[ns].get(i)) else { return out };
+        if addr == 0 || at >= size {
+            return out;
+        }
+        let bytes = mem.read_vec(addr + at, (count as u64 * 8).min(size - at) as usize / 8 * 8).unwrap_or_default();
+        for (h, b) in out.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *h = plausible_handle(u64::from_le_bytes(*b), self.texture_pool.1, self.sampler_pool.1);
+        }
+        out
     }
 
     /// The driver bank of a stage: its texture handles.
@@ -228,7 +254,8 @@ struct Shaders {
     by_stage: HashMap<(Arc<str>, String), Option<Stage>>,
 }
 
-/// A cheap key for job fields of the form {"attr"|"fout": {location: type}}.
+/// A cheap key for job fields: {"attr"|"fout": {location: type}}, and others
+/// ("alpha_test": [function, reference], "uflt": targets) by their value.
 fn extra_key(extra: &serde_json::Map<String, serde_json::Value>) -> String {
     let mut k = String::new();
     for (name, v) in extra {
@@ -238,6 +265,8 @@ fn extra_key(extra: &serde_json::Map<String, serde_json::Value>) -> String {
                 k.push_str(loc);
                 k.push(t.as_str().and_then(|t| t.chars().next()).unwrap_or('?'));
             }
+        } else {
+            k.push_str(&v.to_string());
         }
         k.push(';');
     }
@@ -341,6 +370,15 @@ fn control_bytes(c: &mut Exec, control: u64) -> Result<Vec<u8>, String> {
         return CONTROLS.lock().unwrap().get(&control).map(|b| b.to_vec()).ok_or_else(|| format!("control section {control:x} not kept"));
     }
     c.k.mem.read_vec(control, shader::CONTROL_SIZE).map_err(|e| format!("control section at 0x{control:x}: 0x{e:x}"))
+}
+
+/// `v` if it can be a texture handle (texture id in the low 20 bits, sampler
+/// id in the next 12) for pools of these sizes (0: not known), else 0. NVN
+/// keeps the first 256 ids of each pool.
+fn plausible_handle(v: u64, textures: u64, samplers: u64) -> u64 {
+    let (tex, smp) = (v & 0xF_FFFF, v >> 20 & 0xFFF);
+    let fits = |id: u64, count: u64| id >= 256 && (count == 0 || id < count);
+    if v >> 32 == 0 && fits(tex, textures) && fits(smp, samplers) { v } else { 0 }
 }
 
 /// Reads and translates the stage at (code, control).
@@ -539,6 +577,7 @@ pub fn uses_backend(k: K) -> bool {
             | K::DrawElementsBaseVertex
             | K::DrawElementsInstanced
             | K::DrawElementsIndirect
+            | K::MultiDrawElementsIndirectCount
             | K::DrawTransformFeedback
             | K::DispatchCompute
             | K::DispatchComputeIndirect
@@ -797,7 +836,10 @@ pub fn execute(c: &mut Exec, op: &Op, mut g: Option<&mut Backend>) -> bool {
         | K::RestoreZCullData
         | K::SetShaderScratchMemory => {}
         // SetAlphaRef(cmd, float reference)
-        K::SetAlphaRef => s.alpha_ref = op.f[0],
+        K::SetAlphaRef => {
+            static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+            s.alpha_ref = alpha_reference(&mut SEEN.lock().unwrap(), op.f[0]);
+        }
         // DispatchCompute(cmd, groups x, y, z)
         K::DispatchCompute => {
             // GPU execution runs on one thread: the state is borrowed, not copied.
@@ -873,47 +915,43 @@ pub fn execute(c: &mut Exec, op: &Op, mut g: Option<&mut Backend>) -> bool {
         // world). A compute shader writing them in the same submission is
         // seen a frame late, or not at all, unless vk::gpu_indirect is on.
         K::DrawElementsIndirect => {
-            let a = c.k.mem.read_vec(x[4], 20).unwrap_or_default();
-            let (count, instances, first, base, base_instance) = (u32_at(&a, 0), u32_at(&a, 4), u32_at(&a, 8), u32_at(&a, 12) as i32, u32_at(&a, 16));
-            let size = match x[2] {
-                0 => 1,
-                1 => 2,
-                _ => 4,
-            };
+            let st = &*s;
+            elements_indirect(c, g.as_deref_mut(), st, x[1], x[2], x[3], x[4]);
+        }
+        // MultiDrawElementsIndirectCount(cmd, mode, index type, index buffer,
+        // indirect buffer, parameter buffer (the draw count), max draws,
+        // stride): Bayonetta 3's scene (its GPU culling writes the count and
+        // the arguments). The count is read when the command runs, as the
+        // arguments are (see DrawElementsIndirect). Per game (with
+        // gpu_indirect) until others that use it are tested.
+        K::MultiDrawElementsIndirectCount if !crate::vk::gpu_indirect() => return false,
+        K::MultiDrawElementsIndirectCount => {
+            let n = c.k.mem.read_u32(x[5]).unwrap_or(0).min(x[6] as u32);
+            let stride = if x[7] == 0 { 20 } else { x[7] };
             if crate::env_flag!("SWRC_INDIRECTLOG") {
-                eprintln!(
-                    "[indirect] frame {} mode {} type {} count {count} instances {instances} first {first} base {base} base instance {base_instance} at 0x{:x}",
-                    super::cmd::PRESENTS.load(Ordering::Relaxed),
-                    x[1],
-                    x[2],
-                    x[4]
-                );
-                indirect_log_late(c, x[4], instances);
+                eprintln!("[indirect] multi frame {} count {n} (max {}) at 0x{:x} stride {stride}", super::cmd::PRESENTS.load(Ordering::Relaxed), x[6], x[4]);
             }
-            // A count made by a compute shader is read by the GPU (but 8-bit
-            // indices may be converted).
-            let on_gpu = (crate::vk::gpu_indirect_all() || crate::vk::gpu_indirect() && first == 0 && base_instance == 0) && x[2] != 0 && x[1] <= 6;
-            if count > 0 && (instances > 0 || on_gpu) {
-                let st = &*s;
-                if on_gpu && let Some(g) = g.as_deref_mut() {
-                    g.next_indirect = Some((x[4], first));
-                }
-                draw(
-                    c,
-                    g.as_deref_mut(),
-                    st,
-                    x[1] as u32,
-                    Some((x[3] + first as u64 * size, x[2] as u32)),
-                    count,
-                    0,
-                    base,
-                    instances.max(1),
-                    base_instance,
-                );
+            let st = &*s;
+            // The count too is written by a compute shader just before (a
+            // pass that leaves out what is hidden): read here, most of the
+            // figure in Bayonetta 3's items menu was missing, other parts in
+            // each frame. The GPU reads it when it draws.
+            if x[2] != 0 && x[1] <= 6 && x[6] > 0 && stride % 4 == 0 && !crate::env_flag!("SWRC_NO_GPU_COUNT") && let Some(g) = g.as_deref_mut() {
+                let max = (x[6] as u32).min(4096);
+                // The indices the draws use, from their arguments as they
+                // are now (the index buffer's size, where it is copied).
+                let args = c.k.mem.read_vec(x[4], (max as usize - 1) * stride as usize + 20).unwrap_or_default();
+                let used = args.chunks(stride as usize).filter(|a| a.len() >= 12).map(|a| u32_at(a, 0).saturating_add(u32_at(a, 8))).max().unwrap_or(0);
+                g.next_indirect = Some((x[4], 0));
+                g.next_multi = Some((x[5], max, stride as u32));
+                draw(c, Some(&mut *g), st, x[1] as u32, Some((x[3], x[2] as u32)), used.clamp(3, 1 << 24), 0, 0, 1, 0);
                 // (A draw that was skipped leaves them.)
-                if let Some(g) = g.as_deref_mut() {
-                    g.next_indirect = None;
-                }
+                g.next_indirect = None;
+                g.next_multi = None;
+                return true;
+            }
+            for i in 0..n as u64 {
+                elements_indirect(c, g.as_deref_mut(), st, x[1], x[2], x[3], x[4] + i * stride);
             }
         }
         // Transform feedback is emulated only for the games that turn it on
@@ -1392,6 +1430,54 @@ fn stage_scales(g: &Backend, p: &crate::vk::pipeline::Pipeline, stage: ShaderSta
     }
 }
 
+/// One indexed indirect draw: {count, instances, first index, base vertex,
+/// base instance} at `at` (DrawElementsIndirect, and each draw of a
+/// MultiDrawElementsIndirectCount).
+#[allow(clippy::too_many_arguments)]
+fn elements_indirect(c: &mut Exec, mut g: Option<&mut Backend>, st: &DrawState, mode: u64, ty: u64, index: u64, at: u64) {
+    let a = c.k.mem.read_vec(at, 20).unwrap_or_default();
+    let (count, instances, first, base, base_instance) = (u32_at(&a, 0), u32_at(&a, 4), u32_at(&a, 8), u32_at(&a, 12) as i32, u32_at(&a, 16));
+    let size = match ty {
+        0 => 1,
+        1 => 2,
+        _ => 4,
+    };
+    if crate::env_flag!("SWRC_INDIRECTLOG") {
+        eprintln!(
+            "[indirect] frame {} mode {} type {} count {count} instances {instances} first {first} base {base} base instance {base_instance} at 0x{:x}",
+            super::cmd::PRESENTS.load(Ordering::Relaxed),
+            mode,
+            ty,
+            at
+        );
+        indirect_log_late(c, at, instances);
+    }
+    // A count made by a compute shader is read by the GPU (but 8-bit
+    // indices may be converted).
+    let on_gpu = (crate::vk::gpu_indirect_all() || crate::vk::gpu_indirect() && first == 0 && base_instance == 0) && ty != 0 && mode <= 6;
+    if count > 0 && (instances > 0 || on_gpu) {
+        if on_gpu && let Some(g) = g.as_deref_mut() {
+            g.next_indirect = Some((at, first));
+        }
+        draw(
+            c,
+            g.as_deref_mut(),
+            st,
+            mode as u32,
+            Some((index + first as u64 * size, ty as u32)),
+            count,
+            0,
+            base,
+            instances.max(1),
+            base_instance,
+        );
+        // (A draw that was skipped leaves them.)
+        if let Some(g) = g.as_deref_mut() {
+            g.next_indirect = None;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw(
     c: &mut Exec,
@@ -1453,6 +1539,10 @@ fn draw(
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         let dir = std::path::PathBuf::from(format!("targets_after/{n}"));
+        if let Ok(mut l) = crate::vk::dump::DUMP_BOUND.lock() {
+            let (cs, d) = g.targets();
+            *l = cs.iter().flatten().copied().chain(d).collect();
+        }
         let k = g.dump_targets(&mut c.k.mem, &dir) + g.dump_depth(&dir);
         // Its uniform buffers too (ubo_s<stage>_<slot>.bin, at most 64 KB each).
         for (si, stage) in st.ubos.iter().enumerate() {
@@ -1699,6 +1789,26 @@ fn signature(st: &DrawState, class: u32, colors: &[vk::Format], depth: vk::Forma
     v.extend(st.blend.iter().copied());
     v.push(st.color as u64 | (st.channel_mask as u64) << 32);
     v.push(st.polygon as u64 | (st.patch_size as u64) << 32 | (st.depth_clamp as u64) << 63);
+    // (The reference only where there is a test: Smash draws one shader with
+    // 0.0 and with 0.5, and the second got the first one's.)
+    let tested = (1..=7).contains(&bits(st.color as u64, 12, 4));
+    v.push(if tested { st.alpha_ref.to_bits() as u64 } else { 0 } | (st.alpha_to_coverage as u64) << 32);
+}
+
+/// The alpha reference to use for `r`. Each is a translation of the shaders
+/// drawn with it: a title that fades something by moving the reference every
+/// frame gets the nearest of 64 steps once it has used 64 others. (Never 0 or
+/// 1 for one between them: all but invisible pixels would be drawn, or none.)
+fn alpha_reference(seen: &mut Vec<u32>, r: f32) -> f32 {
+    if seen.contains(&r.to_bits()) {
+        return r;
+    }
+    if seen.len() < 64 {
+        seen.push(r.to_bits());
+        return r;
+    }
+    let near = (r * 64.0).round() / 64.0;
+    if r > 0.0 && r < 1.0 { near.clamp(1.0 / 64.0, 63.0 / 64.0) } else { near }
 }
 
 /// The pipeline and stages for the bound state, memoized by signature
@@ -2010,6 +2120,11 @@ fn draw_on(
         return Err("no vertex program bound".into());
     }
     let (topo, class) = topology(mode).ok_or_else(|| format!("draw mode {mode} is unknown"))?;
+    // No targets bound: a pass as big as the viewport (vk::empty_targets).
+    g.empty_extent = st.viewport.filter(|_| crate::vk::empty_targets()).map(|v| vk::Extent2D {
+        width: ((v[0].max(0.0) + v[2].abs()).ceil() as u32).max(1),
+        height: ((v[1].max(0.0) + v[3].abs()).ceil() as u32).max(1),
+    });
     let Some(extent) = g.target_extent() else { return Ok(()) };
     // The targets' size in guest pixels (they may be rendered larger).
     let scale = g.target_scale();
@@ -2105,10 +2220,15 @@ fn draw_on(
                 if addr != 0 { Res::Guest { addr, size } } else { Res::Null }
             }
             Kind::Texture { slot, part, .. } => {
+                let table = (b.count > 1 && slot & (SEPARATE | IN_UNIFORMS) == IN_UNIFORMS).then(|| st.handle_table(&c.k.mem, ns, slot, b.count));
                 resources.extend((0..b.count).map(|j| {
                     // (A pool array: the same texture in every element.)
                     let j = if part != 0 { 0 } else { j };
-                    let handle = st.texture_handle(ns, slot, j);
+                    let handle = match &table {
+                        Some(t) if t[j as usize] == 0 => return Res::Null,
+                        Some(t) => t[j as usize],
+                        None => st.texture_handle(&c.k.mem, ns, slot, j),
+                    };
                     let snap = st.samplers.as_ref().and_then(|s| s[ns].get((slot + j) as usize).copied());
                     match texture(c, st, handle, snap) {
                         Some((surface, sampler, target, swizzle)) if !logging => {
@@ -2148,7 +2268,19 @@ fn draw_on(
                             ));
                             Res::Texture { surface, sampler, swizzle }
                         }
-                        None => Res::Null,
+                        None => {
+                            if logging {
+                                let tex = handle & 0xF_FFFF;
+                                texlog.push(format!(
+                                    "slot{} h{handle:x} NO TEXTURE: pool {:x} of {:x}, descriptor {:x?}",
+                                    slot + j,
+                                    st.texture_pool.0,
+                                    st.texture_pool.1,
+                                    c.k.mem.read_vec(st.texture_pool.0 + tex * 32, 32).unwrap_or_default()
+                                ));
+                            }
+                            Res::Null
+                        }
                     }
                 }));
                 continue;
@@ -2468,6 +2600,22 @@ fn draw_on(
                 .map(|b| format!("{:.3}", f32::from_le_bytes(*b)))
                 .collect::<Vec<_>>()
         });
+        // SWRC_DRAWLOG_GEOM=1: each logged draw's first vertex stream and
+        // its guest indices into geom/ (checking geometry the title built).
+        if crate::env_flag!("SWRC_DRAWLOG_GEOM") {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = std::fs::create_dir_all("geom");
+            if let Some(v) = vertex.first() {
+                let bytes = c.k.mem.read_vec(v.1, (v.2 as usize).min(64 << 20)).unwrap_or_default();
+                let _ = std::fs::write(format!("geom/{n:04}_vb_{:x}_s{}.bin", v.1, v.3), bytes);
+            }
+            if let Some(Index::Guest(a, t)) = index.as_ref() {
+                let w = if *t == vk::IndexType::UINT32 { 4 } else if *t == vk::IndexType::UINT8_EXT { 1 } else { 2 };
+                let bytes = c.k.mem.read_vec(*a, (count as usize) * w).unwrap_or_default();
+                let _ = std::fs::write(format!("geom/{n:04}_ib_{a:x}_w{w}_n{count}.bin"), bytes);
+            }
+        }
         eprintln!(
             "[draw] poly {:x} tex {texlog:?} {} mode {mode} n {count} inst {instances} idx {:?} vp {:?} sc {:?} colors {:?} depth {:?} attribs {:?} streams {:?} rawstreams {:?} vb {:?} vb0 {:?} ubos {:?} c3[0..16] {:?} ds 0x{:x} po {:?} blendc {:?} blend {:x?} color {:x} cmask {:x} aref {} a2c {} ssbo {:x?} stencil {:x?}",
             st.polygon,
@@ -2498,6 +2646,21 @@ fn draw_on(
             st.ssbos.iter().map(|l| &l[..2]).collect::<Vec<_>>(),
             st.stencil
         );
+        // Every fragment storage buffer bound past the two above, with its
+        // first words.
+        let fs: Vec<String> = st.ssbos[1]
+            .iter()
+            .enumerate()
+            .filter(|(i, b)| *i >= 2 && b.0 != 0)
+            .map(|(i, &(a, n))| {
+                let w = c.k.mem.read_vec(a, (n as usize).min(32)).unwrap_or_default();
+                let w: Vec<String> = w.chunks(4).map(|b| format!("{:08x}", u32::from_le_bytes(b.try_into().unwrap_or([0; 4])))).collect();
+                format!("{i}:{a:x}+{n:x} [{}]", w.join(" "))
+            })
+            .collect();
+        if !fs.is_empty() {
+            eprintln!("[draw-ssbo] fs {}", fs.join(" "));
+        }
         // SWRC_DRAWLOG_VUBO=<block>:<floats>,...: also the first floats of
         // these vertex uniform blocks (6:48 is c6's first 48: where a model
         // is placed, when the picture doesn't show it).
@@ -2793,7 +2956,7 @@ fn dispatch(c: &mut Exec, g: &mut Backend, st: &DrawState, groups: [u32; 3], ind
             Kind::Texture { slot, part, .. } => {
                 resources.extend((0..b.count).map(|j| {
                     let j = if part != 0 { 0 } else { j };
-                    let mut handle = st.texture_handle(ns, slot, j);
+                    let mut handle = st.texture_handle(&c.k.mem, ns, slot, j);
                     // Per game: a texture handle in the images' words of the
                     // driver bank is the image's (a size query or fetch on an
                     // image the shader writes; vk::shader::set_tex_from_images).
@@ -2955,6 +3118,55 @@ fn key_colors_int(colors: &[vk::Format]) -> serde_json::Map<String, serde_json::
 mod capture_tests {
     use super::*;
 
+    /// Draws that differ only in the alpha test's reference, or in alpha to
+    /// coverage, share neither shader nor pipeline.
+    #[test]
+    fn alpha_tests_have_keys_of_their_own() {
+        let extra = |func: u32, r: f32| {
+            let mut e = serde_json::Map::new();
+            e.insert("alpha_test".into(), serde_json::json!([func, r]));
+            e
+        };
+        assert_ne!(extra_key(&extra(5, 0.0)), extra_key(&extra(5, 0.5)));
+        assert_ne!(extra_key(&extra(5, 0.5)), extra_key(&extra(7, 0.5)));
+        assert_eq!(extra_key(&extra(5, 0.5)), extra_key(&extra(5, 0.5)));
+        let uflt = |t: &[usize]| {
+            let mut e = serde_json::Map::new();
+            e.insert("uflt".into(), serde_json::json!(t));
+            e
+        };
+        assert_ne!(extra_key(&uflt(&[0])), extra_key(&uflt(&[1])));
+
+        let sig = |func: u32, alpha_ref: f32, alpha_to_coverage: bool| {
+            let mut v = Vec::new();
+            let st = DrawState { color: 3 << 8 | func << 12, alpha_ref, alpha_to_coverage, ..Default::default() };
+            signature(&st, 3, &[vk::Format::R8G8B8A8_UNORM], vk::Format::UNDEFINED, vk::Format::UNDEFINED, &mut v);
+            v
+        };
+        assert_ne!(sig(5, 0.0, false), sig(5, 0.5, false));
+        assert_ne!(sig(5, 0.5, false), sig(5, 0.5, true));
+        // Without a test the reference says nothing.
+        assert_eq!(sig(8, 0.0, false), sig(8, 0.5, false));
+    }
+
+    #[test]
+    fn a_moving_alpha_reference_makes_few_shaders() {
+        let mut seen = Vec::new();
+        let used: std::collections::HashSet<u32> = (0..10_000).map(|i| alpha_reference(&mut seen, i as f32 / 10_000.0).to_bits()).collect();
+        assert!(used.len() <= 64 + 65, "{}", used.len());
+        // Between nothing and all: never either of them.
+        for r in [0.5 / 255.0, 1.5 / 255.0, 253.5 / 255.0, 254.5 / 255.0] {
+            let got = alpha_reference(&mut seen, r);
+            assert!(got > 0.0 && got < 1.0 && (got - r).abs() < 1.0 / 64.0, "{r}: {got}");
+        }
+        assert_eq!((alpha_reference(&mut seen, 0.0), alpha_reference(&mut seen, 1.0)), (0.0, 1.0));
+        // Those a title uses from the start stay as they are.
+        let mut seen = Vec::new();
+        for r in [0.0, 0.5, 0.501, 1.0 / 255.0] {
+            assert_eq!(alpha_reference(&mut seen, r), r);
+        }
+    }
+
     /// A capture waits for an earlier one only where their memory meets.
     #[test]
     fn captures_that_meet_wait() {
@@ -2976,5 +3188,26 @@ mod capture_tests {
         assert!(!touches(&s, &op, &[(0x5000, 0x100)]));
         s.ubos[0][4] = (0x5080, 0x10);
         assert!(touches(&s, &op, &[(0x5000, 0x100)]));
+    }
+}
+
+#[cfg(test)]
+mod handle_tests {
+    use super::*;
+
+    #[test]
+    fn a_table_row_gives_its_handles_and_no_numbers() {
+        let (textures, samplers) = (0x5000, 0x800);
+        // Handles as the ground has them.
+        for h in [0x1b901757, 0x1bc0076d, 0x20200772] {
+            assert_eq!(plausible_handle(h, textures, samplers), h);
+        }
+        // Two numbers, a number alone (1.0, 0.5, 0.3), nothing.
+        for v in [0x3f80_0000_3f80_0000, 0x3f80_0000, 0x3f00_0000, 0x3e99_999a, 0] {
+            assert_eq!(plausible_handle(v, textures, samplers), 0);
+        }
+        // Past the pools.
+        assert_eq!(plausible_handle(0x1b905000, textures, samplers), 0);
+        assert_eq!(plausible_handle(0x80000100, textures, samplers), 0);
     }
 }

@@ -430,9 +430,8 @@ impl Service for Acc {
     }
 }
 
-/// The network service account (BAAS) of the current user. Online play's
-/// bring-up: the account ID and ID token are placeholders until the
-/// Homeport server issues real ones.
+/// The network service account (BAAS) of the current user. The ID token
+/// is what Homeport's online server checks (swrc_profiles::online_id).
 struct NetworkAccount;
 
 impl NetworkAccount {
@@ -441,10 +440,27 @@ impl NetworkAccount {
         current_user().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
     }
 
-    /// The ID token handed to the game (a JWT in the console's format).
+    /// The ID token handed to the game (a JWT on a console). Homeport gives
+    /// `SWRC_ONLINE_PLAYER` (a secret of this player's computers for this
+    /// server) and `SWRC_ONLINE_KEY` (the invite's key).
     fn id_token() -> Vec<u8> {
-        format!("homeport.{:016x}.placeholder", Self::account_id()).into_bytes()
+        let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_owned()).unwrap_or_default();
+        online_token(Self::account_id(), &var("SWRC_ONLINE_PLAYER"), &var("SWRC_ONLINE_KEY")).text().into_bytes()
     }
+}
+
+/// The token of `account`: its proof is an HMAC of the account number with
+/// the player's secret, so it's another one for every profile.
+fn online_token(account: u64, player: &str, key: &str) -> swrc_profiles::online_id::Token {
+    let (mut proof, mut invite) = (String::new(), String::new());
+    if !player.is_empty() {
+        let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, player.as_bytes());
+        proof = ring::hmac::sign(&k, format!("homeport account {account:016x}").as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        if swrc_profiles::online_id::valid_key(key) {
+            invite = key.to_owned();
+        }
+    }
+    swrc_profiles::online_id::Token { account, proof, key: invite }
 }
 
 impl Service for NetworkAccount {
@@ -1318,6 +1334,17 @@ pub const SSL_NO_CONNECTION: u32 = 123 | (208 << 9);
 #[cfg(test)]
 mod user_tests {
     use super::*;
+
+    #[test]
+    fn online_tokens_prove_one_account() {
+        let key = "abcdefghijkl012345678901";
+        let (a, b, c) = (online_token(7, "secret", key), online_token(8, "secret", key), online_token(7, "other", key));
+        assert!(a.proof != b.proof && a.proof != c.proof && a.key == key);
+        assert!(swrc_profiles::online_id::Token::read(&a.text()) == Some(a));
+        // Started without Homeport, or joined before 0.4.4.
+        assert_eq!(online_token(7, "", "").text(), "homeport.0000000000000007.placeholder");
+        assert!(online_token(7, "secret", "").key.is_empty());
+    }
 
     #[test]
     fn user_ids_stay_sixteen_bytes() {

@@ -19,6 +19,7 @@ pub mod fontpatch;
 pub mod gpu;
 pub mod graphics;
 pub mod h264;
+pub mod headroom;
 pub mod hle;
 pub mod host;
 pub mod input;

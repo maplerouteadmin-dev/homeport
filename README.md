@@ -95,8 +95,9 @@ When it's done, the game lights up on the left: click it to play, or press
 ## Your saves on two computers
 
 Play on a PC and a Steam Deck? Link them once: **Link another computer**
-under the game list, **Show a code** on one, type it on the other. From
-then on, whenever both are on the same Wi-Fi, saves sync by themselves
+under the game list, **Show a code** on one, type its 8 numbers on the
+other (linking needs Homeport 0.4.4 or newer on both; computers linked
+before stay linked). From then on, whenever both are on the same Wi-Fi, saves sync by themselves
 (before and after play, and every two minutes in the background), and
 Homeport's window says whether they're **up to date on both**: worth a
 look before you take the Deck out. Away from home they sync over a VPN
@@ -108,8 +109,9 @@ two, removing a save only removes it on that computer, and the picker
 says when each save last synced. Without linking, saves can also go
 through any shared folder (Syncthing, OneDrive, Dropbox).
 
-Update Homeport on both. If you linked them with 0.2.0 or older, link
-them again once: that makes a stronger secret.
+Update Homeport on both. If it shows **Link again for a safer connection**
+beside a linked computer, link the two again with a new code; until then
+they go on syncing.
 
 ### Let your PC prepare games for your Steam Deck
 
@@ -137,8 +139,11 @@ Crossing visits with a Dodo Code, Smash's Quickplay and Battle Arenas.
 
 1. One player picks **Play online with friends** > **Host for friends**.
 2. Friends on the same Wi-Fi see that computer there and press **Join**.
-   Friends in other homes paste the invite the host sends them.
+   Friends in other homes paste the invite the host sends them. The invite
+   lets its holder in: send it only to people you want to play with.
 3. Start the same game, with the same update, and play online as usual.
+   If two of you can't play together, make a new profile on one side
+   (**Profiles**).
 
 For friends in other homes, everyone uses one VPN (the easy way), or the
 host forwards some ports on their router. This has been tested with
@@ -159,7 +164,9 @@ Version column.** Each game's converted code is made for one build of it,
 so another update would stop a moment after you press Play. If your files
 are another version, Prepare game says which update to add. Games you
 prepared with an earlier Homeport keep playing. Want a game that isn't here?
-Vote for it in #vote-next-game on our Discord.
+Ask for it in #game-requests on our Discord, or give it a thumbs-up there
+if someone already has; #supported-games lists every game Homeport can
+prepare and the update each one needs.
 
 **Testers wanted!** The games marked 🟡 **In progress** start and run. They
 just haven't been played far enough yet to call them playable: we know of
@@ -198,15 +205,21 @@ wrong. "Ten hours in, no problems" helps just as much as a bug.
 | Kingdom Hearts HD 1.5+2.5 ReMIX (Nintendo Switch 2 edition) | `010090C022978000` | 1.0.0 (no update) | 🟡 In progress | Tested on Windows: all five games start from the collection's menu (offline: answer Yes to playing without converting Cloud Version saves); fields at 60 fps, story scenes at 30 (as made), with sound. Kingdom Hearts Final Mix to its first save point (saving and loading after a restart work) and its theater; Re:Chain of Memories to Traverse Town; Kingdom Hearts II Final Mix through Roxas's first day to the save point on day 2 (saving and loading after a restart work); Birth by Sleep Final Mix to Ventus in the Land of Departure; the 358/2 Days theater; going back to the menu from a game. Prepare converts all six programs (about 75 GB). On a Steam Deck, Kingdom Hearts Final Mix started directly plays at 44–53 fps with saving and loading; the other games there are untested. Saving in Re:Chain of Memories and Birth by Sleep and the rest of each game are untested. |
 | Bayonetta | `010076F0049A2000` | 1.1 (update needed) | 🟡 In progress | Tested on Windows through the Prologue (graveyard lessons, Witch Time, the large angel, into the car chase), saving and continuing from a checkpoint; 55–60 fps in fights, cutscenes 30. On a Steam Deck: 33–45 fps in the Prologue, continuing from a save works (preparing it on the Deck takes about two hours). Chapter I onward untested. 0.4.1 fixes the stop at the first attack with another weapon (prepare it again); not every weapon combination is tested. |
 | Bayonetta 2 | `01007960049A0000` | 1.2 (update needed) | 🟡 In progress | Tested on Windows: the opening movies, the title and menus, a new game through the Prologue's narration, cutscenes and combat lessons, the fight on the fighter jets (Umbran Climax, Witch Time), jumping from jet to jet onto the train, and the Belief boss fight on the bridge; continuing from an autosave, the Continue? screen after a death, the pause menu. 60 fps in menus and fights, cutscenes 30 as on the Switch; music, effects and voices play. Since 0.4.1 it is converted with corrected switch tables and was re-tested on Windows (not the end of the Belief fight). On a Steam Deck, before that change (not re-tested since): 32–39 fps in the jet fight, saving and continuing work (preparing it on the Deck takes about four hours); the title screen and menus run at about 38 fps there, with clean music. Chapter I onward untested. |
+| Bayonetta 3 | `01004A4010FEA000` | 1.2.0 (update needed) | 🟡 In progress | Tested on Windows: the title and menus, a new game through the whole Prologue (both bosses, the results screen), Chapter Select, the items and archives screens, the first fight of Chapter 1 and exploring on through the Passage of Mysteries (60 fps while exploring), retrying after a death, continuing after a restart; a session of over 11,000 frames in Chapter 1; 55–60 fps in the Prologue's fights, 50–60 in Chapter 1's first area, cutscenes 30; music, effects and voices play. On a Steam Deck: 42–52 fps in the Prologue's first fight, 56–60 in Chapter 1's first fight and while exploring, with sound; saving and continuing work (preparing it on the Deck takes about an hour). It uses up to 5.8 GB of graphics memory on the Deck, close to the limit: long Deck sessions are untested. Chapter 1 from its second Verse onward and a later save point are untested. |
 | Pokémon Legends: Z-A | `0100F43008C44000` | 2.0.2 (update needed), Mega Dimension | 🟡 In progress | 30 fps on Windows; tested: a new game from the start through Lumiose City (the station, the first battles, Hotel Z, the Battle Zone at night), the Pokémon Center, and catching and battling in Wild Zone 1; a two-hour run stayed steady in memory. On a Steam Deck 30 fps in Lumiose City (Game Mode). Rogue Mega battles, the later story, the Mega Dimension DLC's content, long play while moving around, online features and the rest of the game are untested. |
 | Sports Story | `010025B0100D0000` | 1.0.5 (update needed) | 🟡 In progress | Mostly 55–60 fps on Windows; tested: the title, the opening, the intro to walking on the beach and into the town, saving and loading after a restart. Steam Deck: plays at mostly 30–35 fps in the town and on the beach. The sports and the rest of the game are untested. |
 | Final Fantasy XV Pocket Edition HD | `010068F00AA78000` | 1.1.0 (update needed) | 🟡 In progress | 60 fps on Windows; tested: the title, a new game's opening, pushing the car and walking around Hammerhead, docked and handheld, continuing from a save. Steam Deck: plays at about 32 fps in Hammerhead. The story after Hammerhead and fights are untested. |
-| Pokémon Shining Pearl | `010018E011D92000` | 1.3.0 (update needed; 1.1.1 also works) | 🟡 In progress | 30 fps on Windows; tested: the intro, Twinleaf Town, Route 201, Lake Verity, choosing a starter and the first battle, autosaves and continuing. Colours look paler than on the console (being worked on). Steam Deck: starts in about 16–22 s from an SD card, plays at mostly 26–30 fps in Twinleaf Town. The rest of the game is untested; Brilliant Diamond isn't supported yet. |
+| Pokémon Shining Pearl | `010018E011D92000` | 1.3.0 (update needed; 1.1.1 also works) | 🟡 In progress | 30 fps on Windows; tested: the intro, Twinleaf Town, Route 201, Lake Verity, choosing a starter and the first battle, autosaves and continuing. Steam Deck: starts in about 16–22 s from an SD card, plays at mostly 26–30 fps in Twinleaf Town. The rest of the game is untested. |
+| Pokémon Brilliant Diamond | `0100000011D90000` | 1.3.0 (update needed) | 🟡 In progress | 30 fps on Windows; tested: the language pick, the intro, a new game, the bedroom, saving, Twinleaf Town, meeting Barry, and continuing after a restart. Colours as in Shining Pearl. Steam Deck: continuing a save and walking in Twinleaf Town at mostly 30 fps (short check). Shares Shining Pearl's fixes; the rest of the game is untested. |
+| Pokémon Mystery Dungeon: Rescue Team DX | `01003D200BAA2000` | 1.0.2 (update needed) | 🟡 In progress | 30 fps on Windows; tested: the opening, the personality quiz, choosing a partner, naming and the first floor of Tiny Woods. Continuing from the game's own dungeon save works; the rescue base is untested. Steam Deck: 30 fps to the first floor of Tiny Woods. |
 | Groove Coaster Future Performers | `01003F80212D8000` | 1.0.15 (update needed) | 🟡 In progress | 60 fps on Windows, with sound in time; tested: the title (hold a button), menus, Performance mode, a whole song on Easy with its results. One dialog's text runs over itself. Steam Deck: starts and shows the title at about 38 fps with sound; getting past the title there isn't confirmed yet. Story mode and harder difficulties are untested. |
 | Mario & Luigi: Brothership | `01006D0017F7A000` | 1.0.0 (no update) | 🟡 In progress | 30 fps on Windows (as made), with sound; tested: the autosave notice, the opening movie, a new game on the first island (walking, jumping, climbing the ledges), the first battle (jump attacks, counters, the command blocks), the autosave, and Resume from the title's Load screen. The first start shows its loading picture for about two minutes. The rest of the game and the Steam Deck are untested. |
 | Super Mario Bros. Wonder | `010015100B514000` | 1.2.1 (update needed) | 🟡 In progress | 60 fps on Windows (a few short dips to about 50), with sound. Tested: the title (press L+R), the user and character choice, the opening in the Flower Kingdom with King Bowser, the first world map, the first course with its checkpoint and Wonder Flower, losing lives and a game over, saving and continuing from the title. The rest of the game, more than one player and the Steam Deck are untested. |
 | Super Mario RPG | `0100BC0018138000` | 1.0.1 (update needed) | 🟡 In progress | 55–60 fps on Windows in fields and battles (story scenes 35–45), with sound; tested: the title, the opening movie, a new game through Bowser's Keep, its battles and the Bowser fight, Mario's Pad, autosaves and continuing from them. The rest of the game and the Steam Deck are untested. |
 | Mario Strikers: Battle League | `010019401051C000` | 1.3.2 (update needed) | 🟡 In progress | Local play only (no online). Tested on Windows: the opening movie, title, Fútbot's first lesson, the main menu from a save, and a full Quick Battle match against the computer (goals, half time, end scenes, rematch). Quitting a lesson or a match from the pause menu goes back to the menus. Matches and lessons run at 60 fps, menus at 30. There is sound (checked from a recording of it, not by ear). Since 0.4.1 it is converted with one corrected switch table and was re-tested on Windows. Steam Deck (handheld), before that change (not re-tested since): lessons run at 60 fps, menus at 30, and matches mostly at 55 to 60, dipping to 25 to 30 in goal scenes and highlights; quitting works there too. |
+| Tomodachi Life: Living the Dream | `010051F0207B2000` | 1.0.4 (update needed) | 🟡 In progress | About 30 fps on Windows, with sound (checked from recordings, not by ear). Tested: a new game with name entry (Homeport's keyboard), making a first Mii with help, placing its house, the food shop, feeding it, a gift and its first level up, the head rub, the Wishing Fountain and the first Mii News, the face editor (hair, glasses), a second Mii made with help, saving from the menu, autosaves and continuing after a restart. After Prepare, a new game's opening draws without waiting for shaders. Relationships between Miis, the later shops, drawing your own items, touch and local play are untested; on the Steam Deck only the start of a new game was tried (30 fps). |
+| Pokémon FireRed and LeafGreen (Nintendo Switch) | twelve titles, one per version and language (English FireRed `0100554023408000`) | 1.0.0 (no update) | 🟡 In progress | 60 fps on Windows with sound; tested: the title, a new game through Oak's introduction, Pallet Town, Oak's lab, the first battle, saving and continuing; LeafGreen and every other language to Pallet Town and saving. Steam Deck: English FireRed at 60 fps in handheld mode (5 minutes from a save). The rest of the game is untested. |
+| Pokémon: Let's Go, Pikachu! / Let's Go, Eevee! | `010003F003A34000` / `0100187003A36000` | 1.0.2 (update needed) | 🟡 In progress | 30 fps on Windows with music; tested with Let's Go, Pikachu!: the intro, a new game, Pallet Town, Professor Oak on Route 1, catching the partner, Oak's lab, wild catches on Route 1, saving and continuing; Let's Go, Eevee!: the intro, a new game and saving. A normal controller works (throw with A; aiming by motion isn't supported). Steam Deck: both at 30 fps (short checks). Trainer battles and the rest of the game are untested. |
 
 ✅ Playable: through what was tested without crashes or blocking glitches.
 🟡 In progress: starts and runs, but hasn't been played enough yet; testers
@@ -246,6 +259,8 @@ and the Homeport version.
   when that's needed, and names patches made for another version of the
   game). Command line: `swrc run --mod <romfs folder>` and `swrc recomp
   --patches <folder>` (both repeatable; later mods win).
+  Code patches can do anything a program can do on your computer, so only
+  use ones you trust.
 - **30 fps.** Games run at the speed they were made for; higher frame rates
   need game-specific work.
 - **First-time stutters** fade: shaders are prepared when the game is, and
@@ -287,7 +302,7 @@ it legal, why one version per game, mods, 32-bit games) are answered in
 |---|---|
 | "No prod.keys in the usual places" | Browse to your `prod.keys`. It must come from your console. |
 | "Console fonts: not found" | Install your console's firmware in Ryujinx or a yuzu-family emulator, or choose its folder in Troubleshooting tools. |
-| Prepare game stops at "Compiling" or "C compiler" | Windows: press Prepare game again and choose **Yes** when Windows asks to allow the installer; or install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with "Desktop development with C++" yourself. SteamOS or a `string.h` error: stay online and press Prepare game again so Homeport can set up its compiler box, or set **Compile on** to **My PC**. |
+| Prepare game stops at "Compiling" or "C compiler" | Windows: press Prepare game again and choose **Yes** when Windows asks to allow the installer; or install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with "Desktop development with C++" yourself. SteamOS or a `string.h` error: stay online and press Prepare game again so Homeport can set up its compiler box (needed with **Compile on: My PC** too). |
 | The game window is black or closes | Homeport shows the last log lines (**Show log** has everything); update your GPU driver. |
 | "is an update, not the base game" | Choose the base game as the game, and add the update to the Updates and DLC list. |
 | A game stopped working after an update | More > Homeport version: choose the one it last worked with, and please report the problem. |

@@ -26,7 +26,9 @@ const FLAG_HAS_SIZE: u16 = 0x008;
 const FLAG_MULTI_ACK: u16 = 0x200;
 
 /// Largest message taken from a game (they send a few kilobytes).
-const MAX_MESSAGE: usize = 4 << 20;
+const MAX_MESSAGE: usize = 512 << 10;
+/// Port pairs on one WebSocket (games use two).
+const MAX_CONNS: usize = 16;
 
 /// Largest payload in one packet; bigger messages are split.
 const FRAGMENT: usize = 1300;
@@ -127,6 +129,9 @@ pub struct Conn {
     /// Who is logged in (secure server), after CONNECT.
     pub pid: u64,
     pub cid: u32,
+    /// Sign-in server: the players whose token was checked on this
+    /// connection (it hands out tickets for no others).
+    pub proved: Vec<u64>,
     /// This login's number (see [`CURRENT`]).
     login: u64,
     /// The peer's address as the server sees it.
@@ -170,6 +175,7 @@ fn signed_out(game: &str, conn: &Conn) {
         let mut g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
         g.as_mut().map(|m| m.remove(&(game.to_owned(), conn.pid)));
         drop(g);
+        matchmake::forget_station(conn.pid);
         matchmake::leave_all(conn.pid);
     }
 }
@@ -180,6 +186,10 @@ static HUB: std::sync::Mutex<Option<HashMap<u64, Vec<(u8, u32, Vec<u8>)>>>> = st
 
 /// Queues a request (a notification) for whoever is logged in as `pid`.
 pub fn post(pid: u64, proto: u8, method: u32, params: Vec<u8>) {
+    // Nobody signed in by that number: nothing is kept for them.
+    if !CURRENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.keys().any(|(_, p)| *p == pid)) {
+        return;
+    }
     let mut g = HUB.lock().unwrap_or_else(|e| e.into_inner());
     let waiting = g.get_or_insert_with(HashMap::new).entry(pid).or_default();
     // (A player who left takes none: kept small.)
@@ -228,6 +238,7 @@ pub struct GameServer {
     /// Host name the game used (secure server location).
     pub host: String,
     pub store: std::sync::Arc<crate::store::Store>,
+    pub gate: std::sync::Arc<crate::gate::Gate>,
     /// The game's server id (e.g. 2ee2e300).
     pub game: String,
 }
@@ -280,6 +291,7 @@ fn serve_until_closed<S: Read + Write + ?Sized>(
         prudp.extend_from_slice(&msg);
         for p in Packet::decode_all(&mut prudp)? {
             let mut out: Vec<Packet> = Vec::new();
+            anyhow::ensure!(conns.len() < MAX_CONNS || conns.contains_key(&p.src), "too many ports on one connection");
             let conn = conns.entry(p.src).or_insert_with(|| Conn { next_seq: 1, peer: peer.clone(), ..Default::default() });
             if p.kind == DATA && p.dst != 1 && p.flags & FLAG_ACK == 0 {
                 conn.last = Some(p.clone());
@@ -303,7 +315,7 @@ fn serve_until_closed<S: Read + Write + ?Sized>(
 }
 
 fn handle(server: &GameServer, conn: &mut Conn, p: &Packet, out: &mut Vec<Packet>) {
-    if std::env::var_os("SWRC_NEX_TRACE").is_some() {
+    if crate::trace() {
         log(format!(
             "nex {} [{}]: packet type {} flags {:#x} {}->{} seq {} frag {} ({} bytes)",
             server.game, conn.pid, p.kind, p.flags, p.src, p.dst, p.seq, p.fragment, p.payload.len()
@@ -323,7 +335,7 @@ fn handle(server: &GameServer, conn: &mut Conn, p: &Packet, out: &mut Vec<Packet
         CONNECT => {
             let mut r = p.reply(CONNECT, FLAG_ACK | FLAG_HAS_SIZE, 1);
             r.options.push((0, p.option(0).unwrap_or(&[0, 0, 0, 0]).to_vec()));
-            if port != 1 && !p.payload.is_empty() {
+            if port != 1 {
                 match protocols::secure_login(server, conn, &p.payload) {
                     Some(check) => {
                         signed_in(&server.game, conn);
@@ -343,6 +355,10 @@ fn handle(server: &GameServer, conn: &mut Conn, p: &Packet, out: &mut Vec<Packet
         DATA => {
             if p.flags & FLAG_NEED_ACK != 0 {
                 out.push(p.reply(DATA, FLAG_ACK, p.seq));
+            }
+            // The game server talks to players who signed in, nobody else.
+            if port != 1 && conn.pid == 0 {
+                return;
             }
             conn.partial.extend_from_slice(&p.payload);
             if conn.partial.len() > MAX_MESSAGE {

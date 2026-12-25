@@ -487,6 +487,9 @@ fn allocate_memory(g: &mut G) {
     let host_visible = i.importable & (1 << ty) != 0
         && i.memory.memory_types[ai.memory_type_index as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
     if !host_visible {
+        if crate::vk::room::check(ai.allocation_size).is_err() {
+            return g.ret(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        }
         let mut info = vk::MemoryAllocateInfo::default().allocation_size(ai.allocation_size).memory_type_index(ty);
         info.p_next = next;
         return match unsafe { d().allocate_memory(&info, None) } {

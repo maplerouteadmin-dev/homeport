@@ -52,13 +52,17 @@ struct Frames {
     judged: u32,
     below: u32,
     by_interval: [u32; 5],
+    /// Seconds of freezes of a second or more: at a rate of 0, but not
+    /// the lowest rate (loading screens that stop drawing, a shader that
+    /// held up the frame). They are the freezes, said apart.
+    frozen: u32,
     freezes: u32,
     longest: Duration,
 }
 
 impl Frames {
     const fn new() -> Frames {
-        Frames { second: None, last: None, at_rate: [0; 241], judged: 0, below: 0, by_interval: [0; 5], freezes: 0, longest: Duration::ZERO }
+        Frames { second: None, last: None, at_rate: [0; 241], judged: 0, below: 0, by_interval: [0; 5], frozen: 0, freezes: 0, longest: Duration::ZERO }
     }
 
     fn frame(&mut self, now: Instant, interval: u32) {
@@ -88,6 +92,9 @@ impl Frames {
         }
         let secs = took.round() as u32;
         self.at_rate[(fps.round() as usize).min(240)] += secs;
+        if fps == 0.0 {
+            self.frozen += secs;
+        }
         if (1..=4).contains(&interval) {
             self.judged += secs;
             self.by_interval[interval as usize] += secs;
@@ -100,12 +107,24 @@ impl Frames {
 
     /// The rate that `part` of the seconds were at or below.
     fn rate(&self, part: f64) -> Option<u16> {
-        let all: u32 = self.at_rate.iter().sum();
+        Self::rate_of(&self.at_rate, part)
+    }
+
+    /// The lowest rate while the game drew: freezes of a second or more
+    /// left out (counted in `freezes`). None when it only froze.
+    fn lowest(&self) -> Option<u16> {
+        let mut drawn = self.at_rate;
+        drawn[0] = drawn[0].saturating_sub(self.frozen);
+        Self::rate_of(&drawn, 0.0)
+    }
+
+    fn rate_of(at_rate: &[u32; 241], part: f64) -> Option<u16> {
+        let all: u32 = at_rate.iter().sum();
         let mut left = (all as f64 * part).ceil().max(1.0) as u32;
         if all == 0 {
             return None;
         }
-        for (fps, n) in self.at_rate.iter().enumerate() {
+        for (fps, n) in at_rate.iter().enumerate() {
             if left <= *n {
                 return Some(fps as u16);
             }
@@ -117,7 +136,7 @@ impl Frames {
     fn put(&self, r: &mut Run) {
         r.fps_median = self.rate(0.5);
         r.fps_p10 = self.rate(0.1);
-        r.fps_lowest = self.rate(0.0);
+        r.fps_lowest = self.lowest();
         r.below_90_percent = (self.below * 100).checked_div(self.judged).map(|p| p as u16);
         let most = (1..=4).max_by_key(|i| self.by_interval[*i]).filter(|i| self.by_interval[*i] > 0);
         r.normal_fps = most.map(|i| (60 / i) as u16);
@@ -321,7 +340,10 @@ mod tests {
             play(&mut f, &mut t, 2, 30, 2);
         }
         f.put(&mut r);
-        assert_eq!((r.freezes, r.longest_freeze_ms, r.fps_lowest), (2, 5000, Some(0)));
+        // The five seconds frozen are no rate of 0: the lowest is the
+        // second with the 600 ms hitch in it (13 frames).
+        assert_eq!((r.freezes, r.longest_freeze_ms, r.fps_lowest), (2, 5000, Some(13)));
+        assert_eq!(f.frozen, 5);
         assert!(r.below_90_percent.unwrap() < 30);
     }
 

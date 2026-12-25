@@ -103,7 +103,8 @@ pub struct Desc {
     pub levels: u32,
     /// Row pitch for linear textures (0: automatic).
     pub stride: u32,
-    /// Packaged layout byte 0 + 1 (log2 block height / depth), 0 = automatic.
+    /// Packaged layout byte 0 + 1 (log2 block height / depth), 0 = automatic;
+    /// bits 16 up: its byte 1 (`Layout::tile_w`).
     pub packaged_block: u32,
 }
 
@@ -117,6 +118,9 @@ pub struct Layout {
     /// log2 of the block height / depth in GOBs.
     pub tile_h: u32,
     pub tile_d: u32,
+    /// log2 of the GOB columns a row of blocks is padded to a multiple of
+    /// (sparse textures; 0: not padded). See `row_gobs`.
+    pub tile_w: u32,
     pub linear: bool,
     pub stride: u32,
 }
@@ -124,6 +128,21 @@ pub struct Layout {
 /// NVN_TEXTURE_FLAGS_LINEAR / LINEAR_RENDER_TARGET.
 const FLAG_LINEAR: u32 = 0x10;
 const FLAG_LINEAR_RT: u32 = 0x40;
+
+/// GOB columns of a level `w` x `h` format blocks big. In textures packaged
+/// for sparse memory (64 KB pages) the rows are padded to whole pages, except
+/// in levels no wider than a page or no higher than a block (Ryujinx's
+/// SizeCalculator: "gobBlocksInTileX"). `tile_h` is level 0's. Bayonetta 3
+/// has 335 such textures among 6,220; the sizes in its files are these.
+/// Without the padding, 1024x1024 ones in ASTC 6x6 were torn in three, with
+/// blocks missing (magenta patches).
+pub fn row_gobs(w: u32, h: u32, bpb: u32, tile_h: u32, tile_w: u32) -> u64 {
+    let gobs = (w * bpb).div_ceil(64) as u64;
+    if tile_w == 0 || w * bpb <= 64 << tile_w || h <= 8 << tile_h {
+        return gobs;
+    }
+    gobs.next_multiple_of(1 << tile_w)
+}
 
 fn mip(s: u32, l: u32) -> u32 {
     (s >> l).max(1)
@@ -193,7 +212,7 @@ pub fn level_offset(d: &Desc, l: &Layout, level: u32) -> u64 {
         let ld = if dims >= 3 { mip(z, i) } else { 1 };
         let th = adj_tile(l.tile_h, 8, lh);
         let td = adj_tile(l.tile_d, 1, ld);
-        let wg = (lw * f.bpb).div_ceil(64) as u64;
+        let wg = row_gobs(lw, lh, f.bpb, l.tile_h, l.tile_w);
         let hg = lh.div_ceil(8) as u64;
         let ht = hg.div_ceil(1 << th);
         let dt = (ld as u64).div_ceil(1 << td);
@@ -238,6 +257,9 @@ pub fn layout(d: &Desc) -> Layout {
         }
         if dims == 3 {
             o.tile_d = p >> 4;
+        }
+        if dims == 2 {
+            o.tile_w = d.packaged_block >> 16 & 0xF;
         }
     } else if dims == 2 {
         let ah = blocks(h * sy, f.bh);
@@ -320,6 +342,20 @@ mod tests {
         assert!(l.linear);
         assert_eq!(l.stride, 416);
         assert_eq!(l.size, 4160);
+    }
+
+    /// Textures as Bayonetta 3's files have them: size, levels, packaged
+    /// layout and the size its converter gave them.
+    #[test]
+    fn packaged_sparse_layouts_pad_their_rows() {
+        let size = |format, w, levels, packaged: u32| {
+            layout(&Desc { target: 1, format, width: w, height: w, depth: 1, levels, packaged_block: packaged, ..Default::default() }).size
+        };
+        assert_eq!(size(0x7d, 1024, 10, 4 | 4 << 16), 0xD_F800);
+        assert_eq!(size(0x7d, 1024, 10, 4), 0xB_C800);
+        assert_eq!(size(0x8e, 512, 9, 4 | 4 << 16), 0x1_5E00);
+        assert_eq!(row_gobs(171, 171, 16, 3, 4), 48);
+        assert_eq!(row_gobs(43, 43, 16, 3, 4), 11);
     }
 
     #[test]

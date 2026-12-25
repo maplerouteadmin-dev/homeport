@@ -260,11 +260,17 @@ impl SwrcApp {
                 .map(|p| if p.last_sync == 0 { format!("{}: not synced yet", p.name) } else { format!("{}: synced {}", p.name, ago_text(p.last_sync)) })
                 .collect();
             about.push("Click to sync now, right-click to link another computer.".into());
+            let older: Vec<&str> = links.iter().filter(|p| p.older_link()).map(|p| p.name.as_str()).collect();
+            if !older.is_empty() {
+                about.push(format!("{}: {}", older.join(", "), net::HOW_TO_LINK_AGAIN));
+            }
             // A PC linked with a Steam Deck can compile for it (Compile on:
             // My PC on the Deck), when it has clang.
             if !steam_deck() && links.iter().any(|p| p.name == "Steam Deck") {
                 about.push(
-                    if can_compile_for_deck() {
+                    if !net::let_compile() {
+                        "Your Steam Deck could have this PC compile its games, many times faster: right-click, Link another computer, and switch on \"Let linked computers compile on this PC\"."
+                    } else if can_compile_for_deck() {
                         "Your Steam Deck can have this PC compile its games (Compile on: My PC when preparing there), many times faster. Keep Homeport or its save sync helper running here while it does."
                     } else {
                         "Install LLVM on this PC (winget install LLVM.LLVM) and your Steam Deck can have it compile its games, many times faster than the Deck alone."
@@ -274,7 +280,7 @@ impl SwrcApp {
             }
             let r = row(ui, "🔄", &format!("Sync with {}", links.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")), &quiet).on_hover_text(about.join("\n\n"));
             r.context_menu(|ui| {
-                if ui.button("Link another computer").clicked() {
+                if ui.button("Link another computer, compiling for others").clicked() {
                     self.link_open = true;
                     ui.close();
                 }
@@ -282,6 +288,9 @@ impl SwrcApp {
             if r.clicked() && !busy {
                 self.sync_note.clear();
                 self.kick_sync();
+            }
+            if !older.is_empty() && ui.link(egui::RichText::new(net::LINK_AGAIN).size(12.0).color(brand::WARN)).on_hover_text(net::HOW_TO_LINK_AGAIN).clicked() {
+                self.link_open = true;
             }
         }
         if !self.sync_note.is_empty() && self.picker.is_none() {
@@ -436,7 +445,8 @@ impl SwrcApp {
             self.carry_out(ui.ctx(), d);
             if let Some(title) = self.want.take() {
                 self.guide = Some(format!(
-                    "To play {title}:\n\n1. Under \"1 Your keys\", click \"Find automatically\".\n2. Under \"2 Your game\", click \"Find automatically\" and click {title} (your own dump of it, an .nsp or .xci).\n3. Scroll down and click \"Prepare game\". It takes 10 to 30 minutes.\n\nThen its picture lights up: choose it to play."
+                    "To play {title}:\n\n1. Under \"1 Your keys\", click \"Find automatically\".\n2. Under \"2 Your game\", click \"Find automatically\" and click {title} (your own dump of it, an .nsp or .xci).\n3. Scroll down and click \"Prepare game\". It takes {}.\n\nThen its picture lights up: choose it to play.",
+                    crate::prepare_time()
                 ));
             }
         }
@@ -489,7 +499,32 @@ impl SwrcApp {
                 });
             ui.add_space(12.0);
         }
-        if let Some(problem) = self.problem.clone() {
+        if let Some(offer) = self.sixty_offer.clone().filter(|_| !self.running) {
+            egui::Frame::new()
+                .fill(brand::CARD)
+                .stroke(egui::Stroke::new(2.0_f32, brand::TEAL))
+                .corner_radius(egui::CornerRadius::same(18))
+                .inner_margin(egui::Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(strong(offer.title(), 19.0).color(brand::TEAL));
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(offer.words()).size(15.0).color(brand::TEXT));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(Self::big("Yes", brand::TEAL)).clicked() {
+                            self.carry_out(ui.ctx(), Do::Sixty(offer.folder.clone(), true));
+                        }
+                        if ui.button("Not now").clicked() {
+                            self.carry_out(ui.ctx(), Do::Sixty(offer.folder.clone(), false));
+                        }
+                    });
+                });
+            ui.add_space(12.0);
+        }
+        if let Some(problem) = &self.problem {
+            let (folder, text) = (problem.folder.clone(), problem.text.clone());
+            let title = if problem.played { "Oh no, the game stopped early".to_owned() } else { format!("Preparing {} stopped", games::name(&folder)) };
             egui::Frame::new()
                 .fill(brand::CARD)
                 .stroke(egui::Stroke::new(1.5_f32, brand::WARN))
@@ -497,11 +532,11 @@ impl SwrcApp {
                 .inner_margin(egui::Margin::same(16))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(strong("Oh no, the game stopped early", 17.0).color(brand::TEXT));
-                    ui.label(egui::RichText::new(problem).monospace().size(11.0).color(brand::MUTED));
+                    ui.label(strong(title, 17.0).color(brand::TEXT));
+                    ui.label(egui::RichText::new(text).monospace().size(11.0).color(brand::MUTED));
                     ui.horizontal(|ui| {
                         if ui.button("Report this problem…").clicked() {
-                            self.open_report(self.play_target.clone());
+                            self.open_report(folder.clone());
                         }
                         if ui.button("Dismiss").clicked() {
                             self.problem = None;

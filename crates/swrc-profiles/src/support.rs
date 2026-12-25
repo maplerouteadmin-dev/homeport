@@ -42,11 +42,48 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("010025b0100d0000", "Sports Story"),
     ("010068f00aa78000", "Final Fantasy XV Pocket Edition HD"),
     ("010018e011d92000", "Pokémon Shining Pearl"),
+    ("0100000011d90000", "Pokémon Brilliant Diamond"),
+    ("01003d200baa2000", "Pokémon Mystery Dungeon: Rescue Team DX"),
     ("01007960049a0000", "Bayonetta 2"),
     ("01006d0017f7a000", "Mario & Luigi: Brothership"),
     ("010015100b514000", "Super Mario Bros. Wonder"),
     ("0100bc0018138000", "Super Mario RPG"),
     ("010019401051c000", "Mario Strikers: Battle League"),
+    ("01004a4010fea000", "Bayonetta 3"),
+    ("010003f003a34000", "Pokémon: Let's Go, Pikachu!"),
+    ("0100187003a36000", "Pokémon: Let's Go, Eevee!"),
+    ("010051f0207b2000", "Tomodachi Life: Living the Dream"),
+    ("0100554023408000", "Pokémon FireRed (English)"),
+    ("01004b3023412000", "Pokémon FireRed (French)"),
+    ("01007f8023416000", "Pokémon FireRed (German)"),
+    ("010092302342a000", "Pokémon FireRed (Italian)"),
+    ("01006fa0233f8000", "Pokémon FireRed (Japanese)"),
+    ("0100eb702342c000", "Pokémon FireRed (Spanish)"),
+    ("010034d02340e000", "Pokémon LeafGreen (English)"),
+    ("010087c02342e000", "Pokémon LeafGreen (French)"),
+    ("0100fd6023430000", "Pokémon LeafGreen (German)"),
+    ("01005c7023432000", "Pokémon LeafGreen (Italian)"),
+    ("0100f1e0233fa000", "Pokémon LeafGreen (Japanese)"),
+    ("01002b5023434000", "Pokémon LeafGreen (Spanish)"),
+];
+
+/// Pokémon FireRed and LeafGreen (2026): each version and language is a title
+/// of its own, sold and dumped on its own. One program (Nintendo's Game Boy
+/// Advance emulator) built twelve times: the same code at the same
+/// addresses, but for where its text sits. FireRed first, then LeafGreen.
+pub const FIRERED_LEAFGREEN: &[&str] = &[
+    "0100554023408000", // FireRed: English, French, German, Italian, Japanese, Spanish
+    "01004b3023412000",
+    "01007f8023416000",
+    "010092302342a000",
+    "01006fa0233f8000",
+    "0100eb702342c000",
+    "010034d02340e000", // LeafGreen, likewise
+    "010087c02342e000",
+    "0100fd6023430000",
+    "01005c7023432000",
+    "0100f1e0233fa000",
+    "01002b5023434000",
 ];
 
 /// Whether a game (title id) is one Homeport supports.
@@ -384,6 +421,28 @@ pub const TESTED: &[Tested] = &[
         builds: &[(131072, "3C70CAE153DF0B4F8A7B24C60FD8D0E700000000"), (196608, "5D3A3B56321FFD4CB5B5AEDC62550AFB00000000")],
     },
     Tested {
+        title_id: 0x0100000011d90000,
+        // Shining Pearl's twin (the same game, its own build of the code),
+        // with its 1.3.0 update: the title, a new game's intro, Twinleaf
+        // Town, saving and continuing.
+        base: false,
+        update: Some((393216, "1.3.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(393216, "94CEAE325C205C4B9D6F7235552F28FD00000000")],
+    },
+    Tested {
+        title_id: 0x01003d200baa2000,
+        // A Unity game, 1.0.2 update only (the newest). NOT READY: plays
+        // the opening, quiz, names and Tiny Woods B1F (Dec 24); the rescue
+        // base, saving and continuing are untested: do not merge before.
+        base: false,
+        update: Some((131072, "1.0.2")),
+        also: &[],
+        dlc: &[],
+        builds: &[(131072, "3AB632DEE82D59448599B2291F30994A00000000")],
+    },
+    Tested {
         title_id: 0x01007960049a0000,
         // Played with its 1.2 update only: the opening, the title and
         // menus, a new game through the prologue's cutscenes and combat
@@ -393,6 +452,15 @@ pub const TESTED: &[Tested] = &[
         also: &[],
         dlc: &[],
         builds: &[(131072, "F19B2E01E1794F933A9720C1404BB6F600000000")],
+    },
+    Tested {
+        title_id: 0x01004a4010fea000,
+        // Played with its 1.2.0 update only.
+        base: false,
+        update: Some((131072, "1.2.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(131072, "B47CC79B88B7091EA514B2B725C50AE01C6F00DF")],
     },
     Tested {
         title_id: 0x01006d0017f7a000,
@@ -430,6 +498,145 @@ pub const TESTED: &[Tested] = &[
         also: &[],
         dlc: &[],
         builds: &[(393216, "2E90F0815B1F92A1CBF013B3F4D358F41D729F4E")],
+    },
+    Tested {
+        title_id: 0x010051f0207b2000,
+        // Played with its 1.0.4 update only.
+        base: false,
+        update: Some((262144, "1.0.4")),
+        also: &[],
+        dlc: &[],
+        builds: &[(262144, "B39FEF373FB12154385D012AAB3BC99EF2944470")],
+    },
+    Tested {
+        title_id: 0x0100554023408000,
+        // FireRed and LeafGreen (FIRERED_LEAFGREEN): one program, the game
+        // without updates (v0) for every title. FireRed (English): played on Windows (Dec 24) at 60 fps with sound: a new game to the first battle, saving and continuing.
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "6A339FE6032F5ECD91685850803C6EEA146A9539")],
+    },
+    Tested {
+        title_id: 0x01004b3023412000,
+        // FireRed (French): a new game to Pallet Town and saving (Dec 24).
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "26495A5EACB806A9494EDA71F11F963A71C61192")],
+    },
+    Tested {
+        title_id: 0x01007f8023416000,
+        // FireRed (German): a new game to Pallet Town and saving (Dec 24).
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "21F91CE6A1F4AE0DB849896FEFBF0022AAC3438D")],
+    },
+    Tested {
+        title_id: 0x010092302342a000,
+        // FireRed (Italian): a new game to Pallet Town and saving (Dec 24).
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "25C4FA137A27DBF1FFC3381CB5DFD0E86C63530C")],
+    },
+    Tested {
+        title_id: 0x01006fa0233f8000,
+        // FireRed (Japanese): a new game to Pallet Town and saving (Dec 24).
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "75A8220063890BCDD83FEE1989CF8532526978B2")],
+    },
+    Tested {
+        title_id: 0x0100eb702342c000,
+        // FireRed (Spanish): a new game to Pallet Town and saving (Dec 24).
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "6C9770F51B9FF125BD42AE27039974CBE178C136")],
+    },
+    Tested {
+        title_id: 0x010034d02340e000,
+        // LeafGreen (English): a new game to Pallet Town and saving (Dec 24).
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "A8DD9BCC29745AE5BE9635A11A42DCBD90071181")],
+    },
+    Tested {
+        title_id: 0x010087c02342e000,
+        // LeafGreen (French): a new game to Pallet Town and saving (Dec 24).
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "0AD290130BA7A758616755DC235334DC52FBEECD")],
+    },
+    Tested {
+        title_id: 0x0100fd6023430000,
+        // LeafGreen (German): a new game to Pallet Town and saving (Dec 24).
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "0ADB6989E3B08EC716FCDF72A09705EA9ADE7D61")],
+    },
+    Tested {
+        title_id: 0x01005c7023432000,
+        // LeafGreen (Italian): a new game to Pallet Town and saving (Dec 24).
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "BB9F6993C7D8588BD7625BAB034F5D064B1C8303")],
+    },
+    Tested {
+        title_id: 0x0100f1e0233fa000,
+        // LeafGreen (Japanese): a new game to Pallet Town and saving (Dec 24).
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "649312BB01B5B6575D1C2AE4F9A1D0107099B577")],
+    },
+    Tested {
+        title_id: 0x01002b5023434000,
+        // LeafGreen (Spanish): a new game to Pallet Town and saving (Dec 24).
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "785613AB702742692DA85C2B6B92679511BCB22B")],
+    },
+    Tested {
+        title_id: 0x010003f003a34000,
+        // Played with its 1.0.2 update only: the intro, a new game, the
+        // house, Pallet Town, Oak on Route 1, catching the partner, the lab,
+        // saving and continuing.
+        base: false,
+        update: Some((131072, "1.0.2")),
+        also: &[],
+        dlc: &[],
+        builds: &[(131072, "C208DB6A4EF4361F28B8402BE0F7CD9A00000000")],
+    },
+    Tested {
+        title_id: 0x0100187003a36000,
+        // The same code as Let's Go, Pikachu! in a build of its own; played
+        // with its 1.0.2 update only: the intro, a new game, saving.
+        base: false,
+        update: Some((131072, "1.0.2")),
+        also: &[],
+        dlc: &[],
+        builds: &[(131072, "5831EC64D6B696FD69E69505821B97B100000000")],
     },
 ];
 
@@ -586,14 +793,21 @@ impl std::fmt::Display for Refusal {
                 f,
                 "This game ({title_id:016X}) isn't supported by Homeport yet, so it can't be prepared. \
                  Every game needs its own work before it plays. \
-                 You can vote for the games you want next on our Discord, in #vote-next-game."
+                 Ask for it on our Discord (discord.gg/J3yEhxJBUa) in #game-requests, or give it a thumbs-up \
+                 there if someone already has. #supported-games lists every game Homeport can prepare and \
+                 the update each one needs."
             ),
             Refusal::WrongVersion { title_id, have } => {
                 let t = tested(*title_id).expect("a supported game");
                 let game = name(*title_id).unwrap_or("This game");
                 let need = needs(t);
                 let verb = if t.allowed().len() == 1 { "needs" } else { "needs one of" };
-                write!(f, "{game} {verb} {need}; your files are {have}. {}", what_to_do(t, have))
+                write!(
+                    f,
+                    "{game} {verb} {need}; your files are {have}. {} \
+                     #supported-games on our Discord (discord.gg/J3yEhxJBUa) lists the update each game needs.",
+                    what_to_do(t, have)
+                )
             }
             Refusal::WrongBuild { title_id, have, found, expected } => {
                 let game = name(*title_id).unwrap_or("This game");
@@ -642,7 +856,11 @@ mod tests {
         let s3 = 0x0100c2500fc20000;
         assert_eq!(check(s3, 0, None, None), Err(Refusal::NotSupported { title_id: s3 }));
         let m = check(s3, 1507328, None, None).unwrap_err().to_string();
-        assert!(m.contains("isn't supported") && m.contains("#vote-next-game"), "{m}");
+        assert!(m.contains("isn't supported") && m.contains("#game-requests") && m.contains("discord.gg/J3yEhxJBUa"), "{m}");
+        assert!(!m.contains("#vote-next-game"));
+        // A wrong version points to the list of updates.
+        let w = Refusal::WrongVersion { title_id: TESTED[0].title_id, have: "update 9.9.9".into() }.to_string();
+        assert!(w.ends_with("#supported-games on our Discord (discord.gg/J3yEhxJBUa) lists the update each game needs."), "{w}");
         assert!(!m.contains(OVERRIDE));
         // The override lets it through.
         assert_eq!(gate(true, s3, 0, None, None), Ok(()));
@@ -671,7 +889,8 @@ mod tests {
         assert_eq!(
             m,
             "Final Fantasy Resonance needs update 1.0.1; your files are 1.0.0 (no update). \
-             Add the 1.0.1 update file and press Prepare game again."
+             Add the 1.0.1 update file and press Prepare game again. \
+             #supported-games on our Discord (discord.gg/J3yEhxJBUa) lists the update each game needs."
         );
         assert_eq!(version_in_name("FINAL FANTASY RESONANCE [0100606026F12800][v65536][1.0.1][UPD].nsp").as_deref(), Some("1.0.1"));
     }
@@ -696,7 +915,8 @@ mod tests {
             m,
             "Animal Crossing: New Horizons needs one of 1.0.0 (no update), update 2.0.6 or update 3.0.3; \
              your files are update 3.0.1. Remove the update 3.0.1 file or replace it with one of those update files (best: 3.0.3), \
-             and press Prepare game again."
+             and press Prepare game again. \
+             #supported-games on our Discord (discord.gg/J3yEhxJBUa) lists the update each game needs."
         );
     }
 
@@ -706,13 +926,15 @@ mod tests {
         assert_eq!(
             m,
             "Pokémon Legends: Arceus needs update 1.1.1; your files are 1.0.0 (no update). \
-             Add the 1.1.1 update file and press Prepare game again."
+             Add the 1.1.1 update file and press Prepare game again. \
+             #supported-games on our Discord (discord.gg/J3yEhxJBUa) lists the update each game needs."
         );
         let m = check(ARCEUS, 327680, None, Some("1.2.0")).unwrap_err().to_string();
         assert_eq!(
             m,
             "Pokémon Legends: Arceus needs update 1.1.1; your files are update 1.2.0. \
-             Replace the update 1.2.0 file with the 1.1.1 update file and press Prepare game again."
+             Replace the update 1.2.0 file with the 1.1.1 update file and press Prepare game again. \
+             #supported-games on our Discord (discord.gg/J3yEhxJBUa) lists the update each game needs."
         );
         let m = check(ARCEUS, 327680, None, None).unwrap_err().to_string();
         assert!(m.contains("your files are update 5 (version number 327680). Replace the update 5 (version number 327680) file"), "{m}");
@@ -782,6 +1004,18 @@ mod tests {
     }
 
     #[test]
+    fn lets_go_pikachu_and_eevee_need_1_0_2_and_their_own_builds() {
+        const PIKACHU: u64 = 0x010003f003a34000;
+        const EEVEE: u64 = 0x0100187003a36000;
+        assert_eq!(name(PIKACHU), Some("Pokémon: Let's Go, Pikachu!"));
+        assert_eq!(check(PIKACHU, 131072, Some("C208DB6A4EF4361F28B8402BE0F7CD9A00000000"), None), Ok(()));
+        assert_eq!(check(EEVEE, 131072, Some("5831EC64D6B696FD69E69505821B97B100000000"), None), Ok(()));
+        // Each twin's build is its own: the other's main module is refused.
+        assert!(matches!(check(EEVEE, 131072, Some("C208DB6A4EF4361F28B8402BE0F7CD9A00000000"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(PIKACHU, 0, None, None).is_err());
+    }
+
+    #[test]
     fn groove_coaster_future_performers_needs_1_0_15() {
         const GCFP: u64 = 0x01003f80212d8000;
         assert_eq!(name(GCFP), Some("Groove Coaster Future Performers"));
@@ -809,7 +1043,8 @@ mod tests {
         assert_eq!(
             m,
             "Groove Coaster: Wai Wai Party!!!! needs one of update 1.0.21 or update 1.0.22; your files are 1.0.0 (no update). \
-             Add one of those update files (best: 1.0.22) and press Prepare game again."
+             Add one of those update files (best: 1.0.22) and press Prepare game again. \
+             #supported-games on our Discord (discord.gg/J3yEhxJBUa) lists the update each game needs."
         );
         // The dump's name puts the version number without a "v".
         assert_eq!(
@@ -852,7 +1087,8 @@ mod tests {
         assert_eq!(
             m,
             "Mario Kart 8 Deluxe needs update 4.0.1; your files are 1.0.0 (no update). \
-             Add the 4.0.1 update file and press Prepare game again."
+             Add the 4.0.1 update file and press Prepare game again. \
+             #supported-games on our Discord (discord.gg/J3yEhxJBUa) lists the update each game needs."
         );
         assert_eq!(tested(MK8D).unwrap().dlc, &[(0x0100152000023001, "Booster Course Pass")]);
     }
@@ -882,6 +1118,17 @@ mod tests {
         // The base game's (1.0.0) is another build.
         assert!(matches!(check(STRIKERS, 393216, Some("DFBC95E3F21EE63250792C41C3B6E8FDA374D99C"), None), Err(Refusal::WrongBuild { .. })));
         assert!(matches!(check(STRIKERS, 0, None, None), Err(Refusal::WrongVersion { .. })));
+    }
+
+    #[test]
+    fn tomodachi_life_needs_its_1_0_4_update() {
+        const TOMODACHI: u64 = 0x010051f0207b2000;
+        assert_eq!(name(TOMODACHI), Some("Tomodachi Life: Living the Dream"));
+        assert_eq!(check(TOMODACHI, 262144, None, Some("1.0.4")), Ok(()));
+        // The main module's build ID as the 1.0.4 update's NSO header has it.
+        assert_eq!(check(TOMODACHI, 262144, Some("b39fef373fb12154385d012aab3bc99ef2944470000000000000000000000000"), None), Ok(()));
+        assert!(matches!(check(TOMODACHI, 262144, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(matches!(check(TOMODACHI, 0, None, None), Err(Refusal::WrongVersion { .. })));
     }
 
     #[test]
@@ -928,6 +1175,19 @@ mod tests {
     }
 
     #[test]
+    fn bayonetta_3_needs_its_1_2_update() {
+        const BAYONETTA_3: u64 = 0x01004a4010fea000;
+        assert_eq!(name(BAYONETTA_3), Some("Bayonetta 3"));
+        assert_eq!(check(BAYONETTA_3, 131072, None, Some("1.2.0")), Ok(()));
+        // The main module's build ID as the update's NSO header has it.
+        assert_eq!(check(BAYONETTA_3, 131072, Some("b47cc79b88b7091ea514b2b725c50ae01c6f00df000000000000000000000000"), None), Ok(()));
+        // Another build under the same number, the game alone, the update before.
+        assert!(matches!(check(BAYONETTA_3, 131072, Some("F19B2E01E1794F933A9720C1404BB6F600000000"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(matches!(check(BAYONETTA_3, 0, None, None), Err(Refusal::WrongVersion { .. })));
+        assert!(matches!(check(BAYONETTA_3, 65536, None, None), Err(Refusal::WrongVersion { .. })));
+    }
+
+    #[test]
     fn mario_and_luigi_brothership_is_the_game_without_updates() {
         const ML: u64 = 0x01006d0017f7a000;
         assert_eq!(name(ML), Some("Mario & Luigi: Brothership"));
@@ -961,6 +1221,43 @@ mod tests {
         assert_eq!(check(SP, 131072, Some("3c70cae153df0b4f8a7b24c60fd8d0e700000000000000000000000000000000"), None), Ok(()));
         assert!(matches!(check(SP, 196608, Some("3C70CAE153DF0B4F8A7B24C60FD8D0E7"), None), Err(Refusal::WrongBuild { .. })));
         assert!(matches!(check(SP, 0, None, None), Err(Refusal::WrongVersion { .. })));
+    }
+
+    #[test]
+    fn brilliant_diamond_takes_1_3_0_its_own_build() {
+        const BD: u64 = 0x0100000011d90000;
+        assert_eq!(name(BD), Some("Pokémon Brilliant Diamond"));
+        assert_eq!(check(BD, 393216, None, Some("1.3.0")), Ok(()));
+        // The main module's build ID as the update's NSO header has it.
+        assert_eq!(check(BD, 393216, Some("94ceae325c205c4b9d6f7235552f28fd00000000000000000000000000000000"), None), Ok(()));
+        // Shining Pearl's 1.3.0 code is another build.
+        assert!(matches!(check(BD, 393216, Some("5D3A3B56321FFD4CB5B5AEDC62550AFB"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(matches!(check(BD, 196608, None, None), Err(Refusal::WrongVersion { .. })));
+        assert!(matches!(check(BD, 0, None, None), Err(Refusal::WrongVersion { .. })));
+    }
+
+    #[test]
+    fn firered_and_leafgreen_take_each_titles_own_build() {
+        const FR_EN: u64 = 0x0100554023408000;
+        const LG_JA: u64 = 0x0100f1e0233fa000;
+        for id in FIRERED_LEAFGREEN {
+            assert!(is_supported(u64::from_str_radix(id, 16).unwrap()), "{id}");
+        }
+        assert_eq!(name(FR_EN), Some("Pokémon FireRed (English)"));
+        assert_eq!(check(FR_EN, 0, Some("6a339fe6032f5ecd91685850803c6eea146a9539000000000000000000000000"), None), Ok(()));
+        assert_eq!(check(LG_JA, 0, Some("649312BB01B5B6575D1C2AE4F9A1D0107099B577"), None), Ok(()));
+        // Another language's program, same addresses but for its text.
+        assert!(matches!(check(FR_EN, 0, Some("A8DD9BCC29745AE5BE9635A11A42DCBD90071181"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(matches!(check(FR_EN, 65536, None, None), Err(Refusal::WrongVersion { .. })));
+    }
+
+    #[test]
+    fn rescue_team_dx_takes_1_0_2() {
+        const PMD: u64 = 0x01003d200baa2000;
+        assert_eq!(name(PMD), Some("Pokémon Mystery Dungeon: Rescue Team DX"));
+        assert_eq!(check(PMD, 131072, None, Some("1.0.2")), Ok(()));
+        assert_eq!(check(PMD, 131072, Some("3ab632dee82d59448599b2291f30994a00000000000000000000000000000000"), None), Ok(()));
+        assert!(matches!(check(PMD, 0, None, None), Err(Refusal::WrongVersion { .. })));
     }
 
     #[test]

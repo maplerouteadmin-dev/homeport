@@ -128,7 +128,7 @@ pub fn choose(folder: &Path, index: u32) -> Result<(), String> {
         return Err("That game isn't prepared: Prepare the game again.".into());
     }
     let text = serde_json::json!({ "program": index }).to_string();
-    std::fs::write(&path, text).map_err(|e| format!("Couldn't keep the choice: {e}"))
+    swrc_profiles::write_atomic(&path, text.as_bytes()).map_err(|e| format!("Couldn't keep the choice: {e}"))
 }
 
 /// The words said once the choice is made.

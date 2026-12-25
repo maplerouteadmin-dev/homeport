@@ -160,7 +160,8 @@ pub struct Surface {
     pub width: u32,
     pub height: u32,
     pub format: u32,
-    /// log2 block height in GOBs (block linear) ...
+    /// log2 block height in GOBs (block linear; bits 4 up: log2 of what a
+    /// sparse texture's rows are padded to, layout::Layout::tile_w) ...
     pub tile_h: u32,
     /// ... or the row pitch in bytes (linear; 0 = block linear).
     pub stride: u32,
@@ -294,8 +295,9 @@ impl Surface {
         // compressing a picture it drew. Mario Golf's Mii faces: a 512x512
         // mask drawn as RGBA8 is packed into BC3 by drawing the top-left
         // 128x128 texels of the BC3 texture viewed as RGBA32UI; the face then
-        // samples the BC3 texture.
-        let plain = |s: &Surface| !is_depth(s.format) && !is_astc(s.format) && s.kind == Kind::Tex2D && s.layer_count() == 1 && s.level_count() == 1;
+        // samples the BC3 texture. (Tomodachi Life's portraits: the same,
+        // each of nine mip levels.)
+        let plain = |s: &Surface| !is_depth(s.format) && !is_astc(s.format) && s.kind == Kind::Tex2D && s.layer_count() == 1;
         is_compressed(self.format) != is_compressed(o.format)
             && plain(self)
             && plain(o)
@@ -387,9 +389,16 @@ impl Surface {
 
     fn tiles(&self) -> layout::Layout {
         layout::Layout {
-            tile_h: self.tile_h,
+            tile_h: self.tile_h & 0xF,
+            tile_w: self.tile_h >> 4,
             ..Default::default()
         }
+    }
+
+    /// GOB columns of a row of blocks.
+    fn row_gobs(&self, bpp: u32) -> u64 {
+        let (w, h) = self.blocks();
+        layout::row_gobs(w, h, bpp, self.tile_h & 0xF, self.tile_h >> 4)
     }
 
     /// Bytes of all levels of one layer.
@@ -415,7 +424,10 @@ impl Surface {
         let tile_h = if self.stride != 0 {
             0
         } else {
-            layout::adj_tile(self.tile_h, 8, h.div_ceil(bh))
+            // (The padding stays with a level as high as a block: only
+            // those have any, `layout::row_gobs`.)
+            let th = layout::adj_tile(self.tile_h & 0xF, 8, h.div_ceil(bh));
+            if th == self.tile_h & 0xF && h.div_ceil(bh) > 8 << th { self.tile_h } else { th }
         };
         let off = if level == 0 {
             0
@@ -441,13 +453,13 @@ impl Surface {
 
     /// Bytes of level 0 in guest memory (`bpp`: bytes per block).
     pub fn guest_size(&self, bpp: u32) -> u64 {
-        let (w, h) = self.blocks();
+        let (_, h) = self.blocks();
         if self.stride != 0 {
             return self.stride as u64 * h as u64;
         }
-        let row = (w * bpp).div_ceil(64) as u64 * 64;
-        let rows = (h as u64).div_ceil(8 << self.tile_h) * (8 << self.tile_h);
-        row * rows
+        let th = self.tile_h & 0xF;
+        let rows = (h as u64).div_ceil(8 << th) * (8 << th);
+        self.row_gobs(bpp) * 64 * rows
     }
 
     /// Bytes of level 0 tightly packed.
@@ -486,9 +498,10 @@ impl Surface {
             }
             return;
         }
-        let gob_cols = (row as u64).div_ceil(64);
-        let rows_per_block = 8u64 << self.tile_h;
-        let block_bytes = 512u64 << self.tile_h;
+        let gob_cols = self.row_gobs(bpp);
+        let th = self.tile_h & 0xF;
+        let rows_per_block = 8u64 << th;
+        let block_bytes = 512u64 << th;
         for (i, y) in (y0..y1).enumerate() {
             let y = y as u64;
             let yy = y % 8;
@@ -657,6 +670,8 @@ pub struct Image {
     /// An ASTC texture the GPU cannot sample: an RGBA8 image, decoded on
     /// the CPU when loaded (`super::astc`).
     pub astc: bool,
+    /// That one encoded again as BC7 (`super::astc_bc7`).
+    pub bc7: bool,
     /// Made with storage usage (`super::storage_images`): shaders may load,
     /// store and do atomics on it.
     pub storage: bool,
@@ -667,6 +682,10 @@ pub struct Image {
     /// A colour image the GPU can sample but not render to (NVIDIA:
     /// B5G6R5, which is NVN's RGB565).
     pub sampled_only: bool,
+    /// Device memory it takes.
+    pub bytes: u64,
+    /// The submission that last used it (`Backend::make_room`).
+    pub used: u64,
 }
 
 /// Whether a render target of this shape may be rendered at the resolution
@@ -815,7 +834,19 @@ impl Image {
         };
         // ASTC without GPU support: decoded to RGBA8 when loaded.
         let astc = supported.is_err() && is_astc(surface.format);
-        let format = if astc {
+        // (Or, per game, encoded again as BC7: `super::bc7`.)
+        let bc7 = if surface.format >= 0x79 + 14 { vk::Format::BC7_SRGB_BLOCK } else { vk::Format::BC7_UNORM_BLOCK };
+        let bc7 = (astc
+            && super::astc_bc7()
+            && unsafe {
+                dev.instance
+                    .get_physical_device_image_format_properties(dev.physical, bc7, image_type, vk::ImageTiling::OPTIMAL, usage, base_flags)
+            }
+            .is_ok())
+        .then_some(bc7);
+        let format = if let Some(f) = bc7 {
+            f
+        } else if astc {
             if surface.format >= 0x79 + 14 {
                 vk::Format::R8G8B8A8_SRGB
             } else {
@@ -855,7 +886,7 @@ impl Image {
         let mt = dev
             .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
             .ok_or("no device memory type")?;
-        let (memory, offset, heap) = match heap_alloc(d, mt, req.size, req.alignment) {
+        let (memory, offset, heap) = match heap_alloc(d, mt, req.size, req.alignment, !is_compressed(surface.format) && surface.level_count() == 1) {
             Ok(r) => r,
             Err(e) => {
                 unsafe { d.destroy_image(image, None) };
@@ -934,6 +965,9 @@ impl Image {
             looped,
             loop_refused: false,
             sampled_only,
+            bc7: bc7.is_some(),
+            bytes: req.size,
+            used: 0,
         })
     }
 
@@ -1275,8 +1309,11 @@ fn release(free: &mut Vec<(u64, u64)>, offset: u64, size: u64) {
     }
 }
 
-fn heap_alloc(d: &ash::Device, mt: u32, size: u64, align: u64) -> Result<(vk::DeviceMemory, u64, Option<HeapSlot>), String> {
+fn heap_alloc(d: &ash::Device, mt: u32, size: u64, align: u64, needed: bool) -> Result<(vk::DeviceMemory, u64, Option<HeapSlot>), String> {
     let dedicated = |size: u64| {
+        // (An image with one level that isn't compressed is what games draw
+        // into.)
+        if needed { super::room::check_needed(size)? } else { super::room::check(size)? }
         unsafe { d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(mt), None) }
             .map_err(|e| format!("vkAllocateMemory: {e}"))
     };
@@ -1301,13 +1338,42 @@ fn heap_alloc(d: &ash::Device, mt: u32, size: u64, align: u64) -> Result<(vk::De
         free: vec![(0, BLOCK_SIZE)],
     };
     let at = fit(&mut b.free, size, align).expect("a new block fits a small image");
-    heap.push(b);
-    Ok((memory, at, Some(HeapSlot(heap.len() - 1, at, size))))
+    // (In the place of a block given back, if there is one.)
+    let i = heap.iter().position(|b| b.memory == vk::DeviceMemory::null()).unwrap_or(heap.len());
+    if i == heap.len() {
+        heap.push(b);
+    } else {
+        heap[i] = b;
+    }
+    Ok((memory, at, Some(HeapSlot(i, at, size))))
 }
 
 fn heap_free(slot: HeapSlot) {
     if let Some(b) = HEAP.lock().unwrap().get_mut(slot.0) {
         release(&mut b.free, slot.1, slot.2);
+    }
+}
+
+/// Bytes free inside the shared blocks: device memory the driver counts as
+/// used, but new images are placed in.
+pub fn heap_unused() -> u64 {
+    HEAP.lock().unwrap().iter().flat_map(|b| b.free.iter().map(|f| f.1)).sum()
+}
+
+/// Gives blocks with no image left in them back to the driver, but the
+/// first `keep`. (Their places stay: images name their block by number.)
+pub fn heap_trim(d: &ash::Device, keep: usize) {
+    let mut kept = 0;
+    for b in HEAP.lock().unwrap().iter_mut() {
+        if b.free != [(0, BLOCK_SIZE)] {
+            continue;
+        }
+        kept += 1;
+        if kept > keep {
+            unsafe { d.free_memory(b.memory, None) };
+            b.memory = vk::DeviceMemory::null();
+            b.free.clear();
+        }
     }
 }
 
@@ -1351,20 +1417,24 @@ pub fn copy_all(d: &ash::Device, cb: vk::CommandBuffer, src: &Image, dst: &Image
 
 /// Copies a compressed image into an uncompressed one of one texel per
 /// block or back (`Surface::aliases`): the uncompressed one holds the
-/// blocks in its top-left texels.
+/// blocks in its top-left texels, at every level.
 pub fn copy_blocks(d: &ash::Device, cb: vk::CommandBuffer, src: &Image, dst: &Image) {
     let compressed = if is_compressed(src.surface.format) { src } else { dst };
     let (bw, bh) = block_dims(compressed.surface.format);
-    let (w, h) = compressed.dims(0);
-    // The extent is in the source's texels.
-    let (ew, eh) = if is_compressed(src.surface.format) { (w, h) } else { (w.div_ceil(bw), h.div_ceil(bh)) };
-    let sub = |img: &Image| vk::ImageSubresourceLayers::default().aspect_mask(img.aspect()).mip_level(0).layer_count(1);
-    let region = vk::ImageCopy::default().src_subresource(sub(src)).dst_subresource(sub(dst)).extent(vk::Extent3D {
-        width: ew,
-        height: eh,
-        depth: 1,
-    });
-    unsafe { d.cmd_copy_image(cb, src.image, vk::ImageLayout::GENERAL, dst.image, vk::ImageLayout::GENERAL, &[region]) };
+    let regions: Vec<vk::ImageCopy> = (0..src.levels.min(dst.levels))
+        .map(|l| {
+            let (w, h) = compressed.dims(l);
+            // The extent is in the source's texels.
+            let (ew, eh) = if is_compressed(src.surface.format) { (w, h) } else { (w.div_ceil(bw), h.div_ceil(bh)) };
+            let sub = |img: &Image| vk::ImageSubresourceLayers::default().aspect_mask(img.aspect()).mip_level(l).layer_count(1);
+            vk::ImageCopy::default().src_subresource(sub(src)).dst_subresource(sub(dst)).extent(vk::Extent3D {
+                width: ew,
+                height: eh,
+                depth: 1,
+            })
+        })
+        .collect();
+    unsafe { d.cmd_copy_image(cb, src.image, vk::ImageLayout::GENERAL, dst.image, vk::ImageLayout::GENERAL, &regions) };
 }
 
 /// Blits every level and layer of `src` into `dst` (images of one surface
@@ -1574,5 +1644,22 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    /// A BC3 texture and the RGBA32UI target its blocks are drawn into are
+    /// one memory, mip levels and all; another shape or block size isn't.
+    #[test]
+    fn a_compressed_texture_aliases_its_block_target() {
+        let s = |format, levels| Surface::texture(0x1000, 256, 256, format, 3, 0, 1, levels, 1, 0);
+        for levels in [1, 9] {
+            assert!(s(0x48, levels).aliases(&s(0x2F, levels)) && s(0x2F, levels).aliases(&s(0x48, levels)));
+        }
+        assert!(!s(0x2F, 9).aliases(&s(0x48, 1)));
+        assert!(!s(0x25, 9).aliases(&s(0x48, 9)));
     }
 }
