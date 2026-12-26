@@ -1,6 +1,6 @@
 [package]
 name = "swrc-recomp"
-version = "0.4.6"
+version = "0.4.7"
 edition = "2024"
 
 [dependencies]
@@ -19,7 +19,7 @@ swrc-formats = { path = "../swrc-formats" }
 # Compilers stop when the build does (a job that kills its processes on
 # close; the parent-death signal on Linux).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

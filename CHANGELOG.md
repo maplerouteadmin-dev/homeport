@@ -4,6 +4,36 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.7 (25 December 2026)
+
+Building games on PCs with 16 GB of memory.
+
+What is fixed:
+
+- **Preparing a big game no longer fills a 16 GB PC's memory on Windows.**
+  With Microsoft's C compiler (what Homeport installs when no other is
+  there), the Build step started one compiler per processor core with no
+  look at memory: Animal Crossing went to 99% memory and the PC crawled
+  for over an hour. Now each file is compiled on its own, only while
+  there is memory for it, and all compilers together stay below what was
+  free when the step began. A file that needs more is built again on its
+  own after the others, then with lighter optimisation if it still
+  doesn't fit, instead of the PC swapping. The Build step says when it
+  builds fewer files at once to fit in memory, and warns when memory is
+  almost full.
+- **Animal Crossing 3.0.3's two giant code files (372 and 268 MB) are
+  written as many small ones**, which compile side by side in far less
+  memory. Only files over 128 MB are cut, between functions; other games'
+  code doesn't change. With Microsoft's compiler those pieces get lighter
+  optimisation (minutes instead of hours; the game still runs at 30 fps).
+- **The Build step no longer says "almost done" at 47%.** It counts
+  files with every compiler now, and says "almost done" only near the end.
+- **A build that runs out of memory says so**, with what to do, instead of
+  "could not finish building the game".
+- **A C compiler that can't start is no longer blamed on a failing drive**
+  (seen on a SteamOS handheld): the error says the compiler couldn't
+  start, and how to repair its setup.
+
 ## 0.4.6 (25 December 2026)
 
 Errors that say why and how to fix it, a quick Prepare again after

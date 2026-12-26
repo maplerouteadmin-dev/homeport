@@ -307,7 +307,7 @@ pub fn build_with_flags(
             stamp_text += " ";
             stamp_text += f;
         }
-        // Only clang-cl compiles each file on its own (set_at_o0 needs that).
+        // Only clang-cl may build some files at -O0 (set_at_o0).
         if partial() && !clang {
             return Err(Error::Compile("only some files can be built again with clang or gcc, not with MSVC".into()));
         }
@@ -321,8 +321,16 @@ pub fn build_with_flags(
             manifest.record(dir, &o, fps.get(s).map_or("", String::as_str));
         };
         if !stale.is_empty() {
-            if clang {
-                run_parallel(&tool, dir, &stale, &flags, None, &record, progress)?;
+            // MSVC too: one cl.exe per file, through the memory check, the
+            // slow-file and out-of-memory retries and the file count. A
+            // single `cl /MP` started one compiler per core with no look at
+            // memory: Animal Crossing on a 16 GB PC went to 99% memory and
+            // swapped for over an hour. /MP stays in the recipe (it doesn't
+            // change the code), so objects built before are still used.
+            // SWRC_MSVC_MP=1: the old single /MP run.
+            if clang || std::env::var("SWRC_MSVC_MP").map_or(true, |v| v != "1") {
+                let per_file: Vec<&str> = flags.iter().copied().filter(|f| *f != "/MP").collect();
+                run_parallel(&tool, dir, &stale, &per_file, None, &record, progress)?;
             } else {
                 let mut c = quiet(tool.to_command());
                 c.current_dir(dir).args(&flags).args(&stale);
@@ -879,7 +887,12 @@ fn run_parallel(
     let done = AtomicU64::new(0);
     let files_done = AtomicUsize::new(0);
     let errors = Mutex::new(String::new());
-    let retry_alone: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+    // (file, whether to try its own flags first: the compiler said it ran
+    // out of memory itself, rather than being stopped from outside).
+    let retry_alone: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+    // Files MSVC ran out of heap on beside others: back in the queue once,
+    // with what they had reached (and half again) as their estimate.
+    let raised: Mutex<HashMap<String, u64>> = Mutex::new(HashMap::new());
     // The files built with less optimisation than asked for (see LIGHT_LIST).
     let lighter_files: Mutex<Vec<LightFile>> = Mutex::new(Vec::new());
     let mut threads = std::env::var("SWRC_BUILD_JOBS")
@@ -887,6 +900,8 @@ fn run_parallel(
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| default_jobs(std::thread::available_parallelism().map_or(4, |n| n.get()), mem_gate().total));
     let gate = mem_gate();
+    // MSVC itself (not clang-cl): its own memory estimate.
+    let msvc_cl = flags.contains(&"/c") && !tool.path().to_string_lossy().to_ascii_lowercase().contains("clang");
     // The compilers that may run here at once: when the PC refuses the files
     // or goes away, each of its connections goes on as a compiler here, and
     // there can be more of them than this machine has threads.
@@ -923,15 +938,22 @@ fn run_parallel(
     }
     let tool_args: Vec<String> = tool.args().iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let remote_count = remotes.len();
-    let slow = slow_limit();
+    // MSVC does about three times clang-cl's work on this code, and its
+    // back end runs four threads, so its compiler time runs about four
+    // times the clock: twelve times the limit (an hour of compiler time,
+    // about 15 minutes on the clock). At clang-cl's limit Animal Crossing
+    // 3.0.3's 30 MB and 76 MB files went lighter after 73 and 97 s on the
+    // clock, at three times it the 76 MB one after 233 s (alone at /O2 it
+    // finishes in 509 s).
+    let slow = slow_limit() * if msvc_cl { 12 } else { 1 };
     let light = light_flags(flags);
     progress("compile", 0, total);
     progress("compile.files", 0, jobs.len() as u64);
     std::thread::scope(|sc| {
         let workers: Vec<Option<crate::remote::Conn>> = remotes.into_iter().map(Some).chain((0..threads.max(1)).map(|_| None)).collect();
         for mut remote in workers {
-            let (queue, done, files_done, errors, retry_alone, light, tool_args, lighter_files, here, helper) =
-                (&queue, &done, &files_done, &errors, &retry_alone, &light, &tool_args, &lighter_files, &here, &helper);
+            let (queue, done, files_done, errors, retry_alone, light, tool_args, lighter_files, here, helper, raised) =
+                (&queue, &done, &files_done, &errors, &retry_alone, &light, &tool_args, &lighter_files, &here, &helper, &raised);
             let done_ok = &done_ok;
             sc.spawn(move || {
                 loop {
@@ -963,10 +985,19 @@ fn run_parallel(
                         }
                         *here.1.wait_while(here.0.lock().unwrap(), |free| *free == 0).unwrap() -= 1;
                         // Not before there is memory for it (see MemGate).
-                        let room = gate.acquire(src, gate.estimate(*size));
+                        let est = if msvc_cl { gate.learned(msvc_estimate(*size, gate.total), *size) } else { gate.estimate(*size) };
+                        let est = est.max(raised.lock().unwrap().get(src.as_str()).copied().unwrap_or(0));
+                        let room = gate.acquire(src, est);
                         let mut c = quiet(tool.to_command());
                         c.current_dir(dir).args(flags).arg(src);
                         let result = run_limited(c, limit);
+                        // What it took (or had when it ran out of heap: at
+                        // least that much) teaches the next estimates.
+                        if matches!(&result, Ok(Some((ok, out))) if *ok || heap_exhausted(out))
+                            && let Some(peak) = LAST_PEAK.with(|p| p.get())
+                        {
+                            gate.learn(*size, peak);
+                        }
                         drop(room);
                         *here.0.lock().unwrap() += 1;
                         here.1.notify_one();
@@ -982,7 +1013,7 @@ fn run_parallel(
                     // below 30 fps.
                     let marked: Option<Vec<&str>> = light
                         .as_ref()
-                        .filter(|_| is_marked_light(&dir.join(src)))
+                        .filter(|_| is_marked_light(&dir.join(src)) || msvc_cl && starts_with_mark(&dir.join(src), SPLIT_MARK))
                         .map(|l| l.iter().map(String::as_str).collect());
                     // Asked for at -O0 (set_at_o0): straight away, no limit.
                     let forced: Option<Vec<&str>> =
@@ -1032,6 +1063,44 @@ fn run_parallel(
                         matches!(r, Ok(Some((false, out))) if out.contains("PLEASE submit a bug report") || out.contains("internal compiler error") || out.contains("fatal error C1001") || out.contains("probably out of memory"))
                     };
                     let msvc_style = flags.contains(&"/c");
+                    // MSVC out of its heap (C1060/C1002: too many compilers
+                    // at once for the memory, see compiler_job): once more
+                    // beside the others, waiting for room for what it
+                    // reached; then on its own after the others, with the
+                    // same optimisation first.
+                    if matches!(&result, Ok(Some((false, out))) if heap_exhausted(out)) {
+                        let reached = LAST_PEAK.with(|p| p.get()).unwrap_or(0);
+                        // It reached (nearly) all one compiler may have: the
+                        // same again won't fit beside others, and alone
+                        // would hold everything for long. Lighter
+                        // optimisation, on its own after the others (Animal
+                        // Crossing's swrc_funcs_37.c-41.c, 7 MB of C, pass
+                        // 9 GB at /O2).
+                        #[cfg(windows)]
+                        if compiler_job::each().is_some_and(|l| reached >= l / 10 * 8) {
+                            eprintln!("{src}: the compiler ran out of memory: building it again with lighter optimisation after the others");
+                            retry_alone.lock().unwrap().push((src.clone(), false));
+                            done.fetch_add(*size, Ordering::Relaxed);
+                            files_done.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let first = {
+                            let mut r = raised.lock().unwrap();
+                            let first = !r.contains_key(src.as_str());
+                            r.insert(src.clone(), reached.saturating_mul(3) / 2);
+                            first
+                        };
+                        if first {
+                            eprintln!("{src}: the compiler ran out of memory beside the others: building it again when there is room");
+                            queue.lock().unwrap().push_front((src.clone(), *size));
+                            continue;
+                        }
+                        eprintln!("{src}: the compiler ran out of memory: building it again on its own after the others");
+                        retry_alone.lock().unwrap().push((src.clone(), true));
+                        done.fetch_add(*size, Ordering::Relaxed);
+                        files_done.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     if crashed(&result) {
                         let none = if msvc_style { "/Od" } else { "-O0" };
                         eprintln!("{src}: the compiler crashed: building it again with {none}");
@@ -1044,7 +1113,7 @@ fn run_parallel(
                     // first, so this is near the end).
                     if matches!(&result, Ok(Some((false, out))) if out.contains("probably out of memory")) {
                         eprintln!("{src}: ran out of memory: building it again on its own after the others");
-                        retry_alone.lock().unwrap().push((src.clone(), *size));
+                        retry_alone.lock().unwrap().push((src.clone(), false));
                         done.fetch_add(*size, Ordering::Relaxed);
                         files_done.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -1074,12 +1143,43 @@ fn run_parallel(
             });
         }
         // Progress from this thread (the callback is not Send).
+        // What the GUI was last told about memory (0 nothing, 1 fewer
+        // compilers at once, 2 memory almost full now) and since when the
+        // free memory has been under half the margin.
+        let mut said_memory = 0u64;
+        let mut low_since: Option<std::time::Instant> = None;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
             let d = done.load(Ordering::Relaxed);
             let f = files_done.load(Ordering::Relaxed);
             progress("compile", d, total);
             progress("compile.files", f as u64, jobs.len() as u64);
+            // "@progress compile.memory <level> <GB of memory>": 1 when
+            // fewer compilers run at once than asked for, to fit in memory;
+            // 2 while memory has been almost full for 20 s (the compilers
+            // already running grew past their estimates, or another program
+            // took it): the build goes on, slowly, and the player should
+            // know why rather than watch a crawl.
+            let free = gate.available();
+            let low = free.is_some_and(|a| a < gate.margin / 2);
+            low_since = if low { low_since.or_else(|| Some(std::time::Instant::now())) } else { None };
+            let level = if low_since.is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(20)) {
+                2
+            } else if gate.held_back().is_some() || said_memory > 0 {
+                1
+            } else {
+                0
+            };
+            if level != said_memory {
+                if level == 2 {
+                    eprintln!(
+                        "Memory is almost full ({:.1} GB free): the build goes on, more slowly; closing other programs helps",
+                        free.unwrap_or(0) as f64 / GB as f64
+                    );
+                }
+                said_memory = level;
+                progress("compile.memory", level, gate.total_gb());
+            }
             if f >= jobs.len() {
                 break;
             }
@@ -1089,20 +1189,32 @@ fn run_parallel(
     let mut lighter_files = lighter_files.into_inner().unwrap();
     // The files that ran out of memory, one at a time with nothing else
     // compiling, lighter optimisation first and none if that fails too.
-    for (src, _) in retry_alone.into_inner().unwrap() {
+    let retry_alone = retry_alone.into_inner().unwrap();
+    #[cfg(windows)]
+    if !retry_alone.is_empty() {
+        compiler_job::alone();
+    }
+    for (src, own_flags_first) in retry_alone {
         let mut result = Ok(None);
-        let lighter: Vec<String> = light.clone().unwrap_or_else(|| flags.iter().map(|f| f.to_string()).collect());
+        let asked: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+        let lighter: Vec<String> = light.clone().unwrap_or_else(|| asked.clone());
         let none: Vec<String> = flags
             .iter()
             .map(|f| f.to_string())
             .chain([if flags.contains(&"/c") { "/Od" } else { "-O0" }.to_string()])
             .collect();
-        let mut level = LightLevel::Light;
-        for (n, f) in [lighter, none].into_iter().enumerate() {
+        let mut tries: Vec<(Vec<String>, Option<LightLevel>)> = Vec::new();
+        if own_flags_first {
+            tries.push((asked, None));
+        }
+        tries.push((lighter, Some(if light.is_some() { LightLevel::Light } else { LightLevel::None })));
+        tries.push((none, Some(LightLevel::None)));
+        let mut level = None;
+        for (f, l) in tries {
             let mut c = quiet(tool.to_command());
             c.current_dir(dir).args(&f).arg(&src);
             result = run_limited(c, None);
-            level = if n == 0 && light.is_some() { LightLevel::Light } else { LightLevel::None };
+            level = l;
             if matches!(result, Ok(Some((true, _)))) {
                 break;
             }
@@ -1110,7 +1222,9 @@ fn run_parallel(
         match result {
             Ok(Some((true, _))) => {
                 done_ok(&src);
-                lighter_files.push(LightFile { src: src.clone(), level });
+                if let Some(level) = level {
+                    lighter_files.push(LightFile { src: src.clone(), level });
+                }
             }
             Ok(Some((false, out))) => e.push_str(&format!(
                 "{src}: {out}
@@ -1142,6 +1256,12 @@ fn run_parallel(
     if e.is_empty() { Ok(()) } else { Err(compiler_output_error(e)) }
 }
 
+/// MSVC's own out-of-memory errors: C1060 "compiler is out of heap space",
+/// C1002 "compiler is out of heap space in pass 2".
+fn heap_exhausted(out: &str) -> bool {
+    out.contains("C1060") || out.contains("C1002") || out.contains("out of heap space")
+}
+
 /// The list of the files built with less optimisation than asked for, in
 /// the folder of the C files: `<file>\t<O1|O0>` a line. A busy or squeezed
 /// PC (or a file too big to optimise) puts them there; rebuilding them
@@ -1154,10 +1274,21 @@ pub const LIGHT_LIST: &str = "swrc_light_files.txt";
 pub const LIGHT_MARK: &str = "/* swrc: light */";
 
 fn is_marked_light(path: &Path) -> bool {
-    use std::io::Read;
-    let mut b = [0u8; LIGHT_MARK.len()];
-    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut b)).is_ok() && b == *LIGHT_MARK.as_bytes()
+    starts_with_mark(path, LIGHT_MARK)
 }
+
+fn starts_with_mark(path: &Path, mark: &str) -> bool {
+    use std::io::Read;
+    let mut b = vec![0u8; mark.len()];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut b)).is_ok() && b == mark.as_bytes()
+}
+
+/// The first line of a piece of a code granule over emit's SPLIT_OVER (cut
+/// between functions). MSVC builds those with lighter optimisation:
+/// Animal Crossing 3.0.3's are 92 copies of one state machine, each 8 MB
+/// piece of which took MSVC 4 GB and 5 minutes at /O2, and 1.3 GB and 27
+/// seconds at /O1. clang-cl and gcc build them as usual.
+pub const SPLIT_MARK: &str = "/* swrc: split */";
 
 /// How much optimisation a file got in the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1337,9 +1468,26 @@ fn compiler_output_error(text: String) -> Error {
     Error::Compile(capped)
 }
 
+thread_local! {
+    /// The most memory the last compiler run_limited ran on this thread
+    /// committed (Windows; None elsewhere or when unknown).
+    static LAST_PEAK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The most memory a finished process committed.
+#[cfg(windows)]
+fn peak_commit(child: &std::process::Child) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    (unsafe { K32GetProcessMemoryInfo(child.as_raw_handle() as _, &mut c, c.cb) } != 0).then_some(c.PeakPagefileUsage as u64)
+}
+
 /// Runs `cmd`, collecting its output; None when it was still running after
 /// `limit` (it is stopped). Some((succeeded, stdout + stderr)) otherwise.
 pub(crate) fn run_limited(mut cmd: Command, limit: Option<Limit>) -> std::io::Result<Option<(bool, String)>> {
+    LAST_PEAK.with(|p| p.set(None));
     use std::io::Read;
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     // Its own process group, so stopping it reaches everything it started:
@@ -1365,6 +1513,8 @@ pub(crate) fn run_limited(mut cmd: Command, limit: Option<Limit>) -> std::io::Re
         cmd.env(stop_on_term::OWNER, std::process::id().to_string());
     }
     let mut child = cmd.spawn()?;
+    #[cfg(windows)]
+    compiler_job::admit(&child);
     // Drain both pipes while it runs, so a chatty compiler can't block.
     let mut out = child.stdout.take();
     let mut err = child.stderr.take();
@@ -1392,6 +1542,8 @@ pub(crate) fn run_limited(mut cmd: Command, limit: Option<Limit>) -> std::io::Re
     let mut said_busy = false;
     let status = loop {
         if let Some(status) = child.try_wait()? {
+            #[cfg(windows)]
+            LAST_PEAK.with(|p| p.set(peak_commit(&child)));
             break Some(status);
         }
         if let Some(l) = limit {
@@ -1797,6 +1949,92 @@ fn stop_children_with_us() {
     });
 }
 
+/// Windows: every compiler of this process runs in one job whose committed
+/// memory together may not pass what was free at the start less the
+/// margin. MSVC's memory doesn't follow the size of the C: on Animal
+/// Crossing 3.0.3 a 6.8 MB file passed 16.9 GB at /O2 (and was still going)
+/// while a 76 MB one took 3.1 GB, so no estimate made before it starts
+/// can keep a 16 GB PC out of swapping. With the limit, the compiler that
+/// asks for too much gets "out of heap space" (C1060) instead, and that
+/// file is built again on its own, then with lighter optimisation (see
+/// run_parallel): slower for that file, but the PC keeps working and the
+/// build ends. SWRC_BUILD_JOB_LIMIT_MB sets the limit (0: none).
+#[cfg(windows)]
+mod compiler_job {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+
+    /// The job and its total limit. While compilers run side by side each
+    /// may have half of it, so one that runs away (Animal Crossing's 7 MB
+    /// swrc_funcs_37.c-41.c pass 9 GB at /O2) fails early instead of
+    /// holding all the memory for a quarter of an hour; built again alone
+    /// it may have all of it.
+    struct Job(isize, u64);
+
+    fn set(h: isize, total: u64, each: u64) -> bool {
+        unsafe {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            info.JobMemoryLimit = total as usize;
+            info.ProcessMemoryLimit = each as usize;
+            SetInformationJobObject(
+                h as _,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) != 0
+        }
+    }
+
+    fn side_by_side(limit: u64) -> u64 {
+        (limit / 2).max(2 * super::GB).min(limit)
+    }
+
+    fn job() -> Option<&'static Job> {
+        static JOB: OnceLock<Option<Job>> = OnceLock::new();
+        JOB.get_or_init(|| {
+            let limit = match std::env::var("SWRC_BUILD_JOB_LIMIT_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
+                Some(0) => return None,
+                Some(mb) => mb * super::MB,
+                None => super::mem_gate().job_limit()?,
+            };
+            let h = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if h.is_null() || !set(h as isize, limit, side_by_side(limit)) {
+                return None;
+            }
+            let gb = |b: u64| b as f64 / super::GB as f64;
+            eprintln!("Compilers may use up to {:.1} GB of memory together, {:.1} GB each", gb(limit), gb(side_by_side(limit)));
+            Some(Job(h as isize, limit))
+        })
+        .as_ref()
+    }
+
+    /// What one compiler may commit beside others, when there is a limit.
+    pub(super) fn each() -> Option<u64> {
+        job().map(|j| side_by_side(j.1))
+    }
+
+    /// From now on one compiler at a time: it may have the whole limit.
+    pub(super) fn alone() {
+        if let Some(j) = job() {
+            set(j.0, j.1, j.1);
+        }
+    }
+
+    /// Puts a compiler just started into the job (its memory is still small).
+    pub(super) fn admit(child: &std::process::Child) {
+        use std::os::windows::io::AsRawHandle;
+        if let Some(j) = job() {
+            unsafe {
+                AssignProcessToJobObject(j.0 as _, child.as_raw_handle() as _);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Memory-aware scheduling. A player's PC (32 GB) froze near the end of a
 // Smash build: nine compilers on the largest files took all of its memory.
@@ -1858,6 +2096,20 @@ fn compile_estimate(size: u64, total: Option<u64>) -> u64 {
     }
 }
 
+/// MSVC's cl.exe at /O2 takes more than clang-cl for most files, and
+/// follows the size of the C less: Animal Crossing 3.0.3's 3 MB file took
+/// 1.1 GB, a 36 MB one 5.4 GB, a 76 MB one 3.1 GB, and one of 6.8 MB more
+/// than 16.9 GB. So a middling guess, at most a quarter of the machine
+/// (the files go in parallel), and the job limit (compiler_job) catches
+/// the ones that run away.
+fn msvc_estimate(size: u64, total: Option<u64>) -> u64 {
+    let est = 300 * MB + size.saturating_mul(80);
+    match total {
+        Some(t) => est.min(t / 4),
+        None => est,
+    }
+}
+
 /// Free memory kept for the rest of the machine: 10% of it, at least 2 GB
 /// (SWRC_BUILD_MEM_MARGIN_MB to change it).
 fn memory_margin(total: Option<u64>) -> u64 {
@@ -1909,7 +2161,14 @@ struct GateState {
     waiting: std::collections::BTreeSet<u64>,
     next_ticket: u64,
     last_log: Option<std::time::Instant>,
+    /// The first in line and since when: after HEAD_WAIT, others that fit
+    /// may pass it (Animal Crossing 3.0.3 waited half an hour behind one
+    /// file needing 4.8 GB while a 9 GB one compiled, with small files
+    /// that fitted held back).
+    head: Option<(u64, std::time::Instant)>,
 }
+
+const HEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The memory check every compiler of this process passes before it starts
 /// (the builds here and the files compiled for a linked machine).
@@ -1920,6 +2179,41 @@ pub(crate) struct MemGate {
     margin: u64,
     budget: Option<u64>,
     check: bool,
+    /// A compiler had to wait for memory while others ran: fewer at once
+    /// than asked for (the GUI says so).
+    held_back: std::sync::atomic::AtomicBool,
+    /// A smaller machine pretended, for tests (see sim_memory).
+    sim: Option<SimMemory>,
+    /// Free memory when the gate was made.
+    start_avail: Option<u64>,
+    /// Memory per byte of C the compilers of this build took (MSVC: see
+    /// learned), in thousandths, one entry per file of 1 MB or more.
+    ratios: Mutex<Vec<u64>>,
+}
+
+/// SWRC_TEST_MEM_TOTAL_MB / SWRC_TEST_MEM_AVAIL_MB: the gate acts as on a
+/// machine with that much memory and that much free at the start; what is
+/// taken from the real machine's free memory afterwards (the compilers,
+/// anything else) is taken from the pretended one too. To check on a big
+/// PC how a build behaves on a 16 GB one.
+#[derive(Clone, Copy)]
+struct SimMemory {
+    total: u64,
+    avail: u64,
+    real_avail: u64,
+}
+
+fn sim_memory() -> Option<SimMemory> {
+    let mb = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(|v| v * MB);
+    let total = mb("SWRC_TEST_MEM_TOTAL_MB")?;
+    let (_, real_avail) = memory_status()?;
+    Some(SimMemory { total, avail: mb("SWRC_TEST_MEM_AVAIL_MB").unwrap_or(total * 2 / 3).min(total), real_avail })
+}
+
+impl SimMemory {
+    fn avail(&self, real_now: u64) -> u64 {
+        self.avail.saturating_sub(self.real_avail.saturating_sub(real_now))
+    }
 }
 
 pub(crate) struct MemTicket<'a> {
@@ -1942,7 +2236,15 @@ pub(crate) fn mem_gate() -> &'static MemGate {
     GATE.get_or_init(|| {
         // SWRC_BUILD_MEM_CHECK=0: no look at the free memory.
         let check = std::env::var("SWRC_BUILD_MEM_CHECK").map_or(true, |v| v != "0");
-        let total = memory_status().map(|m| m.0);
+        let sim = sim_memory();
+        let total = sim.map(|s| s.total).or_else(|| memory_status().map(|m| m.0));
+        if let Some(s) = sim {
+            eprintln!(
+                "memory check: pretending {:.1} GB of memory, {:.1} GB free (SWRC_TEST_MEM_TOTAL_MB)",
+                s.total as f64 / GB as f64,
+                s.avail as f64 / GB as f64
+            );
+        }
         MemGate {
             state: Mutex::new(GateState {
                 running: 0,
@@ -1951,17 +2253,70 @@ pub(crate) fn mem_gate() -> &'static MemGate {
                 waiting: Default::default(),
                 next_ticket: 0,
                 last_log: None,
+                head: None,
             }),
             wake: std::sync::Condvar::new(),
             total,
             margin: memory_margin(total),
             budget: std::env::var("SWRC_BUILD_MEM_BUDGET_MB").ok().and_then(|v| v.parse::<u64>().ok()).map(|mb| mb * MB),
             check,
+            held_back: Default::default(),
+            start_avail: sim.map(|s| s.avail).or_else(|| memory_status().map(|m| m.1)),
+            ratios: Default::default(),
+            sim,
         }
     })
 }
 
 impl MemGate {
+    /// Whether a compiler has waited for memory, and the machine's memory
+    /// in whole GB.
+    pub(crate) fn held_back(&self) -> Option<u64> {
+        self.held_back.load(std::sync::atomic::Ordering::Relaxed).then(|| self.total_gb())
+    }
+
+    /// The machine's memory in whole GB (0: unknown).
+    pub(crate) fn total_gb(&self) -> u64 {
+        self.total.map_or(0, |t| (t + GB / 2) / GB)
+    }
+
+    /// What the compilers may commit together (Windows, compiler_job):
+    /// what was free at the start less the margin, at least 2 GB.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn job_limit(&self) -> Option<u64> {
+        Some(self.start_avail?.saturating_sub(self.margin).max(2 * GB))
+    }
+
+    /// A compiler that took `peak` for `size` bytes of C.
+    pub(crate) fn learn(&self, size: u64, peak: u64) {
+        if size >= MB {
+            self.ratios.lock().unwrap_or_else(|e| e.into_inner()).push(peak.saturating_mul(1000) / size);
+        }
+    }
+
+    /// `est`, or more when this build's compiles so far took more per byte
+    /// (their upper quartile, after five): MSVC's memory differs from game
+    /// to game and file to file (Animal Crossing 3.0.3's state-machine
+    /// pieces took about 150 bytes a byte, other files 40). At most a
+    /// quarter of the machine, as msvc_estimate.
+    pub(crate) fn learned(&self, est: u64, size: u64) -> u64 {
+        let mut r = self.ratios.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if r.len() < 5 {
+            return est;
+        }
+        r.sort_unstable();
+        let q = r[r.len() * 3 / 4];
+        let by_now = 300 * MB + size.saturating_mul(q) / 1000;
+        let cap = self.total.map_or(u64::MAX, |t| t / 4);
+        est.max(by_now.min(cap))
+    }
+
+    /// Free memory now (the pretended machine's with SWRC_TEST_MEM_*).
+    fn available(&self) -> Option<u64> {
+        let real = memory_status().map(|m| m.1)?;
+        Some(self.sim.map_or(real, |s| s.avail(real)))
+    }
+
     pub(crate) fn estimate(&self, size: u64) -> u64 {
         compile_estimate(size, self.total)
     }
@@ -1974,12 +2329,17 @@ impl MemGate {
         s.next_ticket += 1;
         s.waiting.insert(ticket);
         loop {
-            let avail = if self.check { memory_status().map(|m| m.1) } else { None };
+            let avail = if self.check { self.available() } else { None };
             if s.running == 0 {
                 s.baseline = avail;
             }
-            let first = s.waiting.first() == Some(&ticket);
-            if first && may_start(s.running, s.reserved, est, avail, s.baseline, self.margin, self.budget) {
+            let head = s.waiting.first().copied();
+            if s.head.map(|h| h.0) != head {
+                s.head = head.map(|t| (t, std::time::Instant::now()));
+            }
+            let passing = s.head.is_some_and(|(_, since)| since.elapsed() >= HEAD_WAIT);
+            let first = head == Some(ticket);
+            if (first || passing) && may_start(s.running, s.reserved, est, avail, s.baseline, self.margin, self.budget) {
                 s.waiting.remove(&ticket);
                 s.running += 1;
                 s.reserved += est;
@@ -1987,6 +2347,9 @@ impl MemGate {
                 // The next in line may fit too.
                 self.wake.notify_all();
                 return MemTicket { gate: self, est };
+            }
+            if first && s.running > 0 {
+                self.held_back.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             if first && s.last_log.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30)) {
                 s.last_log = Some(std::time::Instant::now());
@@ -2226,6 +2589,10 @@ mod slow_tests {
         assert!(near(compile_estimate(152 * MB, None), 7_600 * MB));
         // A giant file asks for half the machine at most.
         assert_eq!(compile_estimate(370 * MB, Some(32 * GB)), 16 * GB);
+        // MSVC: 3 MB took 1.1 GB, 36 MB 5.4 GB.
+        assert!(msvc_estimate(3 * MB, None) > 500 * MB && msvc_estimate(3 * MB, None) < 1_200 * MB);
+        assert!(msvc_estimate(36 * MB, None) > 3_000 * MB);
+        assert_eq!(msvc_estimate(370 * MB, Some(16 * GB)), 4 * GB);
     }
 
     #[test]
@@ -2248,6 +2615,45 @@ mod slow_tests {
         assert!(!may_start(2, GB, GB + 1, Some(100 * GB), Some(100 * GB), m, Some(2 * GB)));
         // Free memory unknown and no budget: no limit.
         assert!(may_start(9, 50 * GB, GB, None, None, m, None));
+    }
+
+    #[test]
+    fn estimates_learn_from_this_builds_compiles() {
+        let g = MemGate {
+            state: Mutex::new(GateState { running: 0, reserved: 0, baseline: None, waiting: Default::default(), next_ticket: 0, last_log: None, head: None }),
+            wake: std::sync::Condvar::new(),
+            total: Some(16 * GB),
+            margin: 2 * GB,
+            budget: None,
+            check: false,
+            held_back: Default::default(),
+            sim: None,
+            start_avail: Some(11 * GB),
+            ratios: Default::default(),
+        };
+        assert_eq!(g.job_limit(), Some(9 * GB));
+        let est = msvc_estimate(10 * MB, g.total);
+        // Fewer than five compiles: the estimate as it is.
+        for _ in 0..4 {
+            g.learn(10 * MB, 1_500 * MB);
+        }
+        assert_eq!(g.learned(est, 10 * MB), est);
+        // Then this build's own: 150 bytes a byte, at most a quarter of the machine.
+        g.learn(10 * MB, 1_500 * MB);
+        assert!(g.learned(est, 10 * MB) > 1_700 * MB);
+        assert_eq!(g.learned(est, 100 * MB), 4 * GB);
+        // Small files teach nothing (their base dominates).
+        g.learn(KB_FOR_TEST, 100 * MB);
+        assert_eq!(g.ratios.lock().unwrap().len(), 5);
+    }
+    const KB_FOR_TEST: u64 = 1024;
+
+    #[test]
+    fn msvc_heap_errors_are_out_of_memory() {
+        assert!(heap_exhausted("swrc_funcs_3.c(1): fatal error C1060: compiler is out of heap space"));
+        assert!(heap_exhausted("fatal error C1002: compiler is out of heap space in pass 2"));
+        assert!(!heap_exhausted("fatal error C1001: Internal compiler error."));
+        assert!(!heap_exhausted("error C2065: 'x': undeclared identifier"));
     }
 
     #[test]

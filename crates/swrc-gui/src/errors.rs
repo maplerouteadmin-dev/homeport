@@ -222,6 +222,10 @@ pub fn reason(step: &str, exit_code: Option<i32>, log: &str) -> Reason {
     let mut game = None;
     let text = log.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    // The system's file errors count only in what the failed step itself
+    // said: an earlier step's warning isn't why this one failed.
+    let own = step_section(log, step).to_ascii_lowercase();
+    let own_has = |words: &[&str]| words.iter().any(|w| own.contains(w));
     let crashed = matches!(code, Some(C::AccessViolation | C::StackOverflow | C::IllegalInstruction | C::Division | C::Abort | C::HeapCorruption | C::Panic))
         || has(&["panicked at", "segmentation fault", "host stack overflow"]);
     // Prepare's version check refused the game (swrc says which, and the
@@ -245,9 +249,27 @@ pub fn reason(step: &str, exit_code: Option<i32>, log: &str) -> Reason {
         if code.is_none() && has(&["memory allocation of"]) {
             code = Some(C::Abort);
         }
-    } else if has(&["cyclic redundancy", "(os error 23)", "(os error 1117)", "i/o device error", "input/output error"]) {
+    } else if stage == S::Compiler && own_has(&[UNREADABLE_WORDS, READ_ONLY_WORDS, DENIED_WORDS].concat()) {
+        // The compiler check reads none of the game's files and writes
+        // nothing in the games folder (its test file is in the system's
+        // temporary folder; on SteamOS the compiler box lives in the home
+        // folder): a file error there is the compiler (or its box) not
+        // starting, not a failing drive or the games folder's rights.
+        // Game stats, 0.4.6: Smash on a SteamOS handheld, "compiler: file
+        // unreadable (io error)", told to check the drive.
+        error = P::CompilerSetup;
+        code = Some(if own_has(CRC_WORDS) {
+            C::Crc
+        } else if own_has(UNREADABLE_WORDS) {
+            C::Io
+        } else if own_has(READ_ONLY_WORDS) {
+            C::ReadOnly
+        } else {
+            C::Denied
+        });
+    } else if own_has(UNREADABLE_WORDS) {
         error = P::Unreadable;
-        code = Some(if has(&["cyclic redundancy", "(os error 23)"]) { C::Crc } else { C::Io });
+        code = Some(if own_has(CRC_WORDS) { C::Crc } else { C::Io });
     } else if matches!(stage, S::Space | S::Extract | S::Other) && has(&["failed to fill whole buffer", "unexpected end of file", "unexpected eof"]) {
         error = P::DumpDamaged;
         code = Some(C::CutShort);
@@ -257,10 +279,10 @@ pub fn reason(step: &str, exit_code: Option<i32>, log: &str) -> Reason {
         && has(&["not this game", "not the base game", "is dlc for another game", "has no add-on content", "has no update program", "not an .nsp or .xci dump", "not a game dump", "contains no program"])
     {
         error = P::WrongFile;
-    } else if has(&["read-only file system", "(os error 30)"]) {
+    } else if own_has(READ_ONLY_WORDS) {
         error = P::NoWriteAccess;
         code = Some(C::ReadOnly);
-    } else if !crashed && has(&["permission denied", "access is denied", "(os error 13)"]) && error != P::Dump {
+    } else if !crashed && own_has(DENIED_WORDS) && error != P::Dump {
         error = P::NoWriteAccess;
         code = Some(C::Denied);
     } else if has(&["couldn't install microsoft's c++ build tools"]) {
@@ -280,6 +302,33 @@ pub fn reason(step: &str, exit_code: Option<i32>, log: &str) -> Reason {
         error = P::Killed;
     }
     Reason { step: stage, error, code, exit: exit_code.filter(|c| *c != 0 && stage != S::Version), game }
+}
+
+/// What the system says of a file it couldn't read (CRC or I/O error).
+pub const UNREADABLE_WORDS: &[&str] = &["cyclic redundancy", "(os error 23)", "(os error 1117)", "i/o device error", "input/output error"];
+const CRC_WORDS: &[&str] = &["cyclic redundancy", "(os error 23)"];
+/// A file system mounted read-only.
+pub const READ_ONLY_WORDS: &[&str] = &["read-only file system", "(os error 30)"];
+/// Not allowed to open or write a file.
+pub const DENIED_WORDS: &[&str] = &["permission denied", "access is denied", "(os error 13)"];
+
+/// What the step `step` said: the log from its last heading ("── Build ──")
+/// on, or all of it when there is no heading.
+pub fn step_section<'a>(log: &'a str, step: &str) -> &'a str {
+    let heading = format!("── {step} ──");
+    log.rfind(&heading).map_or(log, |at| &log[at..])
+}
+
+/// The last line of `text` with one of `words` (in small letters), trimmed
+/// and at most 200 characters.
+pub fn line_with(text: &str, words: &[&str]) -> Option<String> {
+    let line = text.lines().rev().find(|l| {
+        let l = l.to_ascii_lowercase();
+        words.iter().any(|w| l.contains(w))
+    })?;
+    let line = line.trim();
+    let line = line.strip_prefix("error: ").unwrap_or(line);
+    Some(if line.chars().count() > 200 { format!("{}…", line.chars().take(200).collect::<String>()) } else { line.to_owned() })
 }
 
 /// A step's heading (as the log shows it) as a word of game stats.
@@ -312,7 +361,7 @@ pub fn classify(step: &str, exit_code: Option<i32>, log: &str) -> Explanation {
         DISK
     } else if has(&["graphics memory was nearly full"]) {
         GRAPHICS_MEMORY
-    } else if has(&["out of memory", "cannot allocate memory", "memory allocation", "not enough memory", "bad_alloc"])
+    } else if has(&["out of memory", "cannot allocate memory", "memory allocation", "not enough memory", "bad_alloc", "out of heap space", "fatal error c1060", "fatal error c1002"])
         || matches!(code, Some(137 | 0xC000_0017))
     {
         MEMORY
@@ -691,6 +740,8 @@ mod tests {
         assert_eq!(r("Recompile", Some(0xC000_0017u32 as i32), ""), (S::Recompile, P::Memory, Some(C::NoMemory)));
         assert_eq!(r("Build", Some(1), "memory allocation of 4096 bytes failed"), (S::Build, P::Memory, Some(C::Exit1)));
         assert_eq!(r("Build", Some(1), "cc1: out of memory allocating 65536 bytes"), (S::Build, P::Memory, Some(C::Exit1)));
+        // MSVC out of its heap (too many compilers at once for the memory).
+        assert_eq!(r("Build", Some(1), "swrc_funcs_257.c(1): fatal error C1060: compiler is out of heap space"), (S::Build, P::Memory, Some(C::Exit1)));
         // Bayonetta 3 on the Deck, 0.4.4: "space: not supported" without its
         // version. swrc's version check names the refusal and the version.
         let refused = "Version check: wrong update, title 01004a4010fea000, version 65536\nerror: Bayonetta 3 needs update 1.2.0; your files are update 1.1.0.\n(Homeport only prepares the games and game versions it supports.)";
@@ -720,6 +771,23 @@ mod tests {
         assert_eq!(r("Build", Some(1), "swrc_funcs_3.c:10: error: use of undeclared identifier"), (S::Build, P::CompilerFailed, Some(C::Exit1)));
         assert_eq!(r("C compiler", Some(1), "Homeport couldn't install Microsoft's C++ Build Tools: winget failed."), (S::Compiler, P::CompilerSetup, Some(C::Exit1)));
         assert_eq!(r("C compiler", Some(1), "SteamOS or this Linux installation has no working C compiler."), (S::Compiler, P::NoCompiler, Some(C::Exit1)));
+        // A file error at the compiler check is the compiler (or its box)
+        // not starting: it reads no game file (game stats 0.4.6, Smash on
+        // a SteamOS handheld, "compiler: file unreadable (io error)").
+        let boxed = "── C compiler ──\nError: creating container storage: open /home/deck/.local/share/containers/storage/overlay/l/ABC: input/output error\nerror: Homeport couldn't set up its compiler box while creating the Ubuntu 24.04 container: exit status: 125.";
+        assert_eq!(r("C compiler", Some(1), boxed), (S::Compiler, P::CompilerSetup, Some(C::Io)));
+        assert_eq!(r("C compiler", Some(1), "error: could not start /usr/bin/clang: Input/output error (os error 5)"), (S::Compiler, P::CompilerSetup, Some(C::Io)));
+        assert_eq!(r("C compiler", Some(1), "error: could not write the compiler check: Read-only file system (os error 30)"), (S::Compiler, P::CompilerSetup, Some(C::ReadOnly)));
+        assert_eq!(r("C compiler", Some(1), "Error: cannot set up namespace using \"/usr/bin/newuidmap\": Permission denied\nerror: Homeport couldn't set up its compiler box while checking for homeport-build: exit status: 125."), (S::Compiler, P::CompilerSetup, Some(C::Denied)));
+        // Only what the failed step said counts: an earlier step's I/O
+        // warning doesn't make a build error a drive error.
+        let full = "── Disk space ──\nwarning: reading the icon: Input/output error (os error 5)\n── Build ──\nswrc_funcs_3.c:10: error: use of undeclared identifier";
+        assert_eq!(r("Build", Some(1), full), (S::Build, P::CompilerFailed, Some(C::Exit1)));
+        let full = "── Disk space ──\nok\n── Extract ──\nerror: reading the romfs: Input/output error (os error 5)";
+        assert_eq!(r("Extract", Some(1), full), (S::Extract, P::Unreadable, Some(C::Io)));
+        assert_eq!(r("Build", Some(1), "── Build ──\nerror: reading swrc_funcs_1.c: Input/output error (os error 5)"), (S::Build, P::Unreadable, Some(C::Io)));
+        assert_eq!(step_section("a\n── Build ──\nb", "Build"), "── Build ──\nb");
+        assert_eq!(step_section("a", "Build"), "a");
         // Stopped from outside.
         assert_eq!(r("Recompile", Some(0xC000_013Au32 as i32), ""), (S::Recompile, P::Killed, Some(C::CtrlC)));
         #[cfg(unix)]

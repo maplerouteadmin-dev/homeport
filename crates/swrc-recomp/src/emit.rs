@@ -425,6 +425,25 @@ pub fn generate_streamed(
         if late && split { format!("swrc_funcs_{k}_late.c") } else { format!("swrc_funcs_{k}.c") }
     };
     let mut split = false;
+    // Where each function of `cur` starts: a granule's file over
+    // SPLIT_OVER is cut there into pieces (see pieces).
+    let mut starts: Vec<usize> = Vec::new();
+    let mut flush = |files: &mut Vec<OutFile>, late_files: &mut Vec<String>, path: String, late: bool, body: &str, starts: &[usize], light: bool| {
+        let all = pieces(body, starts);
+        let split = all.len() > 1;
+        for (n, piece) in all.into_iter().enumerate() {
+            let path = if n == 0 { path.clone() } else { format!("{}_p{}.c", path.trim_end_matches(".c"), n + 1) };
+            if late {
+                late_files.push(path.clone());
+            }
+            let c = marked(piece, light);
+            // Pieces of a giant granule say so (MSVC builds them lighter,
+            // see compile::SPLIT_MARK).
+            let c = if split && !light { format!("{}\n{c}", crate::compile::SPLIT_MARK) } else { c };
+            put(files, path, c)?;
+        }
+        Ok::<(), std::io::Error>(())
+    };
     for (n, f) in prog.functions.values().enumerate() {
         if n.is_multiple_of(2000) {
             progress("emit", n as u64, total);
@@ -435,21 +454,18 @@ pub fn generate_streamed(
         {
             let path = file_name(prev, split);
             split = prev.0 == k.0;
-            if prev.1 {
-                late_files.push(path.clone());
-            }
-            put(&mut files, path, marked(&std::mem::take(&mut cur), std::mem::replace(&mut all_light, true)))?;
+            let light = std::mem::replace(&mut all_light, true);
+            flush(&mut files, &mut late_files, path, prev.1, &std::mem::take(&mut cur), &std::mem::take(&mut starts), light)?;
         }
         key = Some(k);
         all_light &= is_light(f.start);
+        starts.push(cur.len());
         emit_function(&mut cur, prog, f);
     }
     let last = key.unwrap_or((0, false));
     let path = file_name(last, split);
-    if last.1 {
-        late_files.push(path.clone());
-    }
-    put(&mut files, path, marked(&cur, all_light && key.is_some()))?;
+    flush(&mut files, &mut late_files, path, last.1, &cur, &starts, all_light && key.is_some())?;
+    drop(flush);
 
     progress("emit", total, total);
     let (late_fns, main_fns): (Vec<u64>, Vec<u64>) = prog.functions.keys().partition(|&&a| is_late(a));
@@ -491,6 +507,38 @@ pub fn generate_streamed(
 /// object files are the same. The names are read from the text itself, so
 /// none can be left out (C would take a missing one as an old-style
 /// declaration returning int).
+/// A granule's C over this many bytes is written as several files, cut
+/// between functions (see pieces): Animal Crossing 3.0.3 put 92 functions of
+/// about 4 MB each, all starting in one state machine, into one 372 MB file,
+/// which a compiler can't build on a 16 GB PC. Smaller files are unchanged.
+const SPLIT_OVER: usize = 128 << 20;
+/// The most C a piece of such a granule holds (one function may be more).
+/// MSVC took 5.4 GB for 36 MB of that state machine's functions: pieces of
+/// 8 MB (two of its functions) take about 1.5 GB, so several fit side by
+/// side on a 16 GB PC.
+const PIECE: usize = 8 << 20;
+
+/// `body` as one piece, or, over SPLIT_OVER, cut at the function `starts`
+/// into pieces of up to PIECE bytes each (a single bigger function stays
+/// whole).
+fn pieces<'a>(body: &'a str, starts: &[usize]) -> Vec<&'a str> {
+    if body.len() <= SPLIT_OVER {
+        return vec![body];
+    }
+    let mut out = Vec::new();
+    let mut from = 0;
+    for &at in starts.iter().skip(1) {
+        if at - from >= PIECE {
+            out.push(&body[from..at]);
+            from = at;
+        }
+    }
+    if from < body.len() || out.is_empty() {
+        out.push(&body[from..]);
+    }
+    out
+}
+
 fn with_declarations(body: &str) -> String {
     let named = function_names(body);
     let mut out = String::with_capacity(body.len() + named.len() * 48 + 128);
@@ -577,7 +625,24 @@ void swrc_icall(SwrcCpu *c, uint8_t *m, uint64_t addr) {
 
 #[cfg(test)]
 mod tests {
-    use super::{function_names, with_declarations};
+    use super::{PIECE, SPLIT_OVER, function_names, pieces, with_declarations};
+
+    #[test]
+    fn huge_granules_are_cut_between_functions() {
+        // Under the limit: one piece, whatever its functions.
+        let small = "a".repeat(1000);
+        assert_eq!(pieces(&small, &[0, 10, 500]), vec![small.as_str()]);
+        // Over it: cut at function starts into pieces of about PIECE.
+        let f = 4 << 20;
+        let n = SPLIT_OVER / f + 8;
+        let big = "x".repeat(n * f);
+        let starts: Vec<usize> = (0..n).map(|i| i * f).collect();
+        let p = pieces(&big, &starts);
+        assert_eq!(p.iter().map(|s| s.len()).sum::<usize>(), big.len());
+        assert!(p.len() > 1 && p.iter().all(|s| s.len() <= PIECE + f), "{:?}", p.iter().map(|s| s.len()).collect::<Vec<_>>());
+        // One function bigger than the limit stays whole.
+        assert_eq!(pieces(&big, &[0]).len(), 1);
+    }
 
     #[test]
     fn declares_each_function_a_file_names() {

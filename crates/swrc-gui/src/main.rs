@@ -93,6 +93,31 @@ impl PhaseState {
     }
 }
 
+/// What the progress bar adds about the time left (`left`: the guess in
+/// seconds, counted down since the last progress; `fraction`: how far).
+fn time_left_text(left: Option<f64>, fraction: f32) -> Option<String> {
+    match left? {
+        left if left >= 5.0 => Some(format!(" · about {} left", duration_text(Duration::from_secs_f64(left)))),
+        // The guess ran out: "almost done" only near the end (it said so
+        // at 47% of Animal Crossing's C, over an hour from the end, while
+        // the largest files compiled).
+        _ if fraction >= 0.9 => Some(" · almost done".to_string()),
+        _ => Some(" · taking longer than expected".to_string()),
+    }
+}
+
+/// The Build step's note when it compiles fewer files at once to fit in
+/// memory (level 1) or memory is almost full (2); `gb`: the PC's memory, 0
+/// when unknown.
+fn memory_note(level: u64, gb: u64) -> String {
+    let size = if gb > 0 { format!(" ({gb} GB)") } else { String::new() };
+    if level >= 2 {
+        format!("Memory is almost full{size}: the build goes on, but slowly. Closing other programs (browsers, games) speeds it up.")
+    } else {
+        format!("Building fewer files at once to fit in memory{size}")
+    }
+}
+
 /// Friendly name and a few rotating remarks per phase reported by `swrc`.
 mod advice;
 mod couch;
@@ -557,6 +582,10 @@ struct SwrcApp {
     phase: Option<PhaseState>,
     /// Files compiled and to compile, while compiling.
     files: Option<(u64, u64)>,
+    /// The build compiles fewer files at once to fit in memory (level 1)
+    /// or memory is almost full (2), and the machine's memory in GB (0:
+    /// unknown).
+    memory_limited: Option<(u64, u64)>,
     /// What the last "Find automatically" said, per step (keys, game).
     keys_note: String,
     game_note: String,
@@ -795,6 +824,7 @@ impl Default for SwrcApp {
             step: (0, 0, String::new()),
             phase: None,
             files: None,
+            memory_limited: None,
             keys_note: String::new(),
             game_note: String::new(),
             found_games: Vec::new(),
@@ -2920,6 +2950,7 @@ impl SwrcApp {
                     };
                     self.step = (index, count, title.to_owned());
                     self.phase = None;
+                    self.memory_limited = None;
                     self.log.push_str(&format!("\n── {title} ──\n"));
                 }
                 JobEvent::Line(line) => {
@@ -2927,6 +2958,7 @@ impl SwrcApp {
                     self.log.push('\n');
                 }
                 JobEvent::Progress { phase, done, total } if phase == "compile.files" => self.files = Some((done, total)),
+                JobEvent::Progress { phase, done, total } if phase == "compile.memory" => self.memory_limited = (done > 0).then_some((done, total)),
                 JobEvent::Progress { phase, done, total } => match &mut self.phase {
                     Some(p) if p.phase == phase => p.report(done, total),
                     _ => {
@@ -3635,14 +3667,18 @@ impl SwrcApp {
             let files = if left == 1 { "file is".to_string() } else { format!("{left} files are") };
             text.push_str(&format!(" · the last {files} large and can take several minutes"));
         } else if p.phase != "analyze" && p.done < p.total {
-            match p.left() {
-                Some(left) if left >= 5.0 => text.push_str(&format!(" · about {} left", duration_text(Duration::from_secs_f64(left)))),
-                Some(_) => text.push_str(" · almost done"),
-                None => {}
+            if let Some(t) = time_left_text(p.left(), fraction) {
+                text.push_str(&t);
             }
         }
         let bar = egui::ProgressBar::new(fraction).text(text);
         ui.add(if p.total == 0 || p.phase == "analyze" { bar.animate(true) } else { bar });
+        if p.phase == "compile"
+            && let Some((level, gb)) = self.memory_limited
+        {
+            let color = if level >= 2 { brand::WARN } else { brand::TEXT };
+            ui.label(egui::RichText::new(memory_note(level, gb)).color(color));
+        }
         let remark = remarks[(in_phase.as_secs() / 8) as usize % remarks.len()];
         ui.weak(remark);
     }
@@ -7366,6 +7402,22 @@ fn directx() -> eframe::egui_wgpu::WgpuConfiguration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn almost_done_only_near_the_end() {
+        assert_eq!(time_left_text(None, 0.5), None);
+        assert!(time_left_text(Some(90.0), 0.5).unwrap().contains("left"));
+        // The guess counted down to nothing at 47%: not "almost done".
+        assert_eq!(time_left_text(Some(0.0), 0.47).as_deref(), Some(" · taking longer than expected"));
+        assert_eq!(time_left_text(Some(2.0), 0.95).as_deref(), Some(" · almost done"));
+    }
+
+    #[test]
+    fn memory_note_names_the_memory() {
+        assert_eq!(memory_note(1, 16), "Building fewer files at once to fit in memory (16 GB)");
+        assert_eq!(memory_note(1, 0), "Building fewer files at once to fit in memory");
+        assert!(memory_note(2, 16).starts_with("Memory is almost full (16 GB)"));
+    }
 
     /// Closed during the shader step before a game: the game won't start,
     /// so its saves are free for sync again. Closed while it plays: they

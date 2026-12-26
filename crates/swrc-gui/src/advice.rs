@@ -214,6 +214,7 @@ pub fn advise(step: &str, exit: Option<i32>, log: &str, m: &Measured, p: Platfor
         P::Keys => keys(&text, m),
         P::Unreadable => unreadable(r.code, &last, p),
         P::NoWriteAccess => no_write_access(r.code, p),
+        P::CompilerSetup if matches!(r.code, Some(C::Io | C::Crc | C::ReadOnly | C::Denied)) => compiler_broken(r.code, errors::step_section(log, step), p),
         P::NoCompiler | P::CompilerSetup => compiler_missing(&last, p),
         P::CompilerCrashed => compiler_crashed(&text, m),
         P::CompilerFailed => compiler_failed(&text, exit),
@@ -316,6 +317,7 @@ fn memory(step: &str, code: Option<C>, m: &Measured, p: Platform) -> Advice {
     let how = match code {
         Some(C::Sigkill) if plenty => "The system ended it with signal 9 (killed). That is usually the out-of-memory guard, but memory didn't look full when Homeport last measured it, so something else may have stopped it.".to_string(),
         Some(C::Sigkill) => "The system ended it with signal 9 (killed): Linux's out-of-memory guard does that when memory runs out.".to_string(),
+        _ if step == "Build" => "The C compiler needed more memory than the computer had free: each of a big game's largest files takes 1 to 3 GB to compile, and other programs had the rest. Homeport now builds fewer files at once when memory is short, and the files already built are kept.".to_string(),
         _ => "It needed more memory than the computer had free.".to_string(),
     };
     let mut steps = vec!["Close other programs while Homeport prepares, above all web browsers, other games and launchers.".to_string()];
@@ -600,6 +602,54 @@ fn compiler_missing(last: &str, p: Platform) -> Advice {
     Advice {
         what: "Homeport couldn't find or set up the C compiler it needs.".into(),
         cause: if last.is_empty() { "Preparing compiles the converted game code, and no working C compiler was found.".into() } else { format!("Preparing compiles the converted game code. Homeport said: {last}") },
+        known: true,
+        ours: false,
+        steps,
+        anchor: match p {
+            Platform::Windows => "c-build-tools-windows",
+            Platform::Linux => "the-build-step-fails",
+            Platform::Deck { .. } => "steam-deck-and-game-mode",
+        },
+    }
+}
+
+/// The compiler check stopped on a file error (`code`: I/O, CRC, read-only,
+/// denied). That step reads none of the game's files, so it is the compiler
+/// or (SteamOS) its box that couldn't start, not the game's drive.
+fn compiler_broken(code: Option<C>, said: &str, p: Platform) -> Advice {
+    let (kind, words) = match code {
+        Some(C::Crc) => ("a data (CRC) error", errors::UNREADABLE_WORDS),
+        Some(C::ReadOnly) => ("a read-only file system", errors::READ_ONLY_WORDS),
+        Some(C::Denied) => ("a permission error", errors::DENIED_WORDS),
+        _ => ("an input/output error", errors::UNREADABLE_WORDS),
+    };
+    let line = errors::line_with(said, words).map(|l| format!(": {l}")).unwrap_or_default();
+    let lower = said.to_ascii_lowercase();
+    let boxed = ["compiler box", "distrobox", "homeport-build", "podman"].iter().any(|w| lower.contains(w));
+    let steps = if boxed {
+        vec![
+            "Restart the device, then press Prepare game again: a compiler box left half-started (after sleep or a system update) can fail like this.".to_string(),
+            "If it fails again, open a terminal (on SteamOS: Konsole, in Desktop Mode) and run `distrobox rm -f homeport-build`: the next Prepare makes the box again (about 5 minutes, a 300 MB download; your games and saves aren't touched).".into(),
+            "If it still fails, send us the log: it has the compiler box's own words.".into(),
+        ]
+    } else {
+        match p {
+            Platform::Windows => vec![
+                "Restart Windows, then press Prepare game again.".to_string(),
+                "If it fails again, repair the compiler: Visual Studio Installer > Build Tools > More > Repair, or install LLVM again (`winget install LLVM.LLVM`).".into(),
+                "If it still fails, send us the log.".into(),
+            ],
+            _ => vec![
+                "Check that the compiler starts: run `clang --version` (or `cc --version`) in a terminal, and reinstall it if that fails too.".to_string(),
+                "Then press Prepare game again.".into(),
+                "If it still fails, send us the log.".into(),
+            ],
+        }
+    };
+    let what = if boxed { "the compiler box" } else { "the compiler" };
+    Advice {
+        what: "The C compiler couldn't start.".into(),
+        cause: format!("Homeport's check of the C compiler stopped on {kind}{line}. This step only starts {what}; it doesn't read the game's files, so they aren't the cause."),
         known: true,
         ours: false,
         steps,
@@ -1034,6 +1084,29 @@ mod tests {
         assert!(a.text().contains(DOCS));
     }
 
+    /// Game stats, 0.4.6: Smash on a SteamOS handheld (Ryzen Z), "compiler:
+    /// file unreadable (io error)", was told its drive or card was failing.
+    /// The compiler check reads no game file: it says what didn't start.
+    #[test]
+    fn a_file_error_at_the_compiler_check_is_the_compiler() {
+        let boxed = "── Disk space ──\nGame files 14.8 GB\n── C compiler ──\nSetting up the compiler (once, about 5 minutes, needs the internet)\nError: creating container storage: open /home/deck/.local/share/containers/storage/overlay/l/ABC: input/output error\nerror: Homeport couldn't set up its compiler box while creating the Ubuntu 24.04 container: exit status: 125. Check the internet connection and that Podman works, then press Prepare game again.";
+        for p in [LINUX, DECK] {
+            let a = advise("C compiler", Some(1), boxed, &Measured::default(), p);
+            assert_eq!(a.what, "The C compiler couldn't start.", "{a:?}");
+            assert!(a.cause.contains("an input/output error: Error: creating container storage") && a.cause.contains("compiler box"), "{}", a.cause);
+            assert!(a.steps.iter().any(|s| s.contains("distrobox rm -f homeport-build")), "{:?}", a.steps);
+            assert!(!a.text().contains("Check the drive") && !a.text().contains("failing"), "{}", a.text());
+        }
+        let plain = "── C compiler ──\nerror: could not start /usr/bin/clang: Input/output error (os error 5)";
+        let a = advise("C compiler", Some(1), plain, &Measured::default(), LINUX);
+        assert!(a.cause.contains(": could not start /usr/bin/clang: Input/output error") && a.steps[0].contains("clang --version"), "{a:?}");
+        let a = advise("C compiler", Some(1), "error: could not start C:\\LLVM\\bin\\clang-cl.exe: Access is denied. (os error 5)", &Measured::default(), WIN);
+        assert!(a.cause.contains("a permission error") && a.steps[1].contains("Repair"), "{a:?}");
+        // Reading the game's files still blames the drive.
+        let a = advise("Extract", Some(1), "── Extract ──\nerror: reading the romfs: Input/output error (os error 5)", &Measured::default(), DECK);
+        assert_eq!(a.what, "The drive couldn't read part of a file.");
+    }
+
     /// Every failure kind gets its own words and steps, and only anchors
     /// the guide has.
     #[test]
@@ -1053,6 +1126,7 @@ mod tests {
             ("Extract", Some(1), "error: creating romfs/a: Read-only file system (os error 30)"),
             ("Shaders", Some(1), "error: writing shader_cache/x: Access is denied. (os error 5)"),
             ("C compiler", Some(1), "SteamOS or this Linux installation has no working C compiler."),
+            ("C compiler", Some(1), "error: could not start /usr/bin/clang: Input/output error (os error 5)"),
             ("Build", Some(1), "clang: error: clang frontend command failed due to signal (use -v to see invocation)"),
             ("Build", Some(1), "swrc_funcs_3.c:10: error: use of undeclared identifier"),
             ("Recompile", Some(0xC000_0005u32 as i32), ""),
