@@ -561,7 +561,10 @@ impl SwrcApp {
             }
             Do::StopPreparing => self.cancel_prepare(),
             Do::InstallUpdate => {
-                if let crate::UpdateState::Available(r) | crate::UpdateState::NotInstalled(_, r) = &self.update_state {
+                if let Some(r) = self.update_recommended() {
+                    let r = r.clone();
+                    self.install_update(r);
+                } else if let crate::UpdateState::Available(r) | crate::UpdateState::NotInstalled(_, r) = &self.update_state {
                     self.install_update(r.clone());
                 }
             }
@@ -758,7 +761,9 @@ impl SwrcApp {
             v.push(MenuItem::new("Report what went wrong…", Do::Report(problem.folder.clone())));
             v.push(MenuItem::new("Never mind the problem", Do::ForgetProblem));
         }
-        if let crate::UpdateState::Available(r) = &self.update_state {
+        if let Some(r) = self.update_recommended() {
+            v.push(MenuItem::new(format!("Update Homeport to {} (recommended)", r.version), Do::InstallUpdate).hint(crate::mandatory::LATER_WARNING));
+        } else if let crate::UpdateState::Available(r) = &self.update_state {
             v.push(MenuItem::new(format!("Update Homeport to {}", r.version), Do::InstallUpdate));
         }
         if let crate::UpdateState::NotInstalled(_, r) = &self.update_state {
@@ -888,6 +893,7 @@ impl SwrcApp {
         if !playing && self.couch.menus.is_empty() && self.couch.screen == Screen::Home && !self.dialog_open() {
             if let crate::UpdateState::Available(r) = &self.update_state
                 && self.couch.update_offered.as_deref() != Some(r.version.as_str())
+                && self.update_recommended().is_none()
             {
                 let words = if r.notes.trim().is_empty() { format!("You have {}.", crate::updater::VERSION) } else { r.notes.trim().to_owned() };
                 let items = vec![
@@ -1295,7 +1301,9 @@ impl SwrcApp {
         p.image(anchor.id(), mark, look::WHOLE, WHITE);
         p.text(pos2(mark.right() + 14.0, y - 10.0), Align2::LEFT_CENTER, look::greeting(), bold(21.0), WHITE);
         let update;
-        let line = if let crate::UpdateState::Installing(i, n) = &self.update_state {
+        let line = if self.update_recommended().is_some() {
+            "Update available (recommended): the menu updates Homeport."
+        } else if let crate::UpdateState::Installing(i, n) = &self.update_state {
             update = format!("Downloading the new Homeport: {i} of {n} files. Keep Homeport open.");
             &update
         } else if let crate::UpdateState::Installed(v) = &self.update_state {
@@ -1414,6 +1422,18 @@ impl SwrcApp {
                 plus(p, r.center(), r.width() * 0.085, egui::Stroke::new(r.width() * 0.035, brand::NAVY));
             } else {
                 look::cover(ui, r, &a, &tile.name, !tile.ready(), g);
+                // Not prepared, and the checklist found something to fix
+                // (setup.rs): it says so on the tile.
+                if !tile.ready()
+                    && let Some(e) = tile.entry()
+                    && let Some(b) = self.setup_badge(&e.folder).filter(|b| *b != "Ready to prepare")
+                {
+                    let p = ui.painter();
+                    let galley = p.layout_no_wrap(b.to_owned(), look::bold((r.width() * 0.075).max(11.0)), brand::NAVY);
+                    let pill = Rect::from_center_size(egui::pos2(r.center().x, r.bottom() - r.height() * 0.12), galley.size() + Vec2::new(16.0, 8.0));
+                    p.rect_filled(pill, pill.height() / 2.0, brand::WARN);
+                    p.galley(pill.center() - galley.size() / 2.0, galley, brand::NAVY);
+                }
             }
             // The other game of a pair, peeking out of the corner.
             if tile.entries.len() > 1 {

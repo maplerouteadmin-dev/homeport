@@ -5,6 +5,7 @@ pub mod analyze;
 pub mod compile;
 pub mod config;
 pub mod eh;
+pub mod fastcc;
 pub mod emit;
 pub mod hooks;
 pub mod image;

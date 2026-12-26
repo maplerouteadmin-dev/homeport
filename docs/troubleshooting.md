@@ -330,8 +330,16 @@ Microsoft's free C++ Build Tools.
   [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/),
   with **Desktop development with C++** ticked. Then press **Prepare game**
   again.
-- Optional: LLVM (clang) compiles faster. Install it with
-  `winget install LLVM.LLVM`; Homeport uses it when it finds it.
+- Homeport also sets up its own fast compiler, LLVM's clang (once, a
+  280 MB download, about 200 MB in `%LOCALAPPDATA%\Homeport\tools`; no
+  prompt). It builds games several times faster than Microsoft's compiler.
+  There's nothing to install yourself; if it can't be set up (no internet),
+  Homeport builds with Microsoft's compiler and tries again next Prepare.
+- "Visual Studio Installer is already running": an earlier Prepare's
+  install goes on after that Prepare stops. Homeport waits for it; if its
+  window says it's done, close it.
+- "Restart Windows to finish the Build Tools install": do that, then press
+  **Prepare game** again.
 
 ## Stutter, pop-in and slow frames
 

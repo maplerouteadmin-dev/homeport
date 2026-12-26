@@ -1,9 +1,15 @@
 //! Required updates: a feed with `min_version` above this Homeport's version
 //! (updater.rs) keeps it from preparing or playing until it has updated.
 //! The window and the controller home screen then show only the "Update
-//! required" screen (Update now, Quit); a game started from Steam or a
-//! shortcut (`--launch`) shows it too. A game that runs is never
-//! interrupted: the screen waits until it has closed.
+//! required" screen (Update now, Update later, Quit). Update later, after a
+//! warning, lets everything work as before with an "Update available
+//! (recommended)" banner, until the next start asks again. A game started
+//! from Steam or a shortcut (`--launch`) never waits for the screen.
+//!
+//! Nothing is interrupted: the screen is only for a requirement known when
+//! Homeport starts (its first look at the feed, or what it last heard). One
+//! found later, or while a game or a Prepare runs, only gets the banner, and
+//! the screen comes at the next start.
 //!
 //! Nobody is locked out: offline (the feed can't be read) only a required
 //! update read in the last 7 days counts, and after an update that failed
@@ -22,24 +28,19 @@ pub static LAUNCH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(Non
 /// window has closed.
 pub static PLAY_AFTER: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
 
-/// Before a game starts from Steam or a shortcut: the update this Homeport
-/// must make first, if any. Quick (a few seconds at most); offline, what the
-/// feed said in the last week.
-pub fn launch_gate(feed: &str) -> Option<updater::Release> {
-    let feed = feed.trim();
-    if feed.is_empty() {
-        return None;
-    }
-    match updater::check_within(feed, 8) {
-        Ok(found) => found.filter(updater::Release::required),
-        Err(_) => updater::remembered_required(),
-    }
-}
+/// What Update later warns about (before it goes on).
+pub const LATER_WARNING: &str = "This version of Homeport is out of date. We can't guarantee games will work or perform well on it, and we can only help with problems on the latest version. You can update any time from the banner on the home screen.";
 
 /// What the screen offers, in the order A, B, X, Y.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Choice {
     Update,
+    /// Update later: the warning first.
+    Later,
+    /// After the warning: go on with this version until the next start.
+    KeepThisVersion,
+    /// After the warning: back to the screen.
+    Back,
     Restart,
     Quit,
     PlayAnyway,
@@ -48,9 +49,27 @@ pub enum Choice {
 
 impl SwrcApp {
     /// The update this Homeport must make before it prepares or plays;
-    /// None after "Play anyway this time".
+    /// None after "Play anyway this time" or Update later (or one found
+    /// during this session).
     pub fn update_needed(&self) -> Option<&updater::Release> {
-        if self.update_skip { None } else { self.update_must.as_ref() }
+        if self.update_skip || self.update_deferred { None } else { self.update_must.as_ref() }
+    }
+
+    /// A required update put off until the next start: offered by the
+    /// banner ("Update available (recommended)"), unless it is already
+    /// being installed, is in, or failed (those have banners of their own).
+    pub fn update_recommended(&self) -> Option<&updater::Release> {
+        let busy = matches!(self.update_state, UpdateState::Installing(..) | UpdateState::Installed(_) | UpdateState::NotInstalled(..));
+        if self.update_deferred && !busy { self.update_must.as_ref() } else { None }
+    }
+
+    /// Update later (after its warning): everything works as before, with
+    /// the banner; the screen comes again at the next start.
+    pub fn put_update_off(&mut self) {
+        self.update_deferred = true;
+        self.update_warn = false;
+        // No card on the controller home screen either: the banner says it.
+        self.couch.update_offered = self.update_must.as_ref().map(|r| r.version.clone());
     }
 
     /// The Update required screen is shown now: an update is needed and
@@ -63,6 +82,7 @@ impl SwrcApp {
     /// read decides; one that couldn't be leaves what was known (from this
     /// run, or read in the last week).
     pub fn note_required(&mut self, checked: &Result<Option<updater::Release>, String>) {
+        let known = self.update_must.is_some();
         match checked {
             Ok(found) => {
                 self.update_offline = false;
@@ -75,6 +95,14 @@ impl SwrcApp {
                 }
             }
         }
+        if self.update_must.is_none() {
+            self.update_deferred = false;
+            self.update_warn = false;
+        } else if !known && (self.update_looked || self.running || self.game_on()) {
+            // Found during the session (not at its start), or while
+            // something runs: never over what the player is doing.
+            self.put_update_off();
+        }
     }
 
     /// The choices the screen has now.
@@ -83,7 +111,9 @@ impl SwrcApp {
             UpdateState::Installing(..) => vec![Choice::Quit],
             UpdateState::Installed(_) => vec![Choice::Restart, Choice::Quit],
             UpdateState::NotInstalled(..) => vec![Choice::Update, Choice::Quit, Choice::PlayAnyway, Choice::Page],
-            _ => vec![Choice::Update, Choice::Quit],
+            // The safe choice first (A): pressing A twice never skips the update.
+            _ if self.update_warn => vec![Choice::Back, Choice::KeepThisVersion],
+            _ => vec![Choice::Update, Choice::Later, Choice::Quit],
         }
     }
 
@@ -95,6 +125,13 @@ impl SwrcApp {
                     self.install_update(r);
                 }
             }
+            Choice::Later => self.update_warn = true,
+            Choice::KeepThisVersion => {
+                if self.update_warn {
+                    self.put_update_off();
+                }
+            }
+            Choice::Back => self.update_warn = false,
             Choice::Restart => self.restart(ctx),
             Choice::Quit => {
                 // (Not a restart, if one was asked for before.)
@@ -139,6 +176,7 @@ impl SwrcApp {
                     ),
                 )
             }
+            _ if self.update_warn => ("Update later?".into(), LATER_WARNING.into()),
             _ => (
                 "Update required".into(),
                 format!(
@@ -153,6 +191,9 @@ impl SwrcApp {
     fn choice_label(c: Choice) -> &'static str {
         match c {
             Choice::Update => "Update now",
+            Choice::Later => "Update later",
+            Choice::KeepThisVersion => "Continue without updating",
+            Choice::Back => "Back",
             Choice::Restart => "Restart Homeport now",
             Choice::Quit => "Quit",
             Choice::PlayAnyway => "Play anyway this time",
@@ -190,12 +231,19 @@ impl SwrcApp {
                 let mut buttons = |ui: &mut egui::Ui| {
                     ui.horizontal_wrapped(|ui| {
                         // Centred (about 190 points a button; 230 for the long ones).
-                        let w: f32 = choices.iter().map(|c| if matches!(c, Choice::PlayAnyway | Choice::Restart) { 260.0 } else { 190.0 }).sum();
+                        let w: f32 = choices.iter().map(|c| if matches!(c, Choice::PlayAnyway | Choice::Restart | Choice::KeepThisVersion) { 260.0 } else { 190.0 }).sum();
                         ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
                         for (i, c) in choices.iter().enumerate() {
                             let name = if again && *c == Choice::Update { "Try again" } else { Self::choice_label(*c) };
                             let words = if self.couch.on { format!("{}  {name}", kind.button([Nav::Ok, Nav::Back, Nav::Saves, Nav::More][i])) } else { name.to_owned() };
-                            if ui.add(egui::Button::new(egui::RichText::new(words).size(20.0)).min_size(egui::vec2(180.0, 44.0))).clicked() {
+                            // The main choice stands out (Update now, or
+                            // Back to it from the warning).
+                            let main = i == 0 && matches!(c, Choice::Update | Choice::Back | Choice::Restart);
+                            let mut button = egui::Button::new(egui::RichText::new(words).size(20.0).color(if main { crate::brand::NAVY } else { crate::brand::TEXT })).min_size(egui::vec2(180.0, 44.0));
+                            if main {
+                                button = button.fill(crate::brand::TEAL);
+                            }
+                            if ui.add(button).clicked() {
                                 chosen = Some(*c);
                             }
                         }

@@ -273,7 +273,7 @@ impl SwrcApp {
                     } else if can_compile_for_deck() {
                         "Your Steam Deck can have this PC compile its games (Compile on: My PC when preparing there), many times faster. Keep Homeport or its save sync helper running here while it does."
                     } else {
-                        "Install LLVM on this PC (winget install LLVM.LLVM) and your Steam Deck can have it compile its games, many times faster than the Deck alone."
+                        "Prepare a game on this PC once (Homeport sets up its fast compiler then), and your Steam Deck can have it compile its games, many times faster than the Deck alone."
                     }
                     .into(),
                 );
@@ -378,7 +378,7 @@ impl SwrcApp {
                 (true, true) => format!("Play {}", first.name.trim_start_matches("Pokémon ")),
                 (true, false) if first.last_played > 0 => ago_text(first.last_played),
                 (true, false) => "Ready to play".to_string(),
-                (false, _) => "Not ready yet".to_string(),
+                (false, _) => self.setup_badge(&first.folder).unwrap_or("Not ready yet").to_string(),
             };
             let accent = if chosen { self.arts.of(ui.ctx(), &first.folder).accent } else { brand::TEAL };
             let (card, plays) = card(ui, &icons, &name, &quiet, ready, chosen, accent);
@@ -567,7 +567,10 @@ impl SwrcApp {
                 let playing = crate::net::being_played(&e.folder);
                 let when = match (e.ready, e.last_played) {
                     _ if playing => format!("Playing now   ·   {}", versions_text(e)),
-                    (false, _) => "Almost there: it only has to be prepared".to_owned(),
+                    (false, _) => match self.setup_badge(&e.folder) {
+                        Some(b) if b != "Ready to prepare" => format!("{b}: see what to do below"),
+                        _ => "Almost there: it only has to be prepared".to_owned(),
+                    },
                     (true, 0) => format!("Ready when you are   ·   {}", versions_text(e)),
                     (true, t) => format!("Last played {}   ·   {}", ago_text(t), versions_text(e)),
                 };
@@ -616,6 +619,18 @@ impl SwrcApp {
         ui.add_space(26.0);
         if self.running {
             Self::glass(ui, |ui| self.progress_ui(ui));
+            ui.add_space(14.0);
+        } else if !e.ready && games::GameFile::read(&e.folder).is_some() {
+            // What Prepare needs, before Set it up.
+            let mut fix = None;
+            Self::glass(ui, |ui| {
+                ui.label(strong("Before you prepare", 18.0).color(WHITE));
+                ui.add_space(4.0);
+                fix = self.checklist_ui(ui, Some(&e.folder));
+            });
+            if let Some(f) = fix {
+                self.do_fix(ui.ctx(), f);
+            }
             ui.add_space(14.0);
         }
         // Its saves, the last one played first.

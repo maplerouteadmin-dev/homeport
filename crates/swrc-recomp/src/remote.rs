@@ -456,6 +456,10 @@ pub fn helper_clang() -> Option<PathBuf> {
         if p.is_file() {
             return Some(p);
         }
+        // Homeport's own, set up by a Prepare on this PC (crate::fastcc).
+        if let Some(p) = crate::fastcc::installed_clang() {
+            return Some(p);
+        }
     }
     None
 }
@@ -560,7 +564,7 @@ fn serve_with(mut s: TcpStream, secret: Option<&[u8]>, guest: &mut Guest, allowe
         return c.send_json(serde_json::json!({ "error": SWITCHED_OFF }));
     }
     let Some(clang) = helper_clang() else {
-        return c.send_json(serde_json::json!({ "error": "this PC has no clang: install LLVM (winget install LLVM.LLVM)" }));
+        return c.send_json(serde_json::json!({ "error": "this PC has no clang yet: prepare a game on it once, and Homeport sets up its compiler" }));
     };
     c.send_json(serde_json::json!({ "slots": helper_slots() }))?;
     let dir = std::env::temp_dir().join(format!("homeport-compile-{}", hex(&nonce()[..6])));

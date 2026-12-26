@@ -23,9 +23,10 @@ synthetic buffers with deterministic test keys.
 ## Build
 
 Install Rust (the version in `rust-toolchain.toml` is picked up), a C
-compiler for the generated code (Visual Studio Build Tools with C++, and
-LLVM for `clang-cl`, which builds games twice as fast; on Linux gcc or
-clang), and the .NET 10 SDK for the shader translator (`tools/README.md`).
+compiler for the generated code (Visual Studio Build Tools with C++;
+`swrc check-compiler` then sets up Homeport's own `clang-cl`, which builds
+games several times faster, see crates/swrc-recomp/src/fastcc.rs; on
+Linux gcc or clang), and the .NET 10 SDK for the shader translator (`tools/README.md`).
 
 ```powershell
 cargo build --release

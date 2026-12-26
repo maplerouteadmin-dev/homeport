@@ -26,7 +26,7 @@ the [FAQ](docs/faq.md).
 | **Your game** | Your own dump of it: an `.xci` from your cartridge, or an `.nsp` from your account (nxdumptool). Add any updates and DLC you want, each dumped as its own `.nsp` from your console; a cartridge dump that carries its update is used as is. |
 | **Console firmware** | For the console's fonts. If you have ever installed firmware in Ryujinx or a yuzu-family emulator, Homeport finds it there. |
 | **A PC** | Windows 10 or 11, a Vulkan GPU (any GeForce/Radeon from the last ~8 years), 16 GB RAM, about 20 GB of free disk. Or Linux, including a Steam Deck: see [docs/steam-deck.md](docs/steam-deck.md). |
-| **Build tools** | None to install yourself: the first time you press Prepare game, Homeport installs Microsoft's free C++ Build Tools if they're missing (Windows asks you to allow it), or on a Steam Deck sets up its own compiler. LLVM (clang) is optional and compiles faster. |
+| **Build tools** | None to install yourself: the first time you press Prepare game, Homeport installs Microsoft's free C++ Build Tools if they're missing (Windows asks you to allow it), and sets up its own fast compiler (LLVM's clang, a 280 MB download, no prompt), or on a Steam Deck sets up its own compiler. |
 
 ## Getting started
 
@@ -119,8 +119,9 @@ Preparing a game compiles it, and a Steam Deck is slow at that: a big game
 takes hours there (Smash most of a night). With the two linked, the PC
 can do the compiling instead:
 
-1. On the PC, install LLVM (`winget install LLVM.LLVM`) and keep Homeport,
-   or its save sync helper, running.
+1. On the PC, prepare any game once (that sets up Homeport's compiler; a
+   Linux PC needs clang installed) and keep Homeport, or its save sync
+   helper, running.
 2. On the Deck, under **Prepare, then play**, set **Compile on** to
    **My PC**, then **Prepare game**.
 

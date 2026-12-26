@@ -20,6 +20,7 @@ use swrc_formats::{
 #[macro_use]
 mod say;
 mod nros;
+mod setup;
 mod space;
 
 #[derive(Parser)]
@@ -39,7 +40,7 @@ enum Command {
     Build(Build),
     /// Check that a working C compiler is there (Prepare does this first,
     /// so a missing one is found in seconds, not after the long steps)
-    CheckCompiler,
+    CheckCompiler(CheckCompiler),
     /// Run a built module on the Horizon runtime
     Run(Run),
     /// Extract the system shared fonts (.bfttf) from your console's firmware
@@ -49,6 +50,14 @@ enum Command {
     /// Check that OUT's drive has room for what `extract` (and the rest of
     /// a Prepare) writes, without writing anything
     CheckSpace(CheckSpace),
+    /// Check a game's setup before Prepare, in a second or two and without
+    /// writing (Homeport's checklist): the keys open the files, each file is
+    /// what it was chosen as, the version is supported, the folder can be
+    /// written and the drive has room. One line of JSON
+    CheckSetup(CheckSetup),
+    /// Check that the console firmware's fonts can be read with the keys,
+    /// without extracting anything
+    CheckFonts(CheckFonts),
     /// Remove a prepared game's browsable romfs folder (the game runs from
     /// romfs.bin; earlier versions left both)
     RemoveRomfsFolder(RemoveRomfsFolder),
@@ -294,6 +303,29 @@ struct CheckSpace {
     /// starts), the later ones in OUT/programs/<index>
     #[arg(long, value_name = "COUNT", default_value_t = 1)]
     programs: u64,
+}
+#[derive(Args)]
+struct CheckSetup {
+    #[command(flatten)]
+    space: CheckSpace,
+    /// Also read every file through and compare it with its own checksums
+    /// (minutes: as long as reading the whole dump)
+    #[arg(long)]
+    deep: bool,
+}
+#[derive(Args)]
+struct CheckFonts {
+    #[arg(long, value_name = "PROD.KEYS")]
+    keys: PathBuf,
+    #[arg(long)]
+    firmware: PathBuf,
+}
+#[derive(Args)]
+struct CheckCompiler {
+    /// Only say whether one works (and what Prepare would do), setting
+    /// nothing up: "compiler: ready|set up by prepare|box|missing"
+    #[arg(long)]
+    no_setup: bool,
 }
 #[derive(Args)]
 struct RemoveRomfsFolder {
@@ -912,15 +944,21 @@ fn main_build_id(loaded: &mut Loaded) -> Result<String> {
         .update
         .as_ref()
         .and_then(|(_, ncas)| ncas.iter().find(|(_, n)| n.content_type == ContentType::Program).map(|(_, n)| n.clone()));
-    let (file, nca) = match (update_program, loaded.update.as_mut()) {
-        (Some(n), Some((f, _))) => (f, n),
-        _ => {
-            let n = loaded.ncas.iter().find(|(_, n)| n.content_type == ContentType::Program).map(|(_, n)| n.clone()).context("no program")?;
-            (&mut loaded.file, n)
-        }
-    };
-    let idx = exefs_index(&nca)?;
-    let (mut r, p) = pfs0_for_section(file, &nca, idx)?;
+    match (update_program, loaded.update.as_mut()) {
+        (Some(n), Some((f, _))) => nso_build_id(f, &n),
+        _ => base_build_id(loaded),
+    }
+}
+
+/// The base game's own main module's build ID (whatever update is chosen).
+fn base_build_id(loaded: &mut Loaded) -> Result<String> {
+    let n = loaded.ncas.iter().find(|(_, n)| n.content_type == ContentType::Program).map(|(_, n)| n.clone()).context("no program")?;
+    nso_build_id(&mut loaded.file, &n)
+}
+
+fn nso_build_id(file: &mut File, nca: &Nca) -> Result<String> {
+    let idx = exefs_index(nca)?;
+    let (mut r, p) = pfs0_for_section(file, nca, idx)?;
     let e = p.entries.iter().find(|e| e.name == "main").context("no main module")?;
     let mut h = [0u8; 0x60];
     r.seek(SeekFrom::Start(e.offset))?;
@@ -931,22 +969,31 @@ fn main_build_id(loaded: &mut Loaded) -> Result<String> {
     Ok(hex::encode(&h[0x40..0x60]))
 }
 
-/// Prepare's gate: Homeport only prepares the games it supports, at the
-/// versions it supports (swrc_profiles::support), checked here before the
-/// long steps so no way of preparing gets past it. Developers:
-/// SWRC_ALLOW_UNSUPPORTED=1.
-fn check_supported(loaded: &mut Loaded) -> Result<()> {
+/// What the version check looks at: the title, the version Prepare uses
+/// and the main module's build ID. A later program of a multi-program
+/// title (Kingdom Hearts HD 1.5+2.5 ReMIX's games): the title is checked,
+/// its build where program 0 is.
+fn version_facts(loaded: &mut Loaded) -> (u64, u32, Option<String>) {
     use swrc_profiles::support;
-    let title = u64::from_str_radix(&loaded.meta.title_id, 16).context("reading the title id")?;
+    let title = u64::from_str_radix(&loaded.meta.title_id, 16).unwrap_or(0);
     let mut build = main_build_id(loaded).ok();
-    // A later program of a multi-program title (Kingdom Hearts HD 1.5+2.5
-    // ReMIX's games): the title is checked, its build where program 0 is.
     let title = if title & 0xF != 0 && support::tested(title).is_none() && support::tested(title & !0xF).is_some() {
         build = None;
         title & !0xF
     } else {
         title
     };
+    (title, loaded.meta.version, build)
+}
+
+/// Prepare's gate: Homeport only prepares the games it supports, at the
+/// versions it supports (swrc_profiles::support), checked here before the
+/// long steps so no way of preparing gets past it. Developers:
+/// SWRC_ALLOW_UNSUPPORTED=1.
+fn check_supported(loaded: &mut Loaded) -> Result<()> {
+    use swrc_profiles::support;
+    u64::from_str_radix(&loaded.meta.title_id, 16).context("reading the title id")?;
+    let (title, _, build) = version_facts(loaded);
     let verdict = support::check(title, loaded.meta.version, build.as_deref(), loaded.update_hint.as_deref());
     match verdict {
         Ok(()) => Ok(()),
@@ -2122,7 +2169,19 @@ fn run() -> Result<()> {
         }
         Command::Recomp(r) => recomp(&r)?,
         Command::Build(b) => build(&b)?,
-        Command::CheckCompiler => {
+        Command::CheckSetup(c) => setup::run(&c.space, c.deep)?,
+        Command::CheckFonts(f) => check_fonts(&f)?,
+        Command::CheckCompiler(CheckCompiler { no_setup: true }) => {
+            use swrc_recomp::compile::CompilerState as S;
+            match swrc_recomp::compile::compiler_state() {
+                S::Ready(p) => println!("compiler: ready ({})", p.display()),
+                S::FastNext(p) => println!("compiler: fast next ({})", p.display()),
+                S::SetUpByPrepare { box_: false } => println!("compiler: set up by prepare"),
+                S::SetUpByPrepare { box_: true } => println!("compiler: box"),
+                S::Missing(why) => println!("compiler: missing ({})", why.lines().next().unwrap_or("")),
+            }
+        }
+        Command::CheckCompiler(_) => {
             let mut report = reporter();
             let path = swrc_recomp::compile::ensure_compiler(&mut report)?;
             println!("C compiler ready: {}", path.display());
@@ -2594,6 +2653,43 @@ fn fonts_from_firmware(f: &Fonts) -> Result<()> {
         println!("  {name}");
     }
     Ok(())
+}
+
+/// `swrc check-fonts`: the firmware's font archive opens with the keys
+/// (headers only). Its error says what `fonts` would, in the same words.
+fn check_fonts(f: &CheckFonts) -> Result<()> {
+    let keys = KeySet::from_prod_file(&f.keys).with_context(|| format!("can't read the keys file {}", f.keys.display()))?;
+    let files = firmware_files(&f.firmware).with_context(|| format!("no console firmware: can't read the folder {}", f.firmware.display()))?;
+    if files.is_empty() {
+        bail!("no console firmware in {}: it has no firmware files (.nca)", f.firmware.display());
+    }
+    let (mut opened, mut newer_keys, mut fonts) = (0, 0, 0);
+    for p in &files {
+        let Ok(mut file) = File::open(p) else { continue };
+        let Ok(len) = file.metadata().map(|m| m.len()) else { continue };
+        match Nca::parse(&mut file, 0, len, &keys, None) {
+            Ok(n) => {
+                opened += 1;
+                if FONT_ARCHIVES.contains(&n.program_id) {
+                    fonts += 1;
+                }
+            }
+            Err(swrc_formats::Error::MissingKey(name)) if name != "header_key" => newer_keys += 1,
+            Err(_) => {}
+        }
+    }
+    let n = files.len();
+    if fonts > 0 {
+        println!("fonts: ready ({fonts} font archive(s) of {n} firmware files open)");
+        return Ok(());
+    }
+    if newer_keys > 0 {
+        bail!("the firmware needs newer keys: {newer_keys} of its {n} files need keys that prod.keys doesn't have (the firmware is newer than the keys)");
+    }
+    if opened == 0 {
+        bail!("none of the firmware's files open with these keys ({n} files): the firmware is perhaps newer than prod.keys");
+    }
+    bail!("no font archives found ({n} files: is it a firmware folder, and are these the matching keys?)")
 }
 
 /// The firmware's content files under `dir`: "<id>.nca" files, or folders

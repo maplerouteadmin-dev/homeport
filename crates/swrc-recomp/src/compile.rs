@@ -565,11 +565,104 @@ fn check_compiler(tool: &cc::Tool, kind: Kind, opt_level: u32, gcc_flags: &[&str
     result
 }
 
+/// Whether a C compiler works here now, without setting anything up
+/// (Homeport's checklist before Prepare): Ready, or what Prepare would do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompilerState {
+    /// Works (its path).
+    Ready(PathBuf),
+    /// Microsoft's cl works, and Prepare first sets up Homeport's own
+    /// clang-cl, the fast compiler (Windows, 0.4.8 on).
+    FastNext(PathBuf),
+    /// None works, and Prepare sets one up by itself: Windows' Build Tools
+    /// (`box_ = false`) or SteamOS's compiler box (`box_ = true`).
+    SetUpByPrepare { box_: bool },
+    /// None works and Prepare can't set one up: the player installs one.
+    Missing(String),
+}
+
+pub fn compiler_state() -> CompilerState {
+    let pretend = std::env::var("SWRC_TEST_NO_COMPILER").is_ok_and(|v| v == "1");
+    let failure = match compiler_tool(2, None) {
+        _ if pretend => "SWRC_TEST_NO_COMPILER=1".to_string(),
+        Ok(tool) => match check_compiler(&tool, Kind::SharedLibrary, 2, &[], false) {
+            Ok(()) => {
+                let path = tool.path().to_path_buf();
+                let clang = path.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("clang"));
+                let chosen = std::env::var_os("CC").is_some() || std::env::var_os("SWRC_CC").is_some();
+                let off = std::env::var("SWRC_NO_FAST_CC").is_ok_and(|v| v == "1");
+                if cfg!(all(windows, target_env = "msvc")) && !clang && !chosen && !off {
+                    return CompilerState::FastNext(path);
+                }
+                return CompilerState::Ready(path);
+            }
+            Err(e) => e,
+        },
+        Err(e) => format!("no C compiler found: {e}"),
+    };
+    let user_chose = std::env::var_os("CC").is_some() || std::env::var_os("SWRC_CC").is_some();
+    let disabled = std::env::var("SWRC_NO_BOX").is_ok_and(|v| v == "1");
+    #[cfg(target_os = "linux")]
+    let distrobox = command_on_path("distrobox").is_some();
+    #[cfg(not(target_os = "linux"))]
+    let distrobox = false;
+    match compiler_box_choice(cfg!(target_os = "linux"), false, user_chose, disabled, distrobox) {
+        CompilerBoxChoice::UseBox => CompilerState::SetUpByPrepare { box_: true },
+        CompilerBoxChoice::NoBox if cfg!(windows) && !user_chose && !disabled => CompilerState::SetUpByPrepare { box_: false },
+        _ => CompilerState::Missing(failure),
+    }
+}
+
 /// Makes sure a working C compiler is there before any long work starts
 /// (on SteamOS, sets up the compiler box): the same check a build makes.
 /// Returns the compiler's path.
 pub fn ensure_compiler(progress: crate::Progress) -> Result<PathBuf> {
-    Ok(working_compiler(Kind::SharedLibrary, 2, &[], progress)?.path().to_path_buf())
+    let tool = working_compiler(Kind::SharedLibrary, 2, &[], progress)?;
+    #[cfg(windows)]
+    if let Some(fast) = fast_compiler(&tool, progress) {
+        return Ok(fast);
+    }
+    Ok(tool.path().to_path_buf())
+}
+
+/// Whether `tool` is a clang (clang-cl), not Microsoft's cl.
+#[cfg(windows)]
+fn is_clang(tool: &cc::Tool) -> bool {
+    tool.path().file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("clang"))
+}
+
+/// Windows building with Microsoft's cl: sets up Homeport's own clang-cl
+/// (crate::fastcc), which builds games several times faster, and returns
+/// it once it compiles. Not when a compiler was chosen (CC, SWRC_CC) or
+/// with SWRC_NO_FAST_CC=1. When it fails, cl goes on building, with a
+/// note; the next Prepare tries again.
+#[cfg(windows)]
+fn fast_compiler(tool: &cc::Tool, progress: crate::Progress) -> Option<PathBuf> {
+    let chosen = std::env::var_os("CC").is_some() || std::env::var_os("SWRC_CC").is_some();
+    if !cfg!(target_env = "msvc") || is_clang(tool) || chosen || std::env::var("SWRC_NO_FAST_CC").is_ok_and(|v| v == "1") {
+        return None;
+    }
+    eprintln!("Setting up the fast compiler (LLVM clang {}, once: a 280 MB download, about 200 MB on disk)", crate::fastcc::LLVM_VERSION);
+    let result = crate::fastcc::set_up(progress).and_then(|clang| {
+        let t = compiler_tool(2, Some(&clang))?;
+        check_compiler(&t, Kind::SharedLibrary, 2, &[], true).map_err(|e| {
+            crate::fastcc::forget();
+            format!("it didn't compile ({})", cap_error_text(&e, 1))
+        })?;
+        Ok(clang)
+    });
+    match result {
+        Ok(clang) => {
+            eprintln!("Fast compiler ready: clang-cl {}", crate::fastcc::LLVM_VERSION);
+            Some(clang)
+        }
+        Err(e) => {
+            eprintln!(
+                "Note: Homeport couldn't set up its fast compiler: {e}. This game is built with Microsoft's compiler instead, which is slower; the next Prepare tries again."
+            );
+            None
+        }
+    }
 }
 
 fn working_compiler(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: crate::Progress) -> Result<cc::Tool> {
@@ -585,6 +678,18 @@ fn working_compiler(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: cr
         },
         Err(e) => (false, format!("no C compiler found: {e}")),
     };
+    // Homeport's own clang-cl stopped working (its files damaged, the
+    // Build Tools it uses gone): forgotten, and Microsoft's cl tried.
+    #[cfg(windows)]
+    if !compiler_works
+        && !pretend
+        && let Ok(tool) = selected.as_ref()
+        && crate::fastcc::installed_clang_cl().is_some_and(|c| c == tool.path())
+    {
+        eprintln!("Note: Homeport's fast compiler didn't work ({}); using Microsoft's compiler.", cap_error_text(&failure, 1));
+        crate::fastcc::forget();
+        return working_compiler(kind, opt_level, gcc_flags, progress);
+    }
     let user_chose = std::env::var_os("CC").is_some() || std::env::var_os("SWRC_CC").is_some();
     let disabled = std::env::var("SWRC_NO_BOX").is_ok_and(|v| v == "1");
     #[cfg(target_os = "linux")]
@@ -623,20 +728,42 @@ fn working_compiler(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: cr
 
 /// Windows with no working C compiler: installs Microsoft's free C++ Build
 /// Tools (the compiler, linker and Windows SDK) with Windows' own package
-/// manager, or adds the C++ part to Build Tools that lack it. Windows asks
-/// the player to allow it. SWRC_NO_BOX=1 turns this off.
+/// manager, else (no winget, or winget failed) with Microsoft's own
+/// installer, or adds the C++ part to Build Tools that lack it. Windows
+/// asks the player to allow it. SWRC_NO_BOX=1 turns this off.
 #[cfg(windows)]
 fn install_build_tools(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: crate::Progress, failure: &str) -> Result<cc::Tool> {
     const WORKLOAD: &str = "Microsoft.VisualStudio.Workload.VCTools";
+    let fail = |what: String| {
+        Error::Compile(format!(
+            "Homeport couldn't install Microsoft's C++ Build Tools: {what}. If it keeps failing, install them yourself from https://visualstudio.microsoft.com/visual-cpp-build-tools/ (tick \"Desktop development with C++\"), then press Prepare game again.\n\nCompiler check: {failure}"
+        ))
+    };
+    let works = || -> Option<cc::Tool> {
+        let tool = compiler_tool(opt_level, None).ok()?;
+        check_compiler(&tool, kind, opt_level, gcc_flags, true).is_ok().then_some(tool)
+    };
+    // Microsoft's installer already running (an earlier Prepare's, which
+    // goes on when that Prepare is stopped, or one the player opened): a
+    // second one fails at once. Wait for it, then look again.
+    if vs_installer_running() {
+        progress("compiler.wait", 0, 0);
+        eprintln!("Microsoft's Visual Studio Installer is already running (perhaps started by an earlier Prepare): waiting for it to finish. If its window shows it's done, close it.");
+        let start = std::time::Instant::now();
+        while vs_installer_running() {
+            if start.elapsed() > std::time::Duration::from_secs(90 * 60) {
+                return Err(fail("Microsoft's Visual Studio Installer is still running after 90 minutes: let it finish or close its window, then press Prepare game again".into()));
+            }
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+        if let Some(tool) = works() {
+            return Ok(tool);
+        }
+    }
     progress("compiler.setup", 0, 0);
     eprintln!(
         "Installing Microsoft's C++ Build Tools (once, 10 to 20 minutes, needs the internet). Windows will ask you to allow it."
     );
-    let fail = |what: String| {
-        Error::Compile(format!(
-            "Homeport couldn't install Microsoft's C++ Build Tools: {what}. Install them yourself from https://visualstudio.microsoft.com/visual-cpp-build-tools/ (tick \"Desktop development with C++\"), then press Prepare game again.\n\nCompiler check: {failure}"
-        ))
-    };
     let installer = PathBuf::from(std::env::var_os("ProgramFiles(x86)").unwrap_or_else(|| "C:\\Program Files (x86)".into()))
         .join("Microsoft Visual Studio")
         .join("Installer");
@@ -648,32 +775,18 @@ fn install_build_tools(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress:
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).collect())
         .unwrap_or_default();
-    // The installers must run with the administrator rights Windows asks
-    // the player for ("Do you want to allow…"); PowerShell's Start-Process
-    // -Verb RunAs shows that prompt and waits.
-    let (program, args): (PathBuf, Vec<String>) = if let Some(path) = existing.first() {
-        (
-            installer.join("setup.exe"),
-            vec![
-                "modify".into(),
-                "--installPath".into(),
-                path.display().to_string(),
-                "--add".into(),
-                WORKLOAD.into(),
-                "--includeRecommended".into(),
-                "--passive".into(),
-                "--norestart".into(),
-            ],
-        )
+    let options = ["--add", WORKLOAD, "--includeRecommended", "--passive", "--wait", "--norestart"];
+    let code = if let Some(path) = existing.first() {
+        let args: Vec<String> = ["modify".to_string(), "--installPath".into(), path.display().to_string()]
+            .into_iter()
+            .chain(options.iter().map(|o| o.to_string()))
+            .collect();
+        run_elevated(&installer.join("setup.exe"), &args).map_err(|e| fail(format!("the installer didn't start ({e})")))?
     } else {
-        // Not on every Windows (LTSC, a stripped install). Without it no
-        // prompt can appear, so don't ask for a Yes to one.
-        if quiet(Command::new("winget")).arg("--version").output().is_err() {
-            return Err(fail("this Windows has no winget, which Homeport installs them with".into()));
-        }
-        (
-            PathBuf::from("winget"),
-            [
+        // Not on every Windows (LTSC, a stripped or older Windows 10).
+        let winget = quiet(Command::new("winget")).arg("--version").output().is_ok_and(|o| o.status.success());
+        let by_winget = if winget {
+            let args: Vec<String> = [
                 "install",
                 "--id",
                 "Microsoft.VisualStudio.2022.BuildTools",
@@ -687,10 +800,100 @@ fn install_build_tools(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress:
             ]
             .map(String::from)
             .into_iter()
-            .chain([format!("--add {WORKLOAD} --includeRecommended --passive --wait --norestart")])
-            .collect(),
-        )
+            .chain([options.join(" ")])
+            .collect();
+            Some(run_elevated(Path::new("winget"), &args).map_err(|e| fail(format!("winget didn't start ({e})")))?)
+        } else {
+            eprintln!("This Windows has no winget: using Microsoft's own Build Tools installer instead.");
+            None
+        };
+        match by_winget {
+            // Done, or a reason another installer won't help with.
+            Some(c) if c == 0 || install_problem(c).is_some_and(|p| p != InstallProblem::Other) => c,
+            _ => {
+                if let Some(c) = by_winget {
+                    eprintln!("winget couldn't install the Build Tools (exit code {c}): trying Microsoft's own installer instead.");
+                }
+                let setup = vs_bootstrapper().map_err(fail)?;
+                let args: Vec<String> = options.iter().map(|o| o.to_string()).collect();
+                let c = run_elevated(&setup, &args).map_err(|e| fail(format!("Microsoft's installer didn't start ({e})")));
+                let _ = std::fs::remove_file(&setup);
+                c?
+            }
+        }
     };
+    let problem = install_problem(code);
+    let restart = problem == Some(InstallProblem::Restart);
+    match problem {
+        None | Some(InstallProblem::Restart) => {}
+        Some(p) => return Err(fail(install_problem_words(p, code))),
+    }
+    match works() {
+        Some(tool) => {
+            progress("compiler.setup", 1, 1);
+            Ok(tool)
+        }
+        None if restart => Err(fail("the install needs Windows to restart before the compiler works: restart Windows to finish the Build Tools install, then press Prepare game again".into())),
+        None => {
+            let why = compiler_tool(opt_level, None)
+                .map_err(|e| format!("the compiler wasn't found after installing ({e})"))
+                .and_then(|t| check_compiler(&t, kind, opt_level, gcc_flags, true).map_err(|e| format!("the compiler didn't work after installing ({})", cap_error_text(&e, 1))))
+                .err()
+                .unwrap_or_default();
+            Err(fail(format!("{why}; restarting Windows may finish the install")))
+        }
+    }
+}
+
+/// Why an installer (Visual Studio's, or winget's for it) stopped, from its
+/// exit code; None: it worked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallProblem {
+    /// Installed; Windows should restart.
+    Restart,
+    /// The prompt was answered No, or the installer's window was closed.
+    Declined,
+    /// Another installer (Visual Studio's, Windows Update's) is running.
+    Busy,
+    /// No internet, or the download failed.
+    Network,
+    /// The drive is full.
+    Disk,
+    Other,
+}
+
+fn install_problem(code: i32) -> Option<InstallProblem> {
+    use InstallProblem::*;
+    // Visual Studio Installer's exit codes, Windows' (1223, 1602, 1618) and
+    // winget's (0x8A1501xx: the installer's result as winget reads it).
+    Some(match code as u32 {
+        0 => return None,
+        3010 | 1641 | 0x8A15_0109 | 0x8A15_010B => Restart,
+        1223 | 1602 | 5004 | 0xC000_013A | 0x8A15_010C => Declined,
+        1001 | 1618 | 8006 | 0x8A15_0101 | 0x8A15_0102 | 0x8A15_0103 => Busy,
+        0x8A15_010A => Restart,
+        5003 | 0xC000_4E8F | 0x8A15_0107 => Network,
+        0x8A15_0105 => Disk,
+        _ => Other,
+    })
+}
+
+fn install_problem_words(p: InstallProblem, code: i32) -> String {
+    match p {
+        InstallProblem::Declined => "the install was cancelled: Windows' prompt wasn't allowed, or the installer's window was closed. Press Prepare game again, choose Yes when Windows asks, and leave the installer open until it finishes".into(),
+        InstallProblem::Busy => "another installer is running (Visual Studio Installer or Windows Update). Let it finish (or restart Windows), then press Prepare game again".into(),
+        InstallProblem::Network => "the installer couldn't download its files. Check the internet connection, then press Prepare game again".into(),
+        InstallProblem::Disk => "the drive is full: the Build Tools need about 7 GB on C:. Make room, then press Prepare game again".into(),
+        InstallProblem::Restart => "Windows needs a restart: restart it to finish the Build Tools install, then press Prepare game again".into(),
+        InstallProblem::Other => format!("the installer stopped (exit code {code})"),
+    }
+}
+
+/// Runs `program` with administrator rights: PowerShell's Start-Process
+/// -Verb RunAs shows Windows' prompt ("Do you want to allow…") and waits.
+/// Returns its exit code (1223 when the prompt was answered No).
+#[cfg(windows)]
+fn run_elevated(program: &Path, args: &[String]) -> std::io::Result<i32> {
     let quote = |a: &str| format!("'{}'", a.replace('\'', "''"));
     let arg_list = args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ");
     let script = format!(
@@ -698,22 +901,50 @@ fn install_build_tools(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress:
         quote(&program.display().to_string()),
         quote(&arg_list)
     );
-    let status = quiet(Command::new("powershell"))
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
-        .status()
-        .map_err(|e| fail(format!("the installer didn't start ({e})")))?;
-    // 1223: Windows' prompt was answered No (or closed).
-    if status.code() == Some(1223) {
-        return Err(fail("Windows' prompt wasn't allowed: press Prepare game again and choose Yes".into()));
+    let status = quiet(Command::new("powershell")).args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]).status()?;
+    Ok(status.code().unwrap_or(1))
+}
+
+/// Whether Microsoft's Visual Studio Installer (or its bootstrapper) runs.
+#[cfg(windows)]
+fn vs_installer_running() -> bool {
+    const NAMES: [&str; 5] = ["vs_installer.exe", "vs_installershell.exe", "vs_setup_bootstrapper.exe", "vs_buildtools.exe", "vs_bootstrapper.exe"];
+    let Ok(out) = quiet(Command::new("tasklist")).args(["/FO", "CSV", "/NH"]).output() else {
+        return false;
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split(',').next())
+        .map(|n| n.trim_matches('"').to_ascii_lowercase())
+        .any(|n| NAMES.contains(&n.as_str()) || n.starts_with("homeport-vs_buildtools"))
+}
+
+/// Microsoft's Build Tools installer (its small bootstrapper), downloaded
+/// with Windows' curl into the temporary folder; used only when Windows
+/// says it is signed by Microsoft.
+#[cfg(windows)]
+fn vs_bootstrapper() -> std::result::Result<PathBuf, String> {
+    let path = std::env::temp_dir().join(format!("homeport-vs_BuildTools-{}.exe", std::process::id()));
+    let out = quiet(Command::new("curl.exe"))
+        .args(["-q", "-f", "-s", "-S", "-L", "--retry", "3", "--connect-timeout", "30", "-o"])
+        .arg(&path)
+        .arg("https://aka.ms/vs/17/release/vs_BuildTools.exe")
+        .output()
+        .map_err(|e| format!("couldn't start curl to download Microsoft's installer ({e})"))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&path);
+        return Err("couldn't download Microsoft's installer: check the internet connection, then press Prepare game again".into());
     }
-    // 3010: installed, a restart is suggested (the compiler works without).
-    if !status.success() && status.code() != Some(3010) {
-        return Err(fail(format!("the installer stopped ({status}); if Windows asked to allow it, it needs a Yes")));
+    let p = path.display().to_string().replace('\'', "''");
+    let check = format!(
+        "$s = Get-AuthenticodeSignature -LiteralPath '{p}'; if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -like '*O=Microsoft Corporation*') {{ exit 0 }} else {{ exit 1 }}"
+    );
+    let signed = quiet(Command::new("powershell")).args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &check]).status().is_ok_and(|s| s.success());
+    if !signed {
+        let _ = std::fs::remove_file(&path);
+        return Err("the downloaded installer isn't signed by Microsoft, so Homeport didn't run it".into());
     }
-    let tool = compiler_tool(opt_level, None).map_err(|e| fail(format!("the compiler wasn't found after installing ({e})")))?;
-    check_compiler(&tool, kind, opt_level, gcc_flags, true).map_err(|e| fail(format!("the compiler didn't work after installing ({})", cap_error_text(&e, 1))))?;
-    progress("compiler.setup", 1, 1);
-    Ok(tool)
+    Ok(path)
 }
 
 #[cfg(target_os = "linux")]
@@ -826,7 +1057,12 @@ fn preferred_clang_cl() -> Option<PathBuf> {
         return None;
     }
     let exe = "clang-cl.exe";
-    if let Some(p) = std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|d| d.join(exe)).find(|p| p.is_file())) {
+    // SWRC_TEST_NO_LLVM=1: an LLVM installed on the system isn't used
+    // (testing the fast compiler's setup on a PC that has one).
+    if std::env::var("SWRC_TEST_NO_LLVM").is_ok_and(|v| v == "1") {
+        return crate::fastcc::installed_clang_cl();
+    }
+    if let Some(p) = std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|d| d.join(exe)).find(|p| p.is_file())) && system_clang_ok(&p) {
         return Some(p);
     }
     // The LLVM installer records its folder in the registry.
@@ -837,13 +1073,39 @@ fn preferred_clang_cl() -> Option<PathBuf> {
         let text = String::from_utf8_lossy(&out.stdout);
         if let Some(dir) = text.lines().find_map(|l| l.split_once("REG_SZ").map(|(_, v)| v.trim().to_string())) {
             let p = Path::new(&dir).join("bin").join(exe);
-            if p.is_file() {
+            if p.is_file() && system_clang_ok(&p) {
                 return Some(p);
             }
         }
     }
     let p = PathBuf::from(r"C:\Program Files\LLVM\bin").join(exe);
-    p.is_file().then_some(p)
+    if p.is_file() && system_clang_ok(&p) {
+        return Some(p);
+    }
+    // Homeport's own (crate::fastcc), set up by Prepare.
+    crate::fastcc::installed_clang_cl()
+}
+
+/// An LLVM installed on the system is used when it is clang 22 or newer
+/// (the versions Homeport is tested with: 22.1 and fastcc's 23.1); an
+/// older one is passed over for Homeport's own (crate::fastcc).
+fn system_clang_ok(p: &Path) -> bool {
+    static SEEN: Mutex<Option<HashMap<PathBuf, bool>>> = Mutex::new(None);
+    if let Some(ok) = SEEN.lock().unwrap().get_or_insert_with(HashMap::new).get(p) {
+        return *ok;
+    }
+    let said = quiet(Command::new(p)).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let ok = clang_major(&said).is_some_and(|m| m >= 22);
+    if !ok {
+        eprintln!("note: the LLVM installed on this PC is older than Homeport needs ({}); Homeport uses its own", version_in(&said).unwrap_or_else(|| "version unknown".into()));
+    }
+    SEEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(p.to_path_buf(), ok);
+    ok
+}
+
+/// 22 of "clang version 22.1.8 (...)".
+fn clang_major(said: &str) -> Option<u32> {
+    version_in(said)?.split('.').next()?.parse().ok()
 }
 
 /// Linux and others: clang when installed and no compiler is chosen (CC
@@ -902,6 +1164,8 @@ fn run_parallel(
     let gate = mem_gate();
     // MSVC itself (not clang-cl): its own memory estimate.
     let msvc_cl = flags.contains(&"/c") && !tool.path().to_string_lossy().to_ascii_lowercase().contains("clang");
+    // MSVC's cl or clang-cl (Windows): split pieces start light (SPLIT_MARK).
+    let msvc_style = flags.contains(&"/c");
     // The compilers that may run here at once: when the PC refuses the files
     // or goes away, each of its connections goes on as a compiler here, and
     // there can be more of them than this machine has threads.
@@ -1011,10 +1275,21 @@ fn run_parallel(
                     // every file takes longer on the clock, and Kirby 1.1.0
                     // built so had a normal file go lighter and the game dip
                     // below 30 fps.
+                    let split = msvc_style && starts_with_mark(&dir.join(src), SPLIT_MARK);
                     let marked: Option<Vec<&str>> = light
                         .as_ref()
-                        .filter(|_| is_marked_light(&dir.join(src)) || msvc_cl && starts_with_mark(&dir.join(src), SPLIT_MARK))
+                        .filter(|_| is_marked_light(&dir.join(src)) || split)
                         .map(|l| l.iter().map(String::as_str).collect());
+                    // clang-cl on a file that starts light (a split piece,
+                    // a marked giant): its register coalescer took two
+                    // thirds of 300 s per 12 MB piece of Animal Crossing
+                    // 3.0.3 at /O1; without it, 128 s. (Not gcc: no -mllvm.)
+                    let marked: Option<Vec<&str>> = marked.map(|mut m| {
+                        if msvc_style && !msvc_cl {
+                            m.extend(["-mllvm", "-join-liveintervals=false"]);
+                        }
+                        m
+                    });
                     // Asked for at -O0 (set_at_o0): straight away, no limit.
                     let forced: Option<Vec<&str>> =
                         at_o0(src).then(|| flags.iter().copied().chain([if flags.contains(&"/c") { "/Od" } else { "-O0" }]).collect());
@@ -1035,7 +1310,9 @@ fn run_parallel(
                         // Crossing 3.0.3's two largest files, 200-290 MB of C,
                         // ran for over an hour at /O1): no optimisation, which
                         // finishes in minutes. Only those functions run slower.
-                        result = run(&lighter, Some(Limit::cpu(slow * 3)));
+                        // A file that started light (marked) isn't run light
+                        // again with the same flags: on to no optimisation.
+                        result = if marked.is_some() { Ok(None) } else { run(&lighter, Some(Limit::cpu(slow * 3))) };
                         level = Some(LightLevel::Light);
                         if matches!(result, Ok(None)) {
                             eprintln!(
@@ -1259,7 +1536,10 @@ fn run_parallel(
 /// MSVC's own out-of-memory errors: C1060 "compiler is out of heap space",
 /// C1002 "compiler is out of heap space in pass 2".
 fn heap_exhausted(out: &str) -> bool {
-    out.contains("C1060") || out.contains("C1002") || out.contains("out of heap space")
+    // MSVC's C1060/C1002; clang-cl's allocator at the job's memory limit
+    // ("LLVM ERROR: out of memory", Animal Crossing 3.0.3's split pieces
+    // beside seven others): the same retries, not "crashed, so /Od".
+    out.contains("C1060") || out.contains("C1002") || out.contains("out of heap space") || out.contains("LLVM ERROR: out of memory")
 }
 
 /// The list of the files built with less optimisation than asked for, in
@@ -1287,7 +1567,9 @@ fn starts_with_mark(path: &Path, mark: &str) -> bool {
 /// between functions). MSVC builds those with lighter optimisation:
 /// Animal Crossing 3.0.3's are 92 copies of one state machine, each 8 MB
 /// piece of which took MSVC 4 GB and 5 minutes at /O2, and 1.3 GB and 27
-/// seconds at /O1. clang-cl and gcc build them as usual.
+/// seconds at /O1. clang-cl too: at -O2 its pieces passed the 5-minute
+/// slow limit and were built again lighter anyway. gcc and clang (Linux,
+/// the Deck) build them as usual.
 pub const SPLIT_MARK: &str = "/* swrc: split */";
 
 /// How much optimisation a file got in the end.
@@ -2654,6 +2936,7 @@ mod slow_tests {
         assert!(heap_exhausted("fatal error C1002: compiler is out of heap space in pass 2"));
         assert!(!heap_exhausted("fatal error C1001: Internal compiler error."));
         assert!(!heap_exhausted("error C2065: 'x': undeclared identifier"));
+        assert!(heap_exhausted("LLVM ERROR: out of memory\nAllocation failed\nPLEASE submit a bug report"));
     }
 
     #[test]

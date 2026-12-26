@@ -1193,9 +1193,9 @@ fn required(v: &str) -> updater::Release {
 }
 
 /// A required update (the feed's min_version): the Update required screen
-/// covers the controller home screen and the window, A updates, B quits;
-/// nothing is prepared or played meanwhile, a game that plays is never
-/// interrupted, and after a failed update X plays anyway this time. A feed
+/// covers the controller home screen and the window, A updates, B is Update
+/// later, X quits; nothing is prepared or played meanwhile, a game that plays
+/// is never interrupted, and after a failed update X plays anyway this time. A feed
 /// without min_version keeps the old card with Later. (With
 /// HOMEPORT_PICTURES=folder: pictures of each.)
 #[test]
@@ -1209,7 +1209,9 @@ fn a_required_update_comes_first() {
     d.frames(&mut app, 5);
     assert!(!app.update_screen_due() && app.couch.menus.last().is_some_and(|m| m.title == "Homeport 9.9.9 is ready"));
     home(&mut app);
-    // Required: the screen, and no card with Later under it.
+    // Required, as at the start of a session (found later, it would only
+    // get the banner): the screen, and no card with Later under it.
+    app.update_looked = false;
     let (tx, rx) = std::sync::mpsc::channel();
     tx.send(UpdateMsg::Checked(Ok(Some(required("9.9.9"))))).unwrap();
     app.update_rx = Some(rx);
@@ -1219,10 +1221,10 @@ fn a_required_update_comes_first() {
     assert!(app.update_screen_due());
     assert!(app.couch.menus.is_empty(), "a card under the screen");
     assert!(d.stage.find("Update required", None).is_some(), "no title");
-    assert!(d.stage.find("A  Update now", None).is_some() && d.stage.find("B  Quit", None).is_some(), "no A/B buttons");
+    assert!(d.stage.find("A  Update now", None).is_some() && d.stage.find("B  Update later", None).is_some() && d.stage.find("X  Quit", None).is_some(), "no A/B/X buttons");
     assert!(d.stage.find("Later", None).is_none());
     d.shot(&mut app, "required_1_controller");
-    assert_eq!(app.update_choices(), [mandatory::Choice::Update, mandatory::Choice::Quit]);
+    assert_eq!(app.update_choices(), [mandatory::Choice::Update, mandatory::Choice::Later, mandatory::Choice::Quit]);
     // Nothing starts meanwhile.
     app.play_target = games[0].clone();
     app.start(Action::Play);
@@ -1243,12 +1245,12 @@ fn a_required_update_comes_first() {
     assert!(app.update_skip && !app.update_screen_due(), "X didn't play anyway");
     d.frames(&mut app, 3);
     assert!(d.stage.find("Update required", None).is_none());
-    // Play anyway only after a failure.
+    // Play anyway only after a failure (Y does nothing on the screen).
     app.update_skip = false;
     app.update_state = UpdateState::Available(required("9.9.9"));
     d.frames(&mut app, 3);
-    d.press(&mut app, Nav::Saves);
-    assert!(!app.update_skip);
+    d.press(&mut app, Nav::More);
+    assert!(!app.update_skip && app.update_screen_due());
     // Installed: Restart Homeport now.
     app.update_state = UpdateState::Installed("9.9.9".into());
     d.frames(&mut app, 3);
@@ -1283,9 +1285,110 @@ fn a_launch_waits_only_for_a_needed_update() {
     d.press(&mut app, Nav::Saves);
     assert!(*mandatory::PLAY_AFTER.lock().unwrap(), "Play anyway didn't start the game");
     *mandatory::PLAY_AFTER.lock().unwrap() = false;
-    // No feed at all: nothing to wait for.
-    assert!(mandatory::launch_gate("").is_none());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Update later on the Update required screen, with the controller: B shows
+/// the warning (A goes back, the safe default; B goes on), then everything works as before
+/// with an "Update available (recommended)" line and menu item, and in the
+/// window a banner with Update now and no Later. Looks at the feed during
+/// the session keep it so; the next start asks again. (With
+/// HOMEPORT_PICTURES=folder: pictures of the warning and the banners.)
+#[test]
+fn update_later_lets_the_player_go_on() {
+    let (root, games) = library("updlater");
+    let mut d = if std::env::var_os("HOMEPORT_PICTURES").is_some() { Pad::drawn() } else { Pad::new() };
+    let mut app = couch_app(&mut d, &games);
+    let ctx = d.stage.ctx.clone();
+    found_required(&mut app, "9.9.9");
+    d.frames(&mut app, 5);
+    assert!(app.update_screen_due() && d.stage.find("B  Update later", None).is_some());
+    // B: the warning, still over everything.
+    d.press(&mut app, Nav::Back);
+    d.frames(&mut app, 3);
+    assert!(app.update_warn && app.update_screen_due());
+    assert!(d.stage.find("Update later?", None).is_some());
+    assert!(d.stage.find(mandatory::LATER_WARNING, None).is_some(), "no warning");
+    assert!(d.stage.find("A  Back", None).is_some() && d.stage.find("B  Continue without updating", None).is_some());
+    assert_eq!(app.update_choices(), [mandatory::Choice::Back, mandatory::Choice::KeepThisVersion]);
+    d.shot(&mut app, "later_1_warning_controller");
+    // A: back to the screen, nothing put off (A twice never skips the update).
+    d.press(&mut app, Nav::Ok);
+    d.frames(&mut app, 3);
+    assert!(!app.update_warn && app.update_screen_due() && d.stage.find("A  Update now", None).is_some());
+    // B, B: put off until the next start.
+    d.press(&mut app, Nav::Back);
+    d.frames(&mut app, 3);
+    d.press(&mut app, Nav::Back);
+    d.frames(&mut app, 5);
+    assert!(app.update_deferred && !app.update_screen_due() && app.update_needed().is_none());
+    assert!(!matches!(app.update_state, UpdateState::Installing(..)), "the warning updated");
+    assert!(!app.running && app.couch.menus.is_empty(), "the B press went on to the shelf");
+    assert_eq!(app.update_recommended().map(|r| r.version.as_str()), Some("9.9.9"));
+    assert!(d.stage.find("Update required", None).is_none());
+    assert!(app.couch.menus.is_empty(), "a card instead of the line");
+    d.shot(&mut app, "later_2_controller_home");
+    d.press(&mut app, Nav::Menu);
+    let item = app.couch.menus[0].items.iter().find(|i| i.what == Do::InstallUpdate).expect("no update in the menu");
+    assert_eq!(item.label, "Update Homeport to 9.9.9 (recommended)");
+    home(&mut app);
+    // A look at the feed later in the session: still put off.
+    found_required(&mut app, "9.9.9");
+    d.frames(&mut app, 5);
+    assert!(!app.update_screen_due() && app.couch.menus.is_empty());
+    // The window, on the library and the set-up page: the banner with Update now and no Later.
+    app.full_screen(&ctx, false);
+    d.frames(&mut app, 5);
+    assert!(d.stage.find("Update now", None).is_some() && d.stage.find("Later", None).is_none());
+    assert!(d.stage.find(&format!("Update available (recommended): Homeport 9.9.9 is out with fixes. You have {}.", updater::VERSION), None).is_some());
+    d.shot(&mut app, "later_3_window_banner");
+    // Desktop: the screen's buttons in order, Update now first.
+    app.update_deferred = false;
+    d.frames(&mut app, 5);
+    let (now, later, quit) = (d.stage.find("Update now", None).unwrap(), d.stage.find("Update later", None).unwrap(), d.stage.find("Quit", None).unwrap());
+    assert!(now.left() < later.left() && later.left() < quit.left());
+    d.shot(&mut app, "later_4_window_screen");
+    // The next start: asked again.
+    let mut app = couch_app(&mut d, &games);
+    found_required(&mut app, "9.9.9");
+    d.frames(&mut app, 5);
+    assert!(app.update_screen_due());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A required update found during a session (a look every few hours, or
+/// while a Prepare or a game runs) never takes over the screen: only the
+/// banner, and the screen at the next start.
+#[test]
+fn a_required_update_found_later_never_interrupts() {
+    let (root, games) = library("updmid");
+    let mut d = Pad::new();
+    let mut app = couch_app(&mut d, &games);
+    found(&mut app, None);
+    found_required(&mut app, "9.9.9");
+    d.frames(&mut app, 5);
+    assert!(!app.update_screen_due() && app.update_recommended().is_some(), "found later: the screen came up");
+    // The feed relaxes it, then requires it again: still only the banner.
+    found(&mut app, None);
+    assert!(app.update_recommended().is_none() && !app.update_deferred);
+    found_required(&mut app, "9.9.9");
+    assert!(!app.update_screen_due() && app.update_recommended().is_some());
+    // The first look of a session, while a Prepare runs: put off too, and
+    // not shown once it ends.
+    let mut app = couch_app(&mut d, &games);
+    (app.running, app.action) = (true, Some(Action::Prepare));
+    found_required(&mut app, "9.9.9");
+    (app.running, app.action) = (false, None);
+    d.frames(&mut app, 5);
+    assert!(!app.update_screen_due() && app.update_recommended().is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn found_required(app: &mut SwrcApp, v: &str) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(UpdateMsg::Checked(Ok(Some(required(v))))).unwrap();
+    app.update_rx = Some(rx);
+    app.poll_updates();
 }
 
 /// Run by hand (a GPU, HOMEPORT_PICTURES): the update card and the restart

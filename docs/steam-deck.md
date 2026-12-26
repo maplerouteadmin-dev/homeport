@@ -80,8 +80,8 @@ a Deck, then several more for the rest. You only do this once per game
 ### Let your PC do the compiling
 
 Have a Windows or Linux PC? It can compile for the Deck many times faster.
-On the PC: install Homeport and LLVM (`winget install LLVM.LLVM` on
-Windows), and link the two once (**Link another computer**, under save
+On the PC: install Homeport and prepare any game there once (that sets up
+its compiler; a Linux PC needs clang installed), and link the two once (**Link another computer**, under save
 sync). In that same window on the PC, switch on **Let linked computers
 compile on this PC** (it's on already if you linked them before 0.4.4).
 Then on the Deck, under **Prepare, then play**, set **Compile on**

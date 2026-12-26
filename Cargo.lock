@@ -3843,7 +3843,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swrc-cli"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "aes",
  "anyhow",
@@ -3866,7 +3866,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-formats"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "aes",
  "cipher",
@@ -3881,7 +3881,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-gui"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "arboard",
  "eframe",
@@ -3904,7 +3904,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-profiles"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "image",
  "jpeg-encoder",
@@ -3914,12 +3914,13 @@ dependencies = [
 
 [[package]]
 name = "swrc-recomp"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "cc",
  "flate2",
  "hex",
  "libc",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2",
@@ -3931,7 +3932,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-runtime"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "ab_glyph",
  "ash",
@@ -3964,7 +3965,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-server"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3979,7 +3980,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-vpx"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "cc",
 ]

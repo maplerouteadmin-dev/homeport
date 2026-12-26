@@ -4,6 +4,69 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.8 (2026-12-26)
+
+A faster compiler, set up by itself, and a setup check before Prepare.
+
+- **Homeport sets up its own fast compiler on Windows.** Prepare now gets
+  LLVM's clang (version 23.1.6, from LLVM's official release, checked
+  against its SHA-256) by itself: a 280 MB download, about 200 MB on disk
+  in `%LOCALAPPDATA%\Homeport\tools`, no extra Windows prompt and nothing
+  installed on the system. It builds games several times faster than
+  Microsoft's compiler, with less memory. Nobody has to install LLVM by
+  hand anymore. If it can't be set up (no internet), Prepare builds with
+  Microsoft's compiler as before and tries again next time. Games you
+  already prepared keep playing as they are; the next Prepare uses it.
+  Animal Crossing 3.0.3 builds in 54 minutes on a 16 GB PC (2 h 46 min
+  with Microsoft's compiler).
+- Building with clang on Windows: a file that runs out of memory beside
+  the others is built again when there is room, as with Microsoft's
+  compiler, instead of failing the build; the heaviest generated files
+  start with lighter optimisation, so they no longer hold up the build
+  for many minutes each. A system LLVM older than version 22 is passed
+  over, and a change to `PATH` no longer rebuilds a whole game.
+- 0.4.8 is an optional update: 0.4.7 keeps working.
+- **Clearer messages when the Build Tools install fails.** A Visual Studio
+  Installer that is still running (an earlier Prepare's) is waited for
+  instead of failing at once. Windows without winget, or winget failing,
+  uses Microsoft's own installer (checked for Microsoft's signature). A
+  closed installer window or a "No", another install in progress, no
+  internet, a full drive and a needed restart each get their own message,
+  with what to do.
+- **Homeport checks your setup before Prepare, not during it.** As soon as
+  you pick a game, a short checklist shows whether everything is in place:
+  your keys (and whether they are new enough for the game and the
+  firmware), the console fonts, the game file and its update (the right
+  game, the base game and not an update or DLC, an update version Homeport
+  supports, nothing of another game), the games folder (can be written, not
+  a FAT32 drive for files over 4 GB), the room on its drive and the C
+  compiler. Each line is a tick or says exactly what to get, for example
+  "Dump update 1.1.1 from your Switch". Prepare stays off until nothing
+  blocks, so a missing update no longer shows up as a failed Prepare after
+  minutes. Library tiles say it too ("Needs its update", "Wrong file
+  picked", "Ready to prepare"). A new button checks your files byte by
+  byte, to find a damaged copy before preparing.
+- Game stats: a Prepare stopped by the player's setup (a missing or other
+  update, a wrong file, a game not supported yet) is counted on its own,
+  not as a failed Prepare. The checklist sends nothing else, except, for
+  players who said yes to game stats, the title ID and version of a game
+  Homeport doesn't support yet (as a refused Prepare did), so we can see
+  which games people want.
+- Game stats: a play report is no longer held back by the day's limit of
+  six Prepare reports. A player whose Prepare failed a few times before the
+  game worked had their first session wait for the next day, and it never
+  arrived if they didn't start Homeport or a game again within a week.
+- **"Update later" on the Update required screen.** Update now stays the
+  main choice; Update later (B on a controller or Steam Deck) first warns
+  that an out-of-date Homeport may not run games well and that we can only
+  help with problems on the latest version, then everything works as
+  before, with an "Update available (recommended)" banner and its Update
+  button. Homeport asks again the next time it starts. A required update
+  found while Homeport is open (or while a Prepare or a game runs) never
+  takes over the screen any more: only the banner, until the next start.
+  Games started from Steam or a desktop shortcut never wait for the update
+  screen. Game stats already say which Homeport version played.
+
 ## 0.4.7 (25 December 2026)
 
 Building games on PCs with 16 GB of memory.

@@ -51,6 +51,10 @@ pub const SWITCH_MORE: &str = "Off unless you tick it. Sends how smoothly your g
 
 /// The question is shown at most this often for one `CONSENT`.
 const TIMES: u64 = 2;
+/// Prepare reports a day at most. Play reports aren't held back by it: a
+/// player whose Prepare failed a few times would otherwise have their first
+/// session wait for the next day (and, if they never open Homeport or start
+/// a game again, never go). MAX_WAITING and the server's own limit still apply.
 const MAX_A_DAY: u64 = 6;
 const MAX_WAITING: usize = 20;
 const KEEP_DAYS: u64 = 7;
@@ -814,7 +818,9 @@ fn send_from(dir: &Path, today: u64, post: &mut dyn FnMut(&str) -> Option<Sent>)
             let _ = std::fs::remove_file(file);
             continue;
         }
-        if sent >= MAX_A_DAY {
+        // A session isn't held back by the day's Prepare reports.
+        let session = std::fs::read(&file).ok().and_then(|b| Report::parse(&b).ok()).is_some_and(|r| r.session.is_some());
+        if sent >= MAX_A_DAY && !session {
             continue;
         }
         // Claimed by its new name: another Homeport can't send it too.
@@ -831,8 +837,10 @@ fn send_from(dir: &Path, today: u64, post: &mut dyn FnMut(&str) -> Option<Sent>)
         match result {
             Some(Sent::Done) => {
                 let _ = std::fs::remove_file(&claimed);
-                sent += 1;
-                let _ = std::fs::write(&count, serde_json::json!([today, sent]).to_string());
+                if !session {
+                    sent += 1;
+                    let _ = std::fs::write(&count, serde_json::json!([today, sent]).to_string());
+                }
             }
             Some(Sent::Later) => {
                 let _ = std::fs::rename(&claimed, &file);
@@ -942,8 +950,38 @@ mod tests {
         assert!(!answer_of(&json!({"answer": true})).yes);
     }
 
+    /// A Prepare's report (those are held to `MAX_A_DAY`).
     fn json_report() -> String {
+        let e = Report::example(Version(0, 4, 3), System::Linux, Cpu::Other, 16);
+        Report { session: None, prepare: Some(Prepare { minutes: 4, ok: true, failed: None }), ..e }.to_json()
+    }
+
+    fn json_session() -> String {
         Report::example(Version(0, 4, 3), System::Linux, Cpu::Other, 16).to_json()
+    }
+
+    /// Six failed Prepares already went today: the session played after
+    /// them goes all the same, and doesn't count against the rest.
+    #[test]
+    fn a_session_is_not_held_back_by_the_days_prepare_reports() {
+        let d = dir("sessions-first");
+        for _ in 0..(MAX_A_DAY + 2) {
+            wait_in(&d, &json_report(), 100);
+        }
+        wait_in(&d, &json_session(), 100);
+        let mut got = Vec::new();
+        send_from(&d, 100, &mut |j| {
+            got.push(j.to_owned());
+            Some(Sent::Done)
+        });
+        assert_eq!(got.iter().filter(|j| **j == json_report()).count(), MAX_A_DAY as usize);
+        assert_eq!(got.iter().filter(|j| **j == json_session()).count(), 1);
+        // Two Prepare reports wait for tomorrow.
+        assert_eq!(waiting(&d).len(), 2);
+        // Today's count is still the Prepares' only.
+        let count: (u64, u64) = serde_json::from_slice(&std::fs::read(d.join("sent-today.json")).unwrap()).unwrap();
+        assert_eq!(count, (100, MAX_A_DAY));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
@@ -1275,7 +1313,7 @@ mod tests {
         }));
         let url = format!("http://127.0.0.1:{port}{}", fmt::PATH);
         let queue = d.join("queue");
-        wait_in(&queue, &json_report(), 5);
+        wait_in(&queue, &json_session(), 5);
         send_from(&queue, 5, &mut |j| Some(post(&url, j)));
         assert!(waiting(&queue).is_empty(), "taken");
         assert_eq!(post(&url, "{\"user\":\"zebedee\"}"), Sent::Done, "refused for good");

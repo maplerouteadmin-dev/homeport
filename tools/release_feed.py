@@ -1,10 +1,13 @@
 """Writes Homeport's update feed for a release.
 
-    python tools/release_feed.py VERSION BASE_URL DIST_DIR [DIST_DIR...] [--notes TEXT] [--min-version V] [--out FILE]
+    python tools/release_feed.py VERSION BASE_URL DIST_DIR [DIST_DIR...] [--notes TEXT] (--min-version V | --require) [--out FILE]
 
---min-version (default: VERSION): a Homeport older than it must update
-before it prepares or plays. Every release sets it to its own version, so
-updates are required; give an older one to relax that, or "" for none.
+min_version: a Homeport older than it must update before it prepares or
+plays. Since 0.4.8 only flagged releases are required: --require sets it to
+VERSION (only for a security fix, a server or protocol change, or a bug
+that breaks games or data); otherwise give the current feed's min_version
+with --min-version (or "" for none), so the update is optional. One of the
+two must be given.
 
 DIST_DIR may be PLATFORM=DIR (windows=dist/win linux=dist/homeport-linux):
 its files are then marked for that platform only and served from
@@ -28,6 +31,7 @@ def main():
     ap.add_argument("dist", nargs="+")
     ap.add_argument("--notes", default="")
     ap.add_argument("--min-version", default=None)
+    ap.add_argument("--require", action="store_true")
     ap.add_argument("--out", default="homeport-feed.json")
     a = ap.parse_args()
     if not a.base_url.startswith("https://"):
@@ -54,7 +58,9 @@ def main():
         raise SystemExit("no files in " + " ".join(a.dist))
     with open(a.out, "w", encoding="utf-8") as f:
         feed = {"version": a.version, "notes": a.notes, "files": files}
-        mv = a.version if a.min_version is None else a.min_version
+        if a.require == (a.min_version is not None):
+            raise SystemExit("give --require (a required update) or --min-version <the current feed's> (optional), not both")
+        mv = a.version if a.require else a.min_version
         if mv:
             feed["min_version"] = mv
         json.dump(feed, f, indent=2)

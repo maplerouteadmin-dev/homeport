@@ -45,11 +45,17 @@ to another version.
 
 ## Do I have to update?
 
-Yes, since 0.4.5. When a new Homeport is out, Homeport shows **Update
-required** before it prepares or plays a game, also when you start a game
-from Steam or a shortcut. Press **Update now** (A on a controller); it takes
-a minute, and your games and saves stay as they are. A game you are playing
-is never stopped: the screen waits until it has closed.
+We strongly recommend it. When a new Homeport is out, Homeport shows
+**Update required** when it starts. Press **Update now** (A on a
+controller); it takes a minute, and your games and saves stay as they are.
+
+Since 0.4.8 you can press **Update later** (B on a controller) instead.
+Everything then works as before, but we can't guarantee games will work or
+perform well on an old version, and we can only help with problems on the
+latest one. A banner offers the update until you take it, and Homeport asks
+again the next time it starts. A game or a Prepare is never interrupted
+(an update found meanwhile only shows the banner), and games started from
+Steam or a shortcut start without waiting.
 
 Homeport never keeps you from playing because it can't go online: without
 a connection you play as usual (it says "Couldn't check for updates"). If

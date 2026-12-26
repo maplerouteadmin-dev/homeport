@@ -119,8 +119,8 @@ is yours. That's why the numbers are rounded and rare hardware is only
 Because nothing says which reports are yours, we can't find or delete them
 for you after they are sent.
 
-At most six reports a day are sent, after a game or when Homeport starts,
-never while a game runs. Without internet they wait on your computer for up
+At most six Prepare reports a day are sent, plus one for each game you
+play, after a game or when Homeport starts, never while a game runs. Without internet they wait on your computer for up
 to a week and are then deleted.
 
 ## Turn it off (or on)

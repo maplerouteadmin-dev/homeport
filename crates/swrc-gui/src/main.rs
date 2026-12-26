@@ -151,6 +151,7 @@ mod ready;
 mod report;
 mod runtimes;
 mod seal;
+mod setup;
 mod sgdb;
 mod sixty;
 mod start;
@@ -244,6 +245,15 @@ fn phase_text(phase: &str) -> (&'static str, &'static [&'static str]) {
             "Installing Microsoft's C++ Build Tools (once, 10 to 20 minutes, needs the internet)",
             &["Windows will ask you to allow it: choose Yes.", "Getting the compiler, linker and Windows SDK from Microsoft…"],
         ),
+        "compiler.wait" => (
+            "Waiting for Microsoft's Visual Studio Installer to finish",
+            &["It is already running, perhaps from an earlier Prepare. If its window says it's done, close it."],
+        ),
+        "compiler.fast" => (
+            "Setting up the fast compiler (once, a 280 MB download)",
+            &["Getting LLVM's clang, which builds games several times faster than Microsoft's compiler…", "If it can't be set up, Homeport builds with Microsoft's compiler instead."],
+        ),
+        "compiler.unpack" => ("Setting up the fast compiler: unpacking", &["Keeping only the parts the compiler needs, about 200 MB…"]),
         "compiler.setup" => (
             "Setting up the compiler (once, about 5 minutes, needs the internet)",
             &["Making a small Ubuntu compiler box for Homeport..."],
@@ -532,6 +542,14 @@ struct SwrcApp {
     update_must: Option<updater::Release>,
     /// "Play anyway this time", after an update that failed.
     update_skip: bool,
+    /// The required update is put off until the next start (Update later,
+    /// or found during the session): a banner instead of the screen.
+    update_deferred: bool,
+    /// Update later was pressed: its warning is on the screen.
+    update_warn: bool,
+    /// The feed was looked at once in this session already (a requirement
+    /// found after that never brings the screen up).
+    update_looked: bool,
     /// The last look at the feed didn't reach it.
     update_offline: bool,
     /// Opened by `--launch` for the game in this folder, which waits for a
@@ -791,6 +809,9 @@ impl Default for SwrcApp {
             update_state: UpdateState::Off,
             update_must: None,
             update_skip: false,
+            update_deferred: false,
+            update_warn: false,
+            update_looked: false,
             update_offline: false,
             launch: None,
             update_asked: false,
@@ -1515,7 +1536,15 @@ impl SwrcApp {
         self.select_game(folder);
         let checked = self.commands(Action::Prepare).map(|_| ());
         self.restore_choice(stash);
-        checked
+        checked?;
+        // The checklist's problems (setup.rs); one not checked yet is left
+        // to Prepare's own steps.
+        if !support::override_set()
+            && let Some(l) = setup::first_problem(&self.checklist(Some(folder)))
+        {
+            return Err(format!("{}: {}", l.item, l.text));
+        }
+        Ok(())
     }
 
     fn stash_choice(&self) -> (String, String, Vec<String>, String, Vec<String>) {
@@ -2528,9 +2557,9 @@ impl SwrcApp {
         }
     }
 
-    /// The game in `folder` as a Steam shortcut. Windows: Homeport's
-    /// launcher (`swrc-gui --launch`, no console window); elsewhere `swrc`
-    /// itself with its log in a file.
+    /// The game in `folder` as a Steam shortcut: Homeport's launcher
+    /// (`swrc-gui --launch`, no console window) on every system, which also
+    /// sends the session's game stats when the game ends.
     fn steam_shortcut(&self, folder: &Path) -> Result<steam::Shortcut, String> {
         let start_dir = std::path::absolute(folder).map_err(|e| e.to_string())?;
         if !games::is_prepared(&start_dir) {
@@ -3395,6 +3424,7 @@ impl SwrcApp {
             match &msg {
                 UpdateMsg::Checked(r) => {
                     self.note_required(r);
+                    self.update_looked = true;
                     if std::mem::take(&mut self.update_asked) {
                         self.say(match r {
                             Ok(Some(r)) => format!("Homeport {} is out. You have {}.", r.version, updater::VERSION),
@@ -3443,37 +3473,45 @@ impl SwrcApp {
     /// The update banner (only when there is something to say).
     fn update_banner(&mut self, ui: &mut egui::Ui) {
         let mut install = None;
-        let (text, color) = match &self.update_state {
-            UpdateState::Available(r) => {
-                install = Some(r.clone());
-                (
+        // A required update put off (Update later): stays until it is in,
+        // with no Later of its own.
+        let recommended = self.update_recommended().cloned();
+        let (text, color) = if let Some(r) = &recommended {
+            install = Some(r.clone());
+            (format!("Update available (recommended): Homeport {} is out with fixes. You have {}.", r.version, updater::VERSION), brand::SAND)
+        } else {
+            match &self.update_state {
+                UpdateState::Available(r) => {
+                    install = Some(r.clone());
+                    (
+                        format!(
+                            "Homeport {} is available (you have {}).{}",
+                            r.version,
+                            updater::VERSION,
+                            if r.notes.is_empty() { String::new() } else { format!("\n{}", r.notes) }
+                        ),
+                        brand::TEAL,
+                    )
+                }
+                UpdateState::Installing(i, n) => (format!("Downloading the update: {i} of {n} files..."), brand::TEAL),
+                UpdateState::Installed(v) => (
                     format!(
-                        "Homeport {} is available (you have {}).{}",
-                        r.version,
-                        updater::VERSION,
-                        if r.notes.is_empty() { String::new() } else { format!("\n{}", r.notes) }
+                        "Homeport {v} is installed. {} If the notes say so, press Prepare game once more.",
+                        if self.game_on() { "Restart Homeport when the game is over to use it." } else { "Restart Homeport to use it." }
                     ),
-                    brand::TEAL,
-                )
-            }
-            UpdateState::Installing(i, n) => (format!("Downloading the update: {i} of {n} files..."), brand::TEAL),
-            UpdateState::Installed(v) => (
-                format!(
-                    "Homeport {v} is installed. {} If the notes say so, press Prepare game once more.",
-                    if self.game_on() { "Restart Homeport when the game is over to use it." } else { "Restart Homeport to use it." }
+                    brand::SAND,
                 ),
-                brand::SAND,
-            ),
-            UpdateState::NotInstalled(why, r) => {
-                install = Some(r.clone());
-                (format!("Homeport couldn't update to {}: {why}\nYou can go on using {}.", r.version, updater::VERSION), brand::WARN)
+                UpdateState::NotInstalled(why, r) => {
+                    install = Some(r.clone());
+                    (format!("Homeport couldn't update to {}: {why}\nYou can go on using {}.", r.version, updater::VERSION), brand::WARN)
+                }
+                // Offline: nothing stops play, a small note says so.
+                UpdateState::Failed(_) => {
+                    ui.label(egui::RichText::new("Couldn't check for updates.").small().color(brand::MUTED));
+                    return;
+                }
+                _ => return,
             }
-            // Offline: nothing stops play, a small note says so.
-            UpdateState::Failed(_) => {
-                ui.label(egui::RichText::new("Couldn't check for updates.").small().color(brand::MUTED));
-                return;
-            }
-            _ => return,
         };
         let again = matches!(self.update_state, UpdateState::NotInstalled(..));
         let restart = matches!(self.update_state, UpdateState::Installed(_)) && !self.game_on();
@@ -3490,7 +3528,7 @@ impl SwrcApp {
                         if ui.button(if again { "Try again" } else { "Update now" }).clicked() {
                             self.install_update(r.clone());
                         }
-                        if ui.button("Later").clicked() {
+                        if recommended.is_none() && ui.button("Later").clicked() {
                             self.later(&r.version);
                         }
                     });
@@ -5635,6 +5673,7 @@ impl SwrcApp {
             context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             context.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        setup::set_context(context);
         self.poll(context);
         self.run_queue();
         self.keep_awake();
@@ -5883,10 +5922,24 @@ impl SwrcApp {
             let mut open_link = false;
             let running = self.running;
             let steam_found = self.steam_found;
-            let blockers = self.prepare_blockers();
+            let mut blockers = self.prepare_blockers();
+            // The checklist (setup.rs): keys, fonts, the files and their
+            // version, the folder, room, the compiler. Prepare waits for it.
+            if blockers.is_empty() && !prepared
+                && let Some(why) = self.setup_holds(None)
+            {
+                blockers.push(why);
+            }
             let several = self.unprepared_games().len() >= 2;
             let mut clicked = None;
+            let mut fix = None;
             Self::step_card(ui, 5, "Prepare, then play", hint, |ui| {
+                if !prepared {
+                    ui.label(egui::RichText::new("Before you prepare").strong().color(brand::TEXT));
+                    ui.add_space(2.0);
+                    fix = self.checklist_ui(ui, None);
+                    ui.add_space(8.0);
+                }
                 if !cfg!(windows) {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Compile on:");
@@ -5902,7 +5955,7 @@ impl SwrcApp {
                         for (id, name) in &helpers {
                             if ui
                                 .add_enabled(!running, egui::RadioButton::new(compile_on == *id, format!("My PC ({name})")))
-                                .on_hover_text("This machine converts the game and sends its code to that PC, which compiles it many times faster and sends it back. Homeport (or its save sync helper) must be running there, on the same network, with LLVM installed.")
+                                .on_hover_text("This machine converts the game and sends its code to that PC, which compiles it many times faster and sends it back. Homeport (or its save sync helper) must be running there, on the same network, with a game prepared there once (that sets up its compiler).")
                                 .clicked()
                             {
                                 compile_on = id.clone();
@@ -5966,6 +6019,9 @@ impl SwrcApp {
                 }
             });
             self.compile_on = compile_on;
+            if let Some(f) = fix {
+                self.do_fix(ui.ctx(), f);
+            }
             if open_link {
                 self.link_open = true;
             }
@@ -6975,24 +7031,15 @@ fn main() -> eframe::Result {
     // Homeport's own (desktop shortcuts and Steam on Windows use this).
     if args.get(1).map(String::as_str) == Some("--launch") {
         let Some(folder) = args.get(2) else { std::process::exit(2) };
-        // An update the feed requires first: Homeport's window opens with
-        // the Update required screen instead (mandatory.rs).
-        let mut settings = SwrcApp::default();
-        settings.load_settings();
-        if let Some(r) = mandatory::launch_gate(&settings.update_feed) {
-            *mandatory::LAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathBuf::from(folder));
-            if instance::claim() == instance::Start::Second {
-                message_box("Homeport", &format!("Homeport {} is out with fixes. Update it in the Homeport window to keep playing.", r.version));
-                std::process::exit(1);
-            }
-            *LAUNCH_MUST.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
-        } else {
-            match games::launch(Path::new(folder)) {
+        // Never held up by an update the feed requires (not even waiting to
+        // look): the game starts. The Homeport window asks for the update
+        // the next time it opens, and the game's stats say which Homeport
+        // played it.
+        match games::launch(Path::new(folder)) {
             Ok(code) => std::process::exit(code),
             Err(e) => {
                 message_box("Homeport", &e);
                 std::process::exit(1);
-            }
             }
         }
     }

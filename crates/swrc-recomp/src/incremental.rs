@@ -120,7 +120,12 @@ pub fn compiler_identity(tool: &cc::Tool) -> String {
     }
     let mut env: Vec<(String, String)> = tool.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
     env.sort();
+    // Not PATH: the compiler is named by its own path above, and a program
+    // added to PATH (or PATH in another order) must not rebuild everything.
     for (k, v) in env {
+        if k.eq_ignore_ascii_case("PATH") {
+            continue;
+        }
         id += &format!("env {k}={v}\n");
     }
     SEEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(path, id.clone());

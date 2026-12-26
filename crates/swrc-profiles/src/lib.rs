@@ -16,6 +16,7 @@ pub mod online_id;
 pub mod gamestats;
 pub mod scrub;
 pub mod shaderprep;
+pub mod readiness;
 pub mod support;
 pub mod warmshare;
 

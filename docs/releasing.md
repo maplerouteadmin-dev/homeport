@@ -48,13 +48,17 @@ them; use a public **releases** repository (GitHub Releases on it work:
    → `homeport-feed.json`, listing each file's address and SHA-256, marked
    per platform.
    It also writes `"min_version"`, the oldest Homeport that may still
-   play: by default the release's own version, so **every update is
-   required** (since 0.4.5). An older Homeport shows "Update required"
-   (Update now, Quit) before it prepares or plays, also for games started
-   from Steam. Offline it isn't stopped (a required update read in the last
+   play. **Only flagged releases are required** (since 0.4.8): pass
+   `--require` (min_version = this version) only for a security fix, a
+   server or protocol change, or a bug that breaks games or data.
+   Otherwise pass `--min-version` with the current feed's value, so the
+   update shows as optional and recommended; the script refuses to guess. An older Homeport shows "Update required"
+   at its start (Update now, Update later since 0.4.8, Quit); Update later
+   warns, then lets it play with a banner until the next start. Games
+   started from Steam never wait for it (since 0.4.8). Offline it isn't stopped (a required update read in the last
    7 days still counts), and after a failed update it may play once anyway.
-   To make updates optional again, pass `--min-version` with an older
-   version (or `""` for none); a feed without the field changes nothing.
+   `--min-version ""` writes no field (nothing is required); a feed
+   without the field changes nothing.
 3. Upload `homeport-feed.json` to the fixed address the builds were given.
    Installed copies see the new version at their next start.
 

@@ -586,7 +586,7 @@ fn compiler_missing(last: &str, p: Platform) -> Advice {
     let steps = match p {
         Platform::Windows => vec![
             "Press Prepare game again, and when Windows asks to allow the C++ Build Tools install, choose Yes.".to_string(),
-            "If it fails again, install Visual Studio Build Tools yourself (visualstudio.microsoft.com/visual-cpp-build-tools), with \"Desktop development with C++\" ticked; or install LLVM with `winget install LLVM.LLVM`.".into(),
+            "If it fails again, install Visual Studio Build Tools yourself (visualstudio.microsoft.com/visual-cpp-build-tools), with \"Desktop development with C++\" ticked.".into(),
             "Then press Prepare game again.".into(),
         ],
         Platform::Linux => vec![
@@ -636,7 +636,7 @@ fn compiler_broken(code: Option<C>, said: &str, p: Platform) -> Advice {
         match p {
             Platform::Windows => vec![
                 "Restart Windows, then press Prepare game again.".to_string(),
-                "If it fails again, repair the compiler: Visual Studio Installer > Build Tools > More > Repair, or install LLVM again (`winget install LLVM.LLVM`).".into(),
+                "If it fails again, repair the compiler: Visual Studio Installer > Build Tools > More > Repair. Homeport sets up its own fast compiler (clang) again by itself.".into(),
                 "If it still fails, send us the log.".into(),
             ],
             _ => vec![
