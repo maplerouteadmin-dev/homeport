@@ -22,7 +22,8 @@ use swrc_profiles::support;
 /// (SWRC_ALLOW_UNSUPPORTED). Err: why not, in plain words.
 pub fn prepare_check(title: Option<u64>, base: Option<u32>, updates: &[(Option<u32>, Option<String>)], allow: bool) -> Result<(), String> {
     let Some(title) = title.filter(|_| !allow) else { return Ok(()) };
-    if !is_supported(title) {
+    // An UNRELEASED game only with SWRC_ALLOW_UNRELEASED (support::tested says).
+    if !is_supported(title) && support::tested(title).is_none() {
         return Err(support::Refusal::NotSupported { title_id: title }.to_string());
     }
     let Some((version, hint)) = prepare_version(base, updates) else { return Ok(()) };
@@ -1307,7 +1308,7 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     cmd.env("SWRC_LAUNCH_WAIT_MS", waited.as_millis().to_string());
     // A version without --log here: its words go to the file all the same.
     if !picked.args.iter().any(|a| a == "--log")
-        && let Ok(f) = std::fs::File::create(&log).and_then(|_| std::fs::OpenOptions::new().append(true).open(&log))
+        && let Ok(f) = swrc_profiles::rotate_then(&log, || std::fs::File::create(&log)).and_then(|_| std::fs::OpenOptions::new().append(true).open(&log))
         && let Ok(g) = f.try_clone()
     {
         cmd.stdout(f).stderr(g);

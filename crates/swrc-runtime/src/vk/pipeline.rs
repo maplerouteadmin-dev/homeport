@@ -546,12 +546,6 @@ pub fn warm_list_file() -> std::path::PathBuf {
     warm_list_path()
 }
 
-/// Adds keys from elsewhere (a shared list) to the warm-up list, after the
-/// ones already in it; returns how many were new.
-pub fn merge_into_warm_list(keys: &[Key]) -> usize {
-    keys.iter().filter(|k| remember(k)).count()
-}
-
 /// The warm-up list open for adding to, with the keys it holds: a key is
 /// added once. It used to be added again each time its pipeline was built
 /// on a draw (one built by a draw before the warm-up got to it, or after
@@ -1015,6 +1009,42 @@ impl WarmJob {
         WARMED.lock().unwrap().push((self.key, r));
         ok
     }
+}
+
+/// A compute pipeline built with the driver only for its caches (the
+/// pipeline cache and the driver's own on disk): `Cache::compute_prepare`.
+pub struct ComputeJob {
+    key: String,
+    device: ash::Device,
+    pc: vk::PipelineCache,
+    module: vk::ShaderModule,
+    layout: vk::PipelineLayout,
+}
+
+impl ComputeJob {
+    /// Builds the pipeline and lets it go (the next one made the same way
+    /// comes from the caches). Whether it was built.
+    pub fn build(self) -> bool {
+        match create_compute(&self.device, self.pc, self.module, self.layout) {
+            Ok(p) => {
+                unsafe { self.device.destroy_pipeline(p, None) };
+                true
+            }
+            Err(e) => {
+                eprintln!("[vk] compute pipeline {} not built ahead: {e}", self.key);
+                false
+            }
+        }
+    }
+}
+
+/// The compute pipeline of `module` (made the same way during play and
+/// ahead of it, so that one finds the other in the caches).
+fn create_compute(d: &ash::Device, pc: vk::PipelineCache, module: vk::ShaderModule, layout: vk::PipelineLayout) -> Result<vk::Pipeline, vk::Result> {
+    let warp = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
+    let stage = with_warp32(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main"), &warp);
+    let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+    unsafe { d.create_compute_pipelines(pc, &[info], None) }.map(|v| v[0]).map_err(|(_, e)| e)
 }
 
 /// Feedback loop variants finished by the workers: (ordinary, variant).
@@ -1580,11 +1610,7 @@ impl Cache {
             list.sort_by_key(|b| b.binding);
             let (set_layout, layout, push) = self.layout(dev, &list)?;
             let m = self.module(dev, s.key, s.stage, s.t)?;
-            let warp = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
-            let stage = with_warp32(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main"), &warp);
-            let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-            let pipeline =
-                unsafe { dev.device.create_compute_pipelines(pc, &[info], None) }.map_err(|(_, e)| format!("vkCreateComputePipelines ({}): {e}", s.key))?[0];
+            let pipeline = create_compute(&dev.device, pc, m, layout).map_err(|e| format!("vkCreateComputePipelines ({}): {e}", s.key))?;
             Ok(Arc::new(Pipeline {
                 pipeline,
                 layout,
@@ -1601,6 +1627,29 @@ impl Cache {
         }
         self.compute.insert(s.key.to_string(), r.clone());
         r
+    }
+
+    /// What a compute pipeline needs from the cache (its layout and
+    /// module), made under the GPU lock, for `ComputeJob::build` to create
+    /// it with the driver outside the lock: `nvn::prebuild` builds the
+    /// shader cache's compute shaders so that the driver's caches hold them.
+    /// None when the pipeline is made already or its parts can't be.
+    pub fn compute_prepare(&mut self, dev: &Device, s: &StageInput) -> Option<ComputeJob> {
+        if self.compute.contains_key(s.key) {
+            return None;
+        }
+        let pc = self.vk_cache(dev);
+        let mut list = bindings(s.stage, s.t);
+        list.sort_by_key(|b| b.binding);
+        let (_, layout, _) = self.layout(dev, &list).ok()?;
+        let module = self.module(dev, s.key, s.stage, s.t).ok()?;
+        Some(ComputeJob {
+            key: s.key.to_string(),
+            device: dev.device.clone(),
+            pc,
+            module,
+            layout,
+        })
     }
 
     fn create(&mut self, dev: &Device, key: &Key, stages: &[StageInput]) -> Result<Arc<Pipeline>, String> {

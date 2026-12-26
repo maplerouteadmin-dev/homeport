@@ -30,6 +30,17 @@ pub const GRAPHICS_MEMORY: Explanation = Explanation {
         "Restart the device if it happens again right away.",
     ],
 };
+/// The graphics card refused memory and the runtime couldn't go on (the
+/// start of swrc_runtime::panics::GPU_OUT).
+pub const GRAPHICS_MEMORY_OUT: Explanation = Explanation {
+    what: "The game stopped because the graphics card ran out of memory.",
+    reason: "The game asked the graphics card for more memory than it had free. Other programs that use the graphics card, and a higher Resolution, take some of it.",
+    suggestions: &[
+        "Close other games and programs, then start the game again.",
+        "If you raised Resolution on the Graphics page of the in-game menu, set it lower again.",
+        "Restart the device if it happens again right away.",
+    ],
+};
 const KEYS: Explanation = Explanation {
     what: "Homeport could not open the game with the selected keys.",
     reason: "The keys file may be missing, old, or from a different console setup.",
@@ -156,6 +167,23 @@ pub struct Reason {
     /// The step's exit code (`exit_code`).
     pub exit: Option<i32>,
     pub game: Option<(u64, u32)>,
+}
+
+/// Letters and digits of a support code: none that read alike (0 O, 1 I L).
+const SUPPORT_LETTERS: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+/// A support code (B15): six random letters and digits, new for each
+/// report. It links a post in #help to the log sent with it, and to
+/// nothing else (no player, computer or earlier report).
+pub fn support_code() -> String {
+    use rand::Rng;
+    let mut r = rand::rngs::OsRng;
+    (0..6).map(|_| SUPPORT_LETTERS[r.gen_range(0..SUPPORT_LETTERS.len())] as char).collect()
+}
+
+/// The line a sent log starts with.
+pub fn support_line(code: &str) -> String {
+    format!("Support code: {code}")
 }
 
 /// A step's exit code as a shell gives it: on Linux a signal is 128 plus
@@ -301,7 +329,21 @@ pub fn reason(step: &str, exit_code: Option<i32>, log: &str) -> Reason {
     } else if matches!(code, Some(C::Sigterm | C::Sighup | C::Sigint | C::CtrlC)) {
         error = P::Killed;
     }
-    Reason { step: stage, error, code, exit: exit_code.filter(|c| *c != 0 && stage != S::Version), game }
+    // A step after a version check that let the game through (a damaged
+    // dump at Extract): the game and version it passed with, which the
+    // folder doesn't say yet (no meta.json), so not "other".
+    let game = game.or_else(|| swrc_profiles::support::read_passed_line(log));
+    let mut exit = exit_code.filter(|c| *c != 0 && stage != S::Version);
+    // The Build Tools install failed: its installer's own exit code, not
+    // swrc's (which is always 1 then), in the fields game stats already
+    // have (the number in `exit`; `code` only when it is one of its words).
+    if error == P::CompilerSetup
+        && let Some(c) = swrc_recomp::compile::installer_exit(step_section(log, step))
+    {
+        exit = Some(c);
+        code = code_of(Some(c));
+    }
+    Reason { step: stage, error, code, exit, game }
 }
 
 /// What the system says of a file it couldn't read (CRC or I/O error).
@@ -361,6 +403,8 @@ pub fn classify(step: &str, exit_code: Option<i32>, log: &str) -> Explanation {
         DISK
     } else if has(&["graphics memory was nearly full"]) {
         GRAPHICS_MEMORY
+    } else if has(&["error: the graphics card ran out of memory"]) {
+        GRAPHICS_MEMORY_OUT
     } else if has(&["out of memory", "cannot allocate memory", "memory allocation", "not enough memory", "bad_alloc", "out of heap space", "fatal error c1060", "fatal error c1002"])
         || matches!(code, Some(137 | 0xC000_0017))
     {
@@ -771,6 +815,18 @@ mod tests {
         assert_eq!(r("Build", Some(1), "swrc_funcs_3.c:10: error: use of undeclared identifier"), (S::Build, P::CompilerFailed, Some(C::Exit1)));
         assert_eq!(r("C compiler", Some(1), "Homeport couldn't install Microsoft's C++ Build Tools: winget failed."), (S::Compiler, P::CompilerSetup, Some(C::Exit1)));
         assert_eq!(r("C compiler", Some(1), "SteamOS or this Linux installation has no working C compiler."), (S::Compiler, P::NoCompiler, Some(C::Exit1)));
+        // The installer's own exit code (A13), not swrc's 1: in `exit`, and in
+        // `code` only as one of its words.
+        let failed = |code: i32| format!("── C compiler ──\nBuild Tools installer exit code: {code} (0x{:08X})\nerror: Homeport couldn't install Microsoft's C++ Build Tools: the installer stopped", code as u32);
+        let w = reason("C compiler", Some(1), &failed(1602));
+        assert_eq!((w.error, w.code, w.exit), (P::CompilerSetup, None, Some(1602)));
+        let w = reason("C compiler", Some(1), &failed(2));
+        assert_eq!((w.code, w.exit), (Some(C::Exit2), Some(2)));
+        let w = reason("C compiler", Some(1), &failed(0xC000_013Au32 as i32));
+        assert_eq!(w.code, Some(C::CtrlC));
+        // An earlier step's line doesn't count.
+        let w = reason("C compiler", Some(1), &format!("Build Tools installer exit code: 5\n{}", "── C compiler ──\nerror: Homeport couldn't install Microsoft's C++ Build Tools: winget didn't start"));
+        assert_eq!((w.code, w.exit), (Some(C::Exit1), Some(1)));
         // A file error at the compiler check is the compiler (or its box)
         // not starting: it reads no game file (game stats 0.4.6, Smash on
         // a SteamOS handheld, "compiler: file unreadable (io error)").
@@ -817,6 +873,18 @@ mod tests {
         let e = classify("Play", Some(1), log);
         assert!(e.what.contains("graphics memory"));
         assert!(cause(log).unwrap().starts_with("graphics memory was nearly full"));
+    }
+
+    #[test]
+    fn a_runtime_panic_and_running_out_of_graphics_memory_are_explained() {
+        // (What swrc_runtime::panics writes.)
+        let log = "thread 'gpu-queue' panicked at crates/swrc-runtime/src/vk/backend.rs:1:1:\nvkAllocateMemory: ERROR_OUT_OF_DEVICE_MEMORY\n[panic] backtrace\nerror: the graphics card ran out of memory, so the game can't go on (x, in the gpu-queue thread). Close other games\n";
+        assert_eq!(classify("Play", Some(101), log), GRAPHICS_MEMORY_OUT);
+        assert!(cause(log).unwrap().starts_with("the graphics card ran out of memory"));
+        let log = "thread 'audio' panicked at a.rs:1:1:\nboom\nerror: Homeport's runtime failed in the audio thread and the game can't go on (boom). This is a bug in Homeport, not something you did\n";
+        assert_eq!(classify("Play", Some(101), log), GAME_CRASH);
+        assert_eq!(reason("Play", Some(101), log).error, swrc_profiles::gamestats::PrepareError::HomeportCrashed);
+        assert!(game_log_failed(log));
     }
 
     #[test]
@@ -894,5 +962,18 @@ mod tests {
         assert!(got.contains("build.log"));
         assert!(got.contains("error.txt"));
         assert_eq!(got.matches("<redacted>").count(), 4);
+    }
+
+    #[test]
+    fn support_codes_are_six_plain_characters_and_differ() {
+        let codes: Vec<String> = (0..200).map(|_| support_code()).collect();
+        for c in &codes {
+            assert!(c.len() == 6 && c.bytes().all(|b| SUPPORT_LETTERS.contains(&b)), "{c}");
+        }
+        let mut unique = codes.clone();
+        unique.sort();
+        unique.dedup();
+        assert!(unique.len() >= 195, "random codes repeat: {}", 200 - unique.len());
+        assert_eq!(support_line("K7Q2MX"), "Support code: K7Q2MX");
     }
 }

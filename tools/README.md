@@ -1,5 +1,37 @@
 # Tools
 
+## Test gate (`gate.sh`, `gate/`)
+
+`tools/gate.sh` runs the whole test set the same way every time and writes
+one result file, `gate-result.txt` (counts per crate, every test that did
+not run by name, a RESULT line). On Windows the tests that open network
+ports are skipped (`gate/net_tests.py` finds them in the sources; add any it
+misses to `gate/net-tests.extra`); `--net` runs them in WSL on a fresh copy
+of the commit, `--all` does both. `tools/gate.sh --help` lists the options.
+`tools/build_homebrew.sh` builds the homebrew programs the end-to-end
+runtime tests use.
+
+## Changelog fragments (`changelog.py`)
+
+One file per change in `changes/` (see `changes/README.md`), gathered into
+CHANGELOG.md at release time: `python tools/changelog.py release <version>`.
+
+## Release privacy (`release/`)
+
+The release build scripts, the personal-data scan of packages and of the
+public snapshot, and its pattern files: see docs/releasing.md, section 2.
+
+## Disk janitor (`janitor.py`)
+
+`python tools/janitor.py report` lists every worktree (branch, merged,
+uncommitted changes, last commit, size, target folder, rig folder, WSL
+folder), the folders nobody claims, and what `clean` would delete.
+`python tools/janitor.py clean` deletes only four classes of our own
+regenerable leftovers (targets of merged branches, generated C and objects
+beside a built module, raw .bmp frames, old test temp folders); everything
+else is only listed. It warns at 40 GB free. Its folders come from
+`tools/janitor.local.json` (untracked; see the top of janitor.py).
+
 ## Shader translator (`xlate/`)
 
 `swrc_xlate` turns Maxwell shader code (NVN programs) into SPIR-V for the Vulkan

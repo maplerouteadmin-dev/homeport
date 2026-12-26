@@ -713,6 +713,9 @@ fn backtrace_of(cpu: *const crate::cpu::Cpu, mem_base: usize) -> Vec<u64> {
     if cpu.is_null() {
         return Vec::new();
     }
+    if crate::aarch32::active() {
+        return backtrace_of_a32(cpu, mem_base);
+    }
     // The state may belong to a thread that ends while the list is read
     // (its state freed): on Windows read so that freed memory gives up
     // instead of faulting.
@@ -757,6 +760,54 @@ fn backtrace_of(cpu: *const crate::cpu::Cpu, mem_base: usize) -> Vec<u64> {
             Some(unsafe { std::ptr::read_unaligned(at as *const u64) })
         };
         let (Some(next), Some(ret)) = (read(fp), read(fp + 8)) else { break };
+        if ret == 0 {
+            break;
+        }
+        out.push(ret);
+        if next <= fp {
+            break;
+        }
+        fp = next;
+    }
+    out
+}
+
+/// A 32-bit game's thread (stall dumps and THREADS): x[15] (where lifted
+/// code returns to, the nearest thing to its PC), LR, then the r11 frame
+/// chain ({saved r11, saved lr}, as aarch32::backtrace), read so that a
+/// freed state or unmapped page gives up instead of faulting.
+fn backtrace_of_a32(cpu: *const crate::cpu::Cpu, mem_base: usize) -> Vec<u64> {
+    // Reads `N` bytes at a host address (None: not readable).
+    fn read_host<const N: usize>(at: usize) -> Option<[u8; N]> {
+        let mut v = [0u8; N];
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let mut got = 0usize;
+            let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, v.as_mut_ptr() as *mut _, N, &mut got) };
+            (ok != 0 && got == N).then_some(v)
+        }
+        #[cfg(not(windows))]
+        {
+            unsafe { std::ptr::copy_nonoverlapping(at as *const u8, v.as_mut_ptr(), N) };
+            Some(v)
+        }
+    }
+    let reg = |i: usize| -> Option<u64> { read_host::<8>(unsafe { std::ptr::addr_of!((*cpu).x[i]) } as usize).map(|b| u64::from_le_bytes(b) & 0xFFFF_FFFF) };
+    let (Some(ret), Some(lr), Some(mut fp)) = (reg(15), reg(14), reg(11)) else { return Vec::new() };
+    let mut out = vec![ret, lr];
+    let guest = |a: u64| -> Option<u64> {
+        if !(0x1000..1 << 32).contains(&a) {
+            return None;
+        }
+        read_host::<4>(mem_base + a as usize).map(|b| u32::from_le_bytes(b) as u64)
+    };
+    for _ in 0..24 {
+        if fp == 0 || !fp.is_multiple_of(4) {
+            break;
+        }
+        let (Some(next), Some(ret)) = (guest(fp), guest(fp + 4)) else { break };
         if ret == 0 {
             break;
         }

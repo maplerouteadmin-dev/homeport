@@ -221,6 +221,25 @@ pub fn set_submits_here(on: bool) {
     SUBMITS_HERE.store(on, Ordering::Relaxed);
 }
 
+/// SWRC_SLOWFRAMES: when each timeline value was submitted, for the time
+/// from vkQueueSubmit until the completion thread sees it done
+/// ("gpu: submit to done").
+pub static SENT_AT: std::sync::Mutex<std::collections::VecDeque<(u64, std::time::Instant)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// The submissions up to timeline value `done` completed: their time from
+/// vkQueueSubmit on goes to the "gpu: submit to done" span.
+pub fn seen_done(done: u64) {
+    if !crate::env_flag!("SWRC_SLOWFRAMES") {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut s = SENT_AT.lock().unwrap();
+    while s.front().is_some_and(|(v, _)| *v <= done) {
+        let (_, t) = s.pop_front().unwrap();
+        crate::stats::span_add("gpu: submit to done", now.duration_since(t).as_nanos() as u64);
+    }
+}
+
 /// Submits `cbs`; the completion thread hears of it once it is made.
 pub fn submit(
     d: &ash::Device,
@@ -236,6 +255,9 @@ pub fn submit(
             let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
             let info = vk::SubmitInfo::default().command_buffers(cbs).signal_semaphores(&sems).push_next(&mut ts);
             unsafe { d.queue_submit(queue, &[info], fence) }.unwrap_or_else(failed);
+            if crate::env_flag!("SWRC_SLOWFRAMES") {
+                SENT_AT.lock().unwrap().push_back((value, std::time::Instant::now()));
+            }
             t.pending.lock().unwrap().push_back((value, tag));
             t.cv.notify_all();
         }

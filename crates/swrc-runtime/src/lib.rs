@@ -5,6 +5,7 @@
 #[macro_use]
 mod say;
 
+pub mod aarch32;
 pub mod audio;
 pub mod calltrace;
 pub mod cpu;
@@ -25,6 +26,7 @@ pub mod host;
 pub mod input;
 pub mod ipc;
 pub mod kernel;
+pub mod abi32;
 pub mod acnh_miles;
 pub mod la_jobs;
 pub mod dread;
@@ -37,7 +39,10 @@ pub mod menu_ui;
 pub mod mme;
 pub mod movie;
 pub mod net;
+#[doc(hidden)]
+pub mod not_run;
 pub mod nvn;
+pub mod panics;
 pub mod party;
 pub mod playlock;
 pub mod present;
@@ -58,6 +63,7 @@ pub mod shader;
 pub mod stats;
 pub mod suspend;
 pub mod svc;
+pub mod svc32;
 pub mod swkbd;
 pub mod threads;
 pub mod vkhle;

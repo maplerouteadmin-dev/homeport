@@ -453,6 +453,7 @@ fn start_completion_watcher(t: Arc<crate::vk::backend::Timeline>) {
                     r => r.unwrap_or(next.0),
                 };
                 crate::vk::counters::land(done);
+                crate::vk::record::seen_done(done);
                 land_linear_targets();
                 let mut tag = 0;
                 {
@@ -1106,8 +1107,8 @@ fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Vec<u8> {
             let (list, views) = (c.arg(2), c.arg(3));
             let mut out = Vec::new();
             for i in 0..n as u64 {
-                let t = if list == 0 { 0 } else { c.r64(list + 8 * i) };
-                let v = if views == 0 { 0 } else { c.r64(views + 8 * i) };
+                let t = if list == 0 { 0 } else { super::ptr_at(c, list, i) };
+                let v = if views == 0 { 0 } else { super::ptr_at(c, views, i) };
                 out.extend(read(t, TEXTURE_CAPTURE));
                 out.extend(read(v, VIEW_CAPTURE));
             }
@@ -2579,10 +2580,14 @@ fn warm_pipelines() {
     // holds nothing up; they join the list afterwards and are built like
     // its own.
     let shared = crate::warmshare::start_download();
-    let warm = warm_keys;
     let keys = crate::vk::pipeline::warm_list();
     let started = std::time::Instant::now();
-    let mut built = warm(&keys);
+    let mut built = warm_keys(&keys, false);
+    // Shared keys accepted in earlier runs (their own list; only while
+    // sharing is on), then the new ones.
+    if crate::warmshare::on() {
+        built += warm_keys(&crate::warmshare::accepted(), true);
+    }
     if let Some(shared) = shared {
         let added = crate::warmshare::merge(shared, |keys| {
             let caps = match gpu() {
@@ -2592,7 +2597,7 @@ fn warm_pipelines() {
             keys.into_iter().filter(|k| caps.supported(k)).collect()
         });
         if !added.is_empty() {
-            built += warm(&added);
+            built += warm_keys(&added, true);
         }
     }
     if crate::env_flag!("SWRC_SLOWFRAMES") {
@@ -2601,8 +2606,10 @@ fn warm_pipelines() {
 }
 
 /// Builds the pipelines of `keys` whose shaders are translated (the
-/// warm-up's work, on the calling thread). How many were built.
-fn warm_keys(keys: &[crate::vk::pipeline::Key]) -> usize {
+/// warm-up's work, on the calling thread). How many were built. `shared`:
+/// keys from a shared list, checked further first (`warmshare::fits`) and
+/// noted while built (`warmshare::building`), in play as in Prepare.
+fn warm_keys(keys: &[crate::vk::pipeline::Key], shared: bool) -> usize {
     use crate::vk::pipeline::StageInput;
     use crate::vk::shader::Stage;
     {
@@ -2623,10 +2630,22 @@ fn warm_keys(keys: &[crate::vk::pipeline::Key]) -> usize {
             else {
                 continue;
             };
+            if shared {
+                let stages: Vec<(&str, &crate::vk::shader::Translated)> = ts.iter().map(|(_, k, t)| (*k, &**t)).collect();
+                if !crate::warmshare::fits(key, &stages) {
+                    continue;
+                }
+                crate::warmshare::building(Some(key));
+            }
             journal(&key.stages.join(" "));
             let inputs: Vec<StageInput> = ts.iter().map(|(stage, k, t)| StageInput { stage: *stage, key: k, t }).collect();
             let job = {
-                let Some(mut g) = gpu() else { return built };
+                let Some(mut g) = gpu() else {
+                    if shared {
+                        crate::warmshare::building(None);
+                    }
+                    return built;
+                };
                 let g = &mut *g;
                 g.res.pipelines.warm_prepare(&g.dev, key, &inputs)
             };
@@ -2635,6 +2654,9 @@ fn warm_keys(keys: &[crate::vk::pipeline::Key]) -> usize {
                 && job.build()
             {
                 built += 1;
+            }
+            if shared {
+                crate::warmshare::building(None);
             }
         }
         built
@@ -2681,10 +2703,16 @@ static PREBUILDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// minute on them, each draw waiting for one it needed (Kirby and the
 /// Forgotten Land). `progress(done, total)` is called as pipelines finish.
 /// None without a Vulkan device.
-pub fn prebuild(threads: usize, progress: &(dyn Fn(usize, usize) + Sync)) -> Option<(usize, usize)> {
+///
+/// With `computes`, the compute shaders in the shader cache are built too
+/// (`compile_computes_on`), before the graphics pipelines.
+pub fn prebuild(threads: usize, computes: bool, progress: &(dyn Fn(usize, usize) + Sync)) -> Option<(usize, usize)> {
     PREBUILDING.store(true, std::sync::atomic::Ordering::Relaxed);
     let gpl = gpu()?.dev.gpl;
-    let keys = crate::vk::pipeline::warm_list();
+    let own = crate::vk::pipeline::warm_list();
+    // Then the accepted shared keys (crate::warmshare).
+    let shared = crate::warmshare::accepted();
+    let keys: Vec<(bool, crate::vk::pipeline::Key)> = own.into_iter().map(|k| (false, k)).chain(shared.into_iter().map(|k| (true, k))).collect();
     let total = keys.len();
     let done = std::sync::atomic::AtomicUsize::new(0);
     let built = std::sync::atomic::AtomicUsize::new(0);
@@ -2693,6 +2721,10 @@ pub fn prebuild(threads: usize, progress: &(dyn Fn(usize, usize) + Sync)) -> Opt
     let next = std::sync::atomic::AtomicUsize::new(0);
     // Saved once, below.
     crate::vk::pipeline::warm_pass_begin();
+    if computes {
+        let (n, of, secs) = compile_computes_on(threads);
+        println!("Built {n} of {of} compute shaders ahead of play in {secs:.0} s.");
+    }
     std::thread::scope(|s| {
         if gpl {
             s.spawn(|| compile_libraries_on(threads.div_ceil(2).max(1)));
@@ -2705,7 +2737,10 @@ pub fn prebuild(threads: usize, progress: &(dyn Fn(usize, usize) + Sync)) -> Opt
                         return;
                     }
                     let part = &keys[at..(at + chunk).min(total)];
-                    built.fetch_add(warm_keys(part), std::sync::atomic::Ordering::Relaxed);
+                    let (shared, own): (Vec<_>, Vec<_>) = part.iter().partition(|(s, _)| *s);
+                    let own: Vec<_> = own.into_iter().map(|(_, k)| k.clone()).collect();
+                    let shared: Vec<_> = shared.into_iter().map(|(_, k)| k.clone()).collect();
+                    built.fetch_add(warm_keys(&own, false) + warm_keys(&shared, true), std::sync::atomic::Ordering::Relaxed);
                     let d = done.fetch_add(part.len(), std::sync::atomic::Ordering::Relaxed) + part.len();
                     progress(d, total);
                 }
@@ -2720,6 +2755,56 @@ pub fn prebuild(threads: usize, progress: &(dyn Fn(usize, usize) + Sync)) -> Opt
     let dir = std::env::var_os("SWRC_SHADER_CACHE").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("shader_cache"));
     let _ = std::fs::remove_file(dir.join(PREBUILD_JOURNAL));
     Some((built.into_inner(), total))
+}
+
+/// Builds a compute pipeline for each compute shader in the shader cache on
+/// `threads` threads, for the driver's caches only: Tomodachi Life's face
+/// paint editor makes 38 when it opens, about 13 s of the driver's compile
+/// on a Steam Deck the first time (4 s on a PC), all in one frame.
+/// (built, compute shaders in the cache, seconds).
+fn compile_computes_on(threads: usize) -> (usize, usize, f64) {
+    use crate::vk::pipeline::StageInput;
+    use crate::vk::shader::Stage;
+    let dir = std::env::var_os("SWRC_SHADER_CACHE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("shader_cache"));
+    let mut keys: Vec<String> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let key = e.file_name().to_string_lossy().strip_suffix(".res.json")?.to_string();
+            (Stage::from_key(&key) == Some(Stage::Compute)).then_some(key)
+        })
+        .collect();
+    keys.sort();
+    let started = std::time::Instant::now();
+    let built = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for i in 0..threads.max(1) {
+            let (keys, built) = (&keys, &built);
+            s.spawn(move || {
+                for key in keys.iter().skip(i).step_by(threads.max(1)) {
+                    let Some(t) = crate::vk::shader::cached(key) else { continue };
+                    if crate::vk::shader::driver_skips().contains(key) || !t.stage_agrees(key) {
+                        continue;
+                    }
+                    let job = {
+                        let Some(mut g) = gpu() else { return };
+                        let g = &mut *g;
+                        g.res.pipelines.compute_prepare(&g.dev, &StageInput { stage: Stage::Compute, key, t: &*t })
+                    };
+                    if let Some(job) = job {
+                        journal(key);
+                        if job.build() {
+                            built.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (built.into_inner(), keys.len(), started.elapsed().as_secs_f64())
 }
 
 /// With pipeline libraries (vk/pipeline/library.rs): compiles every vertex

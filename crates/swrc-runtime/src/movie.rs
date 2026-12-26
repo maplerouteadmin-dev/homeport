@@ -57,6 +57,8 @@ fn title_paced() -> bool {
     TITLE_PACED.load(Ordering::Relaxed)
 }
 
+static NOTED_32: AtomicBool = AtomicBool::new(false);
+
 const CTORS: [&str; 4] = [
     "_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi",
     "_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi",
@@ -69,7 +71,7 @@ const CTORS: [&str; 4] = [
 /// class from it (Mario Tennis Aces): that class's vtable replaces ours and
 /// leads to the SDK's functions. Its recompile settings list them under
 /// `hle_try`; an object we did not make declines.
-const METHODS: [Slot; 19] = [
+const METHODS: [Slot; 21] = [
     ("_ZN5movie7DecoderD1Ev", destroy),
     ("_ZN5movie7DecoderD2Ev", destroy),
     ("_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE", configure),
@@ -89,6 +91,9 @@ const METHODS: [Slot; 19] = [
     ("_ZN5movie7Decoder12GetLastErrorEv", get_last_error),
     ("_ZN5movie7Decoder15GetOutputBufferEiPNS_6BufferEPNS_9MediaDataE", get_output_buffer_with_format),
     ("_ZN5movie7Decoder21GetOutputBufferFormatEiPNS_9MediaDataE", get_output_buffer_format),
+    // A 32-bit program's names (int64_t mangles as `x`).
+    ("_ZN5movie7Decoder24SendInputBufferForDecodeEiiixj", send_input_buffer_for_decode),
+    ("_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPxPjS1_", acquire_output_buffer_index),
 ];
 
 const OK: u64 = 0;
@@ -587,7 +592,7 @@ fn signal(c: &mut GuestCall, events: u64, which: u64) {
     if events == 0 {
         return;
     }
-    let ev = c.r64(events + 8 * which);
+    let ev = c.rptr(events + crate::abi32::ptr_size() * which);
     if trace() {
         eprintln!("[movie] signal {which} (event {ev:x})");
     }
@@ -677,7 +682,7 @@ fn destroy(c: &mut GuestCall) {
             INPUT_POOL.lock().unwrap().push(inputs);
         }
     }
-    c.w64(me, 0);
+    c.wptr(me, 0);
 }
 
 fn destroy_delete(c: &mut GuestCall) {
@@ -692,12 +697,12 @@ fn find_buffer(c: &mut GuestCall, md: u64, scratch: u64, k: &str) -> Vec<u8> {
     let find = sym(c, "_ZNK5movie9MediaData10FindBufferEPKcPPNS_6BufferE");
     let data = sym(c, "_ZNK5movie6Buffer4DataEv");
     let size = sym(c, "_ZNK5movie6Buffer4SizeEv");
-    c.w64(scratch, 0);
+    c.wptr(scratch, 0);
     let kk = key(c, k);
     if md == 0 || c.call(find, &[md, kk, scratch]) & 1 == 0 {
         return Vec::new();
     }
-    let buf = c.r64(scratch);
+    let buf = c.rptr(scratch);
     if buf == 0 {
         return Vec::new();
     }
@@ -714,7 +719,7 @@ fn find_buffer(c: &mut GuestCall, md: u64, scratch: u64, k: &str) -> Vec<u8> {
 fn dump_media_data(c: &mut GuestCall, md: u64) {
     static VT: Mutex<u64> = Mutex::new(0);
     let visit = sym(c, "_ZNK5movie9MediaData5VisitERKNS0_7VisitorE");
-    if visit == 0 {
+    if visit == 0 || crate::abi32::is_32bit() {
         return;
     }
     let vt = {
@@ -1017,7 +1022,12 @@ fn get_input_buffer(c: &mut GuestCall) {
         eprintln!("[movie] GetInputBuffer({i}): no buffer (at {at:x})");
         return c.ret(INVALID);
     }
-    let set_data = sym(c, "_ZN5movie6Buffer18SetDataAndCapacityEPvm");
+    // (void*, size_t): size_t mangles as `j` in a 32-bit program.
+    let set_data = if crate::abi32::is_32bit() {
+        sym(c, "_ZN5movie6Buffer18SetDataAndCapacityEPvj")
+    } else {
+        sym(c, "_ZN5movie6Buffer18SetDataAndCapacityEPvm")
+    };
     let set_range = sym(c, "_ZN5movie6Buffer8SetRangeEii");
     c.call(set_data, &[buf, at, INPUT_CAPACITY]);
     c.call(set_range, &[buf, 0, 0]);
@@ -1405,7 +1415,7 @@ fn get_output_buffer(c: &mut GuestCall) {
         // there, the NV12 picture overwrote the extractor thread's
         // ThreadType, and its next allocation crashed.
         let len = if g.audio() { data.len() } else { g.current.data.len() };
-        let to_texture = !g.audio() && (cap == 8 || g.out_format == 3) && len > 8;
+        let to_texture = !g.audio() && (cap as u64 == crate::abi32::ptr_size() || g.out_format == 3) && len > 8;
         let (pw, ph) = (g.width.max(0) as usize, g.height.max(0) as usize);
         let n = if to_texture || cap == 0 { len } else { len.min(cap) };
         if g.copied.is_multiple_of(300) {
@@ -1606,19 +1616,30 @@ fn vtable(c: &mut GuestCall) -> u64 {
         });
         addrs.push(a);
     }
-    // Offset to top and typeinfo (none: the title uses no RTTI on it).
-    let mut bytes = vec![0u8; 16];
+    // Offset to top and typeinfo (none: the title uses no RTTI on it),
+    // then the slots: pointer-sized.
+    let w = crate::abi32::ptr_size() as usize;
+    let mut bytes = vec![0u8; 2 * w];
     for a in addrs {
-        bytes.extend_from_slice(&a.to_le_bytes());
+        bytes.extend_from_slice(&a.to_le_bytes()[..w]);
     }
     c.write(at, &bytes);
-    *g = at + 16;
+    *g = at + 2 * w as u64;
     *g
 }
 
 /// Decoder(DecoderType, DecoderOutputFormat, DecoderMode, int priority).
 fn construct(c: &mut GuestCall) {
     let (me, kind, format) = (c.arg(0), c.arg(1) as u32, c.arg(2) as u32);
+    // A 32-bit program (pointers 4 bytes: the object, vtable and DecoderEvents
+    // slots below follow `ptr_size`) gets this decoder too, untested so far;
+    // SWRC_MOVIE32=0 leaves it the SDK's.
+    if crate::abi32::is_32bit() && crate::envs::var("SWRC_MOVIE32").is_some_and(|v| v == "0") {
+        if !NOTED_32.swap(true, Ordering::Relaxed) {
+            eprintln!("[movie] 32-bit program: decoder type {kind} left to the SDK (SWRC_MOVIE32=0)");
+        }
+        return c.decline();
+    }
     let avc = kind == AVC && !crate::envs::var("SWRC_MOVIE_AVC").is_some_and(|v| v == "0");
     if !matches!(kind, VP8 | VP9 | VORBIS) && !avc {
         eprintln!("[movie] decoder type {kind}: the SDK's own");
@@ -1638,8 +1659,8 @@ fn construct(c: &mut GuestCall) {
         scratch,
         ..Default::default()
     };
-    c.w64(me, vt);
-    c.w64(me + 8, 0);
+    c.wptr(me, vt);
+    c.wptr(me + crate::abi32::ptr_size(), 0);
     decoders().lock().unwrap().insert(me, Arc::new(Mutex::new(d)));
 }
 

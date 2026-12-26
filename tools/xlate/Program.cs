@@ -188,6 +188,10 @@ static class SwrcXlate
         public bool QueryHostSupportsNonConstantTextureOffset() => false;
         public bool QueryHostSupportsShaderFloat64() => _job["softfloat64"] is not JsonValue v || !(v.TryGetValue<bool>(out bool b) && b);
         public bool QueryHostSupportsTextureShadowLod() => true;
+        // A texture picked from a table per pixel (the "tex_table" games: Tomodachi Life's ground) is
+        // indexed non-uniformly: decorated so, or AMD's GPUs use one lane's index for a whole wave
+        // (blocks of the wrong ground along paths and borders on a Steam Deck; NVIDIA's don't care).
+        public bool QueryHostSupportsShaderNonUniformIndexing() => _job["tex_table"] is JsonNode;
         public int QueryHostGatherBiasPrecision() => _job["gather_bias"] is JsonNode n ? (int)n : 0;
         // "bindless_predicated" (per game): bindless texture handles followed through predicated moves (see
         // FollowPredicatedHandle in the vendored translator).

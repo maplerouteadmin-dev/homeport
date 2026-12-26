@@ -27,6 +27,7 @@ pub use draw::list_variants;
 pub mod layout;
 pub mod objects;
 mod opkind;
+pub mod sig32;
 mod state;
 
 use crate::hle::{Call, Handler, Hle};
@@ -130,6 +131,57 @@ fn rd32(c: &Call, addr: u64) -> u32 {
 }
 fn zero(c: &mut Call, addr: u64, len: usize) {
     let _ = c.k.mem.write(addr, &vec![0u8; len]);
+}
+
+/// The guest pointer stored at `a` (a 32-bit program's are 4 bytes; the
+/// 64-bit read is exactly the old one).
+pub(crate) fn read_ptr(c: &(impl crate::hle::CallArgs + ?Sized), a: u64) -> u64 {
+    read_ptr_in(crate::abi32::is_32bit(), c, a)
+}
+
+/// Entry `i` of a guest array of pointers (`const NVNtexture *const *`).
+pub(crate) fn ptr_at(c: &(impl crate::hle::CallArgs + ?Sized), list: u64, i: u64) -> u64 {
+    ptr_at_in(crate::abi32::is_32bit(), c, list, i)
+}
+
+fn read_ptr_in(a32: bool, c: &(impl crate::hle::CallArgs + ?Sized), a: u64) -> u64 {
+    if a32 {
+        let b = c.read_vec(a, 4);
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64
+    } else {
+        c.r64(a)
+    }
+}
+
+fn ptr_at_in(a32: bool, c: &(impl crate::hle::CallArgs + ?Sized), list: u64, i: u64) -> u64 {
+    read_ptr_in(a32, c, list + if a32 { 4 } else { 8 } * i)
+}
+
+/// Copies `n` entries of the guest pointer array at `list` to `dst` as
+/// 8-byte entries (the runtime's own tables keep 64-bit pointers).
+pub(crate) fn copy_ptr_list(c: &mut Call, dst: u64, list: u64, n: u64) {
+    copy_ptr_list_in(crate::abi32::is_32bit(), c, dst, list, n)
+}
+
+fn copy_ptr_list_in(a32: bool, c: &mut Call, dst: u64, list: u64, n: u64) {
+    if !a32 {
+        return c.copy(dst, list, 8 * n as usize);
+    }
+    for i in 0..n {
+        let p = if list == 0 { 0 } else { ptr_at_in(true, &*c, list, i) };
+        c.w64(dst + 8 * i, p);
+    }
+}
+
+/// 32-bit programs: the signature of every proc with a 64-bit or double
+/// argument goes to the call ABI (abi32) unless it has one already.
+fn note_signature(name: &str) {
+    if crate::abi32::is_32bit()
+        && crate::abi32::signature(name).is_none()
+        && let Some(s) = sig32::abi_args(name)
+    {
+        crate::abi32::set_signature(name, &s);
+    }
 }
 
 /// The procs implemented so far.
@@ -267,6 +319,7 @@ pub fn proc_address(hle: &mut Hle, name: &str) -> u64 {
     if name.is_empty() {
         return 0;
     }
+    note_signature(name);
     hle.host_fn(&format!("nvn:{name}"), || {
         // SWRC_NVNCALLS=1: every NVN call with its first four arguments and
         // the caller (finding which call a title's start-up trips on).

@@ -452,6 +452,13 @@ fn stage(c: &mut Exec, code: u64, control: u64, compute: bool) -> Option<Stage> 
 fn u32_at(d: &[u8], o: usize) -> u32 {
     d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0)
 }
+/// NVNbufferRange.size at `o` (the range's start): a u64 in 64-bit programs;
+/// in 32-bit ones a size_t (u32) followed by 4 bytes of padding the game may
+/// leave as garbage.
+fn range_size(d: &[u8], o: usize) -> u64 {
+    if crate::abi32::is_32bit() { u32_at(d, o + 8) as u64 } else { u64_at(d, o + 8) }
+}
+
 fn u64_at(d: &[u8], o: usize) -> u64 {
     d.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(0)
 }
@@ -688,7 +695,7 @@ pub fn execute(c: &mut Exec, op: &Op, mut g: Option<&mut Backend>) -> bool {
         K::BindVertexBuffers => {
             for (i, r) in d.as_chunks::<16>().0.iter().enumerate() {
                 if let Some(v) = s.vertex_buffers.get_mut(x[1] as usize + i) {
-                    *v = (u64_at(r, 0), u64_at(r, 8));
+                    *v = (u64_at(r, 0), range_size(r, 0));
                 }
             }
         }
@@ -713,7 +720,7 @@ pub fn execute(c: &mut Exec, op: &Op, mut g: Option<&mut Backend>) -> bool {
             let list = if op.kind == K::BindUniformBuffers { &mut s.ubos } else { &mut s.ssbos };
             for (i, r) in d.as_chunks::<16>().0.iter().enumerate() {
                 if let Some(b) = list.get_mut(x[1] as usize).and_then(|l| l.get_mut(x[2] as usize + i)) {
-                    *b = (u64_at(r, 0), u64_at(r, 8));
+                    *b = (u64_at(r, 0), range_size(r, 0));
                 }
             }
         }
@@ -977,7 +984,7 @@ pub fn execute(c: &mut Exec, op: &Op, mut g: Option<&mut Backend>) -> bool {
         K::BindTransformFeedbackBuffers => {
             for i in 0..x[2] as usize {
                 if let Some(b) = s.tfb_buffers.get_mut(x[1] as usize + i) {
-                    *b = (u64_at(d, 16 * i), u64_at(d, 16 * i + 8));
+                    *b = (u64_at(d, 16 * i), range_size(d, 16 * i));
                 }
             }
         }
@@ -2932,10 +2939,11 @@ fn dispatch(c: &mut Exec, g: &mut Backend, st: &DrawState, groups: [u32; 3], ind
         key: &s.key,
         t: &s.spirv,
     };
-    let p = {
+    let p = crate::stats::span("dispatch: pipeline", || {
         let dev = &g.dev;
-        g.res.pipelines.get_compute(dev, &input)?
-    };
+        g.res.pipelines.get_compute(dev, &input)
+    })?;
+    let t_res = crate::env_flag!("SWRC_SLOWFRAMES").then(std::time::Instant::now);
     let ns = nvn_stage(ShaderStage::Compute);
     let mut resources = Vec::with_capacity(p.bindings.iter().map(|b| b.count as usize).sum());
     for b in &p.bindings {
@@ -2988,6 +2996,9 @@ fn dispatch(c: &mut Exec, g: &mut Backend, st: &DrawState, groups: [u32; 3], ind
         }
         offset += b.count as usize;
     }
+    if let Some(t) = t_res {
+        crate::stats::span_add("dispatch: resources", t.elapsed().as_nanos() as u64);
+    }
     let mem = &c.k.mem;
     if crate::env_flag!("SWRC_DISPATCHLOG") {
         let mut parts = Vec::new();
@@ -3022,7 +3033,7 @@ fn dispatch(c: &mut Exec, g: &mut Backend, st: &DrawState, groups: [u32; 3], ind
             .collect();
         eprintln!("[op]   dispatch {} groups {groups:?}: {}", s.key, list.join("; "));
     }
-    g.dispatch(mem, &p, &resources, groups, indirect)
+    crate::stats::span("dispatch: backend", || g.dispatch(mem, &p, &resources, groups, indirect))
 }
 
 /// Fragment output types for integer colour targets ({index: "uint"|"sint"}).

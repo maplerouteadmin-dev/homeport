@@ -18,6 +18,7 @@ pub mod scrub;
 pub mod shaderprep;
 pub mod readiness;
 pub mod support;
+pub mod sysinfo;
 pub mod warmshare;
 
 use serde_json::{Value, json};
@@ -76,6 +77,43 @@ pub fn read_text(path: &Path) -> std::io::Result<Option<String>> {
         }
         tries += 1;
     }
+}
+
+/// How many earlier logs are kept beside each (`prepare.1.log`,
+/// `prepare.2.log`: the one before, and the one before that).
+pub const LOGS_KEPT: usize = 2;
+
+/// The earlier copies of `log` that are kept, newest first: for
+/// `prepare.log`, `prepare.1.log` and `prepare.2.log`.
+pub fn older_logs(log: &Path) -> Vec<PathBuf> {
+    let (stem, ext) = (log.file_stem().unwrap_or_default().to_string_lossy(), log.extension().map(|e| e.to_string_lossy()));
+    (1..=LOGS_KEPT)
+        .map(|n| log.with_file_name(match &ext {
+            Some(e) => format!("{stem}.{n}.{e}"),
+            None => format!("{stem}.{n}"),
+        }))
+        .collect()
+}
+
+/// Before a new `log` is started: the old one becomes `<name>.1.log`, that
+/// one `<name>.2.log`, and the oldest goes. A player who tries again still
+/// has the log of the try that failed. An empty log isn't kept.
+pub fn rotate_log(log: &Path) {
+    if std::fs::metadata(log).map_or(true, |m| m.len() == 0) {
+        return;
+    }
+    let older = older_logs(log);
+    let _ = std::fs::remove_file(&older[LOGS_KEPT - 1]);
+    for n in (1..LOGS_KEPT).rev() {
+        let _ = std::fs::rename(&older[n - 1], &older[n]);
+    }
+    let _ = std::fs::rename(log, &older[0]);
+}
+
+/// `rotate_log`, then `make` (which starts the new log).
+pub fn rotate_then<T>(log: &Path, make: impl FnOnce() -> T) -> T {
+    rotate_log(log);
+    make()
 }
 
 /// The most last_run.log may grow to, and what stays of it then: how the
@@ -805,6 +843,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Each new log keeps the two before it; an empty one isn't kept.
+    #[test]
+    fn logs_are_kept_two_back() {
+        let d = temp("rotate");
+        let log = d.join("prepare.log");
+        let names = || older_logs(&log).iter().map(|p| std::fs::read_to_string(p).ok()).collect::<Vec<_>>();
+        assert_eq!(older_logs(&log), [d.join("prepare.1.log"), d.join("prepare.2.log")]);
+        rotate_log(&log);
+        assert_eq!(names(), [None, None]);
+        for n in ["one", "two", "three"] {
+            rotate_log(&log);
+            std::fs::write(&log, n).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "three");
+        assert_eq!(names(), [Some("two".into()), Some("one".into())]);
+        rotate_log(&log);
+        assert!(!log.exists());
+        assert_eq!(names(), [Some("three".into()), Some("two".into())]);
+        std::fs::write(&log, "").unwrap();
+        rotate_log(&log);
+        assert_eq!(names(), [Some("three".into()), Some("two".into())]);
+        assert_eq!(older_logs(&d.join("game.rebuild")), [d.join("game.1.rebuild"), d.join("game.2.rebuild")]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Read-change-write under the lock from several threads (as from

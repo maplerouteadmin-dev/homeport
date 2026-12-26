@@ -333,8 +333,9 @@ fn op(name: &str) -> Option<Op> {
             if c.arg(1) != 0 {
                 c.w32(c.arg(1), f as u32);
             }
+            // (ptrdiff_t: 4 bytes in a 32-bit program)
             if c.arg(2) != 0 {
-                c.w64(c.arg(2), o);
+                if crate::abi32::is_32bit() { c.w32(c.arg(2), o as u32) } else { c.w64(c.arg(2), o) }
             }
         },
         "nvnVertexAttribStateSetStreamIndex" => setter!(4, 27, 5),

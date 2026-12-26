@@ -43,11 +43,12 @@ pub const ARCEUS: u64 = 0x0100_1F50_10DF_A000;
 /// for each).
 const LETS_GO_PIKACHU: u64 = 0x0100_03F0_03A3_4000;
 const LETS_GO_EEVEE: u64 = 0x0100_1870_03A3_6000;
+pub const TOKYO_MIRAGE: u64 = 0x0100_A940_0C9C_2000;
 
 /// Sid Meier's Civilization VII.
 pub const CIVILIZATION_7: u64 = 0x0100_c360_1518_c000;
 /// Mario Kart 8 Deluxe.
-const MARIO_KART_8_DELUXE: u64 = 0x0100_1520_0002_2000;
+pub const MARIO_KART_8_DELUXE: u64 = 0x0100_1520_0002_2000;
 /// Groove Coaster: Wai Wai Party!!!!
 const GROOVE_COASTER: u64 = 0x0100_EB50_0D92_E000;
 /// Sports Story (Unity).
@@ -94,7 +95,7 @@ const UE5_0100606026F12000: u64 = 0x0100_6060_26F1_2000;
 const MARIO_LUIGI_BROTHERSHIP: u64 = 0x0100_6D00_17F7_A000;
 
 /// Tomodachi Life: Living the Dream (update 1.0.4).
-const TOMODACHI_LIFE: u64 = 0x0100_51F0_207B_2000;
+pub const TOMODACHI_LIFE: u64 = 0x0100_51F0_207B_2000;
 /// Its ground's uniform buffer starts with 160 rows of 256 bytes, one for
 /// each kind of ground: colours, and the handles of its textures.
 const TOMODACHI_GROUND_TABLE: u32 = 160 * 256 / 8;
@@ -109,7 +110,9 @@ const TOMODACHI_GROUND_TABLE: u32 = 160 * 256 / 8;
 /// Engine's (memory loads, predicated bindless handles), the Pokémon games'
 /// skinning (transform feedback), Civilization VII's compute shaders.
 pub fn set_shader_keys(title: u64) {
-    if matches!(title, ODYSSEY | BREATH_OF_THE_WILD) {
+    // Tokyo Mirage Sessions' control sections are 0x850 bytes, followed in
+    // memory by pointers the game relocated (offsets in its files).
+    if matches!(title, ODYSSEY | BREATH_OF_THE_WILD | TOKYO_MIRAGE) {
         crate::vk::shader::set_trim_control(true);
     }
     if unreal_engine(title) {
@@ -1168,10 +1171,11 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::vk::pipeline::set_draws_wait(true);
         k.log_line("[quirks] Super Mario Odyssey: draws wait for their shaders and pipelines (SWRC_SMO_ASYNC=1: off)".to_string());
     }
-    if matches!(k.program_id, ODYSSEY | BREATH_OF_THE_WILD) {
+    if matches!(k.program_id, ODYSSEY | BREATH_OF_THE_WILD | TOKYO_MIRAGE) {
         // Its shaders' cache keys match the ones `swrc shaders` prepares
         // (which sets this for the title too). Breath of the Wild's were
         // also different in every run for the shaders it streams in.
+        // Tokyo Mirage Sessions' tails hold pointers it relocated.
         crate::vk::shader::set_trim_control(true);
     }
     if k.program_id == ODYSSEY && !crate::env_flag!("SWRC_SMO_LATE_SAMPLERS") {
@@ -1213,6 +1217,23 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::graphics::set_game_scale(0.75);
         k.log_line("[quirks] Super Mario Odyssey on a Steam Deck: docked, drawn at 675p, for 60 fps (SWRC_SMO_DECK_FULL=1: off)".to_string());
     }
+    if k.program_id == TOKYO_MIRAGE {
+        // Where guest memory is copied to the GPU (a Steam Deck), loading a
+        // save's field grew the per-draw copies to 13.5 GB of staging memory
+        // (848 chunks of 16 MB; SWRC_NO_HOST_IMPORT=1 on a PC, frames
+        // 1920-2100), and the Deck ran out of graphics memory (GTT 7.5 GB).
+        // Imported in place, as Bayonetta 3: 256 MB. No change on a PC.
+        crate::vk::set_host_import(true);
+        k.log_line("[quirks] Tokyo Mirage Sessions: guest memory imported on a Steam Deck (SWRC_NO_HOST_IMPORT=1: off)".to_string());
+    }
+    if k.program_id == TOKYO_MIRAGE && crate::sched::enable() {
+        // Its start-up (main 0x560540) starts a thread with its argument on
+        // the starting function's stack (sp + 0x50: a value and a system
+        // event) and returns: on the console the new thread runs first. Free-
+        // running it read the argument after the stack was reused and aborted
+        // in WaitSystemEvent (one run in three).
+        k.log_line("[quirks] Tokyo Mirage Sessions: emulated core scheduling (SWRC_NO_CORES=1: off)".to_string());
+    }
     if k.program_id == ODYSSEY && crate::sched::enable() {
         // It leans on a core running one thread at a time: a helper thread
         // of the main thread's core, at a lower priority, deletes a scene
@@ -1251,7 +1272,14 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // picture the CPU reads. Unread, nothing on the island could be
         // chosen (A over the food mart did nothing).
         crate::nvn::set_linear_read_back(256 * 256);
-        k.log_line("[quirks] Tomodachi Life: small linear targets read back (what the cursor points at); texture handles read from the game's uniform buffers; pictures keep their texels across formats".to_string());
+        // The face paint editor's compute shaders write storage buffers the
+        // game waits for. Where guest memory is copied to the GPU (AMD on
+        // Linux: a Steam Deck) those writes went to the copy and were lost:
+        // opening the editor ran 2,002 submissions with a queue finish each
+        // instead of 80, 45 s in one frame. The pools the GPU writes are
+        // imported there (vk/mod.rs; SWRC_NO_IMPORT_WRITTEN=1: off).
+        crate::vk::set_import_written(true);
+        k.log_line("[quirks] Tomodachi Life: small linear targets read back (what the cursor points at); texture handles read from the game's uniform buffers; pictures keep their texels across formats; pools the GPU writes imported".to_string());
     }
     if k.program_id == TOMODACHI_LIFE {
         // Cut-out models (a Mii's face, food in the hand, the ring at a

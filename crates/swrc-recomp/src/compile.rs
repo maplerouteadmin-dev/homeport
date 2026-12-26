@@ -613,6 +613,20 @@ pub fn compiler_state() -> CompilerState {
     }
 }
 
+/// The C compiler a build would use now, with its version ("clang-cl
+/// 22.1"), without setting anything up: for the logs' system block. When
+/// none works yet, what Prepare does about it.
+pub fn compiler_summary() -> String {
+    let named = |p: &Path| compiler_tool(2, Some(p)).map(|t| compiler_name(&t)).unwrap_or_else(|_| "unknown".into());
+    match compiler_state() {
+        CompilerState::Ready(p) => named(&p),
+        CompilerState::FastNext(p) => format!("{} (Prepare sets up clang-cl first)", named(&p)),
+        CompilerState::SetUpByPrepare { box_: false } => "none yet (Prepare installs Microsoft's Build Tools first)".into(),
+        CompilerState::SetUpByPrepare { box_: true } => "none yet (Prepare sets up the compiler box first)".into(),
+        CompilerState::Missing(why) => format!("none ({})", why.lines().next().unwrap_or("").chars().take(160).collect::<String>()),
+    }
+}
+
 /// Makes sure a working C compiler is there before any long work starts
 /// (on SteamOS, sets up the compiler box): the same check a build makes.
 /// Returns the compiler's path.
@@ -776,6 +790,8 @@ fn install_build_tools(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress:
         .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).collect())
         .unwrap_or_default();
     let options = ["--add", WORKLOAD, "--includeRecommended", "--passive", "--wait", "--norestart"];
+    // The installer's own logs from here on say why it failed (A13).
+    let started = std::time::SystemTime::now();
     let code = if let Some(path) = existing.first() {
         let args: Vec<String> = ["modify".to_string(), "--installPath".into(), path.display().to_string()]
             .into_iter()
@@ -823,6 +839,9 @@ fn install_build_tools(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress:
         }
     };
     let problem = install_problem(code);
+    if !matches!(problem, None | Some(InstallProblem::Restart)) {
+        eprint!("{}", installer_said(code, &installer_log_candidates(), started));
+    }
     let restart = problem == Some(InstallProblem::Restart);
     match problem {
         None | Some(InstallProblem::Restart) => {}
@@ -843,6 +862,102 @@ fn install_build_tools(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress:
             Err(fail(format!("{why}; restarting Windows may finish the install")))
         }
     }
+}
+
+/// The line Homeport reads the Build Tools installer's exit code from (game
+/// stats' `exit`, errors.rs).
+pub const INSTALLER_EXIT: &str = "Build Tools installer exit code: ";
+
+/// The installer's exit code from `log` (`INSTALLER_EXIT`), the last one said.
+pub fn installer_exit(log: &str) -> Option<i32> {
+    log.lines().rev().find_map(|l| l.trim().strip_prefix(INSTALLER_EXIT)?.split_whitespace().next()?.parse().ok())
+}
+
+/// Lines of an installer's log shown, from its end.
+const INSTALLER_LINES: usize = 25;
+
+/// Log files Visual Studio's installer (dd_*.log in the temporary folder)
+/// and winget (its DiagOutputDir) may have written: path, last change, size.
+#[cfg(windows)]
+fn installer_log_candidates() -> Vec<(PathBuf, std::time::SystemTime, u64)> {
+    let mut dirs = vec![std::env::temp_dir()];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join(r"Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\DiagOutputDir"));
+    }
+    dirs.iter()
+        .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            if !m.is_file() {
+                return None;
+            }
+            Some((e.path(), m.modified().ok()?, m.len()))
+        })
+        .collect()
+}
+
+/// What the player's prepare.log gets when the Build Tools install failed:
+/// the exit code (`INSTALLER_EXIT`), then the end of the installer's own
+/// logs written since `since` (its errors log first, then the newest), with
+/// the home folder shown as ~.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn installer_said(code: i32, candidates: &[(PathBuf, std::time::SystemTime, u64)], since: std::time::SystemTime) -> String {
+    let mut out = format!("{INSTALLER_EXIT}{code} (0x{:08X})\n", code as u32);
+    let since = since.checked_sub(std::time::Duration::from_secs(5)).unwrap_or(since);
+    let mut logs: Vec<&(PathBuf, std::time::SystemTime, u64)> = candidates
+        .iter()
+        .filter(|(p, t, len)| {
+            let n = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            *t >= since && *len > 0 && n.ends_with(".log") && (n.starts_with("dd_") || n.starts_with("winget-"))
+        })
+        .collect();
+    // Errors logs first, then the newest.
+    logs.sort_by_key(|(p, t, _)| (!p.to_string_lossy().to_ascii_lowercase().contains("error"), std::cmp::Reverse(*t)));
+    if logs.is_empty() {
+        out += "The installer left no log Homeport could find (it writes dd_*.log in the temporary folder of the account that allowed it).\n";
+    }
+    for (p, _, _) in logs.into_iter().take(2) {
+        let text = std::fs::read(p).map(|b| decode_log(&b)).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        out += &format!("The installer's log {name}, its last {} lines:\n", lines.len().min(INSTALLER_LINES));
+        for l in &lines[lines.len().saturating_sub(INSTALLER_LINES)..] {
+            let l: String = l.chars().take(300).collect();
+            out += &format!("  | {}\n", home_as_tilde(&l));
+        }
+    }
+    out
+}
+
+/// An installer's log: UTF-8, or UTF-16 with its byte-order mark.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decode_log(b: &[u8]) -> String {
+    if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xFE {
+        let w: Vec<u16> = b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&w);
+    }
+    String::from_utf8_lossy(b).trim_start_matches('\u{feff}').to_string()
+}
+
+/// The home folder in `text` as ~ (any case, either slash).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn home_as_tilde(text: &str) -> String {
+    let Some(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).ok().filter(|h| h.len() >= 3) else { return text.to_string() };
+    let mut out = text.to_string();
+    for h in [home.clone(), home.replace('\\', "/")] {
+        let lower = out.to_ascii_lowercase();
+        let hl = h.to_ascii_lowercase();
+        let mut at = 0;
+        let mut next = String::new();
+        while let Some(i) = lower[at..].find(&hl) {
+            next += &out[at..at + i];
+            next.push('~');
+            at += i + h.len();
+        }
+        next += &out[at..];
+        out = next;
+    }
+    out
 }
 
 /// Why an installer (Visual Studio's, or winget's for it) stopped, from its
@@ -2974,5 +3089,60 @@ mod name_tests {
         assert_eq!(version_in("Microsoft (R) C/C++ Optimizing Compiler Version 19.44.35207 for x64").as_deref(), Some("19.44"));
         assert_eq!(version_in("cc (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0").as_deref(), Some("13.3"));
         assert_eq!(version_in("nothing"), None);
+    }
+}
+
+#[cfg(test)]
+mod installer_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    /// A failed Build Tools install: its exit code and the end of its own
+    /// logs (errors log first) go into prepare.log, read back by Homeport.
+    #[test]
+    fn a_failed_install_says_its_code_and_log() {
+        let dir = std::env::temp_dir().join(format!("swrc_installer_log_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+        let setup = dir.join("dd_setup_20261226101010.log");
+        std::fs::write(&setup, &lines).unwrap();
+        let errors = dir.join("dd_setup_20261226101010_errors.log");
+        // UTF-16 with its mark, as the installer may write it.
+        let mut wide = vec![0xFF, 0xFE];
+        wide.extend("Error 0x80070005: Access is denied\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&errors, wide).unwrap();
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(3600);
+        let cands = vec![
+            (setup.clone(), now, 1),
+            (errors.clone(), now - Duration::from_secs(1), 1),
+            (dir.join("dd_old.log"), old, 1),
+            (dir.join("other.log"), now, 1),
+        ];
+        let said = installer_said(1602, &cands, now - Duration::from_secs(60));
+        assert!(said.starts_with("Build Tools installer exit code: 1602 (0x00000642)\n"), "{said}");
+        let e = said.find("_errors.log").unwrap();
+        let s = said.find("dd_setup_20261226101010.log, its last 25 lines").unwrap();
+        assert!(e < s, "errors first:\n{said}");
+        assert!(said.contains("  | Error 0x80070005: Access is denied\n"));
+        assert!(said.contains("  | line 40\n") && said.contains("  | line 16\n") && !said.contains("  | line 15\n"));
+        assert!(!said.contains("dd_old") && !said.contains("other.log"));
+        assert_eq!(installer_exit(&format!("── C compiler ──\n{said}error: Homeport couldn't install")), Some(1602));
+        assert_eq!(installer_exit(&installer_said(0x8A15_0101u32 as i32, &[], now)), Some(0x8A15_0101u32 as i32));
+        assert!(installer_said(5, &[], now).contains("left no log"));
+        assert_eq!(installer_exit("nothing"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn home_goes_out_of_installer_lines() {
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+        if home.len() < 3 {
+            return;
+        }
+        let t = home_as_tilde(&format!("Log at {}\\AppData\\Local\\Temp\\dd.log and {}", home.to_ascii_uppercase(), home.replace('\\', "/")));
+        assert!(!t.to_ascii_lowercase().contains(&home.to_ascii_lowercase()), "{t}");
+        assert!(t.starts_with("Log at ~"), "{t}");
     }
 }

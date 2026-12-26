@@ -600,10 +600,19 @@ fn failure(folder: &Path, why: crate::errors::Reason, log: &str) -> Failure {
 
 /// "Send the log": the end of what the steps (or the game) said, as it will
 /// be sent; the player reads it first.
-pub fn log_to_send(log: &str) -> String {
-    let known = swrc_profiles::scrub::Known::here();
-    let text = swrc_profiles::scrub::scrub(swrc_profiles::scrub::tail(log, swrc_profiles::scrub::MAX_LOG * 2), &known);
-    swrc_profiles::scrub::tail(&text, swrc_profiles::scrub::MAX_LOG).to_string()
+/// It starts with the report's support code (B15) and the system block of
+/// the game's log (`block`, sysinfo.rs), when there is one.
+pub fn log_to_send(log: &str, support: &str, block: Option<&str>) -> String {
+    use swrc_profiles::scrub;
+    let known = scrub::Known::here();
+    let mut head = format!("{}\n", crate::errors::support_line(support));
+    if let Some(b) = block.filter(|b| !log.contains(*b)) {
+        head += &scrub::scrub(b, &known);
+        head.push_str("\n\n");
+    }
+    let room = scrub::MAX_LOG.saturating_sub(head.len());
+    let text = scrub::scrub(scrub::tail(log, room * 2), &known);
+    head + scrub::tail(&text, room)
 }
 
 /// The report a sent log goes with: a Prepare's failure, or a game that
@@ -1073,8 +1082,11 @@ mod tests {
     #[test]
     fn a_log_to_send_is_scrubbed_and_goes_with_its_report() {
         let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap();
-        let text = log_to_send(&format!("── Recompile ──\nopening {home}/Games/x.nsp failed\nerror: out of memory\n"));
+        let text = log_to_send(&format!("── Recompile ──\nopening {home}/Games/x.nsp failed\nerror: out of memory\n"), "K7Q2MX", Some("── System ──\nSystem: Testix\n────────────"));
         assert!(!text.contains(&home) && text.contains("opening <path> failed"), "{text}");
+        assert!(text.starts_with("Support code: K7Q2MX\n── System ──\nSystem: Testix\n"), "{text}");
+        let long = log_to_send(&"x".repeat(swrc_profiles::scrub::MAX_LOG * 3), "K7Q2MX", Some("── System ──\n────────────"));
+        assert!(long.len() <= swrc_profiles::scrub::MAX_LOG && long.starts_with("Support code: K7Q2MX\n"));
         let d = dir("log-report");
         let why = crate::errors::reason("Recompile", Some(137), "error: out of memory");
         let r = log_report(&d, why, None, "");
@@ -1082,6 +1094,24 @@ mod tests {
         assert!(fmt::LogUpload::parse(serde_json::to_string(&up).unwrap().as_bytes()).is_ok());
         let r = log_report(&d, why, Some(12), "");
         assert!(r.session.is_some() && Report::parse(r.to_json().as_bytes()).is_ok());
+    }
+
+    /// A failed Build Tools install (A13): the installer's exit code goes in
+    /// the fields the server already takes, and the server shows it.
+    #[test]
+    fn a_failed_build_tools_install_sends_the_installers_code() {
+        let d = dir("installer-code");
+        for (code, word) in [(1602, None), (1, Some(fmt::Code::Exit1)), (0x8A15_0101u32 as i32, None)] {
+            let log = format!("── C compiler ──\nBuild Tools installer exit code: {code}\nerror: Homeport couldn't install Microsoft's C++ Build Tools: the installer stopped (exit code {code})");
+            let why = crate::errors::reason("C compiler", Some(1), &log);
+            let r = log_report(&d, why, None, &log);
+            let f = r.prepare.unwrap().failed.unwrap();
+            assert_eq!((f.error, f.code, f.exit), (PrepareError::CompilerSetup, word, Some(code)));
+            let back = Report::parse(r.to_json().as_bytes()).expect("the server takes it");
+            let line = swrc_server::gamestats::report_line(&back, false);
+            let shown = format!("exit {code}");
+            assert!(line.contains(&shown), "{line}");
+        }
     }
 
     /// 0.4.4's "Bayonetta 3 other ... failed at space: not supported": swrc's
@@ -1101,6 +1131,28 @@ mod tests {
         assert!(json.contains(r#""game":{"id":"01004a4010fea000","update":"other","version":0}"#), "{json}");
         assert!(json.contains(r#""failed":{"step":"version check","error":"missing update"}"#), "{json}");
         assert_eq!(Report::parse(json.as_bytes()), Ok(r.rounded()));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// 0.4.5's "Super Mario RPG other ... failed at extract: dump": the
+    /// version check had let 1.0.1 through, then Extract found the files
+    /// damaged; the report said "other" (no meta.json yet). Now it names the
+    /// version that passed, and the damage.
+    #[test]
+    fn a_failure_after_the_version_check_names_the_version() {
+        let d = dir("failed-after-check");
+        std::fs::create_dir_all(&d).unwrap();
+        let passed = swrc_profiles::support::passed_line(0x0100bc0018138000, 65536);
+        let log = format!("── Disk space ──\n{passed}\n── Extract ──\n{passed}\nerror: romfs do not match the dump's hashes (first difference at 0x1000): the dump is damaged, or the update is for another version of the game\n");
+        let why = crate::errors::reason("Extract", Some(1), &log);
+        assert_eq!((why.step, why.error, why.game), (Step::Extract, PrepareError::DumpDamaged, Some((0x0100bc0018138000, 65536))));
+        let mut r = report(None, prepared_game(&d, Some(why)));
+        r.prepare = Some(Prepare { minutes: 0, ok: false, failed: Some(failure(&d, why, &log)) });
+        let json = r.to_json();
+        assert!(json.contains(r#""game":{"id":"0100bc0018138000","update":"1.0.1"}"#), "{json}");
+        // Without the line (a step before the check, or an older swrc): as before.
+        let why = crate::errors::reason("Disk space", Some(1), "error: E:/x.nsp contains no program");
+        assert_eq!(why.game, None);
         let _ = std::fs::remove_dir_all(d);
     }
 

@@ -481,7 +481,10 @@ pub fn handler(name: &str) -> Option<Handler> {
             let vsize = c.r64(pool + mp::SIZE);
             for i in 0..n.min(4096) {
                 let r = reqs + i * 0x20;
-                let (phys, poff, voff, size) = (c.r64(r), c.r64(r + 8), c.r64(r + 0x10), c.r64(r + 0x18) & 0xffff_ffff);
+                // NVNmappingRequest: {pool *, int64 physical offset, int64
+                // virtual offset, int size, storage class}, 0x20 bytes in a
+                // 32-bit program too (the pointer is padded to 8).
+                let (phys, poff, voff, size) = (super::read_ptr(&*c, r), c.r64(r + 8), c.r64(r + 0x10), c.r64(r + 0x18) & 0xffff_ffff);
                 let whole = voff == 0 && size >= vsize && phys != 0;
                 // Mario Tennis Aces maps and unmaps each render target's part
                 // of a 609 MB pool by itself, always to the same offset of a
@@ -955,12 +958,16 @@ pub fn handler(name: &str) -> Option<Handler> {
         "nvnProgramSetDebugLabel" => h(|_| {}),
         // SetShaders(program, count, const NVNshaderData *) / SetShadersExt (entries of 0x18 bytes)
         "nvnProgramSetShaders" | "nvnProgramSetShadersExt" => {
-            let stride = if name.ends_with("Ext") { 0x18 } else { 0x10 };
+            // (A 32-bit program's Ext entries are 0x10 bytes: {data, control,
+            // a 4-byte pointer}, as Tokyo Mirage Sessions builds them.)
+            let stride = if name.ends_with("Ext") && !crate::abi32::is_32bit() { 0x18 } else { 0x10 };
             h(move |c| {
                 let (p, n, list) = (c.arg(0), c.arg(1).min(6), c.arg(2));
                 c.w32(p + prog::COUNT, n as u32);
                 for i in 0..n {
-                    let (data, mut control) = (c.r64(list + stride * i), c.r64(list + stride * i + 8));
+                    // NVNshaderData: {NVNbufferAddress data, const void *control}
+                    // (16 bytes in a 32-bit program too: the u64 aligns it).
+                    let (data, mut control) = (c.r64(list + stride * i), super::read_ptr(&*c, list + stride * i + 8));
                     // NVN reads the control section now; the title may free it.
                     let size = crate::vk::shader::CONTROL_SIZE;
                     if control != 0
@@ -1066,7 +1073,9 @@ pub fn handler(name: &str) -> Option<Handler> {
             c.w32(w + win::NEXT, 0);
             let v = c.r32(b + win::COUNT);
             let n = (v & 0xFFFF).min(win::MAX_TEXTURES);
-            c.copy(w + win::TEXTURES, c.r64(b + wb::LIST), 8 * n as usize);
+            // The builder's `NVNtexture *const *` list, kept as 8-byte entries.
+            let list = c.r64(b + wb::LIST);
+            super::copy_ptr_list(c, w + win::TEXTURES, list, n as u64);
             c.w32(w + win::COUNT, n);
             c.w32(w + win::ACTIVE, if v >> 16 != 0 { (v >> 16).min(n.max(1)) } else { n });
             c.ret(1);
@@ -1377,5 +1386,28 @@ mod tests {
             assert_eq!(call(&mut k, "nvnWindowAcquireTexture", &[w, 0, AT]), 0);
             assert_eq!(k.mem.read_u32(AT).unwrap(), want);
         }
+    }
+
+    /// A 32-bit program's pointer arrays hold 4-byte entries; the runtime's
+    /// copies keep 8-byte ones. (The `_in` forms take the program's
+    /// bitness: the global flag stays off while tests run in parallel.)
+    #[test]
+    fn guest_pointers_are_4_bytes_in_a_32_bit_program() {
+        let mut k = kernel();
+        k.mem.write(AT, &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC]).unwrap();
+        k.mem.write(AT + 12, &[0xEE; 16]).unwrap();
+        let mut cpu = Cpu::boxed();
+        let mut c = Call { k: &mut k, cpu: &mut cpu, name: "test" };
+        use super::super::{copy_ptr_list_in, ptr_at_in, read_ptr_in};
+        assert_eq!(read_ptr_in(false, &c, AT), 0x8877_6655_4433_2211);
+        assert_eq!(ptr_at_in(false, &c, AT, 1), 0xEEEE_EEEE_CCBB_AA99);
+        assert_eq!(read_ptr_in(true, &c, AT), 0x4433_2211);
+        assert_eq!(ptr_at_in(true, &c, AT, 1), 0x8877_6655);
+        assert_eq!(ptr_at_in(true, &c, AT, 2), 0xCCBB_AA99);
+        let dst = AT + 0x100;
+        copy_ptr_list_in(true, &mut c, dst, AT, 3);
+        assert_eq!(c.k.mem.read_vec(dst, 24).unwrap(), [[0x11u8, 0x22, 0x33, 0x44, 0, 0, 0, 0], [0x55, 0x66, 0x77, 0x88, 0, 0, 0, 0], [0x99, 0xAA, 0xBB, 0xCC, 0, 0, 0, 0]].concat());
+        copy_ptr_list_in(false, &mut c, dst, AT, 1);
+        assert_eq!(c.k.mem.read_u64(dst).unwrap(), 0x8877_6655_4433_2211);
     }
 }

@@ -3812,3 +3812,36 @@ The Kirby work above (branch kirby-drawdist) moved onto 0.4.1, then widened.
   or shut by chance, so a scripted route must close it first.
 - Not tested: timed missions, the cannons that turn, a boss to the end, two
   players at 60, later stages, a real window in Game Mode, 1.1.0 in play.
+
+## Mario Kart 8 Deluxe: shaders ahead of the first race (25 December, branch mk8d-list)
+
+A player's game stats showed 4,800 shaders made in a 30-minute first play
+on Linux, with 82 freezes of up to 5 s. Prepare's shader step found 10
+programs in the whole RomFS: MK8D had no list, and keeps its shaders where
+the step didn't look.
+
+- Where they are: the agl/gsys resources and TurboAppPackage in plain
+  .sarc files (2,786 programs, read since the stats044 patch), a BNSH
+  inside every .bfres, course_model.szs (Yaz0 over a bare FRES, no SARC:
+  the archive path found nothing) and effect files (.ptcl), and 37 in
+  exefs/main.elf (read for list games). Found by SWRC_SHADER_HUNT on the
+  code a cold race kept (SWRC_KEEP_SHADER_CODE). In all 68,795 programs,
+  25,315 alike.
+- The game changes their control sections once loaded: of a race's ~1,000
+  programs only ~23% match a file's key exactly, all by alike key. Each
+  model carries its own copy, so play keys keep growing with the random CPU
+  drivers (1,804 after four races) while alike keys stop (573, 670, 702,
+  703).
+- Prepare (MK8D only, with its list): models and effects read, only listed
+  programs kept, one of each alike (play adopts by ALIKE); variants and
+  pipelines lists from five races; prebuilt (2,045 of 2,479); step version 1.
+  115 s on the PC, cache 258 MB.
+- PC, headless, from save to Grand Prix 150cc Mushroom Cup, EMPTY driver
+  cache: before, 1,350 shaders translated in 15,000 frames (453 in the
+  race), slow frames 9.2 s; after a fresh Prepare, 9 in 21,000 frames
+  (race 1 whole and the start of race 2, Water Park), slow frames 2.8 s,
+  worst 0.8 s.
+- Only Mario Kart Stadium and the start of Water Park are in the lists:
+  other courses' models and effects are translated when first seen (Water
+  Park's start made 153 with an earlier list). More races, or translating
+  every alike program (about 25,000), would cover them.

@@ -7,7 +7,8 @@
 //!   example NVN's proc table). A call to one runs its handler.
 //!
 //! Handlers see the guest CPU (arguments in X0-X7, result in X0) and the
-//! kernel, as an SVC does.
+//! kernel, as an SVC does. A 32-bit program's calls are translated to that
+//! convention around each handler (abi32.rs), so handlers are the same.
 
 use crate::cpu::{Cpu, halt};
 use crate::kernel::Kernel;
@@ -46,6 +47,23 @@ impl Call<'_> {
     }
     pub fn w64(&mut self, addr: u64, v: u64) {
         let _ = self.k.mem.write(addr, &v.to_le_bytes());
+    }
+    /// A guest pointer (or `size_t`) at `addr`: 4 bytes in a 32-bit
+    /// program, 8 otherwise.
+    pub fn rptr(&self, addr: u64) -> u64 {
+        if crate::abi32::is_32bit() { self.r32(addr) as u64 } else { self.r64(addr) }
+    }
+    pub fn wptr(&mut self, addr: u64, v: u64) {
+        if crate::abi32::is_32bit() {
+            // A guest pointer of a 32-bit program can't hold more.
+            if v > u32::MAX as u64 {
+                self.fatal(format!("32-bit pointer write of 0x{v:x} to 0x{addr:x} (does not fit in 32 bits)"));
+                return;
+            }
+            self.w32(addr, v as u32)
+        } else {
+            self.w64(addr, v)
+        }
     }
     pub fn zero(&mut self, addr: u64, len: usize) {
         let _ = self.k.mem.write(addr, &vec![0u8; len]);
@@ -136,6 +154,28 @@ impl GuestCall<'_> {
     pub fn w64(&mut self, a: u64, v: u64) {
         self.write(a, &v.to_le_bytes());
     }
+    /// A guest pointer at `a` (4 bytes in a 32-bit program, else 8).
+    pub fn rptr(&self, a: u64) -> u64 {
+        if crate::abi32::is_32bit() { self.r32(a) as u64 } else { self.r64(a) }
+    }
+    pub fn wptr(&mut self, a: u64, v: u64) {
+        if crate::abi32::is_32bit() {
+            // A guest pointer of a 32-bit program can't hold more: stop
+            // loudly rather than hand the game a truncated address.
+            if v > u32::MAX as u64 {
+                let msg = format!("32-bit pointer write of 0x{v:x} to 0x{a:x} (does not fit in 32 bits)");
+                eprintln!("[swrc] fatal: {msg}");
+                self.env.with_kernel(&mut |k| {
+                    k.log_line(format!("[swrc] fatal: {msg}"));
+                    k.fatal = Some(msg.clone());
+                });
+                return;
+            }
+            self.w32(a, v as u32)
+        } else {
+            self.w64(a, v)
+        }
+    }
     pub fn read(&self, a: u64, n: usize) -> Vec<u8> {
         guest::read_vec(self.m, a, n)
     }
@@ -163,6 +203,15 @@ impl GuestCall<'_> {
         if f == 0 || self.cpu.halt != 0 {
             return 0;
         }
+        if crate::abi32::is_32bit() {
+            // AAPCS: words in r0-r3 and on the stack; the result in r0.
+            let env = self.env;
+            let (r, code) = crate::abi32::call_guest(self.cpu, &mut crate::abi32::Raw(self.m), f, args, |cpu, f| env.run(cpu, f));
+            if code != 0 {
+                self.cpu.halt = code;
+            }
+            return r;
+        }
         let saved: [u64; 13] = std::array::from_fn(|i| self.cpu.x[19 + i]);
         for (i, a) in args.iter().enumerate().take(8) {
             self.cpu.x[i] = *a;
@@ -181,13 +230,29 @@ impl GuestCall<'_> {
 /// reservation but never mapped: they are only ever called, not read.
 pub const HOST_FN_BASE: u64 = 0xE_0000_0000;
 const HOST_FN_STRIDE: u64 = 0x10;
+/// The same for a 32-bit program, whose pointers are 32 bits: below 4 GB,
+/// where the 32-bit process layout keeps a region unmapped for them
+/// (0xF800_0000-0xFFFF_0000, as branch arm32-rt's `aarch32::layout`).
+pub const HOST_FN_BASE_32: u64 = crate::aarch32::layout::HOST_FN_BASE;
+
+/// Where host function addresses start for the running program.
+#[inline]
+pub fn host_fn_base() -> u64 {
+    if crate::abi32::is_32bit() { HOST_FN_BASE_32 } else { HOST_FN_BASE }
+}
+
+/// Whether `addr` is in the host function range (it may still be unused).
+#[inline]
+pub fn is_host_fn(addr: u64) -> bool {
+    addr >= host_fn_base()
+}
 
 /// A host function simple enough to run without the kernel lock: it only
 /// reads its arguments and guest memory at `m` (as generated code does) and
 /// sets registers. The game calls a few of these hundreds of times a frame.
 pub type FastFn = Box<dyn Fn(&mut Cpu, *mut u8) + Send + Sync>;
 
-const FAST_SLOTS: usize = 4096;
+pub const FAST_SLOTS: usize = 4096;
 static FAST: [std::sync::atomic::AtomicUsize; FAST_SLOTS] = [const { std::sync::atomic::AtomicUsize::new(0) }; FAST_SLOTS];
 
 /// The lock-free version of host function `addr`, if it has one.
@@ -195,10 +260,24 @@ pub fn fast(addr: u64) -> Option<&'static FastFn> {
     if crate::env_flag!("SWRC_NO_FAST_HLE") {
         return None;
     }
-    let i = (addr.checked_sub(HOST_FN_BASE)? / HOST_FN_STRIDE) as usize;
+    let i = (addr.checked_sub(host_fn_base())? / HOST_FN_STRIDE) as usize;
     let f = FAST.get(i)?.load(std::sync::atomic::Ordering::Acquire);
     // Entries are leaked boxes: never freed, so the reference stays valid.
     (f != 0).then(|| unsafe { &*(f as *const FastFn) })
+}
+
+/// Runs fast function `f` (host function `addr`) on `cpu`. A 32-bit
+/// program's arguments are moved to where the handler reads them first
+/// (abi32.rs).
+pub fn run_fast(f: &FastFn, cpu: &mut Cpu, m: *mut u8, addr: u64) {
+    if !crate::abi32::is_32bit() {
+        return f(cpu, m);
+    }
+    let i = ((addr - host_fn_base()) / HOST_FN_STRIDE) as usize;
+    crate::abi32::wrap(cpu, &mut crate::abi32::Raw(m), crate::abi32::slot_layout(i), |cpu| {
+        f(cpu, m);
+        false
+    });
 }
 
 /// Host function slots that have a guest handler (`Hle::guest_fn`): the
@@ -208,7 +287,7 @@ static GUEST_SLOTS: [std::sync::atomic::AtomicBool; FAST_SLOTS] = [const { std::
 /// Whether host function `addr` may have a guest handler (false: only a
 /// host handler, or none).
 pub fn maybe_guest(addr: u64) -> bool {
-    let Some(i) = addr.checked_sub(HOST_FN_BASE).map(|d| (d / HOST_FN_STRIDE) as usize) else { return true };
+    let Some(i) = addr.checked_sub(host_fn_base()).map(|d| (d / HOST_FN_STRIDE) as usize) else { return true };
     GUEST_SLOTS.get(i).is_none_or(|s| s.load(std::sync::atomic::Ordering::Acquire))
 }
 
@@ -380,9 +459,10 @@ impl Hle {
         if let Some(a) = self.host_addr.get(name) {
             return *a;
         }
-        let addr = HOST_FN_BASE + HOST_FN_STRIDE * self.fn_count;
+        let addr = host_fn_base() + HOST_FN_STRIDE * self.fn_count;
         let i = self.fn_count as usize;
         self.fn_count += 1;
+        crate::abi32::note_slot(i, name);
         if i < FAST_SLOTS
             && let Some(fast) = crate::nvn::fast_handler(name.strip_prefix("nvn:").unwrap_or(name))
         {
@@ -404,7 +484,8 @@ impl Hle {
         if let Some(a) = self.host_addr.get(name) {
             return *a;
         }
-        let addr = HOST_FN_BASE + HOST_FN_STRIDE * self.fn_count;
+        let addr = host_fn_base() + HOST_FN_STRIDE * self.fn_count;
+        crate::abi32::note_slot(self.fn_count as usize, name);
         if let Some(slot) = GUEST_SLOTS.get(self.fn_count as usize) {
             slot.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -506,12 +587,17 @@ pub fn dispatch(k: &mut Kernel, cpu: &mut Cpu, addr: u64) -> bool {
     let _prof = started.map(|t| LockProf(name.to_string(), t));
     let slow = crate::env_flag!("SWRC_SLOW_READS").then(|| (std::time::Instant::now(), name.to_string()));
     let _slow = SlowCall(slow);
+    // A 32-bit program's arguments go where the handler reads them.
+    let saved = crate::abi32::is_32bit().then(|| crate::abi32::enter(cpu, &mut k.mem, crate::abi32::layout(&name)));
     match handler {
         Some(h) => h(&mut Call { k, cpu, name: &name }),
         None => {
             let mut call = Call { k, cpu, name: &name };
             call.fatal(format!("{name} is replaced by the runtime but has no implementation yet"));
         }
+    }
+    if let Some(saved) = saved {
+        crate::abi32::leave(cpu, saved, false);
     }
     true
 }

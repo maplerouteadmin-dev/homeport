@@ -2,8 +2,8 @@
 //! starts the game with `SWRC_WARMSHARE_URL` (the server) and
 //! `SWRC_WARMSHARE_GAME` (`title/build`), and the warm-up thread first
 //! fetches the keys other players' games built for this game build and adds
-//! them to the warm-up list (`vk::pipeline::merge_into_warm_list`), so they
-//! are built in the background like this computer's own. The format:
+//! them to the shared keys this computer accepted (`ACCEPTED`), so they
+//! are built in the background after this computer's own. The format:
 //! `swrc_profiles::warmshare`. Uploading is Homeport's, after the game
 //! closes.
 //!
@@ -16,6 +16,19 @@
 //! whose shaders aren't in this game's shader cache are skipped by the
 //! warm-up as always; keys whose formats or limits this GPU doesn't support
 //! are left out here, before they reach the driver.
+//!
+//! Since 0.4.9 (second audit, X1):
+//! - while `TRUSTED_ONLY` is on (off in 0.4.9), only the keys the server marks
+//!   as its own trusted uploads are taken
+//!   (`swrc_profiles::warmshare::TRUSTED_ONLY`);
+//! - a key's stages must fit together (`stages_fit`), and before it is
+//!   built its shaders' SPIR-V must look like SPIR-V for their stage and its
+//!   vertex shader's inputs must all have an attribute (`fits`);
+//! - accepted keys are kept in a list of their own (`ACCEPTED`), not in the
+//!   player's warm-up list, and are only used while sharing is on;
+//! - the shared key being built is noted (`JOURNAL`): if the game ends
+//!   while it is (a driver crash), the next start drops it and never takes
+//!   it again (`REJECTED`), in play as in Prepare.
 
 use crate::vk::pipeline::Key;
 use ash::vk;
@@ -128,7 +141,186 @@ fn download_from(url: &str, title: &str, build: &str) -> Option<Vec<Key>> {
         }
     };
     note_known(&shared.keys);
-    Some(shared.keys.iter().filter_map(|k| serde_json::from_str(k).ok()).filter_map(|v| Key::from_json(&v)).filter(well_formed).collect())
+    let usable = shared.usable();
+    if usable.len() < shared.keys.len() {
+        eprintln!(
+            "[warmshare] shared list: {} of {} keys are from the server's own trusted uploads; only those are taken for now",
+            usable.len(),
+            shared.keys.len()
+        );
+    }
+    Some(usable.iter().filter_map(|k| serde_json::from_str(k).ok()).filter_map(|v| Key::from_json(&v)).filter(well_formed).collect())
+}
+
+/// Sharing is on for this run (Homeport started the game with a server).
+pub fn on() -> bool {
+    target().is_some()
+}
+
+/// The stage keys in the order a pipeline has them: vs, tcs, tes, gs, ps.
+fn stage_rank(stage: &str) -> Option<u8> {
+    Some(match stage.split('_').next()? {
+        "vs" => 0,
+        "tcs" => 1,
+        "tes" => 2,
+        "gs" => 3,
+        "ps" => 4,
+        _ => return None,
+    })
+}
+
+/// Whether a key's stages make a pipeline this runtime would have made: one
+/// vertex shader first, each stage once and in order, no compute stage,
+/// both tessellation stages or neither, and tessellation exactly when the
+/// topology is patches, with 1 to 32 points. (Vulkan leaves anything else
+/// undefined, and a driver may crash on it: the Mario Tennis map crash was
+/// a half-made tessellation pipeline.)
+pub fn stages_fit(key: &Key) -> bool {
+    let Some(ranks) = key.stages.iter().map(|s| stage_rank(s)).collect::<Option<Vec<u8>>>() else { return false };
+    let ordered = ranks.windows(2).all(|w| w[0] < w[1]);
+    let has = |r: u8| ranks.contains(&r);
+    let tess = has(1) || has(2);
+    !ranks.is_empty()
+        && ranks[0] == 0
+        && ordered
+        && has(1) == has(2)
+        && tess == (key.topology_class == 3)
+        && (!tess || (1..=32).contains(&key.patch_points))
+}
+
+/// SPIR-V that is at least shaped like SPIR-V: its magic number, a version
+/// up to 1.6, an id bound, and no more words than a shader has.
+pub fn spirv_sane(w: &[u32]) -> bool {
+    const MAGIC: u32 = 0x0723_0203;
+    w.len() >= 5 && w.len() <= 16 << 20 && w[0] == MAGIC && (0x0001_0000..=0x0001_0600).contains(&w[1]) && w[3] > 0 && w[3] < 1 << 24 && w[4] == 0
+}
+
+/// Before a shared key is built, with its translated stages: each stage's
+/// SPIR-V is sane and for its stage, and every input of the vertex shader
+/// has an attribute (this computer's own keys always give it one: a
+/// missing input is left to the driver).
+pub fn fits(key: &Key, stages: &[(&str, &crate::vk::shader::Translated)]) -> bool {
+    stages_fit(key)
+        && stages.len() == key.stages.len()
+        && stages.iter().all(|(k, t)| spirv_sane(&t.spirv) && t.stage_agrees(k))
+        && stages
+            .iter()
+            .filter(|(k, _)| k.starts_with("vs_"))
+            .all(|(_, t)| crate::vk::shader::vertex_inputs(&t.spirv).iter().all(|(loc, _)| key.attribs.iter().any(|a| a.location == *loc)))
+}
+
+/// Shared keys this computer accepted, beside the warm-up list: kept apart
+/// from the player's own (`pipelines.list`), so a bad one can be dropped
+/// without touching those.
+pub const ACCEPTED: &str = "pipelines.accepted";
+/// Shared keys dropped after a game ended while building them: never taken
+/// again.
+pub const REJECTED: &str = "pipelines.rejected";
+/// The shared keys being built right now, one a line (all threads').
+pub const JOURNAL: &str = "shared.journal";
+/// The most lines REJECTED keeps.
+const MAX_REJECTED: usize = 10_000;
+
+fn cache_file(name: &str) -> std::path::PathBuf {
+    crate::vk::pipeline::warm_list_file().with_file_name(name)
+}
+
+/// The accepted shared keys (after dropping any the last run ended on).
+pub fn accepted() -> Vec<Key> {
+    accepted_in(&cache_file(ACCEPTED), &cache_file(REJECTED), &cache_file(JOURNAL))
+}
+
+fn keys_in(text: &str) -> Vec<Key> {
+    let mut seen = std::collections::HashSet::new();
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter_map(|v| Key::from_json(&v))
+        .filter(|k| seen.insert(k.clone()))
+        .collect()
+}
+
+fn accepted_in(accepted: &std::path::Path, rejected: &std::path::Path, journal: &std::path::Path) -> Vec<Key> {
+    let crashed = keys_in(&std::fs::read_to_string(journal).unwrap_or_default());
+    if !crashed.is_empty() {
+        eprintln!(
+            "[warmshare] the last run ended while building {} shared pipeline(s): dropped from the shared keys here, and not taken again",
+            crashed.len()
+        );
+        reject_in(accepted, rejected, &crashed);
+    }
+    let _ = std::fs::remove_file(journal);
+    let bad: std::collections::HashSet<Key> = keys_in(&std::fs::read_to_string(rejected).unwrap_or_default()).into_iter().collect();
+    keys_in(&std::fs::read_to_string(accepted).unwrap_or_default()).into_iter().filter(|k| !bad.contains(k)).collect()
+}
+
+/// Drops `keys` from the accepted list and adds them to the rejected one.
+fn reject_in(accepted: &std::path::Path, rejected: &std::path::Path, keys: &[Key]) {
+    let drop: std::collections::HashSet<&Key> = keys.iter().collect();
+    let kept: String = keys_in(&std::fs::read_to_string(accepted).unwrap_or_default())
+        .iter()
+        .filter(|k| !drop.contains(k))
+        .map(|k| format!("{}\n", k.to_json()))
+        .collect();
+    let tmp = accepted.with_extension("accepted.tmp");
+    if std::fs::write(&tmp, kept).is_ok() {
+        let _ = std::fs::rename(&tmp, accepted);
+    }
+    let mut old = keys_in(&std::fs::read_to_string(rejected).unwrap_or_default());
+    for k in keys {
+        if !old.contains(k) {
+            old.push(k.clone());
+        }
+    }
+    let from = old.len().saturating_sub(MAX_REJECTED);
+    let _ = std::fs::write(rejected, old[from..].iter().map(|k| format!("{}\n", k.to_json())).collect::<String>());
+}
+
+/// Adds shared keys to the accepted list, leaving out the player's own
+/// (`own`), those accepted already and those rejected; the new ones.
+fn accept_in(accepted: &std::path::Path, rejected: &std::path::Path, keys: &[Key], own: &std::collections::HashSet<Key>) -> Vec<Key> {
+    let mut have: std::collections::HashSet<Key> = keys_in(&std::fs::read_to_string(accepted).unwrap_or_default()).into_iter().collect();
+    have.extend(keys_in(&std::fs::read_to_string(rejected).unwrap_or_default()));
+    let new: Vec<Key> = keys.iter().filter(|k| !own.contains(*k) && have.insert((*k).clone())).cloned().collect();
+    if new.is_empty() {
+        return new;
+    }
+    use std::io::Write;
+    if let Some(dir) = accepted.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text: String = new.iter().map(|k| format!("{}\n", k.to_json())).collect();
+    match std::fs::OpenOptions::new().create(true).append(true).open(accepted).and_then(|mut f| f.write_all(text.as_bytes())) {
+        Ok(()) => new,
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Notes the shared key this thread builds (None: done), in JOURNAL.
+pub fn building(key: Option<&Key>) {
+    building_in(&cache_file(JOURNAL), key)
+}
+
+fn building_in(path: &std::path::Path, key: Option<&Key>) {
+    use std::collections::HashMap;
+    static NOW: std::sync::Mutex<Option<HashMap<std::thread::ThreadId, String>>> = std::sync::Mutex::new(None);
+    let mut now = NOW.lock().unwrap_or_else(|p| p.into_inner());
+    let now = now.get_or_insert_with(HashMap::new);
+    let id = std::thread::current().id();
+    match key {
+        Some(k) => {
+            now.insert(id, k.to_json().to_string());
+        }
+        None => {
+            if now.remove(&id).is_none() {
+                return;
+            }
+        }
+    }
+    if now.is_empty() {
+        let _ = std::fs::remove_file(path);
+    } else {
+        let _ = std::fs::write(path, now.values().map(|v| format!("{v}\n")).collect::<String>());
+    }
 }
 
 /// A core Vulkan 1.0 format (`VK_FORMAT_UNDEFINED` to
@@ -245,24 +437,25 @@ impl Caps {
             && key.blends.iter().all(|b| {
                 [b.src_rgb, b.dst_rgb, b.src_a, b.dst_a].iter().all(|f| *f < 128) && b.op_rgb < 8 && b.op_a < 8 && b.mask <= 0xF
             })
-            && key.stages.len() <= 5;
+            && key.stages.len() <= 5
+            && stages_fit(key);
         colors_ok && depth_ok && attribs_ok && streams_ok && state_ok
     }
 }
 
 /// Waits for the fetch `start_download` began (it gives up by itself) and
-/// adds what this GPU can build to the warm-up list (`usable`: the GPU
-/// check, `Caps`, by the caller, which has the GPU). Returns the keys that
-/// were new to the list.
+/// adds what this GPU can build to the accepted shared keys (`usable`: the
+/// GPU check, `Caps`, by the caller, which has the GPU). Returns the keys
+/// that were new.
 pub fn merge(fetch: std::sync::mpsc::Receiver<Vec<Key>>, usable: impl FnOnce(Vec<Key>) -> Vec<Key>) -> Vec<Key> {
     let Ok(keys) = fetch.recv() else { return Vec::new() };
     let total = keys.len();
     let keys = usable(keys);
-    let have: std::collections::HashSet<Key> = crate::vk::pipeline::warm_list().into_iter().collect();
-    let new: Vec<Key> = keys.iter().filter(|k| !have.contains(*k)).cloned().collect();
-    let added = crate::vk::pipeline::merge_into_warm_list(&keys);
+    let own: std::collections::HashSet<Key> = crate::vk::pipeline::warm_list().into_iter().collect();
+    let new = accept_in(&cache_file(ACCEPTED), &cache_file(REJECTED), &keys, &own);
     eprintln!(
-        "[warmshare] shared list: {total} keys, {added} new here{}",
+        "[warmshare] shared list: {total} keys, {} new here{}",
+        new.len(),
         if keys.len() < total { format!(", {} not for this GPU", total - keys.len()) } else { String::new() }
     );
     new
@@ -351,6 +544,123 @@ mod tests {
         let again = odd.streams[0];
         odd.streams.push(again);
         assert!(!well_formed(&odd), "a stream twice");
+    }
+
+    #[test]
+    fn a_keys_stages_must_fit_together() {
+        let k = key();
+        assert!(stages_fit(&k));
+        let with = |stages: &[&str], tc: u32, pp: u32| {
+            let mut k = key();
+            k.stages = stages.iter().map(|s| format!("{s}_6cfb7899c2f57fa7224e18b4")).collect();
+            k.topology_class = tc;
+            k.patch_points = pp;
+            k
+        };
+        assert!(stages_fit(&with(&["vs", "ps"], 2, 0)));
+        assert!(stages_fit(&with(&["vs", "tcs", "tes", "ps"], 3, 3)));
+        assert!(stages_fit(&with(&["vs", "tcs", "tes", "gs", "ps"], 3, 32)));
+        assert!(stages_fit(&with(&["vs", "gs", "ps"], 2, 0)));
+        for (bad, tc, pp, why) in [
+            (&["ps"][..], 2, 0, "no vertex shader"),
+            (&["ps", "vs"][..], 2, 0, "out of order"),
+            (&["vs", "vs", "ps"][..], 2, 0, "a stage twice"),
+            (&["vs", "cs"][..], 2, 0, "a compute stage"),
+            (&["vs", "tcs", "ps"][..], 3, 3, "one tessellation stage"),
+            (&["vs", "tcs", "tes", "ps"][..], 2, 3, "tessellation without patches"),
+            (&["vs", "ps"][..], 3, 3, "patches without tessellation"),
+            (&["vs", "tcs", "tes", "ps"][..], 3, 0, "no patch points"),
+            (&["vs", "tcs", "tes", "ps"][..], 3, 33, "too many patch points"),
+            (&[][..], 2, 0, "no stages"),
+        ] {
+            let k = with(bad, tc, pp);
+            assert!(!stages_fit(&k), "{why}");
+            assert!(!caps(true).supported(&k), "{why}");
+        }
+        let mut k = key();
+        k.stages = vec!["vertex".into()];
+        assert!(!stages_fit(&k));
+    }
+
+    /// A vertex shader's SPIR-V: entry point "main", one float input at
+    /// `location`.
+    fn vs_spirv(location: u32) -> Vec<u32> {
+        vec![
+            0x0723_0203, 0x0001_0300, 0, 10, 0, //
+            (5 << 16) | 15, 0, 4, 0x6e69_616d, 0, // OpEntryPoint Vertex %4 "main"
+            (3 << 16) | 22, 1, 32, // %1 = OpTypeFloat 32
+            (4 << 16) | 32, 2, 1, 1, // %2 = OpTypePointer Input %1
+            (4 << 16) | 59, 2, 3, 1, // %3 = OpVariable %2 Input
+            (4 << 16) | 71, 3, 30, location, // OpDecorate %3 Location
+        ]
+    }
+
+    #[test]
+    fn a_shared_key_is_built_only_with_sane_spirv_for_its_inputs() {
+        use crate::vk::shader::Translated;
+        let k = key();
+        let stage = k.stages[0].clone();
+        let good = Translated { spirv: vs_spirv(0), ..Default::default() };
+        assert!(spirv_sane(&good.spirv) && good.stage_agrees(&stage));
+        assert!(fits(&k, &[(stage.as_str(), &good)]));
+        // An input the key gives no attribute (locations 0 and 1 only).
+        let unfed = Translated { spirv: vs_spirv(5), ..Default::default() };
+        assert!(!fits(&k, &[(stage.as_str(), &unfed)]));
+        // Not SPIR-V: zeros (a damaged file), a wrong magic, too short.
+        for bad in [vec![0u32; 40], { let mut w = vs_spirv(0); w[0] = 0x0302_2307; w }, vec![0x0723_0203, 0x0001_0000]] {
+            assert!(!spirv_sane(&bad));
+            assert!(!fits(&k, &[(stage.as_str(), &Translated { spirv: bad, ..Default::default() })]));
+        }
+        // A version past 1.6 or no id bound.
+        let mut w = vs_spirv(0);
+        w[1] = 0x0002_0000;
+        assert!(!spirv_sane(&w));
+        let mut w = vs_spirv(0);
+        w[3] = 0;
+        assert!(!spirv_sane(&w));
+        // SPIR-V of another stage under a vertex shader's name.
+        let mut w = vs_spirv(0);
+        w[6] = 4;
+        assert!(!fits(&k, &[(stage.as_str(), &Translated { spirv: w, ..Default::default() })]));
+        // Fewer translations than stages.
+        assert!(!fits(&k, &[]));
+    }
+
+    /// Accepted shared keys live in their own list; one the last run ended
+    /// on is dropped from it and never taken again; the player's own keys
+    /// are never touched.
+    #[test]
+    fn shared_keys_are_kept_apart_and_dropped_after_a_crash() {
+        let dir = std::env::temp_dir().join(format!("swrc-warmshare-accept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (acc, rej, jour) = (dir.join(ACCEPTED), dir.join(REJECTED), dir.join(JOURNAL));
+        let own_list = dir.join("pipelines.list");
+        let a = key();
+        let mut b = key();
+        b.stages = vec!["vs_000000000000000000000002".into()];
+        let mut c = key();
+        c.stages = vec!["vs_000000000000000000000003".into()];
+        std::fs::write(&own_list, format!("{}\n", c.to_json())).unwrap();
+        let own: std::collections::HashSet<Key> = [c.clone()].into_iter().collect();
+        // The player's own key isn't taken again; repeats aren't either.
+        assert_eq!(accept_in(&acc, &rej, &[a.clone(), b.clone(), c.clone(), a.clone()], &own), vec![a.clone(), b.clone()]);
+        assert_eq!(accept_in(&acc, &rej, &[a.clone()], &own), vec![]);
+        assert_eq!(accepted_in(&acc, &rej, &jour), vec![a.clone(), b.clone()]);
+        // The game ended while `b` was being built.
+        building_in(&jour, Some(&b));
+        assert!(jour.exists());
+        assert_eq!(accepted_in(&acc, &rej, &jour), vec![a.clone()]);
+        assert!(!jour.exists());
+        assert_eq!(accept_in(&acc, &rej, &[b.clone()], &own), vec![], "a rejected key is not taken again");
+        assert_eq!(accepted_in(&acc, &rej, &jour), vec![a.clone()]);
+        // Built to the end: nothing noted.
+        building_in(&jour, Some(&a));
+        building_in(&jour, None);
+        assert!(!jour.exists());
+        assert_eq!(accepted_in(&acc, &rej, &jour), vec![a.clone()]);
+        assert_eq!(std::fs::read_to_string(&own_list).unwrap(), format!("{}\n", c.to_json()), "the player's list is untouched");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

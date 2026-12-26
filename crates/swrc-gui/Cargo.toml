@@ -1,6 +1,6 @@
 [package]
 name = "swrc-gui"
-version = "0.4.8"
+version = "0.4.9"
 edition = "2024"
 
 [dependencies]
@@ -39,6 +39,8 @@ eframe = { workspace = true, features = ["wgpu"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# The system block's graphics cards (sysblock.rs; eframe has no wgpu here).
+ash = "0.38"
 
 # Pictures of the screens without a window (pictures.rs).
 [dev-dependencies]

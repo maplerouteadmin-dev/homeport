@@ -4682,7 +4682,7 @@ mod tests {
         }
         let mut b = match Backend::new() {
             Ok(b) => b,
-            Err(e) => return eprintln!("SKIPPED: {e}"),
+            Err(e) => return crate::not_run::not_run(crate::not_run::Missing::Gpu, &e.to_string()),
         };
         let mut mem = GuestMemory::new().unwrap();
         mem.map(0x1000_0000, 0x10_0000, state::HEAP, perm::RW).unwrap();
@@ -4778,7 +4778,7 @@ mod tests {
     fn depth_copies() {
         let mut b = match Backend::new() {
             Ok(b) => b,
-            Err(e) => return eprintln!("SKIPPED: {e}"),
+            Err(e) => return crate::not_run::not_run(crate::not_run::Missing::Gpu, &e.to_string()),
         };
         let mut mem = GuestMemory::new().unwrap();
         mem.map(0x1000_0000, 0x20_0000, state::HEAP, perm::RW).unwrap();
@@ -4859,7 +4859,7 @@ mod tests {
         }
         let mut b = match Backend::new() {
             Ok(b) => b,
-            Err(e) => return eprintln!("SKIPPED: {e}"),
+            Err(e) => return crate::not_run::not_run(crate::not_run::Missing::Gpu, &e.to_string()),
         };
         let mut mem = GuestMemory::new().unwrap();
         mem.map(0x1000_0000, 0x10_0000, state::HEAP, perm::RW).unwrap();

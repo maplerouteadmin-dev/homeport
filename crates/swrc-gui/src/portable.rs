@@ -62,7 +62,11 @@ fn left_out(game: &Path, rel: &Path, is_dir: bool) -> bool {
     }
     if !is_dir {
         // (homeport_game.json: where the dump is on this computer.)
-        if at_base && matches!(name, games::GameFile::NAME | "prepare.log" | "last_run.log" | crate::net::PLAYING | crate::net::RUNNING | crate::net::COPYING | games::PREPARING) {
+        if at_base && matches!(name, games::GameFile::NAME | "prepare.log" | "last_run.log" | crate::repeat::FILE | crate::net::PLAYING | crate::net::RUNNING | crate::net::COPYING | games::PREPARING) {
+            return true;
+        }
+        // The logs kept from before (prepare.1.log, last_run.2.log).
+        if at_base && ["prepare.log", "last_run.log"].iter().any(|l| swrc_profiles::older_logs(Path::new(l)).iter().any(|o| o.to_str() == Some(name))) {
             return true;
         }
         if parts.len() >= 2 && parts[parts.len() - 2] == "recomp" && swrc_recomp::tidy::is_build_file(name) {

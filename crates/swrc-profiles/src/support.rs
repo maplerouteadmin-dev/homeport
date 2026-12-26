@@ -65,6 +65,7 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("01005c7023432000", "Pokémon LeafGreen (Italian)"),
     ("0100f1e0233fa000", "Pokémon LeafGreen (Japanese)"),
     ("01002b5023434000", "Pokémon LeafGreen (Spanish)"),
+    ("0100a9400c9c2000", "Tokyo Mirage Sessions #FE Encore"),
 ];
 
 /// Pokémon FireRed and LeafGreen (2026): each version and language is a title
@@ -95,7 +96,11 @@ pub fn is_supported(title_id: u64) -> bool {
 /// A supported game's name, as SUPPORTED spells it.
 pub fn name(title_id: u64) -> Option<&'static str> {
     let t = format!("{title_id:016x}");
-    SUPPORTED.iter().find(|(id, _)| *id == t).map(|(_, n)| *n)
+    SUPPORTED
+        .iter()
+        .find(|(id, _)| *id == t)
+        .map(|(_, n)| *n)
+        .or_else(|| unreleased(title_id).filter(|_| unreleased_allowed()).map(|(n, _)| *n))
 }
 
 /// What has been tested for a game, and so what Homeport prepares: the base
@@ -638,11 +643,45 @@ pub const TESTED: &[Tested] = &[
         dlc: &[],
         builds: &[(131072, "5831EC64D6B696FD69E69505821B97B100000000")],
     },
+    Tested {
+        title_id: 0x0100a9400c9c2000,
+        // 32-bit (AArch32), recompiled by the A32 path; the game without an
+        // update (1.0.0). Played on Windows (Dec 24-25) at 30 fps: a new
+        // game, the opening movies, the Topic tutorial, free roam in Daitama
+        // OBS, saving and continuing; Steam Deck: continuing at 30 fps.
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "33463E11899166BB7AE62BF8574B571D37F90593")],
+    },
 ];
 
-/// The table's entry for a game.
+/// Games that are being brought up but are not released: not in SUPPORTED,
+/// so not in Homeport's list, and Prepare refuses them exactly like a game
+/// Homeport doesn't support, unless a developer sets SWRC_ALLOW_UNRELEASED=1.
+/// Then they are checked against their entry here like a released game.
+pub const UNRELEASED: &[(&str, Tested)] = &[];
+
+/// The environment variable that lets developers prepare the UNRELEASED games.
+pub const UNRELEASED_OVERRIDE: &str = "SWRC_ALLOW_UNRELEASED";
+
+/// Whether SWRC_ALLOW_UNRELEASED is set (to anything but empty or 0).
+pub fn unreleased_allowed() -> bool {
+    std::env::var(UNRELEASED_OVERRIDE).is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0")
+}
+
+fn unreleased(title_id: u64) -> Option<&'static (&'static str, Tested)> {
+    UNRELEASED.iter().find(|(_, t)| t.title_id == title_id)
+}
+
+/// The table's entry for a game (an UNRELEASED game's only with
+/// SWRC_ALLOW_UNRELEASED set).
 pub fn tested(title_id: u64) -> Option<&'static Tested> {
-    TESTED.iter().find(|t| t.title_id == title_id)
+    TESTED
+        .iter()
+        .find(|t| t.title_id == title_id)
+        .or_else(|| unreleased(title_id).filter(|_| unreleased_allowed()).map(|(_, t)| t))
 }
 
 impl Tested {
@@ -711,10 +750,31 @@ pub fn refusal_line(r: &Refusal, title_id: u64, version: u32) -> String {
 
 /// The last `refusal_line` in `log`: its word, title ID and version.
 pub fn read_refusal_line(log: &str) -> Option<(&'static str, u64, u32)> {
-    let line = log.lines().rev().find_map(|l| l.trim().strip_prefix(REFUSAL_LINE))?;
+    log.lines().rev().find_map(|l| read_check_line(l).filter(|(w, ..)| *w != PASSED))
+}
+
+/// The word of `passed_line`.
+const PASSED: &str = "passed";
+
+/// "Version check: passed, title 0100bc0018138000, version 65536": the game
+/// and version Prepare's version check let through, so that a step failing
+/// after it (a damaged dump at Extract) is reported with its version, not
+/// as "other" (the folder has no meta.json yet).
+pub fn passed_line(title_id: u64, version: u32) -> String {
+    format!("{REFUSAL_LINE}{PASSED}, title {title_id:016x}, version {version}")
+}
+
+/// The last `passed_line` in `log`: the title ID and version.
+pub fn read_passed_line(log: &str) -> Option<(u64, u32)> {
+    log.lines().rev().find_map(|l| read_check_line(l).filter(|(w, ..)| *w == PASSED)).map(|(_, t, v)| (t, v))
+}
+
+/// One version check line: its word, title ID and version.
+fn read_check_line(line: &str) -> Option<(&'static str, u64, u32)> {
+    let line = line.trim().strip_prefix(REFUSAL_LINE)?;
     let mut parts = line.split(", ");
     let word = parts.next()?;
-    let word = ["not supported", "missing update", "wrong update", "wrong build"].into_iter().find(|w| *w == word)?;
+    let word = [PASSED, "not supported", "missing update", "wrong update", "wrong build"].into_iter().find(|w| *w == word)?;
     let title = u64::from_str_radix(parts.next()?.strip_prefix("title ")?, 16).ok()?;
     let version = parts.next()?.strip_prefix("version ")?.parse().ok()?;
     parts.next().is_none().then_some((word, title, version))
@@ -753,7 +813,8 @@ pub fn describe(title_id: u64, version: u32, hint: Option<&str>) -> String {
 /// update's version number, 0 without one; `build_id`: the main module's,
 /// as hex, when known; `hint`: the version from the update's file name).
 pub fn check(title_id: u64, version: u32, build_id: Option<&str>, hint: Option<&str>) -> Result<(), Refusal> {
-    let Some(t) = tested(title_id).filter(|_| is_supported(title_id)) else {
+    let known = is_supported(title_id) || (unreleased_allowed() && unreleased(title_id).is_some());
+    let Some(t) = tested(title_id).filter(|_| known) else {
         return Err(Refusal::NotSupported { title_id });
     };
     let have = describe(title_id, version, hint);
@@ -1222,7 +1283,23 @@ mod tests {
         assert_eq!(check(0x0100_dead_beef_0000, 7, None, None).unwrap_err().word(7), "not supported");
         for bad in ["Version check: surprise, title 01004a4010fea000, version 0", "Version check: wrong update, title zz, version 1", "Version check: wrong update, title 01004a4010fea000, version 1, more", "nothing"] {
             assert_eq!(read_refusal_line(bad), None, "{bad}");
+            assert_eq!(read_passed_line(bad), None, "{bad}");
         }
+    }
+
+    /// A version check that let the game through says so, and isn't read
+    /// as a refusal (nor a refusal as a pass).
+    #[test]
+    fn a_passed_check_is_one_line_too() {
+        const SMRPG: u64 = 0x0100bc0018138000;
+        let line = passed_line(SMRPG, 65536);
+        assert_eq!(line, "Version check: passed, title 0100bc0018138000, version 65536");
+        let log = format!("── Disk space ──\n{line}\n── Extract ──\n{line}\nerror: the dump is damaged\n");
+        assert_eq!(read_passed_line(&log), Some((SMRPG, 65536)));
+        assert_eq!(read_refusal_line(&log), None);
+        let refused = refusal_line(&check(SMRPG, 0, None, None).unwrap_err(), SMRPG, 0);
+        assert_eq!(read_passed_line(&refused), None);
+        assert_eq!(read_refusal_line(&format!("{refused}\n{line}")), Some(("missing update", SMRPG, 0)));
     }
 
     #[test]
@@ -1309,6 +1386,24 @@ mod tests {
         assert_eq!(check(PMD, 131072, None, Some("1.0.2")), Ok(()));
         assert_eq!(check(PMD, 131072, Some("3ab632dee82d59448599b2291f30994a00000000000000000000000000000000"), None), Ok(()));
         assert!(matches!(check(PMD, 0, None, None), Err(Refusal::WrongVersion { .. })));
+    }
+
+    #[test]
+    fn unreleased_games_are_refused_like_unsupported_ones() {
+        // Not in the list players see.
+        for (_, t) in UNRELEASED {
+            assert!(!is_supported(t.title_id));
+            assert!(TESTED.iter().all(|x| x.title_id != t.title_id));
+        }
+    }
+
+    #[test]
+    fn tokyo_mirage_sessions_is_32_bit_base_only() {
+        let tms = 0x0100a9400c9c2000;
+        let build = Some("33463E11899166BB7AE62BF8574B571D37F90593");
+        assert_eq!(name(tms), Some("Tokyo Mirage Sessions #FE Encore"));
+        assert_eq!(check(tms, 0, build, None), Ok(()));
+        assert!(matches!(check(tms, 65536, build, None), Err(Refusal::WrongVersion { .. })));
     }
 
     #[test]

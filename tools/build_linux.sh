@@ -24,6 +24,26 @@ out=dist/homeport-linux
 rm -rf "$out"
 mkdir -p "$out"
 
+# Hide this computer's folders in the programs (panic messages, debug paths,
+# C files compiled by build scripts): the source folder, CARGO_HOME and
+# RUSTUP_HOME become /homeport, /cargo and /rustup. tools/release/privacy_scan.py
+# checks the result.
+src=$(pwd -P)
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
+remap="--remap-path-prefix=$src=/homeport"
+cmap="-ffile-prefix-map=$src=/homeport"
+for pair in "$cargo_home=/cargo" "$rustup_home=/rustup"; do
+    dir=${pair%=*}; to=${pair##*=}
+    [ -d "$dir" ] || continue
+    for d in "$dir" "$(cd "$dir" && pwd -P)"; do
+        remap="$remap --remap-path-prefix=$d=$to"; cmap="$cmap -ffile-prefix-map=$d=$to"
+    done
+done
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$remap"
+export CFLAGS="${CFLAGS:+$CFLAGS }$cmap" CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }$cmap"
+unset CARGO_TARGET_DIR  # the packaged programs come from target/dist
+
 # (dist: the release build, optimized as a whole; takes minutes longer.
 # Games draw faster with it on a Steam Deck.)
 cargo build --profile dist -p swrc-cli -p swrc-gui -p swrc-server

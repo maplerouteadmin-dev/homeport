@@ -129,6 +129,12 @@ fn wait_log(g: &Guard, cpu: &Cpu, imm: u32, us: u64) {
     static LOG: std::sync::Mutex<Option<(u64, Sites)>> = std::sync::Mutex::new(None);
     let mut site = [cpu.x[30], 0, 0, 0];
     let mut fp = cpu.x[29];
+    if crate::abi32::is_32bit() {
+        for (s, a) in site.iter_mut().zip(crate::abi32::backtrace(&g.mem, cpu, 3)) {
+            *s = a;
+        }
+        fp = 0;
+    }
     for s in site.iter_mut().skip(1) {
         if fp == 0 {
             break;
@@ -259,6 +265,9 @@ fn dispatch_inner(g: &mut Guard, cv: &Condvar, cpu: &mut Cpu, imm: u32) -> bool 
             let r = match (g.thread_by_handle(x[0] as u32, me), g.spawner.clone()) {
                 (Some(t), Some(spawn)) if !t.started.swap(true, Ordering::SeqCst) => {
                     crate::suspend::prepare(t.id);
+                    if crate::aarch32::active() {
+                        crate::sched::started(&t);
+                    }
                     spawn(t);
                     0
                 }

@@ -59,14 +59,14 @@ Played a game further than this page says? Tell us in #test-reports on
 | Mario Kart 8 Deluxe | 4.0.1 (update needed) | 🟡 60 fps | One race tested, 40–60 |
 | Kingdom Hearts HD 1.5+2.5 ReMIX (Nintendo Switch 2 edition) | 1.0.0 (no update) | 🟡 60 fps in fields | 🟡 Kingdom Hearts Final Mix tested, 44–53 fps |
 | Bayonetta | 1.1 (update needed) | 🟡 55–60 fps, through the Prologue | 🟡 33–45 fps in the Prologue |
-| Bayonetta 2 | 1.2 (update needed) | 🟡 60 fps | 🟡 32–39 fps in the Prologue (before the 0.4.1 switch-table fix) |
+| Bayonetta 2 | 1.2 (update needed) | 🟡 60 fps | 🟡 60 fps in the Prologue and the Belief fight |
 | Bayonetta 3 | 1.2.0 (update needed) | 🟡 55–60 fps in the Prologue, 50–60 in Chapter 1 | 🟡 42–52 fps in the Prologue, 56–60 in Chapter 1 |
 | Pokémon Legends: Z-A | 2.0.2 (update needed) | 🟡 30 fps | 30 fps in Lumiose City |
 | Sports Story | 1.0.5 (update needed) | 🟡 Mostly 55–60 | 🟡 Mostly 30–35 in the town and on the beach |
 | Final Fantasy XV Pocket Edition HD | 1.1.0 (update needed) | 🟡 60 fps | 🟡 About 32 in Hammerhead |
 | Pokémon Shining Pearl | 1.3.0 (update needed; 1.1.1 also works) | 🟡 30 fps | 🟡 Mostly 26–30 in Twinleaf Town |
 | Pokémon Mystery Dungeon: Rescue Team DX | 1.0.2 (update needed) | 🟡 30 fps | 30 fps |
-| Groove Coaster Future Performers | 1.0.15 (update needed) | 🟡 60 fps | Starts, about 38 fps at the title; play not confirmed yet |
+| Groove Coaster Future Performers | 1.0.15 (update needed) | 🟡 60 fps | Works (confirmed by a player) |
 | Mario & Luigi: Brothership | 1.0.0 (no update) | 🟡 30 fps | Not tested yet |
 | Super Mario Bros. Wonder | 1.2.1 (update needed) | 🟡 60 fps (short dips to about 50) | Not tested yet |
 | Super Mario RPG | 1.0.1 (update needed) | 🟡 55–60 fps | Not tested yet |
@@ -74,6 +74,7 @@ Played a game further than this page says? Tell us in #test-reports on
 | Tomodachi Life: Living the Dream | 1.0.4 (update needed) | 🟡 About 30 fps | Not tested yet |
 | Pokémon FireRed and LeafGreen (Nintendo Switch) | 1.0.0 (no update), every language | 🟡 60 fps | 🟡 60 fps |
 | Pokémon: Let's Go, Pikachu! / Let's Go, Eevee! | 1.0.2 (update needed) | 🟡 30 fps | 🟡 30 fps |
+| Tokyo Mirage Sessions #FE Encore | 1.0.0 (no update) | 🟡 30 fps; the story stops before meeting Tsubasa | 🟡 30 fps (a short check) |
 
 Below, each game in more detail.
 
@@ -440,11 +441,21 @@ Below, each game in more detail.
   angel Belief on the bridge. Continuing from an autosave, the Continue?
   screen after a death, quitting to the title, the pause menu. Music,
   effects and voices play.
-- **Steam Deck:** plays at 32–39 fps in the Prologue's jet fight, with
-  sound; saving and continuing work. The title screen and menus run at
-  about 38 fps there (60 on a PC); their music and the sound in play are
-  clean, the attract movie's sound has a few short dropouts (about 8 in
-  its 96 seconds) where the movie runs below 30 fps. Preparing it on the Deck itself takes about four hours.
+- **Since 0.4.9:** its code converts to a third of the size (886 MB of C
+  instead of 2.7 GB: switch tables were read past their end, pulling
+  copies of other functions in). Prepare is much quicker (on our PC 19
+  minutes instead of about two hours) and every file is fully optimised.
+  Re-tested on a PC with it: title, menus, continuing, the jet fight and
+  about 20 minutes of the Belief fight across its checkpoints (dying and
+  continuing included): no crash or stall, 60 fps when the PC isn't busy.
+- **Steam Deck:** tested with the 0.4.9 build (26 December): 60 fps in the
+  title, menus and the Prologue's jet fight on a first play (short dips to
+  30–47 while shaders are made), and 60 fps in the Belief fight; up to
+  about 1 GB of graphics memory. The 32–39 fps (and 38 in menus) noted in
+  0.4.1 were measured while the Deck was busy with other work: like on a
+  PC, the game slows down a lot when other programs keep the processor
+  busy. The attract movie's sound has a few short dropouts (about 8 in
+  its 96 seconds).
 - **Good to know:** the long narration at the start of a new game can't
   be skipped. When jumping between the jets, press B as Bayonetta lands
   (the ring around the button lights up); pressed at other times it does
@@ -453,8 +464,8 @@ Below, each game in more detail.
   several threads that hand work to each other many times a frame: if
   every core of the PC is busy with something else (a big compile), it
   slows down a lot until that finishes.
-- **Not tested yet:** the end of the Prologue, Chapter I onward, Tag
-  Climax.
+- **Not tested yet:** the end of the Belief fight (the test script
+  plays it but hasn't beaten it), Chapter I onward, Tag Climax.
 
 ## Bayonetta 3
 
@@ -586,11 +597,10 @@ Below, each game in more detail.
 - **PC:** 🟡 In progress. 60 fps, with short dips in songs; sound in time.
   Tested: the title, the menus, Performance mode, song select, a whole song
   on Easy with its results, the score kept afterwards.
-- **Steam Deck:** starts: the logos, the title and the attract movies
-  at about 38 fps with sound, no crash in 4 minutes. In the test runs,
-  scripted button presses (handheld and docked) didn't get it past "Press
-  any button", so songs on the Deck are untested; it may need a check by
-  hand.
+- **Steam Deck:** works (confirmed by a player). In our own test runs
+  it showed the logos, the title and the attract movies at about 38 fps
+  with sound; scripted button presses didn't get past "Press any button",
+  but a player has played it on a Deck.
 - **Good to know:** at the title, hold a button down a moment (a quick tap
   can be missed).
 - **Known issue:** one dialog's text runs over itself.
@@ -706,6 +716,24 @@ Below, each game in more detail.
   Let's Go, Eevee!: 30 fps at home (a short check).
 - **Not tested yet:** battles with trainers, the rest of the game, the
   Poké Ball Plus.
+
+
+## Tokyo Mirage Sessions #FE Encore
+
+- **Title ID:** `0100A9400C9C2000`
+- **Version:** 1.0.0, the game alone (it has no update).
+- **PC:** 🟡 In progress. 30 fps, as on the Switch. Tested: a new game,
+  the settings, the prologue and the opening movies, the Topic tutorial,
+  walking around Daitama OBS and talking to people there, the menu, saving,
+  and continuing from that save after a restart.
+- **Steam Deck:** 🟡 a short check: continuing a save and walking around
+  Daitama OBS at 30 fps, using about 2.7 GB of graphics memory.
+- **Good to know:** it's the first 32-bit Switch game Homeport supports.
+  Preparing it also makes its shaders, from the game's own archives.
+- **Known problem:** the story currently stops before meeting Tsubasa.
+  She doesn't appear in Daitama OBS, so the audition, the first battle
+  and everything after can't be reached yet. We're working on it.
+- **Not tested yet:** sound hasn't been checked by ear.
 
 ---
 

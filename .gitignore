@@ -35,3 +35,14 @@ shader_cache/
 /tools/regress/local.toml
 /tools/regress/work/
 __pycache__/
+/tests/homebrew/BUILT.sha256
+
+# tools/gate.sh output
+/gate-result.txt
+/gate-result.log
+/target-gate/
+# tools/release: the personal-data patterns of this machine (never committed)
+/tools/release/private-patterns.txt
+/tools/release/privacy-allow.local.txt
+/tools/release/local.env
+/tools/janitor.local.json

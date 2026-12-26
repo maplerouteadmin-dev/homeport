@@ -33,6 +33,12 @@ const VERSIONS: &[(u64, u32)] = &[
     (0x0100_7ef0_0011_e000, 1), // Zelda: Breath of the Wild (0.4.4: agl's)
     (0x0100_8db0_08c2_c000, 1), // Pokémon Shield
     (0x0100_abf0_0896_8000, 1), // Pokémon Sword
+    // 0.4.5: Mario Kart 8 Deluxe's .sarc, models and effects (a list).
+    (0x0100_1520_0002_2000, 1), // Mario Kart 8 Deluxe
+    // 0.4.9: Tomodachi Life's ground indexed non-uniformly (new keys), its
+    // face paint editor's compute shaders (bare in main.elf) and their
+    // pipelines built ahead (prebuild --computes).
+    (0x0100_51f0_207b_2000, 1), // Tomodachi Life: Living the Dream
 ];
 
 /// The shader step's version for `title`.

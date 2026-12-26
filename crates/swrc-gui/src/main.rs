@@ -148,6 +148,7 @@ mod pictures;
 mod queue;
 mod refresh;
 mod ready;
+mod repeat;
 mod report;
 mod runtimes;
 mod seal;
@@ -157,6 +158,7 @@ mod sixty;
 mod start;
 mod steam;
 mod sync;
+mod sysblock;
 mod updater;
 mod warmshare;
 mod window;
@@ -372,7 +374,8 @@ fn run_step(cli: &Path, args: &[OsString], play: Option<&Path>, env: &[(String, 
     let log = play.map(|g| g.join("last_run.log"));
     let in_file = log.as_deref().is_some_and(|log| {
         // Written at its end, wherever that is (games::cut_log).
-        let Ok(out) = std::fs::File::create(log).and_then(|_| std::fs::OpenOptions::new().append(true).open(log)) else { return false };
+        // The last play's log stays as last_run.1.log (and .2).
+        let Ok(out) = swrc_profiles::rotate_then(log, || std::fs::File::create(log)).and_then(|_| std::fs::OpenOptions::new().append(true).open(log)) else { return false };
         let Ok(err) = out.try_clone() else { return false };
         command.stdout(out).stderr(err).env("SWRC_LOG_FILE", log);
         true
@@ -482,6 +485,10 @@ struct ErrorNotice {
     log_preview: Option<String>,
     /// Its sending, then how it went.
     log_sent: Option<std::sync::Arc<std::sync::Mutex<Option<Result<(), String>>>>>,
+    /// A random code for this report (B15): shown here, said in Copy
+    /// details and at the top of a sent log, so a post in #help finds its
+    /// log. New for every report; nothing else is in it.
+    support: String,
 }
 
 /// What went wrong with the last game, until dismissed or something starts.
@@ -557,6 +564,9 @@ struct SwrcApp {
     launch: Option<PathBuf>,
     /// The last game played or prepared stopped with an error.
     problem: Option<Problem>,
+    /// The game folder whose repeated Prepare failure was read, and it
+    /// (repeat.rs): the Prepare button gives way to its steps.
+    again: Option<(PathBuf, Option<repeat::Again>)>,
     /// A failed step, shown in plain words with copy/report actions.
     error_notice: Option<ErrorNotice>,
     /// Settings as last saved, and when they were last compared.
@@ -819,6 +829,7 @@ impl Default for SwrcApp {
             update_later: None,
             update_rx: None,
             problem: None,
+            again: None,
             error_notice: None,
             saved: String::new(),
             saved_at: Instant::now(),
@@ -978,6 +989,7 @@ impl SwrcApp {
             full_log: log,
             log_preview: None,
             log_sent: None,
+            support: errors::support_code(),
         });
     }
 
@@ -2759,10 +2771,14 @@ impl SwrcApp {
             let folder = PathBuf::from(self.output.trim());
             if !self.output.trim().is_empty() && std::fs::create_dir_all(&folder).is_ok()
                 // A rebuild has its own log: prepare.log says what it fixes.
-                && let Ok(mut f) = std::fs::File::create(folder.join(if action == Action::Mend { oldcode::LOG } else { "prepare.log" }))
+                // The one before is kept (prepare.1.log, prepare.2.log).
+                && let log = folder.join(if action == Action::Mend { oldcode::LOG } else { "prepare.log" })
+                && let Ok(mut f) = swrc_profiles::rotate_then(&log, || std::fs::File::create(&log))
             {
                 use std::io::Write;
                 let _ = writeln!(f, "Homeport {} ({})\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+                // What the computer is, as players were asked for it.
+                let _ = writeln!(f, "{}", sysblock::block(&folder));
                 self.job_log = Some((f, 0));
             }
             self.job_noted = None;
@@ -3030,10 +3046,16 @@ impl SwrcApp {
                         self.guide = None;
                         self.prepared(folder.clone());
                         self.log.push_str("\nThe game is ready: press Play.\n");
+                        repeat::clear(&folder);
+                        self.again = None;
                         self.queue.finished(&folder, queue::Outcome::Ready);
                     }
                     if success && self.action == Some(Action::Prepare) {
                         gamestats::after_prepare(&self.job_folder, self.job_started.elapsed().as_secs(), None, "");
+                    }
+                    // A Prepare may have set a compiler up: the next log says it.
+                    if self.action == Some(Action::Prepare) {
+                        sysblock::compiler_changed();
                     }
                     let took = duration_text(self.job_started.elapsed());
                     self.log.push_str(&if success {
@@ -3045,6 +3067,7 @@ impl SwrcApp {
                         let step = self.step.2.clone();
                         self.show_error(step, code, "");
                         self.prepare_failed_stats();
+                        self.failed_again();
                         self.job_error();
                         self.problem = self.error_notice.as_ref().map(|notice| Problem {
                             folder: folder.clone(),
@@ -3063,6 +3086,7 @@ impl SwrcApp {
                     let step = self.step.2.clone();
                     self.show_error(step, None, &message);
                     self.prepare_failed_stats();
+                    self.failed_again();
                     self.job_error();
                 }
                 JobEvent::Cancelled => {
@@ -3181,6 +3205,7 @@ impl SwrcApp {
             full_log: log,
             log_preview: None,
             log_sent: None,
+            support: errors::support_code(),
         });
     }
 
@@ -3237,18 +3262,23 @@ impl SwrcApp {
     /// The settings worth keeping between runs (paths only, never key
     /// contents).
     fn settings_json(&self) -> String {
-        serde_json::json!({
+        let mut v = serde_json::json!({
             "keys": self.keys, "title_keys": self.title_keys, "nsp": self.nsp,
             "extras": self.extras, "output": self.output,
-            "shared_fonts": self.shared_fonts, "update_feed": self.update_feed,
+            "shared_fonts": self.shared_fonts,
             "firmware": self.firmware, "games": self.games, "games_root": self.games_root,
             "sync_folder": self.sync_folder, "library_chosen": self.library_chosen,
             "compile_on": self.compile_on, "full_screen": self.full,
             "hidden_games": self.hidden, "list_filter": self.list_filter.key(),
             "keep_build_files": self.keep_build_files, "old_builds_asked": self.old_builds_asked,
             "steamgriddb_key": self.sgdb_key,
-        })
-        .to_string()
+        });
+        // The update feed only when the player chose one: the one built in
+        // is read from this build each time (updater::PAST_FEEDS).
+        if let Some(f) = updater::feed_to_save(&self.update_feed) {
+            v["update_feed"] = f.into();
+        }
+        v.to_string()
     }
 
     fn load_settings(&mut self) {
@@ -3287,7 +3317,9 @@ impl SwrcApp {
                 *field = x;
             }
         }
-        if let Some(f) = get("update_feed").filter(|f| !f.is_empty()) {
+        // (A built-in feed saved by 0.4.8 and older is dropped here; the
+        // next save leaves it out.)
+        if let Some(f) = updater::feed_from_settings(get("update_feed").as_deref()) {
             self.update_feed = f;
         }
         self.full = v.get("full_screen").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -3747,6 +3779,43 @@ impl SwrcApp {
             // Still in effect for this session (off stays off); said.
             self.game_note = format!("Couldn't save the shader sharing setting ({e}); it applies until Homeport closes.");
         }
+    }
+
+    /// The files a Prepare is about: the dump, its update and DLC.
+    fn prepare_files(&self) -> Vec<String> {
+        std::iter::once(self.nsp.clone()).chain(self.extras.iter().cloned()).collect()
+    }
+
+    /// A Prepare failed: counted with the ones before it (repeat.rs). From
+    /// the second time the same way with the same files, its window shows
+    /// the steps only, without "press Prepare game again".
+    fn failed_again(&mut self) {
+        if self.action != Some(Action::Prepare) {
+            return;
+        }
+        let files = self.prepare_files();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let folder = self.job_folder.clone();
+        let Some(n) = &mut self.error_notice else { return };
+        if n.reason.error == swrc_profiles::gamestats::PrepareError::Cancelled {
+            return;
+        }
+        let a = repeat::failed(&folder, &repeat::key(&n.reason, &files), &n.advice);
+        if a.holds(&files) {
+            n.advice.steps = a.steps.clone();
+        }
+        self.again = Some((folder, Some(a)));
+    }
+
+    /// The repeated failure of the game in `folder` that still holds for
+    /// the files chosen now (read once per folder).
+    fn again_for(&mut self, folder: &Path) -> Option<repeat::Again> {
+        if self.again.as_ref().is_none_or(|(f, _)| f != folder) {
+            self.again = Some((folder.to_path_buf(), repeat::load(folder)));
+        }
+        let files = self.prepare_files();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        self.again.as_ref().and_then(|(_, a)| a.clone()).filter(|a| a.holds(&files))
     }
 
     /// A Prepare that failed, for game stats (when the player said yes).
@@ -4957,6 +5026,28 @@ impl SwrcApp {
         }
     }
 
+    /// The steps that fix a Prepare that failed the same way twice with the
+    /// same files (repeat.rs), in place of the Prepare button, and a small
+    /// button for when they are done (`clicked`: 5).
+    fn again_steps(ui: &mut egui::Ui, a: &repeat::Again, clicked: &mut Option<u8>) {
+        egui::Frame::new().fill(brand::CARD).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+            ui.label(egui::RichText::new(format!("It stopped the same way {} times with these files.", a.times)).strong().color(brand::WARN));
+            if !a.what.is_empty() {
+                ui.label(egui::RichText::new(&a.what).color(brand::TEXT));
+            }
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Preparing again won't change that. Do this first:").color(brand::TEXT));
+            for (i, step) in a.steps.iter().enumerate() {
+                ui.label(egui::RichText::new(format!("{}. {step}", i + 1)).color(brand::TEXT));
+            }
+            ui.add_space(6.0);
+            if ui.small_button("I've done these steps").on_hover_text("Brings back Prepare game").clicked() {
+                *clicked = Some(5);
+            }
+        });
+        ui.add_space(8.0);
+    }
+
     fn error_report_text(&self, notice: &ErrorNotice) -> String {
         let folder = if notice.step == "Play" { &self.play_target } else { &notice.folder };
         let prepared_id = games::title_id(folder);
@@ -4981,7 +5072,8 @@ impl SwrcApp {
             gpu: notice.gpu.as_deref(),
             log: &notice.log,
         });
-        advice::report(updater::VERSION, &notice.step, notice.exit, &notice.advice, notice.cause.as_deref(), details)
+        let text = advice::report(updater::VERSION, &notice.step, notice.exit, &notice.advice, notice.cause.as_deref(), details);
+        format!("{text}\n{}", errors::support_line(&notice.support))
     }
 
     fn error_window(&mut self, ctx: &egui::Context) {
@@ -5015,6 +5107,13 @@ impl SwrcApp {
                 }
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new(a.help()).color(brand::MUTED));
+                // B15: says which sent log a post in #help is about.
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Support code:").color(brand::MUTED));
+                    ui.label(look::strong(&notice.support, 16.0).color(brand::SAND));
+                    ui.label(egui::RichText::new("Say it when you ask for help: it finds the log you send, and nothing else.").size(12.0).color(brand::MUTED));
+                });
                 ui.add_space(12.0);
                 ui.checkbox(&mut notice.include_details, "Include details that help us fix it");
                 ui.label(
@@ -5033,7 +5132,10 @@ impl SwrcApp {
                     // For players who said yes to game stats: the log goes
                     // to us privately, after they have read it.
                     if gamestats::sending() && notice.log_preview.is_none() && notice.log_sent.is_none() && ui.add(Self::big("Send the log", brand::TEAL)).clicked() {
-                        notice.log_preview = Some(gamestats::log_to_send(&notice.full_log));
+                        // The system block of the game's own log (sysinfo.rs).
+                        let log = notice.game_folder.join(if notice.played_minutes.is_some() { "last_run.log" } else { "prepare.log" });
+                        let text = std::fs::read_to_string(log).unwrap_or_default();
+                        notice.log_preview = Some(gamestats::log_to_send(&notice.full_log, &notice.support, swrc_profiles::sysinfo::find_block(&text)));
                     }
                 });
                 Self::send_log_part(ui, notice);
@@ -5076,7 +5178,10 @@ impl SwrcApp {
         if let Some(sent) = &notice.log_sent {
             let said = match &*sent.lock().unwrap_or_else(|e| e.into_inner()) {
                 None => "Sending the log…".to_string(),
-                Some(Ok(())) => "Log sent. Thank you: it goes only to the Homeport team, and helps us find out what went wrong.".to_string(),
+                Some(Ok(())) => format!(
+                    "Log sent with support code {}. Thank you: it goes only to the Homeport team, and helps us find out what went wrong. Asking in #help? Say the code.",
+                    notice.support
+                ),
                 Some(Err(e)) => format!("The log wasn't sent: {e}"),
             };
             ui.add_space(8.0);
@@ -5085,6 +5190,7 @@ impl SwrcApp {
         }
         let Some(text) = &notice.log_preview else { return };
         ui.add_space(10.0);
+        ui.label(egui::RichText::new(format!("Sent with support code {}.", notice.support)).strong().color(brand::SAND));
         ui.label(egui::RichText::new("This is exactly what will be sent, with this error's report (the same kind of numbers game stats send). Your name, your computer's name, folders and file names, and network addresses are replaced by <user>, <computer>, <path> and <ip>. It goes only to the Homeport team's private channel and is deleted after 30 days.").size(12.0).color(brand::MUTED));
         egui::ScrollArea::vertical().max_height(260.0).stick_to_bottom(true).show(ui, |ui| {
             let mut shown = text.as_str();
@@ -5931,6 +6037,9 @@ impl SwrcApp {
                 blockers.push(why);
             }
             let several = self.unprepared_games().len() >= 2;
+            // The same failure twice with these files: the steps instead
+            // of the Prepare button.
+            let again = if prepared || self.running { None } else { self.again_for(&output) };
             let mut clicked = None;
             let mut fix = None;
             Self::step_card(ui, 5, "Prepare, then play", hint, |ui| {
@@ -5972,10 +6081,14 @@ impl SwrcApp {
                     });
                     ui.add_space(6.0);
                 }
+                if let Some(a) = &again {
+                    Self::again_steps(ui, a, &mut clicked);
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
                     let prepare = if prepared { "Prepare again" } else { "Prepare game" };
-                    if ui
+                    if again.is_none()
+                        && ui
                         .add_enabled(blockers.is_empty(), Self::big(prepare, brand::TEAL))
                         .on_hover_text("Extract, convert and build (the first time takes a while)")
                         .on_disabled_hover_text(blockers.join("\n"))
@@ -6066,6 +6179,11 @@ impl SwrcApp {
                     Err(message) => self.prepare_refusal = Some(message),
                     Ok(()) => self.start(Action::Prepare),
                 },
+                // The steps are done: Prepare is back.
+                Some(5) => {
+                    repeat::clear(&output);
+                    self.again = None;
+                }
                 Some(1) => self.play(output.clone()),
                 Some(2) => {
                     let words = self.add_to_steam(&output);
@@ -7303,6 +7421,8 @@ fn main() -> eframe::Result {
     };
     // The background helper of the version before an update.
     thread::spawn(net::replace_old_helper);
+    // The graphics cards and compiler for prepare.log, looked up now.
+    sysblock::warm();
     let result = eframe::run_native(
         "Homeport",
         options,
@@ -7449,6 +7569,21 @@ fn directx() -> eframe::egui_wgpu::WgpuConfiguration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The update feed is saved only when the player chose one (0.4.9): a
+    /// default Homeport's settings hold none, and a chosen one is kept.
+    #[test]
+    fn settings_keep_only_a_chosen_update_feed() {
+        let mut app = SwrcApp::default();
+        let v: serde_json::Value = serde_json::from_str(&app.settings_json()).unwrap();
+        assert!(v.get("update_feed").is_none(), "{v}");
+        app.update_feed = updater::PAST_FEEDS[0].into();
+        let v: serde_json::Value = serde_json::from_str(&app.settings_json()).unwrap();
+        assert!(v.get("update_feed").is_none(), "{v}");
+        app.update_feed = "https://example.org/mine/homeport-feed.json".into();
+        let v: serde_json::Value = serde_json::from_str(&app.settings_json()).unwrap();
+        assert_eq!(v["update_feed"], "https://example.org/mine/homeport-feed.json");
+    }
 
     #[test]
     fn almost_done_only_near_the_end() {
@@ -8037,6 +8172,66 @@ mod tests {
         app.carry_out(&ctx, Do::UseVersion(game.clone(), None));
         shot(&mut app, "full_newest");
         assert_eq!(runtimes::stays_on(&game), None);
+    }
+
+    /// Run by hand, with APPDATA on a test folder: the 0.4.9 diagnostics
+    /// screens (HOMEPORT_PICTURES=folder): the error window with its
+    /// support code, the log to send and the sent line, and the Prepare
+    /// card after the same failure twice.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn pictures_of_diagnostics() {
+        let mut d = Drive::new((1280, 800));
+        let ctx = d.stage.ctx.clone();
+        let game = d.out.join("game");
+        let _ = std::fs::remove_dir_all(&game);
+        std::fs::create_dir_all(&game).unwrap();
+        let dump = game.join("Animal Crossing.nsp");
+        std::fs::write(&dump, b"dump").unwrap();
+        let mut app = SwrcApp::default();
+        // A Build Tools install that failed (A13), as prepare.log has it.
+        app.log = "── C compiler ──\nInstalling Microsoft's C++ Build Tools (once, 10 to 20 minutes, needs the internet). Windows will ask you to allow it.\nBuild Tools installer exit code: 1602 (0x00000642)\nThe installer's log dd_setup_20261226101010_errors.log, its last 2 lines:\n  | [1a2c:0001][2026-12-26T10:10:10] Error 0x80070642: User cancelled installation.\n  | [1a2c:0001][2026-12-26T10:10:10] Exit code: 0x642\nerror: Homeport couldn't install Microsoft's C++ Build Tools: the installer stopped (exit code 1602).\n".into();
+        app.output = game.display().to_string();
+        app.nsp = dump.display().to_string();
+        app.show_error("C compiler", Some(1), "");
+        app.error_notice.as_mut().unwrap().support = "K7Q2MX".into();
+        d.shot(&mut app, "error_window_support_code");
+        let block = swrc_profiles::sysinfo::block(&swrc_profiles::sysinfo::here(updater::VERSION, Some(&game)));
+        let n = app.error_notice.as_mut().unwrap();
+        n.log_preview = Some(gamestats::log_to_send(&n.full_log, &n.support, Some(&block)));
+        d.shot(&mut app, "error_window_send_log_preview");
+        let n = app.error_notice.as_mut().unwrap();
+        n.log_preview = None;
+        n.log_sent = Some(std::sync::Arc::new(std::sync::Mutex::new(Some(Ok(())))));
+        d.shot(&mut app, "error_window_log_sent");
+        // The same failure twice with the same files (A15).
+        app.action = Some(Action::Prepare);
+        app.job_folder = game.clone();
+        app.failed_again();
+        app.failed_again();
+        let steps = app.error_notice.as_ref().unwrap().advice.steps.clone();
+        assert!(!steps.iter().any(|s| s.starts_with("Press Prepare game again") || s.starts_with("Then press Prepare game again")), "{steps:?}");
+        d.shot(&mut app, "error_window_second_time");
+        let n = app.error_notice.take().unwrap();
+        app.action = None;
+        app.carry_out(&ctx, couch::Do::AddGame);
+        app.nsp = dump.display().to_string();
+        d.frames(&mut app, 10);
+        // The game's folder comes from the library and the dump's name.
+        let folder = PathBuf::from(app.output.trim());
+        std::fs::create_dir_all(&folder).unwrap();
+        let files = app.prepare_files();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        for _ in 0..2 {
+            repeat::failed(&folder, &repeat::key(&n.reason, &files), &n.advice);
+        }
+        app.again = None;
+        d.reveal(&mut app, "I've done these steps", None);
+        d.shot(&mut app, "prepare_card_steps_only");
+        d.click(&mut app, "I've done these steps", None);
+        assert!(!folder.join(repeat::FILE).exists());
+        d.shot(&mut app, "prepare_card_back");
     }
 
     /// Discord is in full screen's menu when the build has its address.

@@ -1,9 +1,11 @@
 //! Hand-assembled guest programs, recompiled to a module, built with the host C
-//! compiler and run on the runtime. Skips when no C compiler is available.
+//! compiler and run on the runtime. Reports NOT RUN (see swrc_runtime::not_run)
+//! when no C compiler or homebrew program is available.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use swrc_recomp::{Config, compile, recompile, write_output};
+use swrc_runtime::not_run::{Missing, not_run};
 use swrc_runtime::{LaunchOptions, Outcome, Runtime};
 
 const BASE: u64 = 0x800_0000;
@@ -294,6 +296,15 @@ fn exit_flow(a: &mut Asm) {
 }
 
 /// Builds and runs a guest program; None when no C compiler is available.
+/// One runtime at a time in this test process: with several running at once
+/// (the default parallel test threads) the process ended without a result
+/// (exit 1) once the homebrew programs were built. The C builds before it
+/// still run in parallel.
+fn one_runtime() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn run_guest(name: &str, prog: impl Fn(&mut Asm)) -> Option<Outcome> {
     run_guest_with(name, prog, Config::default(), |_| {})
 }
@@ -318,11 +329,12 @@ fn run_guest_with(name: &str, prog: impl Fn(&mut Asm), config: Config, before: i
     if let Err(e) = compile::build(&dir, &sources, &module, compile::Kind::SharedLibrary, 1) {
         let msg = e.to_string();
         if msg.contains("no C compiler found") {
-            eprintln!("SKIPPED: {msg}");
+            not_run(Missing::CCompiler, &msg);
             return None;
         }
         panic!("{msg}");
     }
+    let _one = one_runtime();
     let rt = Runtime::load(&module, &dir.join("swrc_image.bin")).unwrap();
     before(&rt);
     let outcome = rt
@@ -449,12 +461,12 @@ fn blocking_flow(a: &mut Asm) {
     a.e(0xD65F_03C0); // ret -> process exit with x0
 
     a.label("smname");
-    a.data(b"sm: ");
+    a.data(b"sm:\0");
     a.e(0);
     a.label("msg_register");
     a.data(&words(&[4, 10 | (1 << 31), 1, 0, 0, 0, 0, 0, SFCI, 0, 0, 0], 64));
     a.label("msg_blk");
-    a.data(&cmif(1, 10, 0, b"blk:t   ", 48));
+    a.data(&cmif(1, 10, 0, b"blk:t\0\0\0", 48));
     a.label("msg_cmd0");
     a.data(&cmif(0, 8, 0, &[], 32));
     a.label("msg_cmd1");
@@ -520,7 +532,7 @@ struct HbRun {
 fn run_homebrew_with(name: &str, args: &[&str], sdmc: Option<&std::path::Path>, before: impl FnOnce(&swrc_runtime::services::System)) -> Option<HbRun> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/homebrew").join(name);
     let Ok(nro) = std::fs::read(root.join(format!("{name}.nro"))) else {
-        eprintln!("SKIPPED: tests/homebrew/{name}/{name}.nro not built");
+        not_run(Missing::Homebrew, &format!("tests/homebrew/{name}/{name}.nro not built (tools/build_homebrew.sh)"));
         return None;
     };
     let out = recompile(&nro, &Config::default()).unwrap();
@@ -533,11 +545,12 @@ fn run_homebrew_with(name: &str, args: &[&str], sdmc: Option<&std::path::Path>, 
     let sources = compile::module_sources(&dir).unwrap();
     if let Err(e) = compile::build(&dir, &sources, &module, compile::Kind::SharedLibrary, 1) {
         if e.to_string().contains("no C compiler found") {
-            eprintln!("SKIPPED: {e}");
+            not_run(Missing::CCompiler, &e.to_string());
             return None;
         }
         panic!("{e}");
     }
+    let _one = one_runtime();
     let rt = Runtime::load(&module, &dir.join("swrc_image.bin")).unwrap();
     // Like `swrc run`: the program's own NRO at its argv[0] path (for RomFS).
     rt.kernel().configure(&swrc_runtime::HostConfig {
@@ -584,7 +597,7 @@ fn run_exefs(name: &str, before: impl FnOnce(&Runtime)) -> Option<(Outcome, Vec<
         .join(name)
         .join("exefs");
     let Ok(modules) = swrc_recomp::read_exefs(&exefs) else {
-        eprintln!("SKIPPED: tests/homebrew/{name}/exefs not built");
+        not_run(Missing::Homebrew, &format!("tests/homebrew/{name}/exefs not built (tools/build_homebrew.sh)"));
         return None;
     };
     let refs: Vec<(String, &[u8])> = modules.iter().map(|(n, b)| (n.clone(), b.as_slice())).collect();
@@ -597,11 +610,12 @@ fn run_exefs(name: &str, before: impl FnOnce(&Runtime)) -> Option<(Outcome, Vec<
     let sources = compile::module_sources(&dir).unwrap();
     if let Err(e) = compile::build(&dir, &sources, &module, compile::Kind::SharedLibrary, 1) {
         if e.to_string().contains("no C compiler found") {
-            eprintln!("SKIPPED: {e}");
+            not_run(Missing::CCompiler, &e.to_string());
             return None;
         }
         panic!("{e}");
     }
+    let _one = one_runtime();
     let rt = Runtime::load(&module, &dir.join("swrc_image.bin")).unwrap();
     rt.kernel().configure(&swrc_runtime::HostConfig {
         sdmc_root: dir.join("sdmc"),
@@ -648,7 +662,7 @@ fn real_libnx_sdk_services() {
 fn real_libnx_fatal_error() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/homebrew/sdksvc/sdksvc.nro");
     if !root.is_file() {
-        eprintln!("SKIPPED: tests/homebrew/sdksvc not built");
+        not_run(Missing::Homebrew, "tests/homebrew/sdksvc not built (tools/build_homebrew.sh)");
         return;
     }
     let r = std::panic::catch_unwind(|| run_homebrew("sdksvc", &["fatal"], None));

@@ -346,6 +346,13 @@ impl Program {
         }
         if self.stage == Stage::Fragment && texture_table() != 0 {
             ("texture tables in uniform buffers", texture_table()).hash(&mut h);
+            // 0.4.9: indexed non-uniformly (AMD GPUs; the translator's
+            // QueryHostSupportsShaderNonUniformIndexing). Older translations
+            // are made again. OLD_TABLE_KEYS: the key before, for `swrc
+            // shaders` to carry a game's lists over (SWRC_KEY_MAP).
+            if !OLD_TABLE_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                "indexed non-uniformly".hash(&mut h);
+            }
         }
         // Translations that store captured outputs are kept apart.
         if self.tfb_layout().is_some() {
@@ -411,6 +418,9 @@ fn may_wait_in_background(p: &Program) -> bool {
 }
 
 static BINDLESS_PREDICATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keys as before 0.4.9 for programs indexing a texture table (`key_with`).
+pub static OLD_TABLE_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static TEXTURE_TABLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 

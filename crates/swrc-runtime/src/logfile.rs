@@ -4,11 +4,13 @@
 
 use std::path::Path;
 
-/// Points stdout and stderr at `path` (created or truncated).
+/// Points stdout and stderr at `path` (a new file; the one before is kept
+/// as `<name>.1.log`, and that one as `<name>.2.log`).
 pub fn log_to_file(path: &Path) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
+    swrc_profiles::rotate_log(path);
     std::fs::File::create(path)?;
     // At the end of the file, wherever that is: Homeport cuts the middle out
     // of one that grows long.

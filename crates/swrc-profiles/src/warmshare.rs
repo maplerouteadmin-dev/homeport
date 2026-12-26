@@ -27,8 +27,12 @@
 //!
 //! Download (`GET {server}/warm/v1/{title}/{build}`, gzip when asked):
 //! ```json
-//! { "format": 1, "title": "…", "build": "…", "keys": [ {key}, … ] }
+//! { "format": 1, "title": "…", "build": "…", "keys": [ {key}, … ], "trusted": 12 }
 //! ```
+//! `trusted` (since 0.4.9, optional): the first that many keys came from
+//! the server's own trusted uploads (its operator's test runs), not only
+//! from other players. Older servers send none, and older clients ignore
+//! it. While `TRUSTED_ONLY` holds, a client takes only those.
 //!
 //! `title`: the title id, 16 lower-case hex digits, one of Homeport's
 //! supported games (`support::SUPPORTED`). `build`: the main module's build
@@ -285,6 +289,14 @@ impl KeyIn {
     }
 }
 
+/// Whether new shared keys are taken only from the server's own trusted
+/// uploads (`Shared::trusted`). Off since 0.4.9: the client's own checks of
+/// shared keys (fit checks, their own accepted list, crash-skip) ship in the
+/// same release, and only one trusted uploader exists, so trusted-only would
+/// leave almost every game without shared keys. Turn on once a seeder covers
+/// the supported games.
+pub const TRUSTED_ONLY: bool = false;
+
 /// The merged list a server hands out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shared {
@@ -292,6 +304,9 @@ pub struct Shared {
     pub build: String,
     /// Canonical keys.
     pub keys: Vec<String>,
+    /// The first `trusted` of `keys` are from the server's own trusted
+    /// uploads (0 from a server that doesn't say).
+    pub trusted: usize,
 }
 
 impl Shared {
@@ -304,8 +319,22 @@ impl Shared {
             }
             s.push_str(k);
         }
-        s.push_str("]}");
+        s.push(']');
+        if self.trusted > 0 {
+            s.push_str(&format!(r#","trusted":{}"#, self.trusted.min(self.keys.len())));
+        }
+        s.push('}');
         s
+    }
+
+    /// The keys a client takes now (`TRUSTED_ONLY`).
+    pub fn usable(&self) -> &[String] {
+        self.usable_when(TRUSTED_ONLY)
+    }
+
+    /// The keys a client takes under either policy.
+    pub fn usable_when(&self, trusted_only: bool) -> &[String] {
+        if trusted_only { &self.keys[..self.trusted.min(self.keys.len())] } else { &self.keys }
     }
 
     /// Reads a downloaded list for this game build; keys not in the format
@@ -322,17 +351,27 @@ impl Shared {
             return Err("for another game build".into());
         }
         let mut seen = std::collections::HashSet::new();
+        // Counted as they are read: a bad key among the trusted ones is
+        // dropped without moving the line between trusted and not.
+        let marked = v.get("trusted").and_then(Value::as_u64).unwrap_or(0).min(usize::MAX as u64) as usize;
+        let mut trusted = 0;
         let keys = v
             .get("keys")
             .and_then(Value::as_array)
             .ok_or("no keys")?
             .iter()
-            .filter_map(canonical_key)
-            .map(|k| k.to_string())
-            .filter(|k| seen.insert(k.clone()))
+            .enumerate()
+            .filter_map(|(i, k)| Some((i, canonical_key(k)?.to_string())))
+            .filter(|(_, k)| seen.insert(k.clone()))
             .take(MAX_SHARED_KEYS)
+            .map(|(i, k)| {
+                if i < marked {
+                    trusted += 1;
+                }
+                k
+            })
             .collect();
-        Ok(Shared { title: title.into(), build: build.into(), keys })
+        Ok(Shared { title: title.into(), build: build.into(), keys, trusted })
     }
 }
 
@@ -478,6 +517,7 @@ mod tests {
             title: SHIELD.into(),
             build: SHIELD_BUILD.into(),
             keys: vec![LINE.into(), key("ps_000000000000000000000002").to_string()],
+            trusted: 0,
         };
         let text = s.to_json();
         assert!(serde_json::from_str::<Value>(&text).is_ok());
@@ -491,7 +531,7 @@ mod tests {
 
     #[test]
     fn bad_downloads_are_refused_without_a_panic() {
-        let good = Shared { title: SHIELD.into(), build: SHIELD_BUILD.into(), keys: vec![LINE.into()] }.to_json();
+        let good = Shared { title: SHIELD.into(), build: SHIELD_BUILD.into(), keys: vec![LINE.into()], trusted: 0 }.to_json();
         let mut bad: Vec<Vec<u8>> = vec![
             Vec::new(),
             b"null".to_vec(),
@@ -524,8 +564,38 @@ mod tests {
     #[test]
     fn a_shared_list_is_cut_at_its_key_limit() {
         let keys: Vec<String> = (0..MAX_SHARED_KEYS + 5).map(|n| key(&format!("ps_{n:024x}")).to_string()).collect();
-        let s = Shared { title: SHIELD.into(), build: SHIELD_BUILD.into(), keys };
+        let s = Shared { title: SHIELD.into(), build: SHIELD_BUILD.into(), keys, trusted: 0 };
         assert_eq!(Shared::parse(s.to_json().as_bytes(), SHIELD, SHIELD_BUILD).unwrap().keys.len(), MAX_SHARED_KEYS);
+    }
+
+    /// Only the keys the server marks as its own trusted uploads are taken
+    /// for now; a bad one among them doesn't shift the mark.
+    #[test]
+    fn only_trusted_keys_are_taken() {
+        let a = key("ps_000000000000000000000001").to_string();
+        let b = key("ps_000000000000000000000002").to_string();
+        let c = key("ps_000000000000000000000003").to_string();
+        let s = Shared { title: SHIELD.into(), build: SHIELD_BUILD.into(), keys: vec![a.clone(), b.clone(), c.clone()], trusted: 2 };
+        let back = Shared::parse(s.to_json().as_bytes(), SHIELD, SHIELD_BUILD).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.usable_when(true), &[a.clone(), b.clone()][..]);
+        // A server that doesn't say (before 0.4.9): nothing taken.
+        let old = format!(r#"{{"format":1,"title":"{SHIELD}","build":"{SHIELD_BUILD}","keys":[{a},{b}]}}"#);
+        let old = Shared::parse(old.as_bytes(), SHIELD, SHIELD_BUILD).unwrap();
+        assert_eq!((old.keys.len(), old.trusted, old.usable_when(true).len()), (2, 0, 0));
+        // A junk key in the trusted part is dropped; the rest keep their side.
+        let mixed = format!(r#"{{"format":1,"title":"{SHIELD}","build":"{SHIELD_BUILD}","keys":[{a},{{"s":["../x"]}},{b},{c}],"trusted":3}}"#);
+        let mixed = Shared::parse(mixed.as_bytes(), SHIELD, SHIELD_BUILD).unwrap();
+        assert_eq!(mixed.usable_when(true), &[a.clone(), b.clone()][..]);
+        // A mark past the end, or not a number, is no more than the list.
+        let past = format!(r#"{{"format":1,"title":"{SHIELD}","build":"{SHIELD_BUILD}","keys":[{a}],"trusted":99}}"#);
+        assert_eq!(Shared::parse(past.as_bytes(), SHIELD, SHIELD_BUILD).unwrap().usable_when(true).len(), 1);
+        let word = format!(r#"{{"format":1,"title":"{SHIELD}","build":"{SHIELD_BUILD}","keys":[{a}],"trusted":"all"}}"#);
+        assert_eq!(Shared::parse(word.as_bytes(), SHIELD, SHIELD_BUILD).unwrap().usable_when(true).len(), 0);
+        // Open policy: every well-formed key, trusted or not.
+        assert_eq!(back.usable_when(false), &[a.clone(), b.clone(), c.clone()][..]);
+        assert_eq!(old.usable_when(false).len(), 2);
+        assert_eq!(back.usable(), back.usable_when(TRUSTED_ONLY));
     }
 
     #[test]

@@ -186,6 +186,7 @@ pub fn fake_error(app: &mut SwrcApp, folder: &Path) {
         game_folder: folder.to_path_buf(),
         log_preview: None,
         log_sent: None,
+        support: "K7Q2MX".into(),
     });
 }
 

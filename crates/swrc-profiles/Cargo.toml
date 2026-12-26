@@ -1,12 +1,19 @@
 [package]
 name = "swrc-profiles"
-version = "0.4.8"
+version = "0.4.9"
 edition = "2024"
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 jpeg-encoder = "0.7"
+
+# The system block at the top of the logs (sysinfo.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_Graphics_Gdi"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

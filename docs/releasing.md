@@ -3,6 +3,27 @@
 A release is a version number, a tag, a Windows zip, a Linux tarball and
 the update feed that tells installed copies about it.
 
+## 0. The test gate
+
+Run `tools/gate.sh --all` on the commit to be tagged (Windows; the tests
+that open network ports run in WSL). It waits for 8 GB of free memory,
+builds and runs every test the same way each time and writes
+`gate-result.txt`: the commit, exact counts per crate, and every test that
+did not run, by name. Its last line is the result:
+
+- `PASS`: everything ran and passed.
+- `PASS-WITH-GAPS`: nothing failed, but some tests did not run (no GPU,
+  a homebrew program not built) or were skipped. Each is listed; say why
+  in the release handover.
+- `FAIL` or `INCOMPLETE`: no release.
+
+Quote the file's `## Total` lines in the release handover. Before the
+gate, build the homebrew test programs once with `tools/build_homebrew.sh`
+(devkitPro): when all of them are built the gate requires them, and a
+missing one fails instead of counting as passed. `tools/gate.sh --help`
+lists the options (`-p <crate>` for a quick partial run, which is never a
+release gate).
+
 ## 1. Version and notes
 
 1. Bump `version` in every `crates/*/Cargo.toml` (they move together): the
@@ -10,12 +31,52 @@ the update feed that tells installed copies about it.
    the top of every log, and the copy of `swrc` kept for games that need an
    older one is named by it (two releases with one number would replace
    each other there).
-2. Move the **Unreleased** notes in `CHANGELOG.md` under the new version
-   with today's date. Write for players: what they'll notice.
-3. Commit, then tag: `git tag -a v0.2.0 -m "Homeport 0.2.0"` and
-   `git push --tags`. CI builds and tests the tag.
+2. Gather the changelog fragments: `python tools/changelog.py release
+   <version> --intro "One line about the release."` writes every
+   `changes/*.md` into `CHANGELOG.md` under the new version with today's
+   date and deletes them (see `changes/README.md`; branches add a fragment
+   instead of editing `CHANGELOG.md`, so merges don't conflict and nothing
+   is renumbered when a hotfix goes first). It prints the announcement
+   skeleton, the games to prepare again, and whether the update must be
+   required. `python tools/changelog.py preview` shows it without changing
+   anything. Write for players: what they'll notice.
+3. Commit, then tag: `git tag -a v0.2.0 -m "Homeport 0.2.0"`. The gate
+   (section 0) is what tests the tag; CI runs only on master pushes and
+   pull requests.
 
 ## 2. Build both platforms
+
+The release builds hide this computer's folders in the programs: both
+`tools/package.ps1` and `tools/build_linux.sh` map the source folder,
+`CARGO_HOME` and `RUSTUP_HOME` to `/homeport`, `/cargo` and `/rustup`
+(`--remap-path-prefix`, and `-ffile-prefix-map` for C). Then every package
+and the public snapshot are scanned for personal data. The scripts in
+`tools/release/` do all of it:
+
+- `bash tools/release/build_windows.sh <version>`: the Windows package,
+  then the scan of the zip.
+- `bash tools/release/build_linux_wsl.sh <version>`: the Linux package in
+  WSL, in a fresh folder with a fresh cargo registry, the source checked
+  against git's hashes and the toolchain against its manifest, then the
+  scan of the tarball.
+- `python tools/release/mkpub.py --private <repo> --new <tag> --old
+  <previous private tag> --public <public snapshot repo>`: stages the
+  release onto the public snapshot and scans the staged diff.
+
+Each stops with `PRIVACY SCAN FAILED` and the hits; nothing is published
+until every hit is understood. The scan (`tools/release/privacy_scan.py`)
+has built-in pattern classes (home folders, WSL mounts, private and VPN
+address ranges, tailnet names, Discord webhooks, private keys, e-mail
+addresses) plus this computer's own words from
+`tools/release/private-patterns.txt`, which is never committed (in
+`.gitignore`; copy `private-patterns.example`). Without that file the
+scan doesn't run and the build scripts refuse to build. Harmless hits are
+allowed in `privacy-allow.txt` (generic, committed) and
+`privacy-allow.local.txt` (this computer's public strings, untracked). The
+addresses below come from `tools/release/local.env` (untracked; copy
+`local.env.example`).
+
+By hand, the same builds are:
 
 The feed's address is baked into the build, so decide where the files will
 live first (below) and pass it:
@@ -81,11 +142,14 @@ a release:
 
 ## Checklist
 
-- [ ] CI green on the tag
-- [ ] version bumped, CHANGELOG moved, tag pushed
+- [ ] `tools/gate.sh --all` on the tagged commit: `PASS`, or
+  `PASS-WITH-GAPS` with every gap explained; its totals quoted in the
+  release handover
+- [ ] version bumped, `tools/changelog.py release` run, tag made
 - [ ] `git grep DISCORD_INVITE README.md CHANGELOG.md .github` finds nothing (the
   placeholder for the Discord invite, until it is filled in)
 - [ ] Windows zip and Linux tarball built with the feed, report and Discord
-  addresses
+  addresses, by `tools/release/build_*.sh`: both say `PRIVACY SCAN CLEAN`
+- [ ] public snapshot staged by `tools/release/mkpub.py`: `PRIVACY SCAN CLEAN`
 - [ ] checkpoints played on both platforms
 - [ ] files and feed uploaded; a fresh install updates itself to it

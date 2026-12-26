@@ -71,6 +71,12 @@ struct Importer {
 /// Pools are imported in the background only once they have existed this
 /// long (SWRC_PREIMPORT_MS, default 500): the game creates and drops
 /// thousands of short-lived pools, and importing those cost more than it saved.
+/// SWRC_ANISO_NEAREST=1: samplers asking for anisotropy keep it on nearest
+/// filtering too (before 0.4.9; see `Draws::sampler`).
+fn aniso_nearest() -> bool {
+    crate::env_flag!("SWRC_ANISO_NEAREST")
+}
+
 fn preimport_delay() -> std::time::Duration {
     static V: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| crate::envs::var("SWRC_PREIMPORT_MS").and_then(|v| v.parse().ok()).unwrap_or(500));
     std::time::Duration::from_millis(*V)
@@ -1372,7 +1378,13 @@ impl Resources {
             // Forced anisotropic filtering (F1 > Graphics) on linear,
             // mipmapped textures; the Switch version renders without.
             // (a sampler that asks for more itself keeps what it asks for).
-            .anisotropy_enable(dev.anisotropy && (own_aniso > 1 || aniso > 1 && matches!(min, 3 | 5) && mag == 1))
+            // Never on nearest filtering: AMD's GPUs (a Steam Deck) filter
+            // such a sampler anyway when it asks for anisotropy, NVIDIA's
+            // and the Switch's don't (SWRC_ANISO_NEAREST=1: as before).
+            .anisotropy_enable(
+                dev.anisotropy
+                    && (own_aniso > 1 && (matches!(min, 1 | 3 | 5) || aniso_nearest()) || aniso > 1 && matches!(min, 3 | 5) && mag == 1),
+            )
             .max_anisotropy((if matches!(min, 3 | 5) && mag == 1 { own_aniso.max(aniso) } else { own_aniso } as f32).min(dev.limits.max_sampler_anisotropy))
             .compare_enable(compare)
             // NVN compare functions are NEVER = 1 ... ALWAYS = 8 (Vulkan's
@@ -2286,11 +2298,11 @@ impl Backend {
     /// guest memory, so the results land where the title reads them.
     pub fn dispatch(&mut self, mem: &GuestMemory, p: &Pipeline, resources: &[Res], groups: [u32; 3], indirect: Option<u64>) -> Result<(), String> {
         let t = std::time::Instant::now();
-        self.end_rendering();
+        crate::stats::span("dispatch: end rendering", || self.end_rendering());
         let counts = indirect.and_then(|a| self.res.guest_in_place(&self.dev, mem, a, 12));
-        let views = self.texture_views(mem, p, resources, false)?;
-        self.descriptors(mem, p, resources, &views, vk::PipelineBindPoint::COMPUTE)?;
-        let cb = self.cmd();
+        let views = crate::stats::span("dispatch: texture views", || self.texture_views(mem, p, resources, false))?;
+        crate::stats::span("dispatch: descriptors", || self.descriptors(mem, p, resources, &views, vk::PipelineBindPoint::COMPUTE))?;
+        let cb = crate::stats::span("dispatch: command buffer", || self.cmd());
         unsafe {
             let dv = &self.dev.device;
             dv.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p.pipeline);
@@ -2299,7 +2311,7 @@ impl Backend {
                 None => dv.cmd_dispatch(cb, groups[0], groups[1], groups[2]),
             }
         }
-        self.barrier();
+        crate::stats::span("dispatch: barrier", || self.barrier());
         self.stats.draw_us += t.elapsed().as_micros() as u64;
         Ok(())
     }
@@ -2669,13 +2681,13 @@ mod kept_update_tests {
         }
         let mut b = match Backend::new() {
             Ok(b) => b,
-            Err(e) => return eprintln!("SKIPPED: {e}"),
+            Err(e) => return crate::not_run::not_run(crate::not_run::Missing::Gpu, &e.to_string()),
         };
         let mut mem = GuestMemory::new().unwrap();
         mem.map(0x1000_0000, 0x20_0000, state::HEAP, perm::RW).unwrap();
         crate::vk::backend::register_pool(POOL, 0x10_0000);
         if b.res.guest_in_place(&b.dev, &mem, POOL, 0x100).is_none() {
-            return eprintln!("SKIPPED: guest memory is not imported on this GPU");
+            return crate::not_run::not_run(crate::not_run::Missing::Gpu, "guest memory is not imported on this GPU");
         }
         super::super::updates::set_kept_updates(true);
         let target = Surface {
@@ -2806,13 +2818,13 @@ struct U { color: vec4<f32>, more: vec4<f32> }
         }
         let mut b = match Backend::new() {
             Ok(b) => b,
-            Err(e) => return eprintln!("SKIPPED: {e}"),
+            Err(e) => return crate::not_run::not_run(crate::not_run::Missing::Gpu, &e.to_string()),
         };
         let mut mem = GuestMemory::new().unwrap();
         mem.map(0x1000_0000, 0x20_0000, state::HEAP, perm::RW).unwrap();
         crate::vk::backend::register_pool(POOL, 0x10_0000);
         if b.res.guest_in_place(&b.dev, &mem, POOL, 0x100).is_none() {
-            return eprintln!("SKIPPED: guest memory is not imported on this GPU");
+            return crate::not_run::not_run(crate::not_run::Missing::Gpu, "guest memory is not imported on this GPU");
         }
         let pipeline = crate::vk::pipeline::test_pipeline(&b.dev, SHADER);
         let (w, cell) = (128u32, 8u32);
@@ -2986,13 +2998,13 @@ struct S { more: vec4<f32> }
     fn storage_write_then_read(noted: bool) {
         let mut b = match Backend::new() {
             Ok(b) => b,
-            Err(e) => return eprintln!("SKIPPED: {e}"),
+            Err(e) => return crate::not_run::not_run(crate::not_run::Missing::Gpu, &e.to_string()),
         };
         let mut mem = GuestMemory::new().unwrap();
         mem.map(0x1000_0000, 0x20_0000, state::HEAP, perm::RW).unwrap();
         crate::vk::backend::register_pool(POOL, 0x10_0000);
         if b.res.guest_in_place(&b.dev, &mem, POOL, 0x100).is_none() {
-            return eprintln!("SKIPPED: guest memory is not imported on this GPU");
+            return crate::not_run::not_run(crate::not_run::Missing::Gpu, "guest memory is not imported on this GPU");
         }
         let reader = crate::vk::pipeline::test_pipeline(&b.dev, SHADER);
         let writer = crate::vk::pipeline::test_pipeline_of(&b.dev, WRITER, true);

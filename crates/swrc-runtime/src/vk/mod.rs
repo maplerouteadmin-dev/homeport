@@ -396,6 +396,53 @@ pub fn stencil_views() -> bool {
     (STENCIL_VIEWS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_STENCIL_VIEWS")) && !crate::env_flag!("SWRC_NO_STENCIL_VIEWS")
 }
 
+/// Every graphics card Vulkan lists, with its driver, the one `Device::new`
+/// would choose marked (the logs' system block, sysinfo.rs).
+pub fn gpu_facts() -> Vec<swrc_profiles::sysinfo::Gpu> {
+    use swrc_profiles::sysinfo::{Gpu, GpuKind};
+    let Ok(entry) = (unsafe { ash::Entry::load() }) else { return Vec::new() };
+    let app = vk::ApplicationInfo::default().application_name(c"swrc").engine_name(c"swrc").api_version(vk::API_VERSION_1_3);
+    let Ok(instance) = (unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }) else { return Vec::new() };
+    let mut out = Vec::new();
+    for p in unsafe { instance.enumerate_physical_devices() }.unwrap_or_default() {
+        let base = unsafe { instance.get_physical_device_properties(p) };
+        let mut d = vk::PhysicalDeviceDriverProperties::default();
+        // Driver properties: Vulkan 1.2.
+        let props = if base.api_version >= vk::API_VERSION_1_2 {
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut d);
+            unsafe { instance.get_physical_device_properties2(p, &mut p2) };
+            p2.properties
+        } else {
+            base
+        };
+        let text = |c: &[c_char]| unsafe { CStr::from_ptr(c.as_ptr()) }.to_string_lossy().trim().to_string();
+        let (name, info) = (text(&d.driver_name), text(&d.driver_info));
+        let v = props.driver_version;
+        let numbers = if props.vendor_id == 0x10de {
+            format!("{}.{:02}", v >> 22, (v >> 14) & 0xff)
+        } else {
+            format!("{}.{}.{}", vk::api_version_major(v), vk::api_version_minor(v), vk::api_version_patch(v))
+        };
+        // "NVIDIA 566.36", "radv Mesa 24.3.1", "AMD proprietary driver 25.10.2 (2.0.317)".
+        let driver = match (name.is_empty(), info.is_empty()) {
+            (false, false) if info.contains(|c: char| c.is_ascii_digit()) => format!("{name} {info}"),
+            (false, _) => format!("{name} {numbers}"),
+            _ => numbers,
+        };
+        let graphics = unsafe { instance.get_physical_device_queue_family_properties(p) }.iter().any(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE));
+        let kind = match props.device_type {
+            vk::PhysicalDeviceType::DISCRETE_GPU => GpuKind::Discrete,
+            vk::PhysicalDeviceType::INTEGRATED_GPU => GpuKind::Integrated,
+            _ => GpuKind::Other,
+        };
+        // A card without a graphics queue is never chosen: listed as other.
+        out.push(Gpu { name: text(&props.device_name), driver, kind: if graphics { kind } else { GpuKind::Other }, used: false });
+    }
+    unsafe { instance.destroy_instance(None) };
+    swrc_profiles::sysinfo::mark_used(&mut out);
+    out
+}
+
 /// A Vulkan device and its graphics queue.
 pub struct Device {
     pub entry: ash::Entry,
@@ -822,7 +869,7 @@ mod tests {
                 assert!(!d.name.is_empty());
                 eprintln!("Vulkan device: {} (depth clip control: {})", d.name, d.depth_clip_control);
             }
-            Err(e) => eprintln!("SKIPPED: {e}"),
+            Err(e) => crate::not_run::not_run(crate::not_run::Missing::Gpu, &e.to_string()),
         }
     }
 }

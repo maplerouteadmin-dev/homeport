@@ -198,12 +198,23 @@ compiler and checked against a Rust reference, the runtime's services,
 Homeport's save, sync and Steam logic) and, when devkitPro has built them,
 the libnx homebrew programs in `tests/homebrew/*` end to end (pixel-exact
 framebuffers, audio sample by sample, threads, RomFS, save data, deko3d
-rendering through the software rasteriser). Build those with devkitPro's
-MSYS2 on Windows:
+rendering through the software rasteriser). Build all of them with
+`bash tools/build_homebrew.sh` (devkitPro: its MSYS2 on Windows,
+`$DEVKITPRO` or `/opt/devkitpro` on Linux); `--check` says which are built.
+One by hand:
 
 ```powershell
 C:\msys64\usr\bin\bash.exe -lc "source /etc/profile.d/devkit-env.sh; make -C tests/homebrew/hello"
 ```
+
+A test that can't run (program not built, no C compiler, no GPU) prints
+`NOT RUN (...)` and still counts as passed in cargo's own numbers; with
+`SWRC_REQUIRE_HOMEBREW=1` a missing program or compiler fails it instead
+(`crates/swrc-runtime/src/not_run.rs`). Use `tools/gate.sh` to run the
+whole test set: it takes such tests out of the passed count, lists them by
+name, skips the tests that open network ports on Windows (`--net` runs
+them in WSL) and writes one result file, `gate-result.txt`, to quote in
+handovers.
 
 What a PC compiles for a linked Deck is looked through first
 (`swrc-recomp/src/source_check.rs`): code the recompiler emits must pass it.

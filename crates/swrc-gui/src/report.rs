@@ -52,6 +52,10 @@ pub fn contents(folder: &Path, include_save: bool) -> Vec<String> {
     if folder.join("prepare.log").is_file() {
         v.push("The log of the last time it was prepared".to_owned());
     }
+    let older = ["last_run.log", "prepare.log"].iter().flat_map(|l| swrc_profiles::older_logs(&folder.join(l))).filter(|p| p.is_file()).count();
+    if older > 0 {
+        v.push(format!("The {older} earlier log{} kept from the times before", if older == 1 { "" } else { "s" }));
+    }
     let crashes = newest(&folder.join("crash_reports"), |p| p.is_file()).len().min(3);
     if crashes > 0 {
         v.push(format!("The last {crashes} crash report{}", if crashes == 1 { "" } else { "s" }));
@@ -108,7 +112,12 @@ fn build_zip(folder: &Path, described: &str, homeport_log: &str, include_save: b
     let log = read(&folder.join("last_run.log")).unwrap_or_default();
 
     // The summary a person reads first.
-    let gpu: Vec<&str> = log.lines().filter(|l| l.contains("rendering with") || l.starts_with("swrc ")).take(3).collect();
+    let mut gpu: Vec<&str> = log.lines().filter(|l| l.contains("rendering with") || l.starts_with("swrc ")).take(3).collect();
+    // The system block (sysinfo.rs) of the last play, else of the last Prepare.
+    let prepared_log = read(&folder.join("prepare.log")).unwrap_or_default();
+    if let Some(b) = swrc_profiles::sysinfo::find_block(&log).or_else(|| swrc_profiles::sysinfo::find_block(&prepared_log)) {
+        gpu.push(b);
+    }
     let extras: Vec<String> = read(&folder.join("homeport_game.json"))
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .map(|v| {
@@ -153,6 +162,15 @@ fn build_zip(folder: &Path, described: &str, homeport_log: &str, include_save: b
     }
     if let Some(prepared) = read(&folder.join("prepare.log")).filter(|l| !l.trim().is_empty()) {
         zip.add("prepare.log", ends(&scrub(&prepared), 200 << 10, 800 << 10).as_bytes());
+    }
+    // The logs kept from before (rotate_log): a retry overwrote the one
+    // that failed until 0.4.9. Smaller cuts: the newest says the most.
+    for (log, start, end) in [("last_run.log", 200 << 10, 600 << 10), ("prepare.log", 100 << 10, 400 << 10)] {
+        for older in swrc_profiles::older_logs(&folder.join(log)) {
+            if let (Some(t), Some(n)) = (read(&older).filter(|t| !t.trim().is_empty()), older.file_name()) {
+                zip.add(&n.to_string_lossy(), ends(&scrub(&t), start, end).as_bytes());
+            }
+        }
     }
     if !homeport_log.trim().is_empty() {
         zip.add("homeport_log.txt", ends(&scrub(homeport_log), 100 << 10, 400 << 10).as_bytes());
@@ -531,6 +549,24 @@ mod tests {
         let long = "a".repeat(1000) + "END";
         let e = ends(&long, 10, 3);
         assert!(e.starts_with("aaaaaaaaaa\n") && e.ends_with("END") && e.contains("left out"));
+    }
+
+    /// The logs kept from before go in, with the system block in the summary.
+    #[test]
+    fn a_report_holds_the_earlier_logs() {
+        let dir = std::env::temp_dir().join(format!("homeport_report_older_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let block = swrc_profiles::sysinfo::block(&swrc_profiles::sysinfo::Facts { os: "Testix 1".into(), ..Default::default() });
+        std::fs::write(dir.join("prepare.log"), format!("Homeport 0.4.9\n\n{block}second try\n")).unwrap();
+        std::fs::write(dir.join("prepare.1.log"), "first try failed: zebra\n").unwrap();
+        std::fs::write(dir.join("last_run.2.log"), "an old run: walrus\n").unwrap();
+        assert!(contents(&dir, false).iter().any(|l| l == "The 2 earlier logs kept from the times before"));
+        let bytes = std::fs::read(build(&dir, "", "", false).unwrap()).unwrap();
+        let has = |w: &str| bytes.windows(w.len()).any(|b| b == w.as_bytes());
+        assert!(has("prepare.1.log") && has("zebra") && has("last_run.2.log") && has("walrus"));
+        assert!(has("System: Testix 1"), "the block in report.txt");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

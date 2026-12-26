@@ -16,6 +16,9 @@ pub const MAIN_THREAD_ID: u64 = 0x52;
 /// Return addresses from the guest's frame-pointer chain ([x29] = caller's
 /// x29, [x29 + 8] = return address), innermost first.
 pub fn backtrace(k: &Kernel, cpu: &Cpu) -> Vec<u64> {
+    if k.aarch32 {
+        return crate::aarch32::backtrace(&k.mem, cpu);
+    }
     let mut out = vec![cpu.x[30]];
     let mut fp = cpu.x[29];
     for _ in 0..24 {
@@ -48,17 +51,18 @@ fn fatal(k: &mut Kernel, cpu: &mut Cpu, msg: String) {
 
 /// Grows or shrinks the heap at HEAP_BASE to `size` bytes.
 pub fn set_heap_size(k: &mut Kernel, size: u64) -> KResult<u64> {
-    if !size.is_multiple_of(HEAP_ALIGN) || size > layout::HEAP_SIZE {
+    let (heap_base, heap_max) = k.heap_region();
+    if !size.is_multiple_of(HEAP_ALIGN) || size > heap_max {
         return Err(result::INVALID_SIZE);
     }
     let cur = k.heap_size;
     if size > cur {
-        k.mem.map(layout::HEAP_BASE + cur, size - cur, state::HEAP, perm::RW)?;
+        k.mem.map(heap_base + cur, size - cur, state::HEAP, perm::RW)?;
     } else if size < cur {
-        k.mem.unmap(layout::HEAP_BASE + size, cur - size)?;
+        k.mem.unmap(heap_base + size, cur - size)?;
     }
     k.heap_size = size;
-    Ok(layout::HEAP_BASE)
+    Ok(heap_base)
 }
 
 fn in_region(addr: u64, size: u64, base: u64, len: u64) -> bool {
@@ -68,6 +72,12 @@ fn in_region(addr: u64, size: u64, base: u64, len: u64) -> bool {
 fn get_info(k: &mut Kernel, id0: u32, handle: u32, id1: u64) -> KResult<u64> {
     let used = k.heap_size + k.phys_mapped + 0x10_0000;
     let _ = handle;
+    // A 32-bit process: its regions are below 4 GB.
+    if k.aarch32
+        && let Some(v) = crate::aarch32::get_info(k.alias, id0)
+    {
+        return Ok(v);
+    }
     Ok(match id0 {
         0 => 0xF,
         1 => u64::MAX,
@@ -328,6 +338,8 @@ pub fn dispatch(k: &mut Kernel, cpu: &mut Cpu, imm: u32) {
         0x29 => set_out(cpu, get_info(k, w(1), w(2), x[3])),
         0x2C => cpu.x[0] = map_physical(k, x[0], x[1]).err().unwrap_or(0) as u64,
         0x2D => cpu.x[0] = unmap_physical(k, x[0], x[1]).err().unwrap_or(0) as u64,
+        // FlushProcessDataCache (32-bit TMS, many times at start): nothing to flush.
+        0x5F if k.aarch32 => cpu.x[0] = 0,
         _ => {
             k.log_line(format!("[swrc] unimplemented svc 0x{imm:x}"));
             cpu.x[0] = result::NOT_IMPLEMENTED as u64;
@@ -421,9 +433,14 @@ fn map_memory(k: &mut Kernel, dst: u64, src: u64, size: u64) -> KResult<()> {
     // The SDK of firmware 1.0.0's time (Breath of the Wild 1.0.0) doesn't ask
     // for the stack region (GetInfo 14 and 15 came with 2.0.0): it maps its
     // thread stacks at random in the 36-bit address space's fixed one.
-    let ok_dst = in_region(dst, size, layout::STACK_BASE, layout::GUEST_STACK_SIZE)
-        || in_region(dst, size, k.alias.0, k.alias.1)
-        || in_region(dst, size, layout::OLD_STACK_BASE, layout::OLD_STACK_SIZE);
+    let ok_dst = if k.aarch32 {
+        use crate::aarch32::layout as l32;
+        in_region(dst, size, l32::STACK_BASE, l32::GUEST_STACK_SIZE) || in_region(dst, size, k.alias.0, k.alias.1)
+    } else {
+        in_region(dst, size, layout::STACK_BASE, layout::GUEST_STACK_SIZE)
+            || in_region(dst, size, k.alias.0, k.alias.1)
+            || in_region(dst, size, layout::OLD_STACK_BASE, layout::OLD_STACK_SIZE)
+    };
     if !ok_dst {
         return Err(result::INVALID_MEMORY_REGION);
     }

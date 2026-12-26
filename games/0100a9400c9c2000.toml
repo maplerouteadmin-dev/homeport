@@ -1,0 +1,29 @@
+# Tokyo Mirage Sessions #FE Encore: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 25 December 2026:
+# plays on Windows from a new game to free roam in Daitama OBS, with saving
+# and continuing. What it needed: the A32 (32-bit) recompiler path, 32-bit
+# NVN and service signatures, emulated core scheduling (its start-up hands a
+# thread an argument on its own stack), CRI CPK archives read by Prepare's
+# shader step, and guest memory imported on a Steam Deck (copied, its field
+# loads grew the staging copies to 13.5 GB).
+
+title_id = "0100A9400C9C2000"
+name = "Tokyo Mirage Sessions #FE Encore"
+versions = ["1.0.0"]
+tested_version = "1.0.0"
+
+[[checkpoint]]
+name = "A new game through the opening movies and the Topic tutorial"
+status = "pass"
+
+[[checkpoint]]
+name = "Saving in Daitama OBS and continuing after a restart"
+status = "pass"
+
+[[checkpoint]]
+name = "Meeting Tsubasa, the audition and the first battle"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck: loading a save stays under the graphics memory limit"
+status = "pass"

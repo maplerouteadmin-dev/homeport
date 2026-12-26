@@ -31,6 +31,30 @@ pub fn built_in_feed() -> Option<&'static str> {
     option_env!("HOMEPORT_UPDATE_FEED").filter(|f| !f.is_empty())
 }
 
+/// Feeds that releases had built in. Up to 0.4.8 the settings saved the
+/// feed whether or not the player had changed it: one of these there is no
+/// choice of the player's, and the feed built in now is used instead (if
+/// the release repository moves, old settings don't keep asking the old
+/// address).
+pub const PAST_FEEDS: &[&str] = &["https://github.com/maplerouteadmin-dev/homeport/releases/latest/download/homeport-feed.json"];
+
+/// `feed` is what this build would use anyway (built in now or before, or
+/// none).
+pub fn is_default_feed(feed: &str, built_in: Option<&str>) -> bool {
+    let f = feed.trim();
+    f.is_empty() || Some(f) == built_in.map(str::trim) || PAST_FEEDS.contains(&f)
+}
+
+/// The feed to keep in the settings: only one the player chose.
+pub fn feed_to_save(feed: &str) -> Option<&str> {
+    (!is_default_feed(feed, built_in_feed())).then(|| feed.trim())
+}
+
+/// The feed to use, from what the settings hold (None: the one built in).
+pub fn feed_from_settings(saved: Option<&str>) -> Option<String> {
+    saved.filter(|f| !is_default_feed(f, built_in_feed())).map(|f| f.trim().to_owned())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReleaseFile {
     pub name: String,
@@ -672,6 +696,30 @@ pub fn clean_up(dir: &Path, games: &[PathBuf]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a feed the player chose is kept in the settings; a built-in one
+    /// (now or of an earlier release) found there is dropped.
+    #[test]
+    fn only_a_chosen_feed_is_kept() {
+        let now = Some("https://example.org/new/homeport-feed.json");
+        assert!(is_default_feed("", now) && is_default_feed("  ", None));
+        assert!(is_default_feed("https://example.org/new/homeport-feed.json ", now));
+        assert!(is_default_feed(PAST_FEEDS[0], now) && is_default_feed(PAST_FEEDS[0], None));
+        assert!(!is_default_feed("https://example.org/mine.json", now));
+        // With this build's own feed (none in a test build, or one).
+        let mine = "https://example.org/mine.json";
+        assert_eq!(feed_to_save(mine), Some(mine));
+        assert_eq!(feed_to_save(PAST_FEEDS[0]), None);
+        assert_eq!(feed_to_save(""), None);
+        if let Some(b) = built_in_feed() {
+            assert_eq!(feed_to_save(b), None);
+            assert_eq!(feed_from_settings(Some(b)), None);
+        }
+        assert_eq!(feed_from_settings(Some(PAST_FEEDS[0])), None);
+        assert_eq!(feed_from_settings(Some("")), None);
+        assert_eq!(feed_from_settings(None), None);
+        assert_eq!(feed_from_settings(Some(" https://example.org/mine.json")).as_deref(), Some(mine));
+    }
 
     /// A Homeport that opens while another installs an update neither undoes
     /// it nor installs one of its own.

@@ -18,6 +18,11 @@
 //! leaves them alone, so on the console a fiber goes on with whatever the
 //! thread had set (flush-to-zero, say), and the host's setting has to follow
 //! (a host fiber starts with the default, or comes back with its own).
+//!
+//! A 32-bit program's SDK does the same with 4-byte slots: Initialize puts
+//! the context 0x68 below the stack top, r0 (the FiberType) at +0 and the
+//! trampoline as the saved LR at +0x24; the handler gets its arguments the
+//! AArch64 way (abi32.rs), so only the context layout differs here.
 
 use crate::cpu::Cpu;
 use crate::hle::{GuestCall, Hle};
@@ -109,7 +114,7 @@ pub fn install(h: &mut Hle) {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
                 let (m, tinfo) = (c.m, c.cpu.x[1]);
-                let name_ptr = if tinfo != 0 { rd64(m, tinfo + 8) } else { 0 };
+                let name_ptr = if tinfo != 0 { rdp(m, tinfo + crate::abi32::ptr_size()) } else { 0 };
                 let mut name = String::new();
                 if name_ptr != 0 {
                     for i in 0..120u64 {
@@ -135,6 +140,17 @@ fn rd64(m: *mut u8, a: u64) -> u64 {
 }
 fn wr64(m: *mut u8, a: u64, v: u64) {
     unsafe { std::ptr::write_unaligned(m.add(a as usize) as *mut u64, v) }
+}
+/// A guest pointer: 4 bytes in a 32-bit program.
+fn rdp(m: *mut u8, a: u64) -> u64 {
+    if crate::abi32::is_32bit() { unsafe { std::ptr::read_unaligned(m.add(a as usize) as *const u32) as u64 } } else { rd64(m, a) }
+}
+fn wrp(m: *mut u8, a: u64, v: u64) {
+    if crate::abi32::is_32bit() {
+        unsafe { std::ptr::write_unaligned(m.add(a as usize) as *mut u32, v as u32) }
+    } else {
+        wr64(m, a, v)
+    }
 }
 
 /// The thread identity a fiber takes from the Cpu that resumes it.
@@ -172,7 +188,11 @@ fn dispatch(call: &mut GuestCall) {
     // InitializeFiber makes can equal it), so a slot given a new context
     // is told apart exactly. Only DispatchFiberContext (this) reads it.
     static COOKIE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let cookie = 0xF1BE_0000_0000_0001 | (COOKIE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 4);
+    let mut cookie = 0xF1BE_0000_0000_0001 | (COOKIE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 4);
+    if crate::abi32::is_32bit() {
+        // A 4-byte slot: still misaligned, so never a real context.
+        cookie = cookie as u32 as u64 | 1;
+    }
     // A fiber whose function has returned switches away from the SDK's
     // trampoline (the entry it was started at) for good. It marks itself
     // finished first, so another thread may already have initialized its
@@ -190,7 +210,7 @@ fn dispatch(call: &mut GuestCall) {
         }
     }
     if !finished {
-        wr64(m, save, cookie);
+        wrp(m, save, cookie);
     }
     let parked = Parked { host: me, cpu: my_cpu as usize, sp: cookie };
     let next = loop {
@@ -206,7 +226,7 @@ fn dispatch(call: &mut GuestCall) {
             Some(Slot::Parked(p)) => {
                 map.remove(&to);
                 map.insert(save, Slot::Parking);
-                if rd64(m, to) != p.sp {
+                if rdp(m, to) != p.sp {
                     // Re-initialized: its old host fiber is never resumed.
                     DEAD.lock().unwrap().insert(p.host);
                     os::delete(p.host);
@@ -233,16 +253,21 @@ fn dispatch(call: &mut GuestCall) {
         }
         None => {
             // Not started yet: its context, as Initialize left it.
-            let ctx = rd64(m, to);
+            let ctx = rdp(m, to);
             // A bitwise copy (registers and raw pointers only).
             let mut cpu = Box::new(unsafe { std::ptr::read(&*call.cpu as *const Cpu) });
             cpu.x = [0; 32];
-            cpu.x[0] = rd64(m, ctx);
-            cpu.x[31] = ctx + 0xf0;
-            cpu.x[30] = 0;
+            let entry = if crate::abi32::is_32bit() {
+                cpu.x[0] = rdp(m, ctx);
+                cpu.x[13] = ctx + 0x68;
+                rdp(m, ctx + 0x24)
+            } else {
+                cpu.x[0] = rd64(m, ctx);
+                cpu.x[31] = ctx + 0xf0;
+                rd64(m, ctx + 0x60)
+            };
             cpu.unwind = 0;
             cpu.jmp = std::ptr::null_mut();
-            let entry = rd64(m, ctx + 0x60);
             // Every new context starts at the SDK's trampoline: another
             // entry means `to` wasn't a fresh context (a race on the slot).
             static FIRST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -254,7 +279,7 @@ fn dispatch(call: &mut GuestCall) {
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
                     eprintln!(
                         "[fiber] BUG: new context in slot {to:x} starts at {entry:x}, not the trampoline {t:x}: ctx {ctx:x} x0 {:x} (save {save:x})",
-                        rd64(m, ctx)
+                        rdp(m, ctx)
                     );
                 }
             }

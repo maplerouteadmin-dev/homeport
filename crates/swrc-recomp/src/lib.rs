@@ -1,6 +1,7 @@
 //! Static recompiler: AArch64 Switch executables (NRO, NSO, or the ELF written
 //! by `swrc extract`) to portable C operating on an explicit CPU context.
 
+pub mod a32;
 pub mod analyze;
 pub mod compile;
 pub mod config;

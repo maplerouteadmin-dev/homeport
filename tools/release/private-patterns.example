@@ -1,0 +1,10 @@
+# Copy to private-patterns.txt (never committed: it is in .gitignore) and
+# fill in this computer's own words. One per line, case ignored; a line
+# starting with re: is a regular expression. Comments start with #.
+#
+# your-name
+# your-handle
+# your-computer-name
+# your-tailnet-name
+# re:[a-z]:[\\/]your-work-folder
+# a-temp-folder-name-your-release-scripts-use

@@ -1,0 +1,29 @@
+# Hits of tools/release/privacy_scan.py that are known to be harmless. Each
+# line is a regular expression found in the text around a hit, overlapping
+# it (case ignored); keep entries specific. Generic entries only: this computer's own accepted strings go in
+# privacy-allow.local.txt (untracked).
+#
+# .NET assembly versions (Version=10.0.0.0) look like a private address;
+# 10.0.0.0 is a network number, never one computer.
+(?<![\d.])10\.0\.0\.0(?![\d.])
+# The example address in Homeport's own "isn't an address" message.
+looks like 100\.101\.102\.103
+# Authors' addresses inside third-party code (OpenSSL's CRYPTOGAMS, icon
+# and font credits in libraries the shader translator links).
+appro@openssl\.org
+jimmac@gmail\.com
+dave@understandinglimited\.com
+# .NET attribute names of the form Justification@System.Object.
+\w+@System\.Object
+# A third-party library's build path inside the shader translator (Gommon,
+# from Ryujinx), not ours.
+C:[\\/]+Users[\\/]+gr33m
+# The public snapshot's own author identity.
+homeport@users\.noreply\.github\.com
+# Made-up people, folders and addresses in the scrubber tests.
+[A-Za-z]:[\\/]+Users[\\/]+(?:zebedee|someone)\b
+/home/(?:zebedee|a)/
+zebedee
+[\w.+-]+@example\.(?:com|org|net|co\.uk)
+192\.168\.1\.20
+10\.20\.30\.40

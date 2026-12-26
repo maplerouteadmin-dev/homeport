@@ -17,8 +17,10 @@ use swrc_formats::{
     ticket,
 };
 
+mod hang;
 #[macro_use]
 mod say;
+mod cri;
 mod nros;
 mod setup;
 mod space;
@@ -110,6 +112,9 @@ struct Prebuild {
     /// The game's shader cache (with its pipelines.list)
     #[arg(long)]
     cache: PathBuf,
+    /// Also build the cache's compute shaders
+    #[arg(long)]
+    computes: bool,
 }
 #[derive(Args)]
 struct Fonts {
@@ -996,7 +1001,12 @@ fn check_supported(loaded: &mut Loaded) -> Result<()> {
     let (title, _, build) = version_facts(loaded);
     let verdict = support::check(title, loaded.meta.version, build.as_deref(), loaded.update_hint.as_deref());
     match verdict {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            // For Homeport's window: a later step's failure (a damaged
+            // dump) is reported with this version.
+            println!("{}", support::passed_line(title, loaded.meta.version));
+            Ok(())
+        }
         Err(r) if support::override_set() => {
             println!("{} is set: preparing anyway ({r})", support::OVERRIDE);
             Ok(())
@@ -1155,6 +1165,25 @@ fn shader_files(b: &[u8], depth: u32, found: &mut impl FnMut(&[u8])) {
         for inner in sarc_files(b) {
             shader_files(inner, depth + 1, found);
         }
+    }
+}
+
+/// The programs in a model or effect file of Mario Kart 8 Deluxe: a .bfres
+/// or .ptcl with BNSHs in it, or such a file Yaz0 (.szs), or a SARC of them.
+fn model_programs(b: &[u8], depth: u32, out: &mut Vec<swrc_runtime::vk::shader::Program>) {
+    let plain = if b.get(0..4) == Some(b"Yaz0") { yaz0(b) } else { None };
+    let b = plain.as_deref().unwrap_or(b);
+    if b.get(0..4) == Some(b"SARC") {
+        if depth < 4 {
+            for inner in sarc_files(b) {
+                model_programs(inner, depth + 1, out);
+            }
+        }
+        return;
+    }
+    out.extend(embedded_bnsh_programs(b));
+    if !no_shab() {
+        out.extend(bahs_programs(b));
     }
 }
 
@@ -1319,6 +1348,36 @@ fn hal_unpack(b: &[u8]) -> Option<Vec<u8>> {
 /// The programs of every BNSH in `b` (a shader file of its own, or held in
 /// another: a .bfsha shader archive, an effect file). A BNSH's offsets are
 /// from its own start, and its size is at +0x1C.
+/// NVN programs kept bare, in no shader file: a control section (its magic
+/// 0x98761234, 8-byte aligned) with the code right after it, as long as the
+/// control section says (Tomodachi Life's executable holds its face paint
+/// editor's compute programs so). Both readings of each, as in
+/// `bnsh_programs`: the game's list keeps the right one.
+fn bare_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
+    use swrc_runtime::vk::shader::{CONTROL_SIZE, Program, Stage};
+    let u32at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
+    let mut out = Vec::new();
+    for ctl in (0..b.len().saturating_sub(CONTROL_SIZE)).step_by(8) {
+        if b[ctl..ctl + 4] != [0x34, 0x12, 0x76, 0x98] {
+            continue;
+        }
+        let code = ctl + CONTROL_SIZE;
+        let Some(length) = u32at(ctl + 0x704).filter(|&n| n >= 0x40 && code + n <= b.len()) else {
+            continue;
+        };
+        let (control, code) = (&b[ctl..code], &b[code..code + length]);
+        if let Ok(prog) = Program::parse(control, code) {
+            if prog.stage != Stage::Compute
+                && let Ok(cs) = Program::parse_as(control, code, Some(Stage::Compute))
+            {
+                out.push(cs);
+            }
+            out.push(prog);
+        }
+    }
+    out
+}
+
 fn embedded_bnsh_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
     let mut out = Vec::new();
     let mut at = 0;
@@ -1461,6 +1520,8 @@ fn shaders(s: &Shaders) -> Result<()> {
             4
         } else if ext == "gfpak" {
             6
+        } else if ext == "cpk" {
+            7
         } else {
             0
         }
@@ -1538,6 +1599,25 @@ fn shaders(s: &Shaders) -> Result<()> {
     // of the game's files hold that code (raw or decompressed), and stops.
     if let Some(dir) = std::env::var_os("SWRC_SHADER_HUNT") {
         let mut n = 0;
+        // The files inside CRI CPK archives too, one by one, decompressed.
+        for item in all.iter().filter(|i| kind(&i.0) == 6) {
+            let (Ok(mut file), base) = (File::open(item.1.map_or(item.0.as_path(), |_| s.romfs.as_path())), item.1.map_or(0, |(at, _)| at)) else {
+                continue;
+            };
+            let mut range = |at: u64, len: usize| -> Option<Vec<u8>> {
+                let mut b = vec![0u8; len];
+                file.seek(SeekFrom::Start(base + at)).ok()?;
+                file.read_exact(&mut b).ok()?;
+                Some(b)
+            };
+            for e in cri::entries(&mut range).unwrap_or_default() {
+                if e.size < 256 << 20
+                    && let Some(b) = range(e.offset, e.size as usize)
+                {
+                    hunt(&PathBuf::from(&dir), &item.0.join(&e.path), &cri::unpack(b));
+                }
+            }
+        }
         for item in &all {
             n += 1;
             if n % 500 == 0 {
@@ -1570,9 +1650,31 @@ fn shaders(s: &Shaders) -> Result<()> {
     // Programs in SARCs within an archive's SARCs (see the archives below).
     let mut deep: Vec<swrc_runtime::vk::shader::Program> = Vec::new();
     let mut gfpaks = Vec::new();
+    // Mario Kart 8 Deluxe keeps its shaders in plain .sarc files
+    // (Common/Gfx/TurboAppPackage.Nin_NX_NVN.release.sarc and the agl and
+    // gsys resources): Prepare found 10 programs of the thousands a first
+    // play translated. SWRC_SHADER_SARC=1 reads them for another game.
+    // Its models and effects carry their own: a BNSH in each .bfres (on
+    // its own, or Yaz0 in a .szs with no SARC: course_model.szs) and in
+    // each effect file (.ptcl). Read for its list (models below).
+    let mk8 = title == Some(swrc_runtime::quirks::MARIO_KART_8_DELUXE);
+    let sarcs = mk8 || swrc_runtime::envs::flag("SWRC_SHADER_SARC");
+    let mut models = Vec::new();
+    // Tokyo Mirage Sessions' CRI CPK archives.
+    let mut cpks = Vec::new();
     for item in all {
+        let ext = item.0.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let sarc = sarcs && ext == "sarc";
+        if mk8 && matches!(ext.as_str(), "bfres" | "ptcl" | "szs") {
+            if hal && item.1.is_none_or(|(_, size)| size <= 512 << 20) {
+                models.push(item);
+            }
+            continue;
+        }
         match kind(&item.0) {
+            0 if sarc => nested.push(item),
             1 => files.push(item),
+            7 => cpks.push(item),
             2 => archives.push(item),
             3 => nested.push(item),
             // Plain shader archives and HAL's compressed files: only for a
@@ -1589,8 +1691,10 @@ fn shaders(s: &Shaders) -> Result<()> {
         }
     }
     // This game's executable has two shader files that no archive has.
-    // So have Breath of the Wild's and Kirby's (the list games: `hal`).
-    if (title == Some(swrc_runtime::quirks::BREATH_OF_THE_WILD) || hal)
+    // So have Breath of the Wild's and Kirby's (the list games: `hal`), and
+    // Tokyo Mirage Sessions' (most of what it draws with: 23 of the first 35
+    // programs a run used are in its main.elf, the rest in its CPKs).
+    if (title == Some(swrc_runtime::quirks::BREATH_OF_THE_WILD) || title == Some(swrc_runtime::quirks::TOKYO_MIRAGE) || hal)
         && let Some(main) = s.romfs.parent().map(|d| d.join("exefs").join("main.elf")).filter(|f| f.is_file())
     {
         nested.push((main, None));
@@ -1663,8 +1767,73 @@ fn shaders(s: &Shaders) -> Result<()> {
             }
         } else if f.0.extension().is_some_and(|e| e == "elf") {
             add(&b);
+            // Tomodachi Life's face paint editor: 28 of its 38 compute programs
+            // are kept bare in its executable (a control section, the code
+            // after it; the other 10 have their code elsewhere).
+            // Only those on its list: the rest of what reads as programs
+            // there (90 more) was never drawn with, and 47 of them failed.
+            if title == Some(swrc_runtime::quirks::TOMODACHI_LIFE) {
+                for p in bare_programs(&b) {
+                    if known.contains(&p.key()) && keys.insert(p.key()) {
+                        programs.push(p);
+                    }
+                }
+            }
         } else {
             shader_files(&b, 0, &mut add);
+        }
+        if programs.len() > before {
+            files.push(f.clone());
+        }
+    }
+    // CRI's CPK archives (Tokyo Mirage Sessions #FE Encore: all of its
+    // RomFS): the shader files inside (.pso/.vso BNSHs, .pspk/.vspk/.cspk
+    // packs of them), models (.apak) and effects (.ptcl), which carry their
+    // own, CRILAYLA-compressed or not. With models and effects, 118 of the
+    // 124 programs a first play used were prepared (74 without): 12,676
+    // programs, translated in about 2 minutes on a PC (579 MB). SWRC_CPK_ALL=1 reads
+    // every file in them (working out where a game's shaders are).
+    for (i, f) in cpks.iter().enumerate() {
+        report("shader archives", i as u64, cpks.len() as u64);
+        let (mut file, base) = match f.1 {
+            Some((at, _)) => (File::open(&s.romfs)?, at),
+            None => (File::open(&f.0)?, 0),
+        };
+        let limit = f.1.map_or(u64::MAX, |(_, size)| size);
+        let mut range = |at: u64, len: usize| -> Option<Vec<u8>> {
+            if at.checked_add(len as u64)? > limit {
+                return None;
+            }
+            let mut b = vec![0u8; len];
+            file.seek(SeekFrom::Start(base + at)).ok()?;
+            file.read_exact(&mut b).ok()?;
+            Some(b)
+        };
+        let Some(list) = cri::entries(&mut range) else {
+            continue;
+        };
+        let every = std::env::var_os("SWRC_CPK_ALL").is_some_and(|v| v != "0");
+        // SWRC_CPK_EXTS=ptcl,apak: these extensions instead (measuring).
+        let exts: Option<Vec<String>> = std::env::var("SWRC_CPK_EXTS").ok().map(|v| v.split(',').map(|x| x.trim().to_ascii_lowercase()).collect());
+        let before = programs.len();
+        for e in list {
+            let ext = e.path.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).unwrap_or_default();
+            if let Some(x) = &exts {
+                if !x.contains(&ext) {
+                    continue;
+                }
+            } else if !every && !matches!(ext.as_str(), "pso" | "vso" | "gso" | "cso" | "hso" | "dso" | "pspk" | "vspk" | "cspk" | "gspk" | "hspk" | "dspk" | "apak" | "ptcl") {
+                continue;
+            }
+            if e.size > 256 << 20 {
+                continue;
+            }
+            let Some(b) = range(e.offset, e.size as usize) else { continue };
+            for p in embedded_bnsh_programs(&cri::unpack(b)) {
+                if keys.insert(p.key()) {
+                    programs.push(p);
+                }
+            }
         }
         if programs.len() > before {
             files.push(f.clone());
@@ -1676,6 +1845,22 @@ fn shaders(s: &Shaders) -> Result<()> {
     for p in deep.drain(..) {
         if keys.insert(p.key()) {
             programs.push(p);
+        }
+    }
+    // Mario Kart 8 Deluxe's models and effects (see above): only those on
+    // its list are kept, as for the archives below.
+    for (i, f) in models.iter().enumerate() {
+        report("shader archives", i as u64, models.len() as u64);
+        let before = programs.len();
+        let mut found = Vec::new();
+        model_programs(&read(f)?, 0, &mut found);
+        for p in found {
+            if keys.insert(p.key()) {
+                programs.push(p);
+            }
+        }
+        if programs.len() > before {
+            files.push(f.clone());
         }
     }
     // Game Freak's packs (Pokémon Sword and Shield: 59,262 BNSH files in
@@ -1757,6 +1942,23 @@ fn shaders(s: &Shaders) -> Result<()> {
             let _ = fs::write(d.join(format!("{k}.c1")), &p.c1[..]);
         }
     }
+    // SWRC_KEY_MAP=<file>: each program's key before 0.4.9 and now, where
+    // they differ (texture tables: vk::shader::OLD_TABLE_KEYS), for carrying
+    // a game's lists over.
+    if let Some(f) = std::env::var_os("SWRC_KEY_MAP") {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut out = String::new();
+        for p in &programs {
+            let new = p.key();
+            swrc_runtime::vk::shader::OLD_TABLE_KEYS.store(true, Relaxed);
+            let old = p.key();
+            swrc_runtime::vk::shader::OLD_TABLE_KEYS.store(false, Relaxed);
+            if old != new {
+                out += &format!("{old}\t{new}\n");
+            }
+        }
+        fs::write(f, out)?;
+    }
     if hal {
         let all = programs.len();
         let alternate = ALTERNATE.lock().unwrap();
@@ -1767,6 +1969,14 @@ fn shaders(s: &Shaders) -> Result<()> {
             let k = p.key();
             on_list(p) || (standard.contains(&k) && !alternate.contains(&k))
         });
+        // Mario Kart 8 Deluxe's models hold the same programs many times
+        // over (each .bfres its own copy, with a control section the game
+        // changes once loaded: 1,783 listed came to 13,085 found): one of
+        // each alike is enough, play finds it by that (vk::shader::ALIKE).
+        if mk8 {
+            let mut seen = std::collections::HashSet::new();
+            programs.retain(|p| standard.contains(&p.key()) || known.contains(&p.key()) || seen.insert(p.alike_key()));
+        }
         let listed = programs.iter().filter(|p| on_list(p)).count();
         println!("{listed} of the {all} programs found are on the list of those the game draws with ({} listed); {} in all", known.len(), programs.len());
     }
@@ -1908,7 +2118,7 @@ fn shaders(s: &Shaders) -> Result<()> {
             None => PREBUILD_TITLES.contains(&t),
         };
         if wanted && let Ok(exe) = std::env::current_exe() {
-            prebuild_guarded(&exe, &s.out);
+            prebuild_guarded(&exe, &s.out, PREBUILD_COMPUTE_TITLES.contains(&t));
         }
         // This step's version for the game: Homeport runs it again when a
         // newer one does more for the game (swrc_profiles::shaderprep).
@@ -1938,7 +2148,14 @@ const PREBUILD_TITLES: &[u64] = &[
     0x0100_8db0_08c2_c000, // Pokémon Shield: 161 of 199
     0x0100_abf0_0896_8000, // Pokémon Sword (Shield's list)
     0x0100_51f0_207b_2000, // Tomodachi Life: Living the Dream: 1,394 of 1,428
+    swrc_runtime::quirks::MARIO_KART_8_DELUXE,
 ];
+
+/// Of PREBUILD_TITLES, those whose compute shaders Prepare builds too
+/// (`swrc prebuild --computes`): Tomodachi Life's face paint editor makes
+/// 38 compute pipelines in the frame it opens (13 s on a Steam Deck the
+/// first time).
+const PREBUILD_COMPUTE_TITLES: &[u64] = &[0x0100_51f0_207b_2000];
 
 /// Runs `swrc prebuild` on `cache`. If the graphics driver crashes in it,
 /// the shaders it was building then (nvn::PREBUILD_JOURNAL) go on the
@@ -1946,11 +2163,16 @@ const PREBUILD_TITLES: &[u64] = &[
 /// out of the shader libraries and the warm-up, and it builds again
 /// without them: at most three times in all, so a driver that keeps
 /// crashing doesn't keep the step going. The game still starts either way.
-fn prebuild_guarded(exe: &Path, cache: &Path) {
+fn prebuild_guarded(exe: &Path, cache: &Path, computes: bool) {
     use swrc_runtime::{nvn::PREBUILD_JOURNAL, vk::shader::DRIVER_SKIP};
     for attempt in 1..=3 {
         let _ = fs::remove_file(cache.join(PREBUILD_JOURNAL));
-        let st = match std::process::Command::new(exe).arg("prebuild").arg("--cache").arg(cache).status() {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("prebuild").arg("--cache").arg(cache);
+        if computes {
+            cmd.arg("--computes");
+        }
+        let st = match cmd.status() {
             Ok(st) if st.success() => return,
             Ok(st) => st,
             Err(e) => {
@@ -1977,7 +2199,7 @@ fn prebuild(p: &Prebuild) -> Result<()> {
     let started = std::time::Instant::now();
     let report = std::sync::Mutex::new(reporter());
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(1).max(1);
-    let Some((built, total)) = swrc_runtime::nvn::prebuild(threads, &|done, total| (report.lock().unwrap())("pipelines", done as u64, total as u64)) else {
+    let Some((built, total)) = swrc_runtime::nvn::prebuild(threads, p.computes, &|done, total| (report.lock().unwrap())("pipelines", done as u64, total as u64)) else {
         println!("No Vulkan device: the game builds its graphics pipelines while it plays.");
         return Ok(());
     };
@@ -2014,6 +2236,8 @@ const KNOWN_PIPELINES: &[(&str, &[u8])] = &[
     // Pokémon: Let's Go, Pikachu! and Eevee! (one list: the same shaders).
     ("010003f003a34000", include_bytes!("../../../games/pipelines/010003f003a34000.list.gz")),
     ("0100187003a36000", include_bytes!("../../../games/pipelines/010003f003a34000.list.gz")),
+    // Mario Kart 8 Deluxe: menus and Grand Prix races (0.4.5).
+    ("0100152000022000", include_bytes!("../../../games/pipelines/0100152000022000.list.gz")),
 ];
 
 /// The shader variants (program key and extra job fields, as in a
@@ -2023,6 +2247,7 @@ const KNOWN_VARIANTS: &[(&str, &[u8])] = &[
     ("010028600ebda000", include_bytes!("../../../games/variants/010028600ebda000.list.gz")),
     ("01004d300c5ae000", include_bytes!("../../../games/variants/01004d300c5ae000.list.gz")),
     ("010051f0207b2000", include_bytes!("../../../games/variants/010051f0207b2000.list.gz")),
+    ("0100152000022000", include_bytes!("../../../games/variants/0100152000022000.list.gz")),
 ];
 
 /// The shader programs (keys) our own runs of each game translated, for
@@ -2043,6 +2268,10 @@ const KNOWN_SHADERS: &[(&str, &[u8])] = &[
     ("01008cf01baac000", include_bytes!("../../../games/shaders/01008cf01baac000.list.gz")),
     ("01008db008c2c000", include_bytes!("../../../games/shaders/01008db008c2c000.list.gz")),
     ("0100abf008968000", include_bytes!("../../../games/shaders/0100abf008968000.list.gz")),
+    // Mario Kart 8 Deluxe: its models' and effects' BNSHs hold 68,721
+    // programs (25,315 alike); a race uses about a thousand, nearly all
+    // changed a little once loaded (alike).
+    ("0100152000022000", include_bytes!("../../../games/shaders/0100152000022000.list.gz")),
 ];
 
 /// The title id a game's known lists are kept under: FireRed and LeafGreen's
@@ -3451,16 +3680,45 @@ pub fn build_id() -> String {
     )
 }
 
+/// The logs' system block (swrc_profiles::sysinfo) for the game of
+/// `module`: its drive, the cards Vulkan lists, and the C compiler its last
+/// Prepare said it built with.
+fn system_block(module: &Path) -> String {
+    let module = std::path::absolute(module).unwrap_or_else(|_| module.to_path_buf());
+    let logs = |d: &Path| std::iter::once(d.join("prepare.log")).chain(swrc_profiles::older_logs(&d.join("prepare.log"))).collect::<Vec<_>>();
+    // The game's folder: the one with its prepare.log (module in recomp/).
+    let game = module.ancestors().skip(1).take(3).find(|d| logs(d).iter().any(|l| l.is_file())).or(module.parent()).map(Path::to_path_buf);
+    let mut f = swrc_profiles::sysinfo::here(&build_id(), game.as_deref());
+    f.gpus = swrc_runtime::vk::gpu_facts();
+    let built_with = game.iter().flat_map(|g| logs(g)).find_map(|l| {
+        let t = std::fs::read_to_string(l).ok()?;
+        t.lines().rev().find_map(|l| l.trim().strip_prefix("Compiler: ").map(str::to_string))
+    });
+    f.compiler = match built_with {
+        Some(c) => format!("{c} (the game's last build)"),
+        None => "not known (no build log)".into(),
+    };
+    swrc_profiles::sysinfo::block(&f)
+}
+
 fn run_module(r: &Run) -> Result<i32> {
     let started = std::time::Instant::now();
     if let Some(log) = &r.log {
         swrc_runtime::logfile::log_to_file(log).with_context(|| format!("opening the log file {}", log.display()))?;
     }
     say::playing();
+    // From here a panic on any thread ends the game with an "error: " line
+    // (and the panic, thread and backtrace in the log) instead of a window
+    // that closes without a word or a game that freezes.
+    swrc_runtime::panics::install(true);
     swrc_runtime::logfile::keep_short(r.log.as_deref());
     swrc_runtime::playlock::hold();
     swrc_runtime::session::start();
     eprintln!("{}", build_id());
+    // What the computer is, as players were asked for it (sysinfo.rs).
+    if !swrc_runtime::env_flag!("SWRC_NO_SYSTEM_BLOCK") {
+        eprint!("{}", system_block(&r.module));
+    }
     // Started from Steam: how long Homeport took first (the saves).
     if let Ok(ms) = std::env::var("SWRC_LAUNCH_WAIT_MS") {
         eprintln!("[start] Homeport brought the saves in first: {ms} ms");
@@ -3731,6 +3989,31 @@ fn run_module(r: &Run) -> Result<i32> {
             }
         });
     }
+    // Players (no stall check): a game that stops showing pictures for 30 s
+    // writes each guest thread's stack in its log once, and plays on.
+    let note_after = std::env::var("SWRC_HANG_NOTE_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(hang::DEFAULT_SECS);
+    if stall == 0 && note_after > 0 {
+        let sys = system.clone();
+        std::thread::spawn(move || {
+            let mut watch = hang::HangWatch::new(note_after, std::time::Instant::now());
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if HANDED_OVER.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let f = sys.display.frames.load(std::sync::atomic::Ordering::Relaxed);
+                let held = swrc_runtime::input::step_held(swrc_runtime::input::presented());
+                match watch.look(f, held, std::time::Instant::now()) {
+                    hang::Note::None => {}
+                    hang::Note::Hung(d) => {
+                        eprintln!("[hang] no new picture for {} s (frames so far: {f}): the game may have stopped responding. Each guest thread's stack (written once):", d.as_secs());
+                        eprint!("{}", swrc_runtime::crash::all_backtraces_text());
+                    }
+                    hang::Note::Moving(d) => eprintln!("[hang] the picture moved again after {} s", d.as_secs()),
+                }
+            }
+        });
+    }
     // No picture yet after 20 s: a line in the log every 30 s saying how
     // long, how much was read from disk and what the threads are doing, so
     // a slow first start (or a hang) can be told apart from a player's log.
@@ -3865,6 +4148,12 @@ fn run_module(r: &Run) -> Result<i32> {
         // Asked to exit, some games trip over their own checks on the way
         // out (Metroid Dread: a file still open). That is no crash: Homeport
         // would offer an older version after every game.
+        if swrc_runtime::panics::kind_of(f).is_some() {
+            // Our own failure (a panic in a host function the game called,
+            // recorded for game stats already): not the game's.
+            eprintln!("error: {f}");
+            exit.exit(101);
+        }
         if !(system.exit_requested.load(std::sync::atomic::Ordering::SeqCst) && f.starts_with("svcBreak")) {
             eprintln!("swrc: program stopped: {f}");
             {
@@ -4226,12 +4515,24 @@ fn recomp(r: &Recomp) -> Result<()> {
     // The C is written as it is generated (Smash's is 7 GB).
     let mut cfg = cfg;
     cfg.stream_dir = Some(r.out.clone());
-    let out = swrc_recomp::recompile_set_with_patches(&refs, &cfg, &patches, &mut report)
-        .with_context(|| format!("recompiling {}", r.input.display()))?;
+    // A 32-bit program (main.npdm says so) goes through the AArch32 path;
+    // everything else is recompiled exactly as before.
+    let is_32bit = r.input.is_dir() && fs::read(r.input.join("main.npdm")).is_ok_and(|b| swrc_recomp::a32::image::npdm_is_32bit(&b));
+    let out = if is_32bit {
+        println!("This is a 32-bit (AArch32) program: recompiling it as A32.");
+        if !patches.is_empty() {
+            println!("Code patches are not supported for 32-bit programs yet; ignoring them.");
+        }
+        swrc_recomp::a32::recomp::recompile_set_with(&refs, &cfg, &mut report)
+    } else {
+        swrc_recomp::recompile_set_with_patches(&refs, &cfg, &patches, &mut report)
+    }
+    .with_context(|| format!("recompiling {}", r.input.display()))?;
     println!(
-        "Found {} functions and translated {} ARM64 instructions to C in {:.0}s.",
+        "Found {} functions and translated {} {} instructions to C in {:.0}s.",
         thousands(out.report.functions as u64),
         thousands(out.report.instructions as u64),
+        if is_32bit { "ARM (A32)" } else { "ARM64" },
         started.elapsed().as_secs_f64()
     );
     let c_files = out.files.iter().filter(|f| f.path.ends_with(".c")).count() + out.streamed.len();
@@ -4288,6 +4589,9 @@ static ALLOC: swrc_runtime::memlog::Counting = swrc_runtime::memlog::Counting;
 fn main() {
     // Before any thread: Linux game windows on X11 (see prefer_x11).
     swrc_runtime::display::prefer_x11();
+    // A panic on any thread is logged with its thread, place and backtrace
+    // (a game run also stops with a message: run_module).
+    swrc_runtime::panics::install(false);
     if let Err(e) = run() {
         eprintln!("error: {e:#}");
         std::process::exit(1);
@@ -4296,6 +4600,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// last_run.log's system block: the cards Vulkan lists, and the compiler
+    /// from the game's last build log (also one kept from before).
+    #[test]
+    fn a_games_log_starts_with_the_system() {
+        let g = std::env::temp_dir().join(format!("swrc_cli_block_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&g);
+        std::fs::create_dir_all(g.join("recomp")).unwrap();
+        std::fs::write(g.join("prepare.1.log"), "── Build ──\nCompiler: clang-cl 22.1\n").unwrap();
+        std::fs::write(g.join("prepare.log"), "── Extract ──\nerror: no room\n").unwrap();
+        let b = system_block(&g.join("recomp").join("game.dll"));
+        println!("{b}");
+        assert!(b.starts_with(swrc_profiles::sysinfo::HEADING) && b.contains("Graphics: ") && b.contains("Homeport: swrc "), "{b}");
+        assert!(b.contains("C compiler: clang-cl 22.1 (the game's last build)"), "{b}");
+        assert!(b.contains("Games drive: "), "{b}");
+        let _ = std::fs::remove_dir_all(&g);
+    }
 
     #[test]
     fn exefs_names_are_plain() {

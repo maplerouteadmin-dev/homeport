@@ -57,6 +57,10 @@ struct Thread {
     /// Took its core after waiting too long: no one asks for it until then.
     turn_until: Option<Instant>,
     waiting_since: Option<Instant>,
+    /// Its CPU state and the guest memory base (diagnostics: where a thread
+    /// that does not block runs).
+    cpu: usize,
+    mem: usize,
 }
 
 #[derive(Default)]
@@ -95,6 +99,8 @@ static SCHED: Mutex<Sched> = Mutex::new(Sched {
     next_seq: 0,
     starved_logged: false,
 });
+/// 32-bit programs: how many starvation notes were logged (the first 20 are).
+static STARVE_NOTES: AtomicUsize = AtomicUsize::new(0);
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// Threads that must stop at their next function entry (asked for their core,
 /// or running on after losing it); while nonzero the module's trace flag is
@@ -149,6 +155,13 @@ pub fn register(g: &Arc<GuestThread>) {
         return;
     }
     let mut s = SCHED.lock();
+    insert(&mut s, g);
+}
+
+fn insert(s: &mut Sched, g: &Arc<GuestThread>) {
+    if s.threads.contains_key(&g.id) {
+        return; // queued by `started`
+    }
     let seq = s.next_seq;
     s.next_seq += 1;
     s.threads.insert(
@@ -165,8 +178,68 @@ pub fn register(g: &Arc<GuestThread>) {
             called: Arc::default(),
             turn_until: None,
             waiting_since: None,
+            cpu: 0,
+            mem: 0,
         },
     );
+}
+
+/// svcStartThread, on the starting thread (32-bit programs): a started
+/// thread of higher priority than its core's holder gets that core at the
+/// holder's next function entry, as Horizon switches to it at once, rather
+/// than when its host thread gets going (by then the starter may have
+/// returned from the function whose stack holds the new thread's argument:
+/// Tokyo Mirage Sessions).
+pub fn started(g: &Arc<GuestThread>) {
+    if !enabled() {
+        return;
+    }
+    let mut s = SCHED.lock();
+    insert(&mut s, g);
+    let core = core_of(g);
+    let Some(h) = s.cores[core].holder else { return };
+    if prio(&s, g.id) < prio(&s, h) {
+        s.cores[core].waiters.push(g.id);
+        let t = s.threads.get_mut(&g.id).unwrap();
+        t.queued = Some(core);
+        t.waiting_since = Some(Instant::now());
+        set_pending(&mut s, h, true);
+    }
+}
+
+/// Records the CPU state the calling (registered) thread runs on.
+pub fn note_cpu(cpu: *const crate::cpu::Cpu, mem: usize) {
+    if !enabled() {
+        return;
+    }
+    let id = current();
+    if let Some(t) = SCHED.lock().threads.get_mut(&id) {
+        (t.cpu, t.mem) = (cpu as usize, mem);
+    }
+}
+
+/// Where thread `id` runs (32-bit: pc-ish x[15], LR and the r11 frame chain),
+/// read without stopping it (diagnostics).
+fn where_runs(s: &Sched, id: u64) -> String {
+    let Some(t) = s.threads.get(&id) else { return String::new() };
+    if t.cpu == 0 || !crate::aarch32::active() {
+        return String::new();
+    }
+    let x = unsafe { std::ptr::addr_of!((*(t.cpu as *const crate::cpu::Cpu)).x).read() };
+    let mut out = format!("x15 0x{:x} lr 0x{:x} sp 0x{:x} r0 0x{:x} r1 0x{:x} frames", x[15] as u32, x[14] as u32, x[13] as u32, x[0] as u32, x[1] as u32);
+    let mut fp = x[11] as u32 as u64;
+    for _ in 0..8 {
+        if fp == 0 || fp % 4 != 0 || !crate::memory::mapped_now(fp, 8) {
+            break;
+        }
+        let (next, lr) = (crate::hle::guest::r32(t.mem as *mut u8, fp) as u64, crate::hle::guest::r32(t.mem as *mut u8, fp + 4));
+        out += &format!(" 0x{lr:x}");
+        if next <= fp {
+            break;
+        }
+        fp = next;
+    }
+    out
 }
 
 /// The guest thread running on the calling host thread (0 when none).
@@ -377,10 +450,16 @@ fn acquire_core(id: u64, yielded: bool) {
             .is_some_and(|p| now.duration_since(p) > STEAL_AFTER);
         let starved = waiting.is_some_and(|w| now.duration_since(w) > STARVE_AFTER);
         if ignored || starved {
-            if starved && !s.starved_logged {
+            if starved && (!s.starved_logged || (crate::aarch32::active() && STARVE_NOTES.fetch_add(1, Ordering::Relaxed) < 20)) {
                 s.starved_logged = true;
+                if crate::aarch32::active() {
+                    eprintln!("[swrc] sched: thread {h:x} runs at {}", where_runs(&s, h));
+                }
+                let entry = |t: u64| s.threads.get(&t).map_or(0, |t| t.g.entry);
                 eprintln!(
-                    "[swrc] sched: thread {h:x} (priority {theirs}) held core {core} for {STARVE_AFTER:?} without blocking; thread {id:x} (priority {mine}) takes it"
+                    "[swrc] sched: thread {h:x} (priority {theirs}, entry 0x{:x}) held core {core} for {STARVE_AFTER:?} without blocking; thread {id:x} (priority {mine}, entry 0x{:x}) takes it",
+                    entry(h),
+                    entry(id)
                 );
             }
             // SWRC_SCHEDLOG=1: each core taken.

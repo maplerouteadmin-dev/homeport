@@ -19,6 +19,30 @@ $out = "dist\homeport-windows"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory $out | Out-Null
 
+# Hide this computer's folders in the programs: panic messages and debug
+# paths would otherwise carry the source folder, CARGO_HOME and RUSTUP_HOME
+# (the account's home folder). Links (e.g. .cargo pointing to another drive)
+# are mapped under both names. tools/release/privacy_scan.py checks the result.
+function Get-RealPaths([string]$p) {
+    $list = @()
+    if ($p -and (Test-Path $p)) {
+        $full = (Resolve-Path $p).Path.TrimEnd('\')
+        $list += $full
+        $item = Get-Item $full -Force
+        if ($item.LinkType -and $item.Target) { $list += ([string]@($item.Target)[0]).TrimEnd('\') }
+    }
+    return $list
+}
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
+$rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME ".rustup" }
+$remap = @()
+foreach ($p in Get-RealPaths (Get-Location).Path) { $remap += "--remap-path-prefix=$p=/homeport" }
+foreach ($p in Get-RealPaths $cargoHome) { $remap += "--remap-path-prefix=$p=/cargo" }
+foreach ($p in Get-RealPaths $rustupHome) { $remap += "--remap-path-prefix=$p=/rustup" }
+$env:RUSTFLAGS = (@($env:RUSTFLAGS) + $remap | Where-Object { $_ }) -join ' '
+# The packaged programs come from target\release here, whatever the shell set.
+Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+
 if ($Feed) { $env:HOMEPORT_UPDATE_FEED = $Feed }
 if ($Report) { $env:HOMEPORT_REPORT_URL = $Report }
 if ($Discord) { $env:HOMEPORT_DISCORD_URL = $Discord }

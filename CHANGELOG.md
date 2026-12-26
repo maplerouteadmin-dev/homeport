@@ -4,6 +4,102 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.9 (2026-12-26)
+
+What is new:
+
+- **Mario Kart 8 Deluxe stutters much less the first time you race.**
+  Prepare now finds the game's shaders inside its models and effects and
+  makes them ready ahead of time: in a first race on Mario Kart Stadium,
+  9 shaders were still made during play instead of 1,350. So far this
+  covers Mario Kart Stadium and the start of Water Park; other courses
+  still stutter the first time you play them. The one-time shader step
+  runs again before the game's next start; nothing else is redone.
+- **New: Tokyo Mirage Sessions #FE Encore.** The first 32-bit
+  Switch game in Homeport. Tested at 30 fps from a new game through the
+  opening and the Topic tutorial to walking around Daitama OBS, with saving
+  and continuing. The story currently stops before meeting Tsubasa (she
+  doesn't appear yet), so this is an early look. On a
+  Steam Deck, a short check: continuing that save at 30 fps.
+- **Tomodachi Life on a Steam Deck: no more blocky, pixelated paths.** On
+  the Deck's AMD graphics, the island's ground drew blocks of the wrong
+  ground along every path, plate and border. It now looks as it does on a
+  PC. (Very thin lines can still show along some borders on the Deck.)
+- **Tomodachi Life: the face paint editor opens much faster.** Opening it
+  made 39 shaders on the spot (about 20 s on a PC, longer on a Deck, with
+  the game frozen). Prepare now makes 28 of them ahead of time; the other
+  10 are still made the first time you open it. The one-time shader step
+  runs again before the game's next start; nothing else is redone.
+- **Bayonetta 2 converts to a third as much code, so Prepare is much
+  quicker.** The converter read many of its switch tables past their end
+  and copied other functions' code into each switch, over and over: 2.7 GB
+  of C, one file of 192 MB that needs 9 GB of memory to compile (on a
+  Steam Deck it was built without optimisation). With exact tables for
+  6,421 of its switches it is 886 MB; on our PC the compile took 19
+  minutes instead of about two hours, and the game's program is 267 MB
+  instead of 864 MB, every file fully optimised. Prepare it again to get
+  this. *Tested on PC with the new conversion:* the title, menus,
+  continuing from a save, the jet fight and about 20 minutes of the
+  Belief boss fight on the bridge across its checkpoints, no crash or
+  stall (not yet beaten by our test script). *Steam Deck, with this
+  build:* 60 fps in the title, menus, the jet fight (first play, short
+  dips while shaders are made) and the Belief fight. The 32–39 fps noted
+  in 0.4.1 were measured while the Deck was busy with other work.
+  *Not tested:* the end of the Belief fight, Chapter I onward.
+- **Tomodachi Life on a Steam Deck: the face paint editor opens in about
+  4 seconds instead of 45.** On the Deck, results the editor's GPU
+  programs wrote never reached the game, so it kept retrying, about 2,000
+  times. They now arrive, and Prepare also builds the editor's 39 GPU
+  programs with the graphics driver ahead of time. While you paint, the
+  editor now runs at about 30 fps on the Deck (it waits for those results
+  every frame).
+- Game stats: a Prepare that fails after the version check (for example
+  damaged game files found while extracting) now reports the game version
+  that passed the check, instead of "other".
+- **A failure inside Homeport no longer closes the game without a word.**
+  When Homeport's own code fails while the game runs (on any of its
+  threads), the game stops with a plain message in the error window, and
+  last_run.log gets the details (which thread, where, and a backtrace) to
+  send us. Before, the window just vanished, or the game froze with its
+  sound playing. Running out of graphics memory says so, with what to do.
+- **Shared shader lists are checked more closely and kept apart.** Entries
+  from the shared lists (Settings, on by default) must fit together and
+  match the game's shaders before they are built. They are kept in a list
+  of their own, used only while sharing is on, so your own list is never
+  changed by them. If a game ever closes while building one, that entry is
+  dropped at the next start and never taken again, during play as during
+  Prepare.
+- **The update address is no longer saved in your settings** unless you
+  changed it. Homeport reads it from the program each time, and old
+  settings that only held the built-in address are cleaned up.
+- **Logs start with a short system summary.** `prepare.log` and
+  `last_run.log` now begin with the system and its version, the processor
+  and its cores, memory (total and free), every graphics card with its
+  driver version (and which one games use), the games drive (SSD, hard
+  disk, SD card or network drive) and its free space, the display's
+  refresh rate, Homeport's version and the C compiler. Paths show your
+  home folder as `~`; no names are in it.
+- **The log before is kept.** Starting a new Prepare or game keeps the
+  previous log as `prepare.1.log` / `last_run.1.log` (and the one before
+  that as `.2.log`), so pressing Prepare again no longer overwrites the log
+  of the try that failed. Report a problem puts them in its zip.
+- **When the Build Tools install fails**, `prepare.log` now says the
+  installer's own exit code and the last lines of its own log, and game
+  stats send that exit code instead of a plain "exit 1".
+- **A game that stops showing pictures for 30 seconds** writes what each
+  of its threads is doing into `last_run.log`, once, and goes on (it may
+  just be loading). It says so too when the picture moves again.
+- **The same Prepare failure twice with the same files** replaces the
+  Prepare game button with the steps that fix it, since pressing it again
+  would give the same answer. "I've done these steps" brings the button
+  back, and so does choosing other files.
+- **Support code.** Every error window shows a random six-character code;
+  it is in Copy details and at the top of a log you send. Saying it in
+  #help lets us find your log. It is new for every report and says nothing
+  about you or your computer.
+- Groove Coaster: Future Performers is marked as working on a Steam Deck
+  (confirmed by a player).
+
 ## 0.4.8 (2026-12-26)
 
 A faster compiler, set up by itself, and a setup check before Prepare.
@@ -216,6 +312,7 @@ Hotfixes for crashes while preparing games, and updates are now required.
   goes out first, before the shared shader list, so that it is sent even
   when Homeport closes straight after the game (a Steam shortcut, or
   Steam's Exit game).
+
 
 ## 0.4.4 (25 December 2026)
 

@@ -1411,7 +1411,7 @@ fn recompiled_programs_match_reference() {
     if let Err(e) = swrc_recomp::compile::build(&dir, &sources, &exe, swrc_recomp::compile::Kind::Executable, 2) {
         let msg = e.to_string();
         if msg.contains("no C compiler found") {
-            eprintln!("SKIPPED: {msg}");
+            not_run_no_compiler(&msg);
             return;
         }
         panic!("{msg}");
@@ -1440,4 +1440,22 @@ fn encodings_used_by_tests_decode_as_expected() {
     assert_eq!(swrc_recomp::lift::decode_bit_masks(0, 0x27, 8, true, 64).unwrap().0, 0xff00_ff00_ff00_ff00);
     // and x4, x2, #0xff00ff00ff00ff00 : N=0 immr=8 imms=0x27
     assert_eq!(0x9200_0000 | (8 << 16) | (0x27 << 10) | (2 << 5) | 4, 0x9208_9C44u32);
+}
+
+/// No C compiler: say NOT RUN loudly and tell tools/gate.sh (the same protocol
+/// as swrc_runtime::not_run, which this crate can't depend on).
+fn not_run_no_compiler(why: &str) {
+    use std::io::Write;
+    let test = std::thread::current().name().unwrap_or("?").to_string();
+    let exe = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())).unwrap_or_default();
+    let why = why.replace(['\t', '\n', '\r'], " ");
+    eprintln!("NOT RUN (c-compiler): {test}: {why}");
+    if let Some(path) = std::env::var_os("SWRC_NOT_RUN_LOG") {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "NOT RUN\t{exe}\t{test}\tc-compiler\t{why}");
+        }
+    }
+    if std::env::var("SWRC_REQUIRE_HOMEBREW").as_deref() == Ok("1") {
+        panic!("NOT RUN (c-compiler) but SWRC_REQUIRE_HOMEBREW=1: {why}");
+    }
 }

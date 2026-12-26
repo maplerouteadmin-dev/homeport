@@ -78,7 +78,7 @@ pub struct ModuleLayout {
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct Layout {
-    /// "nro" or "nso".
+    /// "nro", "nso" or "nso32" (a 32-bit program, started like "nso").
     pub kind: String,
     pub modules: Vec<ModuleLayout>,
 }
@@ -89,7 +89,11 @@ impl Layout {
     }
     /// Started as a Horizon process rather than through the homebrew ABI.
     pub fn is_process(&self) -> bool {
-        self.kind == "nso"
+        self.kind == "nso" || self.is_aarch32()
+    }
+    /// A 32-bit (AArch32) program, recompiled by the a32 path.
+    pub fn is_aarch32(&self) -> bool {
+        self.kind == "nso32"
     }
 }
 
@@ -102,6 +106,9 @@ pub struct Npdm {
     pub main_thread_stack_size: u32,
     pub program_id: u64,
     pub system_resource_size: u32,
+    /// Flags bits 1-3: 0 = 32-bit, 1 = 36-bit, 2 = 32-bit without the alias
+    /// region (Tokyo Mirage Sessions), 3 = 39-bit.
+    pub address_space_type: u8,
 }
 
 impl Npdm {
@@ -125,6 +132,7 @@ impl Npdm {
             main_thread_stack_size: u32_at(0x1C)?,
             system_resource_size: u32_at(0x14)?,
             program_id,
+            address_space_type: (*b.get(0xC)? >> 1) & 7,
         })
     }
 }
@@ -165,6 +173,11 @@ fn map_modules(k: &mut Kernel, layout: &Layout, image_base: u64, image: &[u8]) -
 /// Starts a program made of NSO modules the way Horizon starts a process.
 fn setup_process(k: &mut Kernel, info: &ModuleInfo, image: &[u8], layout: &Layout, npdm: Option<&Npdm>) -> Result<Box<Cpu>, String> {
     let err = |what: &str, e: u32| format!("mapping {what} failed (result 0x{e:x})");
+    let aarch32 = layout.is_aarch32();
+    if aarch32 {
+        k.use_aarch32_layout();
+    }
+    let main_stack = if aarch32 { crate::aarch32::layout::MAIN_STACK } else { layout::MAIN_STACK };
     map_modules(k, layout, info.image_base, image)?;
     let stack_size = npdm
         .map(|n| n.main_thread_stack_size as u64)
@@ -175,21 +188,33 @@ fn setup_process(k: &mut Kernel, info: &ModuleInfo, image: &[u8], layout: &Layou
     if let Some(n) = npdm {
         k.program_id = n.program_id;
         k.system_resource_size = n.system_resource_size as u64;
-        if n.system_resource_size > 0 {
+        // (A 32-bit process keeps its alias region below 4 GB.)
+        if n.system_resource_size > 0 && !aarch32 {
             k.alias = (layout::VAMM_ALIAS_BASE, crate::quirks::vamm_alias_size(n.program_id));
         k.total_memory = crate::quirks::total_memory(n.program_id);
         }
     }
+    if aarch32 {
+        // Without an alias region (address space type 2) its 1 GB goes to the heap.
+        if npdm.is_some_and(|n| n.address_space_type == 2) && crate::envs::var("SWRC_A32_HEAP1G").is_none() {
+            crate::aarch32::set_heap_size(2 * crate::aarch32::layout::HEAP_SIZE);
+            k.alias = (crate::aarch32::layout::HEAP_BASE + crate::aarch32::heap_size(), 0);
+        }
+        // GetInfo 6 (total memory): what start-up code (TMS's own nninitStartup)
+        // sets the heap to, minus GetInfo 7 (used, 1 MB at start), must fit the
+        // heap region; the 64-bit 3.875 GiB does not.
+        k.total_memory = crate::aarch32::heap_size() + 0x10_0000;
+    }
     crate::quirks::apply(k, layout);
     k.mem
-        .map(layout::MAIN_STACK, stack_size, state::STACK, perm::RW)
+        .map(main_stack, stack_size, state::STACK, perm::RW)
         .map_err(|e| err("main stack", e))?;
     let tls = k.alloc_tls().map_err(|e| err("TLS", e))?;
     let main = Arc::new(GuestThread::new(
         MAIN_THREAD_ID,
         info.entry,
         0,
-        layout::MAIN_STACK + stack_size,
+        main_stack + stack_size,
         tls,
         priority,
         0,
@@ -199,11 +224,16 @@ fn setup_process(k: &mut Kernel, info: &ModuleInfo, image: &[u8], layout: &Layou
     let thread = k.add_handle(Object::Thread(main));
     k.main_thread = thread;
     let mut cpu = Cpu::boxed();
-    cpu.x[0] = 0;
-    cpu.x[1] = thread as u64;
-    cpu.x[LR] = HOST_RETURN;
-    cpu.x[SP] = layout::MAIN_STACK + stack_size;
-    cpu.tpidrro_el0 = tls;
+    if aarch32 {
+        // r0 = 0, r1 = the main thread's handle, as for 64-bit.
+        crate::aarch32::start_regs(&mut cpu, 0, thread as u64, main_stack + stack_size, HOST_RETURN, tls);
+    } else {
+        cpu.x[0] = 0;
+        cpu.x[1] = thread as u64;
+        cpu.x[LR] = HOST_RETURN;
+        cpu.x[SP] = layout::MAIN_STACK + stack_size;
+        cpu.tpidrro_el0 = tls;
+    }
     cpu.user = MAIN_THREAD_ID as usize as *mut std::ffi::c_void;
     Ok(cpu)
 }

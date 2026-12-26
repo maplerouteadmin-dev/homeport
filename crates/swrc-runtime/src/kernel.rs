@@ -293,6 +293,9 @@ pub struct Kernel {
     /// Threads in svcWaitForAddress, per address (address arbiter).
     pub arb_waiters: BTreeMap<u64, VecDeque<Waiter>>,
     pub spawner: Option<Spawner>,
+    /// A 32-bit (AArch32) program: its regions follow `aarch32::layout`
+    /// (set with [`Kernel::use_aarch32_layout`]).
+    pub aarch32: bool,
 }
 
 impl Kernel {
@@ -346,6 +349,49 @@ impl Kernel {
             cv_waiters: BTreeMap::new(),
             arb_waiters: BTreeMap::new(),
             spawner: None,
+            aarch32: false,
+        }
+    }
+
+    /// Switches to the 32-bit address-space layout (before anything is
+    /// mapped: the loader's first step for a 32-bit program).
+    pub fn use_aarch32_layout(&mut self) {
+        self.set_aarch32_regions();
+        crate::aarch32::set_active();
+    }
+
+    /// `use_aarch32_layout` without the process-wide flag (unit tests).
+    pub(crate) fn set_aarch32_regions(&mut self) {
+        use crate::aarch32::layout as l32;
+        self.aarch32 = true;
+        self.alias = (l32::ALIAS_BASE, l32::ALIAS_SIZE);
+        self.next_tls = l32::TLS_BASE;
+    }
+
+    /// The TLS area: (base, size).
+    fn tls_region(&self) -> (u64, u64) {
+        if self.aarch32 {
+            (crate::aarch32::layout::TLS_BASE, crate::aarch32::layout::TLS_SIZE)
+        } else {
+            (layout::TLS_BASE, layout::TLS_SIZE)
+        }
+    }
+
+    /// Where `alloc_host` hands out memory: (base, size).
+    fn host_alloc_region(&self) -> (u64, u64) {
+        if self.aarch32 {
+            (crate::aarch32::layout::HOST_ALLOC_BASE, crate::aarch32::layout::HOST_ALLOC_SIZE)
+        } else {
+            (layout::HOST_ALLOC_BASE, layout::HOST_ALLOC_SIZE)
+        }
+    }
+
+    /// The heap region: (base, size).
+    pub fn heap_region(&self) -> (u64, u64) {
+        if self.aarch32 {
+            (crate::aarch32::layout::HEAP_BASE, crate::aarch32::heap_size())
+        } else {
+            (layout::HEAP_BASE, layout::HEAP_SIZE)
         }
     }
 
@@ -362,8 +408,9 @@ impl Kernel {
         // Past anything already mapped there (nothing should be: the guest
         // is kept out of this range), rather than failing at the same
         // address forever.
-        while self.host_alloc_used + size <= layout::HOST_ALLOC_SIZE {
-            let at = layout::HOST_ALLOC_BASE + self.host_alloc_used;
+        let (alloc_base, alloc_size) = self.host_alloc_region();
+        while self.host_alloc_used + size <= alloc_size {
+            let at = alloc_base + self.host_alloc_used;
             self.host_alloc_used += size;
             match self.mem.map(at, size, crate::memory::state::HEAP, crate::memory::perm::RW) {
                 Ok(()) => return Ok(at),
@@ -384,7 +431,8 @@ impl Kernel {
             return Ok(slot);
         }
         let slot = self.next_tls;
-        if slot >= layout::TLS_BASE + layout::TLS_SIZE {
+        let (tls_base, tls_size) = self.tls_region();
+        if slot >= tls_base + tls_size {
             return Err(crate::result::OUT_OF_RESOURCE);
         }
         if slot.is_multiple_of(crate::memory::PAGE) {

@@ -194,7 +194,7 @@ pub fn advise(step: &str, exit: Option<i32>, log: &str, m: &Measured, p: Platfor
     let r = errors::reason(step, exit, log);
     let text = log.to_ascii_lowercase();
     let last = said(log);
-    if step == "Play" || e == errors::GRAPHICS_MEMORY || e == errors::PREPARE_AGAIN {
+    if step == "Play" || e == errors::GRAPHICS_MEMORY || e == errors::GRAPHICS_MEMORY_OUT || e == errors::PREPARE_AGAIN {
         if let Some(a) = play(step, exit, &e, r.error, &text, &last, m, p) {
             return a;
         }
@@ -854,6 +854,15 @@ fn play(step: &str, exit: Option<i32>, e: &Explanation, error: P, text: &str, la
             ],
             "the-game-stops-or-wont-start",
         )
+    } else if *e == errors::GRAPHICS_MEMORY_OUT {
+        a(
+            errors::GRAPHICS_MEMORY_OUT.what,
+            errors::GRAPHICS_MEMORY_OUT.reason.into(),
+            true,
+            false,
+            errors::GRAPHICS_MEMORY_OUT.suggestions.iter().map(|s| s.to_string()).collect(),
+            "the-game-stops-or-wont-start",
+        )
     } else if *e == errors::PREPARE_AGAIN {
         a(
             "The game reached a part Homeport hadn't prepared yet.",
@@ -1135,6 +1144,7 @@ mod tests {
             ("Play", Some(1), "error: the graphics card stopped working and the game can't go on (vkQueueSubmit: GPU lost)"),
             ("Play", Some(1), "error: missing game file /games/Kirby/recomp/swrc_image.bin: No such file or directory (os error 2) (prepare the game again)"),
             ("Play", Some(1), "[vk] 7600 of 8192 MB\nerror: graphics memory was nearly full, so the game was closed\n"),
+            ("Play", Some(101), "thread 'gpu' panicked at a.rs:1:1:\nERROR_OUT_OF_DEVICE_MEMORY\nerror: the graphics card ran out of memory, so the game can't go on (x)\n"),
             ("Play", Some(1), "swrc: no recompiled function at 0x1234"),
             ("Play", Some(1), ""),
         ];
