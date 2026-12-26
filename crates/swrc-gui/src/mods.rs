@@ -380,6 +380,17 @@ pub fn code_state(game: &Path, mods: &[Mod]) -> CodeState {
     CodeState::Current { unmatched, left_out }
 }
 
+/// Said after "Prepare again" when the game kept its compiled code from the
+/// last Prepare (0.4.5 on): only the code a patch changes is compiled
+/// again. Empty otherwise (an older Prepare, build files removed).
+pub fn quick_note(game: &Path) -> &'static str {
+    if swrc_recomp::incremental::looks_reusable(&game.join("recomp")) {
+        " That's quick: only the code the patches change is compiled again (minutes, not a full Prepare's hours)."
+    } else {
+        ""
+    }
+}
+
 /// Copies a folder's files and folders (not links: a link to a folder could
 /// lead anywhere, even into the copy).
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<u64> {
@@ -492,6 +503,22 @@ mod tests {
     fn touch(p: &Path) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, b"x").unwrap();
+    }
+
+    /// "Prepare again" says it's quick only when the last Prepare kept
+    /// its compiled code.
+    #[test]
+    fn prepare_again_is_quick_with_kept_objects() {
+        let g = scratch("quick");
+        assert_eq!(quick_note(&g), "");
+        let r = g.join("recomp");
+        std::fs::create_dir_all(&r).unwrap();
+        std::fs::write(r.join("swrc_funcs_0.obj"), b"object").unwrap();
+        let m = swrc_recomp::incremental::Manifest::load(&r);
+        m.record(&r, "swrc_funcs_0.obj", &"a".repeat(32));
+        m.compact(&r).unwrap();
+        assert!(quick_note(&g).contains("quick"));
+        let _ = std::fs::remove_dir_all(&g);
     }
 
     #[test]

@@ -457,6 +457,7 @@ impl SwrcApp {
     pub fn notices(&mut self, ui: &mut egui::Ui) {
         self.update_banner(ui);
         self.build_files_card(ui);
+        self.old_code_card(ui);
         self.queue_ui(ui);
         if let Some(text) = self.guide.clone() {
             egui::Frame::new()

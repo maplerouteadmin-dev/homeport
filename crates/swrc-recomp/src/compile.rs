@@ -1,7 +1,7 @@
 //! Builds generated C sources with the host C compiler (MSVC, clang or gcc),
 //! located through the `cc` crate so a developer prompt is not required.
 
-use crate::{Error, Result};
+use crate::{Error, Result, incremental};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -82,15 +82,176 @@ fn stamp_name(out: &Path) -> String {
     }
 }
 
-pub fn build(dir: &Path, sources: &[String], out: &Path, kind: Kind, opt_level: u32) -> Result<()> {
+pub fn build(dir: &Path, sources: &[String], out: &Path, kind: Kind, opt_level: u32) -> Result<Reuse> {
     build_with(dir, sources, out, kind, opt_level, &mut |_, _, _| {})
+}
+
+/// A compiler's kind and version, as "clang 19.1", "gcc 14.2",
+/// "clang-cl 19.1" or "msvc 19.44" (the version left out when it can't be
+/// read).
+fn compiler_name(tool: &cc::Tool) -> String {
+    let file = tool.path().file_stem().map(|f| f.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let kind = if tool.is_like_msvc() {
+        if file.contains("clang") { "clang-cl" } else { "msvc" }
+    } else if tool.is_like_clang() {
+        "clang"
+    } else {
+        "gcc"
+    };
+    // MSVC says its version when run alone ("... Version 19.44.35207 for
+    // x64"); the others with --version.
+    let mut c = quiet(Command::new(tool.path()));
+    if kind != "msvc" {
+        c.arg("--version");
+    }
+    for (k, v) in tool.env() {
+        c.env(k, v);
+    }
+    let said = c.output().map(|o| format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))).unwrap_or_default();
+    version_in(&said).map_or_else(|| kind.to_string(), |v| format!("{kind} {v}"))
+}
+
+/// The first "<n>.<n>" after the word "version" (any case), else in the
+/// first line: "19.1" of "clang version 19.1.7", "14.2" of "gcc (GCC) 14.2.1".
+fn version_in(said: &str) -> Option<String> {
+    let two = |t: &str| {
+        t.split(|c: char| !(c.is_ascii_digit() || c == '.')).find_map(|w| {
+            let mut p = w.split('.').filter(|x| !x.is_empty());
+            let (a, b) = (p.next()?, p.next()?);
+            Some(format!("{a}.{b}"))
+        })
+    };
+    let lower = said.to_ascii_lowercase();
+    lower.find("version").and_then(|at| two(&said[at + 7..])).or_else(|| two(said.lines().next()?))
 }
 
 /// [`build`] reporting progress: "compile" (bytes of C whose object file is
 /// written) and then "link". Object files are watched as the compiler writes
 /// them (MSVC writes one per source beside it).
-pub fn build_with(dir: &Path, sources: &[String], out: &Path, kind: Kind, opt_level: u32, progress: crate::Progress) -> Result<()> {
+pub fn build_with(dir: &Path, sources: &[String], out: &Path, kind: Kind, opt_level: u32, progress: crate::Progress) -> Result<Reuse> {
     build_with_flags(dir, sources, out, kind, opt_level, &[], progress)
+}
+
+pub use crate::incremental::Reuse;
+
+/// What is special about one file in this build (empty: nothing), part of
+/// its fingerprint: a file forced to another optimisation level must not
+/// reuse an object made at the usual one, nor the other way round.
+fn file_variant(src: &str) -> String {
+    if at_o0(src) { "O0".into() } else { String::new() }
+}
+
+/// Files the next builds compile at -O0 (/Od) whatever they are asked
+/// (`swrc build --at-o0`: files an older Homeport built with the scheduler
+/// off, see crate::oldsched). Recorded in LIGHT_LIST as O0. While it is
+/// set a build is partial: only those files may be compiled (see plan).
+static AT_O0: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn set_at_o0(files: &[String]) {
+    *AT_O0.lock().unwrap() = files.to_vec();
+}
+
+fn at_o0(src: &str) -> bool {
+    AT_O0.lock().unwrap().iter().any(|f| f == src)
+}
+
+fn partial() -> bool {
+    !AT_O0.lock().unwrap().is_empty()
+}
+
+/// In a partial build (set_at_o0), an object of an older Homeport, which
+/// has no manifest line: used as it is when the flags file says it was
+/// made with this compiler and these flags and it is newer than its C and
+/// the runtime header (what those versions went by).
+fn legacy_object(dir: &Path, src: &str, ext: &str, stamp_ok: bool) -> bool {
+    let time = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let Some(obj) = time(&dir.join(src).with_extension(ext)) else { return false };
+    stamp_ok
+        && time(&dir.join(src)).is_some_and(|c| c <= obj)
+        && time(&dir.join("swrc_runtime.h")).is_none_or(|h| h <= obj)
+}
+
+/// Which of `sources` must be compiled: those whose object isn't the one
+/// their fingerprint (see crate::incremental) asks for. The others are
+/// used as they are, or get their earlier object back from the cache.
+/// Returns them, every file's fingerprint and the manifest (which the
+/// compiles add to as each finishes).
+///
+/// A partial build (set_at_o0) compiles only its files: an older build's
+/// objects are taken as they are (legacy_object, `stamp_ok`: the flags file
+/// names this compiler and flags), and any other file that would have to be
+/// compiled refuses it, before anything is touched.
+fn plan(dir: &Path, sources: &[String], ext: &str, recipe: &incremental::Recipe, stamp_ok: bool) -> Result<(Vec<String>, HashMap<String, String>, incremental::Manifest, Reuse)> {
+    let manifest = incremental::Manifest::load(dir);
+    let headers = incremental::Headers::new(dir);
+    let obj = |s: &str| Path::new(s).with_extension(ext).to_string_lossy().into_owned();
+    // (fingerprint, object current, object an earlier version's and whole)
+    let looked = incremental::par_map(sources, |s| {
+        let o = obj(s);
+        let fp = incremental::fingerprint(dir, s, recipe, &headers, &file_variant(s));
+        let current = fp.as_ref().is_some_and(|fp| manifest.is_current(dir, &o, fp));
+        let earlier = !current && manifest.get(&o).is_some_and(|e| Some(&e.fp) != fp.as_ref() && manifest.is_current(dir, &o, &e.fp));
+        (fp, current, earlier)
+    });
+    let changed = looked.iter().filter(|l| !l.1).count();
+    // Most files changed (an update, another compiler): their old objects
+    // won't be wanted again, and are not kept.
+    let keep_old = changed * 2 <= sources.len();
+    let cache = incremental::Cache::open(dir);
+    let mut reuse = Reuse::default();
+    let mut stale = Vec::new();
+    let mut fps = HashMap::new();
+    let partial = partial();
+    let mut refused = 0;
+    for (s, (fp, current, earlier)) in sources.iter().zip(looked) {
+        let o = obj(s);
+        let fp = fp.unwrap_or_default();
+        fps.insert(s.clone(), fp.clone());
+        if current {
+            reuse.reused += 1;
+            continue;
+        }
+        if partial && !at_o0(s) {
+            if manifest.get(&o).is_none() && !fp.is_empty() && legacy_object(dir, s, ext, stamp_ok) {
+                manifest.record(dir, &o, &fp);
+                reuse.reused += 1;
+            } else {
+                refused += 1;
+            }
+            continue;
+        }
+        if earlier
+            && keep_old
+            && let Some(e) = manifest.get(&o)
+        {
+            cache.stash(dir, &o, &e);
+        }
+        if !fp.is_empty()
+            && let Some(e) = cache.restore(dir, &o, &fp)
+        {
+            manifest.put(&o, e);
+            reuse.restored += 1;
+            continue;
+        }
+        manifest.invalidate(&o);
+        stale.push(s.clone());
+    }
+    if refused > 0 {
+        return Err(Error::Compile(format!(
+            "{refused} other file{} of this game's code would have to be compiled again too (it was built with another compiler or other settings than now, or files are missing), so only some files can't be built again: prepare the game again",
+            if refused == 1 { "" } else { "s" }
+        )));
+    }
+    reuse.compiled = stale.len();
+    Ok((stale, fps, manifest, reuse))
+}
+
+/// After the compiles: the manifest rewritten, the cache kept to its size.
+fn finish_plan(dir: &Path, manifest: &incremental::Manifest) {
+    if let Err(e) = manifest.compact(dir) {
+        eprintln!("warning: could not write {}: {e}", dir.join(incremental::MANIFEST).display());
+    }
+    incremental::Cache::open(dir).prune(incremental::cache_limit());
 }
 
 /// [`build_with`] with more flags for gcc and clang (`gcc_flags`; MSVC
@@ -103,12 +264,15 @@ pub fn build_with_flags(
     opt_level: u32,
     gcc_flags: &[&str],
     progress: crate::Progress,
-) -> Result<()> {
+) -> Result<Reuse> {
     #[cfg(target_os = "linux")]
     stop_on_term::watch();
     // Do this before touching any object files. In particular, a SteamOS
     // compiler can exist but be unusable because the OS image omits /usr/include.
     let tool = working_compiler(kind, opt_level, gcc_flags, progress)?;
+    // Which compiler, for Homeport's game stats and help ("Compiler: clang
+    // 19.1"): its kind and version only, never where it is.
+    eprintln!("Compiler: {}", compiler_name(&tool));
     let out: PathBuf = if out.is_absolute() {
         out.to_path_buf()
     } else {
@@ -116,20 +280,20 @@ pub fn build_with_flags(
     };
     let mut cmd: Command = quiet(tool.to_command());
     cmd.current_dir(dir);
+    let compiler_id = incremental::compiler_identity(&tool);
     if tool.is_like_msvc() {
         let o = match opt_level {
             0 => "/Od",
             1 => "/O1",
             _ => "/O2",
         };
-        // Incremental: sources whose object file is older (or built at another
-        // optimisation level) are compiled; then everything is linked.
+        // Incremental: only the sources whose object wasn't made from
+        // exactly this C, headers, compiler and flags are compiled (see
+        // crate::incremental); then everything is linked. The stamp file
+        // names the flags, for a bug report.
         let stamp = dir.join(stamp_name(&out));
-        // The instruction helpers every file includes: a change rebuilds all.
-        let runtime_h = std::fs::metadata(dir.join("swrc_runtime.h")).and_then(|m| m.modified()).ok();
         // clang-cl (CC=clang-cl) takes the MSVC flags but not /MP: files are
-        // compiled by parallel processes instead. The stamp names it, so a
-        // switch of compiler rebuilds everything.
+        // compiled by parallel processes instead.
         let clang = tool
             .path()
             .file_name()
@@ -143,37 +307,33 @@ pub fn build_with_flags(
             stamp_text += " ";
             stamp_text += f;
         }
-        let same_opt = std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == stamp_text);
-        // Other flags: every object goes, and the stamp is written now, so an
-        // interrupted build keeps the objects it finished (they all match it).
-        if !same_opt {
-            restamp(dir, sources, "obj", &stamp, &stamp_text)?;
+        // Only clang-cl compiles each file on its own (set_at_o0 needs that).
+        if partial() && !clang {
+            return Err(Error::Compile("only some files can be built again with clang or gcc, not with MSVC".into()));
         }
-        let stale: Vec<String> = sources
-            .iter()
-            .filter(|s| {
-                let src = std::fs::metadata(dir.join(s)).and_then(|m| m.modified()).ok();
-                let obj = std::fs::metadata(dir.join(s).with_extension("obj")).and_then(|m| m.modified()).ok();
-                !same_opt || obj.is_none() || matches!((src, obj), (Some(a), Some(b)) if b < a) || matches!((runtime_h, obj), (Some(h), Some(b)) if b < h)
-                    || matches!((image_h(dir, s), obj), (Some(h), Some(b)) if b < h)
-            })
-            .cloned()
-            .collect();
+        let mut flags: Vec<&str> = if clang { vec!["/nologo", "/std:c11", "/W0", o, "/c"] } else { vec!["/nologo", "/std:c11", "/MP", "/W3", o, "/c"] };
+        flags.extend(extra.iter().map(String::as_str));
+        let recipe = incremental::Recipe::new(&compiler_id, &flags, host_target());
+        let stamp_ok = std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == stamp_text.trim());
+        let (stale, fps, manifest, reuse) = plan(dir, sources, "obj", &recipe, stamp_ok)?;
+        let record = |s: &str| {
+            let o = Path::new(s).with_extension("obj").to_string_lossy().into_owned();
+            manifest.record(dir, &o, fps.get(s).map_or("", String::as_str));
+        };
         if !stale.is_empty() {
             if clang {
-                let mut flags = vec!["/nologo", "/std:c11", "/W0", o, "/c"];
-                flags.extend(extra.iter().map(String::as_str));
-                run_parallel(&tool, dir, &stale, &flags, None, progress)?;
+                run_parallel(&tool, dir, &stale, &flags, None, &record, progress)?;
             } else {
                 let mut c = quiet(tool.to_command());
-                c.current_dir(dir)
-                    .args(["/nologo", "/std:c11", "/MP", "/W3", o, "/c"])
-                    .args(&extra)
-                    .args(&stale);
+                c.current_dir(dir).args(&flags).args(&stale);
                 run_compiler(c, dir, &stale, "obj", progress)?;
+                for s in &stale {
+                    record(s);
+                }
             }
-            std::fs::write(&stamp, &stamp_text)?;
         }
+        std::fs::write(&stamp, &stamp_text)?;
+        finish_plan(dir, &manifest);
         progress("compile", 1, 1);
         cmd.args(["/nologo"]);
         // The objects go in a response file: a game with its NROs has ~1,800,
@@ -197,13 +357,11 @@ pub fn build_with_flags(
                 String::from_utf8_lossy(&res.stderr)
             )));
         }
-        Ok(())
+        Ok(reuse)
     } else {
         // gcc/clang: each file compiled by its own process, all cores at
         // once (one driver run compiles its files one after another), then
-        // linked. Incremental as above, the stamp naming compiler and flags.
-        // Without a compiler nothing may be touched: another one in the stamp
-        // means every object goes, and they could not be made again.
+        // linked. Incremental as above.
         if let Err(e) = quiet(Command::new(tool.path())).arg("--version").output() {
             return Err(Error::Compile(format!("no C compiler found: {}: {e}", tool.path().display())));
         }
@@ -216,39 +374,38 @@ pub fn build_with_flags(
             .collect();
         let stamp = dir.join(stamp_name(&out));
         let stamp_text = format!("{o} {} {}{}", tool.path().display(), if pic { "pic " } else { "" }, extra.join(" "));
-        let same = std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == stamp_text.trim());
-        if !same {
-            restamp(dir, sources, "o", &stamp, &stamp_text)?;
+        let mut flags = vec!["-std=c11", "-w", o.as_str(), "-c"];
+        if pic {
+            flags.push("-fPIC");
         }
-        let runtime_h = std::fs::metadata(dir.join("swrc_runtime.h")).and_then(|m| m.modified()).ok();
-        let stale: Vec<String> = sources
-            .iter()
-            .filter(|s| {
-                let src = std::fs::metadata(dir.join(s)).and_then(|m| m.modified()).ok();
-                let obj = std::fs::metadata(dir.join(s).with_extension("o")).and_then(|m| m.modified()).ok();
-                !same || obj.is_none() || matches!((src, obj), (Some(a), Some(b)) if b < a) || matches!((runtime_h, obj), (Some(h), Some(b)) if b < h)
-                    || matches!((image_h(dir, s), obj), (Some(h), Some(b)) if b < h)
-            })
-            .cloned()
-            .collect();
+        flags.extend(extra.iter().map(String::as_str));
+        let recipe = incremental::Recipe::new(&compiler_id, &flags, host_target());
+        let stamp_ok = std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == stamp_text.trim());
+        let (stale, fps, manifest, reuse) = plan(dir, sources, "o", &recipe, stamp_ok)?;
+        let record = |s: &str| {
+            let o = Path::new(s).with_extension("o").to_string_lossy().into_owned();
+            manifest.record(dir, &o, fps.get(s).map_or("", String::as_str));
+        };
         if !stale.is_empty() {
-            let mut flags = vec!["-std=c11", "-w", o.as_str(), "-c"];
-            if pic {
-                flags.push("-fPIC");
-            }
-            flags.extend(extra.iter().map(String::as_str));
-            run_parallel(&tool, dir, &stale, &flags, crate::remote::Helper::from_env(), progress)?;
-            std::fs::write(&stamp, &stamp_text)?;
+            run_parallel(&tool, dir, &stale, &flags, crate::remote::Helper::from_env(), &record, progress)?;
         }
+        std::fs::write(&stamp, &stamp_text)?;
+        finish_plan(dir, &manifest);
         progress("compile", 1, 1);
         if pic {
             cmd.arg("-shared");
         }
-        cmd.arg("-o").arg(&out).arg(response_file(dir, sources, "o")?).arg("-lm");
+        // Linked under another name and put in place when it's done: a
+        // link that fails (a full disk, a broken object) leaves the module
+        // that was there, and a game playing it keeps its copy.
+        let linking = linking_name(&out);
+        let _ = std::fs::remove_file(&linking);
+        cmd.arg("-o").arg(&linking).arg(response_file(dir, sources, "o")?).arg("-lm");
         progress("link", 0, 0);
         let res = cmd.output()?;
         progress("link", 1, 1);
-        if !res.status.success() {
+        if !res.status.success() || !linking.is_file() {
+            let _ = std::fs::remove_file(&linking);
             return Err(compiler_output_error(format!(
                 "{}
 {}",
@@ -256,16 +413,20 @@ pub fn build_with_flags(
                 String::from_utf8_lossy(&res.stderr)
             )));
         }
-        Ok(())
+        if let Err(e) = std::fs::rename(&linking, &out) {
+            let _ = std::fs::remove_file(&linking);
+            return Err(e.into());
+        }
+        Ok(reuse)
     }
 }
 
-/// For the glue: when swrc_image.h (where the image sits) last changed.
-fn image_h(dir: &Path, src: &str) -> Option<std::time::SystemTime> {
-    if src != "swrc_glue.c" {
-        return None;
-    }
-    std::fs::metadata(dir.join("swrc_image.h")).and_then(|m| m.modified()).ok()
+/// Where a module is linked before it replaces `out` (beside it, so the
+/// rename stays on one drive): game.so -> game.so.linking.
+fn linking_name(out: &Path) -> PathBuf {
+    let mut name = out.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".linking");
+    out.with_file_name(name)
 }
 
 /// Writes the object file names of `sources` to `swrc_link.rsp` in `dir`
@@ -700,6 +861,7 @@ fn run_parallel(
     sources: &[String],
     flags: &[&str],
     helper: Option<crate::remote::Helper>,
+    done_ok: &(dyn Fn(&str) + Sync),
     progress: crate::Progress,
 ) -> Result<()> {
     use std::sync::Mutex;
@@ -770,6 +932,7 @@ fn run_parallel(
         for mut remote in workers {
             let (queue, done, files_done, errors, retry_alone, light, tool_args, lighter_files, here, helper) =
                 (&queue, &done, &files_done, &errors, &retry_alone, &light, &tool_args, &lighter_files, &here, &helper);
+            let done_ok = &done_ok;
             sc.spawn(move || {
                 loop {
                     let job = {
@@ -821,9 +984,13 @@ fn run_parallel(
                         .as_ref()
                         .filter(|_| is_marked_light(&dir.join(src)))
                         .map(|l| l.iter().map(String::as_str).collect());
-                    let flags: &[&str] = marked.as_deref().unwrap_or(flags);
-                    let mut result = run(flags, light.as_ref().map(|_| Limit::cpu(slow)));
-                    let mut level = None;
+                    // Asked for at -O0 (set_at_o0): straight away, no limit.
+                    let forced: Option<Vec<&str>> =
+                        at_o0(src).then(|| flags.iter().copied().chain([if flags.contains(&"/c") { "/Od" } else { "-O0" }]).collect());
+                    let flags: &[&str] = forced.as_deref().or(marked.as_deref()).unwrap_or(flags);
+                    let limit = if forced.is_some() { None } else { light.as_ref().map(|_| Limit::cpu(slow)) };
+                    let mut result = run(flags, limit);
+                    let mut level = forced.is_some().then_some(LightLevel::None);
                     if matches!(result, Ok(None))
                         && let Some(light) = &light
                     {
@@ -884,6 +1051,9 @@ fn run_parallel(
                     }
                     match result {
                         Ok(Some((true, _))) => {
+                            // In the manifest now: a build stopped later
+                            // keeps this file.
+                            done_ok(src);
                             if let Some(level) = level {
                                 lighter_files.lock().unwrap().push(LightFile { src: src.clone(), level });
                             }
@@ -938,7 +1108,10 @@ fn run_parallel(
             }
         }
         match result {
-            Ok(Some((true, _))) => lighter_files.push(LightFile { src: src.clone(), level }),
+            Ok(Some((true, _))) => {
+                done_ok(&src);
+                lighter_files.push(LightFile { src: src.clone(), level });
+            }
             Ok(Some((false, out))) => e.push_str(&format!(
                 "{src}: {out}
 "
@@ -1111,16 +1284,6 @@ fn remote_compile(
             Ok(Some((ok, out)))
         }
     }
-}
-
-/// Starts over with other flags: removes the objects built with the old
-/// ones and records the new flags.
-fn restamp(dir: &Path, sources: &[String], ext: &str, stamp: &Path, text: &str) -> Result<()> {
-    for s in sources {
-        let _ = std::fs::remove_file(dir.join(s).with_extension(ext));
-    }
-    std::fs::write(stamp, text)?;
-    Ok(())
 }
 
 /// How long one file may compile before it is built again with lighter
@@ -1864,7 +2027,7 @@ mod slow_tests {
                 std::fs::write(dir.join(s), format!("int f{i}(int a) {{ return a + {i}; }}\n")).unwrap();
                 let _ = std::fs::remove_file(dir.join(s).with_extension("o"));
             }
-            let build = || run_parallel(&tool, &dir, &sources, &flags, Some(crate::remote::tests::test_helper(old)), &mut |_, _, _| {});
+            let build = || run_parallel(&tool, &dir, &sources, &flags, Some(crate::remote::tests::test_helper(old)), &|_| {}, &mut |_, _, _| {});
             build().unwrap();
             for s in &sources {
                 assert_eq!(&std::fs::read(dir.join(s).with_extension("o")).unwrap()[..4], b"\x7fELF", "{s}, old PC: {old}");
@@ -1874,6 +2037,73 @@ mod slow_tests {
             assert!(e.contains("undeclared identifier 'b'"), "old PC: {old}: {e}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Incremental builds with the real compiler: unchanged files reuse
+    /// their objects, a changed one is compiled, its old object comes back
+    /// when the change is undone, and any doubt (a damaged object, no
+    /// manifest, other flags) compiles again.
+    #[test]
+    fn builds_compile_only_what_changed() {
+        let dir = std::env::temp_dir().join(format!("swrc-incr-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("swrc_runtime.h"), "#define TWO 2\n").unwrap();
+        let sources: Vec<String> = (0..4).map(|i| format!("swrc_funcs_{i}.c")).collect();
+        let write = |i: usize, extra: &str| {
+            std::fs::write(dir.join(&sources[i]), format!("#include \"swrc_runtime.h\"\nint f{i}(int a) {{ return a * TWO + {i}{extra}; }}\n")).unwrap();
+        };
+        for i in 0..4 {
+            write(i, "");
+        }
+        let out = dir.join(module_file_name("game"));
+        let ext = if cfg!(target_env = "msvc") { "obj" } else { "o" };
+        let build = |opt: u32| build(&dir, &sources, &out, Kind::SharedLibrary, opt);
+        let first = match build(1) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("no working C compiler here ({e}): skipped");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        let r = |compiled, reused, restored| Reuse { compiled, reused, restored };
+        assert_eq!(first, r(4, 0, 0));
+        // Prepared again: the C written anew (new file times), the same.
+        for i in 0..4 {
+            write(i, "");
+        }
+        assert_eq!(build(1).unwrap(), r(0, 4, 0));
+        let original = std::fs::read(dir.join(format!("swrc_funcs_2.{ext}"))).unwrap();
+        // A code patch changes one file.
+        write(2, " + 1");
+        assert_eq!(build(1).unwrap(), r(1, 3, 0));
+        // ... and is removed again: its first object comes back.
+        write(2, "");
+        assert_eq!(build(1).unwrap(), r(0, 3, 1));
+        assert_eq!(std::fs::read(dir.join(format!("swrc_funcs_2.{ext}"))).unwrap(), original);
+        // A damaged object is compiled again.
+        let mut bad = original.clone();
+        let n = bad.len() / 2;
+        bad[n] ^= 1;
+        std::fs::write(dir.join(format!("swrc_funcs_2.{ext}")), &bad).unwrap();
+        assert_eq!(build(1).unwrap(), r(1, 3, 0));
+        // A header every file includes: all of them.
+        std::fs::write(dir.join("swrc_runtime.h"), "#define TWO (1 + 1)\n").unwrap();
+        assert_eq!(build(1).unwrap(), r(4, 0, 0));
+        // Other flags: all of them (and not kept: most files changed).
+        assert_eq!(build(2).unwrap(), r(4, 0, 0));
+        // No manifest: all of them.
+        std::fs::remove_file(dir.join(crate::incremental::MANIFEST)).unwrap();
+        assert_eq!(build(2).unwrap(), r(4, 0, 0));
+        // A build stopped while a file was compiling (it was marked so in
+        // the journal): that one is compiled, the finished ones aren't.
+        let m = crate::incremental::Manifest::load(&dir);
+        m.invalidate(&format!("swrc_funcs_3.{ext}"));
+        drop(m);
+        assert_eq!(build(2).unwrap(), r(1, 3, 0));
+        assert!(out.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2041,5 +2271,19 @@ mod slow_tests {
             let (total, avail) = super::memory_status().unwrap();
             assert!(total > GB && avail <= total);
         }
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::version_in;
+
+    #[test]
+    fn a_compilers_version_from_what_it_says() {
+        assert_eq!(version_in("clang version 19.1.7\nTarget: x86_64-pc-windows-msvc").as_deref(), Some("19.1"));
+        assert_eq!(version_in("gcc (GCC) 14.2.1 20250207\nCopyright").as_deref(), Some("14.2"));
+        assert_eq!(version_in("Microsoft (R) C/C++ Optimizing Compiler Version 19.44.35207 for x64").as_deref(), Some("19.44"));
+        assert_eq!(version_in("cc (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0").as_deref(), Some("13.3"));
+        assert_eq!(version_in("nothing"), None);
     }
 }

@@ -257,7 +257,10 @@ and the Homeport version.
   `atmosphere/exefs_patches/<name>/`. File changes apply the next time the
   game starts; code patches when the game is prepared again (the page says
   when that's needed, and names patches made for another version of the
-  game). Command line: `swrc run --mod <romfs folder>` and `swrc recomp
+  game). Preparing again for a code patch is quick: Homeport keeps the
+  game's compiled code from the last Prepare and compiles again only the
+  few files the patch changes (minutes instead of hours); turning the
+  patch off again brings back the code from before without compiling. Command line: `swrc run --mod <romfs folder>` and `swrc recomp
   --patches <folder>` (both repeatable; later mods win).
   Code patches can do anything a program can do on your computer, so only
   use ones you trust.

@@ -191,6 +191,8 @@ pub fn stop_in_time() {
         return;
     }
     eprintln!("[vk] {} of {} MB of graphics memory in use: closing the game", used() >> 20, limit >> 20);
+    // Game stats (when the player said yes): why it ended.
+    crate::session::crash(swrc_profiles::gamestats::CrashKind::GraphicsMemory, swrc_profiles::gamestats::Place::Homeport, None);
     let end = || close_after_save(std::time::Duration::from_secs(10), || crate::host::exit_process(1));
     // (Not on this thread: the game may need its picture to finish the save.)
     if std::thread::Builder::new().name("close-game".into()).spawn(end).is_err() {

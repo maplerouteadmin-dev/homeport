@@ -18,13 +18,44 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 /// The version of what players are asked to agree to. Raise it when a
 /// report gets a new kind of data: everyone who said yes is asked again
 /// before anything more is sent.
-pub const CONSENT: u32 = 2;
+pub const CONSENT: u32 = 3;
 /// The report's format (`v`).
 pub const FORMAT: u8 = 1;
 /// Where the server takes reports.
 pub const PATH: &str = "/v1/stats";
 /// The largest report the server reads.
 pub const MAX_BYTES: usize = 2048;
+
+/// Where the server takes a log the player chose to send ("Send the log").
+pub const LOG_PATH: &str = "/v1/stats/log";
+/// The largest log upload the server reads (the report, the log, JSON's
+/// escapes).
+pub const MAX_LOG_BYTES: usize = 3 * crate::scrub::MAX_LOG + MAX_BYTES;
+
+/// "Send the log": the report of what failed and the end of the log, as the
+/// player saw it before sending (scrubbed: `crate::scrub`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogUpload {
+    pub report: Report,
+    pub log: String,
+}
+
+impl LogUpload {
+    /// One off the wire: a report as `Report::parse` takes it, a log of at
+    /// most `scrub::MAX_LOG` bytes.
+    pub fn parse(body: &[u8]) -> Result<LogUpload, &'static str> {
+        if body.len() > MAX_LOG_BYTES {
+            return Err("too large");
+        }
+        let u: LogUpload = serde_json::from_slice(body).map_err(|_| "not a log upload")?;
+        Report::parse(serde_json::to_string(&u.report).unwrap_or_default().as_bytes())?;
+        if u.log.len() > crate::scrub::MAX_LOG || u.log.trim().is_empty() {
+            return Err("no log, or too long");
+        }
+        Ok(u)
+    }
+}
 
 /// A list of words: sent as one of them, and nothing else is read back.
 macro_rules! words {
@@ -55,13 +86,100 @@ macro_rules! words {
 /// A short plain word off the wire. The errors never repeat what was sent.
 fn word<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     let t = String::deserialize(d)?;
-    let plain = t.len() <= 48 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b" .-".contains(&b));
+    // (An apostrophe for "dump can't be opened": 0.4.4 sends it, and the
+    // server refused it until 0.4.6's.)
+    let plain = t.len() <= 48 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b" .-'".contains(&b));
     if plain { Ok(t) } else { Err(D::Error::custom("not a plain word")) }
 }
 
 words!(System { Windows = "windows", Linux = "linux", SteamDeck = "steam deck" });
 
 words!(Mode { Docked = "docked", Handheld = "handheld" });
+
+words!(
+    /// The operating system, or the Linux distribution (os-release's ID);
+    /// one not in the list is "other". From consent 3 on.
+    OsName {
+        Windows = "windows",
+        SteamOs = "steamos",
+        Ubuntu = "ubuntu",
+        Debian = "debian",
+        Fedora = "fedora",
+        Arch = "arch",
+        Bazzite = "bazzite",
+        CachyOs = "cachyos",
+        Mint = "linuxmint",
+        Pop = "pop",
+        Manjaro = "manjaro",
+        EndeavourOs = "endeavouros",
+        OpenSuse = "opensuse",
+        NixOs = "nixos",
+        Nobara = "nobara",
+        Zorin = "zorin",
+        Gentoo = "gentoo",
+        ChimeraOs = "chimeraos",
+        Elementary = "elementary",
+        Kde = "neon",
+        Other = "other",
+    }
+);
+
+impl OsName {
+    /// os-release's ID (or one of its ID_LIKE words).
+    pub fn of(id: &str) -> OsName {
+        let id = id.trim().trim_matches('"').to_ascii_lowercase();
+        let id = match id.as_str() {
+            "opensuse-tumbleweed" | "opensuse-leap" | "suse" => "opensuse",
+            "archlinux" => "arch",
+            "fedora-asahi-remix" => "fedora",
+            other => other,
+        };
+        Self::ALL.iter().copied().find(|o| o.text() == id && *o != OsName::Other).unwrap_or(OsName::Other)
+    }
+}
+
+/// The system's version: Windows' build number (26100), a distribution's
+/// version (24.04, SteamOS 3.7) and Linux's own (6.11). From consent 3 on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Os {
+    pub name: OsName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub major: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minor: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_major: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_minor: Option<u16>,
+}
+
+impl Os {
+    fn rounded(self) -> Os {
+        let small = |n: Option<u16>| n.map(|n| n.min(9999));
+        Os {
+            major: small(self.major),
+            minor: small(self.minor),
+            build: self.build.map(|b| b.min(999_999)),
+            kernel_major: small(self.kernel_major),
+            kernel_minor: small(self.kernel_minor),
+            ..self
+        }
+    }
+
+    /// "1.2.3" or "24.04": the first two numbers.
+    pub fn two_numbers(text: &str) -> (Option<u16>, Option<u16>) {
+        let mut n = text.trim().trim_matches('"').split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).map(|p| p.parse::<u16>().ok());
+        (n.next().flatten(), n.next().flatten())
+    }
+}
+
+words!(
+    /// The C compiler a build used (`swrc build` says "Compiler: clang 19.1").
+    CompilerKind { Clang = "clang", ClangCl = "clang-cl", Gcc = "gcc", Msvc = "msvc", Other = "other" }
+);
 
 words!(
     /// How a session ended.
@@ -79,8 +197,17 @@ words!(CrashKind {
     NotPrepared = "code not prepared",
     /// Homeport's own program stopped with an error.
     Homeport = "homeport stopped",
+    /// Out of memory (the system said so when the game ended).
+    OutOfMemory = "out of memory",
+    /// Homeport closed the game before graphics memory ran out (Steam Deck).
+    GraphicsMemory = "graphics memory full",
+    /// The program aborted (a failed check, a broken heap).
+    Aborted = "aborted",
     Unknown = "unknown",
 });
+
+/// How many guest return addresses a crash report holds.
+pub const TRACE: usize = 6;
 
 words!(
     /// Whose code a crash was in.
@@ -99,6 +226,9 @@ words!(
         Shaders = "shaders",
         Modules = "modules",
         TidyUp = "tidy up",
+        /// Prepare refused the game or its update (Homeport's own check
+        /// before the steps, or swrc's in the disk space and extract steps).
+        Version = "version check",
         Other = "other",
     }
 );
@@ -129,7 +259,64 @@ words!(
         FirmwareUnreadable = "firmware unreadable",
         /// The fonts (or system data) couldn't be written to the game's folder.
         CopyFailed = "copy failed",
+        /// The version check: a supported game with an update Homeport
+        /// doesn't prepare (the report's game has its version number).
+        WrongUpdate = "wrong update",
+        /// The version check: the game without the update it needs.
+        MissingUpdate = "missing update",
+        /// The version check: the right version number, but another build
+        /// of the game's code.
+        WrongBuild = "wrong build",
+        /// The dump's contents don't check out (hashes, damaged or cut-short
+        /// files): a bad copy or download.
+        DumpDamaged = "dump damaged",
+        /// A file of another kind or another game where the game (or its
+        /// update or DLC) was chosen.
+        WrongFile = "wrong file",
+        /// The drive couldn't read a file (a read error, a failing card).
+        Unreadable = "file unreadable",
+        /// The game's folder (or a file in it) couldn't be written: read-only
+        /// or not allowed.
+        NoWriteAccess = "no write access",
+        /// A step's own program (swrc) crashed.
+        HomeportCrashed = "homeport crashed",
+        /// The C compiler crashed (not an error in the code it was given).
+        CompilerCrashed = "compiler crashed",
+        /// Installing the C compiler failed.
+        CompilerSetup = "compiler setup failed",
+        /// Ended by something else on the computer (a signal, the session
+        /// ending), not by Homeport or the player.
+        Killed = "stopped from outside",
+        /// The player pressed Cancel.
+        Cancelled = "cancelled",
         Other = "other",
+    }
+);
+
+words!(
+    /// What the system said, where it tells more than the reason: a fixed
+    /// list (no number or text of the program's own).
+    Code {
+        AccessViolation = "access violation",
+        StackOverflow = "stack overflow",
+        IllegalInstruction = "illegal instruction",
+        Division = "division fault",
+        Abort = "abort",
+        HeapCorruption = "heap corruption",
+        Panic = "panic",
+        Sigkill = "sigkill",
+        Sigterm = "sigterm",
+        Sighup = "sighup",
+        Sigint = "sigint",
+        CtrlC = "ctrl c",
+        NoMemory = "no memory status",
+        Crc = "crc error",
+        Io = "io error",
+        CutShort = "file cut short",
+        Denied = "access denied",
+        ReadOnly = "read-only drive",
+        Exit1 = "exit 1",
+        Exit2 = "exit 2",
     }
 );
 
@@ -461,6 +648,8 @@ impl Game {
             return s.into();
         }
         match (self.number, Self::listed(self.title).is_some()) {
+            // The game alone, where it needs an update.
+            (Some(0), true) => "1.0.0 (no update)".into(),
             (Some(n), true) => format!("unsupported v{n}"),
             (Some(n), false) => format!("v{n}"),
             (None, _) => "other".into(),
@@ -550,13 +739,37 @@ pub struct Crash {
     pub place: Place,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<Address>,
+    /// A crash in the game's code: the guest return addresses that led
+    /// there (the game's own code, as numbers). From consent 3 on.
+    #[serde(default, skip_serializing_if = "no_trace")]
+    pub trace: [Option<Address>; TRACE],
+}
+
+fn no_trace(t: &[Option<Address>; TRACE]) -> bool {
+    t.iter().all(Option::is_none)
 }
 
 impl Crash {
     pub fn new(kind: CrashKind, place: Place, address: Option<u64>) -> Crash {
         // Someone else's program (a driver): only that it was one.
         let address = address.filter(|a| place != Place::Other && *a < MAX_ADDRESS).map(Address);
-        Crash { kind, place, address }
+        Crash { kind, place, address, trace: [None; TRACE] }
+    }
+
+    /// With the game's return addresses (only for a crash in the game).
+    pub fn with_trace(self, trace: &[u64]) -> Crash {
+        let mut t = [None; TRACE];
+        if self.place == Place::Game {
+            for (slot, a) in t.iter_mut().zip(trace.iter().filter(|a| **a != 0 && **a < MAX_ADDRESS)) {
+                *slot = Some(Address(*a));
+            }
+        }
+        Crash { trace: t, ..self }
+    }
+
+    /// The kind of crash without its trace (the server's list of kinds seen).
+    pub fn kind_only(self) -> Crash {
+        Crash { trace: [None; TRACE], ..self }
     }
 }
 
@@ -598,6 +811,8 @@ pub struct Run {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Session {
+    /// 0: under a minute, 1: one to two (from 0.4.6; before, 0 was under
+    /// two, or under three); else to the nearest 5, at most 240.
     pub minutes: u32,
     /// Whether any mod was on (never which, or how many).
     pub mods: bool,
@@ -618,17 +833,71 @@ pub struct Failure {
     pub need_gb: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_gb: Option<u32>,
+    /// What the system said (a word of `Code`). From 0.4.6 on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<Code>,
+    // From consent 3 on: what helps to find out why.
+    /// The step's exit code (on Linux a signal is 128 plus its number).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<i32>,
+    /// The C compiler of a build, and its main version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiler: Option<CompilerKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiler_major: Option<u16>,
+    /// Free memory when it failed, and the least there was during the step
+    /// (whole GB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_free_gb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_low_gb: Option<u32>,
+    /// The most memory the step's own program used (whole GB, up): with
+    /// "out of memory (sigkill)", how far past the computer's memory it went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_peak_gb: Option<u32>,
+    /// Free space on the drive of the game's folder (rounded as `free_gb`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_free_gb: Option<u32>,
+    /// A build: the number of the converted-code file that failed
+    /// (swrc_funcs_<n>.c; never its name or folder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<u32>,
 }
 
 impl Failure {
     pub fn new(step: Step, error: PrepareError) -> Failure {
-        Failure { step, error, need_gb: None, free_gb: None }
+        Failure {
+            step,
+            error,
+            need_gb: None,
+            free_gb: None,
+            code: None,
+            exit: None,
+            compiler: None,
+            compiler_major: None,
+            memory_free_gb: None,
+            memory_low_gb: None,
+            step_peak_gb: None,
+            disk_free_gb: None,
+            file: None,
+        }
     }
 
     /// Sizes only with "not enough space"; whole GB up to 20, then 5s.
     fn rounded(self) -> Failure {
         let gb = |g: Option<u32>| g.filter(|_| self.error == PrepareError::NotEnoughSpace).map(|g| if g <= 20 { g } else { nearest(g.min(4000), 5) });
-        Failure { need_gb: gb(self.need_gb), free_gb: gb(self.free_gb), ..self }
+        let disk = |g: Option<u32>| g.map(|g| if g <= 20 { g } else { nearest(g.min(4000), 5) });
+        Failure {
+            need_gb: gb(self.need_gb),
+            free_gb: gb(self.free_gb),
+            compiler_major: self.compiler_major.map(|m| m.min(999)),
+            memory_free_gb: self.memory_free_gb.map(|m| m.min(512)),
+            memory_low_gb: self.memory_low_gb.map(|m| m.min(512)),
+            step_peak_gb: self.step_peak_gb.map(|m| m.min(512)),
+            disk_free_gb: disk(self.disk_free_gb),
+            file: self.file.map(|f| f.min(99_999)),
+            ..self
+        }
     }
 }
 
@@ -651,6 +920,9 @@ pub struct Report {
     pub cpu: Cpu,
     pub memory_gb: u32,
     pub game: Game,
+    /// From consent 3 on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Os>,
     /// One of the two.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<Session>,
@@ -716,9 +988,12 @@ impl Report {
         Report {
             memory_gb: Self::memory_class(self.memory_gb),
             session: self.session.map(|s| Session {
-                minutes: nearest(s.minutes, 5).min(240),
+                minutes: if s.minutes < 2 { s.minutes } else { nearest(s.minutes, 5).min(240) },
                 run: s.run.rounded(),
-                crash: s.crash.filter(|_| s.end == End::Crashed).map(|c| Crash::new(c.kind, c.place, c.address.map(|a| a.0))),
+                crash: s.crash.filter(|_| s.end == End::Crashed).map(|c| {
+                    let trace: Vec<u64> = c.trace.iter().flatten().map(|a| a.0).collect();
+                    Crash::new(c.kind, c.place, c.address.map(|a| a.0)).with_trace(&trace)
+                }),
                 ..s
             }),
             prepare: self.prepare.map(|p| Prepare {
@@ -726,6 +1001,7 @@ impl Report {
                 failed: p.failed.filter(|_| !p.ok).map(Failure::rounded),
                 ..p
             }),
+            os: self.os.map(Os::rounded),
             ..self
         }
     }
@@ -764,6 +1040,11 @@ impl Report {
             cpu,
             memory_gb,
             game: Game::of(0x01008db008c2c000, 458752),
+            os: Some(match system {
+                System::Windows => Os { name: OsName::Windows, major: Some(10), minor: Some(0), build: Some(26100), kernel_major: None, kernel_minor: None },
+                System::SteamDeck => Os { name: OsName::SteamOs, major: Some(3), minor: Some(7), build: None, kernel_major: Some(6), kernel_minor: Some(11) },
+                System::Linux => Os { name: OsName::Ubuntu, major: Some(24), minor: Some(4), build: None, kernel_major: Some(6), kernel_minor: Some(8) },
+            }),
             session: Some(Session {
                 minutes: 45,
                 mods: false,
@@ -784,7 +1065,7 @@ impl Report {
                     first_picture_s: Some(9),
                 },
                 end: End::Crashed,
-                crash: Some(Crash::new(CrashKind::BadMemory, Place::Game, Some(0x800_1234))),
+                crash: Some(Crash::new(CrashKind::BadMemory, Place::Game, Some(0x800_1234)).with_trace(&[0x800_5678, 0x801_0abc, 0x80a_0010])),
             }),
             prepare: None,
         }
@@ -806,8 +1087,10 @@ mod tests {
         fn no_text<T: Copy + 'static>() {}
         no_text::<Report>();
         // Nor may a borrowed text be added: every field's type is listed.
-        let Report { v, homeport, system, cpu, memory_gb, game, session, prepare } = example();
-        let _: (u8, Version, System, Cpu, u32, Game, Option<Session>, Option<Prepare>) = (v, homeport, system, cpu, memory_gb, game, session, prepare);
+        let Report { v, homeport, system, cpu, memory_gb, game, os, session, prepare } = example();
+        let _: (u8, Version, System, Cpu, u32, Game, Option<Os>, Option<Session>, Option<Prepare>) = (v, homeport, system, cpu, memory_gb, game, os, session, prepare);
+        no_text::<Failure>();
+        no_text::<Os>();
         let Session { minutes, mods, run, end, crash } = session.unwrap();
         let _: (u32, bool, Run, End, Option<Crash>) = (minutes, mods, run, end, crash);
     }
@@ -827,6 +1110,7 @@ mod tests {
         // A game not in the table, and an update not in it: their numbers.
         assert_eq!(Game::of(0x0100_dead_beef_0000, 0).name(), "Unsupported game 0100deadbeef0000");
         assert_eq!(Game::of(0x01008db008c2c000, 77).update(), "unsupported v77");
+        assert_eq!(Game::of(0x01004a4010fea000, 0).update(), "1.0.0 (no update)");
     }
 
     #[test]
@@ -1037,6 +1321,89 @@ mod tests {
     }
 
     #[test]
+    fn exact_reasons_and_codes_are_words_of_the_lists() {
+        let f = |step, error, code| Report { session: None, prepare: Some(Prepare { minutes: 4, ok: false, failed: Some(Failure { code, ..Failure::new(step, error) }) }), ..example() };
+        let r = f(Step::Recompile, PrepareError::Memory, Some(Code::Sigkill));
+        let json = r.to_json();
+        assert!(json.contains(r#""failed":{"step":"recompile","error":"out of memory","code":"sigkill"}"#), "{json}");
+        assert_eq!(Report::parse(json.as_bytes()), Ok(r));
+        for e in PrepareError::ALL {
+            let r = f(Step::Version, *e, None);
+            assert_eq!(Report::parse(r.to_json().as_bytes()), Ok(r), "{e:?}");
+        }
+        for c in Code::ALL {
+            let r = f(Step::Build, PrepareError::HomeportCrashed, Some(*c));
+            assert_eq!(Report::parse(r.to_json().as_bytes()), Ok(r), "{c:?}");
+        }
+        // 0.4.4's reports (no code) still read; a code or reason not in the
+        // lists doesn't.
+        let old = f(Step::Space, PrepareError::NotSupported, None).to_json();
+        assert!(!old.contains("code") && Report::parse(old.as_bytes()).is_ok());
+        assert!(Report::parse(json.replace("sigkill", "sig 9").as_bytes()).is_err());
+        assert!(Report::parse(json.replace("sigkill", "C:/Users/zebedee").as_bytes()).is_err());
+        assert!(Report::parse(json.replace("\"code\":\"sigkill\"", "\"code\":9").as_bytes()).is_err());
+        // Each word is short and plain (the server's word check).
+        for t in PrepareError::ALL.iter().map(|e| e.text()).chain(Code::ALL.iter().map(|c| c.text())).chain(Step::ALL.iter().map(|s| s.text())).chain(CrashKind::ALL.iter().map(|k| k.text())) {
+            assert!(t.len() <= 48 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b" .-'".contains(&b)), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_log_upload_is_a_report_and_a_short_log() {
+        let u = LogUpload { report: example(), log: "── Build ──\nerror: x\n".into() };
+        let json = serde_json::to_string(&u).unwrap();
+        assert_eq!(LogUpload::parse(json.as_bytes()), Ok(u.clone()));
+        let long = LogUpload { log: "x".repeat(crate::scrub::MAX_LOG + 1), ..u.clone() };
+        assert!(LogUpload::parse(serde_json::to_string(&long).unwrap().as_bytes()).is_err());
+        assert!(LogUpload::parse(json.replace("\"log\"", "\"name\"").as_bytes()).is_err());
+        assert!(LogUpload::parse(json.replace("\"memory_gb\":32", "\"memory_gb\":31").as_bytes()).is_err());
+        assert!(LogUpload::parse(serde_json::to_string(&LogUpload { log: " \n".into(), ..u }).unwrap().as_bytes()).is_err());
+    }
+
+    /// Consent 3: what helps find out why, as numbers and words of lists.
+    #[test]
+    fn technical_details_are_numbers_and_listed_words() {
+        let f = Failure {
+            exit: Some(137),
+            compiler: Some(CompilerKind::Clang),
+            compiler_major: Some(19),
+            memory_free_gb: Some(1),
+            memory_low_gb: Some(0),
+            step_peak_gb: Some(13),
+            disk_free_gb: Some(123),
+            file: Some(41),
+            code: Some(Code::Sigkill),
+            ..Failure::new(Step::Build, PrepareError::Memory)
+        };
+        let r = Report { session: None, prepare: Some(Prepare { minutes: 30, ok: false, failed: Some(f) }), ..example() };
+        let json = r.to_json();
+        assert!(json.contains(r#""exit":137,"compiler":"clang","compiler_major":19,"memory_free_gb":1,"memory_low_gb":0,"step_peak_gb":13,"disk_free_gb":125,"file":41"#), "{json}");
+        assert!(json.contains(r#""os":{"name":"windows","major":10,"minor":0,"build":26100}"#), "{json}");
+        let back = Report::parse(json.as_bytes()).unwrap();
+        assert_eq!(back.prepare.unwrap().failed.unwrap().disk_free_gb, Some(125));
+        assert!(Report::parse(json.replace(r#""compiler":"clang""#, r#""compiler":"zebedee-cc""#).as_bytes()).is_err());
+        assert!(Report::parse(json.replace(r#""disk_free_gb":125"#, r#""disk_free_gb":123"#).as_bytes()).is_err(), "unrounded");
+        // A game crash's trace: the game's addresses only, at most six.
+        let ex = Report::example(Version(0, 4, 5), System::Linux, Cpu::Other, 16);
+        let json = ex.to_json();
+        assert!(json.contains(r#""address":"8001234","trace":["8005678","8010abc","80a0010",null,null,null]"#), "{json}");
+        assert_eq!(Report::parse(json.as_bytes()), Ok(ex));
+        assert_eq!(Crash::new(CrashKind::BadMemory, Place::Homeport, Some(5)).with_trace(&[1, 2]).trace, [None; TRACE]);
+        assert_eq!(Crash::new(CrashKind::BadMemory, Place::Game, Some(5)).with_trace(&[1, 2, 3, 4, 5, 6, 7, 8]).trace[5], Some(Address(6)));
+        // os-release's IDs.
+        assert_eq!((OsName::of("steamos"), OsName::of("\"opensuse-tumbleweed\""), OsName::of("zebedeeOS"), OsName::of("other")), (OsName::SteamOs, OsName::OpenSuse, OsName::Other, OsName::Other));
+        assert_eq!(Os::two_numbers("\"24.04\""), (Some(24), Some(4)));
+        assert_eq!(Os::two_numbers("6.11.11-valve12-1-neptune"), (Some(6), Some(11)));
+        // A 0.4.4 report (consent 2) still reads.
+        let mut old = example();
+        old.os = None;
+        old.session.as_mut().unwrap().crash = Some(Crash::new(CrashKind::BadMemory, Place::Game, Some(0x800_1234)));
+        let json = old.to_json();
+        assert!(!json.contains("trace") && !json.contains("\"os\""), "{json}");
+        assert_eq!(Report::parse(json.as_bytes()), Ok(old));
+    }
+
+    #[test]
     fn a_drive_too_small_says_how_much_roughly() {
         let p = |error, need, free| {
             let r = Report { session: None, prepare: Some(Prepare { minutes: 0, ok: false, failed: Some(Failure { need_gb: need, free_gb: free, ..Failure::new(Step::Space, error) }) }), ..example() };
@@ -1067,6 +1434,13 @@ mod tests {
         let s = r.rounded().session.unwrap();
         assert_eq!((r.rounded().memory_gb, s.minutes, s.run.shaders_made, s.run.longest_freeze_ms), (32, 240, 1200, 7000));
         assert_eq!((s.run.gpu_memory_mb, s.run.first_picture_s, s.run.scale_percent), (Some(3072), Some(25), Some(125)));
+        // Short sessions: under a minute, one to two; two is no bucket.
+        let short = |m: u32| {
+            let mut r = example();
+            r.session.as_mut().unwrap().minutes = m;
+            r.rounded().session.unwrap().minutes
+        };
+        assert_eq!([0, 1, 2, 3, 7].map(short), [0, 1, 0, 5, 5]);
         // Rounding again changes nothing, whatever the number.
         for n in 0..40_000 {
             let mut r = example();

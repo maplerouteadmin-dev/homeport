@@ -1081,6 +1081,24 @@ pub fn is_prepared(folder: &Path) -> bool {
     module_path(folder).is_file() && !folder.join(PREPARING).exists()
 }
 
+/// Clears a file's read-only mark (if it has one; best effort).
+pub fn writable(file: &Path) {
+    if let Ok(m) = std::fs::metadata(file) {
+        let mut p = m.permissions();
+        if p.readonly() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                p.set_mode(p.mode() | 0o200);
+            }
+            #[cfg(not(unix))]
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            let _ = std::fs::set_permissions(file, p);
+        }
+    }
+}
+
 /// Whether `dir` holds the console's shared fonts (.bfttf files).
 pub fn has_fonts(dir: &Path) -> bool {
     std::fs::read_dir(dir)
@@ -1216,6 +1234,14 @@ pub fn mark_shaders_done(folder: &Path) {
 
 pub fn launch(folder: &Path) -> Result<i32, String> {
     let folder = std::path::absolute(folder).map_err(|e| e.to_string())?;
+    // Reports left from before (a session cut off, one that couldn't go):
+    // sent while the saves come in, for players who only start games from
+    // a shortcut and never open Homeport's window.
+    let (early_tx, early) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        crate::gamestats::send_waiting();
+        let _ = early_tx.send(());
+    });
     crate::net::not_copying(&folder)?;
     crate::net::settle(&folder);
     // Saves played more recently on another machine come in first (this
@@ -1259,6 +1285,8 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
         return Ok(0);
     }
     runtimes::starting(&folder, &picked);
+    // A moment for them (game_env then holds back the rest).
+    let _ = early.recv_timeout(std::time::Duration::from_secs(2));
     let started = std::time::Instant::now();
     let before = Before::look(&folder);
     let mut cmd = Command::new(&picked.exe);
@@ -1481,9 +1509,17 @@ pub fn find_firmware() -> Option<PathBuf> {
             places.push(root.join(emu).join("nand").join("system").join("Contents").join("registered"));
         }
     }
-    places
-        .into_iter()
-        .find(|p| std::fs::read_dir(p).map(|mut d| d.next().is_some()).unwrap_or(false))
+    // One with firmware files in it (an emulator started once but without
+    // firmware may leave the folder, or bits of an install that stopped).
+    let ncas = |p: &PathBuf| {
+        std::fs::read_dir(p)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".nca"))
+            .count()
+    };
+    places.into_iter().find(|p| ncas(p) > 0)
 }
 
 /// A file name from a game's name: "Pokémon Shield" gives "Pokemon Shield".

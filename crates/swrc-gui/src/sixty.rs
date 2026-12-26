@@ -1,6 +1,8 @@
 //! 60 fps in a game made for 30, per game and per machine (Advanced, on the
 //! game's page). Only for games where the runtime has it
-//! (swrc_runtime::quirks: Kirby and the Forgotten Land); play_args adds
+//! (swrc_runtime::quirks: Kirby and the Forgotten Land, Echoes of Wisdom,
+//! which on a Switch switches between 60 and 30 by itself and here holds
+//! one of them for the whole session); play_args adds
 //! `--fps60` while it is on.
 //!
 //! The game starts at 30. While it plays at 30 the runtime measures whether
@@ -20,7 +22,9 @@ use std::path::{Path, PathBuf};
 use swrc_profiles::headroom::{Headroom, Verdict};
 
 const LEGACY: &str = "fps60";
-const GAMES: &[u64] = &[0x0100_4d30_0c5a_e000]; // Kirby and the Forgotten Land
+const KIRBY: u64 = 0x0100_4d30_0c5a_e000;
+const ECHOES: u64 = 0x0100_8cf0_1baa_c000;
+const GAMES: &[u64] = &[KIRBY, ECHOES];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Entry {
@@ -111,11 +115,23 @@ fn keep(folder: &Path, t: u64, on: bool) -> Result<(), String> {
     }
 }
 
+/// What the setting does, under Advanced on the game's page.
+pub fn about(folder: &Path) -> &'static str {
+    match title(folder) {
+        Some(ECHOES) => "On a Switch this game switches between 60 and 30 fps by itself, many times a second where it is busy. Homeport keeps one rate for the whole session instead: 30, or 60 with this on. At 60 it needs about twice the speed from this computer, and a busy place that doesn't fit stutters instead of dropping to 30. Your save works with both. While you play at 30, Homeport measures whether this computer would hold 60, and asks you once if it would.",
+        _ => "The game runs at 30 fps on a Switch. At 60 it needs about twice the speed from this computer. A Steam Deck doesn't hold 60 in busy places (it drops to the 40s): 30 is the better choice there. Your save works with both. Only the first stages were tested at 60, not timed missions, later bosses or two players. While you play at 30, Homeport measures whether this computer would hold 60, and asks you once if it would.",
+    }
+}
+
 /// From the next start on. Says what happens then.
 pub fn set(folder: &Path, on: bool) -> Result<&'static str, String> {
     let t = title(folder).ok_or("This game has no 60 fps setting.")?;
     keep(folder, t, on)?;
-    Ok(if on { "60 fps from the next start on." } else { "Back to the game's own 30 fps from the next start on." })
+    Ok(match (on, t) {
+        (true, _) => "60 fps from the next start on.",
+        (false, ECHOES) => "Back to 30 fps from the next start on.",
+        (false, _) => "Back to the game's own 30 fps from the next start on.",
+    })
 }
 
 /// The question to ask about a game.
@@ -212,6 +228,19 @@ pub mod tests {
         // Another game in the folder: not offered, not on.
         std::fs::write(g.join("meta.json"), br#"{"title_id":"01006f8002326000"}"#).unwrap();
         assert!(!offered(&g) && !on(&g) && set(&g, false).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn echoes_has_it_too() {
+        let (root, g) = kirby("echoes");
+        std::fs::write(g.join("meta.json"), br#"{"title_id":"01008cf01baac000"}"#).unwrap();
+        assert!(offered(&g) && !on(&g));
+        assert!(about(&g).contains("one rate"));
+        set(&g, true).unwrap();
+        assert!(on(&g));
+        let all = load();
+        assert!(all["01008cf01baac000"].on && !all.contains_key("01004d300c5ae000"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

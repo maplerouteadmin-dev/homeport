@@ -134,7 +134,8 @@ fn unreal_engine(program_id: u64) -> bool {
 }
 
 /// Whether the player turned on the game's 60 fps setting (`swrc run
-/// --fps60`; off by default). Only Kirby and the Forgotten Land has it.
+/// --fps60`; off by default). Kirby and the Forgotten Land and Echoes of
+/// Wisdom have it.
 static SIXTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_sixty(on: bool) {
@@ -946,6 +947,43 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // Link's Awakening's): imported where memory is copied (AMD on Linux).
         crate::vk::set_import_written(true);
         k.log_line("[quirks] Echoes of Wisdom: pools the GPU writes imported where memory is copied".to_string());
+        // It runs at 60 or 30 by itself: a frame over 1/60 s, by the longer
+        // of its CPU and GPU time, shows every picture twice for at least
+        // the next 12 frames. The GPU time is the difference of two time
+        // stamps; with the queue thread's clock that was the time our
+        // recording waited for the game too, and play stayed at 30.
+        crate::vk::counters::set(true);
+        k.log_line("[quirks] Echoes of Wisdom: counters are the GPU's (SWRC_NO_GPU_COUNTERS=1: off)".to_string());
+        // It picks 60 or 30 itself, frame by frame (pacing object, main +
+        // 0x834bda0 in 1.1.0: 30 for at least 12 frames after one over
+        // 1/60 s; its time step is the real time a frame took, clamped to
+        // 1/30 s). Where frames take close to 1/60 s that flipped between
+        // the two many times a second. Homeport holds one rate for the
+        // whole session instead: 30, or 60 with the player's 60 fps
+        // setting (offered once where this computer would hold it:
+        // headroom.rs). SWRC_ECHOES_OWN_RATE=1: the game's own choice.
+        let own = crate::env_flag!("SWRC_ECHOES_OWN_RATE");
+        if sixty {
+            // Its CPU time is the frame's time less the time acquiring the
+            // window texture took (pacing object + 0x3a8): our wait for the
+            // next refresh was in present, inside that time, so every frame
+            // looked over 1/60 s and it asked for 30.
+            crate::nvn::set_pace_at_acquire(true);
+            if !own {
+                crate::nvn::objects::set_held_interval(1);
+            }
+            k.log_line("[quirks] Echoes of Wisdom: 60 fps held (the player's setting; frames paced at acquire)".to_string());
+        } else {
+            if !own {
+                crate::nvn::objects::set_held_interval(2);
+            }
+            k.log_line("[quirks] Echoes of Wisdom: 30 fps held (SWRC_FPS60=1: 60, SWRC_ECHOES_OWN_RATE=1: its own choice)".to_string());
+            // Its menus ask for 60; frames there aren't play.
+            crate::headroom::set_play_by_asked(true);
+            if crate::headroom::start(k.program_id, false) {
+                k.log_line("[quirks] Echoes of Wisdom: measuring whether 60 fps would hold (headroom.rs; nothing changes)".to_string());
+            }
+        }
     }
     if k.program_id == GOLF_SUPER_RUSH {
         // A hole's height map is drawn once, as the hole loads, into three

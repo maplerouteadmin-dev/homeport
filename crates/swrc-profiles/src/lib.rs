@@ -11,8 +11,10 @@
 
 pub mod avatar;
 pub mod headroom;
+pub mod hints;
 pub mod online_id;
 pub mod gamestats;
+pub mod scrub;
 pub mod shaderprep;
 pub mod support;
 pub mod warmshare;

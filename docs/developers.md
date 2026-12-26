@@ -98,18 +98,37 @@ Homeport runs the same commands (`crates/swrc-gui/src/main.rs`,
 - `build` compiles the C one file per process on every core (incremental
   by file; the compiler and flags are part of the rebuild stamp) and links
   the module with a map, so a host crash can be named in guest terms.
-- `remove-build-files --game <folder> [--dry-run]` removes what only the
+- `build` is incremental by content (`swrc_recomp::incremental`): each
+  object is listed in `swrc_build_manifest.txt` with a fingerprint of its
+  C file, the local headers it includes (recursively), the compiler (path,
+  size, time, `--version`, the `cc` crate's arguments and environment, so
+  the Windows SDK), every flag and the target, plus the object's size and
+  SHA-256. A file is compiled only when its fingerprint or object doesn't
+  match; anything in doubt (no manifest, a damaged object) is compiled.
+  The manifest is a journal: a file is marked not valid before it
+  compiles and listed when it's done, so a stopped build goes on from
+  the finished files. The object a file had before it changed moves to
+  `swrc_objcache/<fingerprint>.<object hash>.<ext>` (pruned to
+  `SWRC_OBJ_CACHE_MB`, default 512; skipped when most files changed),
+  so undoing a code patch takes the old objects back. Functions go in the
+  file of the address granule they start in, so a patch changes only the
+  files of the functions it touches. A file built lighter after a time
+  limit keeps its lighter object while its fingerprint matches (listed in
+  `swrc_light_files.txt`; delete its object to try again).
+- `remove-build-files --game <folder> [--dry-run] [--all]` removes what only the
   build needed from the game's `recomp/` folders (and `programs/N/recomp/`):
-  `*.c`, `*.h`, `*.obj`/`*.o` (and half-written `swrc_*.tmp`), `*.rsp`,
-  `*.lib`, `*.exp`, precompiled headers (`swrc_recomp::tidy`). It keeps
+  `*.c`, `*.h`, `*.obj`/`*.o` the manifest doesn't list (and half-written
+  `swrc_*.tmp`), `*.rsp`, `*.lib`, `*.exp`, precompiled headers
+  (`swrc_recomp::tidy`). The listed objects, the manifest and the cache stay
+  for the next Prepare (`--all` removes them too). It keeps
   the module (`game.dll`/`game.so`, `game_late.*`), `swrc_image.bin`,
   `swrc_modules.json`, `swrc_hle.json`, `main.npdm` (what `run` reads),
   `swrc_symbols.txt` and `game.map` (crash reports), `recomp_report.json`
   (mods' code-patch state, Report a problem), `swrc_build_opt.txt` and
   `learned_functions.txt`. A folder without its module (a failed build)
   is left alone. Homeport's Prepare ends with it unless Troubleshooting
-  tools > Keep build files is on. The cost: a second Prepare of the same
-  game compiles every file again instead of only the changed ones.
+  tools > Keep build files is on. Since the objects stay, a second Prepare
+  compiles only the files whose C changed.
 - `run` loads the module into the runtime. Closing the window asks the
   game to exit and stops it after five seconds if it doesn't.
 

@@ -94,6 +94,7 @@ impl PhaseState {
 }
 
 /// Friendly name and a few rotating remarks per phase reported by `swrc`.
+mod advice;
 mod couch;
 mod buildfiles;
 mod discord;
@@ -103,8 +104,10 @@ mod games;
 mod gamestats;
 mod icon;
 mod instance;
+mod lastrun;
 mod library;
 mod mods;
+mod oldcode;
 mod look;
 mod mandatory;
 mod net;
@@ -134,6 +137,11 @@ mod window;
 
 use swrc_profiles::support;
 use window::Page;
+
+/// A failed allocation is noted before Homeport ends (lastrun.rs): it is
+/// said at the next start.
+#[global_allocator]
+static ALLOCATOR: lastrun::NoteOnFailure = lastrun::NoteOnFailure;
 
 /// What the drive picker is choosing.
 #[derive(Clone, PartialEq)]
@@ -407,10 +415,19 @@ enum Action {
     Play,
     /// Extract, recompile and build in one go.
     Prepare,
+    /// Build again the files an older Homeport built with the scheduler off
+    /// (oldcode.rs).
+    Mend,
 }
 
 struct ErrorNotice {
-    explanation: errors::Explanation,
+    /// What the player is told: the cause with its numbers, the steps for
+    /// this system, when to ask for help (advice.rs).
+    advice: advice::Advice,
+    /// The step's exit code (errors::exit_code), for Copy details.
+    exit: Option<i32>,
+    /// The same, in game stats' fixed words (errors::reason).
+    reason: errors::Reason,
     step: String,
     log: String,
     gpu: Option<String>,
@@ -421,6 +438,15 @@ struct ErrorNotice {
     /// The game it is about (its folder and dump), as when it happened.
     folder: PathBuf,
     nsp: String,
+    /// The whole log when it happened ("Send the log" sends its end).
+    full_log: String,
+    /// How long the game had played (a Play that failed), and its folder.
+    played_minutes: Option<u32>,
+    game_folder: PathBuf,
+    /// "Send the log": the text as it will be sent, shown first.
+    log_preview: Option<String>,
+    /// Its sending, then how it went.
+    log_sent: Option<std::sync::Arc<std::sync::Mutex<Option<Result<(), String>>>>>,
 }
 
 /// What went wrong with the last game, until dismissed or something starts.
@@ -444,7 +470,7 @@ struct Control {
 impl ErrorNotice {
     /// Why, in a line: what the program said, else the general explanation.
     fn why(&self) -> String {
-        self.cause.clone().unwrap_or_else(|| self.explanation.what.to_owned())
+        self.cause.clone().unwrap_or_else(|| self.advice.what.clone())
     }
 }
 
@@ -500,6 +526,9 @@ struct SwrcApp {
     /// folder, and how much of `log` is in it. Written as lines arrive, so
     /// the log is there to send us even if Homeport itself closes.
     job_log: Option<(std::fs::File, usize)>,
+    /// A Prepare's note for the next start, should Homeport close during
+    /// it (lastrun.rs): when it was last written.
+    job_noted: Option<Instant>,
     running: bool,
     /// The version of swrc that plays the game (runtimes.rs).
     playing_with: String,
@@ -648,6 +677,9 @@ struct SwrcApp {
     /// answered (or there was nothing worth asking about).
     old_builds_asked: bool,
     old_builds: buildfiles::OldBuilds,
+    /// Games an older Homeport built with code that can be wrong on Linux
+    /// (oldcode.rs).
+    old_code: oldcode::OldCode,
     /// The Link another computer window is open.
     link_open: bool,
     /// Prepare was pressed for a game Homeport doesn't support yet: the
@@ -745,6 +777,7 @@ impl Default for SwrcApp {
                   No key contents are shown or stored by this interface."
                 .to_owned(),
             job_log: None,
+            job_noted: None,
             running: false,
             playing_with: String::new(),
             receiver: None,
@@ -851,6 +884,7 @@ impl Default for SwrcApp {
             sgdb_key: String::new(),
             old_builds_asked: false,
             old_builds: Default::default(),
+            old_code: Default::default(),
             link_code: None,
             link_input: String::new(),
             net_busy: Default::default(),
@@ -874,8 +908,12 @@ impl SwrcApp {
             log.push('\n');
             log.push_str(technical);
         }
+        let folder = if self.action == Some(Action::Play) { self.play_target.clone() } else { PathBuf::from(self.output.trim()) };
+        let measured = advice::Measured::now(&folder, Path::new(self.keys.trim()));
         self.error_notice = Some(ErrorNotice {
-            explanation: errors::classify(&step, exit_code, &log),
+            advice: advice::advise(&step, exit_code, &log, &measured, advice::Platform::here()),
+            exit: exit_code,
+            reason: errors::reason(&step, exit_code, &log),
             step,
             gpu: errors::gpu_name(&log),
             cause: errors::cause(&log).or_else(|| Some(technical.trim().to_owned()).filter(|t| !t.is_empty())),
@@ -884,6 +922,11 @@ impl SwrcApp {
             note: None,
             folder: PathBuf::from(self.output.trim()),
             nsp: self.nsp.clone(),
+            played_minutes: (self.action == Some(Action::Play)).then(|| (self.job_started.elapsed().as_secs() / 60) as u32),
+            game_folder: if self.action == Some(Action::Play) { self.play_target.clone() } else { PathBuf::from(self.output.trim()) },
+            full_log: log,
+            log_preview: None,
+            log_sent: None,
         });
     }
 
@@ -1046,6 +1089,7 @@ impl SwrcApp {
                 }
                 vec![build]
             }
+            Action::Mend => oldcode::commands(&output)?,
             Action::Play => {
                 let slots = games::Slots::load(&self.play_target);
                 let slot = slots
@@ -1129,10 +1173,16 @@ impl SwrcApp {
         }
         let chosen = PathBuf::from(self.shared_fonts.trim());
         if !self.shared_fonts.trim().is_empty() && games::has_fonts(&chosen) {
-            std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-            for e in std::fs::read_dir(&chosen).map_err(|e| e.to_string())?.flatten() {
+            std::fs::create_dir_all(&dest).map_err(|e| format!("copying the fonts: {}: {e}", dest.display()))?;
+            for e in std::fs::read_dir(&chosen).map_err(|e| format!("copying the fonts: {}: {e}", chosen.display()))?.flatten() {
                 if e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("bfttf")) {
-                    std::fs::copy(e.path(), dest.join(e.file_name())).map_err(|e| format!("copying the fonts: {e}"))?;
+                    // The copy keeps the chosen file's read-only mark (a
+                    // read-only drive or folder): cleared, so the next copy
+                    // or `swrc fonts` can replace it.
+                    let to = dest.join(e.file_name());
+                    games::writable(&to);
+                    std::fs::copy(e.path(), &to).map_err(|e| format!("copying the fonts: {}: {e}", to.display()))?;
+                    games::writable(&to);
                 }
             }
             return Ok(None);
@@ -2561,6 +2611,7 @@ impl SwrcApp {
                     Action::Extract => "Extract",
                     Action::Recompile => "Recompile",
                     Action::Build => "Build",
+                    Action::Mend => "Rebuild",
                     // Before the steps start: no firmware for the fonts, or
                     // the chosen fonts not copied.
                     Action::Prepare if message == errors::NO_FIRMWARE_MESSAGE || message.starts_with("copying the fonts") => "Console fonts",
@@ -2568,13 +2619,16 @@ impl SwrcApp {
                     Action::Play => "Play",
                 };
                 self.show_error(step, None, &message);
+                if let Some(n) = &mut self.error_notice {
+                    n.advice = advice::before_start(&message);
+                }
                 // Counted as a Prepare that failed at its fonts step (the
                 // other errors here are the player's choices: no game, no
                 // keys chosen).
                 if step == "Console fonts"
                     && let Some(n) = &self.error_notice
                 {
-                    gamestats::after_prepare(&PathBuf::from(self.output.trim()), 0, Some((&n.step, n.explanation)), "");
+                    gamestats::after_prepare(&PathBuf::from(self.output.trim()), 0, Some(n.reason), "");
                 }
                 return;
             }
@@ -2628,6 +2682,7 @@ impl SwrcApp {
             Action::Recompile => "Recompiling…".to_owned(),
             Action::Build => "Building with the C compiler… This can take several minutes for a large game.".to_owned(),
             Action::Prepare => "Extracting, recompiling and building… This can take a long time for a large game.".to_owned(),
+            Action::Mend => "Building the files an older Homeport got wrong again, then linking the game…".to_owned(),
             Action::Play => "Running the game in its own window. Its log appears here when it exits.\n\
                              Keyboard: arrows = D-pad, L/K/I/J = A/B/X/Y, Enter = +, WASD = left stick, F1 = controllers."
                 .to_owned(),
@@ -2644,12 +2699,15 @@ impl SwrcApp {
         if action != Action::Play && action != Action::Info {
             let folder = PathBuf::from(self.output.trim());
             if !self.output.trim().is_empty() && std::fs::create_dir_all(&folder).is_ok()
-                && let Ok(mut f) = std::fs::File::create(folder.join("prepare.log"))
+                // A rebuild has its own log: prepare.log says what it fixes.
+                && let Ok(mut f) = std::fs::File::create(folder.join(if action == Action::Mend { oldcode::LOG } else { "prepare.log" }))
             {
                 use std::io::Write;
                 let _ = writeln!(f, "Homeport {} ({})\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
                 self.job_log = Some((f, 0));
             }
+            self.job_noted = None;
+            self.note_job();
         }
         if action == Action::Prepare {
             self.carry_over_cache(&PathBuf::from(self.output.trim()));
@@ -2738,7 +2796,10 @@ impl SwrcApp {
                 };
                 let began = Instant::now();
                 let before = if game { games::Before::look(&play_folder) } else { Default::default() };
+                // Game stats: the least free memory while a Prepare step runs.
+                let watch = (!game).then(|| gamestats::StepWatch::start(child_id.clone()));
                 let result = run_step(&cli, args, game.then_some(play_folder.as_path()), &env, &sender, &child_id);
+                drop(watch);
                 if game {
                     // Its session is recorded here, not when the window hears
                     // of it: the window may be closed by now. Before sync may
@@ -2749,9 +2810,10 @@ impl SwrcApp {
                         games::Slots::finish_session(&play_folder, &slot, began.elapsed().as_secs(), &before);
                     }
                     net::set_playing(&play_folder, false);
+                    gamestats::game_over();
                     // The pipelines it built, shared (when that's on), beside.
                     if let Ok(s) = &result {
-                        gamestats::after_play(&play_folder, (*s).into(), s.code(), &played_with, began.elapsed().as_secs());
+                        gamestats::after_play(&play_folder, (*s).into(), errors::exit_code(s), &played_with, began.elapsed().as_secs());
                     }
                     let folder = play_folder.clone();
                     let (sent_tx, sent) = std::sync::mpsc::channel::<()>();
@@ -2791,17 +2853,12 @@ impl SwrcApp {
                         return;
                     }
                     Ok(s) => {
-                        let code = s.code();
-                        // Linux: a step ended by SIGKILL that Homeport didn't
-                        // stop was the out-of-memory killer (the kernel's,
-                        // systemd-oomd or earlyoom). 137 as a shell says it,
+                        // On Linux a signal is 128 plus its number: SIGKILL
+                        // that Homeport didn't send (the out-of-memory killer:
+                        // the kernel's, systemd-oomd or earlyoom) is 137,
                         // which errors.rs reads as out of memory; it was
                         // "other" before.
-                        #[cfg(unix)]
-                        let code = code.or_else(|| {
-                            use std::os::unix::process::ExitStatusExt;
-                            (s.signal() == Some(libc::SIGKILL)).then_some(137)
-                        });
+                        let code = errors::exit_code(&s);
                         let _ = sender.send(JobEvent::Finished {
                             success: false,
                             end: s.into(),
@@ -2931,10 +2988,7 @@ impl SwrcApp {
                         self.problem = self.error_notice.as_ref().map(|notice| Problem {
                             folder: folder.clone(),
                             played: self.action == Some(Action::Play),
-                            text: match &notice.cause {
-                                Some(cause) => format!("{cause}\n\n{}", errors::text(notice.explanation)),
-                                None => errors::text(notice.explanation),
-                            },
+                            text: notice.advice.text(),
                         });
                     }
                 }
@@ -2958,6 +3012,10 @@ impl SwrcApp {
                     }
                     let took = duration_text(self.job_started.elapsed());
                     self.log.push_str(&format!("\n■ Stopped after {took}: you pressed Cancel.\n"));
+                    // Counted (when the player said yes): at which step.
+                    if self.action == Some(Action::Prepare) {
+                        gamestats::prepare_cancelled(&self.job_folder, self.job_started.elapsed().as_secs(), &self.step.2);
+                    }
                 }
             }
         }
@@ -2970,6 +3028,15 @@ impl SwrcApp {
         }
         if !self.running {
             self.job_log = None;
+        }
+        // The note for the next start: up to date every few seconds while
+        // a Prepare runs, gone once it has ended in any way seen here.
+        if self.running && self.job_noted.is_some_and(|t| t.elapsed() >= Duration::from_secs(3)) {
+            self.note_job();
+        } else if !self.running && self.job_noted.take().is_some()
+            && let Some(dir) = note_dir()
+        {
+            lastrun::done(&dir);
         }
         // Keep the log from growing without bound on very chatty runs.
         const MAX_LOG: usize = 400_000;
@@ -2984,6 +3051,76 @@ impl SwrcApp {
         if !self.running {
             self.receiver = None;
         }
+    }
+
+    /// Notes the running Prepare for the next start (lastrun.rs).
+    fn note_job(&mut self) {
+        let Some(dir) = note_dir() else { return };
+        let folder = self.job_folder.clone();
+        let at = match (&self.phase, self.files) {
+            (Some(p), Some((done, total))) if p.phase == "compile" && total > 0 => format!("{}: {done} of {total} files", phase_text(&p.phase).0),
+            (Some(p), _) if p.total > 0 && p.phase != "analyze" => format!("{}: {:.0}%", phase_text(&p.phase).0, p.done as f64 * 100.0 / p.total as f64),
+            (Some(p), _) => phase_text(&p.phase).0.to_string(),
+            (None, _) => String::new(),
+        };
+        let (lowest, peak) = gamestats::step_memory();
+        let memory = swrc_recomp::compile::memory_status();
+        let started = lastrun::now().saturating_sub(self.job_started.elapsed().as_secs());
+        lastrun::note(
+            &dir,
+            &lastrun::Job {
+                version: updater::VERSION.to_string(),
+                game: games::name(&folder),
+                folder,
+                step: self.step.2.clone(),
+                at,
+                started,
+                updated: lastrun::now(),
+                memory_total: memory.map(|m| m.0),
+                memory_free: memory.map(|m| m.1),
+                memory_lowest_free: lowest,
+                step_peak: peak,
+            },
+        );
+        self.job_noted = Some(Instant::now());
+    }
+
+    /// A Prepare that Homeport closed during, last time: said now, with what
+    /// can be found out about why (`oom`: the window's out-of-memory note).
+    fn closed_last_time(&mut self, oom: Option<&str>) {
+        let Some(dir) = note_dir() else { return };
+        let Some(job) = lastrun::take(&dir) else { return };
+        // (Shown in the log just before, it was renamed .seen.log.)
+        let panic = crash_note_path().map(|p| if p.exists() { p } else { p.with_extension("seen.log") }).and_then(|p| {
+            let at = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+            Some((std::fs::read_to_string(&p).ok()?, at))
+        });
+        let found = lastrun::find(&job, oom, panic.as_ref().map(|(t, at)| (t.as_str(), *at)));
+        self.closed_notice(&job, &found);
+    }
+
+    /// The message for a Prepare Homeport closed during (`closed_last_time`).
+    fn closed_notice(&mut self, job: &lastrun::Job, found: &lastrun::Found) {
+        let log = std::fs::read_to_string(job.folder.join("prepare.log")).unwrap_or_default();
+        let step = lastrun::STEP.to_string();
+        self.error_notice = Some(ErrorNotice {
+            advice: lastrun::advice(job, found, advice::Platform::here()),
+            exit: None,
+            reason: errors::reason(&job.step, None, ""),
+            step,
+            gpu: None,
+            cause: None,
+            log: errors::last_lines(&log, 40),
+            include_details: false,
+            note: None,
+            folder: job.folder.clone(),
+            nsp: String::new(),
+            played_minutes: None,
+            game_folder: job.folder.clone(),
+            full_log: log,
+            log_preview: None,
+            log_sent: None,
+        });
     }
 
     /// What the game said before it stopped: the log's last lines, saved
@@ -3543,7 +3680,7 @@ impl SwrcApp {
         if self.action == Some(Action::Prepare)
             && let Some(n) = &self.error_notice
         {
-            gamestats::after_prepare(&self.job_folder, self.job_started.elapsed().as_secs(), Some((&n.step, n.explanation)), &self.log);
+            gamestats::after_prepare(&self.job_folder, self.job_started.elapsed().as_secs(), Some(n.reason), &self.log);
         }
     }
 
@@ -3605,7 +3742,8 @@ impl SwrcApp {
                 if ask.example {
                     ui.label(egui::RichText::new(gamestats::EXAMPLE).color(brand::TEXT));
                     ui.add_space(6.0);
-                    let most = (ctx.content_rect().height() - 260.0).max(120.0);
+                    // (Room left for the words under it, which consent 3 made longer.)
+                    let most = (ctx.content_rect().height() - 340.0).max(120.0);
                     egui::ScrollArea::vertical().max_height(most).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(egui::RichText::new(gamestats::example()).monospace().size(11.5).color(brand::SAND));
@@ -3749,7 +3887,7 @@ impl SwrcApp {
                     self.say(words);
                 }
                 ui.label(
-                    egui::RichText::new("The game runs at 30 fps on a Switch. At 60 it needs about twice the speed from this computer. A Steam Deck doesn't hold 60 in busy places (it drops to the 40s): 30 is the better choice there. Your save works with both. Only the first stages were tested at 60, not timed missions, later bosses or two players. While you play at 30, Homeport measures whether this computer would hold 60, and asks you once if it would.")
+                    egui::RichText::new(sixty::about(game))
                         .size(12.0)
                         .color(brand::MUTED),
                 );
@@ -3821,7 +3959,7 @@ impl SwrcApp {
             // ones on now aren't the ones it was prepared with.
             match mods::code_state(game, &mods) {
                 mods::CodeState::Changed => {
-                    ui.label(egui::RichText::new("Code patches changed: Prepare again to apply them.").color(brand::WARN));
+                    ui.label(egui::RichText::new(format!("Code patches changed: Prepare again to apply them.{}", mods::quick_note(game))).color(brand::WARN));
                 }
                 mods::CodeState::Current { unmatched, left_out } => {
                     for (f, why) in left_out {
@@ -3868,7 +4006,7 @@ impl SwrcApp {
                         let to = to.clone();
                         let said = match r {
                             Ok(name) if mods::list(&to).iter().any(|m| m.name == name && m.has_code()) => {
-                                format!("Added {name}: its code patches go in when you Prepare again.")
+                                format!("Added {name}: its code patches go in when you Prepare again.{}", mods::quick_note(&to))
                             }
                             Ok(name) => format!("Added {name}: it's on the next time the game starts."),
                             Err(e) => e,
@@ -4769,7 +4907,7 @@ impl SwrcApp {
             gpu: notice.gpu.as_deref(),
             log: &notice.log,
         });
-        errors::report(updater::VERSION, &notice.step, notice.explanation, details)
+        advice::report(updater::VERSION, &notice.step, notice.exit, &notice.advice, notice.cause.as_deref(), details)
     }
 
     fn error_window(&mut self, ctx: &egui::Context) {
@@ -4777,7 +4915,9 @@ impl SwrcApp {
         let mut open = true;
         let mut copy = false;
         let mut report = false;
-        egui::Window::new(look::strong("Homeport could not finish", 19.0))
+        let mut guide = false;
+        let title = if notice.step == lastrun::STEP { "Homeport closed unexpectedly" } else { "Homeport could not finish" };
+        egui::Window::new(look::strong(title, 19.0))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -4785,18 +4925,22 @@ impl SwrcApp {
             .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(18)))
             .show(ctx, |ui| {
                 ui.set_width(560.0_f32.min(ctx.content_rect().width() - 60.0));
-                ui.label(look::strong(notice.explanation.what, 17.0).color(brand::TEXT));
-                if let Some(cause) = &notice.cause {
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new(cause).color(brand::SAND));
-                }
+                let a = &notice.advice;
+                ui.label(look::strong(&a.what, 17.0).color(brand::TEXT));
                 ui.add_space(7.0);
-                ui.label(egui::RichText::new(format!("Most likely: {}", notice.explanation.reason)).color(brand::MUTED));
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("Try this:").strong().color(brand::TEXT));
-                for (index, suggestion) in notice.explanation.suggestions.iter().enumerate() {
-                    ui.label(egui::RichText::new(format!("{}. {suggestion}", index + 1)).color(brand::TEXT));
+                ui.label(egui::RichText::new(format!("{} {}", if a.known { "Why:" } else { "What Homeport knows:" }, a.cause)).color(brand::SAND));
+                // The program's own words, when they add to the cause.
+                if let Some(cause) = notice.cause.as_ref().filter(|c| !a.cause.contains(c.as_str()) && c.len() < 600) {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(format!("Homeport said: {cause}")).size(12.0).color(brand::MUTED));
                 }
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("What to do:").strong().color(brand::TEXT));
+                for (index, step) in a.steps.iter().enumerate() {
+                    ui.label(egui::RichText::new(format!("{}. {step}", index + 1)).color(brand::TEXT));
+                }
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(a.help()).color(brand::MUTED));
                 ui.add_space(12.0);
                 ui.checkbox(&mut notice.include_details, "Include details that help us fix it");
                 ui.label(
@@ -4805,10 +4949,20 @@ impl SwrcApp {
                         .color(brand::MUTED),
                 );
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    copy = ui.add(Self::big("Copy error", brand::MUTED)).clicked();
+                // Wraps: four buttons (with Send the log) don't fit one row.
+                ui.horizontal_wrapped(|ui| {
+                    copy = ui.add(Self::big("Copy details", brand::MUTED)).clicked();
                     report = ui.add(Self::big("Report error", brand::TEAL)).clicked();
+                    // The guide's section with the same steps (no browser
+                    // in Game Mode: its address is shown instead).
+                    guide = !pick::controller_only() && ui.add(Self::big("Open the guide", brand::MUTED)).clicked();
+                    // For players who said yes to game stats: the log goes
+                    // to us privately, after they have read it.
+                    if gamestats::sending() && notice.log_preview.is_none() && notice.log_sent.is_none() && ui.add(Self::big("Send the log", brand::TEAL)).clicked() {
+                        notice.log_preview = Some(gamestats::log_to_send(&notice.full_log));
+                    }
                 });
+                Self::send_log_part(ui, notice);
                 if let Some(note) = notice.note {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new(note).color(brand::SAND));
@@ -4819,6 +4973,9 @@ impl SwrcApp {
                     }
                 }
             });
+        if guide && let Some(notice) = &self.error_notice {
+            ctx.open_url(egui::OpenUrl::new_tab(notice.advice.link()));
+        }
         if copy || report {
             if let Some(notice) = &self.error_notice {
                 ctx.copy_text(self.error_report_text(notice));
@@ -4827,7 +4984,7 @@ impl SwrcApp {
                 notice.note = Some(if report {
                     "Make a new post in #error-reports and paste it in. Posts are public: check pictures for anything personal."
                 } else {
-                    "Error copied to the clipboard."
+                    "Copied: what happened, why, the steps above and Homeport's version (and the details, if ticked). Paste it in #help on our Discord."
                 });
             }
             if report && !pick::controller_only() {
@@ -4836,6 +4993,51 @@ impl SwrcApp {
         }
         if !open {
             self.error_notice = None;
+        }
+    }
+
+    /// "Send the log": the text as it will be sent (names, paths and
+    /// addresses taken out), Send and Cancel; then how the sending went.
+    fn send_log_part(ui: &mut egui::Ui, notice: &mut ErrorNotice) {
+        if let Some(sent) = &notice.log_sent {
+            let said = match &*sent.lock().unwrap_or_else(|e| e.into_inner()) {
+                None => "Sending the log…".to_string(),
+                Some(Ok(())) => "Log sent. Thank you: it goes only to the Homeport team, and helps us find out what went wrong.".to_string(),
+                Some(Err(e)) => format!("The log wasn't sent: {e}"),
+            };
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(said).color(brand::SAND));
+            return;
+        }
+        let Some(text) = &notice.log_preview else { return };
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new("This is exactly what will be sent, with this error's report (the same kind of numbers game stats send). Your name, your computer's name, folders and file names, and network addresses are replaced by <user>, <computer>, <path> and <ip>. It goes only to the Homeport team's private channel and is deleted after 30 days.").size(12.0).color(brand::MUTED));
+        egui::ScrollArea::vertical().max_height(260.0).stick_to_bottom(true).show(ui, |ui| {
+            let mut shown = text.as_str();
+            ui.add(egui::TextEdit::multiline(&mut shown).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+        });
+        let mut send = false;
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            send = ui.add(Self::big("Send", brand::TEAL)).clicked();
+            cancel = ui.add(Self::big("Cancel", brand::MUTED)).clicked();
+        });
+        if cancel {
+            notice.log_preview = None;
+        } else if send {
+            let folder = notice.game_folder.clone();
+            let report = gamestats::log_report(&folder, notice.reason, notice.played_minutes, &notice.full_log);
+            let text = text.clone();
+            let result = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let into = result.clone();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let r = gamestats::send_log(&report, &text);
+                *into.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+                ctx.request_repaint();
+            });
+            notice.log_sent = Some(result);
+            notice.log_preview = None;
         }
     }
 
@@ -5244,6 +5446,12 @@ impl eframe::App for SwrcApp {
     /// through, and a Prepare started again meanwhile ran beside it. (A game
     /// being played goes on; one still at its shader step doesn't start.)
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Closed by the player: a Prepare stops here, seen (not a crash).
+        if self.action != Some(Action::Play)
+            && let Some(dir) = note_dir()
+        {
+            lastrun::done(&dir);
+        }
         // The game goes on: `main` sees it through without the window.
         if self.stop_at_exit()
             && let Some(events) = self.receiver.take()
@@ -5443,6 +5651,7 @@ impl SwrcApp {
         self.poll_portable(context);
         self.poll_steam(context);
         self.poll_build_files();
+        self.poll_old_code();
         self.library_pick_window(context);
         self.file_pick_window(context);
     }
@@ -5734,6 +5943,9 @@ impl SwrcApp {
                     .show(ui.ctx(), |ui| {
                         ui.set_max_width(460.0);
                         ui.label(&message);
+                        ui.add_space(6.0);
+                        // Players pressed Prepare again and again (0.4.4).
+                        ui.label(egui::RichText::new("Pressing Prepare game again with the same files gives the same answer.").size(12.0).color(brand::MUTED));
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             if ui.add(Self::big("OK", brand::TEAL)).clicked() {
@@ -6698,6 +6910,11 @@ fn default_output() -> PathBuf {
         .join("out")
 }
 
+/// Where Homeport notes what it is doing for the next start (lastrun.rs).
+fn note_dir() -> Option<PathBuf> {
+    Some(settings_path()?.parent()?.to_path_buf())
+}
+
 /// Where a crash is noted (beside the settings), shown at the next start.
 fn crash_note_path() -> Option<PathBuf> {
     Some(settings_path()?.parent()?.join("homeport_crash.log"))
@@ -6977,6 +7194,9 @@ fn main() -> eframe::Result {
     }
     // `swrc-gui --full-screen`: opens for a controller (couch.rs).
     let full = args.iter().any(|a| a == "--full-screen");
+    // The window's own out of memory, noted for the next start (and what
+    // the last run noted).
+    let oom_last_time = note_dir().and_then(|d| lastrun::arm(&d));
     // A window with no console closes without a word when something goes
     // wrong: note what happened, to show the next time it opens.
     let default_hook = std::panic::take_hook();
@@ -7019,6 +7239,8 @@ fn main() -> eframe::Result {
                     text.chars().take(6000).collect::<String>()
                 );
             }
+            // A Prepare Homeport closed during: what happened, and what to do.
+            app.closed_last_time(oom_last_time.as_deref());
             // Full screen: asked for, as it was left, or in Steam's Game
             // Mode, where a window has no place.
             if full || app.full || game_mode() {
@@ -7835,6 +8057,27 @@ mod tests {
                 stage.frame(keys, false, &mut |ctx| app.frame(ctx));
             }
             shot(&mut stage, &mut app, "full_dialog");
+            // An error, with its cause, steps and help line (Bayonetta 3's
+            // update that didn't match the dump's hashes).
+            fresh(&mut app);
+            app.log = "── Extract ──\nerror: the updated game's files do not match the dump's hashes (first difference at 0x10000): the dump is damaged, or the update is for another version of the game\n".into();
+            app.show_error("Extract", Some(1), "");
+            shot(&mut stage, &mut app, "full_error");
+            // Homeport closed during a Prepare last time (Animal Crossing on
+            // 16 GB, its window out of memory).
+            let job = lastrun::Job {
+                game: "Animal Crossing: New Horizons".into(),
+                folder: find(&app, "Animal Crossing New Horizons 3.0.3"),
+                step: "Build".into(),
+                at: "Compiling: 412 of 1050 files".into(),
+                memory_total: Some(16 << 30),
+                memory_lowest_free: Some(120 << 20),
+                step_peak: Some(3 << 30),
+                ..Default::default()
+            };
+            app.closed_notice(&job, &lastrun::Found { out_of_memory: true, ..Default::default() });
+            shot(&mut stage, &mut app, "full_closed");
+            app.error_notice = None;
             fresh(&mut app);
             app.profiles_open = true;
             shot(&mut stage, &mut app, "full_profiles");

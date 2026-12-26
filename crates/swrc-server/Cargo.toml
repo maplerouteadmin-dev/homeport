@@ -1,6 +1,6 @@
 [package]
 name = "swrc-server"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2024"
 description = "Homeport's online play server: a self-hosted stand-in for the game servers."
 

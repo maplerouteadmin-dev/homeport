@@ -4,16 +4,37 @@ The problems players run into most, and what to do about them. If yours
 isn't here, ask in #help on [Discord](https://discord.gg/J3yEhxJBUa) or
 [report it](https://github.com/maplerouteadmin-dev/homeport/issues/new/choose).
 
-When something goes wrong, Homeport says what happened and what to try.
-Start there. **Copy error** copies the message. **Report error** copies it
-and opens the #error-reports forum on Discord: make a new post there and
-paste it in. Posts in #error-reports are public, so check pictures and
-logs for anything personal before you post. Game and system details are
-only added if you tick the box for them.
+When something goes wrong, Homeport says what happened, **why** (with the
+numbers it has: the version you have and the one needed, how much memory
+or disk space there was, which file), and numbered steps for your system
+(Windows, Linux or Steam Deck). Each message has a section below with the
+same steps. When Homeport doesn't know why, it says so instead of
+guessing, and asks for the log.
+
+- **Copy details** copies what happened, why, the steps shown and
+  Homeport's version. Paste it in #help on Discord when you ask.
+- **Send the log** (with game stats on) sends the end of the log privately
+  to the Homeport team, after you have read it. Names, folders and
+  addresses are taken out first.
+- **Report error** copies the details and opens the #error-reports forum:
+  make a new post there and paste it in. Posts there are public, so check
+  pictures and logs for anything personal before you post.
+- **Open the guide** opens this page at the message's section.
+
+Game and system details are only added if you tick the box for them.
+
+**Ask for help** when the steps didn't fix it, when the message says it is
+a problem in Homeport ("this is a bug in Homeport"), or when Homeport says
+it doesn't know why: those are the ones we need the log for.
 
 - [Keys and fonts](#keys-and-fonts)
 - [The wrong game file or update](#the-wrong-game-file-or-update)
+  ([can't be opened](#the-game-file-cant-be-opened),
+  [damaged or mismatched](#damaged-or-mismatched-dump))
 - [Prepare game fails or takes long](#prepare-game-fails-or-takes-long)
+  ([not enough space](#not-enough-space), [out of memory](#out-of-memory),
+  [no write access](#no-write-access), [the build step](#the-build-step-fails),
+  [Homeport crashed or closed](#homeport-crashed-or-closed))
 - [C++ Build Tools (Windows)](#c-build-tools-windows)
 - [Stutter, pop-in and slow frames](#stutter-pop-in-and-slow-frames)
 - [Controllers](#controllers)
@@ -25,23 +46,56 @@ only added if you tick the box for them.
 
 ## Keys and fonts
 
-**"No prod.keys in the usual places."** Click **Browse…** and pick your
-`prod.keys`. It must be dumped from your own console (for example with
-Lockpick_RCM). Homeport does not include keys and never downloads them.
+### No prod.keys
 
-**"Homeport could not open the game with the selected keys."** Your keys
-are probably older than the game or its update. Newer games and updates
-need newer keys. Dump fresh keys from your console after updating it, pick
-them again, then press **Prepare game**.
+**"Homeport needs your console's keys first."** Click **Browse…** and pick
+your `prod.keys`. It must be dumped from your own console (for example
+with Lockpick_RCM). Homeport does not include keys and never downloads
+them.
 
-**eShop games** also need `title.keys`. Set it under **Troubleshooting
-tools** if it isn't found by itself.
+**"Homeport couldn't open the game with your keys."** The message says
+which key generation the game needs and which your `prod.keys` has (for
+example "needs keys of generation 0x12, and your prod.keys has them up to
+0x10"). Your keys are older than the game or its update:
 
-**"Console fonts: not found."** Games need the console's fonts, which come
-from its firmware. If you have installed your console's firmware in
-Ryujinx or a yuzu-family emulator, Homeport finds it there. Otherwise
-choose the firmware folder (or a folder of `.bfttf` fonts) under
-**Troubleshooting tools**.
+1. Update your Switch's system software, then dump the keys again with
+   Lockpick_RCM.
+2. Choose the new `prod.keys` in Homeport's Keys step.
+3. Press **Prepare game** again.
+
+**eShop games** also need `title.keys` ("its title key isn't in your
+keys"). Lockpick_RCM writes it next to `prod.keys`, from the console that
+has the game. Choose it under **Troubleshooting tools**.
+
+### Console fonts
+
+Games need the console's fonts, which come from its firmware.
+
+**"Homeport couldn't find your console's firmware to take the fonts
+from."** Install your console's firmware in Ryujinx or a yuzu-family
+emulator, where Homeport finds it, or choose the firmware folder (or a
+folder of `.bfttf` fonts) under **Troubleshooting tools**. If the folder
+holds the firmware as a `.zip`, unzip it first.
+
+**"Your keys are older than your console firmware."** The firmware's font
+files need newer keys than your `prod.keys` has (the message says how many
+of its files). Installing the firmware again won't help: dump the keys
+again from the same Switch after its last system update, choose them, and
+press **Prepare game** again.
+
+**"Homeport found console firmware, but no fonts in it."** Only part of the
+firmware is there. Install the whole firmware again, or choose a folder of
+`.bfttf` fonts.
+
+**"Homeport isn't allowed to open your console firmware's files."** They
+belong to another user (an emulator once run as administrator or root), or
+a Flatpak or Snap sandbox hides them. On Linux give your user read access
+(`sudo chown -R $USER` on the emulator's firmware folder); on Windows copy
+the firmware folder to a folder of your own and choose the copy.
+
+**"Homeport couldn't read the fonts in your console firmware."** A file is
+damaged, or new to us. Install the firmware again; if it happens again,
+send us the log.
 
 ## The wrong game file or update
 
@@ -49,26 +103,87 @@ Homeport only prepares the versions listed in
 [compatibility.md](compatibility.md). Each game's converted code is made
 for one build of it.
 
-**"<Game> needs update X; your files are Y."** Add the named update file
-below the game (under Updates and DLC) and press **Prepare game** again.
-You usually need to dump that update from your console after updating the
-game on it. A newer update than the one listed won't work either, until
-Homeport supports it.
+**"Homeport doesn't prepare this version of the game."** The message says
+what it needs and what you have ("It needs update 1.2.0; your files are
+update 1.1.0"). Pressing **Prepare game** again with the same files gives
+the same answer.
+
+1. Update the game on your Switch to the version named, then dump that
+   update (an `.nsp`) from your console.
+2. Add the update file below the game (under Updates and DLC), and remove
+   any other update there.
+3. Press **Prepare game** again.
+
+A newer update than the one listed won't work either, until Homeport
+supports it: keep a dump of the supported update for Homeport.
+
+**"Your game files aren't the build Homeport supports."** The version
+number is right, but the code is different: the files are damaged or
+changed (a mod or patch applied to the dump). Dump the game and update
+again, unchanged.
 
 **"is an update, not the base game."** You picked the update as the game.
 Pick the base game (the cartridge dump, or the game's own `.nsp`) as the
 game, and add the update below it.
 
-**"This game dump does not match what Homeport expected."** The dump may be
-incomplete, or the update may belong to another game or region. Dump it
-again from your console. Big files copied between drives can get
-damaged: if it keeps failing, copy the dump again from where you first
-saved it.
+**"One of the chosen files isn't what it was chosen as."** An update or DLC
+of another game is in the list, or a file isn't an `.nsp`/`.xci` dump.
+Compressed `.nsz`/`.xcz` files and `.zip`/`.rar` archives must be unpacked
+to `.nsp` or `.xci` first.
 
-**"Homeport doesn't prepare this game."** It isn't supported yet (or your
-files are another version). Ask for it in #game-requests on Discord, or
-give it a thumbs-up there if someone already has; #supported-games lists
-every game Homeport can prepare and the update each one needs.
+**"Homeport doesn't support this game yet."** Ask for it in #game-requests
+on Discord, or give it a thumbs-up there if someone already has;
+#supported-games lists every game Homeport can prepare and the update each
+one needs. Preparing again won't change it: a Homeport update has to add
+the game.
+
+### The game file can't be opened
+
+**"Homeport couldn't open the game's file."** The message names the file.
+It was moved or renamed, or it is on a drive, SD card or network share
+that isn't connected (or has another drive letter now). Connect it, or
+choose the file again (and its updates and DLC), then press **Prepare
+game** again.
+
+### Damaged or mismatched dump
+
+**"The game's files are damaged or don't belong together."** Homeport
+checks every block of the game against the checksums stored in the dump
+itself, and the message says where the first difference is. Most often:
+
+- the dump was damaged on the way (an interrupted copy or download, a
+  failing drive or SD card; big files copied between drives can get
+  damaged), or
+- the update is from another release of the game (another region or
+  revision) than the base game.
+
+With an update, Homeport also says which file the bad block comes from:
+the update's own data (copy or dump the update again; the base game is
+fine), or data the update takes from the base game. There it checks the
+base game against its own checksums too: if those fail, the base game file
+is damaged (copy or dump it again; the update is fine); if they match, the
+base game is another release than the one the update was made for.
+
+What to do:
+
+1. Check that the base game and the update were dumped from the same
+   console and the same game card or eShop copy.
+2. Copy the dump again from where you first saved it, or dump it again.
+3. Press **Prepare game** again.
+4. If the same files play in an emulator and this still happens, the
+   problem is probably ours: send us the log.
+
+**"The file ends before its own contents say it should."** The copy or
+download didn't finish: copy it again.
+
+**"The drive couldn't read part of a file."** The system reported a read
+(CRC or input/output) error: the drive or card is failing. Check the drive
+(Windows: right-click it > Properties > Tools > Check; Linux: the Disks app
+or `smartctl`), and copy the dump to a healthy drive.
+
+**"Homeport couldn't read this game dump."** The message says what Homeport
+found. Copy or dump it again; if the same files play in an emulator, send
+us the log.
 
 **Changed the update or DLC?** That always means preparing the game again.
 
@@ -90,22 +205,113 @@ doesn't freeze.
 **Prepare game** again. Files already compiled are kept, so it carries on
 instead of starting over.
 
-**"Homeport ran out of room."** Free some disk space on the drive that
-holds the games folder and press **Prepare game** again. Homeport checks
-the space before it starts and says how much it needs. As a rough guide,
-a game needs a little more than the size of its dump, plus space while
-compiling.
+### Not enough space
 
-**"Homeport ran out of memory."** Close other big programs (browsers,
-other games) and try again. 16 GB of memory is the minimum we suggest.
+**"There isn't enough free space to prepare this game."** Homeport checks
+before it writes anything and says how much the game needs, how much the
+drive has, and how much more to free ("needs about 40.2 GB on D:, and D:
+has 12.0 GB free: 28.2 GB more is needed").
 
-**"Homeport could not find the tools it needs to build the game."** See
-[C++ Build Tools](#c-build-tools-windows) below. On a Steam Deck, see
+1. Free up that much: on Windows, Settings > System > Storage shows what
+   uses it (Temporary files and Cleanup recommendations are safe to
+   clear); on Linux, your file manager or `df -h`; on a Steam Deck,
+   Steam > Settings > Storage.
+2. Or choose a games folder on a drive with more room.
+3. Press **Prepare game** again.
+
+**"The drive filled up while Homeport was preparing the game."** Something
+else used the space after the check (a download, another game, a
+recording). Keep about 10 GB more free than Homeport asked for, then press
+**Prepare game** again: it carries on.
+
+### Out of memory
+
+**"Homeport ran out of memory and had to stop."** The message says how
+much memory the computer has, how much the step used and how little was
+free (on Linux, "signal 9 (killed)" is the system's out-of-memory guard).
+
+1. Close other programs while Homeport prepares, above all web browsers,
+   other games and launchers.
+2. Give the system room to spare:
+   - **Windows:** Settings > System > About > Advanced system settings >
+     Performance: Settings > Advanced > Virtual memory > Change: tick
+     "Automatically manage paging file size", on a drive with 20 GB or more
+     free.
+   - **Linux:** add swap (16 GB helps on a 16 GB computer); see your
+     distribution's guide to a swap file. `free -h` shows what you have.
+   - **Steam Deck:** prepare with no game open. SteamOS's swap file is
+     small; a bigger one (8 to 16 GB) helps big games
+     (see [steam-deck.md](steam-deck.md)).
+3. Press **Prepare game** again: the parts already done are kept.
+
+16 GB of memory is the minimum we suggest; on less, big games can fail
+every time. If Linux killed the step but memory didn't look full,
+Homeport says so: then something else may have stopped it, and we'd like
+the log.
+
+### No write access
+
+**"Homeport couldn't write the game's files."** Homeport isn't allowed to
+write in the games folder, or the drive is read-only.
+
+- **Windows:** choose a games folder in your own user folder or on another
+  drive (not in Program Files). If Windows Security's Controlled folder
+  access is on, allow `swrc.exe` and `swrc-gui.exe` (Virus & threat
+  protection > Ransomware protection).
+- **Linux:** choose a folder you own. A Windows (NTFS) drive often mounts
+  read-only after Windows didn't shut down fully: start Windows and shut it
+  down (not restart). Homeport from Flatpak or Snap can only write where
+  it is allowed to.
+- **Steam Deck:** a read-only SD card may be failing; choose a folder on the
+  internal drive.
+
+### The build step fails
+
+**"Homeport couldn't find or set up the C compiler it needs."** See
+[C++ Build Tools](#c-build-tools-windows) below. On Linux, install clang
+(`sudo apt install clang`, `sudo dnf install clang` or `sudo pacman -S
+clang`). On a Steam Deck, see
 [Steam Deck and Game Mode](#steam-deck-and-game-mode).
 
-**"Homeport could not finish building the game."** Press **Prepare game**
-again, and check there is plenty of free disk space. If it fails again,
-update Homeport and send us a report.
+**"The C compiler crashed while building the game."** The compiler itself
+stopped (often when memory runs low). Close other programs and press
+**Prepare game** again: the files already built are kept. If it crashes on
+the same file again, send us the log; it names the file.
+
+**"Homeport couldn't finish building the game."** The compiler or linker
+stopped and Homeport doesn't know of a cause you can fix. Press **Prepare
+game** again once, check there are 10 GB or more free, and if it fails at
+the same place again, send us the log.
+
+### Homeport crashed or closed
+
+**"Homeport crashed during the … step."** Homeport's own program stopped:
+a bug in Homeport, not something you did. Press **Prepare game** again once
+(some crashes don't come back), update Homeport if a newer version is
+offered, and send us the log if it happens again.
+
+**"… was stopped from outside Homeport."** Task Manager, signing out, a
+restart for an update or a security program ended it. Press **Prepare
+game** again; on Windows, look in Windows Security > Protection history in
+case `swrc.exe` or a compiler was blocked.
+
+**"Homeport closed unexpectedly last time, while preparing …."** Homeport's
+window itself closed during a Prepare. At the next start it says what it
+found out:
+
+- **its window ran out of memory**, or **Windows reported that memory ran
+  low** (with the programs that used the most), or **Linux's
+  out-of-memory guard ended it**: follow [Out of memory](#out-of-memory);
+- **the computer started again** (a restart, an update or a power cut):
+  keep it plugged in and awake, and on Windows set active hours or pause
+  updates while a big game prepares;
+- **an error of its own**: a bug, please send us the log;
+- **Homeport doesn't know why**: memory looked fine and nothing was noted.
+  Press **Prepare game** again, and send us the log if it happens again.
+
+**"Homeport couldn't finish …, and doesn't know why."** Homeport didn't
+recognise what stopped it, so it won't guess. Press **Prepare game** again
+once; if it stops at the same place again, send us the log.
 
 **Prepare several games at once:** tick them in **Prepare several games** and
 let them run overnight. A game that can't be prepared is skipped, with the
@@ -220,6 +426,18 @@ Read [steam-deck.md](steam-deck.md) first. The common problems:
 
 - **The window is black or closes.** Homeport shows the last lines of the
   log. **Show log** has everything. Update your graphics driver.
+- **"The game couldn't start its graphics"** or **"The graphics card stopped
+  working"**: update your graphics driver (Windows: from NVIDIA, AMD or
+  Intel's website, not only Windows Update; Linux: Mesa 24 or newer, or
+  NVIDIA 550 or newer, and your distribution's Vulkan driver package;
+  Steam Deck: update SteamOS). Homeport needs Vulkan 1.3.
+- **"A file of the prepared game is missing."** Press **Prepare game**
+  again: it puts back what is missing.
+- **"The game crashed"**, **"The game stopped itself with an error"** or
+  **"The game stopped responding"**: start it again (some crashes are
+  one-offs). If it happens at the same place again, send us the log and say
+  what you did just before. If the game played fine before a Homeport
+  update, choose **More > Homeport version** and pick that version.
 - **"The game reached a part Homeport had not prepared yet."** Press
   **Prepare game** again, then go back to the same place. Homeport learned
   about that part while you played.

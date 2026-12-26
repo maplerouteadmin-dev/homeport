@@ -686,6 +686,40 @@ pub enum Refusal {
     WrongBuild { title_id: u64, have: String, found: String, expected: &'static str },
 }
 
+/// The start of the line `swrc` prints when Prepare's version check refuses
+/// a game (`refusal_line`), read back by Homeport's window.
+pub const REFUSAL_LINE: &str = "Version check: ";
+
+impl Refusal {
+    /// The refusal in one fixed word: "not supported", "missing update" (the
+    /// game without an update it needs), "wrong update" or "wrong build".
+    pub fn word(&self, version: u32) -> &'static str {
+        match self {
+            Refusal::NotSupported { .. } => "not supported",
+            Refusal::WrongVersion { .. } if version == 0 => "missing update",
+            Refusal::WrongVersion { .. } => "wrong update",
+            Refusal::WrongBuild { .. } => "wrong build",
+        }
+    }
+}
+
+/// "Version check: wrong update, title 01004a4010fea000, version 65536":
+/// only fixed words and the two numbers.
+pub fn refusal_line(r: &Refusal, title_id: u64, version: u32) -> String {
+    format!("{REFUSAL_LINE}{}, title {title_id:016x}, version {version}", r.word(version))
+}
+
+/// The last `refusal_line` in `log`: its word, title ID and version.
+pub fn read_refusal_line(log: &str) -> Option<(&'static str, u64, u32)> {
+    let line = log.lines().rev().find_map(|l| l.trim().strip_prefix(REFUSAL_LINE))?;
+    let mut parts = line.split(", ");
+    let word = parts.next()?;
+    let word = ["not supported", "missing update", "wrong update", "wrong build"].into_iter().find(|w| *w == word)?;
+    let title = u64::from_str_radix(parts.next()?.strip_prefix("title ")?, 16).ok()?;
+    let version = parts.next()?.strip_prefix("version ")?.parse().ok()?;
+    parts.next().is_none().then_some((word, title, version))
+}
+
 /// The version players see in an update's file name ("Game [v262144][1.1.1].nsp"
 /// gives "1.1.1"), if it says.
 pub fn version_in_name(file_name: &str) -> Option<String> {
@@ -1172,6 +1206,23 @@ mod tests {
             version_in_name("Bayonetta™ 2 [01007960049A0800][v131072][1.2].nsp").as_deref(),
             Some("1.2")
         );
+    }
+
+    #[test]
+    fn a_refusal_is_one_line_of_fixed_words() {
+        const BAYONETTA_3: u64 = 0x01004a4010fea000;
+        let r = check(BAYONETTA_3, 0, None, None).unwrap_err();
+        let line = refusal_line(&r, BAYONETTA_3, 0);
+        assert_eq!(line, "Version check: missing update, title 01004a4010fea000, version 0");
+        assert_eq!(read_refusal_line(&format!("── Disk space ──\n{line}\nerror: Bayonetta 3 needs update 1.2.0\n")), Some(("missing update", BAYONETTA_3, 0)));
+        let r = check(BAYONETTA_3, 65536, None, None).unwrap_err();
+        assert_eq!(read_refusal_line(&refusal_line(&r, BAYONETTA_3, 65536)), Some(("wrong update", BAYONETTA_3, 65536)));
+        let r = check(BAYONETTA_3, 131072, Some("F19B2E01E1794F933A9720C1404BB6F600000000"), None).unwrap_err();
+        assert_eq!(r.word(131072), "wrong build");
+        assert_eq!(check(0x0100_dead_beef_0000, 7, None, None).unwrap_err().word(7), "not supported");
+        for bad in ["Version check: surprise, title 01004a4010fea000, version 0", "Version check: wrong update, title zz, version 1", "Version check: wrong update, title 01004a4010fea000, version 1, more", "nothing"] {
+            assert_eq!(read_refusal_line(bad), None, "{bad}");
+        }
     }
 
     #[test]

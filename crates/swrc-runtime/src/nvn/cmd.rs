@@ -943,14 +943,60 @@ fn pace(interval: u32) {
         let due = lv.map(|v| v + per).filter(|d| *d + 2 * per > now_vb).unwrap_or(now_vb + 1);
         *lv = Some(due);
         *last = Some(now);
-        PACE_VBLANK.with(|p| p.set(Some(due)));
+        if pace_at_acquire() {
+            DEFERRED.lock().unwrap().1 = Some(due);
+        } else {
+            PACE_VBLANK.with(|p| p.set(Some(due)));
+        }
         return;
     }
     // Fast frames make up for slow ones (a frame may start late as long as
     // the schedule is less than two frames behind).
     let due = last.map(|t| t + frame).filter(|d| *d + frame * 2 > now).unwrap_or(now);
     *last = Some(due);
-    PACE_UNTIL.with(|p| p.set(Some(due)));
+    if pace_at_acquire() {
+        DEFERRED.lock().unwrap().0 = Some(due);
+    } else {
+        PACE_UNTIL.with(|p| p.set(Some(due)));
+    }
+}
+
+static PACE_AT_ACQUIRE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the last present left to wait for when pacing at acquire: when the
+/// frame is due (a time or a refresh) and the job before it.
+static DEFERRED: Mutex<(Option<std::time::Instant>, Option<u64>, u64)> = Mutex::new((None, None, 0));
+
+/// A console's present returns at once; acquiring the next window texture
+/// is what waits (for the refresh that frees one). Titles that time their
+/// frame without that wait (Echoes of Wisdom: 60 fps while its frame takes
+/// under 1/60 s) counted our wait in present as their own work. With this
+/// (quirks.rs; SWRC_PACE_AT_ACQUIRE=1 any title, SWRC_NO_PACE_AT_ACQUIRE=1
+/// off) present queues the frame and the next acquire waits for it.
+pub fn set_pace_at_acquire(on: bool) {
+    PACE_AT_ACQUIRE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn pace_at_acquire() -> bool {
+    (PACE_AT_ACQUIRE.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_PACE_AT_ACQUIRE")) && !crate::env_flag!("SWRC_NO_PACE_AT_ACQUIRE")
+}
+
+/// nvnWindowAcquireTexture: the wait the last present left, done once the
+/// kernel lock is released (as a present's own).
+pub fn acquire_waits() {
+    if !pace_at_acquire() {
+        return;
+    }
+    let (t, vb, n) = std::mem::take(&mut *DEFERRED.lock().unwrap());
+    if let Some(t) = t {
+        PACE_UNTIL.with(|p| p.set(Some(t)));
+    }
+    if let Some(v) = vb {
+        PACE_VBLANK.with(|p| p.set(Some(v)));
+    }
+    if n != 0 {
+        wait_after_unlock_for(n, "wait: frames ahead");
+    }
 }
 
 /// SWRC_FRAMETIMES: a histogram of the time between presents as the title
@@ -1317,7 +1363,11 @@ pub fn handler(name: &str) -> Option<Handler> {
                 p.pop_front();
             }
             if p.len() == depth {
-                wait_after_unlock_for(p[0], "wait: frames ahead");
+                if pace_at_acquire() {
+                    DEFERRED.lock().unwrap().2 = p[0];
+                } else {
+                    wait_after_unlock_for(p[0], "wait: frames ahead");
+                }
             }
         }),
         // WriteTexels / ReadTexels(texture, view, const NVNcopyRegion *region, data)

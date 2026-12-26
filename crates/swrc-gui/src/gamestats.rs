@@ -23,7 +23,7 @@
 //! from outside.
 //!
 //! Every session is sent, however short (a game that stops at once is
-//! what most needs fixing); one under two minutes as 0 minutes. Not sent:
+//! what most needs fixing); one under a minute as 0, one to two as 1. Not sent:
 //! anything while a test switch (`SWRC_...` in the environment) is set.
 
 use crate::runtimes::End;
@@ -31,12 +31,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use swrc_profiles::gamestats::{self as fmt, Cpu, Crash, CrashKind, Failure, Game, Place, Prepare, PrepareError, Report, Run, Session, Step, System, Version};
 
 /// The question, as players see it.
 pub const TITLE: &str = "Help make Homeport better?";
-pub const QUESTION: &str = "If you say yes, Homeport sends us a short report after you play or prepare a game: which game (for one Homeport doesn't support yet, its title ID and version number), how smoothly it ran, whether it crashed, how much space it needed if your drive was too small, and what kind of computer you have. We only use it to improve performance and fix crashes, and it really helps us, since we can't test every computer ourselves.";
+pub const QUESTION: &str = "If you say yes, Homeport sends us a short report after you play a game (however briefly: a game that stops soon after it starts is what we most need to hear about) or prepare one: which game (for one Homeport doesn't support yet, its title ID and version number), how smoothly it ran, whether it crashed, and what kind of computer you have, with its system version. When something fails, the report also says what we need to find out why: the step and error code, the compiler and its version, free memory and drive space, and for a crash, the places in the game's code. We only use it to improve performance and fix problems, and it really helps us, since we can't test every computer ourselves. When something fails you can also choose to send us its log, after reading it.";
 pub const NEVER: &str = "No names, no files, no saves, nothing you type.";
 pub const LATER: &str = "You can change this at any time: Set up a game, or Menu > Game stats in full screen.";
 pub const SEE: &str = "See exactly what is sent";
@@ -44,28 +44,30 @@ pub const YES: &str = "Yes, send stats";
 pub const NO: &str = "No, don't send";
 /// Over and under the example.
 pub const EXAMPLE: &str = "An example with a made-up session and graphics card. After you play, this and nothing else is sent:";
-pub const EXAMPLE_MORE: &str = "After preparing a game: the part above \"session\", how long it took, and if it failed, at which step and why (for a drive too small, the GB needed and free). Numbers are rounded, and an unusual graphics card is only \"other\". A game Homeport doesn't support yet is only its title ID and version number, never its name or file. Our server sees your internet address while it answers, as any website does, and doesn't store it.";
+pub const EXAMPLE_MORE: &str = "After preparing a game: the part above \"session\", how long it took, and if it failed, at which step and why, the step's exit code, the C compiler and its main version, free memory (then and at its lowest during the step) and the most the step itself used and free space on the games drive in whole GB, and for a build, the number of the file that failed. Numbers are rounded, and an unusual graphics card is only \"other\". A game Homeport doesn't support yet is only its title ID and version number, never its name or file. Our server sees your internet address while it answers, as any website does, and doesn't store it.";
 /// Beside the switch.
 pub const SWITCH: &str = "Send game stats";
-pub const SWITCH_MORE: &str = "Off unless you tick it. Sends how smoothly your games run and whether they crash, with the kind of computer you have. No names, no files, no saves, nothing you type. Unticking it deletes what wasn't sent yet.";
+pub const SWITCH_MORE: &str = "Off unless you tick it. Sends how smoothly your games run, whether they crash and why something failed, with the kind of computer you have. No names, no files, no saves, nothing you type. Unticking it deletes what wasn't sent yet.";
 
 /// The question is shown at most this often for one `CONSENT`.
 const TIMES: u64 = 2;
 const MAX_A_DAY: u64 = 6;
 const MAX_WAITING: usize = 20;
 const KEEP_DAYS: u64 = 7;
-/// A shorter session is sent as 0 minutes ("under 2 min").
+/// A shorter session is sent as one of two buckets: under a minute (0) and
+/// one to two (1).
 const SHORTEST: u64 = 120;
 
 /// The minutes a session is sent with (rounded to 5 later, in the report):
-/// 0 for one under two minutes, else to the nearest minute and at least 3,
-/// so 5 or more (2 minutes rounded to 5 was 0, which said "under 2" of
-/// sessions that weren't). The server takes both as they are.
+/// 0 under a minute, 1 under two, else to the nearest minute and at least
+/// 3, so 5 or more (2 minutes rounded to 5 was 0). A 1 needs a server of
+/// 0.4.6 (older ones refuse the report).
 fn played_minutes(secs: u64) -> u32 {
-    if secs < SHORTEST {
-        return 0;
+    match secs {
+        0..60 => 0,
+        60..SHORTEST => 1,
+        _ => ((secs.saturating_add(30) / 60).min(u32::MAX as u64) as u32).max(3),
     }
-    ((secs.saturating_add(30) / 60).min(u32::MAX as u64) as u32).max(3)
 }
 
 fn path() -> Option<PathBuf> {
@@ -178,8 +180,144 @@ fn testing() -> bool {
     std::env::vars_os().any(|(k, _)| k.to_string_lossy().to_ascii_uppercase().starts_with("SWRC_"))
 }
 
-fn sending() -> bool {
+pub fn sending() -> bool {
     !testing() && on()
+}
+
+/// The system and its version (consent 3), worked out once.
+pub fn os() -> Option<fmt::Os> {
+    static OS: std::sync::OnceLock<Option<fmt::Os>> = std::sync::OnceLock::new();
+    *OS.get_or_init(read_os)
+}
+
+#[cfg(windows)]
+fn read_os() -> Option<fmt::Os> {
+    use std::os::windows::process::CommandExt;
+    // "CurrentBuildNumber    REG_SZ    26100"
+    let out = Command::new("reg")
+        .args(["query", r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "/v", "CurrentBuildNumber"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let build = text.lines().find(|l| l.contains("CurrentBuildNumber"))?.split_whitespace().last()?.parse().ok();
+    Some(fmt::Os { name: fmt::OsName::Windows, major: Some(10), minor: Some(0), build, kernel_major: None, kernel_minor: None })
+}
+
+#[cfg(not(windows))]
+fn read_os() -> Option<fmt::Os> {
+    let release = std::fs::read_to_string("/etc/os-release").or_else(|_| std::fs::read_to_string("/usr/lib/os-release")).unwrap_or_default();
+    let field = |k: &str| release.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(|v| v.trim().trim_matches('"').to_string());
+    let mut name = fmt::OsName::of(&field("ID").unwrap_or_default());
+    if name == fmt::OsName::Other {
+        name = field("ID_LIKE").unwrap_or_default().split_whitespace().map(fmt::OsName::of).find(|o| *o != fmt::OsName::Other).unwrap_or(fmt::OsName::Other);
+    }
+    let (major, minor) = field("VERSION_ID").map(|v| fmt::Os::two_numbers(&v)).unwrap_or((None, None));
+    let (kernel_major, kernel_minor) = std::fs::read_to_string("/proc/sys/kernel/osrelease").map(|k| fmt::Os::two_numbers(&k)).unwrap_or((None, None));
+    Some(fmt::Os { name, major, minor, build: None, kernel_major, kernel_minor })
+}
+
+/// The least free memory seen while the step that runs now runs, and the
+/// most the step's own program used (bytes).
+static LOWEST_FREE: AtomicU64 = AtomicU64::new(u64::MAX);
+static STEP_PEAK: AtomicU64 = AtomicU64::new(0);
+
+/// The most memory process `pid` has used so far (its peak working set or
+/// high-water mark), bytes.
+#[cfg(windows)]
+fn process_peak(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a handle opened here and closed below; a struct of plain numbers.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let ok = GetProcessMemoryInfo(h, &mut c, c.cb);
+        CloseHandle(h);
+        (ok != 0).then_some(c.PeakWorkingSetSize as u64)
+    }
+}
+
+#[cfg(not(windows))]
+fn process_peak(pid: u32) -> Option<u64> {
+    let t = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let kb: u64 = t.lines().find_map(|l| l.strip_prefix("VmHWM:"))?.trim().trim_end_matches("kB").trim().parse().ok()?;
+    Some(kb * 1024)
+}
+
+/// Watches free memory while a step runs (every second, until dropped):
+/// the least there was goes with a failure's report.
+pub struct StepWatch(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+
+impl StepWatch {
+    /// `child`: the step's program, once it has started.
+    pub fn start(child: std::sync::Arc<Mutex<Option<u32>>>) -> StepWatch {
+        LOWEST_FREE.store(u64::MAX, Ordering::SeqCst);
+        STEP_PEAK.store(0, Ordering::SeqCst);
+        // Watched with game stats off too: the player's own error message
+        // says how much memory there was (advice.rs); it is sent only with
+        // game stats on.
+        let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let still = on.clone();
+        let _ = std::thread::Builder::new().name("step-memory".into()).spawn(move || {
+            while still.load(Ordering::SeqCst) {
+                if let Some((_, free)) = swrc_recomp::compile::memory_status() {
+                    LOWEST_FREE.fetch_min(free, Ordering::SeqCst);
+                }
+                let pid = *child.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(peak) = pid.and_then(process_peak) {
+                    STEP_PEAK.fetch_max(peak, Ordering::SeqCst);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
+        StepWatch(Some(on))
+    }
+}
+
+impl Drop for StepWatch {
+    fn drop(&mut self) {
+        if let Some(on) = &self.0 {
+            on.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The least free memory while the last step ran, and the most its program
+/// used (bytes; None: not measured).
+pub fn step_memory() -> (Option<u64>, Option<u64>) {
+    (Some(LOWEST_FREE.load(Ordering::SeqCst)).filter(|b| *b != u64::MAX), Some(STEP_PEAK.load(Ordering::SeqCst)).filter(|b| *b > 0))
+}
+
+/// Free space on the drive of `folder` (or of the nearest folder above it
+/// that is there yet), whole GB.
+fn disk_free_gb(folder: &Path) -> Option<u32> {
+    let there = folder.ancestors().find(|p| p.exists())?;
+    crate::library::free_space(there).map(|(free, _)| (free >> 30) as u32)
+}
+
+/// "Compiler: clang 19.1" (swrc build's own line): the kind and main version.
+fn compiler_of(log: &str) -> Option<(fmt::CompilerKind, Option<u16>)> {
+    let line = log.lines().rev().find_map(|l| l.trim().strip_prefix("Compiler: "))?;
+    let (kind, version) = line.split_once(' ').unwrap_or((line, ""));
+    let kind = fmt::CompilerKind::ALL.iter().copied().find(|k| k.text() == kind).unwrap_or(fmt::CompilerKind::Other);
+    Some((kind, fmt::Os::two_numbers(version).0))
+}
+
+/// A failed build: the number of the converted-code file the compiler
+/// stopped at (the last "swrc_funcs_<n>.c" said with an error).
+fn failed_file(log: &str) -> Option<u32> {
+    log.lines().rev().filter(|l| l.to_ascii_lowercase().contains("error")).find_map(|l| {
+        let at = l.find("swrc_funcs_")? + "swrc_funcs_".len();
+        let digits: String = l[at..].chars().take_while(char::is_ascii_digit).collect();
+        l[at + digits.len()..].starts_with(".c").then(|| digits.parse().ok()).flatten()
+    })
 }
 
 pub fn system() -> System {
@@ -205,6 +343,7 @@ fn report(version: Option<Version>, game: Game) -> Report {
         cpu: Cpu::here(),
         memory_gb: memory_gb(),
         game,
+        os: os(),
         session: None,
         prepare: None,
     }
@@ -214,7 +353,8 @@ fn report(version: Option<Version>, game: Game) -> Report {
 /// lines.
 pub fn example() -> String {
     let r = report(None, Game::OTHER);
-    serde_json::to_string_pretty(&Report::example(r.homeport, r.system, r.cpu, r.memory_gb)).unwrap_or_default()
+    let e = Report::example(r.homeport, r.system, r.cpu, r.memory_gb);
+    serde_json::to_string_pretty(&Report { os: r.os.or(e.os), ..e }).unwrap_or_default()
 }
 
 /// The game in `folder`, if it is in the supported table (and its update).
@@ -233,6 +373,8 @@ fn figures() -> Option<PathBuf> {
 /// What a game starts with when the player said yes (else nothing).
 /// `folder`: the game's; `version`: the Homeport version that plays it.
 pub fn game_env(folder: &Path, version: &str) -> Vec<(String, String)> {
+    // Nothing is sent while it plays (what is on its way goes on).
+    GAME_ON.store(true, Ordering::SeqCst);
     if !sending() {
         return Vec::new();
     }
@@ -265,6 +407,9 @@ fn unix_of(t: std::io::Result<std::time::SystemTime>) -> Option<u64> {
 
 /// The game hasn't written its figures for this long: it has ended.
 const STILL_WRITING: u64 = 60;
+/// A session's Homeport that still seems to run, but whose game wrote
+/// nothing for this long, is gone: its process number is someone else's.
+const NUMBER_REUSED: u64 = 12 * 3600;
 
 /// Reports of sessions whose Homeport ended before its game did, or with
 /// it (`alive`: whether a process still runs), from what they left in
@@ -296,7 +441,11 @@ fn recover(dir: &Path, now: u64, alive: &dyn Fn(u32) -> bool) -> Vec<Report> {
             forget();
             continue;
         }
-        if pid == std::process::id() || alive(pid) || now.saturating_sub(last) < STILL_WRITING {
+        // A Homeport with that number that wrote nothing for half a day is
+        // another program (Windows hands out numbers again soon): the
+        // session would wait a week and be deleted unsent.
+        let quiet = now.saturating_sub(last);
+        if pid == std::process::id() || (alive(pid) && quiet < NUMBER_REUSED) || quiet < STILL_WRITING {
             continue;
         }
         // Claimed by its new name: another Homeport can't report it too.
@@ -362,8 +511,20 @@ fn ending(end: End, code: Option<i32>, noted: Option<Crash>) -> (fmt::End, Optio
         End::Closed => (fmt::End::Closed, None),
         End::Stopped => (fmt::End::Killed, None),
         End::Crashed => {
-            // 101: a Rust program's own error.
-            let kind = if code == Some(101) { CrashKind::Homeport } else { CrashKind::Unknown };
+            // Nothing noted (the game ended before it could): what the
+            // system said of it (`errors::exit_code`: a Linux signal is 128
+            // plus its number). 101: a Rust program's own error.
+            use fmt::Code as C;
+            let kind = match crate::errors::code_of(code) {
+                Some(C::Panic) => CrashKind::Homeport,
+                Some(C::AccessViolation) => CrashKind::BadMemory,
+                Some(C::StackOverflow) => CrashKind::StackOverflow,
+                Some(C::IllegalInstruction) => CrashKind::BadInstruction,
+                Some(C::Division) => CrashKind::Division,
+                Some(C::NoMemory) => CrashKind::OutOfMemory,
+                Some(C::Abort | C::HeapCorruption) => CrashKind::Aborted,
+                _ => CrashKind::Unknown,
+            };
             (fmt::End::Crashed, Some(noted.unwrap_or(Crash::new(kind, Place::Other, None))))
         }
     }
@@ -372,6 +533,7 @@ fn ending(end: End, code: Option<i32>, noted: Option<Crash>) -> (fmt::End, Optio
 /// After a game: its report joins those waiting (`send_waiting` is next, on
 /// a thread of its own). `version`: the Homeport version that played it.
 pub fn after_play(folder: &Path, end: End, code: Option<i32>, version: &str, secs: u64) {
+    game_over();
     if !sending() {
         return;
     }
@@ -391,26 +553,115 @@ pub fn after_play(folder: &Path, end: End, code: Option<i32>, version: &str, sec
     wait(&r);
 }
 
-/// After a Prepare that ended by itself (not one the player stopped).
-/// `log`: what the steps said (only the disk space check's two sizes are
-/// read from it).
-pub fn after_prepare(folder: &Path, secs: u64, failed: Option<(&str, crate::errors::Explanation)>, log: &str) {
+/// After a Prepare that ended by itself, or failed (`failed`: why, from
+/// `errors::reason`; a Cancel is `cancelled`). `log`: what the steps said
+/// (only the disk space check's two sizes are read from it).
+pub fn after_prepare(folder: &Path, secs: u64, failed: Option<crate::errors::Reason>, log: &str) {
     if !sending() {
         return;
     }
-    let mut r = report(None, game_of(folder));
-    let failed = failed.map(|(step, why)| {
-        let mut f = Failure::new(step_of(step), error_of(&why));
-        if f.error == PrepareError::NotEnoughSpace {
-            (f.need_gb, f.free_gb) = space_sizes(log).unzip();
-        }
-        f
-    });
+    let mut r = report(None, prepared_game(folder, failed));
+    let failed = failed.map(|why| failure(folder, why, log));
     r.prepare = Some(Prepare { minutes: (secs / 60) as u32, ok: failed.is_none(), failed });
     std::thread::spawn(move || {
         wait(&r);
         send_waiting();
     });
+}
+
+/// What failed, with what helps find out why (consent 3): the step's exit
+/// code, the compiler, memory then and at its lowest, the drive's free
+/// space, a build's failing file.
+fn failure(folder: &Path, why: crate::errors::Reason, log: &str) -> Failure {
+    let mut f = Failure { code: why.code, exit: why.exit, ..Failure::new(why.step, why.error) };
+    if f.error == PrepareError::NotEnoughSpace {
+        (f.need_gb, f.free_gb) = space_sizes(log).unzip();
+    }
+    if matches!(f.step, Step::Build | Step::Compiler) {
+        if let Some((kind, major)) = compiler_of(log) {
+            (f.compiler, f.compiler_major) = (Some(kind), major);
+        }
+        f.file = failed_file(log).filter(|_| f.step == Step::Build);
+    }
+    if !matches!(f.error, PrepareError::Cancelled) && f.step != Step::Version {
+        let gb = |b: u64| (b >> 30) as u32;
+        f.memory_free_gb = swrc_recomp::compile::memory_status().map(|(_, free)| gb(free));
+        f.memory_low_gb = Some(LOWEST_FREE.load(Ordering::SeqCst)).filter(|b| *b != u64::MAX).map(gb);
+        // Rounded up: a step that died at 12.6 GB used 13.
+        f.step_peak_gb = Some(STEP_PEAK.load(Ordering::SeqCst)).filter(|b| *b > 0).map(|b| b.div_ceil(1 << 30) as u32);
+        f.disk_free_gb = disk_free_gb(folder);
+    }
+    f
+}
+
+/// "Send the log": the end of what the steps (or the game) said, as it will
+/// be sent; the player reads it first.
+pub fn log_to_send(log: &str) -> String {
+    let known = swrc_profiles::scrub::Known::here();
+    let text = swrc_profiles::scrub::scrub(swrc_profiles::scrub::tail(log, swrc_profiles::scrub::MAX_LOG * 2), &known);
+    swrc_profiles::scrub::tail(&text, swrc_profiles::scrub::MAX_LOG).to_string()
+}
+
+/// The report a sent log goes with: a Prepare's failure, or a game that
+/// stopped (`played`: minutes).
+pub fn log_report(folder: &Path, why: crate::errors::Reason, played: Option<u32>, log: &str) -> Report {
+    let mut r = report(None, prepared_game(folder, Some(why)));
+    match played {
+        Some(minutes) => {
+            r.session = Some(Session { minutes, mods: crate::mods::list(folder).iter().any(|m| m.on), run: Run::default(), end: fmt::End::Crashed, crash: None });
+        }
+        None => r.prepare = Some(Prepare { minutes: 0, ok: false, failed: Some(failure(folder, why, log)) }),
+    }
+    r.rounded()
+}
+
+/// Sends a log the player chose to send, with its report (curl, as
+/// reports go). Err: why not, in plain words.
+pub fn send_log(r: &Report, log: &str) -> Result<(), String> {
+    if !sending() {
+        return Err("Game stats are off.".into());
+    }
+    let body = serde_json::to_string(&fmt::LogUpload { report: r.rounded(), log: log.to_string() }).map_err(|_| "Couldn't make the upload.".to_string())?;
+    let test = std::env::var("HOMEPORT_STATS_URL").ok().filter(|u| u.starts_with("http://127.0.0.1:"));
+    let url = format!("{}{}", test.as_deref().unwrap_or(crate::warmshare::DEFAULT_SERVER), fmt::LOG_PATH);
+    let mut c = Command::new("curl");
+    c.args(["-q", "-s", "-o", if cfg!(windows) { "NUL" } else { "/dev/null" }, "-w", "%{http_code}", "-A", "Homeport"])
+        .args(["--connect-timeout", "5", "--max-time", "30", "-H", "Content-Type: application/json", "--data-binary", "@-", &url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = c.spawn().map_err(|_| "Couldn't start curl.".to_string())?;
+    if let Some(mut i) = child.stdin.take() {
+        let _ = i.write_all(body.as_bytes());
+    }
+    let code = child.wait_with_output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).unwrap_or_default();
+    match code.as_str() {
+        "200" => Ok(()),
+        "429" => Err("Sent too many logs for now: try again in an hour.".into()),
+        "503" => Err("The server takes no more logs today: try again tomorrow.".into()),
+        "000" | "" => Err("No connection to Homeport's server.".into()),
+        c => Err(format!("The server refused it ({c}).")),
+    }
+}
+
+/// The game of a Prepare: the version swrc's version check found when it
+/// refused it (the folder has no meta.json yet), else the folder's.
+fn prepared_game(folder: &Path, failed: Option<crate::errors::Reason>) -> Game {
+    match failed.and_then(|f| f.game) {
+        Some((title, version)) => Game::of(title, version),
+        None => game_of(folder),
+    }
+}
+
+/// The player pressed Cancel during Prepare, at `step` (its heading).
+pub fn prepare_cancelled(folder: &Path, secs: u64, step: &str) {
+    let why = crate::errors::Reason { step: crate::errors::step_of(step), error: PrepareError::Cancelled, code: None, exit: None, game: None };
+    after_prepare(folder, secs, Some(why), "");
 }
 
 /// Prepare refused before it started: a game, or a version of it, that
@@ -436,7 +687,13 @@ fn refusal(title: Option<u64>, version: Option<u32>, sent: &mut Vec<Game>) -> Op
     }
     sent.push(game);
     let mut r = report(None, game);
-    r.prepare = Some(Prepare { minutes: 0, ok: false, failed: Some(Failure::new(Step::Other, PrepareError::NotSupported)) });
+    // As swrc's version check says it (support::Refusal::word).
+    let error = match (title, version) {
+        (Some(t), Some(0)) if crate::games::is_supported(t) => PrepareError::MissingUpdate,
+        (Some(t), Some(_)) if crate::games::is_supported(t) => PrepareError::WrongUpdate,
+        _ => PrepareError::NotSupported,
+    };
+    r.prepare = Some(Prepare { minutes: 0, ok: false, failed: Some(Failure::new(Step::Version, error)) });
     Some(r)
 }
 
@@ -452,25 +709,6 @@ fn space_sizes(log: &str) -> Option<(u32, u32)> {
     // (A drive's name may say "has" too: the last one.)
     let free = line.rsplit_once(" GB free")?.0.rsplit_once(" has ")?.1.trim().parse::<f64>().ok()?;
     Some((need.ceil() as u32, free.floor() as u32))
-}
-
-fn step_of(title: &str) -> Step {
-    match title {
-        "Extract" => Step::Extract,
-        "Recompile" => Step::Recompile,
-        "Build" => Step::Build,
-        "Console fonts" => Step::Fonts,
-        "C compiler" => Step::Compiler,
-        "Disk space" => Step::Space,
-        "Shaders" => Step::Shaders,
-        "Code modules" => Step::Modules,
-        "Tidy up" => Step::TidyUp,
-        _ => Step::Other,
-    }
-}
-
-fn error_of(why: &crate::errors::Explanation) -> PrepareError {
-    crate::errors::kind(why)
 }
 
 fn day() -> u64 {
@@ -519,7 +757,16 @@ fn address() -> String {
     format!("{}{}", test.as_deref().unwrap_or(crate::warmshare::DEFAULT_SERVER), fmt::PATH)
 }
 
-/// Sends what waits (at Homeport's start, and after a game).
+/// A game started from this process plays (`game_env` to `game_over`).
+static GAME_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The game started from here has ended (or didn't start).
+pub fn game_over() {
+    GAME_ON.store(false, Ordering::SeqCst);
+}
+
+/// Sends what waits (at Homeport's start, also from a shortcut before its
+/// game starts, and after a game). Once a game starts the rest waits.
 pub fn send_waiting() {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -527,8 +774,14 @@ pub fn send_waiting() {
         for r in recover(&d, unix_now(), &process_alive) {
             wait_in(&d, &r.to_json(), day());
         }
-        send_from(&d, day(), &mut |json| on().then(|| post(&address(), json)));
+        send_from(&d, day(), &mut |json| on().then(|| unless_playing(json, &|j| post(&address(), j))));
     }
+}
+
+/// Sent with `post`, unless a game started from here plays now: then it
+/// waits for the next time.
+fn unless_playing(json: &str, post: &dyn Fn(&str) -> Sent) -> Sent {
+    if GAME_ON.load(Ordering::SeqCst) { Sent::Later } else { post(json) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -739,7 +992,7 @@ mod tests {
         let r = refusal(Some(0x0100_dead_beef_0000), Some(65536), &mut sent).unwrap();
         let json = r.to_json();
         assert!(json.contains(r#""game":{"id":"0100deadbeef0000","update":"other","version":65536}"#), "{json}");
-        assert!(json.contains(r#""failed":{"step":"other","error":"not supported"}"#), "{json}");
+        assert!(json.contains(r#""failed":{"step":"version check","error":"not supported"}"#), "{json}");
         assert_eq!(Report::parse(json.as_bytes()).map(|r| r.game), Ok(Game::of(0x0100_dead_beef_0000, 65536)));
         assert!(refusal(Some(0x0100_dead_beef_0000), Some(65536), &mut sent).is_none());
         // Another version of it, a supported game's unsupported update, and
@@ -747,8 +1000,70 @@ mod tests {
         assert!(refusal(Some(0x0100_dead_beef_0000), Some(131072), &mut sent).is_some());
         let r = refusal(Some(0x01008db008c2c000), Some(77), &mut sent).unwrap();
         assert!(r.to_json().contains(r#""game":{"id":"01008db008c2c000","update":"other","version":77}"#));
+        assert!(r.to_json().contains(r#""failed":{"step":"version check","error":"wrong update"}"#), "{}", r.to_json());
+        let r = refusal(Some(0x01004a4010fea000), Some(0), &mut sent).unwrap();
+        assert!(r.to_json().contains(r#""game":{"id":"01004a4010fea000","update":"other","version":0}"#), "{}", r.to_json());
+        assert!(r.to_json().contains(r#""error":"missing update""#));
         let r = refusal(Some(0x0100_dead_beef_0000), None, &mut sent).unwrap();
         assert!(r.to_json().contains(r#""game":{"id":"0100deadbeef0000","update":"other"}"#));
+    }
+
+    /// Consent 3's details of a failed build, from the log's fixed lines.
+    #[test]
+    fn a_failed_builds_details() {
+        let log = "── Build ──\nCompiler: clang 19.1\nswrc_funcs_3.c: ok\nswrc_funcs_41.c:120:5: error: use of undeclared identifier 'x'\n1 error generated.\n";
+        assert_eq!(compiler_of(log), Some((fmt::CompilerKind::Clang, Some(19))));
+        assert_eq!(compiler_of("Compiler: msvc 19.44"), Some((fmt::CompilerKind::Msvc, Some(19))));
+        assert_eq!(compiler_of("Compiler: tcc"), Some((fmt::CompilerKind::Other, None)));
+        assert_eq!(failed_file(log), Some(41));
+        assert_eq!(failed_file(r"A:\x\swrc_funcs_7.c(1201): error C2065"), Some(7));
+        assert_eq!(failed_file("swrc_funcs_9.h: error"), None);
+        let d = dir("build-failed");
+        std::fs::create_dir_all(&d).unwrap();
+        let why = crate::errors::reason("Build", Some(1), log);
+        let f = failure(&d, why, log);
+        assert_eq!((f.step, f.error, f.exit, f.compiler, f.compiler_major, f.file), (Step::Build, PrepareError::CompilerFailed, Some(1), Some(fmt::CompilerKind::Clang), Some(19), Some(41)));
+        assert!(f.memory_free_gb.is_some() && f.disk_free_gb.is_some(), "{f:?}");
+        // This test program's own peak memory, as a step's is read.
+        assert!(process_peak(std::process::id()).is_some_and(|b| b > 1 << 20));
+        let os = os().unwrap();
+        assert_eq!(os.name == fmt::OsName::Windows, cfg!(windows), "{os:?}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// "Send the log": scrubbed, and its report reads back on the server.
+    #[test]
+    fn a_log_to_send_is_scrubbed_and_goes_with_its_report() {
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap();
+        let text = log_to_send(&format!("── Recompile ──\nopening {home}/Games/x.nsp failed\nerror: out of memory\n"));
+        assert!(!text.contains(&home) && text.contains("opening <path> failed"), "{text}");
+        let d = dir("log-report");
+        let why = crate::errors::reason("Recompile", Some(137), "error: out of memory");
+        let r = log_report(&d, why, None, "");
+        let up = fmt::LogUpload { report: r, log: text };
+        assert!(fmt::LogUpload::parse(serde_json::to_string(&up).unwrap().as_bytes()).is_ok());
+        let r = log_report(&d, why, Some(12), "");
+        assert!(r.session.is_some() && Report::parse(r.to_json().as_bytes()).is_ok());
+    }
+
+    /// 0.4.4's "Bayonetta 3 other ... failed at space: not supported": swrc's
+    /// version check refused it in the disk space step, before meta.json.
+    /// Now the step is the version check, the reason says which, and the
+    /// version found is in the report.
+    #[test]
+    fn a_refusal_in_a_step_names_the_version_check_and_the_version() {
+        let d = dir("refused-in-step");
+        std::fs::create_dir_all(&d).unwrap();
+        let log = "── Disk space ──\nVersion check: missing update, title 01004a4010fea000, version 0\nerror: Bayonetta 3 needs update 1.2.0; your files are 1.0.0 (no update). Add the 1.2.0 update file and press Prepare game again.\n(Homeport only prepares the games and game versions it supports.)\n";
+        let why = crate::errors::reason("Disk space", Some(1), log);
+        assert_eq!((why.step, why.error, why.code, why.game), (Step::Version, PrepareError::MissingUpdate, None, Some((0x01004a4010fea000, 0))));
+        let mut r = report(None, prepared_game(&d, Some(why)));
+        r.prepare = Some(Prepare { minutes: 0, ok: false, failed: Some(failure(&d, why, log)) });
+        let json = r.to_json();
+        assert!(json.contains(r#""game":{"id":"01004a4010fea000","update":"other","version":0}"#), "{json}");
+        assert!(json.contains(r#""failed":{"step":"version check","error":"missing update"}"#), "{json}");
+        assert_eq!(Report::parse(json.as_bytes()), Ok(r.rounded()));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     /// A folder, a mod and a dump named after someone: nothing of it is in
@@ -816,12 +1131,12 @@ mod tests {
         touch(&d.join("playing-4005.crash"), 9 * 60);
         let got = recover(&d, now, &|pid| pid == 4002);
         assert_eq!(got.len(), 3, "{got:?}");
-        let killed = got.iter().find_map(|r| r.session.filter(|s| s.end == fmt::End::Killed && s.minutes > 0)).unwrap();
+        let killed = got.iter().find_map(|r| r.session.filter(|s| s.end == fmt::End::Killed && s.minutes > 1)).unwrap();
         assert_eq!((killed.minutes, killed.run, killed.crash), (25, figures, None));
-        let short = got.iter().find_map(|r| r.session.filter(|s| s.end == fmt::End::Killed && s.minutes == 0));
+        let short = got.iter().find_map(|r| r.session.filter(|s| s.end == fmt::End::Killed && s.minutes == 1));
         assert_eq!(short.map(|s| s.crash), Some(None), "the minute, stopped from outside");
         let crashed = got.iter().find_map(|r| r.session.filter(|s| s.end == fmt::End::Crashed)).unwrap();
-        assert_eq!((crashed.minutes, crashed.crash), (0, Some(crash)));
+        assert_eq!((crashed.minutes, crashed.crash), (1, Some(crash)));
         assert!(got.iter().all(|g| (g.game, g.cpu, g.homeport) == (r.game, r.cpu, r.homeport)));
         assert!(got.iter().all(|g| Report::parse(g.to_json().as_bytes()).is_ok()));
         // What was reported is gone; the others wait.
@@ -829,6 +1144,10 @@ mod tests {
         left.sort();
         assert_eq!(left, ["playing-4002.json", "playing-4002.start", "playing-4003.json", "playing-4003.start"]);
         assert!(recover(&d, now, &|pid| pid == 4002).is_empty(), "not twice");
+        // Its Homeport's number taken by another program half a day on:
+        // reported after all.
+        let later = recover(&d, now + NUMBER_REUSED + 60, &|pid| pid == 4002);
+        assert_eq!(later.len(), 2, "{later:?}");
         // A week on, its Homeport still there or not: gone, unsent.
         assert!(recover(&d, now + (KEEP_DAYS + 1) * 86400, &|_| true).is_empty());
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
@@ -840,19 +1159,19 @@ mod tests {
     #[test]
     fn minutes_played_are_never_zero_once_sent() {
         let sent = |secs: u64| {
-            let mut r = Report::example(Version(0, 4, 5), System::Windows, Cpu::Other, 16);
+            let mut r = Report::example(Version(0, 4, 6), System::Windows, Cpu::Other, 16);
             r.session.as_mut().unwrap().minutes = played_minutes(secs);
             let r = Report::parse(r.to_json().as_bytes()).unwrap();
             r.session.unwrap().minutes
         };
         assert_eq!([120, 150, 179, 299, 7 * 60 + 40, 25 * 60, 5 * 3600].map(sent), [5, 5, 5, 5, 10, 25, 240]);
-        assert_eq!([0, 5, 60, 119].map(sent), [0; 4]);
+        assert_eq!([0, 5, 59, 60, 119].map(sent), [0, 0, 0, 1, 1]);
         // Short ones as they go: stopped before a first picture, crashed,
         // closed. (PLAYSTATS_DUMP=<folder>: written there, to try them on
         // a server.)
         let mut all = Vec::new();
         for (end, crash, picture) in [(fmt::End::Killed, None, None), (fmt::End::Crashed, Some(Crash::new(CrashKind::BadMemory, Place::Game, Some(0x8000000))), Some(3)), (fmt::End::Closed, None, Some(9))] {
-            let mut r = report(Version(0, 4, 5).into(), Game::of(0x01008db008c2c000, 458752));
+            let mut r = report(Version(0, 4, 6).into(), Game::of(0x01008db008c2c000, 458752));
             r.session = Some(Session { minutes: played_minutes(40), mods: false, run: Run { first_picture_s: picture, ..Run::default() }, end, crash });
             let json = r.to_json();
             assert_eq!(Report::parse(json.as_bytes()).map(|p| p.session.unwrap().minutes), Ok(0), "{json}");
@@ -863,6 +1182,32 @@ mod tests {
         }
     }
 
+    /// Before a shortcut's game starts, what waits goes; once it plays, the
+    /// rest stays for after it (none is lost).
+    #[test]
+    fn nothing_is_sent_while_a_game_from_here_plays() {
+        let d = dir("playing");
+        for _ in 0..3 {
+            wait_in(&d, &json_report(), 50);
+        }
+        let posted = std::cell::Cell::new(0);
+        let post = |_: &str| {
+            posted.set(posted.get() + 1);
+            // The game starts while the first one goes.
+            GAME_ON.store(true, Ordering::SeqCst);
+            Sent::Done
+        };
+        send_from(&d, 50, &mut |j| Some(unless_playing(j, &post)));
+        assert_eq!((posted.get(), waiting(&d).len()), (1, 2));
+        game_over();
+        send_from(&d, 50, &mut |j| Some(unless_playing(j, &post)));
+        game_over();
+        assert_eq!((posted.get(), waiting(&d).len()), (2, 1), "one, then the game again");
+        send_from(&d, 50, &mut |j| Some(unless_playing(j, &|_| Sent::Done)));
+        assert!(waiting(&d).is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
     fn endings() {
         let noted = Crash::new(CrashKind::BadMemory, Place::Game, Some(0x8000000));
@@ -870,7 +1215,7 @@ mod tests {
         assert_eq!(ending(End::Stopped, None, None), (fmt::End::Killed, None));
         assert_eq!(ending(End::Crashed, None, Some(noted)).1, Some(noted));
         assert_eq!(ending(End::Crashed, Some(101), None).1.unwrap().kind, CrashKind::Homeport);
-        assert_eq!(step_of("Build"), Step::Build);
+        assert_eq!(crate::errors::step_of("Build"), Step::Build);
         let said = "error: Not enough free space on drive D: to prepare this game: it needs about 40.2 GB (game files 14.8 GB, converted code about 9.0 GB, 2.0 GB to spare), and drive D: has 12.6 GB free. Free up 27.6 GB there.";
         assert_eq!(space_sizes(&format!("── Disk space ──\n{said}\n")), Some((41, 12)));
         let linux = "error: Not enough free space on /run/media/deck/My Card (has 2 GB) to prepare this game: it needs about 7.5 GB (game files 5.0 GB), and /run/media/deck/My Card (has 2 GB) has 0.9 GB free.";

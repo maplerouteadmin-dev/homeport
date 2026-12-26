@@ -16,6 +16,17 @@ doesn't have. The server takes only 16 lowercase hex digits as an `id` (or
 "other") and only a number as `version`; 0.4.3's server refuses that field,
 so it must be updated before 0.4.4 goes out.
 
+From consent 3 (0.4.6) a failure carries `code`, `exit`, `compiler`,
+`compiler_major`, `memory_free_gb`, `memory_low_gb`, `disk_free_gb` and
+`file`; a report carries `os`; a crash in the game carries `trace` (six
+addresses or nulls); there are new steps ("version check"), reasons and
+crash kinds. And `POST /v1/stats/log` takes "Send the log": `{"report":
+<a report>, "log": "<at most 48 KB>"}` (strict schema, 3 an hour per address,
+100 a day), scrubbed again and posted as a text file beside the report's
+line. 0.4.4's server refuses all of that (and "dump can't be opened", for
+its apostrophe), so it must be updated before 0.4.6 goes out. The switch
+script for the live server is kept beside the release notes.
+
 ## 1. The channel and its webhook
 
 1. A Discord channel only the people who should see the stats can read.

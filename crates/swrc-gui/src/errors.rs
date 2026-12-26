@@ -1,4 +1,6 @@
-//! Plain-language child-process errors and the small clipboard report.
+//! What kind of failure a step had, from its exit code and what it said
+//! (the words the player reads are in advice.rs), and the scrubbing of
+//! the clipboard report.
 
 pub const DISCORD_ERROR_CHANNEL_URL: &str = "https://discord.com/channels/1583139524119109725/1584604422930178279";
 
@@ -19,7 +21,7 @@ const MEMORY: Explanation = Explanation {
     reason: "Preparing or playing this game needed more memory than was available.",
     suggestions: &["Close other large apps and try again.", "Restart the computer if memory is still low."],
 };
-const GRAPHICS_MEMORY: Explanation = Explanation {
+pub const GRAPHICS_MEMORY: Explanation = Explanation {
     what: "The game was closed because graphics memory was nearly full.",
     reason: "On this device a game that uses up its graphics memory can freeze the whole device until it is restarted, so Homeport closed the game just before that. A save that was being written was finished first; what was played since the last save is lost.",
     suggestions: &[
@@ -35,7 +37,7 @@ const KEYS: Explanation = Explanation {
 };
 const DUMP: Explanation = Explanation {
     what: "This game dump does not match what Homeport expected.",
-    reason: "It may be incomplete, an update instead of the base game, or a game version Homeport does not support yet.",
+    reason: "Its files are damaged, or the game and its update don't belong together (advice.rs says which).",
     suggestions: &["Check that the base game dump and its updates belong together.", "Use the supported game version, then press Prepare game again."],
 };
 const NOT_SUPPORTED: Explanation = Explanation {
@@ -56,7 +58,7 @@ const COMPILER_FAILED: Explanation = Explanation {
     reason: "The compiler stopped before the game program was ready.",
     suggestions: &["Press Prepare game again.", "Check that the drive has plenty of free space.", "Update Homeport if it fails again."],
 };
-const PREPARE_AGAIN: Explanation = Explanation {
+pub const PREPARE_AGAIN: Explanation = Explanation {
     what: "The game reached a part Homeport had not prepared yet.",
     reason: "Homeport learned about that part while the game was running.",
     suggestions: &["Press Prepare game again, then retry the same place."],
@@ -77,7 +79,7 @@ const DUMP_MISSING: Explanation = Explanation {
     suggestions: &["Check that the drive or card with the game is in, or choose the game file again.", "Then press Prepare game again."],
 };
 // The console fonts step (swrc fonts says which of these it was).
-const FONTS_NO_FIRMWARE: Explanation = Explanation {
+pub const FONTS_NO_FIRMWARE: Explanation = Explanation {
     what: "Homeport couldn't find your console's firmware to take the fonts from.",
     reason: "Games need the Switch's own fonts, and Homeport takes them from console firmware installed in an emulator (Ryujinx or a yuzu-family one), or from a folder you chose.",
     suggestions: &[
@@ -85,22 +87,27 @@ const FONTS_NO_FIRMWARE: Explanation = Explanation {
         "Or choose the firmware folder (or a folder of .bfttf fonts) in Troubleshooting tools, then press Prepare game again.",
     ],
 };
-const FONTS_KEYS: Explanation = Explanation {
+pub const FONTS_KEYS: Explanation = Explanation {
     what: "Homeport couldn't open the console firmware with your keys.",
     reason: "The firmware is probably newer than your prod.keys file.",
     suggestions: &["Dump fresh keys from your own console (or install the firmware that matches your keys).", "Then press Prepare game again."],
 };
-const FONTS_NONE: Explanation = Explanation {
+pub const FONTS_NONE: Explanation = Explanation {
     what: "Homeport found console firmware, but no fonts in it.",
     reason: "The folder may hold only part of the firmware, or not the console's system files.",
     suggestions: &["Install the whole firmware again in your emulator.", "Or choose a folder of .bfttf fonts in Troubleshooting tools, then press Prepare game again."],
 };
-const FONTS_UNREADABLE: Explanation = Explanation {
+pub const FONTS_UNREADABLE: Explanation = Explanation {
     what: "Homeport couldn't read the fonts in your console firmware.",
     reason: "A firmware file may be damaged, or of a newer kind Homeport can't read yet.",
     suggestions: &["Install the firmware again in your emulator.", "Update Homeport if it happens again."],
 };
-const FONTS_COPY: Explanation = Explanation {
+pub const FONTS_NO_ACCESS: Explanation = Explanation {
+    what: "Homeport isn't allowed to open your console firmware's files.",
+    reason: "The firmware's files may belong to another user (an emulator once run as administrator or root), or a sandbox (Flatpak, Snap) may hide them.",
+    suggestions: &["Give your user read access to the emulator's firmware folder, or choose a firmware folder you can read in Troubleshooting tools.", "Then press Prepare game again."],
+};
+pub const FONTS_COPY: Explanation = Explanation {
     what: "Homeport couldn't copy the fonts into the game's folder.",
     reason: "The folder may be read-only, or another program may hold it.",
     suggestions: &["Check that the game's folder can be written to.", "Then press Prepare game again."],
@@ -111,9 +118,9 @@ pub const NO_FIRMWARE_MESSAGE: &str = "Homeport needs your console's fonts, and 
                         Install your console's firmware in Ryujinx or a yuzu-family emulator, or choose the firmware \
                         folder (or a folder of .bfttf fonts) in Troubleshooting tools.";
 const UNKNOWN: Explanation = Explanation {
-    what: "Homeport could not finish this step.",
-    reason: "Something unexpected stopped it.",
-    suggestions: &["Try the step again.", "Update Homeport if it happens again."],
+    what: "Homeport couldn't finish this step, and doesn't know why.",
+    reason: "Nothing Homeport recognises stopped it, so it won't guess (advice.rs says what it does know).",
+    suggestions: &["Press Prepare game again once.", "If it stops at the same place again, send us the log."],
 };
 
 /// The explanation's kind, for game stats (none of its words).
@@ -132,9 +139,163 @@ pub fn kind(e: &Explanation) -> swrc_profiles::gamestats::PrepareError {
         FONTS_NO_FIRMWARE => P::NoFirmware,
         FONTS_KEYS => P::Keys,
         FONTS_NONE => P::NoFonts,
-        FONTS_UNREADABLE => P::FirmwareUnreadable,
+        FONTS_UNREADABLE | FONTS_NO_ACCESS => P::FirmwareUnreadable,
         FONTS_COPY => P::CopyFailed,
         _ => P::Other,
+    }
+}
+
+/// Why a step failed, for game stats: fixed words only (`swrc_profiles::
+/// gamestats`), never the log's text. `game`: the title ID and version
+/// swrc's version check found, when it refused the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reason {
+    pub step: swrc_profiles::gamestats::Step,
+    pub error: swrc_profiles::gamestats::PrepareError,
+    pub code: Option<swrc_profiles::gamestats::Code>,
+    /// The step's exit code (`exit_code`).
+    pub exit: Option<i32>,
+    pub game: Option<(u64, u32)>,
+}
+
+/// A step's exit code as a shell gives it: on Linux a signal is 128 plus
+/// its number (SIGKILL 137), so it isn't lost as "no code".
+pub fn exit_code(s: &std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = s.signal() {
+            return Some(128 + sig);
+        }
+    }
+    s.code()
+}
+
+/// The system's word for an exit code, if it is one we know.
+pub fn code_of(exit_code: Option<i32>) -> Option<swrc_profiles::gamestats::Code> {
+    use swrc_profiles::gamestats::Code as C;
+    let code = exit_code? as u32;
+    Some(match code {
+        1 => C::Exit1,
+        2 => C::Exit2,
+        101 => C::Panic,
+        0xC000_0005 => C::AccessViolation,
+        0xC000_00FD => C::StackOverflow,
+        0xC000_001D => C::IllegalInstruction,
+        0xC000_0094 => C::Division,
+        0xC000_0409 => C::Abort,
+        0xC000_0374 => C::HeapCorruption,
+        0xC000_0017 => C::NoMemory,
+        0xC000_013A | 0x4001_0004 => C::CtrlC,
+        // Linux signals, 128 + the number (`exit_code`).
+        _ if cfg!(unix) => match code.checked_sub(128).map(|s| s as i32) {
+            #[cfg(unix)]
+            Some(libc::SIGKILL) => C::Sigkill,
+            #[cfg(unix)]
+            Some(libc::SIGTERM) => C::Sigterm,
+            #[cfg(unix)]
+            Some(libc::SIGHUP) => C::Sighup,
+            #[cfg(unix)]
+            Some(libc::SIGINT) => C::Sigint,
+            #[cfg(unix)]
+            Some(libc::SIGSEGV | libc::SIGBUS) => C::AccessViolation,
+            #[cfg(unix)]
+            Some(libc::SIGILL) => C::IllegalInstruction,
+            #[cfg(unix)]
+            Some(libc::SIGFPE) => C::Division,
+            #[cfg(unix)]
+            Some(libc::SIGABRT) => C::Abort,
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// Why `step` failed, for game stats: `classify`'s kind, made more exact
+/// from the exit code and what the steps said.
+pub fn reason(step: &str, exit_code: Option<i32>, log: &str) -> Reason {
+    use swrc_profiles::gamestats::{Code as C, PrepareError as P, Step as S};
+    let explanation = classify(step, exit_code, log);
+    let mut error = kind(&explanation);
+    let mut code = code_of(exit_code);
+    let mut stage = step_of(step);
+    let mut game = None;
+    let text = log.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    let crashed = matches!(code, Some(C::AccessViolation | C::StackOverflow | C::IllegalInstruction | C::Division | C::Abort | C::HeapCorruption | C::Panic))
+        || has(&["panicked at", "segmentation fault", "host stack overflow"]);
+    // Prepare's version check refused the game (swrc says which, and the
+    // version it found); in the disk space or extract step.
+    if let Some((word, title, version)) = swrc_profiles::support::read_refusal_line(log).filter(|_| explanation == NOT_SUPPORTED) {
+        error = match word {
+            "missing update" => P::MissingUpdate,
+            "wrong update" => P::WrongUpdate,
+            "wrong build" => P::WrongBuild,
+            _ => P::NotSupported,
+        };
+        stage = S::Version;
+        game = Some((title, version));
+        code = None;
+    } else if explanation == NOT_SUPPORTED {
+        stage = S::Version;
+        code = None;
+    } else if matches!(error, P::Disk | P::NotEnoughSpace | P::DumpNotFound | P::Keys) || stage == S::Fonts && error != P::Other {
+        // Already exact.
+    } else if error == P::Memory {
+        if code.is_none() && has(&["memory allocation of"]) {
+            code = Some(C::Abort);
+        }
+    } else if has(&["cyclic redundancy", "(os error 23)", "(os error 1117)", "i/o device error", "input/output error"]) {
+        error = P::Unreadable;
+        code = Some(if has(&["cyclic redundancy", "(os error 23)"]) { C::Crc } else { C::Io });
+    } else if matches!(stage, S::Space | S::Extract | S::Other) && has(&["failed to fill whole buffer", "unexpected end of file", "unexpected eof"]) {
+        error = P::DumpDamaged;
+        code = Some(C::CutShort);
+    } else if error == P::Dump && has(&["do not match the dump's hashes", "the dump is damaged", "invalid nca", "bad nca"]) {
+        error = P::DumpDamaged;
+    } else if error == P::Dump
+        && has(&["not this game", "not the base game", "is dlc for another game", "has no add-on content", "has no update program", "not an .nsp or .xci dump", "not a game dump", "contains no program"])
+    {
+        error = P::WrongFile;
+    } else if has(&["read-only file system", "(os error 30)"]) {
+        error = P::NoWriteAccess;
+        code = Some(C::ReadOnly);
+    } else if !crashed && has(&["permission denied", "access is denied", "(os error 13)"]) && error != P::Dump {
+        error = P::NoWriteAccess;
+        code = Some(C::Denied);
+    } else if has(&["couldn't install microsoft's c++ build tools"]) {
+        error = P::CompilerSetup;
+    } else if has(&[
+        "clang frontend command failed due to signal",
+        "clang: error: unable to execute command",
+        "please submit a bug report",
+        "internal compiler error",
+        "cc1: out of memory",
+        "killed signal terminated program cc1",
+    ]) {
+        error = if has(&["cc1: out of memory", "killed signal terminated program cc1"]) { P::Memory } else { P::CompilerCrashed };
+    } else if crashed {
+        error = P::HomeportCrashed;
+    } else if matches!(code, Some(C::Sigterm | C::Sighup | C::Sigint | C::CtrlC)) {
+        error = P::Killed;
+    }
+    Reason { step: stage, error, code, exit: exit_code.filter(|c| *c != 0 && stage != S::Version), game }
+}
+
+/// A step's heading (as the log shows it) as a word of game stats.
+pub fn step_of(title: &str) -> swrc_profiles::gamestats::Step {
+    use swrc_profiles::gamestats::Step as S;
+    match title {
+        "Extract" => S::Extract,
+        "Recompile" => S::Recompile,
+        "Build" => S::Build,
+        "Console fonts" => S::Fonts,
+        "C compiler" => S::Compiler,
+        "Disk space" => S::Space,
+        "Shaders" => S::Shaders,
+        "Code modules" => S::Modules,
+        "Tidy up" => S::TidyUp,
+        _ => S::Other,
     }
 }
 
@@ -238,10 +399,17 @@ fn fonts(step: &str, text: &str) -> Option<Explanation> {
     }
     let said = text.rfind("── console fonts ──").map_or(text, |at| &text[at..]);
     let has = |w: &str| said.contains(w);
-    Some(if has("couldn't find console firmware") || has("no console firmware") {
+    let denied = has("permission denied") || has("access is denied") || has("(os error 13)");
+    Some(if has("no console firmware: can't read the folder") && denied {
+        FONTS_NO_ACCESS
+    } else if has("couldn't find console firmware") || has("no console firmware") {
         FONTS_NO_FIRMWARE
-    } else if has("none of the firmware's files open") {
+    } else if has("none of the firmware's files open") || has("the firmware needs newer keys") {
         FONTS_KEYS
+    } else if has("can't read the keys file") {
+        KEYS
+    } else if has("can't open the firmware's files") {
+        FONTS_NO_ACCESS
     } else if has("no font archives") {
         FONTS_NONE
     } else if has("can't read the firmware's") {
@@ -260,48 +428,12 @@ pub fn game_log_failed(log: &str) -> bool {
         .any(|sign| log.contains(sign))
 }
 
-pub fn text(explanation: Explanation) -> String {
-    let tries = explanation
-        .suggestions
-        .iter()
-        .enumerate()
-        .map(|(i, suggestion)| format!("{}. {suggestion}", i + 1))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("{}\n\nMost likely: {}\n\nTry this:\n{tries}", explanation.what, explanation.reason)
-}
-
 pub struct Details<'a> {
     pub title_id: Option<&'a str>,
     pub game_version: Option<&'a str>,
     pub os: &'a str,
     pub gpu: Option<&'a str>,
     pub log: &'a str,
-}
-
-/// Makes the clipboard text. Details are present only after explicit opt-in.
-pub fn report(version: &str, step: &str, explanation: Explanation, details: Option<Details<'_>>) -> String {
-    let mut out = format!(
-        "Homeport error\nHomeport version: {version}\nStep: {step}\n\nWhat happened: {}\nMost likely: {}\n",
-        explanation.what, explanation.reason
-    );
-    if let Some(details) = details {
-        out.push_str("\nDetails included by the user:\n");
-        if let Some(id) = details.title_id {
-            out.push_str(&format!("Game title id: {id}\n"));
-        }
-        if let Some(version) = details.game_version {
-            out.push_str(&format!("Game version: {version}\n"));
-        }
-        out.push_str(&format!("OS: {}\n", details.os));
-        if let Some(gpu) = details.gpu {
-            out.push_str(&format!("GPU: {gpu}\n"));
-        }
-        out.push_str("\nLast log lines:\n");
-        out.push_str(details.log);
-        out.push('\n');
-    }
-    scrub(&out)
 }
 
 /// The program's own last word on why it stopped (its "error: …" line), to
@@ -544,6 +676,64 @@ fn shorten_paths(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Every Prepare failure in fixed words: the step it happened in, the
+    /// reason, the system's code; "other" only for what nothing names.
+    #[test]
+    fn reasons_for_game_stats() {
+        use swrc_profiles::gamestats::{Code as C, PrepareError as P, Step as S};
+        let r = |step: &str, code: Option<i32>, log: &str| {
+            let r = reason(step, code, log);
+            (r.step, r.error, r.code)
+        };
+        // Smash on Linux, 0.4.4: the recompile killed by the out-of-memory
+        // killer was "recompile: other" (no exit code for a signal).
+        assert_eq!(r("Recompile", Some(137), "Recompiling rtld, main, subsdk0, sdk..."), (S::Recompile, P::Memory, if cfg!(unix) { Some(C::Sigkill) } else { None }));
+        assert_eq!(r("Recompile", Some(0xC000_0017u32 as i32), ""), (S::Recompile, P::Memory, Some(C::NoMemory)));
+        assert_eq!(r("Build", Some(1), "memory allocation of 4096 bytes failed"), (S::Build, P::Memory, Some(C::Exit1)));
+        assert_eq!(r("Build", Some(1), "cc1: out of memory allocating 65536 bytes"), (S::Build, P::Memory, Some(C::Exit1)));
+        // Bayonetta 3 on the Deck, 0.4.4: "space: not supported" without its
+        // version. swrc's version check names the refusal and the version.
+        let refused = "Version check: wrong update, title 01004a4010fea000, version 65536\nerror: Bayonetta 3 needs update 1.2.0; your files are update 1.1.0.\n(Homeport only prepares the games and game versions it supports.)";
+        let why = reason("Disk space", Some(1), refused);
+        assert_eq!((why.step, why.error, why.code, why.game), (S::Version, P::WrongUpdate, None, Some((0x01004a4010fea000, 65536))));
+        assert_eq!(r("Extract", Some(1), &refused.replace("wrong update", "missing update")), (S::Version, P::MissingUpdate, None));
+        assert_eq!(r("Disk space", Some(1), &refused.replace("wrong update", "wrong build")), (S::Version, P::WrongBuild, None));
+        assert_eq!(r("Disk space", Some(1), &refused.replace("wrong update", "not supported")), (S::Version, P::NotSupported, None));
+        // An older swrc without the line: still the version check.
+        assert_eq!(r("Disk space", Some(1), "error: x\n(Homeport only prepares the games and game versions it supports.)"), (S::Version, P::NotSupported, None));
+        // The dump.
+        assert_eq!(r("Extract", Some(1), "error: the files do not match the dump's hashes"), (S::Extract, P::DumpDamaged, Some(C::Exit1)));
+        assert_eq!(r("Extract", Some(1), "error: reading section 1: failed to fill whole buffer"), (S::Extract, P::DumpDamaged, Some(C::CutShort)));
+        assert_eq!(r("Disk space", Some(1), "error: this file is not the base game"), (S::Space, P::WrongFile, Some(C::Exit1)));
+        assert_eq!(r("Extract", Some(1), "error: reading the romfs: Data error (cyclic redundancy check). (os error 23)"), (S::Extract, P::Unreadable, Some(C::Crc)));
+        assert_eq!(r("Extract", Some(1), "error: reading the romfs: Input/output error (os error 5)"), (S::Extract, P::Unreadable, Some(C::Io)));
+        assert_eq!(r("Disk space", Some(1), "error: opening /run/media/deck/card/game.nsp: No such file or directory (os error 2)"), (S::Space, P::DumpNotFound, Some(C::Exit1)));
+        assert_eq!(r("Disk space", Some(1), "error: Not enough free space on drive D: to prepare this game: it needs about 40.2 GB"), (S::Space, P::NotEnoughSpace, Some(C::Exit1)));
+        // Writing.
+        assert_eq!(r("Extract", Some(1), "error: creating romfs/a: Read-only file system (os error 30)"), (S::Extract, P::NoWriteAccess, Some(C::ReadOnly)));
+        assert_eq!(r("Shaders", Some(1), "error: writing shader_cache/x: Access is denied. (os error 5)"), (S::Shaders, P::NoWriteAccess, Some(C::Denied)));
+        // Crashes: Homeport's own steps, the compiler.
+        assert_eq!(r("Recompile", Some(0xC000_0005u32 as i32), ""), (S::Recompile, P::HomeportCrashed, Some(C::AccessViolation)));
+        assert_eq!(r("Recompile", Some(101), "thread 'main' panicked at crates/swrc-recomp/src/lift.rs:1:1"), (S::Recompile, P::HomeportCrashed, Some(C::Panic)));
+        assert_eq!(r("Shaders", Some(0xC000_00FDu32 as i32), ""), (S::Shaders, P::HomeportCrashed, Some(C::StackOverflow)));
+        assert_eq!(r("Build", Some(1), "clang: error: clang frontend command failed due to signal (use -v to see invocation)"), (S::Build, P::CompilerCrashed, Some(C::Exit1)));
+        assert_eq!(r("Build", Some(1), "swrc_funcs_3.c:10: error: use of undeclared identifier"), (S::Build, P::CompilerFailed, Some(C::Exit1)));
+        assert_eq!(r("C compiler", Some(1), "Homeport couldn't install Microsoft's C++ Build Tools: winget failed."), (S::Compiler, P::CompilerSetup, Some(C::Exit1)));
+        assert_eq!(r("C compiler", Some(1), "SteamOS or this Linux installation has no working C compiler."), (S::Compiler, P::NoCompiler, Some(C::Exit1)));
+        // Stopped from outside.
+        assert_eq!(r("Recompile", Some(0xC000_013Au32 as i32), ""), (S::Recompile, P::Killed, Some(C::CtrlC)));
+        #[cfg(unix)]
+        {
+            assert_eq!(r("Build", Some(128 + libc::SIGTERM), ""), (S::Build, P::Killed, Some(C::Sigterm)));
+            assert_eq!(r("Recompile", Some(128 + libc::SIGSEGV), ""), (S::Recompile, P::HomeportCrashed, Some(C::AccessViolation)));
+        }
+        // The fonts' own words stay.
+        assert_eq!(r("Console fonts", Some(1), "── Console fonts ──\nerror: no font archives in the firmware"), (S::Fonts, P::NoFonts, Some(C::Exit1)));
+        // Nothing known: other, with what the system said.
+        assert_eq!(r("Shaders", Some(7), "surprise"), (S::Shaders, P::Other, None));
+        assert_eq!(r("Tidy up", Some(2), "surprise"), (S::TidyUp, P::Other, Some(C::Exit2)));
+    }
+
     #[test]
     fn cause_is_the_last_error_line() {
         assert_eq!(super::cause("a\nerror: first\nb\n  error: missing game file x/swrc_image.bin\nc").as_deref(), Some("missing game file x/swrc_image.bin"));
@@ -583,6 +773,14 @@ mod tests {
         assert_eq!(fonts("couldn't write the fonts: X: Access is denied. (os error 5)"), P::CopyFailed);
         assert_eq!(fonts("couldn't write the fonts: X: No space left on device (os error 28)"), P::Disk);
         assert_eq!(fonts("something else"), P::Other);
+        // Some of the firmware's files open, but the fonts' need a newer key
+        // generation (0.4.3 said "no font archives": "other" in game stats).
+        assert_eq!(fonts("the firmware needs newer keys: 104 of its 238 files in X need keys that prod.keys doesn't have"), P::Keys);
+        assert_eq!(fonts("can't read the keys file /home/a/keys.txt: No such file or directory (os error 2)"), P::Keys);
+        assert_eq!(fonts("can't open the firmware's files (238 in X): X/a.nca/00: Permission denied (os error 13)"), P::FirmwareUnreadable);
+        assert_eq!(fonts("no console firmware in X: it has no firmware files (.nca); it has a .zip: unzip the firmware first"), P::NoFirmware);
+        assert_eq!(fonts("couldn't write the fonts: X: Read-only file system (os error 30)"), P::CopyFailed);
+        assert_eq!(fonts("no console firmware: can't read the folder X: Permission denied (os error 13)"), P::FirmwareUnreadable);
         assert_eq!(kind(&classify("Console fonts", None, NO_FIRMWARE_MESSAGE)), P::NoFirmware);
         // The disk space step: too little room, a dump not there, a dump
         // that can't be sized; a write that failed is still "disk full".
@@ -628,20 +826,5 @@ mod tests {
         assert!(got.contains("build.log"));
         assert!(got.contains("error.txt"));
         assert_eq!(got.matches("<redacted>").count(), 4);
-    }
-
-    #[test]
-    fn report_details_are_opt_in_and_log_is_limited_by_the_caller() {
-        let plain = report("1.2.3", "Build", COMPILER_FAILED, None);
-        assert!(!plain.contains("Game title"));
-        assert!(!plain.contains("Last log"));
-        let detailed = report(
-            "1.2.3",
-            "Build",
-            COMPILER_FAILED,
-            Some(Details { title_id: Some("0100123456789000"), game_version: Some("1.0"), os: "Linux", gpu: Some("Example GPU"), log: "last line" }),
-        );
-        assert!(detailed.contains("0100123456789000"));
-        assert!(detailed.contains("last line"));
     }
 }

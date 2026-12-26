@@ -170,7 +170,9 @@ pub fn home(app: &mut SwrcApp) {
 
 pub fn fake_error(app: &mut SwrcApp, folder: &Path) {
     app.error_notice = Some(ErrorNotice {
-        explanation: errors::classify("Extract", Some(1), "error: No space left on device"),
+        advice: crate::advice::advise("Extract", Some(1), "error: No space left on device", &Default::default(), crate::advice::Platform::Windows),
+        exit: Some(1),
+        reason: errors::reason("Extract", Some(1), "error: No space left on device"),
         step: "Extract".into(),
         log: "error: No space left on device".into(),
         gpu: None,
@@ -179,6 +181,11 @@ pub fn fake_error(app: &mut SwrcApp, folder: &Path) {
         note: None,
         folder: folder.to_path_buf(),
         nsp: String::new(),
+        full_log: "error: No space left on device".into(),
+        played_minutes: None,
+        game_folder: folder.to_path_buf(),
+        log_preview: None,
+        log_sent: None,
     });
 }
 
@@ -1017,8 +1024,9 @@ fn game_stopped_names_the_missing_file() {
     app.log = "[start] something\nerror: missing game file /games/Kirby/recomp/swrc_image.bin: No such file or directory (os error 2) (prepare the game again)\n".into();
     app.show_error("Play", Some(1), "");
     d.frames(&mut app, 5);
-    assert!(d.stage.nodes.iter().any(|n| n.0 == "The game stopped unexpectedly."));
-    assert!(d.stage.nodes.iter().any(|n| n.0.starts_with("missing game file") && n.0.contains("swrc_image.bin")), "the missing file isn't named");
+    assert!(d.stage.nodes.iter().any(|n| n.0 == "A file of the prepared game is missing."));
+    assert!(d.stage.nodes.iter().any(|n| n.0.starts_with("Why: swrc_image.bin isn't in the game's folder")), "the missing file isn't named");
+    assert!(d.stage.nodes.iter().any(|n| n.0.starts_with("1. Press Prepare game again")), "no steps");
     let _ = std::fs::remove_dir_all(&root);
 }
 

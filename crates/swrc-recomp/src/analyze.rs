@@ -975,6 +975,45 @@ mod setjmp_tests {
         assert!(c.contains("swrc_f_1010(c, m)"), "{c}");
     }
 
+    /// Incremental builds need a stable split: a code patch that changes a
+    /// few functions changes only the files those functions are in, never
+    /// moves others to another file. 64 functions, 4 to a file.
+    #[test]
+    fn a_small_patch_changes_only_its_files() {
+        const RET: u32 = 0xd65f_03c0;
+        let mov = |i: u32| 0xd280_0000 | (i << 5);
+        // Every function: mov x0, #i; ret; then 62 words of padding (brk).
+        let mut words = Vec::new();
+        for i in 0..64u32 {
+            words.push(mov(i));
+            words.push(RET);
+            words.extend(std::iter::repeat_n(0xd420_0000, 62));
+        }
+        let starts: Vec<String> = (0..64).map(|i| format!("0x{:x}", 0x1000 + 0x100 * i)).collect();
+        let cfg = Config::parse(&format!("pointer_scan = false\nfunctions = [{}]\n", starts.join(", "))).unwrap();
+        let files = |words: &[u32]| -> std::collections::BTreeMap<String, Vec<u8>> {
+            let img = image_at(0x1000, words);
+            let prog = analyze(&img, &cfg);
+            crate::emit::generate(&prog, &img, 256).into_iter().filter(|f| f.path.ends_with(".c")).map(|f| (f.path, f.contents)).collect()
+        };
+        let before = files(&words);
+        assert_eq!(before.keys().filter(|p| p.starts_with("swrc_funcs_")).count(), 16, "{:?}", before.keys());
+        let changed = |after: &std::collections::BTreeMap<String, Vec<u8>>| -> Vec<String> {
+            assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>(), "the same files");
+            after.iter().filter(|(p, c)| before[*p] != **c).map(|(p, _)| p.clone()).collect()
+        };
+        // A value changed (a 60 fps patch's frame rate).
+        let mut p = words.clone();
+        p[37 * 64] = mov(99);
+        assert_eq!(changed(&files(&p)), ["swrc_funcs_9.c"]);
+        // A call added (bl to function 50) and a function that now runs on
+        // into the next one's code (ret patched to nop): still only theirs.
+        let mut p = words.clone();
+        p[10 * 64] = 0x9400_0000 | ((50 - 10) * 64);
+        p[20 * 64 + 1] = 0xd503_201f;
+        assert_eq!(changed(&files(&p)), ["swrc_funcs_2.c", "swrc_funcs_5.c"]);
+    }
+
     /// Only a module named in light_modules is marked for lighter compiling.
     #[test]
     fn light_modules_are_marked() {

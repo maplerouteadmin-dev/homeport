@@ -700,6 +700,11 @@ pub fn guest_registers() -> String {
     x.iter().enumerate().map(|(i, v)| if i == 31 { format!("sp {v:x}") } else { format!("x{i} {v:x}") }).collect::<Vec<_>>().join(" ")
 }
 
+/// The current thread's guest return addresses (game stats' crash trace).
+pub fn guest_return_addresses() -> Vec<u64> {
+    INFO.get().map(|info| guest_backtrace(info.mem_base)).unwrap_or_default()
+}
+
 fn guest_backtrace(mem_base: usize) -> Vec<u64> {
     backtrace_of(CURRENT.with(|c| c.get()) as *const crate::cpu::Cpu, mem_base)
 }

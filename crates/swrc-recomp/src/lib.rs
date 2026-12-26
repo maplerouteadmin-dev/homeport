@@ -8,8 +8,10 @@ pub mod eh;
 pub mod emit;
 pub mod hooks;
 pub mod image;
+pub mod incremental;
 pub mod jumptable;
 pub mod lift;
+pub mod oldsched;
 pub mod patch;
 pub mod remote;
 pub mod source_check;
@@ -277,14 +279,14 @@ pub fn write_output_with(out: &Output, dir: &Path, progress: Progress) -> Result
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with("swrc_funcs_")
-                && name.ends_with(".c")
-                && !out.files.iter().any(|f| f.path == name)
-                && !out.streamed.iter().any(|(p, _)| *p == name)
-            {
-                let _ = std::fs::remove_file(e.path());
-                let _ = std::fs::remove_file(e.path().with_extension("obj"));
-                let _ = std::fs::remove_file(e.path().with_extension("o"));
+            // An object too (kept after Prepare for the next, quicker one,
+            // without its C): one whose C this run doesn't write.
+            let Some(stem) = name.strip_suffix(".c").or_else(|| name.strip_suffix(".obj")).or_else(|| name.strip_suffix(".o")) else { continue };
+            let c = format!("{stem}.c");
+            if name.starts_with("swrc_funcs_") && !out.files.iter().any(|f| f.path == c) && !out.streamed.iter().any(|(p, _)| *p == c) {
+                let _ = std::fs::remove_file(e.path().with_file_name(&c));
+                let _ = std::fs::remove_file(e.path().with_file_name(format!("{stem}.obj")));
+                let _ = std::fs::remove_file(e.path().with_file_name(format!("{stem}.o")));
             }
         }
     }

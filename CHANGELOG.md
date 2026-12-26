@@ -4,6 +4,97 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.6 (25 December 2026)
+
+Errors that say why and how to fix it, a quick Prepare again after
+changing mods, Echoes of Wisdom at a steady frame rate, and older Linux
+and Steam Deck builds checked for code the compiler may have got wrong.
+
+What is new:
+
+- **Error messages say why, with the numbers, and how to fix it on your
+  system.** Each one now says what happened, the specific cause (the
+  update you have and the one needed, how much memory the computer has and
+  how much the step used, how much space is needed and free, which file,
+  where a dump's checksums first differ, which key generation is missing),
+  and numbered steps for Windows, Linux or the Steam Deck (a page file,
+  swap, freeing space, the compiler, drivers). Where Homeport doesn't know
+  why, it says so instead of guessing, and asks for the log. **Copy
+  details** (was Copy error) copies all of it; **Open the guide** opens the
+  matching section of the troubleshooting guide; every message says when
+  to ask in #help. Being out of memory on Linux is no longer "something
+  unexpected", a damaged or mismatched update no longer reads as "a version
+  Homeport doesn't support", and an unsupported version says that
+  preparing again with the same files gives the same answer.
+- **If Homeport closes in the middle of a Prepare, it tells you next time.**
+  The next start says which game and step it was at, and what it found
+  out: its window ran out of memory, Windows or Linux reported memory
+  running out (with the programs that used the most), the computer
+  restarted, or that it doesn't know; with what to do.
+- **The console fonts step finds more firmware and says what went wrong.**
+  Firmware that is newer than your keys was reported as "no fonts in the
+  firmware" (and the advice was to install the firmware again); now Homeport
+  says the keys are too old. Firmware kept as a console's NAND keeps it (in
+  "000000XX" folders), or a firmware folder chosen a level or two too high, is
+  found. Firmware files Homeport isn't allowed to read, a firmware .zip that
+  wasn't unzipped and a keys file that can't be read each get their own
+  message. A Prepare stopped during the fonts step no longer leaves cut-off
+  fonts behind, and fonts that came read-only from a chosen folder no longer
+  stop the next Prepare.
+- **Echoes of Wisdom keeps one frame rate for the whole session.** On a
+  Switch the game switches between 60 and 30 fps by itself; in Homeport
+  that flipped back and forth as you played, which looked like stutter. It now
+  plays at a steady 30 fps. While you play, Homeport measures whether this
+  computer could hold 60, and after about 15 minutes of play asks you once
+  (as for Kirby). 60 fps is also in Advanced on the game's page
+  (experimental: a slow stretch stutters instead of dropping to 30). On a
+  Steam Deck it stays at 30: its frames are too slow for the offer.
+- **Preparing again after adding or removing a code patch is quick.**
+  Homeport now keeps each game's compiled code after Prepare (about as
+  large as the game's program; 0.4.4 removed it) and, the next time, only
+  compiles again the few files whose code changed: minutes instead of
+  hours. Turning a patch off again brings back the code from before
+  without compiling. A Prepare that was stopped carries on from the files
+  it had finished. After an update or a new compiler everything is
+  compiled, as before. The mods page says when Prepare again will be
+  quick. `swrc remove-build-files --all` gives the space back.
+- **Game stats (for those who said yes) arrive sooner.** A game started
+  from a Steam or desktop shortcut sends what was waiting before it starts,
+  so players who never open Homeport's window are counted too, and on
+  Windows a session Homeport didn't see end is no longer kept back for a
+  week (and then deleted) when another program got its process number.
+- Game stats say why something failed: the step it really happened in
+  (a game or update Homeport doesn't prepare is now "version check", with
+  the version found), an exact reason (out of memory, missing or wrong
+  update, damaged dump, unreadable file, no write access, Homeport or the
+  compiler crashed, stopped from outside, cancelled...) and, for players who
+  agree again (consent 3), what helps find out why: the exit code, the
+  compiler and its version, free memory and drive space, the failing file's
+  number, the system's version and a crash's trace in the game's code.
+- Game stats count every session, however short, as "under 1 min" or
+  "1–2 min" (0.4.5 said "under 2 min"), say when a game stopped before its
+  first picture, and mark a short session that crashed or was stopped from
+  outside. (Needs the game stats server of 0.4.6: an older one refuses
+  "1–2 min".)
+- **Send the log**: when something fails, players with game stats on can
+  send the end of the log privately to the Homeport team after reading it;
+  names, folders, computer names and addresses are taken out first.
+- **Linux and Steam Deck: games prepared before 0.4.4 are checked for code
+  the compiler may have got wrong.** When the compiler crashed on part of a
+  game, older Homeport built that part again in a way that the compiler on
+  many Linux systems and the Steam Deck (clang 18) can get wrong, so the
+  game could crash at start or misbehave (Mystery Dungeon DX, Smash, Mario
+  Golf). Homeport now finds such parts from the game's Prepare log and
+  offers "Rebuild N files": only those are built again (without
+  optimisation, which the compiler always gets right) and the game is
+  linked again. It takes minutes, the game stays playable as it was until
+  the new one is ready, and saves aren't touched. A game whose build files
+  were tidied away after Prepare needs preparing again; Homeport says so.
+  Developers: `swrc old-code --game <folder> [--fix]`, and `swrc build
+  --at-o0 <files>`.
+- Linux and Mac: a game's code is linked under a temporary name and only
+  then put in place, so a link that fails leaves the game as it was.
+
 ## 0.4.5 (25 December 2026)
 
 Hotfixes for crashes while preparing games, and updates are now required.

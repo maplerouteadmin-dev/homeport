@@ -74,7 +74,7 @@ mod win {
 }
 
 #[cfg(windows)]
-fn free_space(path: &Path) -> Option<(u64, u64)> {
+pub fn free_space(path: &Path) -> Option<(u64, u64)> {
     let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
     let w = win::wide(path);
     // SAFETY: a NUL-terminated path and three out-pointers to locals.
@@ -120,7 +120,7 @@ fn df(args: &[&std::ffi::OsStr]) -> Vec<(PathBuf, u64, u64)> {
 }
 
 #[cfg(not(windows))]
-fn free_space(path: &Path) -> Option<(u64, u64)> {
+pub fn free_space(path: &Path) -> Option<(u64, u64)> {
     df(&[path.as_os_str()]).into_iter().next().map(|(_, f, t)| (f, t))
 }
 

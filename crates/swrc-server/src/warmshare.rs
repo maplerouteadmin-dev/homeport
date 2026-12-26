@@ -1332,6 +1332,9 @@ fn serve(conn: &mut TcpStream, sh: &State) {
     if let Some(stats) = sh.stats.as_ref().filter(|_| head.path == swrc_profiles::gamestats::PATH) {
         return serve_stats(conn, stats, ip, head, start);
     }
+    if let Some(stats) = sh.stats.as_ref().filter(|_| head.path == swrc_profiles::gamestats::LOG_PATH) {
+        return serve_log(conn, stats, ip, head, start);
+    }
     let gzip = head.header("accept-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
     let r = match route(&head.method, &head.path) {
         Ok(r) => r,
@@ -1385,6 +1388,22 @@ fn serve_stats(conn: &mut TcpStream, stats: &crate::gamestats::Stats, ip: IpAddr
     } else {
         match read_body(&mut Deadline { s: conn, until: start + HEAD_TIME }, &mut head) {
             Ok(body) => stats.take(&body, crate::gamestats::today()),
+            Err(0) => return,
+            Err(status) => status,
+        }
+    };
+    write_reply(conn, &Reply::text(status, if status == 200 { "ok" } else { "refused" }));
+}
+
+/// A log a player chose to send ("Send the log"): a status and nothing else.
+fn serve_log(conn: &mut TcpStream, stats: &crate::gamestats::Stats, ip: IpAddr, mut head: Head, start: Instant) {
+    let status = if head.method != "POST" {
+        405
+    } else if !head.body_len().is_ok_and(|n| n <= swrc_profiles::gamestats::MAX_LOG_BYTES) {
+        413
+    } else {
+        match read_body(&mut Deadline { s: conn, until: start + REQUEST_TIME }, &mut head) {
+            Ok(body) => stats.take_log(ip, &body, crate::gamestats::today()),
             Err(0) => return,
             Err(status) => status,
         }

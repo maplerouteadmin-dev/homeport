@@ -46,6 +46,9 @@ pub enum Do {
     Sixty(PathBuf, bool),
     /// The answer to the offer to remove older games' build files.
     BuildFiles(bool),
+    /// The answer to the offer to rebuild files an older Homeport got
+    /// wrong (oldcode.rs): rebuild, or not now.
+    OldCode(PathBuf, bool),
     Report(PathBuf),
     AskDeleteBuild(PathBuf),
     Profiles,
@@ -515,6 +518,10 @@ impl SwrcApp {
                 self.say(words);
             }
             Do::BuildFiles(yes) => self.answer_build_files(yes),
+            Do::OldCode(f, yes) => {
+                self.couch.menus.clear();
+                self.answer_old_code(&f, yes);
+            }
             Do::Report(f) => self.open_report(f),
             Do::AskDeleteBuild(f) => self.confirm_delete = Some(f),
             Do::Profiles => {
@@ -925,6 +932,27 @@ impl SwrcApp {
             && !std::mem::replace(&mut self.old_builds.asked_in_couch, true)
         {
             let items = vec![MenuItem::new("Keep them", Do::BuildFiles(false)).hint(words.clone()), MenuItem::new("Remove them", Do::BuildFiles(true)).hint(words)];
+            self.couch.menus.push(Menu::new(title, items));
+        }
+        // Files an older Homeport got wrong (oldcode.rs), asked once a run.
+        // "Not now" first, as above.
+        if !playing
+            && self.couch.menus.is_empty()
+            && self.couch.screen == Screen::Home
+            && !self.dialog_open()
+            && let Some(found) = self.old_code_offer()
+            && !std::mem::replace(&mut self.old_code.asked_in_couch, true)
+        {
+            let (title, words) = found.words();
+            let items = if found.rebuildable() {
+                let n = found.files();
+                vec![
+                    MenuItem::new("Not now", Do::OldCode(found.folder.clone(), false)).hint(words.clone()),
+                    MenuItem::new(format!("Rebuild {n} file{}", if n == 1 { "" } else { "s" }), Do::OldCode(found.folder.clone(), true)).hint(words),
+                ]
+            } else {
+                vec![MenuItem::new("OK", Do::OldCode(found.folder.clone(), false)).hint(words)]
+            };
             self.couch.menus.push(Menu::new(title, items));
         }
         let tiles = self.tiles();

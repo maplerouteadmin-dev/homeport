@@ -56,6 +56,10 @@ enum Command {
     /// in recomp/; playing needs only the module and its data files, and
     /// preparing again makes them anew). Homeport's Prepare ends with this
     RemoveBuildFiles(RemoveBuildFiles),
+    /// Look for files an older Homeport (before 0.4.4) built with clang's
+    /// scheduler off, which clang 18 can get wrong (Linux); with --fix,
+    /// build just those again at -O0 and relink
+    OldCode(OldCode),
     /// Translate the shaders found in the game's files ahead of play (into
     /// the game's shader cache), so they don't hitch the first time
     Shaders(Shaders),
@@ -121,6 +125,12 @@ struct Build {
     /// C optimisation level (0-2)
     #[arg(long, default_value_t = 2)]
     opt: u32,
+    /// Compile only these files again (comma separated, e.g.
+    /// swrc_funcs_27.c,swrc_funcs_66.c), at -O0, and relink: files an older
+    /// Homeport built with the scheduler off (see swrc_recomp::oldsched).
+    /// Their old objects come back if it fails.
+    #[arg(long, value_delimiter = ',')]
+    at_o0: Vec<String>,
 }
 #[derive(Args)]
 struct Run {
@@ -296,6 +306,16 @@ struct RemoveRomfsFolder {
 }
 
 #[derive(Args)]
+struct OldCode {
+    /// The prepared game's folder (the one holding prepare.log and recomp/)
+    #[arg(long)]
+    game: PathBuf,
+    /// Build the files found again (`swrc build --at-o0`)
+    #[arg(long)]
+    fix: bool,
+}
+
+#[derive(Args)]
 struct RemoveBuildFiles {
     /// The prepared game's folder (the one holding recomp/)
     #[arg(long)]
@@ -303,6 +323,10 @@ struct RemoveBuildFiles {
     /// Only say how much it would free
     #[arg(long)]
     dry_run: bool,
+    /// The compiled code kept for a quicker next Prepare too (that one then
+    /// compiles everything again)
+    #[arg(long)]
+    all: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -930,7 +954,12 @@ fn check_supported(loaded: &mut Loaded) -> Result<()> {
             println!("{} is set: preparing anyway ({r})", support::OVERRIDE);
             Ok(())
         }
-        Err(r) => bail!("{r}\n(Homeport only prepares the games and game versions it supports.)"),
+        Err(r) => {
+            // For Homeport's window (its game stats and help): which refusal,
+            // and the version found, on a line of fixed words.
+            println!("{}", support::refusal_line(&r, title, loaded.meta.version));
+            bail!("{r}\n(Homeport only prepares the games and game versions it supports.)")
+        }
     }
 }
 
@@ -2067,6 +2096,7 @@ fn run() -> Result<()> {
         }
         Command::RemoveRomfsFolder(r) => remove_romfs_folder(&r)?,
         Command::RemoveBuildFiles(r) => remove_build_files(&r),
+        Command::OldCode(o) => old_code(&o)?,
         Command::Control(e) => {
             let mut loaded = load(&e.common)?;
             let n = loaded
@@ -2320,18 +2350,45 @@ fn remove_romfs_folder(r: &RemoveRomfsFolder) -> Result<()> {
     Ok(())
 }
 
+/// `swrc old-code`: files an older Homeport built with the scheduler off
+/// (swrc_recomp::oldsched), listed; with --fix built again at -O0.
+fn old_code(o: &OldCode) -> Result<()> {
+    use swrc_recomp::oldsched;
+    let found = oldsched::scan(&o.game);
+    if found.is_empty() {
+        println!("{}: no files built with the scheduler off (as far as its prepare.log says).", o.game.display());
+        return Ok(());
+    }
+    for s in &found {
+        println!("{}: {} file{} built with the scheduler off: {}", s.dir.display(), s.files.len(), if s.files.len() == 1 { "" } else { "s" }, s.files.join(", "));
+        if !s.rebuildable {
+            println!("  its build files are gone: prepare the game again to fix it");
+        }
+    }
+    if !o.fix {
+        return Ok(());
+    }
+    if found.iter().any(|s| !s.rebuildable) {
+        bail!("can't rebuild only those files: prepare the game again");
+    }
+    for s in &found {
+        build(&Build { recomp: s.dir.clone(), out: None, opt: 2, at_o0: s.files.clone() })?;
+    }
+    Ok(())
+}
+
 /// `swrc remove-build-files`: the build files of a prepared game's recomp
 /// folders (swrc_recomp::tidy), removed. Never fails a Prepare: what can't
 /// be removed is only named.
 fn remove_build_files(r: &RemoveBuildFiles) {
     use swrc_recomp::tidy;
     if r.dry_run {
-        let files = tidy::build_files(&r.game);
+        let files = if r.all { tidy::build_files_all(&r.game) } else { tidy::build_files(&r.game) };
         let size: u64 = files.iter().map(|(_, n)| n).sum();
         println!("Removing {} build files of {} would free {}.", files.len(), r.game.display(), megabytes(size));
         return;
     }
-    let done = tidy::remove_build_files(&r.game);
+    let done = if r.all { tidy::remove_build_files_all(&r.game) } else { tidy::remove_build_files(&r.game) };
     if done.files == 0 && done.failed.is_empty() {
         println!("{} has no build files left: nothing to remove.", r.game.display());
     } else {
@@ -2339,6 +2396,13 @@ fn remove_build_files(r: &RemoveBuildFiles) {
             "Removed {} build files: {} freed (playing doesn't need them; preparing again makes them anew).",
             done.files,
             megabytes(done.bytes)
+        );
+    }
+    let kept = if r.all { 0 } else { tidy::kept_size(&r.game) };
+    if kept > 0 {
+        println!(
+            "Kept the compiled code ({}), so preparing again after adding or removing a code patch compiles only what changed (remove-build-files --all removes it too).",
+            megabytes(kept)
         );
     }
     for (p, e) in done.failed.iter().take(5) {
@@ -2384,26 +2448,71 @@ const SYSTEM_DATA: [u64; 4] = [0x0100_0000_0000_0802, 0x0100_0000_0000_0806, 0x0
 /// system data archives in SYSTEM_DATA.
 /// Its errors start with words Homeport tells apart (errors::classify, for
 /// the player and for game stats): "no console firmware", "none of the
-/// firmware's files open", "no font archives", "can't read the firmware's",
-/// "couldn't write the fonts".
+/// firmware's files open", "the firmware needs newer keys", "can't open the
+/// firmware's files", "no font archives", "can't read the firmware's",
+/// "couldn't write the fonts", "can't read the keys file".
+///
+/// Everything is written into `<out>/.fonts-partial-<process>` first and moved into
+/// place at the end, `sysdata` last: a Prepare that was stopped half way
+/// leaves no cut-off font behind, and `sysdata` (which Homeport takes as
+/// "the fonts are complete") appears only once all of it is there.
 fn fonts(f: &Fonts) -> Result<()> {
-    let keys = KeySet::from_prod_file(&f.keys).with_context(|| format!("reading {}", f.keys.display()))?;
+    let done = fonts_from_firmware(f);
+    if done.is_err() {
+        let _ = fs::remove_dir_all(fonts_partial(f));
+    }
+    done
+}
+
+/// This run's own partial folder (two runs at once don't share one).
+fn fonts_partial(f: &Fonts) -> PathBuf {
+    f.out.join(format!(".fonts-partial-{}", std::process::id()))
+}
+
+fn fonts_from_firmware(f: &Fonts) -> Result<()> {
+    let keys = KeySet::from_prod_file(&f.keys).with_context(|| format!("can't read the keys file {}", f.keys.display()))?;
     let write = |what: &Path| format!("couldn't write the fonts: {}", what.display());
+    let no_firmware = || format!("no console firmware: can't read the folder {}", f.firmware.display());
     fs::create_dir_all(&f.out).with_context(|| write(&f.out))?;
-    let mut found = Vec::new();
-    let (mut ncas, mut opened) = (0, 0);
-    let entries = fs::read_dir(&f.firmware).with_context(|| format!("no console firmware: can't read the folder {}", f.firmware.display()))?;
-    for e in entries {
-        let path = e.with_context(|| format!("no console firmware: can't read the folder {}", f.firmware.display()))?.path();
-        if !path.to_string_lossy().to_ascii_lowercase().ends_with(".nca") {
-            continue;
+    let partial = fonts_partial(f);
+    // Left by a Prepare that was stopped (or by an older Homeport); one
+    // that may still be another run's (under an hour old) stays.
+    for leftover in fs::read_dir(&f.out).into_iter().flatten().flatten() {
+        let name = leftover.file_name().to_string_lossy().into_owned();
+        let old = leftover.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_none_or(|age| age.as_secs() > 3600);
+        if (name.starts_with(".fonts-partial") || name.starts_with(".archive-")) && (old || leftover.path() == partial) {
+            let _ = fs::remove_dir_all(leftover.path());
         }
-        // Emulators keep each NCA as a folder "<id>.nca" containing "00".
-        let file_path = if path.is_dir() { path.join("00") } else { path.clone() };
-        let Ok(mut file) = File::open(&file_path) else { continue };
-        ncas += 1;
-        let len = file.metadata()?.len();
-        let Ok(nca) = Nca::parse(&mut file, 0, len, &keys, None) else { continue };
+    }
+    let files = firmware_files(&f.firmware).with_context(no_firmware)?;
+    fs::create_dir_all(partial.join("sysdata")).with_context(|| write(&partial))?;
+    let mut found = Vec::new();
+    let (mut opened, mut newer_keys, mut closed) = (0, 0, Vec::new());
+    for file_path in &files {
+        let mut file = match File::open(file_path) {
+            Ok(file) => file,
+            Err(e) => {
+                closed.push(format!("{}: {e}", file_path.display()));
+                continue;
+            }
+        };
+        let len = match file.metadata() {
+            Ok(m) => m.len(),
+            Err(e) => {
+                closed.push(format!("{}: {e}", file_path.display()));
+                continue;
+            }
+        };
+        let nca = match Nca::parse(&mut file, 0, len, &keys, None) {
+            Ok(nca) => nca,
+            // header_key works for every firmware: a missing key here is a
+            // key area key of a newer key generation than prod.keys has.
+            Err(swrc_formats::Error::MissingKey(name)) if name != "header_key" => {
+                newer_keys += 1;
+                continue;
+            }
+            Err(_) => continue,
+        };
         opened += 1;
         let wanted = SYSTEM_DATA.contains(&nca.program_id);
         if !FONT_ARCHIVES.contains(&nca.program_id) && !wanted {
@@ -2417,48 +2526,141 @@ fn fonts(f: &Fonts) -> Result<()> {
         let sr = nca.section_reader(&mut file, ri).with_context(unreadable)?;
         let mut sub = SubReader::new(sr, off, size).with_context(unreadable)?;
         if wanted {
-            let dir = f.out.join("sysdata");
-            fs::create_dir_all(&dir).with_context(|| write(&dir))?;
-            let out = dir.join(format!("{:016x}.romfs", nca.program_id));
+            let out = partial.join("sysdata").join(format!("{:016x}.romfs", nca.program_id));
             let mut to = File::create(&out).with_context(|| write(&out))?;
             copy_from_firmware(&mut sub, &mut to).map_err(|(e, reading)| anyhow::Error::new(e).context(if reading { unreadable() } else { write(&out) }))?;
-            println!("System data {:016x} -> {}", nca.program_id, out.display());
+            to.sync_all().with_context(|| write(&out))?;
+            println!("System data {:016x} -> {}", nca.program_id, f.out.join("sysdata").join(out.file_name().unwrap()).display());
             continue;
         }
         let rom = RomFs::parse(&mut sub).with_context(unreadable)?;
-        let tmp = f.out.join(format!(".archive-{:016x}", nca.program_id));
-        rom.extract(&mut sub, &tmp, |_, _| {}).with_context(unreadable)?;
-        for entry in fs::read_dir(&tmp).with_context(|| write(&tmp))? {
-            let p = entry.with_context(|| write(&tmp))?.path();
-            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("bfttf")) {
-                let name = p.file_name().unwrap().to_owned();
-                fs::copy(&p, f.out.join(&name)).with_context(|| write(&f.out.join(&name)))?;
-                found.push(name.to_string_lossy().into_owned());
-            }
+        // The archive's files, read into memory (a few MB): its .bfttf
+        // files go straight to the partial folder.
+        for (path, data) in rom.read_with_ext(&mut sub, "bfttf").with_context(unreadable)? {
+            let Some(name) = path.file_name().map(|n| n.to_owned()) else { continue };
+            let out = partial.join(&name);
+            fs::write(&out, &data).with_context(|| write(&out))?;
+            found.push(name.to_string_lossy().into_owned());
         }
-        let _ = fs::remove_dir_all(&tmp);
     }
-    if ncas == 0 {
-        bail!("no console firmware in {}: it has no firmware files (.nca)", f.firmware.display());
-    }
-    if opened == 0 {
+    if files.is_empty() {
+        let _ = fs::remove_dir_all(&partial);
+        let zipped = zipped_firmware(&f.firmware);
         bail!(
-            "none of the firmware's files open with these keys ({ncas} in {}): the firmware is perhaps newer than prod.keys",
-            f.firmware.display()
+            "no console firmware in {}: it has no firmware files (.nca){}",
+            f.firmware.display(),
+            if zipped { "; it has a .zip: unzip the firmware first, or install it in your emulator" } else { "" }
         );
     }
+    let finish_empty = |message: String| -> Result<()> {
+        let _ = fs::remove_dir_all(&partial);
+        bail!(message)
+    };
     if found.is_empty() {
-        bail!(
-            "no font archives found in {} (is it a firmware folder, and are these the matching keys?)",
-            f.firmware.display()
-        );
+        let n = files.len();
+        let at = f.firmware.display();
+        if opened == 0 && closed.len() == n {
+            return finish_empty(format!("can't open the firmware's files ({n} in {at}): {}", closed[0]));
+        }
+        if newer_keys > 0 {
+            return finish_empty(format!(
+                "the firmware needs newer keys: {newer_keys} of its {n} files in {at} need keys that prod.keys doesn't have (the firmware is newer than the keys)"
+            ));
+        }
+        if opened == 0 {
+            return finish_empty(format!("none of the firmware's files open with these keys ({n} in {at}): the firmware is perhaps newer than prod.keys"));
+        }
+        if !closed.is_empty() {
+            return finish_empty(format!("can't open the firmware's files ({} of {n} in {at}): {}", closed.len(), closed[0]));
+        }
+        return finish_empty(format!("no font archives found in {at} (is it a firmware folder, and are these the matching keys?)"));
     }
+    // All there: into place, sysdata last.
     found.sort();
+    found.dedup();
+    for name in &found {
+        let to = f.out.join(name);
+        replace_file(&partial.join(name), &to).with_context(|| write(&to))?;
+    }
+    let sysdata = f.out.join("sysdata");
+    if sysdata.exists() {
+        make_writable(&sysdata);
+        fs::remove_dir_all(&sysdata).with_context(|| write(&sysdata))?;
+    }
+    fs::rename(partial.join("sysdata"), &sysdata).with_context(|| write(&sysdata))?;
+    let _ = fs::remove_dir_all(&partial);
     println!("Extracted {} shared fonts to {}:", found.len(), f.out.display());
     for name in &found {
         println!("  {name}");
     }
     Ok(())
+}
+
+/// The firmware's content files under `dir`: "<id>.nca" files, or folders
+/// "<id>.nca" holding "00" (how emulators keep them). Looked for a few
+/// levels down too: a console's NAND keeps them in "registered/000000XX/",
+/// and a player may choose the emulator's "nand" or "system" folder.
+fn firmware_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let path = e.path();
+            let is_dir = path.is_dir();
+            if path.to_string_lossy().to_ascii_lowercase().ends_with(".nca") {
+                out.push(if is_dir { path.join("00") } else { path });
+            } else if is_dir && depth > 0 {
+                // A folder further down that can't be read isn't the
+                // firmware's (the top one must be readable).
+                let _ = walk(&path, depth - 1, out);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(dir, 4, &mut out)?;
+    Ok(out)
+}
+
+/// Whether `dir` holds a .zip (firmware downloaded but not unzipped).
+fn zipped_firmware(dir: &Path) -> bool {
+    fs::read_dir(dir).into_iter().flatten().flatten().any(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")))
+}
+
+/// Moves `from` over `to`, also when `to` is read-only (fonts copied from a
+/// read-only folder by an earlier Homeport keep that).
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.exists() {
+        make_writable(to);
+        if fs::rename(from, to).is_ok() {
+            return Ok(());
+        }
+        fs::remove_file(to)?;
+    }
+    fs::rename(from, to)
+}
+
+/// Clears read-only on `path` and everything in it (best effort).
+fn make_writable(path: &Path) {
+    if let Ok(m) = fs::symlink_metadata(path) {
+        if m.is_dir() {
+            for e in fs::read_dir(path).into_iter().flatten().flatten() {
+                make_writable(&e.path());
+            }
+        }
+        let mut p = m.permissions();
+        if p.readonly() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                p.set_mode(p.mode() | 0o200);
+            }
+            #[cfg(not(unix))]
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            let _ = fs::set_permissions(path, p);
+        }
+    }
 }
 
 /// Copies `from` to `to`; an error says whether it was reading (true) or
@@ -2477,6 +2679,78 @@ fn copy_from_firmware(from: &mut impl Read, to: &mut impl Write) -> std::result:
 }
 
 fn build(b: &Build) -> Result<()> {
+    if b.at_o0.is_empty() {
+        return build_modules(b);
+    }
+    // Only those files: each must be one of the game's, with its C code.
+    let files: Vec<String> = b.at_o0.iter().map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect();
+    for f in &files {
+        if !(f.starts_with("swrc_funcs_") && f.ends_with(".c")) || f.contains(['/', '\\']) {
+            bail!("--at-o0 takes the game's swrc_funcs_<n>.c files, not {f}");
+        }
+        if !b.recomp.join(f).is_file() {
+            bail!("{f} is not in {}: its C code is gone (prepare the game again instead)", b.recomp.display());
+        }
+    }
+    // The old objects are kept aside until the new module is linked, and
+    // come back if anything fails: the folder then still matches the module
+    // that was there (which a failed link leaves in place).
+    let ext = if cfg!(windows) { "obj" } else { "o" };
+    let kept: Vec<(PathBuf, PathBuf)> = files
+        .iter()
+        .map(|f| {
+            let obj = b.recomp.join(f).with_extension(ext);
+            let aside = b.recomp.join(f).with_extension(format!("before-o0.{ext}"));
+            (obj, aside)
+        })
+        .filter(|(obj, _)| obj.is_file())
+        .collect();
+    for (obj, aside) in &kept {
+        fs::rename(obj, aside).with_context(|| format!("keeping {} aside", obj.display()))?;
+    }
+    let light_before = fs::read(b.recomp.join(swrc_recomp::compile::LIGHT_LIST)).ok();
+    swrc_recomp::compile::set_at_o0(&files);
+    println!("Compiling {} file{} again without optimisation, then linking: {}", files.len(), if files.len() == 1 { "" } else { "s" }, files.join(", "));
+    let result = build_modules(b);
+    swrc_recomp::compile::set_at_o0(&[]);
+    match &result {
+        Ok(()) => {
+            for (_, aside) in &kept {
+                let _ = fs::remove_file(aside);
+            }
+            // Named O0 in the list of lighter files, also when an -O0 object
+            // of an earlier run came back from the cache (nothing compiled).
+            let list = b.recomp.join(swrc_recomp::compile::LIGHT_LIST);
+            let text = fs::read_to_string(&list).unwrap_or_default();
+            let mut lines: Vec<String> = text.lines().filter(|l| !files.iter().any(|f| l.split('\t').next() == Some(f.as_str()))).map(String::from).collect();
+            lines.extend(files.iter().map(|f| format!("{f}\tO0")));
+            lines.sort();
+            let _ = fs::write(&list, lines.iter().map(|l| format!("{l}\n")).collect::<String>());
+            println!("Done: {} file{} rebuilt at -O0.", files.len(), if files.len() == 1 { "" } else { "s" });
+        }
+        Err(_) => {
+            for (obj, aside) in &kept {
+                let _ = fs::remove_file(obj);
+                let _ = fs::rename(aside, obj);
+            }
+            // And the list of lighter files: it named them O0 as soon as they
+            // compiled, but the objects in use are the old ones again.
+            let list = b.recomp.join(swrc_recomp::compile::LIGHT_LIST);
+            match &light_before {
+                Some(text) => {
+                    let _ = fs::write(&list, text);
+                }
+                None => {
+                    let _ = fs::remove_file(&list);
+                }
+            }
+            println!("Not rebuilt: the game stays as it was.");
+        }
+    }
+    result
+}
+
+fn build_modules(b: &Build) -> Result<()> {
     use swrc_recomp::compile;
     let out = b.out.clone().unwrap_or_else(|| b.recomp.join(compile::module_file_name("game")));
     let sources = compile::module_sources(&b.recomp)?;
@@ -2488,7 +2762,8 @@ fn build(b: &Build) -> Result<()> {
     );
     let started = std::time::Instant::now();
     let mut report = reporter();
-    compile::build_with(&b.recomp, &sources, &out, compile::Kind::SharedLibrary, b.opt, &mut report)?;
+    let reuse = compile::build_with(&b.recomp, &sources, &out, compile::Kind::SharedLibrary, b.opt, &mut report)?;
+    say_reuse(&reuse);
     let size = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
     println!("Built {} ({}) in {:.0}s.", out.display(), megabytes(size), started.elapsed().as_secs_f64());
     // The code of the modules the program loads itself, in a module of its
@@ -2508,7 +2783,8 @@ fn build(b: &Build) -> Result<()> {
         // No unwind tables on Linux: a module's code and data must fit in
         // 2 GB there too, and the tables were 15% of it (Smash's came to
         // just over; nothing unwinds through the generated code).
-        compile::build_with_flags(&b.recomp, &late, &out, compile::Kind::SharedLibrary, opt, &["-fno-asynchronous-unwind-tables"], &mut report)?;
+        let reuse = compile::build_with_flags(&b.recomp, &late, &out, compile::Kind::SharedLibrary, opt, &["-fno-asynchronous-unwind-tables"], &mut report)?;
+        say_reuse(&reuse);
         let size = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
         println!("Built {} ({}) in {:.0}s.", out.display(), megabytes(size), started.elapsed().as_secs_f64());
     }
@@ -2519,6 +2795,24 @@ fn build(b: &Build) -> Result<()> {
         println!("{}", compile::light_summary(&light));
     }
     Ok(())
+}
+
+/// How much of a build was done before (incremental builds): said only
+/// when something was.
+fn say_reuse(r: &swrc_recomp::compile::Reuse) {
+    if r.reused + r.restored == 0 {
+        return;
+    }
+    let mut words = format!(
+        "Compiled {} of {} C files; the other {} were unchanged since the last Prepare",
+        thousands(r.compiled as u64),
+        thousands(r.total() as u64),
+        thousands((r.reused + r.restored) as u64)
+    );
+    if r.restored > 0 {
+        words += &format!(" ({} of them from before a code patch changed them)", thousands(r.restored as u64));
+    }
+    println!("{words}.");
 }
 
 /// Choose a save for `who`, in the game window: the game folder's
@@ -4115,6 +4409,41 @@ mod tests {
         let read = |p: &Path| fs::read(p.join("01006f8002326000").join("device").join("main.dat")).unwrap();
         assert_eq!(read(&autos[autos.len() - 1]), b"isLanD");
         assert_eq!(read(&autos[autos.len() - 2]), b"islanD");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The firmware's files as emulators keep them ("<id>.nca/00"), as
+    /// plain files, and as a console's NAND does ("registered/000000XX/"),
+    /// also when a folder above "registered" is chosen.
+    #[test]
+    fn firmware_files_found_in_every_layout() {
+        let dir = std::env::temp_dir().join(format!("swrc-fw-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let reg = dir.join("nand").join("system").join("Contents").join("registered");
+        fs::create_dir_all(reg.join("aa.nca")).unwrap();
+        fs::write(reg.join("aa.nca").join("00"), b"x").unwrap();
+        fs::write(reg.join("BB.NCA"), b"x").unwrap();
+        fs::create_dir_all(reg.join("000000CC").join("cc.nca")).unwrap();
+        fs::write(reg.join("000000CC").join("cc.nca").join("00"), b"x").unwrap();
+        fs::write(reg.join("readme.txt"), b"x").unwrap();
+        let names = |p: &Path| -> Vec<String> {
+            firmware_files(p).unwrap().iter().map(|f| f.strip_prefix(&reg).unwrap().to_string_lossy().replace('\\', "/")).collect()
+        };
+        assert_eq!(names(&reg), ["000000CC/cc.nca/00", "BB.NCA", "aa.nca/00"]);
+        assert_eq!(names(&dir.join("nand")), names(&reg));
+        assert!(firmware_files(&dir.join("missing")).is_err());
+        fs::write(dir.join("Firmware 21.0.0.zip"), b"x").unwrap();
+        assert!(zipped_firmware(&dir));
+        assert!(!zipped_firmware(&reg));
+        // Over a read-only file (fonts copied from a read-only folder).
+        let (from, to) = (dir.join("new.bfttf"), dir.join("old.bfttf"));
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"old").unwrap();
+        let mut p = fs::metadata(&to).unwrap().permissions();
+        p.set_readonly(true);
+        fs::set_permissions(&to, p).unwrap();
+        replace_file(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1085,6 +1085,7 @@ pub fn handler(name: &str) -> Option<Handler> {
             if sync != 0 {
                 c.w32(sync + 4, 1);
             }
+            super::cmd::acquire_waits();
             c.ret(0);
         }),
         // QueueAcquireTexture(queue, window, int *index): the older form
@@ -1095,13 +1096,20 @@ pub fn handler(name: &str) -> Option<Handler> {
             let i = c.r32(w + win::NEXT) % n;
             c.w32(w + win::NEXT, (i + 1) % n);
             c.w32(out, i);
+            super::cmd::acquire_waits();
             c.ret(0);
         }),
         "nvnWindowSetPresentInterval" => h(|c| {
             hold_thirty(c);
             c.w32(c.arg(0) + win::INTERVAL, forced_interval(c.arg(1) as u32))
         }),
-        "nvnWindowGetPresentInterval" => h(|c| c.ret(c.r32(c.arg(0) + win::INTERVAL) as u64)),
+        // (With a held interval, the title reads back what it asked for:
+        // Echoes of Wisdom sets it only when its choice differs from this.)
+        "nvnWindowGetPresentInterval" => h(|c| {
+            let held = HELD_INTERVAL.load(std::sync::atomic::Ordering::Relaxed) != 0;
+            let asked = TITLE_ASKED.load(std::sync::atomic::Ordering::Relaxed);
+            c.ret(if held && asked != 0 { asked } else { c.r32(c.arg(0) + win::INTERVAL) } as u64)
+        }),
         "nvnWindowSetCrop" => h(|c| {
             let w = c.arg(0);
             for i in 0..4 {
@@ -1267,7 +1275,22 @@ fn hold_thirty(c: &mut Call) {
     c.w32(fw + 0x234, if s.open { s.own_max } else { 2 });
 }
 
+/// The present interval held for the whole session, whatever the title
+/// asks (0: the title's own). Echoes of Wisdom (quirks.rs) switches between
+/// 60 and 30 by itself, frame by frame; the player's rule is one rate per
+/// session: 30, or 60 with its 60 fps setting.
+static HELD_INTERVAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The interval the title last asked for.
+static TITLE_ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_held_interval(interval: u32) {
+    HELD_INTERVAL.store(interval, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn forced_interval(asked: u32) -> u32 {
+    crate::headroom::asked(asked);
+    TITLE_ASKED.store(asked, std::sync::atomic::Ordering::Relaxed);
     // SWRC_LOG_INTERVAL: log each change of the interval the title asks for
     // (a title that switches between 2 and 3 runs at an uneven 20-30 fps).
     if crate::env_flag!("SWRC_LOG_INTERVAL") {
@@ -1277,7 +1300,8 @@ fn forced_interval(asked: u32) -> u32 {
             eprintln!("[interval] frame {frame}: the title asks for {asked}");
         }
     }
-    crate::envs::var("SWRC_FORCE_INTERVAL").and_then(|v| v.parse().ok()).unwrap_or(asked)
+    let held = HELD_INTERVAL.load(std::sync::atomic::Ordering::Relaxed);
+    crate::envs::var("SWRC_FORCE_INTERVAL").and_then(|v| v.parse().ok()).unwrap_or(if held != 0 { held } else { asked })
 }
 
 #[cfg(test)]

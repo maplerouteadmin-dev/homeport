@@ -18,6 +18,14 @@
 //! address is read from a file when something is posted; it is never
 //! logged, and no answer of Discord's reaches a player.
 //!
+//! "Send the log" (0.4.6 on): a player who said yes may also send the end of
+//! a failed step's log, which they read first; Homeport took out names,
+//! paths and addresses (`swrc_profiles::scrub`), and this server does so
+//! again. It is posted as a text file beside the report's line, and is not
+//! kept here: only in memory until posted, then the post goes after 30 days
+//! like the others. At most `MAX_LOGS_PER_ADDRESS` an hour from one address
+//! and `MAX_LOGS_A_DAY` in all.
+//!
 //! Posting: one message per report, at most `PER_MINUTE` messages a minute
 //! (Discord takes 30 a minute from a webhook). When more reports wait than
 //! the minute has messages left, several go into one message, so none is
@@ -51,6 +59,12 @@ const MAX_SEEN: usize = 5000;
 const POST_DAYS: i64 = 3;
 /// What Discord takes in one message.
 const MAX_MESSAGE: usize = 2000;
+/// Logs taken a day in all, from one address in `LOG_WINDOW`, and waiting
+/// (in memory) to be posted.
+const MAX_LOGS_A_DAY: usize = 100;
+const MAX_LOGS_PER_ADDRESS: u32 = 3;
+const LOG_WINDOW: Duration = Duration::from_secs(3600);
+const MAX_LOGS_WAITING: usize = 20;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -81,12 +95,16 @@ struct Inner {
     today: Vec<Report>,
     state: State,
     changed: bool,
+    /// Logs to post: the report's line, the log. Memory only.
+    logs: VecDeque<(String, String)>,
+    logs_today: usize,
 }
 
 pub struct Stats {
     config: Config,
     inner: Mutex<Inner>,
     limiter: Mutex<HashMap<u64, (Instant, u32)>>,
+    log_limiter: Mutex<HashMap<u64, (Instant, u32)>>,
     secret: std::collections::hash_map::RandomState,
 }
 
@@ -121,9 +139,10 @@ impl Stats {
         std::fs::create_dir_all(&config.dir)?;
         let state = std::fs::read(config.dir.join("state.json")).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
         let s = Stats {
-            inner: Mutex::new(Inner { day: now, today: Vec::new(), state, changed: false }),
+            inner: Mutex::new(Inner { day: now, today: Vec::new(), state, changed: false, logs: VecDeque::new(), logs_today: 0 }),
             config,
             limiter: Default::default(),
+            log_limiter: Default::default(),
             secret: Default::default(),
         };
         {
@@ -175,9 +194,65 @@ impl Stats {
         }
         i.today.push(r);
         i.changed = true;
-        let new = r.session.and_then(|s| s.crash).is_some_and(|c| i.crash(r.homeport, r.game, c));
+        let new = r.session.and_then(|s| s.crash).is_some_and(|c| i.crash(r.homeport, r.game, c.kind_only()));
         i.say(report_line(&r, new));
         200
+    }
+
+    /// Takes one log a player chose to send: the status to answer with.
+    /// `ip` only counts it (hashed, for an hour).
+    pub fn take_log(&self, ip: IpAddr, body: &[u8], now: i64) -> u16 {
+        {
+            let who = self.secret.hash_one(crate::warmshare::RateLimiter::bucket(ip));
+            let mut l = lock(&self.log_limiter);
+            l.retain(|_, (start, _)| start.elapsed() < LOG_WINDOW);
+            if l.len() >= 10_000 && !l.contains_key(&who) {
+                return 429;
+            }
+            let e = l.entry(who).or_insert((Instant::now(), 0));
+            e.1 += 1;
+            if e.1 > MAX_LOGS_PER_ADDRESS {
+                return 429;
+            }
+        }
+        let Ok(u) = swrc_profiles::gamestats::LogUpload::parse(body) else { return 400 };
+        let mut i = lock(&self.inner);
+        self.turn(&mut i, now);
+        if i.logs_today >= MAX_LOGS_A_DAY || i.logs.len() >= MAX_LOGS_WAITING {
+            return 503;
+        }
+        i.logs_today += 1;
+        // Scrubbed again here: the client's scrub may be an old one's.
+        let log = swrc_profiles::scrub::scrub(&u.log, &swrc_profiles::scrub::Known::default());
+        let line = format!("📎 log · {}", report_line(&u.report, false));
+        i.logs.push_back((line, log));
+        200
+    }
+
+    /// The next log waiting to be posted.
+    fn next_log(&self) -> Option<(String, String)> {
+        lock(&self.inner).logs.front().cloned()
+    }
+
+    fn log_posted(&self, id: Option<u64>) {
+        let mut i = lock(&self.inner);
+        i.logs.pop_front();
+        if let Some(id) = id {
+            let day = i.day;
+            i.state.posted.push((day, id));
+        }
+        i.changed = true;
+    }
+
+    /// Posts the next waiting log, if any (true when one was posted).
+    fn post_log(&self) -> Result<bool, String> {
+        let Some(file) = &self.config.webhook else { return Ok(false) };
+        let Some((line, log)) = self.next_log() else { return Ok(false) };
+        let Ok(text) = std::fs::read_to_string(file) else { return Ok(false) };
+        let url = webhook(&text).ok_or("the webhook file doesn't hold a Discord webhook's address")?;
+        let id = send_file(url, &line, &log, &self.config.dir)?;
+        self.log_posted(id);
+        Ok(true)
     }
 
     /// A new day: the one before is written, summed up and put away.
@@ -189,6 +264,7 @@ impl Stats {
         let (day, reports) = (i.day, std::mem::take(&mut i.today));
         i.sum_up(day, &reports);
         i.day = now;
+        i.logs_today = 0;
         i.changed = true;
     }
 
@@ -304,8 +380,14 @@ impl Stats {
                 minute.pop_front();
             }
             if Instant::now() >= quiet_until {
-                let budget = PER_MINUTE.saturating_sub(minute.len());
-                let done = if waiting.is_empty() || budget == 0 { Ok(0) } else { self.post(&waiting, budget) };
+                let mut budget = PER_MINUTE.saturating_sub(minute.len());
+                // A log first (one a round), then the lines.
+                let logged = if budget > 0 { self.post_log() } else { Ok(false) };
+                if logged == Ok(true) {
+                    minute.push_back(Instant::now());
+                    budget -= 1;
+                }
+                let done = logged.and_then(|_| if waiting.is_empty() || budget == 0 { Ok(0) } else { self.post(&waiting, budget) });
                 let done = done.and_then(|n| {
                     minute.extend(std::iter::repeat_n(Instant::now(), n));
                     // Old messages go when nothing else waits.
@@ -375,7 +457,57 @@ fn crash_words(c: Crash) -> String {
         Place::Homeport => "Homeport",
         Place::Other => "another program's code",
     };
-    format!("{} in {place}{at}", c.kind.text())
+    let trace: Vec<String> = c.trace.iter().flatten().map(|a| format!("{:x}", a.0)).collect();
+    let trace = if trace.is_empty() { String::new() } else { format!(" (from {})", trace.join(" < ")) };
+    format!("{} in {place}{at}{trace}", c.kind.text())
+}
+
+/// The technical details of consent 3's failures, readable.
+fn failure_details(f: &swrc_profiles::gamestats::Failure) -> String {
+    let mut p = Vec::new();
+    if let Some(e) = f.exit {
+        p.push(if (129..=192).contains(&e) { format!("signal {}", e - 128) } else if e as u32 >= 0xC000_0000 { format!("exit 0x{:08X}", e as u32) } else { format!("exit {e}") });
+    }
+    if let Some(c) = f.compiler {
+        p.push(match f.compiler_major {
+            Some(m) => format!("{} {m}", c.text()),
+            None => c.text().to_string(),
+        });
+    }
+    if let Some(n) = f.file {
+        p.push(format!("file swrc_funcs_{n}.c"));
+    }
+    match (f.memory_free_gb, f.memory_low_gb) {
+        (Some(free), Some(low)) => p.push(format!("memory {free} GB free (lowest {low} GB)")),
+        (Some(free), None) => p.push(format!("memory {free} GB free")),
+        (None, Some(low)) => p.push(format!("memory lowest {low} GB free")),
+        (None, None) => {}
+    }
+    if let Some(m) = f.step_peak_gb {
+        p.push(format!("the step used up to {m} GB"));
+    }
+    if let Some(d) = f.disk_free_gb {
+        p.push(format!("drive {d} GB free"));
+    }
+    if p.is_empty() { String::new() } else { format!(" [{}]", p.join(", ")) }
+}
+
+fn os_words(o: swrc_profiles::gamestats::Os) -> String {
+    let mut t = o.name.text().to_string();
+    if o.name == swrc_profiles::gamestats::OsName::Windows {
+        if let Some(b) = o.build {
+            t = format!("Windows {} (build {b})", if b >= 22000 { 11 } else { 10 });
+        }
+    } else if let Some(m) = o.major {
+        t += &match o.minor {
+            Some(n) => format!(" {m}.{n}"),
+            None => format!(" {m}"),
+        };
+    }
+    if let (Some(a), Some(b)) = (o.kernel_major, o.kernel_minor) {
+        t += &format!(", Linux {a}.{b}");
+    }
+    t
 }
 
 fn system_words(s: System) -> &'static str {
@@ -418,7 +550,27 @@ fn run_words(run: &Run, between_freezes: bool) -> String {
     p.join(", ")
 }
 
-fn session_words(s: &Session, new_crash: bool, between_freezes: bool) -> Vec<String> {
+/// How long, as the sender's version meant it: from 0.4.6 0 is under a
+/// minute and 1 one to two; 0.4.5 sent everything under two as 0; before,
+/// only two minutes or more (or a crash), floored, then to the nearest 5.
+fn minutes_words(m: u32, homeport: Version) -> String {
+    match m {
+        0 if homeport >= Version(0, 4, 6) => "under 1 min".into(),
+        1 => "1–2 min".into(),
+        0 if homeport >= Version(0, 4, 5) => "under 2 min".into(),
+        0 => "under 3 min".into(),
+        m => format!("{m} min"),
+    }
+}
+
+fn session_words(s: &Session, new_crash: bool, homeport: Version) -> Vec<String> {
+    let between_freezes = homeport >= Version(0, 4, 4);
+    // From 0.4.6 the game notes its first picture at once: without one it
+    // stopped while loading (before, it could just not have noted it yet).
+    let no_picture = homeport >= Version(0, 4, 6) && s.run.first_picture_s.is_none();
+    // A short session that didn't end as the player closed it is what
+    // matters most: marked.
+    let short = s.minutes < 2 && s.end != End::Closed;
     let mut p = Vec::new();
     let mut how: Vec<String> = Vec::new();
     if let Some(g) = s.run.gpu {
@@ -436,14 +588,19 @@ fn session_words(s: &Session, new_crash: bool, between_freezes: bool) -> Vec<Str
     if !how.is_empty() {
         p.push(how.join(", "));
     }
-    p.push(format!("{} min{}", s.minutes, if s.mods { ", mods on" } else { "" }));
-    p.push(run_words(&s.run, between_freezes));
-    p.push(match (s.end, s.crash) {
+    p.push(format!("{}{}", minutes_words(s.minutes, homeport), if s.mods { ", mods on" } else { "" }));
+    if no_picture {
+        p.push("stopped before the first frame".into());
+    } else {
+        p.push(run_words(&s.run, between_freezes));
+    }
+    let end = match (s.end, s.crash) {
         (_, Some(c)) => format!("crashed: {}{}", crash_words(c), if new_crash { " (**new kind of crash**)" } else { "" }),
         (End::Crashed, None) => "crashed".into(),
         (End::Closed, None) => "closed".into(),
         (End::Killed, None) => "stopped from outside".into(),
-    });
+    };
+    p.push(if short { format!("⚠ **{}**", end.replace("**", "")) } else { end });
     p
 }
 
@@ -455,8 +612,11 @@ pub fn report_line(r: &Report, new_crash: bool) -> String {
         system_words(r.system).to_owned(),
         format!("{}, {} GB", r.cpu, r.memory_gb),
     ];
+    if let Some(o) = r.os {
+        p.push(os_words(o));
+    }
     if let Some(s) = &r.session {
-        p.extend(session_words(s, new_crash, r.homeport >= Version(0, 4, 4)));
+        p.extend(session_words(s, new_crash, r.homeport));
     }
     if let Some(pr) = &r.prepare {
         let how = match pr.failed {
@@ -465,14 +625,29 @@ pub fn report_line(r: &Report, new_crash: bool) -> String {
                     (Some(n), Some(free)) => format!(" (needs {n} GB, {free} free)"),
                     _ => String::new(),
                 };
-                format!("failed at {}: {}{sizes}", f.step.text(), f.error.text())
+                // "failed at version check: wrong update", "failed at
+                // recompile: out of memory (sigkill)".
+                let code = f.code.map(|c| format!(" ({})", c.text())).unwrap_or_default();
+                format!("failed at {}: {}{code}{sizes}{}", f.step.text(), f.error.text(), failure_details(&f))
             }
             None if pr.ok => "done".into(),
             None => "not finished".into(),
         };
         p.push(format!("Prepare, {} min, {how}", pr.minutes));
     }
-    let line = p.join(" · ");
+    let mut line = p.join(" · ");
+    // For us: what the player was told, and the likely fix (from the fixed
+    // words only), after each failure and each new kind of crash.
+    let hint = match (&r.prepare, &r.session) {
+        (Some(pr), _) if pr.failed.is_some_and(|f| f.error != swrc_profiles::gamestats::PrepareError::Cancelled) => {
+            pr.failed.map(|f| swrc_profiles::hints::failure(f.step, f.error, f.code))
+        }
+        (_, Some(s)) if new_crash => s.crash.map(|c| swrc_profiles::hints::crash(c.kind)),
+        _ => None,
+    };
+    if let Some(h) = hint {
+        line += &format!("  ↳ told: {} · fix: {}", h.told, h.fix);
+    }
     // Never past a message, whatever the lists grow to.
     if line.chars().count() > MAX_MESSAGE { line.chars().take(MAX_MESSAGE - 1).collect::<String>() + "…" } else { line }
 }
@@ -543,6 +718,27 @@ fn send(url: &str, text: &str) -> Result<Option<u64>, String> {
     }
 }
 
+/// Posts a report's line with a log beside it as a text file; Discord's id
+/// for the message. The file is written in `dir` for curl and removed.
+fn send_file(url: &str, text: &str, log: &str, dir: &Path) -> Result<Option<u64>, String> {
+    let payload = serde_json::json!({ "content": text, "allowed_mentions": { "parse": [] } }).to_string();
+    let file = dir.join(".log-upload.txt");
+    std::fs::write(&file, log).map_err(|_| "can't write the log for curl".to_string())?;
+    let quote = |t: &str| t.replace('\\', "\\\\").replace('"', "\\\"");
+    // form-string: taken as it is (no @file or <file of the sender's words).
+    let config = format!(
+        "url = \"{url}?wait=true\"\nform-string = \"payload_json={}\"\nform = \"files[0]=@{};filename=homeport-log.txt;type=text/plain\"\n",
+        quote(&payload),
+        quote(&file.to_string_lossy())
+    );
+    let answer = curl(&config);
+    let _ = std::fs::remove_file(&file);
+    match answer? {
+        (body, code) if code == "200" || code == "204" => Ok(message_id(&body)),
+        (_, code) => Err(format!("Discord answered {code} to a log")),
+    }
+}
+
 /// The message's own id in Discord's answer.
 fn message_id(body: &str) -> Option<u64> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
@@ -566,7 +762,7 @@ pub fn day_file(dir: &Path, day: i64) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use swrc_profiles::gamestats::{Cpu, CrashKind, Failure, Gpu, Prepare, PrepareError, Step};
+    use swrc_profiles::gamestats::{Code, Cpu, CrashKind, Failure, Gpu, Prepare, PrepareError, Step};
 
     const DAY: i64 = 20_000;
 
@@ -617,7 +813,7 @@ mod tests {
         let first = &w[0].1;
         assert!(first.starts_with("**Pokémon Shield 1.3.2** · Homeport 0.4.3 · Steam Deck · AMD Ryzen 7 5000, 32 GB · "), "{first}");
         assert!(first.contains(" min") && first.contains("30 fps of 30") && first.contains("made"), "{first}");
-        assert!(first.ends_with("crashed: bad memory access in the game at 8001234 (**new kind of crash**)"), "{first}");
+        assert!(first.contains("crashed: bad memory access in the game at 8001234 (**new kind of crash**)  ↳ told: the game crashed"), "{first}");
         // The same kind again: not new (also after a restart).
         assert!(w[1].1.ends_with("at 8001234"), "{}", w[1].1);
         assert!(w[2].1.contains("Windows") && w[2].1.contains("other AMD") && w[2].1.ends_with("closed"), "{}", w[2].1);
@@ -628,10 +824,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// Short sessions as each version meant them; one that crashed or was
+    /// stopped is marked, one without a first picture says so.
+    #[test]
+    fn short_sessions_say_how_short_and_how_they_ended() {
+        let line = |v: Version, minutes: u32, end: End, picture: Option<u32>| {
+            let mut r = report(System::Windows, None);
+            r.homeport = v;
+            let s = r.session.as_mut().unwrap();
+            (s.minutes, s.end, s.crash, s.run.first_picture_s) = (minutes, end, None, picture);
+            let r = Report::parse(r.to_json().as_bytes()).expect("taken");
+            report_line(&r, false)
+        };
+        let new = Version(0, 4, 6);
+        let t = line(new, 0, End::Killed, None);
+        assert!(t.contains("under 1 min · stopped before the first frame · ⚠ **stopped from outside**"), "{t}");
+        let t = line(new, 1, End::Crashed, Some(4));
+        assert!(t.contains("1–2 min · ") && t.contains("first picture after 4 s") && t.ends_with("⚠ **crashed**"), "{t}");
+        let t = line(new, 1, End::Closed, Some(4));
+        assert!(t.ends_with("closed") && !t.contains('⚠'), "{t}");
+        assert!(line(Version(0, 4, 5), 0, End::Closed, None).contains("under 2 min · 30 fps"), "0.4.5: no word on the picture");
+        assert!(line(Version(0, 4, 4), 0, End::Closed, Some(1)).contains("under 3 min"));
+        assert!(line(new, 45, End::Killed, Some(9)).ends_with(" stopped from outside") && !line(new, 45, End::Killed, Some(9)).contains('⚠'));
+        // Before 0.4.6 a 1 was never sent: refused as before by old servers,
+        // taken here.
+        let mut r = report(System::Windows, None);
+        r.session.as_mut().unwrap().minutes = 2;
+        assert!(Report::parse(serde_json::to_string(&r).unwrap().as_bytes()).is_err(), "2 is no bucket");
+    }
+
     #[test]
     fn a_prepare_report_says_how_it_went() {
         let t = report_line(&prepare_failed(), false);
-        assert!(t.contains("Linux") && t.ends_with("Prepare, 20 min, failed at build: disk full"), "{t}");
+        assert!(t.contains("Linux") && t.contains("Prepare, 20 min, failed at build: disk full  ↳ told: drive filled up mid-step · fix: player: free space"), "{t}");
     }
 
     #[test]
@@ -726,6 +951,78 @@ mod tests {
         }
     }
 
+    /// "Send the log": taken from a player (scrubbed again), limited per
+    /// address, posted as a file beside the report's line to a stand-in
+    /// for Discord on this computer.
+    #[test]
+    #[cfg_attr(windows, ignore = "opens a port (Windows asks about the firewall): run it in WSL")]
+    fn a_sent_log_is_scrubbed_again_limited_and_posted_as_a_file() {
+        use std::io::{Read, Write as _};
+        let d = dir("logs");
+        let discord = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hook = d.join("webhook");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(&hook, format!("http://127.0.0.1:{}/api/webhooks/1/x\n", discord.local_addr().unwrap().port())).unwrap();
+        let s = Stats::open(Config { dir: d.join("stats"), webhook: Some(hook) }, DAY).unwrap();
+        let mut r = report(System::Linux, None);
+        r.session = None;
+        r.prepare = Some(Prepare { minutes: 4, ok: false, failed: Some(Failure::new(Step::Recompile, PrepareError::Memory)) });
+        let up = |log: &str| serde_json::to_vec(&swrc_profiles::gamestats::LogUpload { report: r, log: log.into() }).unwrap();
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        assert_eq!(s.take_log(ip, b"{}", DAY), 400);
+        assert_eq!(s.take_log(ip, &up("opening /home/zebedee/Games/Smash.nsp failed at 10.20.30.40"), DAY), 200);
+        assert_eq!(s.take_log(ip, &up("second"), DAY), 200);
+        assert_eq!(s.take_log(ip, &up("third"), DAY), 429, "three an hour, the refused one counted");
+        assert_eq!(s.take_log("192.0.2.8".parse().unwrap(), &up("other address"), DAY), 200);
+        let got = std::thread::spawn(move || {
+            let (mut c, _) = discord.accept().unwrap();
+            c.set_read_timeout(Some(Duration::from_millis(800))).unwrap();
+            let (mut all, mut b) = (Vec::new(), [0u8; 8192]);
+            while let Ok(n) = c.read(&mut b) {
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&b[..n]);
+            }
+            let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"id\":\"77\"}");
+            String::from_utf8_lossy(&all).into_owned()
+        });
+        assert_eq!(s.post_log(), Ok(true));
+        let sent = got.join().unwrap();
+        assert!(sent.contains("homeport-log.txt") && sent.contains("payload_json"), "{sent}");
+        assert!(sent.contains("opening <path> failed at <ip>") && !sent.contains("zebedee") && !sent.contains("10.20.30.40"), "{sent}");
+        assert!(sent.contains("📎 log · **Pokémon Shield 1.3.2**") && sent.contains("failed at recompile: out of memory"), "{sent}");
+        assert!(!d.join("stats").join(".log-upload.txt").exists());
+        assert!(lock(&s.inner).state.posted.iter().any(|p| p.1 == 77));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// 0.4.6's reasons: the version check with the version found, a code
+    /// from the fixed list; an unknown word or code is refused.
+    #[test]
+    fn exact_reasons_read_as_words() {
+        let d = dir("reasons");
+        let s = open(&d, DAY);
+        let mut r = report(System::SteamDeck, None);
+        r.homeport = Version(0, 4, 5);
+        r.session = None;
+        r.game = Game::of(0x01004a4010fea000, 0);
+        r.prepare = Some(Prepare { minutes: 0, ok: false, failed: Some(Failure::new(Step::Version, PrepareError::MissingUpdate)) });
+        assert_eq!(s.take(r.to_json().as_bytes(), DAY), 200);
+        r.game = Game::OTHER;
+        r.prepare = Some(Prepare { minutes: 4, ok: false, failed: Some(Failure { code: Some(Code::Sigkill), ..Failure::new(Step::Recompile, PrepareError::Memory) }) });
+        assert_eq!(s.take(r.to_json().as_bytes(), DAY), 200);
+        for bad in [r.to_json().replace("sigkill", "sigzebedee"), r.to_json().replace("out of memory", "out of zebedee")] {
+            assert_eq!(s.take(bad.as_bytes(), DAY), 400, "{bad}");
+        }
+        let w: Vec<String> = s.tick(DAY).into_iter().map(|l| l.1).collect();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].starts_with("**Bayonetta 3 1.0.0 (no update)** · Homeport 0.4.5 · Steam Deck"), "{}", w[0]);
+        assert!(w[0].contains("Prepare, 0 min, failed at version check: missing update  ↳ told: needs update X, has none"), "{}", w[0]);
+        assert!(w[1].contains("Prepare, 4 min, failed at recompile: out of memory (sigkill)  ↳ told: out of memory (killed)"), "{}", w[1]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     /// 0.4.4 names a game Homeport doesn't support by its title ID and
     /// version; 0.4.3's reports are taken as before.
     #[test]
@@ -752,7 +1049,7 @@ mod tests {
         let w: Vec<String> = s.tick(DAY).into_iter().map(|l| l.1).collect();
         assert_eq!(w.len(), 4, "{w:?}");
         assert!(w[0].starts_with("**Unsupported game 0100deadbeef0000 v65536** · Homeport 0.4.4 · Windows ·"), "{}", w[0]);
-        assert!(w[0].ends_with("failed at other: not supported"), "{}", w[0]);
+        assert!(w[0].contains("failed at other: not supported  ↳ told: game not supported"), "{}", w[0]);
         assert!(w[1].starts_with("**Pokémon Shield unsupported v77** · Homeport 0.4.4"), "{}", w[1]);
         assert!(w[2].starts_with("**Other game other** · Homeport 0.4.3"), "{}", w[2]);
         assert!(w[3].starts_with("**Pokémon Shield 1.3.2** · Homeport 0.4.3 · Steam Deck"), "{}", w[3]);

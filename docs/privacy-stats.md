@@ -7,8 +7,10 @@ then never again. No stays no.
 
 ## Why
 
-We only use the numbers to improve performance and fix crashes, and they
-really help: we can't test every game on every computer ourselves. They
+We only use the numbers to improve performance and fix problems, and they
+really help: we can't test every game on every computer ourselves. When
+something fails, the report says what we need to find out why, so we can
+fix it and help you. They
 show us which games run badly or crash, and on what kind of computer, so we
 know what to fix first. In Homeport the question is called **Help make
 Homeport better?**
@@ -18,7 +20,10 @@ Homeport better?**
 After every game you play, however short (a game that stops soon after it
 starts is what we most need to know about):
 
-- Homeport's version, and Windows, Linux or Steam Deck.
+- Homeport's version, and Windows, Linux or Steam Deck, with the system's
+  version: Windows' build number (such as 26100), or the Linux
+  distribution (from a fixed list, else "other") and its version, and
+  Linux's own version (such as 6.11).
 - The kind of processor (its series, such as "AMD Ryzen 7 5000", not the
   exact model) and memory as 8, 16, 32 or 64 GB.
 - The graphics card, if it is a common one (else only "other NVIDIA",
@@ -28,8 +33,9 @@ starts is what we most need to know about):
   its version number, so we can see which games people would like next.
   Nothing else about it: never its name, file or folder. Of a collection,
   only the collection.
-- How long you played: "under 2 minutes", or to the nearest 5 minutes (at
-  least 5), and never more than 4 hours.
+- How long you played: under a minute, one to two minutes, or to the
+  nearest 5 minutes (at least 5), and never more than 4 hours. Whether the
+  game got as far as its first picture.
 - Whether any mod was on (yes or no, never which).
 - Docked or handheld, and the picture's scale.
 - The game's normal frame rate, yours (the middle, the slowest tenth and
@@ -39,13 +45,39 @@ starts is what we most need to know about):
   the seconds until the first picture. All rounded.
 - How it ended: closed, crashed, or stopped from outside. For a crash, its
   kind (from a fixed list) and the place in the game's or Homeport's own
-  code, as a number.
+  code, as a number; for a crash in the game's code, also up to six places
+  in the game's code that led there, as numbers.
 
 After preparing a game (or trying to prepare one Homeport doesn't support):
 the version, system, processor, memory and game as above, how many minutes
-it took, and if it failed, at which step and why (both from fixed lists). When it stopped because the drive was too small:
+it took, and if it failed (or you pressed Cancel), at which step and why
+(both from fixed lists, with what the system said, such as "access
+violation" or "sigkill"). When it stopped because the drive was too small:
 how many GB the game needed and how many were free, rounded (whole GB up
-to 20, then to 5 GB).
+to 20, then to 5 GB). And to find out why it failed:
+
+- the step's exit code (a number);
+- for a build, the C compiler (clang, gcc, MSVC or clang-cl) and its main
+  version, and the number of the converted-code file that failed (such as
+  41 for swrc_funcs_41.c, never a folder or a name);
+- free memory when it failed, the least there was during the step, and
+  the most the step's own program used, in whole GB;
+- free space on the drive of the game's folder (rounded as above).
+
+## Sending a log (only when you choose to)
+
+When something fails, the error window has **Send the log**. It first
+shows you exactly what would be sent: the end of what Homeport's steps (or
+the game) wrote, at most 48 KB, with your user name, home folder, every
+folder and file name (except the names of Homeport's own files, such as
+swrc_funcs_41.c), your computer's name, network addresses, host names,
+links and anything like an email address replaced by placeholders such as
+`<user>`, `<path>` and `<ip>`. Read it, and send it or cancel. Sent, it goes
+with that error's report (the numbers above) to the same private channel,
+as a text file, and is deleted after 30 days like the reports. The server
+takes the names and addresses out again, and doesn't keep the log itself.
+It takes at most three logs an hour from one internet address. Nothing is
+sent unless you press Send, and only if game stats are on.
 
 You can read a real example in Homeport: **See exactly what is sent**, in
 the question and beside the switch.
@@ -53,7 +85,8 @@ the question and beside the switch.
 ## What is never sent
 
 Your name, your computer's name or any account; folders, file names or
-saves; anything you type; pictures; logs; which mods you use; a list of your
+saves; anything you type; pictures; logs (unless you send one yourself, as
+above); which mods you use; a list of your
 games; the time of day; where you are or your language; serial numbers. No
 number that stands for you or your computer is made or sent, so nothing in
 two reports says they came from the same person.

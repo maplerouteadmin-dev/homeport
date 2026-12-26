@@ -1,5 +1,5 @@
 //! While a game that has a 60 fps setting plays at 30 (Kirby and the
-//! Forgotten Land: quirks.rs), how much room this computer has: would its
+//! Forgotten Land, Echoes of Wisdom: quirks.rs), how much room this computer has: would its
 //! frames fit in 16.7 ms? Homeport reads the result and asks the player once,
 //! between sessions, whether to play at 60 from the next start (swrc-gui
 //! sixty.rs). Nothing here changes the game or its rate.
@@ -40,6 +40,11 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// The title's present interval at its latest frame.
 static INTERVAL: AtomicU32 = AtomicU32::new(0);
 static GPU_NAME: Mutex<String> = Mutex::new(String::new());
+/// The interval the title itself last asked for (nvn/objects.rs), and
+/// whether only frames it asked 2 or more for are play (a title whose
+/// interval Homeport holds at 2: Echoes of Wisdom asks 1 in its menus).
+static ASKED: AtomicU32 = AtomicU32::new(0);
+static PLAY_BY_ASKED: AtomicBool = AtomicBool::new(false);
 thread_local! {
     /// This host thread's guest thread (set at its first timed wait).
     static TID: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
@@ -185,6 +190,18 @@ pub fn interval(i: u32) {
     INTERVAL.store(i, Relaxed);
 }
 
+/// The title set its present interval to `i` (before Homeport's own
+/// choice).
+pub fn asked(i: u32) {
+    ASKED.store(i, Relaxed);
+}
+
+/// Play is only where the title asks for 30 fps or less (its menus ask 60,
+/// but Homeport presents them at 30 too).
+pub fn set_play_by_asked(on: bool) {
+    PLAY_BY_ASKED.store(on, Relaxed);
+}
+
 /// The presenting thread waited for its frame's turn from `from` to `to`
 /// (our pacing, nvn/cmd.rs): a wait of its game thread; then the frame ends.
 pub fn paced(from: Instant, to: Instant) {
@@ -210,7 +227,7 @@ pub fn paced(from: Instant, to: Instant) {
         if period > Duration::from_millis(100) {
             f.calm_from = Some(to + Duration::from_secs(2));
         }
-        let rate = period >= Duration::from_millis(25);
+        let rate = period >= Duration::from_millis(25) && (!PLAY_BY_ASKED.load(Relaxed) || ASKED.load(Relaxed) >= 2);
         let play = rate && f.calm_from.is_none_or(|t| to >= t) && crate::input::active_within(Duration::from_secs(10));
         // (Bounded: the sampler takes them every second.)
         if f.list.len() < 4096 {

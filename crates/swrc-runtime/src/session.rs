@@ -154,12 +154,21 @@ pub fn start() {
     let _ = STARTED.set(Instant::now());
     ON.store(true, Ordering::Relaxed);
     let _ = std::thread::Builder::new().name("swrc-session".into()).spawn(|| {
-        let mut most = 0;
+        // Every ten seconds, and at once when the first picture shows: a
+        // session closed soon after it still says it got that far (without
+        // one, Homeport reports "stopped before the first frame").
+        let (mut most, mut ticks, mut pictured) = (0, 0u32, false);
         loop {
-            std::thread::sleep(Duration::from_secs(10));
+            std::thread::sleep(Duration::from_secs(1));
             if !on() {
                 return;
             }
+            ticks += 1;
+            let now_pictured = first().get().is_some();
+            if ticks % 10 != 0 && now_pictured == pictured {
+                continue;
+            }
+            pictured = now_pictured;
             most = most.max(gpu_memory().unwrap_or(0));
             write(most);
         }
@@ -305,7 +314,9 @@ fn write(memory_mb: u32) {
 /// the start of Homeport's own program.
 pub fn crash(kind: CrashKind, place: Place, address: Option<u64>) {
     let Some(file) = FILE.get().filter(|_| on()) else { return };
-    if let Ok(t) = serde_json::to_vec(&Crash::new(kind, place, address)) {
+    // In the game's code: the guest return addresses that led there.
+    let trace = if place == Place::Game { crate::crash::guest_return_addresses() } else { Vec::new() };
+    if let Ok(t) = serde_json::to_vec(&Crash::new(kind, place, address).with_trace(&trace)) {
         let _ = std::fs::write(file.with_extension("crash"), t);
     }
 }

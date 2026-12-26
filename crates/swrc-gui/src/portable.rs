@@ -55,6 +55,11 @@ fn left_out(game: &Path, rel: &Path, is_dir: bool) -> bool {
             _ => {}
         }
     }
+    // The compiled code kept for a quicker next Prepare (and earlier
+    // versions of it): only Prepare reads it.
+    if parts.len() >= 2 && parts[parts.len() - 2] == "recomp" && (name == swrc_recomp::incremental::CACHE_DIR || name == swrc_recomp::incremental::MANIFEST) {
+        return true;
+    }
     if !is_dir {
         // (homeport_game.json: where the dump is on this computer.)
         if at_base && matches!(name, games::GameFile::NAME | "prepare.log" | "last_run.log" | crate::net::PLAYING | crate::net::RUNNING | crate::net::COPYING | games::PREPARING) {
@@ -797,6 +802,8 @@ mod tests {
             ("recomp/swrc_modules.json".into(), 5),
             ("recomp/swrc_funcs_0.c".into(), 1000),
             ("recomp/swrc_funcs_0.obj".into(), 1000),
+            ("recomp/swrc_build_manifest.txt".into(), 100),
+            ("recomp/swrc_objcache/0.0.obj".into(), 1000),
             ("romfs.bin".into(), 70),
             ("romfs/a.txt".into(), 70),
             ("exefs/main.nso".into(), 500),
@@ -976,7 +983,7 @@ mod tests {
                 assert_eq!(app.said.take().unwrap().0, net::COPYING_WORDS);
             }
             app.output = g.display().to_string();
-            for a in [crate::Action::Prepare, crate::Action::Extract, crate::Action::Recompile, crate::Action::Build] {
+            for a in [crate::Action::Prepare, crate::Action::Extract, crate::Action::Recompile, crate::Action::Build, crate::Action::Mend] {
                 no(app.commands(a).map(drop));
                 app.start(a);
                 assert!(!app.running && !g.join(games::PREPARING).exists());

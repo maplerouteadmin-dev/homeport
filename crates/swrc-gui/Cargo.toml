@@ -1,6 +1,6 @@
 [package]
 name = "swrc-gui"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2024"
 
 [dependencies]
@@ -34,7 +34,7 @@ path = "src/main.rs"
 # showed frames half drawn (the window flashed black as the mouse moved).
 [target.'cfg(windows)'.dependencies]
 # Waiting for a UDP answer (ready.rs), as the runtime does.
-windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock", "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_Console"] }
+windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock", "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_Console"] }
 eframe = { workspace = true, features = ["wgpu"] }
 
 [target.'cfg(unix)'.dependencies]

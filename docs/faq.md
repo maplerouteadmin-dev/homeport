@@ -96,6 +96,16 @@ Prepare again to apply them**. A patch made for another version of the
 game is named on the page and left out. There's no mod editor or mod
 browser.
 
+Preparing again for a code patch doesn't take as long as the first
+Prepare. Homeport keeps the game's compiled code (about as large as the
+game's program, a few hundred MB for most games) and compiles again only
+the parts the patch changes: minutes instead of hours. Turning a patch
+off again gives back the code from before without compiling it. The
+other steps of Prepare (copying the game's files, its shaders) still run.
+After an update, or with a new compiler, everything is compiled again.
+To give that space back: `swrc remove-build-files --all --game "<game
+folder>"` (the next Prepare then compiles everything).
+
 **Only use code patches you trust.** A code patch becomes part of the game's
 program, and can do anything a program can do on your computer: read and
 change your files, or go online. Homeport can't tell a good one from a bad
@@ -173,6 +183,10 @@ and doesn't keep it. Without internet, games start and play as usual. A problem 
 
 ## Something is broken. What do I do?
 
-See [troubleshooting.md](troubleshooting.md), then ask in #help on
+Homeport's message says what happened, why, and the steps for your system;
+**Open the guide** shows the same steps in
+[troubleshooting.md](troubleshooting.md). If they don't help, or the message
+says it is a problem in Homeport or that Homeport doesn't know why, press
+**Copy details** (or **Send the log**, with game stats on) and ask in #help on
 [Discord](https://discord.gg/J3yEhxJBUa) or
 [open an issue](https://github.com/maplerouteadmin-dev/homeport/issues/new/choose).
