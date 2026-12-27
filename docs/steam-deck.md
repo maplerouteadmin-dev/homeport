@@ -8,7 +8,11 @@ On a Steam Deck the game plays in Game Mode like any other Steam game.
 - Preparing a game compiles its converted code with a C compiler. SteamOS
   has none, so Homeport sets up a small **distrobox** compiler container
   for itself. It needs that box even when a linked PC does most of the
-  compiling. Playing needs no compiler.
+  compiling. Playing needs no compiler. When the box can't be made (no
+  distrobox, Podman not working, or Homeport started by Steam inside one
+  of its runtime containers), Homeport sets up its own small compiler
+  instead: a 57 MB download, about 420 MB in
+  `~/.local/share/homeport/tools`, nothing installed on the system.
 - A game prepared on Windows (`game.dll`) can't run on Linux: prepare it
   again on Linux (`game.so`). Saves, keys and the game dump carry over.
 
@@ -37,8 +41,9 @@ automatically also looks in `~/Emulation/roms/switch` (EmuDeck), on SD
 cards and drives (`/run/media`), and in the Linux and Flatpak folders of
 Ryujinx and the yuzu family (keys, game folders and saves).
 
-If the automatic setup cannot run, the manual fallback is to open Konsole
-outside any container and run:
+If the box can't be made, Homeport sets up its own compiler by itself (see
+above) and goes on; you don't need to do anything. To make the box by hand
+all the same, open Konsole outside any container and run:
 
 ```sh
 distrobox create --yes --name homeport-build --image docker.io/library/ubuntu:24.04

@@ -86,6 +86,10 @@ pub struct Voice {
     pub last: f32,
     /// The ADPCM coefficient table and the address it was read from.
     pub coefs: (u64, [i16; 16]),
+    /// Per channel, for pitch and rate conversion: the source sample at
+    /// the voice's position and the one before it, and which sample that
+    /// is (buffer slot << 40 | sample + 1; 0: none yet).
+    pub near: [(u64, f32, f32); 6],
 }
 
 /// Nintendo DSP-ADPCM: 8-byte frames of a header (predictor << 4 | scale)
@@ -170,9 +174,36 @@ impl Voice {
         }
     }
 
+    /// The voice's signal at its position, between source samples (pitch
+    /// or another rate than the output's): linear between sample `k` of
+    /// the current buffer and the one played before it, so a sample late.
+    /// The nearest sample instead, as this was, repeats and drops samples:
+    /// a harsh, scratchy edge on every pitched voice (Animal Crossing's
+    /// speech is short samples played at many pitches).
+    /// SWRC_AUDIO_NEAREST=1: as before (comparing).
+    fn between(&mut self, mem: &GuestMemory, k: u32, first: u32, c: usize) -> f32 {
+        let key = ((self.current as u64) << 40) | (k as u64 + 1);
+        let (was, cur, prev) = self.near[c.min(5)];
+        let (cur, prev) = if was == key {
+            (cur, prev)
+        } else if was == key - 1 && k > first {
+            (self.sample(mem, self.current, k, c), cur)
+        } else if k > first {
+            // Further on (a pitch above 1): the sample before, then this.
+            let p = self.sample(mem, self.current, k - 1, c);
+            (self.sample(mem, self.current, k, c), p)
+        } else {
+            // A buffer's first sample: after the last one played (none: itself).
+            let s = self.sample(mem, self.current, k, c);
+            (s, if was == 0 { s } else { cur })
+        };
+        self.near[c.min(5)] = (key, cur, prev);
+        prev + (cur - prev) * self.offset.fract() as f32
+    }
+
     /// As `advance`, also adding the voice's samples (each channel times its
-    /// gain, one per output sample, nearest source sample) into `out`
-    /// (interleaved L R).
+    /// gain, one per output sample, between source samples when the voice's
+    /// rate or pitch isn't the output's) into `out` (interleaved L R).
     /// Adds `samples` output samples to the mix buffers: `out` holds the
     /// buffers one after another (`samples` each), and `taps[c]` lists the
     /// (buffer, volume) pairs channel `c` goes to.
@@ -181,6 +212,7 @@ impl Voice {
             return;
         }
         let step = self.step(out_rate);
+        let nearest = crate::env_flag!("SWRC_AUDIO_NEAREST");
         for i in 0..samples {
             // Past the end of the current buffer: loop or move on.
             let mut guard = 0;
@@ -207,19 +239,21 @@ impl Voice {
                 break;
             }
             let b = self.buffers[self.current];
-            if self.offset == 0.0 && self.channels == 2 && crate::env_flag!("SWRC_BUFLOG") {
+            if self.offset == 0.0 && (self.channels == 2 || crate::envs::var("SWRC_BUFLOG") == Some("all")) && crate::env_flag!("SWRC_BUFLOG") {
                 let n = self.length(self.current);
                 let peak = (0..n).step_by(16).map(|j| self.sample(mem, self.current, b.start + j, 0).abs()).fold(0.0f32, f32::max);
-                eprintln!("[buflog] {:.3} s: voice {:p} slot {} starts, {n} samples, peak {peak:.3}, queued {:?}", gaps::now_us() as f64 / 1e6, self as *const _, self.current, self.valid);
+                eprintln!("[buflog] {:.3} s: voice {:p} slot {} starts, {n} samples, peak {peak:.3}, queued {:?}, at {:x} from {} to {} loop {} eos {} played {}", gaps::now_us() as f64 / 1e6, self as *const _, self.current, self.valid, b.addr, b.start, b.end, b.looping, b.end_of_stream, self.played_samples);
             }
             let k = b.start + self.offset as u32;
+            // One source sample per output sample, on the sample: as it is.
+            let exact = nearest || (step == 1.0 && self.offset.fract() == 0.0);
             // ADPCM is one channel per voice; PCM16 interleaves them.
             let channels = if self.format == PCM16 { taps.len() } else { 1 };
             for (c, t) in taps.iter().enumerate().take(channels) {
                 if t.is_empty() {
                     continue;
                 }
-                let s = self.sample(mem, self.current, k, c);
+                let s = if exact { self.sample(mem, self.current, k, c) } else { self.between(mem, k, b.start, c) };
                 for &(b, g) in t {
                     if let Some(o) = out.get_mut(b * samples + i) {
                         *o += s * g;
@@ -230,6 +264,10 @@ impl Voice {
         }
     }
 }
+
+/// Buffers a voice has played to their ends before it counts as one the
+/// title feeds piece by piece (`Engine::fed_voice_ends`).
+const FED_PIECES: u32 = 2;
 
 /// DecodingBehaviourFlags (VoiceInParameter +0x15C).
 const DECODE_SKIP_PITCH_AND_RATE: u32 = 1;
@@ -336,6 +374,7 @@ impl Voice {
             }
         }
         self.dec = None;
+        self.near = Default::default();
         self.offset = 0.0;
         self.loops_done = 0;
         self.played_samples = 0;
@@ -489,6 +528,12 @@ pub struct Engine {
     /// Voice channel resources: id -> volume into each of 24 mix buffers.
     pub resources: std::collections::HashMap<u32, [f32; 24]>,
     pub aux: Vec<Aux>,
+    /// The Aux effects (by their return buffer) that had a frame of return
+    /// data at the last tick: the ones `aux_behind` is worth waiting for.
+    pub aux_answered: std::collections::HashSet<u64>,
+    /// Per Aux effect (by its return buffer): how loud it returns what it
+    /// is sent, for the frames it answers late.
+    pub aux_gain: std::collections::HashMap<u64, f32>,
     /// The title's memory (refreshed with each update).
     pub mem: Option<GuestMemory>,
     /// The host output, once something is to be heard.
@@ -1049,6 +1094,35 @@ impl Engine {
         1 + next.iter().map(|&x| self.distance(x, depth + 1)).max().unwrap_or(0)
     }
 
+    /// Whether a voice the title feeds piece by piece (it has played
+    /// FED_PIECES buffers to their ends: a stream, not a sound effect in one
+    /// buffer) would play the last sound queued for it to its end in the
+    /// next frame of `samples` at `rate`.
+    pub fn fed_voice_ends(&self, samples: u32, rate: u32) -> bool {
+        self.voices.iter().any(|v| {
+            if !v.in_use || v.play_state != STARTED || v.sample_rate == 0 || v.consumed < FED_PIECES || !v.valid[v.current] {
+                return false;
+            }
+            let need = samples as f64 * v.step(rate);
+            let mut have = -v.offset;
+            for k in 0..4 {
+                let i = (v.current + k) % 4;
+                if !v.valid[i] {
+                    break;
+                }
+                let b = &v.buffers[i];
+                if b.looping && (b.loop_count < 0 || k > 0 || v.loops_done < b.loop_count) {
+                    return false;
+                }
+                have += v.length(i) as f64;
+                if have > need {
+                    return false;
+                }
+            }
+            true
+        })
+    }
+
     /// One audio frame of `samples` output samples at `rate`, as the
     /// console's renderer runs it (Ryujinx's CommandGenerator): voices into
     /// their mixes' buffers; each sub-mix, farthest from the final mix
@@ -1057,6 +1131,29 @@ impl Engine {
     /// its buffers into its destinations (volume matrix, or splitter:
     /// destination d takes buffer d % n); the final mix runs its effects and
     /// its volume, and the device sink's channels are folded to stereo.
+    /// Whether the title still owes return data to an Aux effect it
+    /// answered at the last tick: its audio thread hasn't processed that
+    /// frame yet. Mixing the next frame now would leave the effect's
+    /// outputs silent for it (5 ms cut out of everything that goes through
+    /// the effect: a click). The clock waits a little for it (audren.rs).
+    pub fn aux_behind(&self) -> bool {
+        let Some(mem) = &self.mem else { return false };
+        self.aux.iter().any(|a| {
+            if !a.enabled || a.channels == 0 || a.total == 0 || a.return_info == 0 || !self.aux_answered.contains(&a.return_info) {
+                return false;
+            }
+            // (An older layout's frame is the renderer's sample count: not
+            // known here, and such titles are left as they were.)
+            let n = a.frame * a.channels;
+            if n == 0 || n > a.total {
+                return false;
+            }
+            let (Ok(r), Ok(w)) = (mem.read_u32(a.return_info + 0x40), mem.read_u32(a.return_info + 0x04)) else { return false };
+            let (r, w) = (r % a.total, w % a.total);
+            (if w >= r { w - r } else { w + a.total - r }) < n
+        })
+    }
+
     pub fn tick(&mut self, samples: u32, rate: u32) {
         let Some(mut mem) = self.mem.take() else {
             for v in &mut self.voices {
@@ -1082,8 +1179,15 @@ impl Engine {
         // SWRC_AUDIO_ONLY=voices: Aux effects pass their input through (the
         // title's processing left out; debugging).
         let bypass = crate::envs::var("SWRC_AUDIO_ONLY") == Some("voices");
+        let levels = crate::env_flag!("SWRC_AUDIO_LEVELS");
+        let peak = |b: &[f32]| b.iter().fold(0f32, |m, x| m.max(x.abs()));
         for m in ids.iter().copied().chain(std::iter::once(FINAL_MIX)) {
             let base = offsets[&m];
+            if levels {
+                let n = self.buffer_count(m);
+                levels::note(format!("mix {m} in"), peak(&buf[base * samples..(base + n) * samples]));
+                levels::note(format!("mix {m} volume"), self.mixes.get(&m).map_or(-1.0, |x| x.volume));
+            }
             for a in self.aux.iter().filter(|a| a.mix_id == m) {
                 // An older layout's frame: the renderer's sample count.
                 let old = a.frame == 0 && a.total != 0 && OLD_AUX_LAYOUT.load(std::sync::atomic::Ordering::Relaxed);
@@ -1107,16 +1211,52 @@ impl Engine {
                     }
                 }
                 let ret = a.process(&mut mem, &send);
+                // How loud the title's effect returns what it is sent (it
+                // answers a frame or more later: an average over frames).
+                let gain = match &ret {
+                    Some(r) => {
+                        self.aux_answered.insert(a.return_info);
+                        let energy = |v: &[i32]| v.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>();
+                        let (sent, back) = (energy(&send), energy(r));
+                        let g = self.aux_gain.entry(a.return_info).or_insert(1.0);
+                        // (Near silence says nothing of it.)
+                        if sent > 1e4 * send.len() as f64 {
+                            *g = *g * 0.9 + ((back / sent).sqrt().min(4.0) as f32) * 0.1;
+                        }
+                        None
+                    }
+                    None => {
+                        self.aux_answered.remove(&a.return_info);
+                        self.aux_gain.get(&a.return_info).copied()
+                    }
+                };
+                if levels {
+                    levels::note(format!("mix {m} aux send"), send.iter().fold(0i32, |m, x| m.max(x.abs())) as f32 / 32767.0);
+                    levels::note(format!("mix {m} aux return"), ret.as_ref().map_or(0.0, |r| r.iter().fold(0i32, |m, x| m.max(x.abs())) as f32 / 32767.0));
+                    levels::note(format!("mix {m} aux missing"), if ret.is_none() { 1.0 } else { 0.0 });
+                }
                 for k in 0..c {
                     let o = base + a.output[k] as usize;
+                    let in_place = a.output[k] == a.input[k];
                     let Some(out) = buf.get_mut(o * samples..(o + 1) * samples) else { continue };
-                    match &ret {
-                        Some(r) => {
+                    match (&ret, gain) {
+                        (Some(r), _) => {
                             for (x, y) in out.iter_mut().zip(&r[k * f..(k + 1) * f]) {
                                 *x = *y as f32 / 32767.0;
                             }
                         }
-                        None => {
+                        // No answer in time from an effect that has answered
+                        // before and works in place: what it was sent, as
+                        // loud as it returns things, in place of a 5 ms hole
+                        // in everything that passes through it (Animal
+                        // Crossing has one on its final mix: all its sound).
+                        (None, Some(g)) if in_place && !crate::env_flag!("SWRC_AUDIO_AUX_HOLES") => {
+                            gaps::AUX_COVERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            for x in out.iter_mut() {
+                                *x *= g;
+                            }
+                        }
+                        (None, _) => {
                             gaps::AUX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             out.fill(0.0)
                         }
@@ -1177,12 +1317,30 @@ impl Engine {
             frame.push((l * 32767.0).clamp(-32768.0, 32767.0) as i16);
             frame.push((r * 32767.0).clamp(-32768.0, 32767.0) as i16);
         }
+        if levels {
+            levels::note("final".to_string(), frame.iter().fold(0f32, |m, x| m.max((*x as f32 / 32767.0).abs())));
+            levels::report();
+        }
         if self.output.is_none() && frame.iter().all(|x| *x == 0) {
             return;
         }
         // The output plays 48 kHz: a renderer at another rate is converted
         // (played as it was, 32 kHz sound ran 1.5 times fast with gaps).
         let frame = if rate != crate::audio::SAMPLE_RATE { to_48k(&frame, rate, &mut self.resample) } else { frame };
+        // SWRC_AUDIO_RAW=<file>: what the renderer plays, appended as raw
+        // 48 kHz stereo 16-bit samples (comparing sound between builds).
+        if let Some(path) = crate::envs::var("SWRC_AUDIO_RAW") {
+            use std::io::Write;
+            static FILE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+            let mut f = FILE.lock().unwrap();
+            if f.is_none() {
+                *f = std::fs::File::create(&path).ok();
+            }
+            if let Some(f) = f.as_mut() {
+                let bytes: Vec<u8> = frame.iter().flat_map(|s| s.to_le_bytes()).collect();
+                let _ = f.write_all(&bytes);
+            }
+        }
         if self.output.is_none()
             && let Some(open) = &self.open_output
         {
@@ -1218,13 +1376,55 @@ pub fn clock_us() -> u64 {
     gaps::now_us()
 }
 
+/// A tick waited for the title's Aux data (`gave_up`: it didn't come).
+pub fn note_aux_wait(gave_up: bool) {
+    gaps::AUX_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if gave_up {
+        gaps::AUX_GAVE_UP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// SWRC_AUDIO_LEVELS=1 (debugging): each second of audio, the highest level
+/// at each stage of the mix (0..1; "aux missing": frames without return data).
+mod levels {
+    static L: std::sync::Mutex<(u32, std::collections::BTreeMap<String, (f32, f32)>)> = std::sync::Mutex::new((0, std::collections::BTreeMap::new()));
+    pub fn note(what: String, v: f32) {
+        let mut l = L.lock().unwrap();
+        let e = l.1.entry(what).or_insert((0.0, 0.0));
+        e.0 = e.0.max(v);
+        e.1 += v;
+    }
+    pub fn report() {
+        let mut l = L.lock().unwrap();
+        l.0 += 1;
+        if l.0 % 200 == 0 {
+            let text: Vec<String> = l.1.iter().map(|(k, v)| if k.ends_with("missing") { format!("{k} {}", v.1) } else { format!("{k} {:.3}", v.0) }).collect();
+            eprintln!("[levels] {}", text.join(", "));
+            l.1.clear();
+        }
+    }
+}
+
+/// The renderer skipped a frame waiting for the title's update
+/// (audren.rs, WAITS_FOR_UPDATES): counted, and logged with the gaps.
+pub fn note_waited() {
+    gaps::WAITED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    gaps::report();
+}
+
 mod gaps {
     use std::sync::atomic::{AtomicU64, Ordering};
+    pub static WAITED: AtomicU64 = AtomicU64::new(0);
     pub static AUX: AtomicU64 = AtomicU64::new(0);
     pub static DRY: AtomicU64 = AtomicU64::new(0);
     pub static DRY_LONGEST: AtomicU64 = AtomicU64::new(0);
     pub static DROPPED: AtomicU64 = AtomicU64::new(0);
     pub static EMPTY: AtomicU64 = AtomicU64::new(0);
+    /// Ticks that waited for the title's Aux data, and those that gave up.
+    pub static AUX_WAITS: AtomicU64 = AtomicU64::new(0);
+    pub static AUX_GAVE_UP: AtomicU64 = AtomicU64::new(0);
+    /// Effect outputs without return data that played what was sent.
+    pub static AUX_COVERED: AtomicU64 = AtomicU64::new(0);
     static TICKS: AtomicU64 = AtomicU64::new(0);
 
     /// Microseconds since the first call (for dry-voice gap lengths).
@@ -1245,8 +1445,13 @@ mod gaps {
         }
         let (aux, dry, dropped, empty) = (AUX.swap(0, Ordering::Relaxed), DRY.swap(0, Ordering::Relaxed), DROPPED.swap(0, Ordering::Relaxed), EMPTY.swap(0, Ordering::Relaxed));
         let longest = DRY_LONGEST.swap(0, Ordering::Relaxed) / 1000;
-        if aux + dry + dropped + empty > 0 {
-            eprintln!("[audren] gaps in 2000 audio frames: aux effects without return data {aux}, voices run dry mid-stream {dry} (longest {longest} ms), frames dropped (output full) {dropped}, output queue empty {empty}");
+        let waited = WAITED.swap(0, Ordering::Relaxed);
+        if waited > 0 {
+            eprintln!("[audren] waited {waited} audio frames ({} ms) for the game's sound updates", waited * 5);
+        }
+        if aux + dry + dropped + empty + AUX_COVERED.load(Ordering::Relaxed) > 0 {
+            let (waits, gave_up, covered) = (AUX_WAITS.swap(0, Ordering::Relaxed), AUX_GAVE_UP.swap(0, Ordering::Relaxed), AUX_COVERED.swap(0, Ordering::Relaxed));
+            eprintln!("[audren] gaps in 2000 audio frames: aux effects without return data {aux} silent + {covered} played unprocessed ({waits} frames waited for it, {gave_up} in vain), voices run dry mid-stream {dry} (longest {longest} ms), frames dropped (output full) {dropped}, output queue empty {empty}");
         }
     }
 }
@@ -1425,6 +1630,30 @@ mod tests {
         assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 960);
     }
 
+    /// A voice the title feeds piece by piece is seen a frame before its
+    /// last queued piece ends (the renderer then waits for a late title:
+    /// audren.rs); a sound in one buffer, or a voice with more queued, is not.
+    #[test]
+    fn a_fed_voice_about_to_run_out_is_seen() {
+        let mut e = Engine::new(1);
+        e.update_voices(&voice_in(true, STARTED, 48000, &[(480, false)]));
+        e.tick(240, 48000);
+        // Its only buffer ends in the next frame, but nothing was fed yet.
+        assert!(!e.fed_voice_ends(240, 48000));
+        e.tick(240, 48000);
+        e.update_voices(&voice_in(false, STARTED, 48000, &[(480, true), (480, false), (480, false)]));
+        e.tick(240, 48000);
+        assert!(!e.fed_voice_ends(240, 48000));
+        e.tick(240, 48000);
+        e.tick(240, 48000);
+        // Two pieces played, half of the third and last left.
+        assert!(e.fed_voice_ends(240, 48000));
+        assert!(!e.fed_voice_ends(120, 48000));
+        // The title's next piece: it plays on.
+        e.update_voices(&voice_in(false, STARTED, 48000, &[(480, true), (480, true), (480, true), (480, false)]));
+        assert!(!e.fed_voice_ends(240, 48000));
+    }
+
     #[test]
     fn a_voice_that_runs_dry_is_a_gap_only_if_it_goes_on() {
         use crate::memory::{perm, state};
@@ -1596,6 +1825,15 @@ mod tests {
         let mut st = vec![0i16; 4];
         out.render(&mut st);
         assert_eq!((st[0], st[1]), (1000, 1000));
+        // The title owes the next frame's return until it has written it
+        // (the clock waits a little for an effect that answered last time).
+        assert!(e.aux_behind());
+        e.mem.as_mut().unwrap().write_u32(0x20_8004, 0).unwrap();
+        assert!(!e.aux_behind());
+        // Late for a frame: silent here (nothing was sent), not waited for again.
+        e.mem.as_mut().unwrap().write_u32(0x20_8004, 480).unwrap();
+        e.tick(240, 48000);
+        assert!(!e.aux_behind());
     }
 
     #[test]
@@ -1647,6 +1885,28 @@ mod tests {
         assert_eq!((e.voices[0].consumed, e.voices[0].current), (3, 3));
         e.update_voices(&voice_in(false, STOPPED, 48000, &[(480, true), (480, true), (480, true), (480, true)]));
         assert_eq!((e.voices[0].consumed, e.voices[0].current), (3, 3));
+    }
+
+    /// A voice at half the output's rate: each sample in between is half
+    /// way (the nearest sample played every one twice: steps).
+    #[test]
+    fn a_slower_voice_is_played_between_its_samples() {
+        use crate::memory::{perm, state};
+        let mut m = GuestMemory::new().unwrap();
+        m.map(0x1000, 0x4000, state::HEAP, perm::RW).unwrap();
+        let ramp: Vec<u8> = (0..480i16).flat_map(|n| [(n * 64).to_le_bytes(), (n * 64).to_le_bytes()]).flatten().collect();
+        m.write(0x1000, &ramp).unwrap();
+        let taps = vec![vec![(0usize, 1.0f32)], vec![]];
+        let mut e = Engine::new(1);
+        e.update_voices(&voice_in(true, STARTED, 24000, &[(480, false)]));
+        let mut out = vec![0.0f32; 240];
+        e.voices[0].render(&m, &mut out, 240, 48000, &taps);
+        // A sample late: output i is the ramp at (i - 2) / 2.
+        for (i, s) in out.iter().enumerate() {
+            let want = i.saturating_sub(2) as f32 * 32.0 / 32768.0;
+            assert!((s - want).abs() < 1e-6, "output {i}: {s} for {want}");
+        }
+        assert_eq!(e.voices[0].played_samples, 120);
     }
 
     /// The played count is in the voice's own samples, mixed or not.

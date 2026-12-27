@@ -254,7 +254,9 @@ pub fn submit(
             let (values, sems) = ([value], [t.semaphore]);
             let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
             let info = vk::SubmitInfo::default().command_buffers(cbs).signal_semaphores(&sems).push_next(&mut ts);
+            let t0 = super::subtrace::now_ns();
             unsafe { d.queue_submit(queue, &[info], fence) }.unwrap_or_else(failed);
+            super::subtrace::event_at(t0, || format!("vkQueueSubmit v{value} (job {tag}, {} command buffers) took {:.2} ms", cbs.len(), (super::subtrace::now_ns() - t0) as f64 / 1e6));
             if crate::env_flag!("SWRC_SLOWFRAMES") {
                 SENT_AT.lock().unwrap().push_back((value, std::time::Instant::now()));
             }

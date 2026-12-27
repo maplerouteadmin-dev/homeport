@@ -24,6 +24,8 @@ pub struct GpuProf {
     submissions: u64,
     /// Frames presented at the last report.
     last_frames: u64,
+    /// Per slot: its submission's timeline value (SWRC_SUBTRACE).
+    pub values: Vec<u64>,
 }
 
 impl GpuProf {
@@ -46,6 +48,7 @@ impl GpuProf {
             totals: HashMap::new(),
             submissions: 0,
             last_frames: crate::nvn::presents(),
+            values: vec![0; slots],
         })
     }
 
@@ -53,6 +56,8 @@ impl GpuProf {
     pub fn begin(&mut self, d: &ash::Device, cb: vk::CommandBuffer, slot: usize) {
         unsafe { d.cmd_reset_query_pool(cb, self.pools[slot], 0, MAX_MARKS) };
         self.labels[slot].clear();
+        // A first mark: a submission without passes (compute only) is timed too.
+        self.mark(d, cb, slot, "submission start".into());
     }
 
     /// A timestamp labelled `label` (outside render passes).
@@ -85,6 +90,7 @@ impl GpuProf {
         if !ok {
             return;
         }
+        super::subtrace::gpu(self.values[slot], ticks[0], ticks[labels.len() - 1]);
         for (i, label) in labels.iter().enumerate().take(labels.len() - 1) {
             let ns = ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.period;
             let e = self.totals.entry(label.clone()).or_default();
@@ -103,6 +109,26 @@ impl GpuProf {
             let top: Vec<String> = v.iter().take(14).map(|(l, (ns, n))| format!("{:.2} ms ({n}x) {l}", per(*ns))).collect();
             eprintln!("[gpuprof] {:.1} ms GPU a frame over {frames} frames; top: {}", per(total), top.join(" | "));
             self.totals.clear();
+        }
+    }
+
+    /// SWRC_SUBTRACE: the GPU clock against CLOCK_MONOTONIC, for GPU times
+    /// on the timeline (needs VK_EXT_calibrated_timestamps, enabled then).
+    pub fn calibrate(&self, dev: &super::Device) {
+        if !super::subtrace::wanted() || !cfg!(target_os = "linux") {
+            return;
+        }
+        let ext = ash::ext::calibrated_timestamps::Device::new(&dev.instance, &dev.device);
+        let info = [
+            vk::CalibratedTimestampInfoEXT::default().time_domain(vk::TimeDomainEXT::DEVICE),
+            vk::CalibratedTimestampInfoEXT::default().time_domain(vk::TimeDomainEXT::CLOCK_MONOTONIC),
+        ];
+        match unsafe { ext.get_calibrated_timestamps(&info) } {
+            Ok((t, dev_ns)) => {
+                eprintln!("[subtrace] GPU clock calibrated (deviation {dev_ns} ns)");
+                super::subtrace::calibrate(t[0], t[1], self.period);
+            }
+            Err(e) => eprintln!("[subtrace] no calibrated timestamps ({e})"),
         }
     }
 

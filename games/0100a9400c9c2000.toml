@@ -1,7 +1,10 @@
 # Tokyo Mirage Sessions #FE Encore: the game profile (docs/process.md).
-# Not read by the tools yet (see the roadmap). Status as of 25 December 2026:
-# plays on Windows from a new game to free roam in Daitama OBS, with saving
-# and continuing. What it needed: the A32 (32-bit) recompiler path, 32-bit
+# Not read by the tools yet (see the roadmap). Status as of 26 December 2026:
+# plays on Windows from a new game through meeting Tsubasa and the audition
+# scenes into the first Idolasphere, with saving and continuing
+# (Tsubasa is reached by walking around the audition queue: the queue is a
+# solid obstacle in the field's collision file, see docs/worklog.md). What it
+# needed: the A32 (32-bit) recompiler path, 32-bit
 # NVN and service signatures, emulated core scheduling (its start-up hands a
 # thread an argument on its own stack), CRI CPK archives read by Prepare's
 # shader step, and guest memory imported on a Steam Deck (copied, its field
@@ -21,8 +24,17 @@ name = "Saving in Daitama OBS and continuing after a restart"
 status = "pass"
 
 [[checkpoint]]
-name = "Meeting Tsubasa, the audition and the first battle"
+name = "Meeting Tsubasa (around the audition queue), the audition scenes, the dark Daitama OBS and its gate, into the Idolasphere (Daitama Upper Lv.), saving on the way"
+status = "pass"
+
+[[checkpoint]]
+name = "Prepared with Homeport 0.4.10 as released (about 20 minutes on the test PC), then the same route played with that build: Daitama OBS around the queue to Tsubasa, the audition, the gate, the Idolasphere, continuing from its saves"
+status = "pass"
+
+[[checkpoint]]
+name = "The first battle"
 status = "open"
+note = "First battle not yet tested, please report"
 
 [[checkpoint]]
 name = "Steam Deck: loading a save stays under the graphics memory limit"

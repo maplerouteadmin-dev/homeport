@@ -1,16 +1,50 @@
-//! Linux: the game's picture shown through a Vulkan swapchain on its X11
-//! window, as games present. Drawn with X11 (XPutImage) instead, a Steam
-//! Deck's Game Mode showed the window's contents at two thirds of their size
-//! in a corner; a Vulkan-presented window of the same size filled the
-//! screen. The frame is copied to a staging buffer, blitted onto the
+//! The game's picture shown through a Vulkan swapchain on its window, as
+//! games present. The frame is copied to a staging buffer, blitted onto the
 //! swapchain image (scaled to fit, black bars) and presented; the window
 //! system scales that to the display.
-#![cfg(target_os = "linux")]
+//!
+//! Linux (X11): drawn with X11 (XPutImage) instead, a Steam Deck's Game Mode
+//! showed the window's contents at two thirds of their size in a corner; a
+//! Vulkan-presented window of the same size filled the screen.
+//!
+//! Windows: drawn with GDI instead, the window thread converted, copied
+//! and blitted every frame on the CPU (three passes over 15 MB for a 1440p
+//! picture, 60 times a second, beside a game whose own threads are at
+//! their limit). Here it is one copy, and the scaling is the GPU's.
+//! SWRC_PRESENT=gdi: the old way.
+#![cfg(any(target_os = "linux", windows))]
 
-use ash::khr::{surface, swapchain, xlib_surface};
+#[cfg(windows)]
+use ash::khr::win32_surface;
+#[cfg(target_os = "linux")]
+use ash::khr::xlib_surface;
+use ash::khr::{surface, swapchain};
 use ash::vk;
+#[cfg(target_os = "linux")]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::time::{Duration, Instant};
+
+/// What the window is drawn with otherwise (the messages name it).
+const OLD_WAY: &str = if cfg!(windows) { "GDI" } else { "X11" };
+
+/// A frame's pixels: as the window composes them (0x00RRGGBB, with its menus
+/// drawn in), or as the game's frame came (R, G, B, A bytes), which needs no
+/// conversion on the way.
+#[derive(Clone, Copy)]
+pub enum Pixels<'a> {
+    Xrgb(&'a [u32]),
+    Rgba(&'a [u8]),
+}
+
+impl Pixels<'_> {
+    /// Whether there are `n` pixels.
+    fn holds(&self, n: usize) -> bool {
+        match self {
+            Pixels::Xrgb(b) => b.len() >= n,
+            Pixels::Rgba(b) => b.len() >= n * 4,
+        }
+    }
+}
 
 pub struct Presenter {
     _entry: ash::Entry,
@@ -30,6 +64,7 @@ pub struct Presenter {
     done: Vec<vk::Semaphore>,
     extent: vk::Extent2D,
     format: vk::Format,
+    mode: vk::PresentModeKHR,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
@@ -45,6 +80,15 @@ pub struct Presenter {
     source_size: (u32, u32),
     /// Whether the swapchain must be made again before the next frame.
     stale: bool,
+    /// Windows: the swapchain is told never to take the screen for itself
+    /// (VK_EXT_full_screen_exclusive: a borderless window over the whole
+    /// screen is otherwise the driver's to switch, and loses the screen
+    /// with an error when another window comes to the front).
+    #[cfg(windows)]
+    never_exclusive: bool,
+    /// Whether a swapchain was ever made on the window (Windows shows
+    /// nothing drawn with GDI on it afterwards).
+    attached: bool,
 }
 
 unsafe impl Send for Presenter {}
@@ -92,21 +136,50 @@ impl Retry {
 pub struct Screen {
     presenter: Option<Presenter>,
     retry: Retry,
+    /// A swapchain was made on the window at some time.
+    attached: bool,
 }
 
 impl Screen {
     /// Without Vulkan here, or with a window it can't present to, it is not
     /// tried again.
     pub fn new(win: &minifb::Window) -> Screen {
+        // SWRC_PRESENT=gdi (or x11): the old way, from the start.
+        if crate::envs::var("SWRC_PRESENT").is_some_and(|v| v.eq_ignore_ascii_case("gdi") || v.eq_ignore_ascii_case("x11")) {
+            eprintln!("[window] drawing with {OLD_WAY} (SWRC_PRESENT)");
+            return Screen::none();
+        }
         let presenter = Presenter::new(win)
-            .inspect_err(|e| eprintln!("[window] Vulkan presentation unavailable ({e}); drawing with X11"))
+            .inspect(|p| eprintln!("[window] Vulkan presentation: {}", p.describe()))
+            .inspect_err(|e| eprintln!("[window] Vulkan presentation unavailable ({e}); drawing with {OLD_WAY}"))
             .ok();
         let made = presenter.is_some().then(Instant::now);
-        Screen { presenter, retry: Retry { made, ..Default::default() } }
+        let attached = presenter.as_ref().is_some_and(|p| p.attached);
+        Screen { presenter, retry: Retry { made, ..Default::default() }, attached }
     }
 
-    /// Shows a frame as `Presenter::present` does. False: draw it with X11.
-    pub fn present(&mut self, win: &minifb::Window, buf: &[u32], w: usize, h: usize, stretch: bool) -> bool {
+    /// No Vulkan presentation, and none tried: everything is drawn the old
+    /// way. (Also what a window about to be replaced is left with: its
+    /// swapchain must go before the window does.)
+    pub fn none() -> Screen {
+        Screen { presenter: None, retry: Retry::default(), attached: false }
+    }
+
+    /// Whether frames go through Vulkan now (not while it is being set up
+    /// again).
+    pub fn ready(&self) -> bool {
+        self.presenter.is_some()
+    }
+
+    /// Vulkan presentation was given up for good on a window that had a
+    /// swapchain: Windows shows nothing drawn with GDI on such a window, so
+    /// it needs a new one.
+    pub fn needs_new_window(&self) -> bool {
+        cfg!(windows) && self.attached && self.presenter.is_none() && self.retry.at.is_none()
+    }
+
+    /// Shows a frame as `Presenter::present` does. False: draw it the old way.
+    pub fn present(&mut self, win: &minifb::Window, buf: Pixels, w: usize, h: usize, stretch: bool) -> bool {
         loop {
             if self.presenter.is_none() {
                 if !self.retry.due(Instant::now()) {
@@ -115,6 +188,7 @@ impl Screen {
                 match Presenter::new(win) {
                     Ok(p) => {
                         eprintln!("[window] Vulkan presentation set up again");
+                        self.attached |= p.attached;
                         self.presenter = Some(p);
                         self.retry.made = Some(Instant::now());
                     }
@@ -126,7 +200,16 @@ impl Screen {
             static FAIL: std::sync::LazyLock<u64> =
                 std::sync::LazyLock::new(|| crate::envs::var("SWRC_PRESENT_FAIL_EVERY").and_then(|v| v.parse().ok()).unwrap_or(0));
             static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-            let r = if *FAIL > 0 && FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(*FAIL) {
+            let n = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // SWRC_PRESENT_LOSE_AT=N (testing): lost for good at frame N.
+            static LOSE: std::sync::LazyLock<u64> =
+                std::sync::LazyLock::new(|| crate::envs::var("SWRC_PRESENT_LOSE_AT").and_then(|v| v.parse().ok()).unwrap_or(0));
+            if n == *LOSE {
+                self.retry.made = None;
+                self.retry.tries = Retry::MOST;
+                return self.failed("SWRC_PRESENT_LOSE_AT");
+            }
+            let r = if *FAIL > 0 && n.is_multiple_of(*FAIL) {
                 Err("SWRC_PRESENT_FAIL_EVERY".to_string())
             } else {
                 p.present(buf, w, h, stretch)
@@ -149,35 +232,72 @@ impl Screen {
         // (Gone before another is made for the window.)
         self.presenter = None;
         self.retry.failed(Instant::now());
-        eprintln!("[window] Vulkan presentation failed ({e}); {}", if self.retry.at.is_some() { "to be set up again" } else { "drawing with X11" });
+        eprintln!(
+            "[window] Vulkan presentation failed ({e}); {}",
+            if self.retry.at.is_some() { "to be set up again".to_string() } else { format!("drawing with {OLD_WAY}") }
+        );
         false
     }
 }
 
 impl Presenter {
-    /// A presenter on `win` (X11). Err: no Vulkan, or no presentable queue.
+    /// A presenter on `win` (X11, or a Windows window). Err: no Vulkan, or
+    /// no presentable queue.
     pub fn new(win: &minifb::Window) -> Result<Presenter, String> {
-        let RawDisplayHandle::Xlib(dh) = win.display_handle().map_err(|e| format!("{e}"))?.as_raw() else {
-            return Err("not an X11 window".into());
+        #[cfg(target_os = "linux")]
+        let (dpy, wh) = {
+            let RawDisplayHandle::Xlib(dh) = win.display_handle().map_err(|e| format!("{e}"))?.as_raw() else {
+                return Err("not an X11 window".into());
+            };
+            let RawWindowHandle::Xlib(wh) = win.window_handle().map_err(|e| format!("{e}"))?.as_raw() else {
+                return Err("not an X11 window".into());
+            };
+            (dh.display.ok_or("no X display")?.as_ptr(), wh)
         };
-        let RawWindowHandle::Xlib(wh) = win.window_handle().map_err(|e| format!("{e}"))?.as_raw() else {
-            return Err("not an X11 window".into());
-        };
-        let dpy = dh.display.ok_or("no X display")?.as_ptr();
         let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan is not available: {e}"))?;
         let app = vk::ApplicationInfo::default()
             .application_name(c"swrc")
             .engine_name(c"swrc")
             .api_version(vk::API_VERSION_1_1);
-        let exts = [surface::NAME.as_ptr(), xlib_surface::NAME.as_ptr()];
+        #[cfg(target_os = "linux")]
+        let exts = vec![surface::NAME.as_ptr(), xlib_surface::NAME.as_ptr()];
+        #[cfg(windows)]
+        let mut exts = vec![surface::NAME.as_ptr(), win32_surface::NAME.as_ptr()];
+        // Windows: needed to keep the swapchain from taking the screen.
+        #[cfg(windows)]
+        let caps2 = unsafe { entry.enumerate_instance_extension_properties(None) }
+            .unwrap_or_default()
+            .iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(ash::khr::get_surface_capabilities2::NAME));
+        #[cfg(windows)]
+        if caps2 {
+            exts.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
+        }
         let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&exts), None) }
             .map_err(|e| format!("vkCreateInstance: {e}"))?;
         let surface_fn = surface::Instance::new(&entry, &instance);
-        let xlib_fn = xlib_surface::Instance::new(&entry, &instance);
-        let surface = unsafe {
-            xlib_fn.create_xlib_surface(&vk::XlibSurfaceCreateInfoKHR::default().dpy(dpy as *mut _).window(wh.window), None)
+        #[cfg(target_os = "linux")]
+        let made = unsafe {
+            xlib_surface::Instance::new(&entry, &instance)
+                .create_xlib_surface(&vk::XlibSurfaceCreateInfoKHR::default().dpy(dpy as *mut _).window(wh.window), None)
         }
-        .map_err(|e| format!("vkCreateXlibSurfaceKHR: {e}"))?;
+        .map_err(|e| format!("vkCreateXlibSurfaceKHR: {e}"));
+        #[cfg(windows)]
+        let made = unsafe {
+            let module = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+            win32_surface::Instance::new(&entry, &instance).create_win32_surface(
+                &vk::Win32SurfaceCreateInfoKHR::default().hinstance(module as vk::HINSTANCE).hwnd(win.get_window_handle() as vk::HWND),
+                None,
+            )
+        }
+        .map_err(|e| format!("vkCreateWin32SurfaceKHR: {e}"));
+        let surface = match made {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe { instance.destroy_instance(None) };
+                return Err(e);
+            }
+        };
         // The first GPU with a graphics queue that can present to the window.
         let physicals = unsafe { instance.enumerate_physical_devices() }.map_err(|e| format!("no Vulkan GPU: {e}"))?;
         let mut chosen = None;
@@ -192,16 +312,40 @@ impl Presenter {
             }
         }
         let Some((physical, family)) = chosen else {
-            unsafe { surface_fn.destroy_surface(surface, None) };
+            unsafe {
+                surface_fn.destroy_surface(surface, None);
+                instance.destroy_instance(None);
+            }
             return Err("no GPU can present to the window".into());
         };
         let priorities = [1.0f32];
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
-        let dev_exts = [swapchain::NAME.as_ptr()];
-        let device = unsafe {
-            instance.create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&dev_exts), None)
+        #[cfg(target_os = "linux")]
+        let dev_exts = vec![swapchain::NAME.as_ptr()];
+        #[cfg(windows)]
+        let mut dev_exts = vec![swapchain::NAME.as_ptr()];
+        #[cfg(windows)]
+        let never_exclusive = caps2
+            && unsafe { instance.enumerate_device_extension_properties(physical) }
+                .unwrap_or_default()
+                .iter()
+                .any(|e| e.extension_name_as_c_str() == Ok(ash::ext::full_screen_exclusive::NAME));
+        #[cfg(windows)]
+        if never_exclusive {
+            dev_exts.push(ash::ext::full_screen_exclusive::NAME.as_ptr());
         }
-        .map_err(|e| format!("vkCreateDevice: {e}"))?;
+        let device = match unsafe {
+            instance.create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&dev_exts), None)
+        } {
+            Ok(d) => d,
+            Err(e) => {
+                unsafe {
+                    surface_fn.destroy_surface(surface, None);
+                    instance.destroy_instance(None);
+                }
+                return Err(format!("vkCreateDevice: {e}"));
+            }
+        };
         let queue = unsafe { device.get_device_queue(family, 0) };
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
         let swapchain_fn = swapchain::Device::new(&instance, &device);
@@ -234,6 +378,7 @@ impl Presenter {
             done: Vec::new(),
             extent: vk::Extent2D::default(),
             format: vk::Format::B8G8R8A8_UNORM,
+            mode: vk::PresentModeKHR::FIFO,
             pool,
             cmd,
             fence,
@@ -246,9 +391,20 @@ impl Presenter {
             source_memory: vk::DeviceMemory::null(),
             source_size: (0, 0),
             stale: false,
+            #[cfg(windows)]
+            never_exclusive,
+            attached: false,
         };
+        // (What was made so far goes with `p` when this fails.)
         p.make_swapchain()?;
         Ok(p)
+    }
+
+    /// The GPU and how frames reach the screen, for the log.
+    fn describe(&self) -> String {
+        let props = unsafe { self.instance.get_physical_device_properties(self.physical) };
+        let name = props.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        format!("{name}, {}x{}, {:?}, {} images, {:?}", self.extent.width, self.extent.height, self.format, self.images.len(), self.mode)
     }
 
     fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32, String> {
@@ -273,10 +429,17 @@ impl Presenter {
         let modes = unsafe { self.surface_fn.get_physical_device_surface_present_modes(self.physical, self.surface) }.unwrap_or_default();
         // Our own pacing (the display thread waits for refreshes): a mode
         // that never blocks, else the window system's (FIFO, always there).
-        let mode = [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::FIFO]
-            .into_iter()
-            .find(|m| modes.contains(m))
-            .unwrap_or(vk::PresentModeKHR::FIFO);
+        // Windows: never IMMEDIATE, which tears on a window that covers the
+        // screen; frames are shown right after a refresh, at most one per
+        // refresh, so FIFO doesn't hold the window thread up either.
+        let wanted: &[vk::PresentModeKHR] = if cfg!(windows) {
+            &[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO]
+        } else {
+            &[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::FIFO]
+        };
+        // SWRC_PRESENT_MODE=fifo (testing): as on a GPU without MAILBOX.
+        let fifo = crate::envs::var("SWRC_PRESENT_MODE").is_some_and(|v| v.eq_ignore_ascii_case("fifo"));
+        let mode = wanted.iter().copied().find(|m| modes.contains(m) && !fifo).unwrap_or(vk::PresentModeKHR::FIFO);
         let mut extent = caps.current_extent;
         if extent.width == u32::MAX {
             extent = vk::Extent2D {
@@ -316,10 +479,19 @@ impl Presenter {
             .present_mode(mode)
             .clipped(true)
             .old_swapchain(old);
-        let swapchain = unsafe { self.swapchain_fn.create_swapchain(&info, None) }.map_err(|e| format!("vkCreateSwapchainKHR: {e}"))?;
+        #[cfg(windows)]
+        let mut exclusive = vk::SurfaceFullScreenExclusiveInfoEXT::default().full_screen_exclusive(vk::FullScreenExclusiveEXT::DISALLOWED);
+        #[cfg(windows)]
+        let info = if self.never_exclusive { info.push_next(&mut exclusive) } else { info };
+        let made = unsafe { self.swapchain_fn.create_swapchain(&info, None) };
+        // (The old one is retired by the attempt, made or not.)
         if old != vk::SwapchainKHR::null() {
             unsafe { self.swapchain_fn.destroy_swapchain(old, None) };
+            self.swapchain = vk::SwapchainKHR::null();
         }
+        let swapchain = made.map_err(|e| format!("vkCreateSwapchainKHR: {e}"))?;
+        self.attached = true;
+        self.mode = mode;
         for s in self.done.drain(..) {
             unsafe { self.device.destroy_semaphore(s, None) };
         }
@@ -353,7 +525,10 @@ impl Presenter {
             dev.create_image(
                 &vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
-                    .format(vk::Format::B8G8R8A8_UNORM)
+                    // (The game's frames as they come; the window's own
+                    // pixels are turned into this on the way in: making
+                    // another store when a menu opened took 60 ms.)
+                    .format(vk::Format::R8G8B8A8_UNORM)
                     .extent(vk::Extent3D { width: w, height: h, depth: 1 })
                     .mip_levels(1)
                     .array_layers(1)
@@ -399,11 +574,11 @@ impl Presenter {
         self.source_size = (0, 0);
     }
 
-    /// Shows a `w` x `h` frame (0x00RRGGBB pixels). Returns the size the
+    /// Shows a `w` x `h` frame. Returns the size the
     /// picture is shown at (the window's, or fitted inside it). Ok(None):
     /// the window could not take a frame this time (resized, minimised, busy).
-    pub fn present(&mut self, buf: &[u32], w: usize, h: usize, stretch: bool) -> Result<Option<(usize, usize)>, String> {
-        if w == 0 || h == 0 || buf.len() < w * h {
+    pub fn present(&mut self, buf: Pixels, w: usize, h: usize, stretch: bool) -> Result<Option<(usize, usize)>, String> {
+        if w == 0 || h == 0 || !buf.holds(w * h) {
             return Ok(None);
         }
         if self.stale {
@@ -419,13 +594,24 @@ impl Presenter {
             Err(e) => return Err(format!("vkWaitForFences: {e}")),
         }
         if self.source_size != (w as u32, h as u32) {
+            let t0 = Instant::now();
             self.make_source(w as u32, h as u32)?;
+            if crate::env_flag!("SWRC_FRAMETIMES") {
+                eprintln!("[window] frame store for {w}x{h} made in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+            }
         }
-        // The frame into the staging buffer, opaque.
+        // The frame into the staging buffer (the swapchain shows it opaque,
+        // whatever its alpha).
         unsafe {
-            let dst = self.staging_ptr as *mut u32;
-            for (i, p) in buf[..w * h].iter().enumerate() {
-                dst.add(i).write_unaligned(p | 0xff00_0000);
+            match buf {
+                Pixels::Xrgb(buf) => {
+                    // 0x00RRGGBB to R, G, B, A bytes.
+                    let dst = self.staging_ptr as *mut u32;
+                    for (i, p) in buf[..w * h].iter().enumerate() {
+                        dst.add(i).write_unaligned(0xff00_0000 | (p & 0xff00) | ((p >> 16) & 0xff) | ((p & 0xff) << 16));
+                    }
+                }
+                Pixels::Rgba(buf) => std::ptr::copy_nonoverlapping(buf.as_ptr(), self.staging_ptr, w * h * 4),
             }
         }
         let (index, suboptimal) = match unsafe { self.swapchain_fn.acquire_next_image(self.swapchain, TIMEOUT, self.acquired, vk::Fence::null()) } {

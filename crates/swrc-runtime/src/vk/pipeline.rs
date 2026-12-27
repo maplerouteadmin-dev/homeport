@@ -753,6 +753,7 @@ fn build(
     }
     let pipeline = unsafe { device.create_graphics_pipelines(pc, &[info], None) }
         .map_err(|(_, e)| format!("vkCreateGraphicsPipelines ({}): {e}", key.stages.join(" + ")))?[0];
+    crate::startup::built();
     Ok(pipeline)
 }
 

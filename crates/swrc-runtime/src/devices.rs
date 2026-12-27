@@ -829,8 +829,9 @@ pub struct Devices {
     /// place for the next to connect, so a pad that drops out and comes
     /// back is the same player again.
     slots: Vec<Option<gilrs::GamepadId>>,
-    /// Game > amiibo's list (the amiibo folder's .bin files when it opened).
-    amiibo_files: Vec<PathBuf>,
+    /// Game > amiibo's list (the amiibo folder's files when it opened):
+    /// each file, the figure's name and what it is.
+    amiibo_files: Vec<(PathBuf, String, String)>,
 }
 
 /// A device taking part in party play.
@@ -1623,7 +1624,7 @@ impl Devices {
                             return None;
                         }
                         Key::Enter => {
-                            let note = crate::amiibo::tap(&self.amiibo_files[sel - 1]);
+                            let note = crate::amiibo::tap(&self.amiibo_files[sel - 1].0);
                             crate::menu_ui::notify(&note);
                             return None;
                         }
@@ -1660,9 +1661,15 @@ impl Devices {
                         }
                         // amiibo: the list of the player's figures.
                         Key::Enter | Key::Right if Some(sel) == amiibo => {
-                            self.amiibo_files = crate::amiibo::files();
+                            self.amiibo_files = crate::amiibo::files()
+                                .into_iter()
+                                .map(|f| {
+                                    let (name, about) = crate::amiibo::label(&f);
+                                    (f, name, about)
+                                })
+                                .collect();
                             let (on, _) = crate::amiibo::status();
-                            let at = on.and_then(|p| self.amiibo_files.iter().position(|f| *f == p)).map_or(0, |i| i + 1);
+                            let at = on.and_then(|p| self.amiibo_files.iter().position(|f| f.0 == p)).map_or(0, |i| i + 1);
                             return Some(Panel::Amiibo(at));
                         }
                         // Switch profile: the game closes as with Quit and
@@ -2072,7 +2079,7 @@ impl Devices {
                 }
                 let amiibo = crate::amiibo::offered() as usize;
                 if amiibo == 1 {
-                    let on = crate::amiibo::status().0.and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
+                    let on = crate::amiibo::on_reader();
                     lines.push((format!("amiibo     {}", on.unwrap_or_else(|| "none".into())), sel == 2 + options.len()));
                 }
                 lines.push(("Switch profile".to_string(), sel == 2 + options.len() + amiibo));
@@ -2099,30 +2106,8 @@ impl Devices {
                 ));
             }
             Panel::Amiibo(sel) => {
-                lines.push((AMIIBO_TITLE.to_string(), false));
-                lines.push((String::new(), false));
                 let (on, note) = crate::amiibo::status();
-                lines.push(("Remove amiibo".to_string(), sel == 0));
-                // A window of the list around the selection.
-                let n = self.amiibo_files.len();
-                let first = sel.saturating_sub(8).min(n.saturating_sub(12));
-                for (i, f) in self.amiibo_files.iter().enumerate().skip(first).take(12) {
-                    let name = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    let name: String = name.chars().take(40).collect();
-                    let mark = if on.as_ref() == Some(f) { "on the reader" } else { "" };
-                    lines.push((format!("{name}     {mark}"), sel == i + 1));
-                }
-                lines.push((String::new(), false));
-                if n == 0 {
-                    lines.push(("The amiibo folder has no amiibo files (.bin or .nfc) now.".to_string(), false));
-                }
-                if !note.is_empty() {
-                    lines.push((note, false));
-                }
-                lines.push((
-                    "Put your own amiibo dumps (.bin or Flipper .nfc) in the amiibo folder beside Homeport. A taps the one you choose and goes back to the game; what the game saves to it is kept for this game only, never in your file.".to_string(),
-                    false,
-                ));
+                lines.extend(amiibo_lines(&self.amiibo_files, sel, on.as_deref(), &note, crate::amiibo::has_keys()));
             }
             Panel::Debug(sel) => {
                 lines.push((DEBUG_TITLE.to_string(), false));
@@ -2278,9 +2263,76 @@ struct Canvas<'a> {
     h: usize,
 }
 
+/// Game > amiibo's lines: Remove amiibo, the figures by name and what they
+/// are (the one on the reader marked), then notes.
+pub(crate) fn amiibo_lines(files: &[(PathBuf, String, String)], sel: usize, on: Option<&std::path::Path>, note: &str, keys: Option<bool>) -> Vec<(String, bool)> {
+    let mut lines = vec![(AMIIBO_TITLE.to_string(), false), (String::new(), false), ("Remove amiibo".to_string(), sel == 0)];
+    // A window of the list around the selection.
+    let n = files.len();
+    let first = sel.saturating_sub(8).min(n.saturating_sub(12));
+    for (i, (f, name, about)) in files.iter().enumerate().skip(first).take(12) {
+        // Two of the same figure: told apart by their file names.
+        let twice = files.iter().filter(|o| o.1 == *name).count() > 1;
+        // (Blathers.bin and Blathers.nfc: by the whole file name.)
+        let stem = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let file = f.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut label = if about.is_empty() { name.clone() } else { format!("{name} ({about})") };
+        if twice {
+            label = format!("{label} - {}", if stem != *name { stem } else { file });
+        }
+        // One space at most in a row (two split it into label and value).
+        let label: String = label.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+        let mark = if on == Some(f.as_path()) { "on the reader" } else { "" };
+        lines.push((format!("{label}     {mark}"), sel == i + 1));
+    }
+    lines.push((String::new(), false));
+    if n == 0 {
+        lines.push(("The amiibo folder has no amiibo files (.bin or .nfc) now.".to_string(), false));
+    }
+    if !note.is_empty() {
+        lines.push((note.to_string(), false));
+    }
+    if keys == Some(false) {
+        lines.push(("No key_retail.bin: games see which amiibo it is, but can't read or save its data.".to_string(), false));
+    }
+    lines.push((
+        "Add or remove amiibo in Homeport (amiibo, on its home screen). A taps the one you choose and goes back to the game; what the game saves to it is kept for this game only, never in your file.".to_string(),
+        false,
+    ));
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amiibo_page_shows_names_and_the_one_on_the_reader() {
+        let f = |file: &str, name: &str, about: &str| (PathBuf::from(format!("amiibo/{file}")), name.to_string(), about.to_string());
+        let files = vec![
+            f("Blathers.bin", "Blathers", "Animal Crossing card"),
+            f("mario-a.bin", "Mario", "Super Smash Bros."),
+            f("mario-b.bin", "Mario", "Super Smash Bros."),
+            f("junk.bin", "junk", "not an amiibo dump"),
+        ];
+        let on = PathBuf::from("amiibo/Blathers.bin");
+        let l = amiibo_lines(&files, 2, Some(&on), "Blathers is on the reader.", Some(false));
+        let text: Vec<&str> = l.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(text[2], "Remove amiibo");
+        assert_eq!(text[3], "Blathers (Animal Crossing card)     on the reader");
+        assert_eq!(text[4], "Mario (Super Smash Bros.) - mario-a     ");
+        assert!(l[4].1 && !l[3].1);
+        assert_eq!(text[6], "junk (not an amiibo dump)     ");
+        // The same figure as .bin and .nfc: told apart by the whole file name.
+        let both = vec![f("Blathers.bin", "Blathers", "Animal Crossing"), f("Blathers.nfc", "Blathers", "Animal Crossing")];
+        let l = amiibo_lines(&both, 0, None, "", Some(true));
+        assert_eq!(l[3].0, "Blathers (Animal Crossing) - Blathers.bin     ");
+        assert_eq!(l[4].0, "Blathers (Animal Crossing) - Blathers.nfc     ");
+        assert!(text.iter().any(|t| t.starts_with("No key_retail.bin")));
+        // With keys, or before the game opened the reader: no key line.
+        assert!(!amiibo_lines(&files, 0, None, "", Some(true)).iter().any(|(t, _)| t.starts_with("No key_retail.bin")));
+        assert!(!amiibo_lines(&[], 0, None, "", None).iter().any(|(t, _)| t.starts_with("No key_retail.bin")));
+    }
 
     /// The window draws a message to the player over the game, in the place
     /// of the start-up hint and without opening the menu.

@@ -27,12 +27,45 @@ so when you tap one.
 
 ## Setting it up
 
-1. Start a game once. Homeport makes a folder called **amiibo** next to
-   Homeport itself (beside the `games` folder), with a short README in it.
-2. Put your `.bin` (or Flipper `.nfc`) files in it. Their file names are what you see in the
-   game's menu, so name them after the figure (for example `Isabelle.bin`).
+The easiest way is Homeport's **amiibo** page: **amiibo** on the left of
+Homeport's window (under Profiles), or **amiibo** in the menu of the
+full-screen home screen (controller: the menu button, then A; B goes back).
+
+- It lists the amiibo in the folder by **figure name and series**
+  ("Blathers, Animal Crossing"), read from the dump itself. The names come
+  from a list built into Homeport; a figure it doesn't know is shown by its
+  file name. A file that isn't an amiibo dump is listed with the reason.
+- **Add amiibo…** copies `.bin` or `.nfc` files you choose into the folder.
+  Each is checked first (the same rules the game uses); a file that isn't
+  an amiibo dump is not copied, and the page says why.
+- **Remove** takes a file out of the folder, after asking: it goes to the
+  Recycle Bin (the trash on Linux), so it can be brought back.
+- Each amiibo has a little **picture**: your own, if you put a `.png`,
+  `.jpg` or `.webp` with the same name beside the dump (`Blathers.png`
+  next to `Blathers.bin`); else the toy's picture from **AmiiboAPI**
+  (a community amiibo database; its picture collection is on GitHub at
+  N3evin/AmiiboAPI), the pictures Ryujinx shows; else a figure Homeport draws itself, in the series' colours with
+  the figure's initials. **Show amiibo pictures (downloads them from
+  AmiiboAPI)** is on at first. Homeport then fetches pictures only for
+  the amiibo in your folder, when you open the page, sending nothing but
+  which figure it is (its amiibo id), and keeps the picture
+  in its settings folder (`amiibo_pictures`), so next time works offline.
+  Turned off, nothing is downloaded. Homeport itself includes no amiibo
+  pictures.
+- **Open amiibo folder** opens it in Explorer or your file manager.
+- The **key file** line says whether `key_retail.bin` was found (beside your
+  `prod.keys`, or in the amiibo folder). **Choose key file…** checks the
+  file you pick and copies it into the amiibo folder. Homeport only checks
+  it is the amiibo key file; it never shows, logs or sends its contents.
+
+By hand works too:
+
+1. Homeport makes a folder called **amiibo** next to Homeport itself
+   (beside the `games` folder), with a short README in it, when you first
+   open the amiibo page or start a game.
+2. Put your `.bin` (or Flipper `.nfc`) files in it.
 3. Start the game again. (Games only get a reader once there's at least one
-   `.bin` in the folder; with an empty folder nothing changes.)
+   dump in the folder; with an empty folder nothing changes.)
 
 ## Tapping an amiibo in a game
 
@@ -41,7 +74,11 @@ so when you tap one.
    on a controller (on a Steam Deck too).
 3. On the **Game** page choose **amiibo** (it's there in games that use
    amiibo), then pick one from the list with the D-pad or stick and press
-   **A**. The menu closes and the game sees the amiibo on the reader.
+   **A**. The list shows each figure's name and series; the one on the
+   reader now is marked "on the reader". The menu closes and the game sees
+   the amiibo on the reader. Without `key_retail.bin` the page says so in
+   one line: the game sees which amiibo it is, but can't read or save its
+   data.
 4. To take it off, open the menu again and choose **Remove amiibo**.
    Choosing another one takes the first off and puts the new one on.
 

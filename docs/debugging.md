@@ -53,7 +53,13 @@ repeatable runs, and `--saves <copy>` so a test never touches a real save.
 | `SWRC_IDLE_WAIT=1` | The GPU queue thread, out of work, waits until the GPU is idle before it takes the next job (as before December 17). |
 | `SWRC_QUEUE_SUBMITS=1` | Linux: the GPU queue thread hands each submission to the driver itself, as before 17 December (the recording thread does it now). |
 | `SWRC_GPU_LOST_AT=N`, `=N:panic` | The GPU queue thread finds the GPU lost (or fails otherwise) at frame N: the game must end with one `error: ` line and exit code 101. |
-| `SWRC_PRESENT_FAIL_EVERY=N` | Linux: every Nth frame's Vulkan presentation fails, to see it set up again. |
+| `SWRC_PRESENT_FAIL_EVERY=N` | Every Nth frame's Vulkan presentation fails, to see it set up again. |
+| `SWRC_PRESENT=gdi` (or `x11`) | The window is drawn the old way (GDI on Windows, X11 on Linux), not through a Vulkan swapchain. |
+| `SWRC_PRESENT_LOSE_AT=N` | Vulkan presentation is lost for good at the Nth picture shown: Windows then opens a new window drawn with GDI. |
+| `SWRC_PRESENT_MODE=fifo` | The swapchain uses FIFO, as on a GPU without MAILBOX. |
+| `SWRC_PRESENT_AB=seconds` | Windows, measuring: Vulkan and GDI in turns of that length (a new window each turn), so the two can be compared within one run; `[window] A/B:` lines mark the turns. |
+| `SWRC_WINDOW_SIZE=WxH` | Windows, measuring: a borderless window of that size at the main screen's corner, whatever the screen's size. |
+| `SWRC_FULLSCREEN_AFTER=s[,s...]` | Switches full screen by itself that many seconds after the window opened, as F11 does. |
 | `SWRC_REWRITTEN=N` | Room for N old command list handles (262,144); with `SWRC_CMDSTATS=1` it says how many are kept and forgotten. |
 | `SWRC_NO_GEOMETRY_CACHE=1` | Linux, where guest memory is copied: copy vertex and index data again in every submission instead of keeping copies while the kernel says their pages are unwritten. |
 | `SWRC_WHOLE_UNIFORMS=1` | Where guest memory is copied to the GPU, copy uniform buffers as far as they are bound, not only as far as the shader can read. |

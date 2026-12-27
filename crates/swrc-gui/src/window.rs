@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::couch::{Do, MenuItem, fitted, versions_text};
 use crate::look::{self, Art, Pill, bold, mix, plain, strong};
-use crate::{SwrcApp, ago_text, brand, can_compile_for_deck, discord, games, net, online, profile_pic, steam_deck};
+use crate::{SwrcApp, ago_text, brand, can_compile_for_deck, games, net, online, profile_pic, steam_deck};
 
 /// What the right side shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -114,7 +114,7 @@ impl SwrcApp {
             .show(context, |ui| {
                 ui.spacing_mut().interact_size.y = 0.0;
                 ui.horizontal(|ui| {
-                    let link = if discord::address().is_some() { 90.0 } else { 0.0 };
+                    let link = 90.0;
                     let words = ui.available_width() - link;
                     ui.vertical(|ui| {
                         ui.set_width(words);
@@ -244,6 +244,12 @@ impl SwrcApp {
         if who.clicked() {
             self.carry_out(ui.ctx(), Do::Profiles);
         }
+        // amiibo.
+        let r = row(ui, "★", "amiibo", "Your own amiibo, for games that use them")
+            .on_hover_text("Add your amiibo dumps and the key file; in a game, tap one from the menu (F1 > Game > amiibo).");
+        if r.clicked() {
+            self.carry_out(ui.ctx(), Do::Amiibo);
+        }
         // Save sync.
         let links = net::peers();
         if links.is_empty() {
@@ -315,6 +321,10 @@ impl SwrcApp {
         }
         if !self.online_note.is_empty() && !self.online_open {
             ui.label(egui::RichText::new(&self.online_note).size(12.0).color(brand::SAND));
+        }
+        let quiet = if self.discord_linked() { "This device is linked" } else { "Link Homeport: help comes to you" };
+        if row(ui, "💬", "Discord", quiet).clicked() {
+            self.carry_out(ui.ctx(), Do::Discord);
         }
         if row(ui, "⛶", "Full screen", "For the sofa, with a controller (F11)").clicked() {
             self.full_screen(ui.ctx(), true);
@@ -459,6 +469,7 @@ impl SwrcApp {
         self.build_files_card(ui);
         self.old_code_card(ui);
         self.queue_ui(ui);
+        self.discord_card(ui);
         if let Some(text) = self.guide.clone() {
             egui::Frame::new()
                 .fill(brand::CARD)
@@ -523,6 +534,7 @@ impl SwrcApp {
                 });
             ui.add_space(12.0);
         }
+        let linked = self.discord_linked();
         if let Some(problem) = &self.problem {
             let (folder, text) = (problem.folder.clone(), problem.text.clone());
             let title = if problem.played { "Oh no, the game stopped early".to_owned() } else { format!("Preparing {} stopped", games::name(&folder)) };
@@ -543,6 +555,9 @@ impl SwrcApp {
                             self.problem = None;
                         }
                     });
+                    if Self::discord_offer_row(ui, linked) {
+                        self.open_discord_page(ui.ctx());
+                    }
                 });
             ui.add_space(12.0);
         }
@@ -715,6 +730,9 @@ impl SwrcApp {
     /// The game in `folder` was just prepared: on to its page.
     pub fn prepared(&mut self, folder: PathBuf) {
         self.say(format!("{} is ready. Have fun!", games::name(&folder)));
+        // The first one brings the Discord card, once.
+        crate::discordlink::game_prepared();
+        self.discord_card = crate::discordlink::card_due();
         self.arts.forget(&folder);
         self.couch.prepared(&folder);
         self.shown = Some(folder);

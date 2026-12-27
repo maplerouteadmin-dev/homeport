@@ -3845,3 +3845,45 @@ the step didn't look.
   other courses' models and effects are translated when first seen (Water
   Park's start made 153 with an earlier list). More races, or translating
   every alike program (about 25,000), would cover them.
+
+## Tokyo Mirage Sessions: "Tsubasa can't be reached" was a route, not a bug
+
+For two days the story seemed to stop in Daitama OBS: Tsubasa stood between
+two railings, the player slid along straight invisible limits and could not
+get to her, and a 32-bit recompiler bug in the collision code was suspected.
+Nothing was wrong.
+
+- The field's collision file (f002_01.atcol inside model.apak, 131 KB,
+  "MCol": 1,862 points, 615 triangles, a six-level quadtree) draws the
+  audition queue as one closed obstacle about 6.5 units wide. Her talk box
+  is on the far side of it. The route is around the queue: right along the
+  hall fence to its east end, up the corridor, around the queue's end and
+  back along its other side. Drawing the triangles from above showed it at
+  once.
+- The player keeps 6.5 units (radius 4.5 + 2.0) from walls, so every
+  "straight limit" was a wall plus 6.5. Spots tried by writing the position
+  were inside that margin, where the player can turn but not move.
+- An earlier look decoded the wrong archive entry (the 33 MB .bfres) as the
+  collision file. In an APAK each 64-byte entry is hash, offset, size,
+  padded size, alignment, then the name at +0x20.
+- Checked with the released 0.4.10: walking the route from the hall,
+  "Talk", her event with its choice, a save, the Mirage scene and the
+  audition, the dark hall, the gate and the first steps in the Idolasphere
+  (Daitama Upper Lv., Touma's Topic). No code changed.
+
+Lesson: before suspecting the recompiler for "can't walk there", draw the
+game's own collision data and compare it with the limits seen.
+
+Checked again the way a player gets it (26 December, late): the app's
+Prepare steps with the released 0.4.10 swrc.exe and no developer switches,
+into an empty folder. 20 minutes 10 seconds: extract 778 s (a 12 GB dump
+on a network drive), shaders 107 s (12,676 programs, none failed),
+recompile 17 s (78,215 functions), build 302 s (158 C files, a 102 MB
+game.dll), 13 GB in all. With that game.dll and the released swrc.exe,
+from a save at the east end of the hall fence: the walk around the queue,
+"Talk", her event, a save, the Mirage scene, the audition and the attack,
+the dark hall and a save (one run of 20 minutes), then from that save the
+"Main Menu and Saving" box, the gate, and the Idolasphere with a save. The
+same positions and pictures as with the older game.dll; no fatal error.
+The first battle was left out on purpose (the user's call: community
+testers will report on it).

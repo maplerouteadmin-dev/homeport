@@ -30,6 +30,10 @@ pub enum Target {
     ModFolder,
     /// Where a portable copy of a game goes (Properties).
     Portable,
+    /// amiibo dumps to add (several at once).
+    Amiibo,
+    /// The amiibo key file, key_retail.bin.
+    AmiiboKeys,
 }
 
 impl Target {
@@ -47,6 +51,8 @@ impl Target {
             Target::SyncFolder => "Choose a folder your computers share",
             Target::ModFolder => "Choose a mod's folder (with a romfs folder or code patches in it)",
             Target::Portable => "Choose where the portable copy goes",
+            Target::Amiibo => "Choose amiibo dumps to add (.bin or .nfc)",
+            Target::AmiiboKeys => "Choose your key_retail.bin",
         }
     }
 
@@ -56,12 +62,19 @@ impl Target {
             Target::Keys | Target::TitleKeys => &["keys"],
             Target::Game => &["nsp", "xci"],
             Target::Extras => &["nsp"],
+            Target::Amiibo => &["bin", "nfc"],
+            Target::AmiiboKeys => &["bin"],
             _ => &[],
         }
     }
 
     pub fn folder(self) -> bool {
         self.extensions().is_empty()
+    }
+
+    /// Several files are ticked, then added together.
+    pub fn several(self) -> bool {
+        matches!(self, Target::Extras | Target::Amiibo)
     }
 }
 
@@ -302,7 +315,7 @@ impl Picker {
                         if r.clicked() {
                             if e.folder {
                                 go = Some(Some(e.path.clone()));
-                            } else if self.target == Target::Extras {
+                            } else if self.target.several() {
                                 if ticked {
                                     self.chosen.retain(|c| c != &e.path);
                                 } else {
@@ -323,7 +336,7 @@ impl Picker {
                         {
                             out = Outcome::Done(vec![d.clone()]);
                         }
-                    } else if self.target == Target::Extras {
+                    } else if self.target.several() {
                         let n = self.chosen.len();
                         let label = match n {
                             0 => "Choose files to add".to_owned(),

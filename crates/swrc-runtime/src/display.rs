@@ -181,9 +181,9 @@ pub fn wait_for_pacing() {
 #[derive(Default)]
 pub struct Display {
     pub frames: AtomicU64,
-    last: Mutex<Option<Frame>>,
+    last: Mutex<Option<Arc<Frame>>>,
     last_present: Mutex<Option<Instant>>,
-    window: Mutex<Option<SyncSender<Frame>>>,
+    window: Mutex<Option<SyncSender<Arc<Frame>>>>,
     /// Pace presents to 60 Hz (off for tests).
     pub pace: AtomicBool,
     /// Vertical blanks per present (the title's present interval; 0 = 1).
@@ -211,6 +211,9 @@ impl Display {
             PACE_UNTIL.with(|p| p.set(Some(due)));
         }
         self.frames.fetch_add(1, Ordering::Relaxed);
+        // One frame, shared with the window: a copy for it was 15 MB
+        // allocated and written per frame at 1440p, on the game's side.
+        let frame = Arc::new(frame);
         let window = self.window.lock().unwrap_or_else(|e| e.into_inner());
         crate::session::frame(window.is_some());
         if let Some(tx) = window.as_ref() {
@@ -224,11 +227,12 @@ impl Display {
     }
 
     pub fn last_frame(&self) -> Option<Frame> {
-        self.last.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let last = self.last.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        last.map(|f| Frame::clone(&f))
     }
 
     /// Routes future frames to a receiver (the window thread).
-    pub fn subscribe(&self) -> Receiver<Frame> {
+    pub fn subscribe(&self) -> Receiver<Arc<Frame>> {
         let (tx, rx) = sync_channel(3);
         *self.window.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
         rx
@@ -433,7 +437,14 @@ mod fullscreen {
     /// A window for the game: full screen (borderless, the monitor's size
     /// and place) or a normal one.
     pub fn make(title: &str, full: bool, near: Option<&minifb::Window>) -> Result<minifb::Window, minifb::Error> {
-        if full && let Some((x, y, w, h)) = monitor(near) {
+        // SWRC_WINDOW_SIZE=<w>x<h> (measuring): a borderless window of that
+        // size at the main screen's corner, whatever the screen's size (what
+        // a 1440p screen costs, measured on a 1080p one).
+        let asked = crate::envs::var("SWRC_WINDOW_SIZE").and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some((0isize, 0isize, w.parse::<usize>().ok()?, h.parse::<usize>().ok()?))
+        });
+        if let Some((x, y, w, h)) = asked.or_else(|| if full { monitor(near) } else { None }) {
             let opts = minifb::WindowOptions {
                 none: true,
                 borderless: true,
@@ -555,9 +566,68 @@ pub fn quit(sys: &Arc<crate::services::System>) {
     });
 }
 
+/// Whether the start-up picture stays up (shown since `t`, with nothing
+/// but black from the game): for as long as the game has drawn nothing at
+/// all (`drew`: when its first frame came), and then until three minutes
+/// after that frame, or after the start last did something (the shader
+/// step moved, the game read its files), whichever is latest. A black
+/// screen of the game's own after that is its own.
+fn still_loading(t: Instant, drew: Option<Instant>) -> bool {
+    let Some(drew) = drew else { return true };
+    let from = crate::startup::last_active().map_or(drew, |m| m.max(drew)).max(t);
+    from.elapsed() < Duration::from_secs(180)
+}
+
+fn draw_loading(base: &mut [u32], w: usize, h: usize, title: &str, t: Instant) {
+    let (line, fraction, first_play) = crate::startup::screen(t);
+    crate::menu_ui::draw_loading(base, w, h, title, &line, fraction, first_play, t.elapsed().as_secs_f32());
+    window_shot(base, w, h);
+}
+
+/// SWRC_WINDOW_SHOTS=<seconds>: the start-up picture as the window shows
+/// it, every that many seconds, in window_shots/ (named by the ms since
+/// the start), for tests of what players see before the first picture.
+fn window_shot(base: &[u32], w: usize, h: usize) {
+    static EVERY: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let Some(every) = *EVERY.get_or_init(|| crate::envs::var("SWRC_WINDOW_SHOTS").and_then(|v| v.parse().ok())) else { return };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|l| l.elapsed().as_secs_f32() < every) || base.len() != w * h {
+        return;
+    }
+    *last = Some(Instant::now());
+    let rgba: Vec<u8> = base.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+    let frame = Frame { width: w as u32, height: h as u32, rgba };
+    let _ = std::fs::create_dir_all("window_shots");
+    let _ = frame.write_bmp(std::path::Path::new(&format!("window_shots/{:07}.bmp", crate::startup::elapsed().as_millis())));
+}
+
+/// A frame as the window composes pictures (0x00RRGGBB).
+fn to_base(frame: &Frame, base: &mut Vec<u32>) {
+    base.resize(frame.width as usize * frame.height as usize, 0);
+    for (d, p) in base.iter_mut().zip(frame.rgba.as_chunks::<4>().0) {
+        *d = ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32;
+    }
+}
+
+/// `base` made from the newest frame, if it isn't yet (`ok`): frames go to
+/// the screen as they came while nothing is drawn over them, and are only
+/// converted for what needs the window's own form (menus, the pictures kept
+/// for saves, screenshots, drawing without Vulkan). Returns the time taken.
+fn ensure_base(base: &mut Vec<u32>, ok: &mut bool, cur: Option<&Frame>) -> Duration {
+    if std::mem::replace(ok, true) {
+        return Duration::ZERO;
+    }
+    let t0 = Instant::now();
+    if let Some(f) = cur {
+        to_base(f, base);
+    }
+    t0.elapsed()
+}
+
 fn run_window(
     title: &str,
-    rx: Receiver<Frame>,
+    rx: Receiver<Arc<Frame>>,
     stop: Arc<AtomicBool>,
     sys: Arc<crate::services::System>,
     rebind: Arc<std::sync::Mutex<Option<Arc<crate::services::System>>>>,
@@ -579,9 +649,10 @@ fn run_window(
     };
     apply_icon(&win);
     bring_to_front(&win);
-    // Linux: frames presented with Vulkan (see present.rs); drawn with X11
+    crate::startup::reach(swrc_profiles::gamestats::StartStage::Window);
+    // Frames presented with Vulkan (see present.rs); drawn with X11 or GDI
     // when that is not available.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let mut screen = crate::present::Screen::new(&win);
     let mut full: Option<fullscreen::Saved> = (cfg!(windows) && crate::graphics::fullscreen()).then_some(fullscreen::Saved);
     // The title shows the figures (Performance > Stats: Title bar).
@@ -608,12 +679,18 @@ fn run_window(
     let log_shown = crate::env_flag!("SWRC_FRAMETIMES");
     let mut draw_us: Vec<u32> = Vec::new();
     let mut resample_us: Vec<u32> = Vec::new();
+    let mut convert_us: Vec<u32> = Vec::new();
+    let mut vulkan_shown = 0u32;
     // SWRC_REPORT_AFTER=<seconds>: marks a problem by itself that long
     // after the window opens (testing Report a problem here unattended).
     let mut marked_until: Option<std::time::Instant> = None;
     let mut report_after = crate::envs::var("SWRC_REPORT_AFTER")
         .and_then(|v| v.parse::<u64>().ok())
         .map(|s| std::time::Instant::now() + std::time::Duration::from_secs(s));
+    let opened = Instant::now();
+    let ab_every = crate::envs::var("SWRC_PRESENT_AB").and_then(|v| v.parse::<f32>().ok()).map(Duration::from_secs_f32);
+    let (mut ab_since, mut ab_gdi) = (Instant::now(), false);
+    let mut switch_at: Vec<f32> = crate::envs::var("SWRC_FULLSCREEN_AFTER").map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect()).unwrap_or_default();
     let mut shown_at: Option<Instant> = None;
     let mut shown_gaps: Vec<u32> = Vec::new();
     let mut base = buf.clone();
@@ -621,7 +698,13 @@ fn run_window(
     let mut fitted: Vec<u32> = Vec::new();
     // Performance figures in the title bar.
     let mut stats = crate::stats::Stats::new();
-    let mut pending: std::collections::VecDeque<Frame> = std::collections::VecDeque::new();
+    let mut pending: std::collections::VecDeque<Arc<Frame>> = std::collections::VecDeque::new();
+    // The game's newest frame; whether `base` holds the picture (else only
+    // `cur` does: see `ensure_base`); whether the picture is `cur` as it
+    // came (not the start-up picture).
+    let mut cur: Option<Arc<Frame>> = None;
+    let mut base_ok = true;
+    let mut plain = false;
     let mut next_vb: Option<u64> = None;
     let mut overlay_was = false;
     let mut modes_seen = crate::graphics::mode_changes();
@@ -631,12 +714,17 @@ fn run_window(
     // second; given up after three minutes of black.
     let mut loading: Option<Instant> = Some(Instant::now());
     let mut loading_drawn: Option<Instant> = None;
+    // When the game's first frame came (black or not).
+    let mut drew: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
+        // Time this turn spent converting a frame to the window's form.
+        let mut converting = Duration::ZERO;
         if let Some(n) = rebind.lock().unwrap().take() {
             rx = n.display.subscribe();
             sys = n;
             // The game starts now (after Choose a save): its picture again.
             loading = Some(Instant::now());
+            drew = None;
         }
         if !win.is_open() || devices.take_quit() {
             quit(&sys);
@@ -723,35 +811,42 @@ fn run_window(
             }
             w = frame.width as usize;
             h = frame.height as usize;
-            base.resize(w * h, 0);
-            for (d, p) in base.iter_mut().zip(frame.rgba.as_chunks::<4>().0) {
-                *d = ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32;
-            }
+            base_ok = false;
+            plain = true;
             if let Some(t) = loading {
-                let black = base.iter().step_by(31).all(|p| (p >> 16) & 0xff < 8 && (p >> 8) & 0xff < 8 && p & 0xff < 8);
-                if black && t.elapsed() < Duration::from_secs(180) {
-                    crate::menu_ui::draw_loading(&mut base, w, h, title, t.elapsed().as_secs_f32());
+                drew.get_or_insert_with(Instant::now);
+                let black = frame.rgba.as_chunks::<4>().0.iter().step_by(31).all(|p| p[0] < 8 && p[1] < 8 && p[2] < 8);
+                if black && still_loading(t, drew) {
+                    converting += ensure_base(&mut base, &mut base_ok, Some(&frame));
+                    plain = false;
+                    draw_loading(&mut base, w, h, title, t);
                     loading_drawn = Some(Instant::now());
                 } else {
                     loading = None;
                     crate::session::first_picture(t.elapsed());
                 }
             }
+            cur = Some(frame);
             redraw = true;
         }
         // No picture from the game yet: the start-up picture, its dots moving.
         if !redraw
             && let Some(t) = loading
             && loading_drawn.is_none_or(|d| d.elapsed() >= Duration::from_millis(250))
-            && t.elapsed() < Duration::from_secs(180)
+            && still_loading(t, drew)
         {
             base.resize(w * h, 0);
-            crate::menu_ui::draw_loading(&mut base, w, h, title, t.elapsed().as_secs_f32());
+            base_ok = true;
+            plain = false;
+            draw_loading(&mut base, w, h, title, t);
             loading_drawn = Some(Instant::now());
             redraw = true;
         }
         // A small picture a second, the last eight: games save on a black
         // or "Saving..." screen, and the save should show the game.
+        if redraw && loading.is_none() && w > 0 && recent_at.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(1)) {
+            converting += ensure_base(&mut base, &mut base_ok, cur.as_deref());
+        }
         if redraw && loading.is_none() && w > 0 && base.len() == w * h && recent_at.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(1)) {
             recent_at = Some(Instant::now());
             if recent.len() == 8 {
@@ -762,6 +857,9 @@ fn run_window(
         // The game saved: its picture and time go with the save (written
         // off this thread; saves a few seconds apart are one save).
         let saves_now = crate::saveinfo::saves();
+        if saves_now != saves_seen {
+            converting += ensure_base(&mut base, &mut base_ok, cur.as_deref());
+        }
         if saves_now != saves_seen && w > 0 && h > 0 && base.len() == w * h && last_save_shot.is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(5)) {
             saves_seen = saves_now;
             last_save_shot = Some(Instant::now());
@@ -795,21 +893,52 @@ fn run_window(
         if win.is_key_pressed(minifb::Key::F11, minifb::KeyRepeat::No) {
             devices.toggle_fullscreen();
         }
-        if crate::graphics::fullscreen() != full.is_some() {
+        // SWRC_FULLSCREEN_AFTER=<seconds>[,<seconds>...] (testing): switched
+        // by itself that long after the window opened, as F11 does.
+        if switch_at.first().is_some_and(|s| opened.elapsed() >= Duration::from_secs_f32(*s)) {
+            switch_at.remove(0);
+            devices.toggle_fullscreen();
+        }
+        // Windows: Vulkan presentation was lost for good. Nothing drawn with
+        // GDI shows on a window that had a swapchain, so GDI gets a new one.
+        #[cfg(windows)]
+        let lost = screen.needs_new_window();
+        #[cfg(not(windows))]
+        let lost = false;
+        // SWRC_PRESENT_AB=<seconds> (measuring, Windows): Vulkan and GDI in
+        // turns of that length, each on a new window, in one run (speeds of
+        // two runs differ by more than the two ways do when the PC is busy).
+        let mut turn = false;
+        if cfg!(windows) && ab_every.is_some_and(|d| ab_since.elapsed() >= d) {
+            ab_since = Instant::now();
+            ab_gdi = !ab_gdi;
+            turn = true;
+            eprintln!("[window] A/B: {} from now", if ab_gdi { "GDI" } else { "Vulkan" });
+        }
+        if crate::graphics::fullscreen() != full.is_some() || lost || turn {
             let on = crate::graphics::fullscreen();
             #[cfg(windows)]
-            match fullscreen::make(title, on, Some(&win)) {
-                Ok(mut w) => {
-                    apply_icon(&w);
-                    bring_to_front(&w);
-                    devices.attach(&mut w);
-                    win = w;
-                    full = on.then_some(fullscreen::Saved);
-                    last_size = (0, 0);
+            {
+                // The swapchain goes before its window does.
+                screen = crate::present::Screen::none();
+                match fullscreen::make(title, on, Some(&win)) {
+                    Ok(mut w) => {
+                        apply_icon(&w);
+                        bring_to_front(&w);
+                        devices.attach(&mut w);
+                        win = w;
+                        full = on.then_some(fullscreen::Saved);
+                        last_size = (0, 0);
+                    }
+                    Err(e) => {
+                        eprintln!("swrc: could not switch full screen: {e}");
+                        full = on.then_some(fullscreen::Saved);
+                    }
                 }
-                Err(e) => {
-                    eprintln!("swrc: could not switch full screen: {e}");
-                    full = on.then_some(fullscreen::Saved);
+                if lost {
+                    eprintln!("[window] a new window, drawn with GDI");
+                } else if !ab_gdi {
+                    screen = crate::present::Screen::new(&win);
                 }
             }
             #[cfg(not(windows))]
@@ -830,6 +959,38 @@ fn run_window(
         overlay_was = overlay;
         last_size = (ww, wh);
         let draw_t0 = Instant::now();
+        // Scale to the window ourselves: Windows' own stretch (GDI
+        // StretchDIBits in its default mode) ANDs the pixels it drops, which
+        // put magenta and dark speckle along every brightness edge.
+        if (ww, wh) == (w, h) {
+            crate::graphics::set_shown_size(w, h);
+        }
+        // Nothing of the window's own to draw over the game's frame: it goes
+        // to the GPU as it came (one copy; the rest of this is for menus,
+        // messages, screenshots and drawing without Vulkan).
+        let composed = !plain
+            || overlay
+            || devices.screenshot_requested
+            || devices.problem_requested
+            || report_after.is_some()
+            || marked_until.is_some()
+            || crate::graphics::stats_mode() == 2;
+        #[cfg(any(target_os = "linux", windows))]
+        if !composed
+            && screen.ready()
+            && let Some(f) = cur.as_ref()
+            && screen.present(&win, crate::present::Pixels::Rgba(&f.rgba), w, h, crate::graphics::stretch())
+        {
+            win.update();
+            if log_shown {
+                vulkan_shown += 1;
+                convert_us.push(converting.as_micros() as u32);
+                draw_us.push((draw_t0.elapsed() + converting).as_micros() as u32);
+                log_drawing(&mut draw_us, &mut resample_us, &mut convert_us, &mut vulkan_shown, (w, h), (ww, wh));
+            }
+            continue;
+        }
+        converting += ensure_base(&mut base, &mut base_ok, cur.as_deref());
         buf.clear();
         buf.extend_from_slice(&base);
         // F1 > Debug > Save a screenshot: the game's picture, without the menu.
@@ -903,19 +1064,13 @@ fn run_window(
             crate::menu_ui::draw_stats(&mut buf, w, h, &stats.text);
         }
         devices.draw_overlay(&mut buf, w, h);
-        // Scale to the window ourselves: Windows' own stretch (GDI
-        // StretchDIBits in its default mode) ANDs the pixels it drops, which
-        // put magenta and dark speckle along every brightness edge.
-        if (ww, wh) == (w, h) {
-            crate::graphics::set_shown_size(w, h);
-        }
-        #[cfg(target_os = "linux")]
-        let presented = screen.present(&win, &buf, w, h, crate::graphics::stretch());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
+        let presented = screen.present(&win, crate::present::Pixels::Xrgb(&buf), w, h, crate::graphics::stretch());
+        #[cfg(any(target_os = "linux", windows))]
         if presented {
             win.update();
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let presented = false;
         let r = if presented {
             Ok(())
@@ -946,23 +1101,46 @@ fn run_window(
         } else {
             win.update_with_buffer(&buf, w, h)
         };
-        // SWRC_FRAMETIMES=2: how long the window takes to draw a picture.
+        // SWRC_FRAMETIMES: how long the window takes to draw a picture.
         if log_shown {
-            draw_us.push(draw_t0.elapsed().as_micros() as u32);
-            if draw_us.len() >= 300 {
-                draw_us.sort_unstable();
-                let q = |f: f64| draw_us[((draw_us.len() - 1) as f64 * f) as usize] as f64 / 1000.0;
-                resample_us.sort_unstable();
-                let r = resample_us.get(resample_us.len() / 2).map_or(0.0, |&v| v as f64 / 1000.0);
-                eprintln!("[window] drawing {w}x{h} into {ww}x{wh}: median {:.1} ms (scaling {r:.1}), p95 {:.1}, max {:.1}", q(0.5), q(0.95), q(1.0));
-                draw_us.clear();
-                resample_us.clear();
-            }
+            vulkan_shown += presented as u32;
+            convert_us.push(converting.as_micros() as u32);
+            draw_us.push((draw_t0.elapsed() + converting).as_micros() as u32);
+            log_drawing(&mut draw_us, &mut resample_us, &mut convert_us, &mut vulkan_shown, (w, h), (ww, wh));
         }
         if r.is_err() {
             break;
         }
     }
+}
+
+/// SWRC_FRAMETIMES: every 300 pictures, how long the window thread took to
+/// draw one (converting the game's frame included), and how many of them
+/// went through Vulkan.
+fn log_drawing(draw_us: &mut Vec<u32>, resample_us: &mut Vec<u32>, convert_us: &mut Vec<u32>, vulkan: &mut u32, (w, h): (usize, usize), (ww, wh): (usize, usize)) {
+    if draw_us.len() < 300 {
+        return;
+    }
+    let total: u64 = draw_us.iter().map(|&v| v as u64).sum();
+    draw_us.sort_unstable();
+    let q = |f: f64| draw_us[((draw_us.len() - 1) as f64 * f) as usize] as f64 / 1000.0;
+    resample_us.sort_unstable();
+    let r = resample_us.get(resample_us.len() / 2).map_or(0.0, |&v| v as f64 / 1000.0);
+    convert_us.sort_unstable();
+    let c = convert_us.get(convert_us.len() / 2).map_or(0.0, |&v| v as f64 / 1000.0);
+    eprintln!(
+        "[window] drawing {w}x{h} into {ww}x{wh}: median {:.1} ms (converting {c:.1}, scaling {r:.1}), mean {:.2}, p95 {:.1}, max {:.1}; {} of {} with Vulkan",
+        q(0.5),
+        total as f64 / draw_us.len() as f64 / 1000.0,
+        q(0.95),
+        q(1.0),
+        *vulkan,
+        draw_us.len()
+    );
+    draw_us.clear();
+    resample_us.clear();
+    convert_us.clear();
+    *vulkan = 0;
 }
 
 /// Taps for one axis: for each output position, the first source index and

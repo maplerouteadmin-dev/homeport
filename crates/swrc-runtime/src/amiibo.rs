@@ -10,8 +10,9 @@
 //!   `amiibo_data` in the current folder (the game's folder).
 //! - `SWRC_AMIIBO`: a dump on the reader from the start (tests).
 //! - `SWRC_AMIIBO_LIVE`: a file a test script writes to tap a dump (its
-//!   path) or take it off ("remove") while the game runs (headless runs
-//!   have no menu).
+//!   path), take it off ("remove") or draw Game > amiibo as it is now
+//!   ("menu <picture.bmp>") while the game runs (headless runs have no
+//!   menu).
 //!
 //! The device follows the console's states (nn::nfp::DeviceState):
 //! detection finds a figure on the reader (now, or when one is tapped),
@@ -538,23 +539,21 @@ pub fn folder() -> Option<PathBuf> {
 
 /// The .bin (and Flipper .nfc) files in the folder, by name.
 pub fn files() -> Vec<PathBuf> {
-    let Some(dir) = folder() else { return Vec::new() };
-    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("bin") || x.eq_ignore_ascii_case("nfc")) && !is_key_file(p))
-        .collect();
-    v.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
-    v
+    folder().map(|d| fmt::dump_files(&d)).unwrap_or_default()
 }
 
-fn is_key_file(p: &Path) -> bool {
-    p.file_name().is_some_and(|n| {
-        let n = n.to_string_lossy().to_lowercase();
-        n == "key_retail.bin" || n == "unfixed-info.bin" || n == "locked-secret.bin"
-    }) || std::fs::metadata(p).is_ok_and(|m| m.len() == fmt::KEYS_SIZE as u64)
+/// A file of the folder as the menu lists it: the figure's name and what
+/// it is ("Animal Crossing card"), or the file name and why it isn't one.
+pub fn label(path: &Path) -> (String, String) {
+    match fmt::identify(path) {
+        Ok(i) => (i.shown_name(path), i.about()),
+        Err(_) => (path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), "not an amiibo dump".into()),
+    }
+}
+
+/// Whether the reader has the player's keys (None: no reader).
+pub fn has_keys() -> Option<bool> {
+    reader().as_ref().map(Device::has_keys)
 }
 
 /// Whether this run has a reader: a folder with at least one dump, or a
@@ -572,10 +571,19 @@ fn load_keys() -> Result<RetailKeys, String> {
     if let Some(d) = folder() {
         tried.push(d.join("key_retail.bin"));
     }
+    // The first one that is a key file (one in the amiibo folder still
+    // counts when the one beside prod.keys is something else).
+    let mut bad = None;
     for p in &tried {
         if let Ok(b) = std::fs::read(p) {
-            return RetailKeys::parse(&b).map_err(|e| e.to_string());
+            match RetailKeys::parse(&b) {
+                Ok(k) => return Ok(k),
+                Err(e) => bad = bad.or(Some(e.to_string())),
+            }
         }
+    }
+    if let Some(e) = bad {
+        return Err(e);
     }
     Err("There's no key_retail.bin next to your prod.keys (or in the amiibo folder), so the game can see which amiibo it is but can't read or save its data on the figure.".into())
 }
@@ -625,22 +633,44 @@ fn watch_live(file: PathBuf) {
             match text.trim() {
                 "" => {}
                 "remove" => remove(),
+                t if t.starts_with("menu ") => menu_picture(Path::new(t[5..].trim())),
                 p => eprintln!("[amiibo] live tap: {}", tap(Path::new(p))),
             }
         }
     });
 }
 
+/// Tests: Game > amiibo as the menu would show it now (this run's folder,
+/// reader and keys), drawn into a picture (headless runs have no menu).
+fn menu_picture(out: &Path) {
+    let files: Vec<(PathBuf, String, String)> = files()
+        .into_iter()
+        .map(|f| {
+            let (name, about) = label(&f);
+            (f, name, about)
+        })
+        .collect();
+    let (on, note) = status();
+    let sel = on.as_ref().and_then(|p| files.iter().position(|f| f.0 == *p)).map_or(0, |i| i + 1);
+    let lines = crate::devices::amiibo_lines(&files, sel, on.as_deref(), &note, has_keys());
+    let (w, h) = (1280usize, 720usize);
+    let mut buf = vec![0x203040u32; w * h];
+    crate::menu_ui::draw(&mut buf, w, h, 0, &lines, true, 0);
+    let rgba: Vec<u8> = buf.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+    let r = crate::display::Frame { width: w as u32, height: h as u32, rgba }.write_bmp(out);
+    eprintln!("[amiibo] menu picture {}: {:?}", out.display(), r.map_err(|e| e.to_string()));
+    for (t, sel) in &lines {
+        if !t.is_empty() {
+            eprintln!("[amiibo] menu {} {t}", if *sel { ">" } else { " " });
+        }
+    }
+}
+
 /// Reads a dump file the player chose.
 pub fn load(path: &Path) -> Result<Figure, String> {
-    // Not read at all when far too big for a dump (a wrong file in the folder).
-    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if size > 65536 {
-        return Err(fmt::AmiiboError::UnknownSize(size as usize).to_string());
-    }
-    let b = std::fs::read(path).map_err(|e| e.to_string())?;
-    let (form, bytes) = fmt::read_file(&b).map_err(|e| e.to_string())?;
-    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let (form, bytes) = fmt::read_path(path)?;
+    // Shown by the figure's name (the file's when the list doesn't know it).
+    let name = fmt::Info::of(form, &bytes).shown_name(path);
     Ok(Figure { path: path.to_path_buf(), name, form, bytes })
 }
 
@@ -670,6 +700,11 @@ pub fn remove() {
     if let Some(d) = reader().as_mut() {
         d.remove();
     }
+}
+
+/// The name of the figure on the reader now.
+pub fn on_reader() -> Option<String> {
+    reader().as_ref()?.figure().map(|f| f.name.clone())
 }
 
 /// The file on the reader now, and the last note.
@@ -793,7 +828,8 @@ mod tests {
         dev.start_detection().unwrap();
         dev.mount(0, 3).unwrap();
         assert_eq!(&dev.model_info().unwrap()[..2], &[0x01, 0x80]);
-        assert_eq!(&dev.register_info([0; 0x58]).unwrap()[0x5C..0x60], b"Link");
+        // Named after the figure (character 0180, Villager), not the file.
+        assert_eq!(&dev.register_info([0; 0x58]).unwrap()[0x5C..0x60], b"Vill");
         assert_eq!(dev.open_app_area(1), Err(res::NO_APP_AREA));
         // A game that makes an area: it works for this session, nothing is written.
         dev.create_app_area(1, b"x").unwrap();

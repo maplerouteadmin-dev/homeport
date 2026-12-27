@@ -835,6 +835,56 @@ pub struct Run {
     pub gpu_memory_mb: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_picture_s: Option<u32>,
+    /// How far the start got (from 0.4.11): where a player who closed the
+    /// window before the first picture gave up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<Start>,
+}
+
+words!(
+    /// The stages of a game's start, in order (`swrc_runtime::startup`).
+    StartStage {
+        /// The game's code and files loading (no window yet).
+        Loading = "loading",
+        Window = "window",
+        /// Vulkan being set up.
+        Graphics = "graphics setup",
+        GraphicsReady = "graphics ready",
+        /// The first play's graphics work: shaders read, translated and
+        /// built before the game can draw.
+        ShaderStep = "shader step",
+        FirstPicture = "first picture",
+    }
+);
+
+/// How far a session's start got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Start {
+    /// The furthest stage.
+    pub stage: StartStage,
+    /// Seconds from the start to the first picture, or without one to the
+    /// end.
+    pub s: u32,
+    /// Of them, in the shader step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shader_step_s: Option<u32>,
+}
+
+/// Start-up seconds as sent: exact to 20, then to 5, then to 10 (at most
+/// 600).
+fn start_secs(s: u32) -> u32 {
+    match s.min(600) {
+        n if n <= 20 => n,
+        n if n < 60 => nearest(n, 5),
+        n => nearest(n, 10),
+    }
+}
+
+impl Start {
+    fn rounded(self) -> Start {
+        Start { s: start_secs(self.s), shader_step_s: self.shader_step_s.map(start_secs), ..self }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -995,6 +1045,7 @@ impl Run {
                 n if n < 60 => nearest(n, 5),
                 n => nearest(n, 10),
             }),
+            start: self.start.map(Start::rounded),
             ..self
         }
     }
@@ -1092,6 +1143,7 @@ impl Report {
                     shaders_made: 12,
                     gpu_memory_mb: Some(2560),
                     first_picture_s: Some(9),
+                    start: Some(Start { stage: StartStage::FirstPicture, s: 9, shader_step_s: Some(4) }),
                 },
                 end: End::Crashed,
                 crash: Some(Crash::new(CrashKind::BadMemory, Place::Game, Some(0x800_1234)).with_trace(&[0x800_5678, 0x801_0abc, 0x80a_0010])),
@@ -1477,8 +1529,26 @@ mod tests {
             let s = r.session.as_mut().unwrap();
             (s.minutes, s.run.freezes, s.run.longest_freeze_ms, s.run.shaders_made) = (n, n, n, n);
             (s.run.gpu_memory_mb, s.run.first_picture_s, s.run.scale_percent) = (Some(n), Some(n), Some(n.min(65535) as u16));
+            s.run.start = Some(Start { stage: StartStage::ShaderStep, s: n, shader_step_s: Some(n) });
             let r = r.rounded();
             assert_eq!(r.rounded(), r, "{n}");
+        }
+    }
+
+    #[test]
+    fn the_start_is_sent_as_a_word_and_coarse_seconds() {
+        let mut r = example();
+        r.session.as_mut().unwrap().run.start = Some(Start { stage: StartStage::ShaderStep, s: 47, shader_step_s: Some(33) });
+        let json = r.to_json();
+        assert!(json.contains(r#""start":{"stage":"shader step","s":45,"shader_step_s":35}"#), "{json}");
+        let back = Report::parse(json.as_bytes()).expect("taken");
+        assert_eq!(back.session.unwrap().run.start.unwrap().stage, StartStage::ShaderStep);
+        // Without one (before 0.4.11), as before.
+        r.session.as_mut().unwrap().run.start = None;
+        assert!(!r.to_json().contains("start"));
+        assert_eq!(start_secs(9999), 600);
+        for w in StartStage::ALL {
+            assert_eq!(serde_json::from_str::<StartStage>(&format!("\"{}\"", w.text())).unwrap(), *w);
         }
     }
 }

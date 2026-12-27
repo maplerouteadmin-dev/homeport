@@ -2093,6 +2093,11 @@ impl Backend {
                                         let past = STORAGE_PAST_SIZE.load(std::sync::atomic::Ordering::Relaxed);
                                         self.storage_written.push((*addr, *addr + size.max(past)));
                                     }
+                                    // In GPU memory for this dispatch (shadow_in).
+                                    if let Some(&(_, buffer, offset, range)) = self.shadow_map.iter().find(|e| e.0 == *addr) {
+                                        buffer_infos.push(vk::DescriptorBufferInfo { buffer, offset, range });
+                                        continue;
+                                    }
                                 } else if let Some(r) = self.updated_uniform(mem, *addr, size, b.reach)? {
                                     buffer_infos.push(r);
                                     continue;
@@ -2299,10 +2304,28 @@ impl Backend {
     pub fn dispatch(&mut self, mem: &GuestMemory, p: &Pipeline, resources: &[Res], groups: [u32; 3], indirect: Option<u64>) -> Result<(), String> {
         let t = std::time::Instant::now();
         crate::stats::span("dispatch: end rendering", || self.end_rendering());
+        let shadows = if super::compute_shadow() {
+            crate::stats::span("dispatch: shadow copies", || self.shadow_in(mem, p, resources))?
+        } else {
+            Vec::new()
+        };
         let counts = indirect.and_then(|a| self.res.guest_in_place(&self.dev, mem, a, 12));
-        let views = crate::stats::span("dispatch: texture views", || self.texture_views(mem, p, resources, false))?;
-        crate::stats::span("dispatch: descriptors", || self.descriptors(mem, p, resources, &views, vk::PipelineBindPoint::COMPUTE))?;
+        let bound = crate::stats::span("dispatch: texture views", || self.texture_views(mem, p, resources, false))
+            .and_then(|views| crate::stats::span("dispatch: descriptors", || self.descriptors(mem, p, resources, &views, vk::PipelineBindPoint::COMPUTE)));
+        if let Err(e) = bound {
+            // (Copied in for nothing: no later binding may point there.)
+            self.shadow_map.clear();
+            return Err(e);
+        }
         let cb = crate::stats::span("dispatch: command buffer", || self.cmd());
+        if let Some(gp) = self.gpuprof.as_mut() {
+            use ash::vk::Handle;
+            let what = match counts {
+                Some(_) => "indirect".to_string(),
+                None => format!("{}x{}x{}", groups[0], groups[1], groups[2]),
+            };
+            gp.mark(&self.dev.device, cb, self.slot, format!("dispatch {what} pipeline {:x}", p.pipeline.as_raw()));
+        }
         unsafe {
             let dv = &self.dev.device;
             dv.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p.pipeline);
@@ -2312,8 +2335,100 @@ impl Backend {
             }
         }
         crate::stats::span("dispatch: barrier", || self.barrier());
+        if !std::mem::take(&mut self.shadow_map).is_empty() {
+            self.shadow_out(&shadows);
+        }
+        if self.gpuprof.is_some() {
+            let cb = self.cmd();
+            let gp = self.gpuprof.as_mut().unwrap();
+            gp.mark(&self.dev.device, cb, self.slot, "between passes".into());
+        }
         self.stats.draw_us += t.elapsed().as_micros() as u64;
         Ok(())
+    }
+
+    /// `super::compute_shadow`: copies the dispatch's storage buffers that
+    /// are in imported pools into GPU memory, and points their bindings
+    /// there (`shadow_map`). Returns (pool buffer, pool offset, shadow
+    /// offset, size) of those it writes, for `shadow_out`. None copied
+    /// when a written one overlaps another (the copies wouldn't alias).
+    fn shadow_in(&mut self, mem: &GuestMemory, p: &Pipeline, resources: &[Res]) -> Result<Vec<(vk::Buffer, u64, u64, u64)>, String> {
+        let limit = self.dev.limits.max_storage_buffer_range as u64;
+        self.shadow_map.clear();
+        // Only where all guest memory is imported (a PC): there the GPU
+        // reads these buffers from the computer's memory. Where guest
+        // memory is copied and the written pools alone are imported (a
+        // Steam Deck) it is left as it was: SWRC_COMPUTE_SHADOW_ALL=1 to
+        // try it there.
+        if !self.dev.import_all && !crate::env_flag!("SWRC_COMPUTE_SHADOW_ALL") {
+            return Ok(Vec::new());
+        }
+        let mut list: Vec<(u64, u64, vk::Buffer, u64, bool)> = Vec::new();
+        let mut offset = 0;
+        for b in &p.bindings {
+            let n = b.count as usize;
+            if b.descriptor_type() == vk::DescriptorType::STORAGE_BUFFER {
+                for r in resources.iter().skip(offset).take(n) {
+                    let Res::Guest { addr, size } = r else { continue };
+                    if *size == 0 {
+                        continue;
+                    }
+                    let size = (*size).min(limit);
+                    let at = self.res.guest_written(&self.dev, mem, *addr, size)?;
+                    if self.res.guest_in_place(&self.dev, mem, *addr, size) != Some(at) {
+                        return Ok(Vec::new());
+                    }
+                    list.push((*addr, size, at.0, at.1, b.written));
+                }
+            }
+            offset += n;
+        }
+        for (i, a) in list.iter().enumerate() {
+            for c in &list[i + 1..] {
+                if a.0 < c.0 + c.1 && c.0 < a.0 + a.1 && (a.4 || c.4) {
+                    return Ok(Vec::new());
+                }
+            }
+        }
+        if list.is_empty() {
+            return Ok(Vec::new());
+        }
+        let align = self.dev.limits.min_storage_buffer_offset_alignment.max(256);
+        let total: u64 = list.iter().map(|l| l.1.next_multiple_of(align)).sum();
+        let shadow = self.shadow_buffer(total)?;
+        // After everything before (the pools' last writers, earlier
+        // submissions included); the copies before the dispatch.
+        self.barrier();
+        let cb = self.cmd();
+        let (mut at, mut out) = (0u64, Vec::new());
+        for &(addr, size, buf, off, written) in &list {
+            unsafe {
+                self.dev.device.cmd_copy_buffer(cb, buf, shadow, &[vk::BufferCopy { src_offset: off, dst_offset: at, size }]);
+            }
+            self.shadow_map.push((addr, shadow, at, size));
+            if written {
+                out.push((buf, off, at, size));
+            }
+            at += size.next_multiple_of(align);
+        }
+        self.barrier();
+        Ok(out)
+    }
+
+    /// After the dispatch and its barrier: what it wrote, back into the
+    /// pools.
+    fn shadow_out(&mut self, out: &[(vk::Buffer, u64, u64, u64)]) {
+        let Some((shadow, _, _)) = self.shadow else { return };
+        if out.is_empty() {
+            return;
+        }
+        let cb = self.cmd();
+        for &(buf, off, at, size) in out {
+            unsafe {
+                self.dev.device.cmd_copy_buffer(cb, shadow, buf, &[vk::BufferCopy { src_offset: at, dst_offset: off, size }]);
+            }
+        }
+        self.barrier();
     }
 
     /// Before a draw, with updates kept back: a pass goes on over updates

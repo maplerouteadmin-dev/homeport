@@ -332,24 +332,48 @@ pub fn draw_hint(buf: &mut [u32], w: usize, h: usize, controller: bool, fade: f3
     text_at(&mut c, f, x + 6.0 * s, cy - size * 0.62, size, tail, TEXT);
 }
 
-/// Before the game's first picture: its name, "Starting" and three dots
-/// lit in turn, so that a long start (Breath of the Wild's took 15 s and
-/// more on a Steam Deck) does not look like a hang on a black screen.
-pub fn draw_loading(buf: &mut [u32], w: usize, h: usize, title: &str, secs: f32) {
+/// Before the game's first picture: its name, what the start is doing
+/// (`startup::line`: "Starting…", or the first play's shader step with how
+/// far it is and about how long is left) and three dots lit in turn, so
+/// that a long start (Breath of the Wild's took 15 s and more on a Steam
+/// Deck; a first play's shader step minutes) does not look like a hang on
+/// a black screen. `fraction`: how much of a step with a known size is
+/// done (a bar under the line). `first_play`: a word that only the first
+/// start takes this long.
+pub fn draw_loading(buf: &mut [u32], w: usize, h: usize, title: &str, line: &str, fraction: Option<f32>, first_play: bool, secs: f32) {
     buf.fill(0x101418);
     let mut c = Canvas { buf, w, h };
     let s = (h as f32 / 720.0).clamp(0.75, 2.2);
     let f = font();
-    let y = h as f32 * 0.4;
+    let y = h as f32 * 0.38;
     let size = 34.0 * s;
-    let title = if title.trim().is_empty() || title == "swrc" { "Homeport" } else { title };
+    let title = if title.trim().is_empty() || title == "swrc" { "Homeport" } else { title.strip_prefix("swrc - ").unwrap_or(title) };
+    // A long name in smaller type rather than off the edges.
+    let size = size.min((w as f32 - 64.0 * s) / text_width(f, size, title).max(1.0) * size);
     text_at(&mut c, f, (w as f32 - text_width(f, size, title)) / 2.0, y, size, title, TEXT);
     let sub = 20.0 * s;
-    text_at(&mut c, f, (w as f32 - text_width(f, sub, "Starting")) / 2.0, y + 56.0 * s, sub, "Starting", MUTED);
+    let mut ly = y + 56.0 * s;
+    for l in wrap(line, sub, w as f32 - 96.0 * s) {
+        text_at(&mut c, f, (w as f32 - text_width(f, sub, &l)) / 2.0, ly, sub, &l, MUTED);
+        ly += 30.0 * s;
+    }
+    let mut dy = ly + 14.0 * s;
+    if let Some(done) = fraction {
+        let (bw, bh) = ((w as f32 * 0.4).min(520.0 * s), 6.0 * s);
+        let bx = (w as f32 - bw) / 2.0;
+        rect(&mut c, bx, dy, bw, bh, LINE, 1.0, bh / 2.0);
+        rect(&mut c, bx, dy, (bw * done.clamp(0.0, 1.0)).max(bh), bh, CYAN, 1.0, bh / 2.0);
+        dy += bh + 24.0 * s;
+    }
     let lit = (secs * 2.0) as usize % 3;
     for i in 0..3 {
         let x = w as f32 / 2.0 + (i as f32 - 1.0) * 24.0 * s;
-        rect(&mut c, x - 5.0 * s, y + 100.0 * s, 10.0 * s, 10.0 * s, if i == lit { CYAN } else { LINE }, 1.0, 5.0 * s);
+        rect(&mut c, x - 5.0 * s, dy, 10.0 * s, 10.0 * s, if i == lit { CYAN } else { LINE }, 1.0, 5.0 * s);
+    }
+    if first_play {
+        let small = 16.0 * s;
+        let note = "Only a game's first play takes this long: later starts are quicker.";
+        text_at(&mut c, f, (w as f32 - text_width(f, small, note)) / 2.0, h as f32 - 64.0 * s, small, note, MUTED);
     }
 }
 
@@ -525,6 +549,30 @@ mod tests {
         .unwrap();
     }
 
+    /// The start-up picture in each of its states, as BMPs in the folder
+    /// SWRC_LOADING_PREVIEW (default: the temp folder):
+    /// cargo test -p swrc-runtime --lib menu_ui::tests::loading_preview -- --ignored
+    #[test]
+    #[ignore]
+    fn loading_preview() {
+        let dir = std::env::var_os("SWRC_LOADING_PREVIEW").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let states: [(&str, &str, &str, Option<f32>, bool, (usize, usize)); 7] = [
+            ("starting", "Pokémon Shield", "Starting…", None, false, (1280, 720)),
+            ("seconds", "Pokémon Shield", "Starting: 1 min 20 s…", None, false, (1280, 720)),
+            ("reading", "Pokémon Shield", "Loading the game: 1.1 GB read…", None, false, (1280, 720)),
+            ("graphics", "Pokémon Shield", "Setting up the graphics: 15 s…", None, false, (1280, 720)),
+            ("warm", "Pokémon Shield", "Getting the game ready for its first play: 1,234 of 5,000 (about 2 min)…", Some(0.247), true, (1280, 720)),
+            ("made", "The Legend of Zelda: Tears of the Kingdom", "Getting the game ready for its first play: 42…", None, true, (1920, 1080)),
+            ("deck", "The Legend of Zelda: Tears of the Kingdom", "Getting the game ready for its first play: 1,234 of 5,000 (about 2 min)…", Some(0.247), true, (640, 400)),
+        ];
+        for (name, title, line, fraction, first_play, (w, h)) in states {
+            let mut buf = vec![0u32; w * h];
+            draw_loading(&mut buf, w, h, title, line, fraction, first_play, 0.6);
+            let rgba: Vec<u8> = buf.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+            crate::display::Frame { width: w as u32, height: h as u32, rgba }.write_bmp(&dir.join(format!("loading_{name}.bmp"))).unwrap();
+        }
+    }
+
     /// The amiibo page as devices.rs lays it out:
     /// SWRC_AMIIBO_PREVIEW=out.bmp cargo test -p swrc-runtime --lib menu_ui::tests::amiibo_preview -- --ignored
     #[test]
@@ -532,18 +580,15 @@ mod tests {
     fn amiibo_preview() {
         let (w, h) = (1280usize, 800usize);
         let mut buf = vec![0x3060a0u32; w * h];
-        let l = |t: &str, sel: bool| (t.to_string(), sel);
-        let lines = vec![
-            l("amiibo   Esc: back   Up/Down: select   Enter: tap", false),
-            l("", false),
-            l("Remove amiibo", false),
-            l("Isabelle     on the reader", false),
-            l("K.K. Slider", true),
-            l("Tom Nook", false),
-            l("", false),
-            l("Isabelle is on the reader.", false),
-            l("Put your own amiibo dumps (.bin) in the amiibo folder beside Homeport. A taps the one you choose and goes back to the game; what the game saves to it is kept for this game only, never in your file.", false),
+        let f = |file: &str, name: &str, about: &str| (std::path::PathBuf::from(file), name.to_string(), about.to_string());
+        let files = vec![
+            f("Blathers.bin", "Blathers", "Animal Crossing card"),
+            f("Isabelle.bin", "Isabelle", "Animal Crossing"),
+            f("K.K..bin", "K.K. Slider", "Animal Crossing"),
+            f("Mario.nfc", "Mario", "Super Smash Bros."),
         ];
+        let on = std::path::PathBuf::from("Blathers.bin");
+        let lines = crate::devices::amiibo_lines(&files, 2, Some(&on), "Blathers is on the reader.", Some(false));
         draw(&mut buf, w, h, 0, &lines, true, 0);
         let rgba: Vec<u8> = buf.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
         let out = std::env::var("SWRC_AMIIBO_PREVIEW").unwrap_or_else(|_| "amiibo_preview.bmp".into());

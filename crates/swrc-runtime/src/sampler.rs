@@ -166,6 +166,23 @@ mod imp {
             }
             samples.push((stack, n));
         }
+        // SWRC_SAMPLER_RAW=<file>: every sample's addresses (innermost
+        // first, hex) a line, after the base address of the game's module:
+        // for the game's own code, which has no symbols here (its .map
+        // names the function and the C file of an address).
+        if let Some(path) = crate::envs::var("SWRC_SAMPLER_RAW") {
+            use std::io::Write;
+            let game: Vec<u16> = "game.dll\0".encode_utf16().collect();
+            let base = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(game.as_ptr()) } as usize;
+            if let Ok(f) = std::fs::File::create(path) {
+                let mut f = std::io::BufWriter::new(f);
+                let _ = writeln!(f, "game {base:x}");
+                for (s, n) in &samples {
+                    let line: Vec<String> = s[..*n].iter().map(|a| format!("{a:x}")).collect();
+                    let _ = writeln!(f, "{}", line.join(" "));
+                }
+            }
+        }
         let p = unsafe { GetCurrentProcess() };
         unsafe {
             SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);

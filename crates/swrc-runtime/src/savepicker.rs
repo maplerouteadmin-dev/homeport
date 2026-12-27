@@ -397,6 +397,18 @@ mod tests {
                         thumb: None,
                         last: false,
                     },
+                    Card {
+                        id: "3".into(),
+                        name: "Four lines".into(),
+                        lines: vec![
+                            "Players: Maple, Birch".into(),
+                            "Saved in the game 3 days ago".into(),
+                            "Last played 5 minutes ago on Steam Deck".into(),
+                            "Play time: 41 h 07 min".into(),
+                        ],
+                        thumb: None,
+                        last: false,
+                    },
                 ],
             )
         });

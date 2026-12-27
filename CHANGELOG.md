@@ -4,7 +4,273 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
-## 0.4.10 (unreleased)
+## 0.4.11 (2026-12-27)
+
+What is new:
+
+- **amiibo page in Homeport.** Manage your amiibo from Homeport itself:
+  **amiibo** in the window (under Profiles) or in the full-screen menu
+  (works with a controller). It lists your amiibo by figure name and
+  series, adds dumps you choose (checked first: a file that isn't an amiibo
+  dump isn't copied, and you're told why), removes them to the Recycle Bin
+  after asking, opens the amiibo folder, and shows whether your
+  `key_retail.bin` was found, with **Choose key file…** to copy it in. The
+  key's contents are never shown or sent. Each amiibo has a little
+  picture: your own (a .png, .jpg or .webp with the same name beside the
+  dump), else the toy's picture from AmiiboAPI's collection on GitHub, fetched
+  only for the amiibo in your folder and kept for next time ("Show amiibo
+  pictures" on the page turns this off: then nothing is downloaded), else
+  a figure Homeport draws itself in the series' colours.
+- **In-game amiibo list shows names.** F1 > Game > amiibo lists figures by
+  name and series instead of file names, marks the one on the reader, and
+  says in one line when there's no `key_retail.bin` (the game sees which
+  amiibo it is but can't read or save its data).
+- **Link Homeport to Discord (optional).** If a build fails or a game
+  crashes, we see whose it is and can message you on Discord with the fix,
+  so you don't have to write a report. You can ask to be told when the fix
+  is out, and help is faster because we already know your device and what
+  went wrong. Open the new **Discord** page (in the window's left side, or
+  Menu > Discord with a controller), press **Link this device**, and give
+  the code to the Homeport bot on our Discord (`/link CODE`, or the
+  buttons in #link-your-homeport). Link as many devices as you like (PC,
+  Steam Deck, laptop). Unlink any time on the same page or with `/unlink`:
+  the link is deleted. Linking needs game stats on, and is off unless you
+  do it. What it changes for your privacy: docs/privacy-stats.md.
+- **One short welcome instead of several boxes.** What Homeport asks at
+  its first start (where to keep games, game stats, Discord) and after an
+  update (what's new, plus anything not answered yet) now comes one step
+  at a time, with "Step 2 of 3" and Skip. Nothing is asked twice. The game
+  stats question and what an answer means are unchanged.
+- **A game's window says what it is doing until its first picture.**
+  Under the game's name it now says "Starting…", "Setting up the
+  graphics…", or, while the graphics are being made ready, how far that is
+  ("Getting the game ready for its first play: 1,234 of 5,000 (about 2
+  min)…", with a bar) and that only a first play takes this long. Before,
+  it said only "Starting" for as long as the start took, which looked like
+  a hang on a slow first start, and after three minutes the window went
+  black; now the picture stays until the game draws, and for as long as
+  that work goes on. A start that takes more than 15 seconds with nothing
+  to count shows its seconds ("Starting: 25 s…"), or how much of the game
+  it has read ("Loading the game: 1.1 GB read…"), so there is always a
+  number that moves.
+- **Game stats (if you said yes) note how far a start got:** one word
+  from a fixed list ("window", "graphics setup", "shader step", …) and
+  the seconds, so that we can see where starts that never showed a
+  picture were when they were closed.
+- **Windows: the game's picture goes to the screen through the graphics
+  card (Vulkan), not through a copy made by the processor.** Games that
+  are limited by the processor run a little faster at high resolutions:
+  Animal Crossing with the 60 fps mod at 1440p gained about 10% on our
+  PC. Tested on an NVIDIA card only. If it can't be set up, Homeport
+  draws as before.
+
+Prepare game fails less often (from the anonymous game stats: the failures
+that were Homeport's, not the player's files):
+
+- **Windows: the automatic C++ Build Tools setup tries more before it
+  gives up.** When another installer is running it waits and tries again
+  (up to five minutes) instead of stopping. When the download fails it
+  tries once more, and Microsoft's installer is fetched with Windows' own
+  downloader when curl can't (a proxy). When winget fails, Microsoft's
+  installer is used directly. When Build Tools or Visual Studio are
+  installed without the C++ compiler or the Windows SDK ("the installer
+  finished, but the compiler still doesn't work"), Homeport now adds
+  exactly those two parts itself. The Windows prompt is started by
+  Windows directly, no longer through PowerShell (which some PCs
+  restrict). A system drive with too little room is said before the
+  installer starts, with the numbers.
+- **The disk space check counts the compiler.** On a PC without a
+  compiler, the room Microsoft's Build Tools take (about 8 GB on the
+  system drive) is part of the first check; it used to be found out
+  hours later, when the game's files no longer fit.
+- **A Prepare that stopped carries on where it stopped.** Pressing
+  Prepare game again after a failure (or after closing Homeport) no
+  longer copies the game's files and converts its code again when they
+  are unchanged: it goes on with the step that failed. A Prepare that
+  finished starts from the beginning, as before.
+- **Steam Deck and other SteamOS devices: a build that carries on no
+  longer compiles everything again.** Homeport rewrote its compiler
+  launcher at every Prepare, which made the build take it for a new
+  compiler.
+- **Steam Deck: a compiler box that can't be made no longer stops
+  Prepare.** A Steam Deck's Prepare could stop at the compiler step in
+  under a minute with "no C compiler", and work when tried again later
+  (game stats, 0.4.10). Now the box is tried again after a short wait
+  (a connection or a Podman not ready yet), and when it still can't be
+  made, or distrobox isn't there at all (Steam started Homeport inside
+  one of its runtime containers, with a compatibility tool forced on the
+  shortcut), Homeport sets up its own small compiler instead: a 57 MB
+  download into its own folder (Zig's clang, checked against its
+  checksum; about 420 MB in `~/.local/share/homeport/tools`), with no
+  Podman and nothing installed on the system. A Linux PC with no compiler
+  and no distrobox gets the same instead of "install a compiler". A box
+  that works is used as before. Only when neither can be had does Prepare
+  stop, saying what each said; game stats count that as a failed setup,
+  no longer as "no compiler".
+- **SteamOS: the compiler box setup tries again.** A package server that
+  doesn't answer is asked a second time; when Docker Hub turns the
+  download away, the same Ubuntu image comes from a second source; a box
+  left broken (a setup that was stopped, a system update) is removed and
+  made anew once. When it still fails, the message has distrobox's own
+  last lines.
+- **Files in the wrong place are put right.** An update chosen as DLC, DLC
+  chosen as an update, the update chosen as the game with the game among
+  the extras, or the base game chosen twice: Prepare uses each file for
+  what it holds and says so, instead of stopping. Updates and DLC whose
+  kind Homeport's window can't tell from the name are passed on and
+  sorted the same way.
+- **The console's fonts are taken before the game's files are copied**, so
+  firmware that can't be read stops Prepare in seconds, not after the
+  long copy.
+
+What is fixed:
+
+- **A build that runs out of memory now recovers by itself instead of
+  failing** (a Steam Deck's Animal Crossing 3.0.3 build stopped after
+  almost five hours with "compiler failed", free memory at 0). Homeport
+  already started fewer compilers when memory was short, but did nothing
+  once the ones already running had filled it. Now:
+  - when free memory stays almost at zero for three seconds, the compiler
+    started last is stopped, its file waits until there is room again,
+    and one compiler fewer runs for the rest of the build;
+  - a compiler that is killed by the system, or fails while memory is
+    short, is no longer taken as an error in the game's code: its file is
+    built again on its own after the others, with the same optimisation;
+  - a compile that fails without the compiler saying anything about the
+    code (on a Steam Deck: the build container had stopped, or its tools
+    couldn't start the compiler) is tried again, after starting the
+    compiler once by itself, instead of failing every file after it;
+  - the last step (linking) is run once more if it stops for memory;
+  - if all of that still isn't enough, Homeport runs the Build step again
+    by itself, up to twice, with fewer compilers; what is already built
+    is kept, so it goes on where it stopped;
+  - only then does it stop, and it says "ran out of memory" with what was
+    free and what to do (close other programs, more swap), not "compiler
+    failed, cause unknown". Game stats report it as "out of memory".
+  The next Prepare of that game also starts with fewer compilers.
+- **Linux and Steam Deck: the pieces of Animal Crossing 3.0.3's two giant
+  code files no longer cost five extra minutes each.** They were first
+  compiled at full optimisation, which takes about ten minutes of
+  compiler time a piece on a fast PC, stopped at the five-minute limit,
+  and built again lighter: 66 times. They now start with lighter
+  optimisation, as on Windows since 0.4.7.
+- **Steam Deck: a compiler that Homeport stops now really stops.** The
+  compiler runs in the build container, and stopping it from outside (at
+  the five-minute limit, or to free memory) only ended Homeport's side of
+  it: the compiler went on in the container for up to an hour, holding
+  1 to 3 GB that Homeport counted as free, beside the lighter try of the
+  same file. So the memory fixes above freed nothing on a Steam Deck,
+  and the stopped compiler could finish later and overwrite the lighter
+  file, which made the next Prepare compile that file again. Every
+  compile is now stopped with all of its processes, wherever they run
+  (also with Homeport's own portable compiler, and on Windows a compiler
+  that runs a second process), and Homeport waits until they are gone
+  before it starts the next one.
+- **Steam Deck: the compiler's own time is seen.** It read as "1 s"
+  there, so every file was judged by the clock: a file that only waited
+  for its turn on a busy Deck was built with lighter optimisation.
+- **The log says what the compiler said when it crashes.** "The compiler
+  crashed: building it again with -O0" is followed by how it ended (exit
+  code or signal) and its telling lines, so a compiler bug, a kill and a
+  launcher's error can be told apart. (Twelve pieces of Animal Crossing
+  3.0.3 are built without optimisation on Linux for this reason: clang
+  18.1 itself crashes on one function in each, in its instruction
+  scheduler or its register allocator.)
+- **Calmer build messages.** A file that compiles slowly now says "is
+  taking a long time, so it's being built with lighter optimisation. The
+  game will still work", on a Steam Deck too (it said "rebuild when the PC
+  is quiet"), and the build log no longer shows a "Compiler family
+  detection failed" warning right before the compiler Homeport found.
+  Nothing had failed.
+
+- **Homeport no longer makes a deleted games folder again by itself.** A
+  new copy of Homeport without "Keep Homeport's settings in its own folder"
+  ticked reads the settings of the copy you had before, with its games
+  folder. If that folder was gone (deleted, moved, or on a drive that
+  isn't connected), Prepare quietly made it again and put the game there.
+  Now Homeport says that the folder isn't there any more and asks where
+  games should go: a drive, a folder you choose, the folder next to
+  Homeport, or the old folder again. Until you answer, new games go in
+  the folder next to Homeport. (A games folder that moved next to
+  Homeport is still found by itself, as since 0.3.9.)
+- **Tokyo Mirage Sessions #FE Encore: the story does go on past Daitama
+  OBS.** Our notes said Tsubasa doesn't appear and the story stops before
+  meeting her. That was wrong, and nothing in Homeport had to change: she
+  stands in the audition queue behind a railing, and you reach her by
+  going around the queue, as on a Switch (right along the railing to its
+  end, up the corridor, around the end of the queue and back along its
+  other side until "Talk" appears). Tested with 0.4.10 itself: the walk,
+  talking to her and choosing an answer, the audition and the attack,
+  the darkened Daitama OBS and its gate, the first steps in the
+  Idolasphere, saving, and continuing from those saves. Also checked the
+  way a player gets it: prepared from the dump with 0.4.10 as released
+  (about 20 minutes on our PC), then played along the same route. First
+  battle not yet tested, please report: nothing from the first battle on
+  has been played here. The compatibility page now says how to find her.
+- **Mario Tennis Aces: the first match no longer stops to build shaders.**
+  Prepare now reads the game's compressed model and effect archives,
+  where its shaders are kept, and translates all of its graphics shaders
+  ahead of play (about 15,800 with the versions each is drawn with; it
+  found 26 before), and builds a first match's graphics pipelines. The
+  game also gave most of its shaders a different name from one run to
+  the next, so later matches kept building hundreds of them again while
+  you played: the likely cause of the short sound cuts in a match on a
+  Steam Deck. They keep their names now. Homeport runs the game's shader step once more before
+  your next play (about two minutes on a PC, longer on a Steam Deck).
+- **Mario Golf: Super Rush: a few shaders are no longer built again in
+  every session.** The game shares Mario Tennis Aces' engine and gave a
+  handful of its shaders (5 of about 560 in a round) a different name each
+  time it started, so those were translated again every time and their
+  graphics pipelines could not be built ahead. They keep their names now,
+  and the game's list of pipelines to build in the background has a first
+  hole's added. Homeport runs the game's shader step once more before your
+  next play (a second or two). A first round still builds its shaders
+  while you play: Prepare cannot read this game's data archive yet.
+- **Skyward Sword HD: the sound no longer stops for good after a
+  hitch, and a first play hitches far less.** Two things came together
+  on slower PCs. Prepare found none of the game's shaders (they sit in a
+  folder of their own kind), so every one was built while you played: a
+  first play froze for a moment again and again, most of all in the
+  opening. And when the game was held up for as little as a tenth of a
+  second, its music or cutscene sound went silent until the next piece
+  started; in the opening that was the monster's roar, with silence to
+  the end of the scene. Prepare now reads the game's shaders (2,470,
+  about 20 seconds on a PC) and builds the graphics pipelines of the
+  opening and the first hour ahead, and Homeport's sound output now
+  waits for the game when it is late instead of running its sound dry: a
+  hitch is a short gap, then the sound goes on. Homeport runs the game's
+  shader step once more before your next play.
+- **Super Mario Bros. Wonder: a first play no longer freezes again and
+  again.** Prepare found none of the game's shaders (they are all in
+  compressed files it didn't look in), so every one was built while you
+  played: each new menu, course and effect froze the game for a moment,
+  and the sound could skip. Prepare now reads them (about 12,800, a
+  minute or two on a PC) and builds the graphics pipelines of the opening
+  and the first course ahead. In our test of the first course on a
+  fresh setup, 649 shaders built in play became 0 and 26 freezes became
+  4 (the loading screens). The game's shader cache is about 0.9 GB.
+  Homeport runs the game's shader step once more before your next play.
+- **Sound: voices played at another pitch or rate are smoother, and a
+  game's own sound effects that answer late no longer cut short holes.**
+  Voices were resampled by taking the nearest sample (a harsh edge on
+  pitched speech, as Tom Nook's voice in Animal Crossing); they are now
+  played between their samples. With the 60 fps mod Animal Crossing's
+  effects sometimes answered a moment late, which cut 5 ms holes into
+  the sound; Homeport waits a moment for them, and plays the sound
+  unprocessed when they still don't come. Checked from recordings of
+  the output (no holes left in our run), not by ear.
+- **Tomodachi Life: the face paint editor runs at 60 frames a second on
+  a PC.** It ran at about 27: the small neural network behind the brush
+  read its data from the computer's memory instead of the graphics
+  card's.
+- **Tomodachi Life: the face paint editor runs a little faster on a
+  Steam Deck.** Its shaders took 12 ms of the GPU's time every frame,
+  now about 4 ms; the editor went from 28-30 to between 30 and 38 frames
+  a second in our runs (it varies from run to run). The game's shaders
+  are prepared again by themselves before the next play on Linux (a
+  minute or two).
+
+## 0.4.10 (2026-12-26)
 
 What is new:
 
@@ -388,7 +654,6 @@ Hotfixes for crashes while preparing games, and updates are now required.
   goes out first, before the shared shader list, so that it is sent even
   when Homeport closes straight after the game (a Steam shortcut, or
   Steam's Exit game).
-
 
 ## 0.4.4 (25 December 2026)
 

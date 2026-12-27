@@ -86,7 +86,8 @@ impl Fetch for Curl {
             return Err("not an https address".into());
         }
         let mut c = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
-        c.args(["--fail", "--silent", "--show-error", "--location", "--max-time", "30", "--max-filesize", "33554432"]);
+        // A plain user agent: nothing about the computer or curl's version.
+        c.args(["--fail", "--silent", "--show-error", "--location", "--max-time", "30", "--max-filesize", "33554432", "--user-agent", "Homeport"]);
         if !local {
             c.args(["--proto", "=https", "--proto-redir", "=https"]);
         }

@@ -232,6 +232,30 @@ fn cli_extracts_synthetic_nsp() {
     assert!(run(&["extract", "--browse"], &game).status.success());
     assert!(run(&["extract"], &game).status.success());
     assert!(!out.join("romfs").exists());
+    // The same files once more (a Prepare that carries on after one that
+    // stopped): what was taken out of them is kept, not copied again.
+    assert!(out.join("extract.stamp").is_file());
+    let written = fs::metadata(out.join("romfs.bin")).unwrap().modified().unwrap();
+    let again = run(&["extract"], &game);
+    assert!(again.status.success(), "{}", String::from_utf8_lossy(&again.stderr));
+    let said = String::from_utf8_lossy(&again.stdout).into_owned();
+    assert!(said.contains("not copied again") && said.contains("extracted title 0102030405060708"), "{said}");
+    assert_eq!(fs::metadata(out.join("romfs.bin")).unwrap().modified().unwrap(), written);
+    // A piece of it gone (or cut short): done again.
+    fs::remove_file(out.join("exefs/main.elf")).unwrap();
+    let again = run(&["extract"], &game);
+    assert!(!String::from_utf8_lossy(&again.stdout).contains("not copied again"));
+    assert_eq!(&fs::read(out.join("exefs/main.elf")).unwrap()[..4], b"\x7fELF");
+    // Asked not to (Homeport does for a game whose last Prepare finished).
+    let again = Command::new(bin).args(["extract"]).args(game).env("SWRC_ALLOW_UNSUPPORTED", "1").env("SWRC_NO_RESUME", "1").output().unwrap();
+    assert!(again.status.success() && !String::from_utf8_lossy(&again.stdout).contains("not copied again"));
+    // The dump replaced by another file: done again.
+    let mut other = fs::read(&nsp_path).unwrap();
+    other.extend_from_slice(&[0u8; 16]);
+    fs::write(&nsp_path, other).unwrap();
+    let again = run(&["extract"], &game);
+    assert!(again.status.success(), "{}", String::from_utf8_lossy(&again.stderr));
+    assert!(!String::from_utf8_lossy(&again.stdout).contains("not copied again"));
     fs::remove_dir_all(root).unwrap();
 }
 

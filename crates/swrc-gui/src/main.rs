@@ -133,10 +133,14 @@ fn pc_note(at: u64, waiting: u64) -> String {
 /// Friendly name and a few rotating remarks per phase reported by `swrc`.
 mod advice;
 mod amiibo;
+mod amiibopics;
+mod figure;
 mod couch;
 mod buildfiles;
 mod discord;
+mod discordlink;
 mod errors;
+mod flow;
 mod focus;
 mod games;
 mod gamestats;
@@ -269,6 +273,11 @@ fn phase_text(phase: &str) -> (&'static str, &'static [&'static str]) {
             &["Getting LLVM's clang, which builds games several times faster than Microsoft's compiler…", "If it can't be set up, Homeport builds with Microsoft's compiler instead."],
         ),
         "compiler.unpack" => ("Setting up the fast compiler: unpacking", &["Keeping only the parts the compiler needs, about 200 MB…"]),
+        "compiler.portable" => (
+            "Setting up Homeport's own compiler (once, a 57 MB download)",
+            &["Getting a small C compiler that needs nothing installed on the system…"],
+        ),
+        "compiler.portable.unpack" => ("Setting up Homeport's own compiler: unpacking", &["About 420 MB in Homeport's own folder…"]),
         "compiler.setup" => (
             "Setting up the compiler (once, about 5 minutes, needs the internet)",
             &["Making a small Ubuntu compiler box for Homeport..."],
@@ -350,6 +359,17 @@ impl std::io::Read for Tail {
             thread::sleep(Duration::from_millis(250));
         }
     }
+}
+
+/// A step's environment: only a Prepare that carries on from one that
+/// stopped keeps earlier results (swrc's resume.rs). Any other Prepare,
+/// and Extract or Recompile pressed by themselves, do the step again, as
+/// before 0.4.11.
+fn resume_env(mut env: Vec<(String, String)>, prepare: bool, carry_on: bool) -> Vec<(String, String)> {
+    if !(prepare && carry_on) {
+        env.push(("SWRC_NO_RESUME".into(), "1".into()));
+    }
+    env
 }
 
 /// Runs `swrc` with `args`, forwarding its output and progress lines.
@@ -725,6 +745,12 @@ struct SwrcApp {
     /// The games library was chosen (first run asks once, as Steam does).
     library_chosen: bool,
     library_pick: Option<LibraryPick>,
+    /// The saved library folder that isn't there any more, while the drive
+    /// picker asks where games go instead (it is never made again unasked).
+    library_gone: Option<String>,
+    /// The library folder as it was last seen on disk (saved): one chosen
+    /// but not made yet (a drive picked, nothing prepared) is not "gone".
+    library_seen: String,
     /// Homeport's own file and folder picker (Game Mode, pick.rs).
     file_pick: Option<pick::Picker>,
     /// A library folder chosen there, for the drive picker.
@@ -772,6 +798,16 @@ struct SwrcApp {
     stats_on: bool,
     stats_ask: Option<StatsAsk>,
     stats_due: bool,
+    /// The Discord page (discord.rs): open, and open as the offer at the
+    /// start (closing it then answers the offer); the card after the first
+    /// prepared game.
+    discord_open: bool,
+    discord_offer: bool,
+    discord_card: bool,
+    /// What is asked at the first start and after an update, in order
+    /// (flow.rs), and its What's new step.
+    flow: flow::Flow,
+    whats_new: bool,
     online_note: String,
     online_mode: online::Mode,
     /// The address typed for friends in other homes, and this computer's
@@ -784,6 +820,8 @@ struct SwrcApp {
     /// open; the profile being renamed and the name typed.
     profiles: swrc_profiles::Store,
     profiles_open: bool,
+    /// The amiibo page.
+    amiibo: amiibo::Page,
     profile_edit: Option<(swrc_profiles::Uid, String)>,
     /// Linking: the code shown here, the code typed in.
     link_code: Option<String>,
@@ -931,6 +969,11 @@ impl Default for SwrcApp {
             stats_on: gamestats::on(),
             stats_ask: None,
             stats_due: false,
+            discord_open: false,
+            discord_offer: false,
+            discord_card: false,
+            flow: flow::Flow::default(),
+            whats_new: false,
             online_note: String::new(),
             online_mode: online::load(),
             online_host: String::new(),
@@ -938,6 +981,7 @@ impl Default for SwrcApp {
             sync_places: Default::default(),
             profiles: swrc_profiles::Store::default(),
             profiles_open: false,
+            amiibo: Default::default(),
             profile_edit: None,
             confirm_delete: None,
             properties: None,
@@ -951,6 +995,8 @@ impl Default for SwrcApp {
             report_done: None,
             library_chosen: false,
             library_pick: None,
+            library_gone: None,
+            library_seen: String::new(),
             file_pick: None,
             picked_library: None,
             moving: None,
@@ -1103,8 +1149,11 @@ impl SwrcApp {
                 // linked PC compiles too: this machine prepares each file
                 // for it, and links.
                 c.push(vec!["check-compiler".into()]);
-                c.push(archive("extract")?);
+                // The console's fonts before the game's files are copied:
+                // firmware that can't be read stops Prepare in seconds, not
+                // after the copy (game stats, 0.4.3: 15 minutes in).
                 c.extend(self.fonts_step(&output)?);
+                c.push(archive("extract")?);
                 // The game's shaders, translated now rather than mid-game.
                 c.push(vec![
                     "shaders".into(),
@@ -1190,7 +1239,9 @@ impl SwrcApp {
             .extras
             .iter()
             .map(|e| Path::new(e.trim()))
-            .filter(|p| dump_kind(p) == DumpKind::Update)
+            // One whose kind isn't known may be the update: its version
+            // can't be read here, so the check is left to swrc.
+            .filter(|p| matches!(known_dump_kind(p), Some(DumpKind::Update) | None))
             .map(|p| (peek_version(p), p.file_name().and_then(|n| n.to_str()).and_then(support::version_in_name)))
             .collect();
         // The base game's own version, from an .nsp's content list (a game
@@ -1230,10 +1281,13 @@ impl SwrcApp {
             if !path.is_file() {
                 return Err(format!("{} isn't there any more: remove it from the list.", path.display()));
             }
-            let option = match dump_kind(&path) {
-                DumpKind::Update => "--update",
-                DumpKind::Dlc => "--dlc",
-                DumpKind::Game => return Err(format!("{} is a game, not an update or DLC.", path.display())),
+            // A file whose kind neither its ticket nor its name says (a
+            // cartridge's update, a renamed dump) goes on as it is: swrc
+            // reads what it holds and puts it in its place (sorted_roles).
+            let option = match known_dump_kind(&path) {
+                Some(DumpKind::Update) | None => "--update",
+                Some(DumpKind::Dlc) => "--dlc",
+                Some(DumpKind::Game) => return Err(format!("{} is a game, not an update or DLC.", path.display())),
             };
             command.extend([option.into(), path.into()]);
         }
@@ -1313,6 +1367,9 @@ impl SwrcApp {
             return;
         }
         if new_game {
+            // (A library folder deleted since the start isn't made again
+            // unasked: beside Homeport, and the drive picker asks.)
+            self.library_missing();
             // The folder this game already has, else a new one by its name.
             let known = self
                 .games
@@ -1355,9 +1412,9 @@ impl SwrcApp {
         args.extend(["--nsp".into(), self.nsp.trim().into()]);
         for extra in &self.extras {
             let path = Path::new(extra.trim());
-            let option = match dump_kind(path) {
-                DumpKind::Update if path.is_file() => "--update",
-                DumpKind::Dlc if path.is_file() => "--dlc",
+            let option = match known_dump_kind(path) {
+                Some(DumpKind::Update) | None if path.is_file() => "--update",
+                Some(DumpKind::Dlc) if path.is_file() => "--dlc",
                 _ => continue,
             };
             args.extend([option.into(), path.into()]);
@@ -1846,6 +1903,8 @@ impl SwrcApp {
         if !roots[0].is_dir() && beside.is_dir() {
             self.games_root = beside.display().to_string();
             roots.remove(0);
+        } else {
+            self.library_missing();
         }
         roots.dedup();
         for root in roots {
@@ -1863,6 +1922,48 @@ impl SwrcApp {
                 self.adopt_game(folder);
             }
         }
+    }
+
+    /// The saved library folder is gone and there is none beside Homeport
+    /// (it was deleted, its drive isn't connected, or this is a new copy of
+    /// Homeport reading an older one's settings): it isn't made again
+    /// unasked. New games go beside Homeport, and the drive picker says so
+    /// and asks. Whether it was gone.
+    fn library_missing(&mut self) -> bool {
+        let old = self.games_root.trim().to_owned();
+        let beside = default_games_root();
+        let same = |a: &Path, b: &Path| a == b || std::path::absolute(a).is_ok_and(|a| std::path::absolute(b).is_ok_and(|b| a == b));
+        // (Beside Homeport is where a first run starts: made by the first
+        // Prepare, nothing to ask.)
+        if Path::new(&old).is_dir() {
+            self.library_seen = old;
+            return false;
+        }
+        // It was there once: seen by Homeport (0.4.11 on), or a listed
+        // game (or the one chosen last) is in it. One chosen and not made yet is made by Prepare.
+        let was_there = self.library_seen.trim() == old || self.games.iter().map(String::as_str).chain([self.output.trim()]).any(|g| Path::new(g).starts_with(&old));
+        if same(Path::new(&old), &beside) || (!old.is_empty() && !was_there) {
+            return false;
+        }
+        self.games_root = beside.display().to_string();
+        if old.is_empty() {
+            return false;
+        }
+        // The game chosen last had its folder in there: not made again either.
+        let output = PathBuf::from(self.output.trim());
+        if !self.output.trim().is_empty() && output.starts_with(&old) && !output.exists() {
+            self.rehome_output();
+        }
+        self.library_gone = Some(old);
+        self.open_library_pick(PickFor::Library);
+        true
+    }
+
+    /// The chosen game's folder, not made yet, goes in the library folder
+    /// of now.
+    fn rehome_output(&mut self) {
+        let nsp = PathBuf::from(self.nsp.trim());
+        self.output = if self.nsp.trim().is_empty() { String::new() } else { new_game_folder(Path::new(self.games_root.trim()), &nsp).display().to_string() };
     }
 
     /// Adds a prepared game found on disk. A listed game of the same folder
@@ -2811,9 +2912,18 @@ impl SwrcApp {
         let play_folder = self.play_target.clone();
         let played_with = self.playing_with.clone();
         let preparing = (action == Action::Prepare).then(|| PathBuf::from(self.output.trim()).join(games::PREPARING));
+        // A Prepare that was stopped (it failed, was cancelled, or the
+        // computer went off) left its marker: this one goes on from there,
+        // keeping each step's results that are still whole (swrc's
+        // resume.rs). A game that isn't prepared yet, or one whose Prepare
+        // finished, is done from the start.
+        let carry_on = preparing.as_ref().is_some_and(|p| p.exists());
         thread::spawn(move || {
             let count = commands.len();
             let mut held = None;
+            if carry_on {
+                let _ = sender.send(JobEvent::Line("The last Prepare of this game stopped before it finished: this one carries on from there, and keeps what is already done.".into()));
+            }
             for (index, args) in commands.iter().enumerate() {
                 if stop.load(Ordering::SeqCst) {
                     let _ = sender.send(JobEvent::Cancelled);
@@ -2887,11 +2997,47 @@ impl SwrcApp {
                     },
                     _ => Vec::new(),
                 };
+                let env = if game { env } else { resume_env(env, preparing.is_some(), carry_on) };
                 let began = Instant::now();
                 let before = if game { games::Before::look(&play_folder) } else { Default::default() };
                 // Game stats: the least free memory while a Prepare step runs.
                 let watch = (!game).then(|| gamestats::StepWatch::start(child_id.clone()));
-                let result = run_step(&cli, args, game.then_some(play_folder.as_path()), &env, &sender, &child_id);
+                let mut result = run_step(&cli, args, game.then_some(play_folder.as_path()), &env, &sender, &child_id);
+                // A build that ran out of memory is run again by itself, up
+                // to twice, with fewer compilers at once: what is built is
+                // kept, so it goes on where it stopped. (swrc has by then
+                // tried each lost file alone; another program may have held
+                // the memory, or swrc itself was killed.)
+                if name == "build" {
+                    let folder = args.get(2).map(PathBuf::from);
+                    let lost = |r: &Result<std::process::ExitStatus, String>| match r {
+                        Ok(s) if !s.success() => errors::build_lost_to_memory(errors::exit_code(s), folder.as_deref()),
+                        _ => None,
+                    };
+                    let mut again = 0;
+                    while again < errors::MEMORY_RETRIES
+                        && !stop.load(Ordering::SeqCst)
+                        && let Some(jobs) = lost(&result)
+                    {
+                        again += 1;
+                        let _ = sender.send(JobEvent::Line(errors::memory_retry_line(again)));
+                        // A moment for the memory to come back.
+                        for _ in 0..40 {
+                            if stop.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(500));
+                        }
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let mut env = env.clone();
+                        if let Some(jobs) = jobs.map(|j| (j >> (again - 1)).max(1)) {
+                            env.push(("SWRC_BUILD_JOBS".into(), jobs.to_string()));
+                        }
+                        result = run_step(&cli, args, None, &env, &sender, &child_id);
+                    }
+                }
                 drop(watch);
                 if game {
                     // Its session is recorded here, not when the window hears
@@ -3287,10 +3433,11 @@ impl SwrcApp {
             "extras": self.extras, "output": self.output,
             "shared_fonts": self.shared_fonts,
             "firmware": self.firmware, "games": self.games, "games_root": self.games_root,
-            "sync_folder": self.sync_folder, "library_chosen": self.library_chosen,
+            "sync_folder": self.sync_folder, "library_chosen": self.library_chosen, "games_root_seen": self.library_seen,
             "compile_on": self.compile_on, "full_screen": self.full,
             "hidden_games": self.hidden, "list_filter": self.list_filter.key(),
             "keep_build_files": self.keep_build_files, "old_builds_asked": self.old_builds_asked,
+            "amiibo_pictures": !self.amiibo.pictures_off,
             "steamgriddb_key": self.sgdb_key,
         });
         // The update feed only when the player chose one: the one built in
@@ -3329,6 +3476,7 @@ impl SwrcApp {
             ("shared_fonts", &mut self.shared_fonts),
             ("firmware", &mut self.firmware),
             ("games_root", &mut self.games_root),
+            ("games_root_seen", &mut self.library_seen),
             ("sync_folder", &mut self.sync_folder),
             ("compile_on", &mut self.compile_on),
             ("steamgriddb_key", &mut self.sgdb_key),
@@ -3344,6 +3492,7 @@ impl SwrcApp {
         }
         self.full = v.get("full_screen").and_then(|x| x.as_bool()).unwrap_or(false);
         self.keep_build_files = v.get("keep_build_files").and_then(|x| x.as_bool()).unwrap_or(false);
+        self.amiibo.pictures_off = !v.get("amiibo_pictures").and_then(|x| x.as_bool()).unwrap_or(true);
         self.old_builds_asked = v.get("old_builds_asked").and_then(|x| x.as_bool()).unwrap_or(false);
         if let Some(list) = v.get("hidden_games").and_then(|x| x.as_array()) {
             self.hidden = list.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect();
@@ -3389,6 +3538,9 @@ impl SwrcApp {
             if self.settings_unread {
                 return;
             }
+        }
+        if Path::new(self.games_root.trim()).is_dir() {
+            self.library_seen = self.games_root.trim().to_owned();
         }
         let now = self.settings_json();
         if now != self.saved
@@ -3617,7 +3769,7 @@ impl SwrcApp {
                 T::Fonts => self.shared_fonts.clone(),
                 T::Firmware => self.firmware.clone(),
                 T::Prepared | T::Library => self.games_root.clone(),
-                T::SyncFolder | T::ModFolder | T::Portable => String::new(),
+                T::SyncFolder | T::ModFolder | T::Portable | T::Amiibo | T::AmiiboKeys => String::new(),
             };
             let mut p = pick::Picker::new(t, &now);
             p.came_from = ctx.memory(|m| m.focused());
@@ -3675,6 +3827,7 @@ impl SwrcApp {
                     self.add_mod(game, first);
                 }
             }
+            T::Amiibo | T::AmiiboKeys => self.amiibo_picked(t, paths),
         }
     }
 
@@ -3895,8 +4048,10 @@ impl SwrcApp {
                 self.stats_ask = Some(StatsAsk { example: false, asking: true });
             }
         }
+        let place = self.flow.place(flow::Step::Stats);
         let Some(ask) = &mut self.stats_ask else { return };
         let (mut open, mut answer, mut back) = (true, None, false);
+        let mut skip = false;
         let title = if ask.example { gamestats::SEE } else { gamestats::TITLE };
         egui::Window::new(look::strong(title, 19.0))
             .id(egui::Id::new("game stats"))
@@ -3907,6 +4062,8 @@ impl SwrcApp {
             .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(18)))
             .show(ctx, |ui| {
                 ui.set_width(560.0_f32.min(ctx.content_rect().width() - 60.0));
+                // (Skip closes it, as its close button does: no answer.)
+                skip = !ask.example && flow::header(ui, place.filter(|_| ask.asking));
                 if ask.example {
                     ui.label(egui::RichText::new(gamestats::EXAMPLE).color(brand::TEXT));
                     ui.add_space(6.0);
@@ -3947,6 +4104,7 @@ impl SwrcApp {
             ask.example = false;
             open &= ask.asking;
         }
+        open &= !skip;
         if let Some(yes) = answer {
             let words = self.set_stats(yes);
             self.say(words);
@@ -5102,11 +5260,13 @@ impl SwrcApp {
     }
 
     fn error_window(&mut self, ctx: &egui::Context) {
+        let linked = self.discord_linked();
         let Some(notice) = &mut self.error_notice else { return };
         let mut open = true;
         let mut copy = false;
         let mut report = false;
         let mut guide = false;
+        let mut link_offer = false;
         let title = if notice.step == lastrun::STEP { "Homeport closed unexpectedly" } else { "Homeport could not finish" };
         egui::Window::new(look::strong(title, 19.0))
             .open(&mut open)
@@ -5164,6 +5324,7 @@ impl SwrcApp {
                     }
                 });
                 Self::send_log_part(ui, notice);
+                link_offer = Self::discord_offer_row(ui, linked);
                 if let Some(note) = notice.note {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new(note).color(brand::SAND));
@@ -5191,6 +5352,9 @@ impl SwrcApp {
             if report && !pick::controller_only() {
                 ctx.open_url(egui::OpenUrl::new_tab(errors::DISCORD_ERROR_CHANNEL_URL));
             }
+        }
+        if link_offer {
+            self.open_discord_page(ctx);
         }
         if !open {
             self.error_notice = None;
@@ -5448,11 +5612,22 @@ impl SwrcApp {
         let picked = self.picked_library.take();
         // Homeport's own file picker over it has the controller.
         let covered = self.file_pick.is_some();
+        let place = self.flow.place(flow::Step::Library);
         let Some(pick) = &mut self.library_pick else { return };
         let mut open = true;
         let mut choose: Option<PathBuf> = picked;
         let mut cancel = false;
+        let gone = self.library_gone.clone().filter(|_| pick.purpose == PickFor::Library);
         let (title, hint) = match &pick.purpose {
+            PickFor::Library if gone.is_some() => (
+                "Your games folder isn't there any more".to_owned(),
+                format!(
+                    "{} was deleted or moved, or its drive isn't connected. Homeport hasn't made it again. \
+                     New games now go in the folder next to Homeport ({}) unless you pick another place: a drive below, or a folder of your choice.",
+                    gone.as_deref().unwrap_or_default(),
+                    self.games_root.trim()
+                ),
+            ),
             PickFor::Library => (
                 "Where should Homeport keep your games?".to_owned(),
                 "Pick a drive for your games library. Each game takes 15 to 25 GB, so the one with the most room is a good choice. You can change this later, and move games between drives.".to_owned(),
@@ -5474,6 +5649,10 @@ impl SwrcApp {
             .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(18)))
             .show(ctx, |ui| {
                 ui.set_width(520.0);
+                // (Skip keeps it as it is, as closing does.)
+                if flow::header(ui, place.filter(|_| pick.purpose == PickFor::Library)) {
+                    cancel = true;
+                }
                 ui.label(egui::RichText::new(&hint).color(brand::MUTED));
                 ui.add_space(10.0);
                 if pick.drives.is_empty() {
@@ -5511,24 +5690,48 @@ impl SwrcApp {
                             choose = Some(p);
                         }
                     }
-                    if ui
-                        .button(if matches!(pick.purpose, PickFor::Library) {
-                            "Keep it as it is"
-                        } else {
-                            "Cancel"
-                        })
-                        .clicked()
+                    if gone.is_none()
+                        && ui
+                            .button(if matches!(pick.purpose, PickFor::Library) {
+                                "Keep it as it is"
+                            } else {
+                                "Cancel"
+                            })
+                            .clicked()
                     {
                         cancel = true;
                     }
                 });
+                if let Some(old) = &gone {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Use the folder next to Homeport").clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("Make the old folder again").on_hover_text(old.as_str()).clicked() {
+                            choose = Some(PathBuf::from(old));
+                        }
+                    });
+                }
             });
         let purpose = pick.purpose.clone();
         if let Some(target) = choose {
             self.library_pick = None;
             match purpose {
                 PickFor::Library => {
-                    self.games_root = target.display().to_string();
+                    // The old folder again: made now, as asked (its drive
+                    // may be the thing that is missing).
+                    if self.library_gone.take().is_some_and(|old| Path::new(&old) == target)
+                        && let Err(e) = std::fs::create_dir_all(&target)
+                    {
+                        self.say(format!("Couldn't make {}: {e}. New games go in {}.", target.display(), self.games_root.trim()));
+                    } else {
+                        self.games_root = target.display().to_string();
+                        // (The chosen game's folder, where it isn't made yet.)
+                        if gone.is_some() && !self.output.trim().is_empty() && !Path::new(self.output.trim()).exists() {
+                            self.rehome_output();
+                        }
+                    }
                     self.library_chosen = true;
                     self.save_settings();
                 }
@@ -5536,6 +5739,7 @@ impl SwrcApp {
             }
         } else if cancel || !open {
             self.library_pick = None;
+            self.library_gone = None;
             if purpose == PickFor::Library {
                 // Asked once; Change… is there later.
                 self.library_chosen = true;
@@ -5847,12 +6051,16 @@ impl SwrcApp {
         self.link_window(context);
         self.online_window(context);
         self.profiles_window(context);
+        self.amiibo_window(context);
         self.delete_build_window(context);
         self.properties_window(context);
         self.versions_window(context);
         self.start_with_window(context);
         self.report_window(context);
         self.error_window(context);
+        self.flow_tick();
+        self.whats_new_window(context);
+        self.discord_window(context);
         self.stats_window(context);
         self.several_window(context);
         self.poll_move(context);
@@ -6911,15 +7119,21 @@ fn extra_matches_game(game: Option<u64>, extra: &Path) -> bool {
 /// A game, its update (title ID ending 800) or DLC (another nonzero ending),
 /// by ticket, then file name and finally a name hint.
 fn dump_kind(p: &Path) -> DumpKind {
+    known_dump_kind(p).unwrap_or(DumpKind::Game)
+}
+
+/// `dump_kind`, or None when neither a ticket, the content list nor the
+/// name says what the file is (swrc finds out from the file itself).
+fn known_dump_kind(p: &Path) -> Option<DumpKind> {
     let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_uppercase();
-    match peek_title_id(p) {
+    Some(match peek_title_id(p) {
         Some(id) if id & 0xFFF == 0x800 => DumpKind::Update,
         Some(id) if id & 0xFFF != 0 => DumpKind::Dlc,
         Some(_) => DumpKind::Game,
         _ if n.contains("[UPD]") || n.contains("UPDATE") => DumpKind::Update,
         _ if n.contains("[DLC]") => DumpKind::Dlc,
-        _ => DumpKind::Game,
-    }
+        _ => return None,
+    })
 }
 
 /// Extras recorded beside a prepared game.
@@ -7132,11 +7346,21 @@ fn game_mode() -> bool {
 
 /// Where games get their folders by default: "games" beside Homeport.
 fn default_games_root() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = BESIDE_FOR_TEST.with(|b| b.borrow().clone()) {
+        return p;
+    }
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."))
         .join("games")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own "games beside Homeport" (other tests make the real one).
+    static BESIDE_FOR_TEST: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 fn default_output() -> PathBuf {
@@ -7479,9 +7703,14 @@ fn main() -> eframe::Result {
                 // Game Mode is not a choice: the desktop opens as it was left.
                 app.full = chosen || (full && !game_mode());
             }
-            // First run: where games go, as Steam asks.
-            if !app.library_chosen {
-                app.open_library_pick(PickFor::Library);
+            // What the first start and an update ask, one after the other
+            // (flow.rs): where games go, what's new, game stats, Discord.
+            app.plan_flow();
+            app.discord_card = discordlink::card_due();
+            if discordlink::local().linked {
+                // Unlinked on Discord meanwhile? (Then no report carries the id.)
+                let c = context.egui_ctx.clone();
+                discordlink::refresh(move || c.request_repaint());
             }
             // Sessions that were cut off (the computer went down with a game open).
             for g in &app.games {
@@ -7503,9 +7732,8 @@ fn main() -> eframe::Result {
                 app.say(warmshare::NOTICE);
                 warmshare::noticed();
             }
-            // Game stats: asked once Homeport shows and nothing else is
-            // open; for those who said yes, what waits is sent.
-            app.stats_due = gamestats::question_due();
+            // Game stats: asked at its turn (flow.rs); for those who said
+            // yes, what waits is sent.
             if !app.games.iter().any(|g| net::being_played(Path::new(g))) {
                 thread::spawn(gamestats::send_waiting);
             }
@@ -7734,6 +7962,77 @@ mod tests {
         assert!(app.game_note.contains("already"), "{}", app.game_note);
         app.add_prepared_games(new_lib.join("NotPrepared"));
         assert!(app.game_note.starts_with("No prepared game"), "{}", app.game_note);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// A saved library folder that is gone, with none beside Homeport (a
+    /// new copy of Homeport reading the settings of one whose games folder
+    /// was deleted): it is not made again unasked. New games go beside
+    /// Homeport, the drive picker asks, and the chosen game's folder
+    /// follows the answer.
+    #[test]
+    fn a_deleted_library_isnt_made_again() {
+        let t = std::env::temp_dir().join(format!("swrc-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(&t).unwrap();
+        let old = t.join("Old").join("games");
+        let nsp = t.join("Some Game.nsp");
+        std::fs::write(&nsp, b"PFS0").unwrap();
+        let beside = t.join("Homeport").join("games");
+        BESIDE_FOR_TEST.with(|b| *b.borrow_mut() = Some(beside.clone()));
+        let ctx = egui::Context::default();
+        look::install(&ctx);
+
+        let mut app = SwrcApp::default();
+        app.saved_at = Instant::now() + Duration::from_secs(3600);
+        app.library_chosen = true;
+        app.games_root = old.display().to_string();
+        // Chosen, never made (a drive picked, nothing prepared yet): Prepare
+        // makes it, nothing to ask.
+        assert!(!app.library_missing() && app.library_pick.is_none());
+        assert_eq!(Path::new(&app.games_root), old);
+        // It had a game in it.
+        app.games = vec![old.join("Other Game").display().to_string()];
+        app.nsp = nsp.display().to_string();
+        app.output = old.join("Some Game").display().to_string();
+        app.find_library_games();
+        assert!(!old.exists() && !t.join("Old").exists());
+        assert_eq!(app.library_gone.as_deref(), Some(old.display().to_string().as_str()));
+        assert_eq!(Path::new(&app.games_root), beside);
+        assert_eq!(Path::new(&app.output), beside.join("Some Game"));
+        assert!(app.library_pick.as_ref().is_some_and(|p| p.purpose == PickFor::Library));
+        // Nothing made by asking, either.
+        let _ = ctx.run(Default::default(), |ctx| app.library_pick_window(ctx));
+        assert!(app.library_pick.is_some() && !old.exists() && !beside.exists());
+
+        // Another folder chosen: the game goes there.
+        let new = t.join("New");
+        app.picked_library = Some(new.clone());
+        let _ = ctx.run(Default::default(), |ctx| app.library_pick_window(ctx));
+        assert!(app.library_pick.is_none() && app.library_gone.is_none());
+        assert_eq!(Path::new(&app.games_root), new);
+        assert_eq!(Path::new(&app.output), new.join("Some Game"));
+        assert!(!old.exists() && !beside.exists());
+
+        // "Make the old folder again": made then, because it was asked for.
+        app.games_root = old.display().to_string();
+        app.games.clear();
+        app.library_seen = old.display().to_string();
+        assert!(app.library_missing());
+        assert!(!old.exists());
+        app.picked_library = Some(old.clone());
+        let _ = ctx.run(Default::default(), |ctx| app.library_pick_window(ctx));
+        assert!(old.is_dir());
+        assert_eq!(Path::new(&app.games_root), old);
+        // There now: nothing to ask.
+        assert!(!app.library_missing() && app.library_pick.is_none());
+
+        // A first run (the folder beside Homeport, not made yet) asks nothing.
+        let mut app = SwrcApp::default();
+        app.saved_at = Instant::now() + Duration::from_secs(3600);
+        app.find_library_games();
+        assert!(app.library_gone.is_none() && app.library_pick.is_none());
+        assert_eq!(Path::new(&app.games_root), beside);
         let _ = std::fs::remove_dir_all(&t);
     }
 
@@ -8268,13 +8567,15 @@ mod tests {
         d.shot(&mut app, "prepare_card_back");
     }
 
-    /// Discord is in full screen's menu when the build has its address.
+    /// Discord is always in full screen's menu: its page links Homeport to
+    /// a Discord account, and opens the build's invite or the permanent one.
     #[test]
-    fn discord_shows_with_an_address_only() {
+    fn discord_is_in_the_menu_and_has_an_invite() {
         let mut app = SwrcApp::default();
         app.press_in_dialog(&egui::Context::default(), pad::Nav::Menu, false);
-        let shown = app.couch.menus.last().unwrap().items.iter().any(|i| i.label == "Discord");
-        assert_eq!(shown, discord::address().is_some());
+        assert!(app.couch.menus.last().unwrap().items.iter().any(|i| i.label == "Discord"));
+        assert!(discord::invite().starts_with("https://discord.gg/"));
+        assert_eq!(discord::invite(), discord::address().unwrap_or(discord::INVITE));
     }
 
     /// Run by hand, with APPDATA on a test folder: pictures of every screen
@@ -8506,6 +8807,44 @@ mod tests {
 
     /// Prepare takes a game's code modules out between its extraction and
     /// its recompiling, for the games that have some, and for no other.
+    /// Every step is done again unless a Prepare carries on from one that
+    /// stopped.
+    #[test]
+    fn only_a_prepare_that_carries_on_keeps_earlier_results() {
+        let no_resume = |env: Vec<(String, String)>| env.iter().any(|(k, v)| k == "SWRC_NO_RESUME" && v == "1");
+        assert!(no_resume(resume_env(Vec::new(), true, false)));
+        assert!(!no_resume(resume_env(Vec::new(), true, true)));
+        assert!(no_resume(resume_env(Vec::new(), false, false)));
+        let kept = resume_env(vec![("A".into(), "b".into())], true, false);
+        assert_eq!(kept[0], ("A".to_string(), "b".to_string()));
+    }
+
+    /// The console's fonts come before the game's files are copied.
+    #[test]
+    fn fonts_are_taken_before_the_long_copy() {
+        let root = std::env::temp_dir().join(format!("homeport_fonts_order_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let firmware = root.join("firmware");
+        std::fs::create_dir_all(&firmware).unwrap();
+        std::fs::write(root.join("prod.keys"), b"").unwrap();
+        let nsp = root.join("game [01008DB008C2C000][v0].nsp");
+        std::fs::write(&nsp, b"").unwrap();
+        let app = SwrcApp {
+            keys: root.join("prod.keys").display().to_string(),
+            nsp: nsp.display().to_string(),
+            output: root.join("game").display().to_string(),
+            firmware: firmware.display().to_string(),
+            // (Not whatever emulator this computer has: none in WSL or CI.)
+            firmware_found: Some(firmware.clone()),
+            ..Default::default()
+        };
+        let steps = app.commands(Action::Prepare).unwrap();
+        let names: Vec<String> = steps.iter().map(|s| s[0].to_string_lossy().into_owned()).collect();
+        let at = |n: &str| names.iter().position(|s| s == n).unwrap_or_else(|| panic!("{n} in {names:?}"));
+        assert!(at("check-compiler") < at("fonts") && at("fonts") < at("extract"), "{names:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn prepare_extracts_the_code_modules() {
         let root = std::env::temp_dir().join(format!("homeport_nros_test_{}", std::process::id()));

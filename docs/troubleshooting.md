@@ -230,6 +230,16 @@ recording). Keep about 10 GB more free than Homeport asked for, then press
 much memory the computer has, how much the step used and how little was
 free (on Linux, "signal 9 (killed)" is the system's out-of-memory guard).
 
+Homeport tries hard not to get here. While it compiles, it starts a file
+only when there is memory for it; if memory fills up anyway, it stops the
+compiler it started last, builds that file later, and goes on with fewer
+at once. A compiler the system killed is run again on its own. If the
+Build step still fails for memory, Homeport runs it again by itself, up
+to twice ("Building again with fewer files at once"). You see this
+message only when all of that wasn't enough, which means something else
+on the computer holds most of the memory, or the computer has too little
+for this game.
+
 1. Close other programs while Homeport prepares, above all web browsers,
    other games and launchers.
 2. Give the system room to spare:
@@ -268,7 +278,8 @@ write in the games folder, or the drive is read-only.
 ### The build step fails
 
 **"Homeport couldn't find or set up the C compiler it needs."** See
-[C++ Build Tools](#c-build-tools-windows) below. On Linux, install clang
+[C++ Build Tools](#c-build-tools-windows) below. On Linux, Homeport sets up its own compiler when none is
+installed (it needs the internet once); or install clang
 (`sudo apt install clang`, `sudo dnf install clang` or `sudo pacman -S
 clang`). On a Steam Deck, see
 [Steam Deck and Game Mode](#steam-deck-and-game-mode).
@@ -421,9 +432,11 @@ Read [steam-deck.md](steam-deck.md) first. The common problems:
 
 - **A compiler or `string.h` error while preparing.** Make sure the Deck is
   online and press **Prepare game** again. Homeport sets up its own
-  compiler box the first time (about 5 minutes, a 300 MB download). It is
-  needed with **Compile on: My PC** too. If the setup keeps failing, the
-  guide says how to make the box by hand.
+  compiler box the first time (about 5 minutes, a 300 MB download), and
+  when the box can't be made, its own small compiler (a 57 MB download).
+  A compiler is needed with **Compile on: My PC** too. If it stops here
+  again, send us the log; the guide also says how to make the box by
+  hand.
 - **Preparing stops overnight.** The Deck went to sleep. Keep it plugged in
   and stop it from sleeping (the guide says how), then press **Prepare
   game** again: it carries on where it stopped.

@@ -452,6 +452,7 @@ fn start_completion_watcher(t: Arc<crate::vk::backend::Timeline>) {
                     Err(e @ ashvk::Result::ERROR_DEVICE_LOST) => crate::vk::fault::lost("vkWaitSemaphores", e),
                     r => r.unwrap_or(next.0),
                 };
+                crate::vk::subtrace::event(|| format!("completion thread sees v{done} done"));
                 crate::vk::counters::land(done);
                 crate::vk::record::seen_done(done);
                 land_linear_targets();
@@ -584,8 +585,10 @@ pub(super) fn gpu() -> Option<MutexGuard<'static, Backend>> {
             report = Some("[nvn] rendering on the CPU (SWRC_GPU=cpu)".to_string());
             return None;
         }
+        crate::startup::reach(swrc_profiles::gamestats::StartStage::Graphics);
         match Backend::new() {
             Ok(b) => {
+                crate::startup::reach(swrc_profiles::gamestats::StartStage::GraphicsReady);
                 report = Some(format!("[nvn] rendering with Vulkan on {}", b.dev.name));
                 if let Some(t) = b.timeline.clone() {
                     start_completion_watcher(t);
@@ -759,6 +762,7 @@ fn queue() -> &'static Queue {
                     };
                     executed += 1;
                     LAST_JOB.store(executed, std::sync::atomic::Ordering::Relaxed);
+                    crate::vk::subtrace::event(|| format!("queue thread starts job {executed}"));
                     let _ran = HeadroomJob(std::time::Instant::now());
                     match job {
                         Job::Submit(mut x, lists) => {
@@ -781,6 +785,7 @@ fn queue() -> &'static Queue {
                                     }
                                     // Runs on the GPU while the next job records.
                                     g.tag = executed;
+                                    crate::vk::subtrace::event(|| format!("queue thread: job {executed} recorded, submitting"));
                                     g.submit();
                                     completed(g.completed_tag);
                                     finish_presents(&mut g);
@@ -864,6 +869,15 @@ fn send(job: Job) -> u64 {
     let mut p = q.progress.lock().unwrap();
     p.0 += 1;
     let n = p.0;
+    crate::vk::subtrace::event(|| {
+        let kind = match &job {
+            Job::Submit(_, l) => format!("submit ({} lists)", l.len()),
+            Job::Present(..) => "present".into(),
+            Job::Rows(..) => "rows".into(),
+            Job::Upload(..) => "upload".into(),
+        };
+        format!("job {n} queued: {kind}")
+    });
     q.tx.lock().unwrap().send(job).expect("GPU queue thread");
     n
 }
@@ -1064,10 +1078,13 @@ pub fn after_unlock() {
     crate::sched::blocking(|| {
         if n != 0 {
             let why = WAIT_WHY.with(|w| w.replace("other"));
+            crate::vk::subtrace::event(|| format!("title waits for job {n} ({why}); {} done", done_job()));
             crate::stats::span(why, || wait_for_job(n));
+            crate::vk::subtrace::event(|| format!("title's wait for job {n} over"));
         }
         if let Some(t) = pace {
             let now = std::time::Instant::now();
+            crate::vk::subtrace::event(|| format!("title paced: sleeps {:.1} ms", t.saturating_duration_since(now).as_secs_f64() * 1e3));
             if t > now {
                 std::thread::sleep(t - now);
             }
@@ -1076,7 +1093,9 @@ pub fn after_unlock() {
         }
         if let Some(v) = pace_vb {
             let now = std::time::Instant::now();
+            crate::vk::subtrace::event(|| format!("title paced: waits for refresh {v} (now {})", crate::vsync::count()));
             crate::vsync::wait_until(v);
+            crate::vk::subtrace::event(|| "title paced: refresh came".to_string());
             crate::headroom::paced(now, std::time::Instant::now());
             frame_time_histogram();
         }
@@ -2318,6 +2337,7 @@ fn texels(c: &mut Call, write: bool, strides: (u64, u64)) {
         if !written.iter().any(|w| w.1 == t.addr) {
             written.push((c.k.mem.view(), t.addr));
         }
+        crate::vk::subtrace::event(|| format!("texels written to 0x{:x}", t.addr));
     }
 }
 
@@ -2581,6 +2601,7 @@ fn warm_pipelines() {
     // its own.
     let shared = crate::warmshare::start_download();
     let keys = crate::vk::pipeline::warm_list();
+    crate::startup::to_warm(keys.len() as u32);
     let started = std::time::Instant::now();
     let mut built = warm_keys(&keys, false);
     // Shared keys accepted in earlier runs (their own list; only while
@@ -2638,6 +2659,9 @@ fn warm_keys(keys: &[crate::vk::pipeline::Key], shared: bool) -> usize {
                 crate::warmshare::building(Some(key));
             }
             journal(&key.stages.join(" "));
+            if !shared {
+                crate::startup::warmed();
+            }
             let inputs: Vec<StageInput> = ts.iter().map(|(stage, k, t)| StageInput { stage: *stage, key: k, t }).collect();
             let job = {
                 let Some(mut g) = gpu() else {

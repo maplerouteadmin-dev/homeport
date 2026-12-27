@@ -269,12 +269,39 @@ pub fn update(p: &Params, input: &[u8], frames: u64, eng: &mut Engine) -> Result
 /// ResultInvalidUpdateInfo (module 153).
 const INVALID_UPDATE: u32 = 153 | (41 << 9);
 
+/// Whether the renderer waits for the title's sound thread when that is
+/// late, and from how many audio frames after its last update (0: never).
+/// Per game (quirks.rs). A console's renderer and the title's sound thread
+/// never part by more than a frame or two; here the title can be held up
+/// for a second (a busy processor, a slow disk, a freeze while the driver
+/// builds shaders). The renderer playing on alone then runs the voices
+/// the title feeds piece by piece (streams) out of queued sound. Skyward
+/// Sword HD takes such a voice as one that ended and never feeds it again:
+/// after one long freeze its music and cutscene sound stayed off until the
+/// next stream started. With this the renderer skips its frame instead of
+/// playing a fed voice's last queued piece to its end while the title is
+/// that late, and goes on from there when the title's next update comes
+/// (`Engine::fed_voice_ends`).
+static WAITS_FOR_UPDATES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_waits_for_updates(frames: u32) {
+    WAITS_FOR_UPDATES.store(frames, Ordering::Relaxed);
+}
+
+/// SWRC_AUDIO_WAIT_FRAMES=n: that many for any game (0: never; testing).
+fn waits_for_updates() -> u32 {
+    static SET: std::sync::LazyLock<Option<u32>> = std::sync::LazyLock::new(|| crate::envs::var("SWRC_AUDIO_WAIT_FRAMES").and_then(|v| v.parse().ok()));
+    SET.unwrap_or_else(|| WAITS_FOR_UPDATES.load(Ordering::Relaxed))
+}
+
 struct Renderer {
     p: Params,
     engine: engine::Shared,
     event: Arc<Event>,
     started: Arc<AtomicBool>,
     frames: Arc<AtomicU64>,
+    /// Clock ticks since the title's last update (see WAITS_FOR_UPDATES).
+    since_update: Arc<std::sync::atomic::AtomicU32>,
     limit: u32,
     alive: Arc<()>,
 }
@@ -303,6 +330,7 @@ impl Renderer {
             event: Arc::new(Event::default()),
             started: Arc::new(AtomicBool::new(false)),
             frames: Arc::new(AtomicU64::new(0)),
+            since_update: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             limit: 100,
             alive: Arc::new(()),
         };
@@ -312,6 +340,7 @@ impl Renderer {
         // frames it starts over rather than rushing.
         let (event, started, frames, alive): (Arc<Event>, _, _, Weak<()>) = (r.event.clone(), r.started.clone(), r.frames.clone(), Arc::downgrade(&r.alive));
         let eng = r.engine.clone();
+        let since_update = r.since_update.clone();
         let (samples, rate) = (p.sample_count.max(1), p.sample_rate.max(1));
         let period = std::time::Duration::from_secs_f64(samples as f64 / rate as f64);
         let _ = std::thread::Builder::new().name("audren-clock".into()).spawn(move || {
@@ -331,7 +360,34 @@ impl Renderer {
                     }
                     next = now;
                 }
+                // The title is late with its update and a voice it feeds
+                // is about to run out: nothing is played until it comes.
+                let wait = waits_for_updates();
+                let behind = since_update.fetch_add(1, Ordering::Relaxed);
+                if wait > 0 && behind >= wait && started.load(Ordering::Relaxed) && eng.lock().unwrap().fed_voice_ends(samples, rate) {
+                    engine::note_waited();
+                    event.signal();
+                    continue;
+                }
                 if started.load(Ordering::Relaxed) {
+                    // The title's audio thread processes each frame's Aux
+                    // data after the frame's signal. A tick that comes
+                    // before it has (this clock catching up after a late
+                    // wake-up: two ticks at once; or that thread held up)
+                    // mixed silence for the effect: clicks in Animal
+                    // Crossing's speech and music, more of them the busier
+                    // the PC. It gets up to 2 ms; the output's queue
+                    // (some 60 ms) takes that up.
+                    // SWRC_AUDIO_NO_AUX_WAIT=1: as before (comparing).
+                    if !crate::env_flag!("SWRC_AUDIO_NO_AUX_WAIT") && eng.lock().unwrap().aux_behind() {
+                        let until = std::time::Instant::now() + std::time::Duration::from_millis(2);
+                        let mut behind = true;
+                        while behind && std::time::Instant::now() < until {
+                            std::thread::sleep(std::time::Duration::from_micros(250));
+                            behind = eng.lock().unwrap().aux_behind();
+                        }
+                        super::audren_engine::note_aux_wait(behind);
+                    }
                     let n = frames.fetch_add(1, Ordering::Relaxed);
                     let mut e = eng.lock().unwrap();
                     e.tick(samples, rate);
@@ -368,6 +424,18 @@ impl Service for Renderer {
                 };
                 let mut eng = self.engine.lock().unwrap();
                 eng.mem = Some(ctx.mem.view());
+                let behind = self.since_update.swap(0, Ordering::Relaxed);
+                if crate::env_flag!("SWRC_AUDIO_LEVELS") {
+                    // How many clock ticks passed between the title's updates.
+                    static SEEN: std::sync::Mutex<(u32, [u32; 12])> = std::sync::Mutex::new((0, [0; 12]));
+                    let mut h = SEEN.lock().unwrap();
+                    h.1[(behind as usize).min(11)] += 1;
+                    h.0 += 1;
+                    if h.0 % 2000 == 0 {
+                        eprintln!("[audren] ticks between updates (0, 1, ... 11+): {:?}", h.1);
+                        h.1 = [0; 12];
+                    }
+                }
                 match update(&self.p, &input, self.frames.load(Ordering::Relaxed), &mut eng) {
                     Ok(out) => match write_out(ctx, req, 0, &out) {
                         Ok(_) => Reply::ok(),

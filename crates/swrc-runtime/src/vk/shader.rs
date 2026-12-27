@@ -259,6 +259,9 @@ impl Program {
         if bindless_predicated() {
             job.insert("bindless_predicated".into(), true.into());
         }
+        if self.stage == Stage::Compute && unfolded_compute() {
+            job.insert("debug".into(), true.into());
+        }
         if self.stage == Stage::Fragment && texture_table() != 0 {
             job.insert("tex_table".into(), texture_table().into());
         }
@@ -344,6 +347,9 @@ impl Program {
         if bindless_predicated() {
             "bindless handles through predicated moves".hash(&mut h);
         }
+        if self.stage == Stage::Compute && unfolded_compute() {
+            "compute expressions unfolded".hash(&mut h);
+        }
         if self.stage == Stage::Fragment && texture_table() != 0 {
             ("texture tables in uniform buffers", texture_table()).hash(&mut h);
             // 0.4.9: indexed non-uniformly (AMD GPUs; the translator's
@@ -393,6 +399,25 @@ pub fn set_keep_memory_loads(on: bool) {
 
 pub fn keep_memory_loads() -> bool {
     KEEP_MEMORY_LOADS.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_KEEP_MEMORY_LOADS")
+}
+
+static UNFOLDED_COMPUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game (quirks.rs `set_shader_keys`): compute shaders translated
+/// without expression folding (the translator's DebugMode), operations in
+/// the Maxwell code's order. Folded, a chain of multiply-adds became one
+/// expression at its last use: Tomodachi Life's face paint editor runs a
+/// small neural network whose dot products were then evaluated one output
+/// after another, every input they share held in a register meanwhile
+/// (~1,500 live values; a Steam Deck's driver spilled up to 5,180 registers
+/// a shader and a run took 16 ms of GPU time). SWRC_NO_UNFOLDED_COMPUTE=1:
+/// off.
+pub fn set_unfolded_compute(on: bool) {
+    UNFOLDED_COMPUTE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn unfolded_compute() -> bool {
+    (UNFOLDED_COMPUTE.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_UNFOLDED_COMPUTE")) && !crate::env_flag!("SWRC_NO_UNFOLDED_COMPUTE")
 }
 
 static COMPUTE_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1255,6 +1280,8 @@ fn preload(dir: &Path) {
         let t0 = std::time::Instant::now();
         let packed = read_pack(&dir);
         let from_pack = packed.len();
+        crate::startup::to_read(from_pack as u32);
+        crate::startup::read(from_pack as u32);
         {
             let mut m = PRELOADED.lock().unwrap();
             let m = m.get_or_insert_with(HashMap::new);
@@ -1268,7 +1295,12 @@ fn preload(dir: &Path) {
         }
         let Ok(entries) = std::fs::read_dir(&dir) else { return };
         let mut n = 0;
-        for e in entries.flatten() {
+        // The single files to read (those the pack doesn't hold).
+        let entries: Vec<_> = entries.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".res.json")).collect();
+        let held = |k: &str| from_pack > 0 && PRELOADED.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(k));
+        let single = entries.iter().filter(|e| !held(e.file_name().to_string_lossy().trim_end_matches(".res.json"))).count();
+        crate::startup::to_read((from_pack + single) as u32);
+        for e in entries {
             let name = e.file_name().to_string_lossy().into_owned();
             let Some(key) = name.strip_suffix(".res.json") else { continue };
             if from_pack > 0 && PRELOADED.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(key)) {
@@ -1283,6 +1315,7 @@ fn preload(dir: &Path) {
                     .entry(key.to_string())
                     .or_insert_with(|| Arc::new(t));
                 n += 1;
+                crate::startup::read(1);
             }
         }
         if crate::env_flag!("SWRC_SLOWFRAMES") {

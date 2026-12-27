@@ -35,7 +35,9 @@ starts is what we most need to know about):
   only the collection.
 - How long you played: under a minute, one to two minutes, or to the
   nearest 5 minutes (at least 5), and never more than 4 hours. Whether the
-  game got as far as its first picture.
+  game got as far as its first picture, and if not, how far its start got
+  (one word from a fixed list, such as "window" or "shader step") and
+  after how many seconds.
 - Whether any mod was on (yes or no, never which).
 - Docked or handheld, and the picture's scale.
 - The game's normal frame rate, yours (the middle, the slowest tenth and
@@ -90,13 +92,64 @@ saves; anything you type; pictures; logs (unless you send one yourself, as
 above); which mods you use; a list of your
 games; the time of day; where you are or your language; serial numbers. No
 number that stands for you or your computer is made or sent, so nothing in
-two reports says they came from the same person.
+two reports says they came from the same person. The one exception is your
+own choice: linking Homeport to Discord, below.
 
 **What we can't promise:** a report says what kind of computer you have and
 which game you played. While few people use Homeport, that can be rare
 enough for someone who already knows your computer to guess that a report
 is yours. That's why the numbers are rounded and rare hardware is only
 "other".
+
+## Linking Homeport to Discord (only if you choose to)
+
+Linking is separate from game stats and off unless you do it yourself, on
+Homeport's **Discord** page. What you get: if a build fails or a game
+crashes, we see whose it is and can message you on Discord with the fix,
+so you don't have to write a report; you can ask to be told when the fix
+is out; and help is faster, because we already know the device and what
+went wrong.
+
+How it works, and what it changes:
+
+- When you press **Link this device**, Homeport makes a random link number
+  for this install (32 random digits and letters; nothing of your computer,
+  your name or your folders is in it) and keeps it in its settings. Our
+  server gives a one-time code for it, good for ten minutes. You give the
+  code to the Homeport bot on our Discord server (`/link CODE`, or its
+  **Link with a code** button). That ties the install to your Discord
+  account.
+- From then on, and only then, Homeport sends the link number along with
+  each game stats report (beside the report, not in it). So for a linked
+  install **we can tell which reports are yours.** That is the point of
+  linking, and the opposite of the rule above. What a report says doesn't
+  change.
+- Our server keeps, in a private file: a scrambled form of the link
+  number, your Discord account's number, the kind of device (Windows PC,
+  Linux PC or Steam Deck), its Homeport version, whether you asked for fix
+  notices, and, for 14 days, the report lines of failures that look like
+  Homeport's fault (not your own setup's), so the team can follow up. The
+  reports kept for 30 days stay as they are, without the link.
+- In the private stats channel a linked install's failure is marked
+  "linked player". Who it is, the team sees in a private staff channel.
+  Nothing about links is shown to other players or served by the server
+  to anyone but you: Homeport itself is only told "linked", this device's
+  label, and the labels and versions of your other linked devices.
+- The bot answers you privately. It does not message or mention you by
+  itself; a person on the team decides to write to you. **Notify me when
+  my problem is fixed** (`/notify on`) asks us to tell you about fixes.
+- Game stats must be on: without reports there is nothing to see.
+
+**Unlink any time:** on the Discord page (**Unlink this device**), or on
+Discord with `/unlink` (one device or all) or the **Unlink all** button.
+The server deletes the device, its kept failure lines and, with your last
+device, your account's number and notice setting, at once. Homeport then
+forgets the link number; linking again makes a new one. Posts already in
+the private channels go after 30 days like the others.
+
+Homeport offers linking once at its first start or after the update that
+brought it, once on the home screen after your first prepared game, and
+beside an error. Say no and those offers don't come back.
 
 ## Where it goes, and for how long
 
@@ -118,7 +171,8 @@ is yours. That's why the numbers are rounded and rare hardware is only
   that a new kind can be marked as new.
 
 Because nothing says which reports are yours, we can't find or delete them
-for you after they are sent.
+for you after they are sent. (For a linked install, unlinking deletes what
+ties them to you.)
 
 At most six Prepare reports a day are sent, plus one for each game you
 play, after a game or when Homeport starts, never while a game runs. Without internet they wait on your computer for up

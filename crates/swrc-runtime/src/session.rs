@@ -147,6 +147,7 @@ impl Frames {
 
 /// Starts keeping figures, if Homeport asked for them.
 pub fn start() {
+    crate::startup::begin();
     let Some(file) = std::env::var_os("SWRC_SESSION_STATS").map(PathBuf::from) else { return };
     if FILE.set(file).is_err() {
         return;
@@ -156,8 +157,10 @@ pub fn start() {
     let _ = std::thread::Builder::new().name("swrc-session".into()).spawn(|| {
         // Every ten seconds, and at once when the first picture shows: a
         // session closed soon after it still says it got that far (without
-        // one, Homeport reports "stopped before the first frame").
-        let (mut most, mut ticks, mut pictured) = (0, 0u32, false);
+        // one, Homeport reports "stopped before the first frame"). Before
+        // it, every two seconds and at each stage of the start: a player who
+        // closes the window then is noted with how far it got, and when.
+        let (mut most, mut ticks, mut pictured, mut stage) = (0, 0u32, false, None);
         loop {
             std::thread::sleep(Duration::from_secs(1));
             if !on() {
@@ -165,10 +168,12 @@ pub fn start() {
             }
             ticks += 1;
             let now_pictured = first().get().is_some();
-            if ticks % 10 != 0 && now_pictured == pictured {
+            let now_stage = crate::startup::reached();
+            let every = if now_pictured { 10 } else { 2 };
+            if ticks % every != 0 && now_pictured == pictured && now_stage == stage {
                 continue;
             }
-            pictured = now_pictured;
+            (pictured, stage) = (now_pictured, now_stage);
             most = most.max(gpu_memory().unwrap_or(0));
             write(most);
         }
@@ -188,6 +193,9 @@ pub fn stop() {
 /// The game presented a frame. Without a window (tests) the first one is
 /// the first picture; with one, the window says (`first_picture`).
 pub fn frame(window: bool) {
+    if !window {
+        crate::startup::reach(swrc_profiles::gamestats::StartStage::FirstPicture);
+    }
     if !on() {
         return;
     }
@@ -217,6 +225,7 @@ fn first() -> &'static OnceLock<u32> {
 /// The first picture that isn't black, this long after the start. Frames
 /// count from here on (before it the game loads).
 pub fn first_picture(after: Duration) {
+    crate::startup::reach(swrc_profiles::gamestats::StartStage::FirstPicture);
     if on() {
         let _ = first().set(after.as_secs_f32().round() as u32);
     }
@@ -227,8 +236,10 @@ pub fn interval(n: u32) {
     INTERVAL.store(n, Ordering::Relaxed);
 }
 
-/// A shader was translated while the game played.
+/// A shader was translated while the game played (or, before its first
+/// picture, in its start's shader step).
 pub fn shader_made() {
+    crate::startup::translated();
     if on() && first().get().is_some() {
         SHADERS.fetch_add(1, Ordering::Relaxed);
     }
@@ -295,6 +306,7 @@ fn write(memory_mb: u32) {
         shaders_made: SHADERS.load(Ordering::Relaxed),
         gpu_memory_mb: (memory_mb > 0).then_some(memory_mb),
         first_picture_s: first().get().copied(),
+        start: crate::startup::stats(),
         ..Default::default()
     };
     if let Some(c) = CARD.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {

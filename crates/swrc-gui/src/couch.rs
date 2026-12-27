@@ -52,12 +52,17 @@ pub enum Do {
     Report(PathBuf),
     AskDeleteBuild(PathBuf),
     Profiles,
+    /// The amiibo page (amiibo.rs).
+    Amiibo,
     Online,
     /// Shared shader caches on or off (Set up a game's box, from a controller).
     ShaderSharing,
     /// Game stats off, or the question again.
     GameStats,
+    /// The Discord page (discord.rs).
     Discord,
+    /// No to the Discord card: it doesn't come again.
+    DiscordNo,
     Link,
     SyncNow,
     CheckUpdates,
@@ -569,6 +574,7 @@ impl SwrcApp {
                 self.profiles = swrc_profiles::Store::load_default();
                 self.profiles_open = true;
             }
+            Do::Amiibo => self.open_amiibo(),
             Do::Online => self.open_online(),
             Do::ShaderSharing => {
                 self.warmshare.on = !self.warmshare.on;
@@ -590,7 +596,8 @@ impl SwrcApp {
                 self.couch.menus.clear();
                 self.stats_ask = Some(crate::StatsAsk { example: false, asking: true });
             }
-            Do::Discord => self.open_discord(ctx),
+            Do::Discord => self.open_discord_page(ctx),
+            Do::DiscordNo => {}
             Do::Link => self.link_open = true,
             Do::SyncNow => {
                 self.sync_note.clear();
@@ -677,6 +684,8 @@ impl SwrcApp {
     pub(crate) fn dialog_open(&self) -> bool {
         self.file_pick.is_some()
             || self.stats_ask.is_some()
+            || self.discord_open
+            || self.whats_new
             || self.error_notice.is_some()
             || self.several.is_some()
             || self.prepare_refusal.is_some()
@@ -684,6 +693,7 @@ impl SwrcApp {
             || self.link_open
             || self.online_open
             || self.profiles_open
+            || self.amiibo.open
             || self.confirm_delete.is_some()
             || self.mods_remove.is_some()
             || self.properties.is_some()
@@ -698,11 +708,17 @@ impl SwrcApp {
         // The one drawn on top first.
         if self.stats_ask.take().is_some() {
             // No answer: a no for now.
+        } else if self.discord_open {
+            self.close_discord_page();
+        } else if self.whats_new {
+            self.whats_new = false;
         } else if self.file_pick.take().is_some() || self.error_notice.take().is_some() || self.prepare_refusal.take().is_some() || self.several.take().is_some() {
             // Closed.
         } else if let Some(p) = self.library_pick.take() {
             // Asked once; Change… is there later.
             self.library_chosen |= p.purpose == crate::PickFor::Library;
+            // (A library folder that was gone: beside Homeport it is.)
+            self.library_gone = None;
         } else if self.confirm_delete.take().is_some() || self.mods_remove.take().is_some() || self.reporting.take().is_some() || self.properties.take().is_some() || self.versions.take().is_some() || self.start_with.take().is_some() {
             // Closed.
         } else if self.link_open {
@@ -712,6 +728,10 @@ impl SwrcApp {
         } else if self.profiles_open {
             self.profile_edit = None;
             self.profiles_open = false;
+        } else if self.amiibo.removing.take().is_some() {
+            // Kept.
+        } else if self.amiibo.open {
+            self.amiibo.open = false;
         } else if self.online_open {
             self.online_open = false;
         } else if self.renaming.take().is_none() && self.confirm_remove.take().is_none() {
@@ -815,6 +835,7 @@ impl SwrcApp {
         }
         v.push(MenuItem::new("Add a game", Do::AddGame).only_if(!self.running));
         v.push(MenuItem::new("Profiles", Do::Profiles).hint("Who plays: names, pictures and colours"));
+        v.push(MenuItem::new("amiibo", Do::Amiibo).hint("Your own amiibo dumps, for games that use amiibo"));
         v.push(MenuItem::new("Play online", Do::Online).hint("With friends, on Homeport's own server"));
         v.push(
             MenuItem::new(if self.warmshare.on { "Shader sharing: on" } else { "Shader sharing: off" }, Do::ShaderSharing)
@@ -835,9 +856,8 @@ impl SwrcApp {
             v.push(MenuItem::new(net::LINK_AGAIN, Do::Link).hint(&format!("With {}: update Homeport on both, then link them with a new code", older.join(", "))));
         }
         v.push(MenuItem::new("Check for updates", Do::CheckUpdates));
-        if crate::discord::address().is_some() {
-            v.push(MenuItem::new("Discord", Do::Discord).hint("Questions, what works, and votes on the next games"));
-        }
+        let hint = if self.discord_linked() { "This device is linked. Devices, fix notices, unlink, and our server" } else { "Link Homeport to Discord: if something fails, we see it and can message you with the fix" };
+        v.push(MenuItem::new("Discord", Do::Discord).hint(hint));
         // Steam's Game Mode shows one program at a time, full screen: a
         // window there has no mouse to use it with.
         if !crate::game_mode() {
@@ -931,6 +951,20 @@ impl SwrcApp {
             ];
             self.couch.menus.push(Menu::new("A version that worked?", items));
             self.couch.asked = Some(o);
+        }
+        // After the first prepared game, once: linking to Discord. No first:
+        // a button may still be held down. Either answer, or Back, and it
+        // doesn't come again.
+        if !playing && !self.running && self.discord_card && self.couch.menus.is_empty() && self.couch.screen == Screen::Home && !self.dialog_open() {
+            self.discord_card = false;
+            crate::discordlink::card_done();
+            // What the player gets first, whichever answer the controller is on.
+            let words = format!("{}\n\n{}", crate::discordlink::BENEFITS.join("\n"), crate::discordlink::PRIVACY);
+            let items = vec![
+                MenuItem::new(crate::discordlink::NO, Do::DiscordNo).hint(format!("{words}\n\nNot asked again. It stays in the Menu under Discord.")),
+                MenuItem::new(crate::discordlink::OFFER_BUTTON, Do::Discord).hint(words),
+            ];
+            self.couch.menus.push(Menu::new(crate::discordlink::CARD_TITLE, items));
         }
         // A new Homeport, found at start or while open: offered on the
         // shelf, never over a game (it waits until the game has closed).

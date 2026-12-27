@@ -163,9 +163,11 @@ pub fn home(app: &mut SwrcApp) {
     app.page = Page::Game;
     (app.picker, app.properties, app.reporting, app.versions, app.confirm_delete) = (None, None, None, None, None);
     (app.link_open, app.online_open, app.profiles_open) = (false, false, false);
+    app.amiibo.open = false;
     (app.error_notice, app.several, app.library_pick, app.prepare_refusal) = (None, None, None, None);
     app.file_pick = None;
     app.stats_ask = None;
+    (app.discord_open, app.discord_offer, app.whats_new) = (false, false, false);
 }
 
 pub fn fake_error(app: &mut SwrcApp, folder: &Path) {
@@ -192,6 +194,209 @@ pub fn fake_error(app: &mut SwrcApp, folder: &Path) {
 
 type Opener = Box<dyn Fn(&mut SwrcApp)>;
 
+/// The words on screen now.
+fn says(d: &Pad, words: &str) -> bool {
+    d.stage.nodes.iter().any(|n| n.0.contains(words))
+}
+
+/// How many of the flow's windows are open.
+fn flow_windows(app: &SwrcApp) -> usize {
+    [app.library_pick.is_some(), app.whats_new, app.stats_ask.is_some(), app.discord_open].iter().filter(|x| **x).count()
+}
+
+/// The page as it is with a code, and linked (no server in tests).
+fn discord_states() -> (discordlink::Live, discordlink::Live) {
+    let code = discordlink::Live { code: Some(("K7QM-2XPD".into(), Instant::now() + Duration::from_secs(590))), ..Default::default() };
+    let device = |label: &str, homeport: &str, this| discordlink::Device { label: label.into(), homeport: homeport.into(), this };
+    let devices = vec![device("Windows PC", "0.4.11", true), device("Steam Deck", "0.4.11", false), device("Windows PC 2", "0.4.10", false)];
+    let linked = discordlink::Live { status: Some(discordlink::Status { linked: true, label: "Windows PC".into(), notify: true, devices }), ..Default::default() };
+    (code, linked)
+}
+
+/// What Homeport asks after an update comes one step at a time, each says
+/// where it is, each can be skipped, and none comes back; the Discord
+/// offers (the step, the card, the error screen) are made once and never
+/// to the linked. (One test: they share the test's own settings files.)
+#[test]
+fn pad_walks_the_welcome_steps_and_the_discord_offers() {
+    use flow::Step;
+    let (root, games) = library("welcome");
+    let mut d = Pad::new();
+    let mut app = couch_app(&mut d, &games);
+    discordlink::start_over();
+    let _ = gamestats::set(false);
+    // (As if never asked: the question's own file is the test's.)
+    app.stats_on = false;
+    app.flow = flow::Flow::of(vec![Step::WhatsNew, Step::Stats, Step::Discord]);
+    app.flow.news = flow::NEWS[0].1.to_vec();
+    // Never over a game or a menu.
+    (app.running, app.action) = (true, Some(Action::Play));
+    d.frames(&mut app, 5);
+    assert_eq!(flow_windows(&app), 0);
+    (app.running, app.action) = (false, None);
+    d.press(&mut app, Nav::Menu);
+    assert_eq!(flow_windows(&app), 0, "over the menu");
+    home(&mut app);
+    d.frames(&mut app, 5);
+    // 1: what's new.
+    assert!(app.whats_new && flow_windows(&app) == 1 && says(&d, "Step 1 of 3"), "{:?}", d.stage.nodes);
+    next_to(&mut d, &mut app, "Next");
+    d.press(&mut app, Nav::Ok);
+    d.frames(&mut app, 5);
+    // 2: the game stats question, with its own words and both answers.
+    assert!(app.stats_ask.is_some() && flow_windows(&app) == 1 && says(&d, "Step 2 of 3"));
+    assert!(says(&d, gamestats::QUESTION) && says(&d, gamestats::NEVER) && says(&d, gamestats::YES) && says(&d, gamestats::NO));
+    // Skipped (Back): no answer, as before.
+    d.press(&mut app, Nav::Back);
+    assert!(!gamestats::on() && !app.stats_on);
+    d.frames(&mut app, 5);
+    // 3: Discord, what the player gets first; without game stats it says so.
+    assert!(app.discord_open && app.discord_offer && flow_windows(&app) == 1 && says(&d, "Step 3 of 3"));
+    assert!(says(&d, discordlink::BENEFITS[0]) && says(&d, discordlink::PRIVACY) && says(&d, discordlink::NEEDS_STATS));
+    assert!(discordlink::offer_due(), "not answered while it shows");
+    next_to(&mut d, &mut app, discordlink::NO);
+    d.press(&mut app, Nav::Ok);
+    d.frames(&mut app, 5);
+    assert!(!app.discord_open && flow_windows(&app) == 0 && app.flow.now().is_none());
+    assert!(!discordlink::offer_due(), "no is kept");
+    assert_eq!(flow::seen().as_deref(), Some(updater::VERSION));
+    // The next start owes nothing.
+    assert!(flow::plan(true, flow::seen().as_deref(), updater::VERSION, false, discordlink::offer_due()).is_empty());
+
+    // The page, from the menu: a step for each state, B closes it.
+    let ctx = d.stage.ctx.clone();
+    app.stats_on = true;
+    app.discord_open = true;
+    d.frames(&mut app, 5);
+    assert!(says(&d, discordlink::LINK) && !says(&d, "Step ") && !says(&d, discordlink::NO), "opened by the player: no step, no No");
+    let (code, linked) = discord_states();
+    discordlink::show(code);
+    d.frames(&mut app, 5);
+    assert!(says(&d, "K7QM-2XPD") && says(&d, "Copy code") && says(&d, "Open Discord") && says(&d, "/link K7QM-2XPD in #link-your-homeport"));
+    discordlink::show(linked);
+    d.frames(&mut app, 5);
+    assert!(says(&d, "This device is linked as Windows PC") && says(&d, "Notify me when my problem is fixed") && says(&d, "Unlink this device"));
+    assert!(says(&d, "Steam Deck · Homeport 0.4.11") && says(&d, "(this device)"));
+    next_to(&mut d, &mut app, "Unlink this device");
+    d.press(&mut app, Nav::Back);
+    assert!(!app.discord_open && !app.dialog_open());
+
+    // The error screen offers it to those not linked, and only to them.
+    fake_error(&mut app, &games[0]);
+    d.frames(&mut app, 5);
+    assert!(!says(&d, discordlink::OFFER), "linked: no offer");
+    discordlink::show(discordlink::Live::default());
+    d.frames(&mut app, 5);
+    assert!(says(&d, discordlink::OFFER));
+    next_to(&mut d, &mut app, discordlink::OFFER_BUTTON);
+    d.press(&mut app, Nav::Ok);
+    assert!(app.discord_open);
+    home(&mut app);
+
+    // The card: after the first prepared game, once, with No first.
+    assert!(!app.discord_card && !discordlink::card_due());
+    app.prepared(games[0].clone());
+    assert!(app.discord_card);
+    home(&mut app);
+    d.frames(&mut app, 10);
+    let menu = app.couch.menus.last().map(|m| m.items.iter().map(|i| i.label.clone()).collect::<Vec<_>>());
+    assert_eq!(menu, Some(vec![discordlink::NO.to_owned(), discordlink::OFFER_BUTTON.to_owned()]));
+    d.press(&mut app, Nav::Ok);
+    d.frames(&mut app, 5);
+    assert!(app.couch.menus.is_empty() && !app.discord_open && !app.discord_card && !discordlink::card_due());
+    // A second game doesn't bring it back.
+    app.prepared(games[1].clone());
+    home(&mut app);
+    d.frames(&mut app, 10);
+    assert!(!app.discord_card && app.couch.menus.is_empty());
+    // The menu always has the page.
+    app.carry_out(&ctx, Do::Discord);
+    assert!(app.discord_open);
+    discordlink::start_over();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Run by hand (a GPU, HOMEPORT_PICTURES and HOMEPORT_TAG): the welcome
+/// steps, the Discord page at each step, and the offers, in full screen
+/// and in the window.
+#[test]
+#[ignore]
+fn pictures_of_the_welcome_flow_and_discord() {
+    use flow::Step;
+    let (root, games) = library("welcomepics");
+    let mut d = Pad::drawn();
+    let mut app = couch_app(&mut d, &games);
+    let ctx = d.stage.ctx.clone();
+    let (code, linked) = discord_states();
+    for full in [true, false] {
+        if !full {
+            app.full_screen(&ctx, false);
+        }
+        let name = |n: &str| format!("{}_{n}", if full { "full" } else { "window" });
+        // A first start: library, game stats, Discord.
+        discordlink::start_over();
+        let _ = gamestats::set(false);
+        app.stats_on = false;
+        home(&mut app);
+        app.library_chosen = false;
+        app.flow = flow::Flow::of(vec![Step::Library, Step::Stats, Step::Discord]);
+        d.shot(&mut app, &name("first_1_library"));
+        app.library_pick = None;
+        app.library_chosen = true;
+        d.shot(&mut app, &name("first_2_game_stats"));
+        let words = app.set_stats(true);
+        app.say(words);
+        app.stats_ask = None;
+        d.frames(&mut app, 400);
+        d.shot(&mut app, &name("first_3_discord"));
+        discordlink::show(code.clone());
+        d.shot(&mut app, &name("first_3_discord_code"));
+        discordlink::show(linked.clone());
+        d.shot(&mut app, &name("first_3_discord_linked"));
+        home(&mut app);
+        // After an update: what's new, then what wasn't answered yet.
+        discordlink::start_over();
+        app.flow = flow::Flow::of(vec![Step::WhatsNew, Step::Discord]);
+        app.flow.news = flow::NEWS[0].1.to_vec();
+        d.shot(&mut app, &name("update_1_whats_new"));
+        app.whats_new = false;
+        d.shot(&mut app, &name("update_2_discord"));
+        home(&mut app);
+        d.frames(&mut app, 5);
+        // The page opened by the player, the offers.
+        discordlink::start_over();
+        app.flow = flow::Flow::default();
+        app.discord_open = true;
+        d.shot(&mut app, &name("page"));
+        home(&mut app);
+        fake_error(&mut app, &games[0]);
+        d.shot(&mut app, &name("error_offer"));
+        home(&mut app);
+        app.prepared(games[0].clone());
+        home(&mut app);
+        d.frames(&mut app, 400);
+        d.shot(&mut app, &name("card_after_first_game"));
+        app.discord_card = false;
+        home(&mut app);
+        if full {
+            d.press(&mut app, Nav::Menu);
+            for _ in 0..12 {
+                if d.focused().is_some_and(|f| f.contains("Discord")) {
+                    break;
+                }
+                d.press(&mut app, Nav::Down);
+            }
+            d.shot(&mut app, &name("menu"));
+        } else {
+            d.shot(&mut app, &name("dock"));
+        }
+        home(&mut app);
+    }
+    discordlink::start_over();
+    let _ = gamestats::set(false);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Every dialog full screen can show, by name, and how it opens.
 pub fn dialogs() -> Vec<(&'static str, Opener)> {
     vec![
@@ -200,8 +405,13 @@ pub fn dialogs() -> Vec<(&'static str, Opener)> {
         ("delete_build", Box::new(|a: &mut SwrcApp| a.confirm_delete = Some(a.games.first().map(PathBuf::from).unwrap()))),
         ("versions", Box::new(|a: &mut SwrcApp| a.versions = Some(a.games.first().map(PathBuf::from).unwrap()))),
         ("profiles", Box::new(|a: &mut SwrcApp| a.profiles_open = true)),
+        ("amiibo", Box::new(|a: &mut SwrcApp| {
+            a.amiibo.dir = Some(amiibo_folder("dialogs"));
+            a.open_amiibo();
+        })),
         ("online", Box::new(|a: &mut SwrcApp| a.online_open = true)),
         ("link", Box::new(|a: &mut SwrcApp| a.link_open = true)),
+        ("discord", Box::new(|a: &mut SwrcApp| a.discord_open = true)),
         ("saves_window", Box::new(|a: &mut SwrcApp| a.picker = Some(a.games.first().map(PathBuf::from).unwrap()))),
         ("game_stats", Box::new(|a: &mut SwrcApp| a.stats_ask = Some(StatsAsk { example: false, asking: true }))),
         ("game_stats_example", Box::new(|a: &mut SwrcApp| a.stats_ask = Some(StatsAsk { example: true, asking: true }))),
@@ -1472,5 +1682,200 @@ fn pad_answers_the_sixty_offer() {
     d.frames(&mut app, 5);
     assert!(!sixty::on(&kirby) && app.sixty_offer.is_none());
     assert_eq!(sixty::pending(&names), None, "asked again after Not now");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A test amiibo folder with two made-up figures and a broken file.
+fn amiibo_folder(tag: &str) -> PathBuf {
+    use swrc_formats::amiibo::synth;
+    let d = std::env::temp_dir().join(format!("homeport-padui-amiibo-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("Blathers.bin"), synth::plain([0x04, 0x01, 0x02], [0x01, 0x92])).unwrap();
+    std::fs::write(d.join("my villager.bin"), synth::plain([0x04, 0x03, 0x04], [0x01, 0x80])).unwrap();
+    std::fs::write(d.join("photo.bin"), [7u8; 999]).unwrap();
+    d
+}
+
+/// The amiibo page from the full-screen menu: the figures by name, Remove
+/// asks first and B keeps the file, B closes the page; Add amiibo… opens
+/// Homeport's own picker.
+#[test]
+fn pad_manages_amiibo() {
+    let (root, games) = library("amiibo");
+    let mut d = Pad::new();
+    let mut app = couch_app(&mut d, &games);
+    let dir = amiibo_folder("pad");
+    app.amiibo.dir = Some(dir.clone());
+    d.press(&mut app, Nav::Menu);
+    let at = app.couch.menus.last().unwrap().items.iter().position(|i| i.label == "amiibo").expect("amiibo in the menu");
+    for _ in 0..40 {
+        if app.couch.menus.last().is_some_and(|m| m.sel == at) {
+            break;
+        }
+        d.press(&mut app, Nav::Down);
+    }
+    d.press(&mut app, Nav::Ok);
+    assert!(app.amiibo.open, "A didn't open the amiibo page");
+    let names: Vec<&str> = app.amiibo.list.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["Blathers", "Villager", "photo.bin"]);
+    // To the first Remove, and A: asked, not removed.
+    for _ in 0..12 {
+        if d.focused().as_deref() == Some("Remove") {
+            break;
+        }
+        d.press(&mut app, Nav::Next);
+    }
+    assert_eq!(d.focused().as_deref(), Some("Remove"));
+    d.press(&mut app, Nav::Ok);
+    assert!(app.amiibo.removing.is_some());
+    d.press(&mut app, Nav::Back);
+    assert!(app.amiibo.removing.is_none() && app.amiibo.open && dir.join("Blathers.bin").exists());
+    // Add amiibo…: Homeport's picker, for .bin and .nfc files.
+    for _ in 0..12 {
+        if d.focused().as_deref() == Some("Add amiibo…") {
+            break;
+        }
+        d.press(&mut app, Nav::Next);
+    }
+    d.press(&mut app, Nav::Ok);
+    d.frames(&mut app, 3);
+    assert_eq!(app.file_pick.as_ref().map(|p| p.target), Some(pick::Target::Amiibo));
+    d.press(&mut app, Nav::Back);
+    assert!(app.file_pick.is_none() && app.amiibo.open);
+    d.press(&mut app, Nav::Back);
+    assert!(!app.amiibo.open, "B didn't close the amiibo page");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Pictures of the amiibo page, full screen and in the window
+/// (HOMEPORT_PICTURES=folder; made-up figures only).
+#[test]
+#[ignore]
+fn pictures_of_amiibo() {
+    let out = PathBuf::from(std::env::var_os("HOMEPORT_PICTURES").expect("HOMEPORT_PICTURES=folder"));
+    let (root, games) = library("amiibo-pics");
+    let dir = amiibo_folder("pics");
+    let mut d = Pad::drawn();
+    let mut app = couch_app(&mut d, &games);
+    app.amiibo.dir = Some(dir.clone());
+    // A picture "from AmiiboAPI" for Blathers: AMIIBO_PICTURE=<png> (a
+    // real one stays on this PC), else none; a card and the player's own
+    // picture for two more.
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    if let Some(pic) = std::env::var_os("AMIIBO_PICTURE") {
+        let id = 0x0192_0000_0102_0502u64;
+        image::open(pic).unwrap().save_with_format(cache.join(format!("{id:016x}.png")), image::ImageFormat::Png).unwrap();
+        std::fs::write(cache.join(format!("{id:016x}.json")), r#"{"name":"Blathers","amiiboSeries":"Animal Crossing"}"#).unwrap();
+    }
+    app.amiibo.cache = Some(cache);
+    {
+        use swrc_formats::amiibo::{internal_to_tag, synth};
+        // A card (K.K. Slider) and Mario with a picture of the player's own.
+        let mut t = internal_to_tag(&synth::plain([0x04, 0x05, 0x06], [0x01, 0x82]));
+        t[0x57] = 1;
+        std::fs::write(dir.join("kk card.bin"), t).unwrap();
+        let mut m = internal_to_tag(&synth::plain([0x04, 0x07, 0x08], [0x00, 0x00]));
+        m[0x5A] = 0;
+        std::fs::write(dir.join("Mario.bin"), m).unwrap();
+        let mut img = image::RgbaImage::new(90, 120);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgba([(200 + x / 2) as u8, (40 + y) as u8, 60, 255]);
+        }
+        img.save(dir.join("Mario.png")).unwrap();
+    }
+    app.open_amiibo();
+    d.frames(&mut app, 30);
+    let p = d.stage.frame(vec![], true, &mut |ctx| app.frame(ctx)).1.unwrap();
+    p.save(out.join("amiibo_fullscreen.png")).unwrap();
+    // Remove asks first.
+    app.amiibo.removing = app.amiibo.list.first().cloned().map(|e| (e, false));
+    d.frames(&mut app, 30);
+    let p = d.stage.frame(vec![], true, &mut |ctx| app.frame(ctx)).1.unwrap();
+    p.save(out.join("amiibo_fullscreen_remove.png")).unwrap();
+    app.amiibo.removing = None;
+    // The window (not full screen).
+    let ctx = d.stage.ctx.clone();
+    app.full_screen(&ctx, false);
+    app.amiibo.open = false;
+    d.frames(&mut app, 30);
+    let p = d.stage.frame(vec![], true, &mut |ctx| app.frame(ctx)).1.unwrap();
+    p.save(out.join("amiibo_window_home.png")).unwrap();
+    app.open_amiibo();
+    d.frames(&mut app, 30);
+    let p = d.stage.frame(vec![], true, &mut |ctx| app.frame(ctx)).1.unwrap();
+    p.save(out.join("amiibo_window.png")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Run by hand (a GPU, HOMEPORT_PICTURES and HOMEPORT_TAG): pictures of the
+/// window fixes of 0.4.10 and 0.4.11: a game whose file is gone, a game
+/// without keys, "Last played" after a session that saved nothing, and the
+/// question asked when the games folder isn't there any more.
+#[test]
+#[ignore]
+fn pictures_of_the_window_fixes() {
+    let (root, games) = library("fixes");
+    let mut d = Pad::drawn();
+    let mut app = couch_app(&mut d, &games);
+    let ctx = d.stage.ctx.clone();
+    app.keys = String::new();
+    let kirby = games[3].clone();
+    let json = |nsp: &Path| serde_json::json!({ "nsp": nsp.display().to_string() }).to_string();
+    let wait = || std::thread::sleep(Duration::from_millis(2300));
+
+    // Its game file is on a card that was taken out.
+    std::fs::write(kirby.join(games::GameFile::NAME), json(&root.join("card").join("Kirby and the Forgotten Land.nsp"))).unwrap();
+    wait();
+    assert_eq!(app.setup_badge(&kirby), Some("File missing"));
+    d.presses(&mut app, &[Nav::Right; 3]);
+    d.shot(&mut app, "01_home_file_missing");
+    app.carry_out(&ctx, Do::SetUp(kirby.clone()));
+    d.frames(&mut app, 5);
+    d.presses(&mut app, &[Nav::Down; 30]);
+    d.shot(&mut app, "02_set_up_file_missing");
+    home(&mut app);
+
+    // The file is there, the keys aren't.
+    let nsp = root.join("Kirby and the Forgotten Land.nsp");
+    std::fs::write(&nsp, b"PFS0").unwrap();
+    std::fs::write(kirby.join(games::GameFile::NAME), json(&nsp)).unwrap();
+    wait();
+    assert_eq!(app.setup_badge(&kirby), Some("Needs your keys"));
+    d.shot(&mut app, "03_home_needs_keys");
+    app.carry_out(&ctx, Do::SetUp(kirby.clone()));
+    d.frames(&mut app, 5);
+    d.presses(&mut app, &[Nav::Down; 30]);
+    d.shot(&mut app, "04_set_up_needs_keys");
+    home(&mut app);
+
+    // Saved in the game a month ago, opened to the title screen 5 minutes ago.
+    let acnh = games[0].clone();
+    let mut slots = games::Slots::load(&acnh);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for s in &mut slots.slots {
+        (s.last_played, s.opened, s.play_secs) = (now - 30 * 86400, now - 300, 4 * 3600);
+    }
+    slots.store(&acnh);
+    app.picker = Some(acnh.clone());
+    d.shot(&mut app, "05_saves_last_played");
+    home(&mut app);
+
+    // The games folder in the settings is gone: asked, not made again.
+    let old = root.join("Old Homeport").join("games");
+    app.games_root = old.display().to_string();
+    app.library_seen = app.games_root.clone();
+    BESIDE_FOR_TEST.with(|b| *b.borrow_mut() = Some(root.join("Homeport").join("games")));
+    assert!(app.library_missing());
+    d.shot(&mut app, "06_games_folder_gone");
+    assert!(!old.exists());
+    // In a window, with a mouse.
+    let pick = app.library_pick.take();
+    app.full_screen(&ctx, false);
+    app.library_pick = pick;
+    d.shot(&mut app, "07_games_folder_gone_window");
     let _ = std::fs::remove_dir_all(&root);
 }

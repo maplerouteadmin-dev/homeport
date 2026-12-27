@@ -500,7 +500,7 @@ pub struct Backend {
     /// Each slot's submission by number, where the recording thread makes
     /// them (record.rs `submitted`).
     sent: [u64; SLOTS],
-    slot: usize,
+    pub(super) slot: usize,
     recording: bool,
     /// Caller's tag for the next submission; the newest tag whose submission
     /// has completed.
@@ -531,7 +531,7 @@ pub struct Backend {
     pub chunk_frame: (u64, u32),
     /// SWRC_GPUPROF: GPU time per render pass, and the draw count when the
     /// current pass began.
-    gpuprof: Option<super::gpuprof::GpuProf>,
+    pub(super) gpuprof: Option<super::gpuprof::GpuProf>,
     /// Occlusion tests read back for render conditions (enable_occlusion).
     occlusion: Option<super::occlusion::Occlusion>,
     /// Time and samples the title has reported (counters.rs), if it is told
@@ -556,6 +556,12 @@ pub struct Backend {
     mem_view: Option<GuestMemory>,
     /// Freed once the slot's submission completes.
     transient: [Vec<Staging>; SLOTS],
+    /// GPU memory a compute dispatch's storage buffers are copied into
+    /// (`super::compute_shadow`): buffer, memory, size.
+    pub(super) shadow: Option<(vk::Buffer, vk::DeviceMemory, u64)>,
+    /// For the dispatch being recorded: guest address -> (buffer, offset,
+    /// size) of its copy.
+    pub(super) shadow_map: Vec<(u64, vk::Buffer, u64, u64)>,
     /// Finished upload staging buffers by size class (allocating one per
     /// upload was a good part of area-load hitches).
     staging_pool: crate::fasthash::FastMap<u64, Vec<Staging>>,
@@ -997,6 +1003,9 @@ impl Backend {
         let res = super::draw::Resources::new(&dev)?;
         let geo_on = cfg!(target_os = "linux") && !dev.import_all && !crate::env_flag!("SWRC_NO_GEOMETRY_CACHE");
         let gpuprof = super::gpuprof::GpuProf::new(d, SLOTS, dev.limits.timestamp_period);
+        if let Some(p) = &gpuprof {
+            p.calibrate(&dev);
+        }
         let bits = unsafe { dev.instance.get_physical_device_queue_family_properties(dev.physical) }
             .get(dev.queue_family as usize)
             .map_or(0, |q| q.timestamp_valid_bits);
@@ -1050,6 +1059,8 @@ impl Backend {
             pending: Vec::new(),
             mem_view: None,
             transient: std::array::from_fn(|_| Vec::new()),
+            shadow: None,
+            shadow_map: Vec::new(),
             staging_pool: Default::default(),
             staging_pooled: 0,
             prompt_icons: Vec::new(),
@@ -1248,6 +1259,9 @@ impl Backend {
             self.timeline_value += 1;
             (t, self.timeline_value, self.tag)
         });
+        if let (Some(p), Some((_, v, _))) = (self.gpuprof.as_mut(), timeline.as_ref()) {
+            p.values[s] = *v;
+        }
         let (queue, fence) = (self.dev.queue, self.fences[s]);
         // (The recording thread ends a pass's command buffer, tail and all,
         // when it hands it over below.)
@@ -1450,6 +1464,51 @@ impl Backend {
             img.destroy(d);
         }
         self.res.reset_slot(d, s, self.slot);
+    }
+
+    /// The compute shadow buffer, at least `size` bytes; a smaller one
+    /// goes once the submissions using it are done.
+    pub(super) fn shadow_buffer(&mut self, size: u64) -> Result<vk::Buffer, String> {
+        if let Some((b, _, have)) = self.shadow
+            && have >= size
+        {
+            return Ok(b);
+        }
+        if let Some((buffer, memory, _)) = self.shadow.take() {
+            let s = self.slot;
+            self.transient[s].push(Staging { buffer, memory, ptr: std::ptr::null_mut(), class: 0 });
+        }
+        let size = size.next_power_of_two().max(4 << 20);
+        super::room::check(size)?;
+        let d = &self.dev.device;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let buffer = unsafe { d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None) }.map_err(|e| format!("vkCreateBuffer: {e}"))?;
+        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        let made = self
+            .dev
+            .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .ok_or_else(|| "no GPU memory type".to_string())
+            .and_then(|mt| {
+                unsafe { d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) }
+                    .map_err(|e| format!("vkAllocateMemory: {e}"))
+            })
+            .and_then(|memory| match unsafe { d.bind_buffer_memory(buffer, memory, 0) } {
+                Ok(()) => Ok(memory),
+                Err(e) => {
+                    unsafe { d.free_memory(memory, None) };
+                    Err(format!("vkBindBufferMemory: {e}"))
+                }
+            });
+        match made {
+            Ok(memory) => {
+                self.shadow = Some((buffer, memory, size));
+                Ok(buffer)
+            }
+            Err(e) => {
+                unsafe { d.destroy_buffer(buffer, None) };
+                Err(e)
+            }
+        }
     }
 
     /// Submits what was recorded and waits until the GPU is idle (results
@@ -4521,6 +4580,10 @@ impl Drop for Backend {
             for m in self.mirrors.values().flatten() {
                 d.destroy_buffer(m.buffer, None);
                 d.free_memory(m.memory, None);
+            }
+            if let Some((b, m, _)) = self.shadow.take() {
+                d.destroy_buffer(b, None);
+                d.free_memory(m, None);
             }
             for st in self.staging_pool.values().flatten().chain(self.transient.iter().flatten()) {
                 d.destroy_buffer(st.buffer, None);

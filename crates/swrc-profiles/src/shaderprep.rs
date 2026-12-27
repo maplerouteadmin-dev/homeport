@@ -38,11 +38,33 @@ const VERSIONS: &[(u64, u32)] = &[
     // 0.4.9: Tomodachi Life's ground indexed non-uniformly (new keys), its
     // face paint editor's compute shaders (bare in main.elf) and their
     // pipelines built ahead (prebuild --computes).
-    (0x0100_51f0_207b_2000, 1), // Tomodachi Life: Living the Dream
+    // After 0.4.9 (2): on Linux its compute shaders translated without expression folding
+    // (new keys; the face paint editor's GPU time on a Steam Deck 12 -> 4 ms a frame).
+    (0x0100_51f0_207b_2000, 2), // Tomodachi Life: Living the Dream
+    // 0.4.11: Mario Tennis Aces' model and effect archives (NARC), and the
+    // variant each program is drawn with.
+    (0x0100_bde0_0862_a000, 1), // Mario Tennis Aces
+    // 0.4.11: Mario Golf: Super Rush's 0x850-byte control sections trimmed
+    // (new keys for a few programs), its pipelines list carried over.
+    (0x0100_c9c0_0e25_c000, 1), // Mario Golf: Super Rush
+    // 0.4.11: Skyward Sword HD's shaders (its Shaders folder: Prepare found
+    // none before) and the pipelines of its opening built ahead.
+    (0x0100_2da0_1348_4000, 1), // The Legend of Zelda: Skyward Sword HD
+    // 0.4.11: Super Mario Bros. Wonder's shaders (zstd streams, its layouts
+    // and its executable: Prepare found none before) and the pipelines of
+    // its first course built ahead.
+    (0x0100_1510_0b51_4000, 1), // Super Mario Bros. Wonder
 ];
+
+const TOMODACHI_LIFE: u64 = 0x0100_51f0_207b_2000;
 
 /// The shader step's version for `title`.
 pub fn wanted(title: u64) -> u32 {
+    // Tomodachi Life's step 2 (unfolded compute shaders) is Linux's only:
+    // elsewhere its translations are 0.4.9's and step 1 stays.
+    if title == TOMODACHI_LIFE && !cfg!(target_os = "linux") {
+        return 1;
+    }
     VERSIONS.iter().find(|(t, _)| *t == title).map_or(0, |(_, v)| *v)
 }
 
@@ -84,6 +106,11 @@ pub fn outdated(folder: &Path, title: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tomodachi_redoes_its_step_only_where_its_shaders_changed() {
+        assert_eq!(wanted(TOMODACHI_LIFE), if cfg!(target_os = "linux") { 2 } else { 1 });
+    }
 
     #[test]
     fn an_old_cache_is_outdated_until_stamped() {

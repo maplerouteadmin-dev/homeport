@@ -243,9 +243,85 @@ fn free_space(path: &Path) -> Option<(u64, String)> {
     Some((avail.trim().parse().ok()?, target.trim().to_string()))
 }
 
+/// What Prepare's compiler setup will put on a drive before the game's
+/// files: where, how much, and what it is.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CompilerRoom {
+    pub folder: PathBuf,
+    pub bytes: u64,
+    pub what: &'static str,
+}
+
+/// The room Prepare's own compiler setup needs, when it will run one
+/// (Windows: Microsoft's C++ Build Tools on the system drive, or only
+/// Homeport's fast compiler). None when a compiler is ready.
+///
+/// Game stats (0.4.8): a Prepare passed this check with the room the game
+/// needs, installed the Build Tools on the same drive, and stopped hours
+/// later at Extract for want of the 3 GB they had taken.
+pub(crate) fn compiler_room() -> Option<CompilerRoom> {
+    use swrc_recomp::compile::{self, CompilerState as S};
+    if !cfg!(windows) {
+        return None;
+    }
+    match compile::compiler_state() {
+        S::SetUpByPrepare { box_: false } => Some(CompilerRoom {
+            folder: PathBuf::from(std::env::var_os("ProgramFiles(x86)").unwrap_or_else(|| "C:\\Program Files (x86)".into())),
+            bytes: compile::BUILD_TOOLS_BYTES + GB,
+            what: "Microsoft's C++ Build Tools and Homeport's fast compiler, which Prepare installs first",
+        }),
+        S::FastNext(_) => Some(CompilerRoom {
+            folder: swrc_recomp::fastcc::tools_dir()?,
+            bytes: GB,
+            what: "Homeport's fast compiler, which Prepare sets up first",
+        }),
+        _ => None,
+    }
+}
+
+/// The message when the compiler setup's room and the game's don't both
+/// fit: on the game's own drive they add up; on another drive the setup
+/// must fit there. None when they fit.
+pub(crate) fn compiler_shortfall(game: &Need, game_drive: &str, game_free: u64, room: &CompilerRoom, room_drive: &str, room_free: u64) -> Option<String> {
+    if room_drive == game_drive {
+        let need = game.total() + room.bytes;
+        if game_free >= need {
+            return None;
+        }
+        // The game alone doesn't fit either: that message says it all.
+        if game_free < game.total() {
+            return None;
+        }
+        return Some(format!(
+            "Not enough free space on {game_drive} to prepare this game: it needs about {} (the game {}, and {} for {}), and {game_drive} has {} free. \
+             Free up {} there, or choose a games folder on another drive (the compiler still needs its {} on {game_drive}). Nothing was written.",
+            gb(need),
+            gb(game.total()),
+            gb(room.bytes),
+            room.what,
+            gb(game_free),
+            gb(need - game_free),
+            gb(room.bytes),
+        ));
+    }
+    if room_free >= room.bytes {
+        return None;
+    }
+    Some(format!(
+        "Not enough free space on {room_drive} to prepare this game: it needs about {} there for {}, and {room_drive} has {} free. \
+         Free up {} on {room_drive}. Nothing was written.",
+        gb(room.bytes),
+        room.what,
+        gb(room_free),
+        gb(room.bytes - room_free),
+    ))
+}
+
 /// Stops when the drive can't hold what preparing `all` writes: the
 /// programs of a title, each with its folder. SWRC_NO_SPACE_CHECK=1 skips it.
-pub(crate) fn check(all: &mut [(Loaded, PathBuf)], browse: bool) -> Result<()> {
+/// `room`: what the compiler setup will take first (Prepare's first step;
+/// `compiler_room`).
+pub(crate) fn check(all: &mut [(Loaded, PathBuf)], browse: bool, room: Option<CompilerRoom>) -> Result<()> {
     if swrc_runtime::envs::flag("SWRC_NO_SPACE_CHECK") {
         return Ok(());
     }
@@ -261,6 +337,14 @@ pub(crate) fn check(all: &mut [(Loaded, PathBuf)], browse: bool) -> Result<()> {
     };
     if let Some(message) = need.shortfall(&drive, free, later) {
         bail!(message);
+    }
+    if let Some(room) = room
+        && let Some((room_free, room_drive)) = free_at(&room.folder)
+    {
+        if let Some(message) = compiler_shortfall(&need, &drive, free, &room, &room_drive, room_free) {
+            bail!(message);
+        }
+        println!("Disk space: {} needs about {} on {room_drive}, which has {} free.", room.what.split(',').next().unwrap_or(room.what), gb(room.bytes), gb(room_free));
     }
     println!("Disk space: this game needs about {} on {drive}, which has {} free.", gb(need.total()), gb(free));
     Ok(())
@@ -300,6 +384,28 @@ mod tests {
         assert!(all.shortfall("D:", 40 * GB, false).unwrap().contains("Nothing was written."));
         let m = one().shortfall("D:", GB, true).unwrap();
         assert!(!m.contains("Nothing was written") && m.contains("are kept"), "{m}");
+    }
+
+    /// The compiler Prepare installs first takes room too: on the game's
+    /// drive the two add up (the 0.4.8 report: 15 GB needed, 12 GB left
+    /// after the Build Tools went in); on another drive it must fit there.
+    #[test]
+    fn the_compiler_setup_counts_as_room() {
+        let game = Need { romfs: 10 * GB, code: 3 * GB, spare: 2 * GB, ..Default::default() };
+        let room = CompilerRoom { folder: PathBuf::from("C:\\Program Files (x86)"), bytes: 9 * GB, what: "Microsoft's C++ Build Tools and Homeport's fast compiler, which Prepare installs first" };
+        // Same drive: 15 + 9 GB.
+        assert_eq!(compiler_shortfall(&game, "drive C:", 30 * GB, &room, "drive C:", 30 * GB), None);
+        let m = compiler_shortfall(&game, "drive C:", 16 * GB, &room, "drive C:", 16 * GB).unwrap();
+        assert!(m.starts_with("Not enough free space on drive C: to prepare this game: it needs about 24.0 GB (the game 15.0 GB, and 9.0 GB for Microsoft's C++ Build Tools"), "{m}");
+        assert!(m.contains("drive C: has 16.0 GB free") && m.contains("Free up 8.0 GB there") && m.ends_with("Nothing was written."), "{m}");
+        // The game on another drive with room: the system drive must hold
+        // the compiler.
+        assert_eq!(compiler_shortfall(&game, "drive D:", 100 * GB, &room, "drive C:", 9 * GB), None);
+        let m = compiler_shortfall(&game, "drive D:", 100 * GB, &room, "drive C:", 4 * GB).unwrap();
+        assert!(m.starts_with("Not enough free space on drive C: to prepare this game: it needs about 9.0 GB there for Microsoft's C++ Build Tools"), "{m}");
+        assert!(m.contains("drive C: has 4.0 GB free") && m.contains("Free up 5.0 GB on drive C:"), "{m}");
+        // Each message is one the window reads the sizes from.
+        assert!(m.contains("to prepare this game: it needs about ") && m.contains(" free."));
     }
 
     #[test]

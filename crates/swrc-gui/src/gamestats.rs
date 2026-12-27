@@ -867,9 +867,19 @@ fn send_from(dir: &Path, today: u64, post: &mut dyn FnMut(&str) -> Option<Sent>)
 /// One report, with curl as the rest of Homeport does; nothing of this
 /// computer's own curl settings (`-q`), and no word on which curl it is.
 fn post(url: &str, json: &str) -> Sent {
+    post_from(url, json, crate::discordlink::header().as_deref())
+}
+
+/// `post`; `link`: this install's link id, when the player linked it to
+/// their Discord account (`discordlink`). It goes in a header, beside the
+/// report and not in it: what the report says stays the same.
+fn post_from(url: &str, json: &str, link: Option<&str>) -> Sent {
     let mut c = Command::new("curl");
-    c.args(["-q", "-s", "-o", if cfg!(windows) { "NUL" } else { "/dev/null" }, "-w", "%{http_code}", "-A", "Homeport"])
-        .args(["--connect-timeout", "3", "--max-time", "10", "-H", "Content-Type: application/json", "--data-binary", "@-", url])
+    c.args(["-q", "-s", "-o", if cfg!(windows) { "NUL" } else { "/dev/null" }, "-w", "%{http_code}", "-A", "Homeport"]);
+    if let Some(id) = link {
+        c.args(["-H", &format!("{}: {id}", crate::discordlink::HEADER)]);
+    }
+    c.args(["--connect-timeout", "3", "--max-time", "10", "-H", "Content-Type: application/json", "--data-binary", "@-", url])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

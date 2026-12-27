@@ -519,7 +519,7 @@ pub fn checklist(f: &Facts) -> Vec<Line> {
             Vec::new(),
             None,
         ),
-        Some(Compiler::Box) => line(Some(Mark::Warn), "C compiler", "Prepare first sets up a compiler box (once: a few minutes, needs the internet).", Vec::new(), None),
+        Some(Compiler::Box) => line(Some(Mark::Warn), "C compiler", "Prepare first sets up Homeport's compiler (once: a few minutes, needs the internet).", Vec::new(), None),
         Some(Compiler::Missing(why)) => line(
             Some(Mark::Block),
             "C compiler",

@@ -199,6 +199,41 @@ pub fn exit_code(s: &std::process::ExitStatus) -> Option<i32> {
     s.code()
 }
 
+/// How often a build that ran out of memory is run again by itself.
+pub const MEMORY_RETRIES: u32 = 2;
+
+/// Whether a failed Build step failed for memory, so that running it again
+/// (with fewer compilers) is worth it: swrc left its note beside the C
+/// files in `recomp` (compile.rs LOW_MEMORY_FILE: it stopped compilers
+/// for memory, or failed for it), or swrc itself was killed (137: the
+/// system's out-of-memory guard). Some(Some(n)): and with n compilers at
+/// once, where swrc doesn't know to (it was killed before it could note
+/// anything); Some(None): swrc lowers them itself.
+pub fn build_lost_to_memory(exit: Option<i32>, recomp: Option<&std::path::Path>) -> Option<Option<u32>> {
+    let note = recomp.and_then(|r| std::fs::read_to_string(r.join(swrc_recomp::compile::LOW_MEMORY_FILE)).ok());
+    // Killed: any note counts (compilers were stopped for memory before).
+    // Failed by itself: only when swrc says memory was why.
+    let noted = match exit {
+        Some(137) if cfg!(unix) => note.is_some(),
+        _ => note.is_some_and(|n| n.contains(swrc_recomp::compile::LOW_MEMORY_FAILED)),
+    };
+    match exit {
+        Some(137) if cfg!(unix) && !noted => Some(Some(2)),
+        Some(137) if cfg!(unix) => Some(None),
+        Some(_) if noted => Some(None),
+        _ => None,
+    }
+}
+
+/// What the log says before such a run (`again`: 1 or 2).
+pub fn memory_retry_line(again: u32) -> String {
+    format!(
+        "Memory was full during the build. Building again with fewer files at once (try {} of {}): the files already built are kept.",
+        again + 1,
+        MEMORY_RETRIES + 1
+    )
+}
+
 /// The system's word for an exit code, if it is one we know.
 pub fn code_of(exit_code: Option<i32>) -> Option<swrc_profiles::gamestats::Code> {
     use swrc_profiles::gamestats::Code as C;
@@ -313,7 +348,12 @@ pub fn reason(step: &str, exit_code: Option<i32>, log: &str) -> Reason {
     } else if !crashed && own_has(DENIED_WORDS) && error != P::Dump {
         error = P::NoWriteAccess;
         code = Some(C::Denied);
-    } else if has(&["couldn't install microsoft's c++ build tools"]) {
+    } else if has(&["couldn't install microsoft's c++ build tools"]) || stage == S::Compiler && own_has(&["homeport couldn't set up its compiler"]) {
+        // Homeport's own setup failed (Windows' Build Tools; on a Steam
+        // Deck or Linux the compiler box and the portable compiler): not
+        // "no compiler", which is left for a compiler the player chose or
+        // a setup they turned off. Game stats, 0.4.10: a Steam Deck's
+        // failed setup was counted, and answered, as "no compiler".
         error = P::CompilerSetup;
     } else if has(&[
         "clang frontend command failed due to signal",
@@ -783,6 +823,42 @@ fn shorten_paths(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Game stats, 0.4.9: Animal Crossing 3.0.3 on a Steam Deck, free
+    /// memory at 0, "build: compiler failed (exit 1)", told "cause unknown".
+    /// swrc now says when memory was why (its own words first), and a
+    /// build lost to memory is run again by Homeport itself.
+    #[test]
+    fn a_build_out_of_memory_is_said_and_run_again() {
+        use swrc_profiles::gamestats::{Code as C, PrepareError as P, Step as S};
+        let log = "── Build ──\nCompiler: clang 18.1\nMemory is full (0.1 GB free): stopping swrc_funcs_31.c to free some; it is built again when there is room, and 6 files are compiled at once from here on\nerror: C build failed: The computer ran out of memory while compiling (free memory fell to 0.0 GB of 14.5 GB), and trying again with nothing else compiling didn't help. Close other programs and press Prepare game again: the files already built are kept, and fewer are compiled at once.\nswrc_funcs_422_p30.c: Error: crun: something\nthe compiler was killed (exit status: 137): probably out of memory\n";
+        let r = super::reason("Build", Some(1), log);
+        assert_eq!((r.step, r.error, r.code), (S::Build, P::Memory, Some(C::Exit1)));
+        // What swrc says while it recovers isn't a reason by itself: a
+        // real error in the code after it is still a compiler error.
+        let log = "── Build ──\nThe last build was short of memory: compiling 3 files at once this time\nMemory is full (0.1 GB free): stopping swrc_funcs_31.c to free some; it is built again when there is room, and 2 files are compiled at once from here on\nswrc_funcs_9.c: the compiler stopped while memory was short (0.1 GB free at the least): building it again on its own after the others\nerror: C build failed: swrc_funcs_3.c:10: error: use of undeclared identifier\n";
+        assert_eq!(super::reason("Build", Some(1), log).error, P::CompilerFailed);
+
+        let dir = std::env::temp_dir().join(format!("hp-lowmem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join(swrc_recomp::compile::LOW_MEMORY_FILE);
+        // No note: an ordinary failure isn't run again; swrc killed is (on
+        // Linux), with two compilers and then one.
+        assert_eq!(super::build_lost_to_memory(Some(1), Some(&dir)), None);
+        assert_eq!(super::build_lost_to_memory(Some(137), Some(&dir)), if cfg!(unix) { Some(Some(2)) } else { None });
+        // Compilers were stopped for memory, then the code didn't compile:
+        // not run again. Killed after that: run again, swrc knows how many.
+        std::fs::write(&note, "3\n").unwrap();
+        assert_eq!(super::build_lost_to_memory(Some(1), Some(&dir)), None);
+        assert_eq!(super::build_lost_to_memory(Some(137), Some(&dir)), if cfg!(unix) { Some(None) } else { None });
+        // swrc failed for memory.
+        std::fs::write(&note, "1 failed\n").unwrap();
+        assert_eq!(super::build_lost_to_memory(Some(1), Some(&dir)), Some(None));
+        assert_eq!(super::build_lost_to_memory(None, Some(&dir)), None);
+        assert_eq!(super::build_lost_to_memory(Some(1), None), None);
+        assert!(super::memory_retry_line(1).contains("try 2 of 3"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Every Prepare failure in fixed words: the step it happened in, the
     /// reason, the system's code; "other" only for what nothing names.
     #[test]
@@ -859,6 +935,13 @@ mod tests {
         assert_eq!(r("C compiler", Some(1), "error: could not start /usr/bin/clang: Input/output error (os error 5)"), (S::Compiler, P::CompilerSetup, Some(C::Io)));
         assert_eq!(r("C compiler", Some(1), "error: could not write the compiler check: Read-only file system (os error 30)"), (S::Compiler, P::CompilerSetup, Some(C::ReadOnly)));
         assert_eq!(r("C compiler", Some(1), "Error: cannot set up namespace using \"/usr/bin/newuidmap\": Permission denied\nerror: Homeport couldn't set up its compiler box while checking for homeport-build: exit status: 125."), (S::Compiler, P::CompilerSetup, Some(C::Denied)));
+        // A Steam Deck's own compiler setup that failed is a failed setup,
+        // not "no compiler" (game stats, 0.4.10, Wonder, twice).
+        let both = "── C compiler ──\nerror: Homeport couldn't set up its compiler: the download stopped (exit status: 6: curl: (6) Could not resolve host). Check the internet connection, then press Prepare game again.\n\nThe compiler box was tried first: Homeport couldn't set up its compiler box while creating the Ubuntu 24.04 container: Error: toomanyrequests (exit status: 125). Check the internet connection and that Podman works, then press Prepare game again.";
+        assert_eq!(r("C compiler", Some(1), both), (S::Compiler, P::CompilerSetup, Some(C::Exit1)));
+        assert_eq!(r("C compiler", Some(1), "error: Homeport couldn't set up its compiler box while creating the Ubuntu 24.04 container: Error: toomanyrequests (exit status: 125)."), (S::Compiler, P::CompilerSetup, Some(C::Exit1)));
+        // A compiler the player chose that doesn't work stays "no compiler".
+        assert_eq!(r("C compiler", Some(1), "error: SteamOS or this Linux installation has no working C compiler. The compiler selected by CC or SWRC_CC did not work, and Homeport will not replace a compiler you chose."), (S::Compiler, P::NoCompiler, Some(C::Exit1)));
         // Only what the failed step said counts: an earlier step's I/O
         // warning doesn't make a build error a drive error.
         let full = "── Disk space ──\nwarning: reading the icon: Input/output error (os error 5)\n── Build ──\nswrc_funcs_3.c:10: error: use of undeclared identifier";
@@ -955,6 +1038,13 @@ mod tests {
         // What swrc prints (space.rs, main.rs).
         let space = "error: Not enough free space on D: to prepare this game: it needs about 40.2 GB (game files 14.8 GB, converted code about 9.0 GB, 2.0 GB to spare), and D: has 12.0 GB free. Free up 28.2 GB there, or choose a games folder on a drive with more room. Nothing was written.";
         assert_eq!(classify("Disk space", Some(1), space), NO_ROOM);
+        // With the room the compiler setup takes (space::compiler_shortfall).
+        for with_compiler in [
+            "error: Not enough free space on C: to prepare this game: it needs about 23.0 GB (the game 14.0 GB, and 9.0 GB for Microsoft's C++ Build Tools), and C: has 15.0 GB free. Free up 8.0 GB there, or choose a games folder on another drive (the compiler still needs its 9.0 GB on C:). Nothing was written.",
+            "error: Not enough free space on C: to prepare this game: it needs about 9.0 GB there for Microsoft's C++ Build Tools, and C: has 3.0 GB free. Free up 6.0 GB on C:. Nothing was written.",
+        ] {
+            assert_eq!(classify("Disk space", Some(1), with_compiler), NO_ROOM, "{with_compiler}");
+        }
         for dump in [
             "error: the game's files do not match the dump's hashes (first difference at 0x4000): the dump is damaged, or the update is for another version of the game",
             "error: reading the update's ExeFS: hash level 2 does not match at 0x4000: the dump is damaged or the wrong keys were used",

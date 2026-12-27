@@ -21,6 +21,7 @@ use aes::{
     cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray},
 };
 use sha2::{Digest, Sha256};
+use std::path::Path;
 
 /// An NTAG215 dump: 135 pages of 4 bytes.
 pub const DUMP_SIZE: usize = 540;
@@ -395,6 +396,186 @@ pub fn nickname(plain: &[u8; DUMP_SIZE]) -> String {
     String::from_utf16_lossy(&units)
 }
 
+// ------------------------------------------------- which figure it is
+
+/// What an amiibo is, from its model info (plain in both forms, so it is
+/// known without keys): character, variant, figure/card/yarn, model
+/// number and series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Info {
+    pub character: u16,
+    pub variant: u8,
+    pub kind: u8,
+    pub model_number: u16,
+    pub series: u8,
+    pub form: Form,
+}
+
+/// The built-in names (character id, tab, name), from amiibo_names.txt.
+const NAMES: &str = include_str!("amiibo_names.txt");
+
+/// Figures that share a character id with another one but have a name of
+/// their own (by the full 8-byte amiibo id).
+const OWN_NAMES: [(u64, &str); 3] = [
+    (0x0000_0100_0019_0002, "Dr. Mario"),
+    (0x0004_0100_0013_0002, "Rosalina & Luma"),
+    (0x0100_0000_037c_0002, "Young Link"),
+];
+
+/// amiibo series by their byte in the model info.
+const SERIES: [(u8, &str); 30] = [
+    (0x00, "Super Smash Bros."),
+    (0x01, "Super Mario Bros."),
+    (0x02, "Chibi-Robo!"),
+    (0x03, "Yoshi's Woolly World"),
+    (0x04, "Splatoon"),
+    (0x05, "Animal Crossing"),
+    (0x06, "8-bit Mario"),
+    (0x07, "Skylanders"),
+    (0x09, "The Legend of Zelda"),
+    (0x0a, "Shovel Knight"),
+    (0x0c, "Kirby"),
+    (0x0d, "Pokémon"),
+    (0x0e, "Mario Sports Superstars"),
+    (0x0f, "Monster Hunter"),
+    (0x10, "BoxBoy!"),
+    (0x11, "Pikmin"),
+    (0x12, "Fire Emblem"),
+    (0x13, "Metroid"),
+    (0x14, "Others"),
+    (0x15, "Mega Man"),
+    (0x16, "Diablo"),
+    (0x17, "Power Pros"),
+    (0x18, "Monster Hunter Rise"),
+    (0x19, "Yu-Gi-Oh!"),
+    (0x1a, "Donkey Kong"),
+    (0x1b, "Xenoblade Chronicles 3"),
+    (0x1c, "My Mario Wooden Blocks"),
+    (0x1d, "Street Fighter 6"),
+    (0x1e, "Kirby Air Riders"),
+    (0xff, "Super Nintendo World"),
+];
+
+fn character_name(id: u16) -> Option<&'static str> {
+    NAMES.lines().filter(|l| !l.starts_with('#')).find_map(|l| {
+        let (hex, name) = l.split_once('\t')?;
+        (u16::from_str_radix(hex, 16).ok()? == id).then_some(name.trim())
+    })
+}
+
+impl Info {
+    /// From a dump as `read` returns it.
+    pub fn of(form: Form, bytes: &[u8; DUMP_SIZE]) -> Info {
+        let tag = match form {
+            Form::Encrypted => *bytes,
+            Form::Decrypted => internal_to_tag(bytes),
+        };
+        let m = model(&tag);
+        Info {
+            character: u16::from_be_bytes([m[0], m[1]]),
+            variant: m[2],
+            kind: m[3],
+            model_number: u16::from_be_bytes([m[4], m[5]]),
+            series: m[6],
+            form,
+        }
+    }
+
+    /// The 8-byte amiibo id (as lists of amiibo write it, in hex).
+    pub fn id(&self) -> u64 {
+        (self.character as u64) << 48 | (self.variant as u64) << 40 | (self.kind as u64) << 32 | (self.model_number as u64) << 16 | (self.series as u64) << 8 | 0x02
+    }
+
+    /// The figure's name, when the built-in list has it.
+    pub fn name(&self) -> Option<&'static str> {
+        let id = self.id();
+        OWN_NAMES.iter().find(|(i, _)| *i == id).map(|(_, n)| *n).or_else(|| character_name(self.character))
+    }
+
+    pub fn series_name(&self) -> Option<&'static str> {
+        SERIES.iter().find(|(s, _)| *s == self.series).map(|(_, n)| *n)
+    }
+
+    /// Figure, card, yarn, band or block.
+    pub fn kind_name(&self) -> &'static str {
+        match self.kind {
+            0x01 => "card",
+            0x02 => "yarn",
+            0x03 => "band",
+            0x04 => "block",
+            _ => "figure",
+        }
+    }
+
+    /// Its series and kind in a few words: "Animal Crossing card",
+    /// "Super Smash Bros." (figures just by their series).
+    pub fn about(&self) -> String {
+        let series = self.series_name().map_or_else(|| format!("amiibo series {:02X}", self.series), str::to_owned);
+        if self.kind == 0 { series } else { format!("{series} {}", self.kind_name()) }
+    }
+
+    /// The name to show: the figure's, else the file's.
+    pub fn shown_name(&self, path: &Path) -> String {
+        self.name().map_or_else(|| file_stem(path), str::to_owned)
+    }
+}
+
+fn file_stem(path: &Path) -> String {
+    path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+// ------------------------------------------------------- the folder
+
+/// Files larger than this aren't read at all (a wrong file in the folder).
+pub const MAX_FILE_SIZE: u64 = 65536;
+
+/// The extensions of dump files (Flipper's .nfc too).
+pub const DUMP_EXTENSIONS: [&str; 2] = ["bin", "nfc"];
+
+/// The key file's name in the amiibo folder (or beside prod.keys).
+pub const KEYS_FILE: &str = "key_retail.bin";
+
+/// Key files, not dumps: key_retail.bin, its two halves, or any 160-byte file.
+pub fn is_key_file(p: &Path) -> bool {
+    p.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy().to_lowercase();
+        n == KEYS_FILE || n == "unfixed-info.bin" || n == "locked-secret.bin"
+    }) || std::fs::metadata(p).is_ok_and(|m| m.len() == KEYS_SIZE as u64)
+}
+
+fn is_dump_name(p: &Path) -> bool {
+    p.extension().is_some_and(|x| DUMP_EXTENSIONS.iter().any(|e| x.eq_ignore_ascii_case(e)))
+}
+
+/// The dump files in a folder (.bin and .nfc, not key files), by name.
+pub fn dump_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut v: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_dump_name(p) && !is_key_file(p))
+        .collect();
+    v.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    v
+}
+
+/// Reads a dump file (the same rules everywhere: sizes 532/540/572 or
+/// padded, Flipper .nfc text, nothing over 64 KB read).
+pub fn read_path(path: &Path) -> Result<(Form, [u8; DUMP_SIZE]), String> {
+    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if size > MAX_FILE_SIZE {
+        return Err(AmiiboError::UnknownSize(size as usize).to_string());
+    }
+    let b = std::fs::read(path).map_err(|e| e.to_string())?;
+    read_file(&b).map_err(|e| e.to_string())
+}
+
+/// What a file in the folder is: the figure, or why it isn't one.
+pub fn identify(path: &Path) -> Result<Info, String> {
+    read_path(path).map(|(form, bytes)| Info::of(form, &bytes))
+}
+
 #[doc(hidden)]
 pub mod synth {
     //! Made-up keys and figures for tests (no real amiibo data or keys);
@@ -537,6 +718,62 @@ mod tests {
         // Without the last two pages (as readers save them): fine.
         let short: String = text.lines().filter(|l| !l.starts_with("Page 133:") && !l.starts_with("Page 134:")).map(|l| format!("{l}\n")).collect();
         assert_eq!(&read_file(short.as_bytes()).unwrap().1[..0x208], &tag[..0x208]);
+    }
+
+    #[test]
+    fn names_figures_from_their_model_info() {
+        let p = synth::plain([0x04, 0xA1, 0xB2], [0x01, 0x80]);
+        let i = Info::of(Form::Decrypted, &p);
+        assert_eq!((i.character, i.variant, i.kind, i.model_number, i.series), (0x0180, 0, 0, 0x0102, 5));
+        assert_eq!(i.id(), 0x0180_0000_0102_0502);
+        assert_eq!(i.name(), Some("Villager"));
+        assert_eq!(i.about(), "Animal Crossing");
+        // The same from the encrypted form (model info is plain).
+        assert_eq!(Info::of(Form::Encrypted, &internal_to_tag(&p)), Info { form: Form::Encrypted, ..i });
+        // A card (Blathers' id is 0192), one with a name of its own, and an
+        // unknown one shown by its file name.
+        let card = Info { character: 0x0192, kind: 1, model_number: 0x0247, ..i };
+        assert_eq!((card.name(), card.about().as_str()), (Some("Blathers"), "Animal Crossing card"));
+        let dr = Info { character: 0, variant: 1, model_number: 0x0019, series: 0, ..i };
+        assert_eq!((dr.name(), dr.about().as_str()), (Some("Dr. Mario"), "Super Smash Bros."));
+        assert_eq!(Info { variant: 1, ..i }.name(), Some("Villager"));
+        let odd = Info { character: 0xFFF0, series: 0x60, ..i };
+        assert_eq!(odd.shown_name(Path::new("x/My figure.bin")), "My figure");
+        assert_eq!(odd.about(), "amiibo series 60");
+        // The table is well formed: hex id, tab, name; no id twice.
+        let mut ids = Vec::new();
+        for l in NAMES.lines().filter(|l| !l.starts_with('#')) {
+            let (h, n) = l.split_once('\t').expect(l);
+            assert!(!n.trim().is_empty(), "{l}");
+            ids.push(u16::from_str_radix(h, 16).expect(l));
+        }
+        let n = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), n);
+        assert!(n > 600);
+    }
+
+    #[test]
+    fn lists_and_checks_the_folders_files() {
+        let d = std::env::temp_dir().join(format!("swrc-formats-amiibo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = synth::plain([0x04, 0xA1, 0xB2], [0x01, 0x81]);
+        std::fs::write(d.join("b figure.bin"), p).unwrap();
+        std::fs::write(d.join("A card.NFC"), flipper_text(&internal_to_tag(&p), "NTAG215")).unwrap();
+        std::fs::write(d.join("key_retail.bin"), synth::keys()).unwrap();
+        std::fs::write(d.join("other keys.bin"), synth::keys()).unwrap();
+        std::fs::write(d.join("notes.txt"), "x").unwrap();
+        std::fs::write(d.join("big.bin"), vec![0u8; 70000]).unwrap();
+        std::fs::write(d.join("short.bin"), [0u8; 100]).unwrap();
+        let names: Vec<String> = dump_files(&d).iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["A card.NFC", "b figure.bin", "big.bin", "short.bin"]);
+        assert_eq!(identify(&d.join("b figure.bin")).unwrap().name(), Some("Isabelle"));
+        assert_eq!(identify(&d.join("A card.NFC")).unwrap().form, Form::Encrypted);
+        assert!(identify(&d.join("big.bin")).unwrap_err().contains("70000 bytes"));
+        assert!(identify(&d.join("short.bin")).unwrap_err().contains("100 bytes"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

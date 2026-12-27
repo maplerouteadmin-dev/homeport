@@ -355,11 +355,11 @@ pub fn build_with_flags(
         // a host crash happened in.
         cmd.arg("/link").arg(format!("/MAP:{}", out.with_extension("map").display()));
         progress("link", 0, 0);
-        let res = cmd.output()?;
+        let (res, memory) = link(&mut cmd, || true)?;
         progress("link", 1, 1);
         if !res.status.success() {
             return Err(compiler_output_error(format!(
-                "{}
+                "{memory}{}
 {}",
                 String::from_utf8_lossy(&res.stdout),
                 String::from_utf8_lossy(&res.stderr)
@@ -410,12 +410,12 @@ pub fn build_with_flags(
         let _ = std::fs::remove_file(&linking);
         cmd.arg("-o").arg(&linking).arg(response_file(dir, sources, "o")?).arg("-lm");
         progress("link", 0, 0);
-        let res = cmd.output()?;
+        let (res, memory) = link(&mut cmd, || linking.is_file())?;
         progress("link", 1, 1);
         if !res.status.success() || !linking.is_file() {
             let _ = std::fs::remove_file(&linking);
             return Err(compiler_output_error(format!(
-                "{}
+                "{memory}{}
 {}",
                 String::from_utf8_lossy(&res.stdout),
                 String::from_utf8_lossy(&res.stderr)
@@ -427,6 +427,50 @@ pub fn build_with_flags(
         }
         Ok(reuse)
     }
+}
+
+/// Runs the link (`made`: whether its output is there). One that fails
+/// while memory is short, or is killed from outside, is run once more
+/// when memory is back: the objects are all built by then, and nothing
+/// else of the build runs. Returns the last run's output and, when that
+/// failed for memory too, the line that says so (else empty).
+fn link(cmd: &mut Command, made: impl Fn() -> bool) -> std::io::Result<(std::process::Output, String)> {
+    let gate = mem_gate();
+    let pressure = Pressure::new(gate.margin);
+    let short = |res: &std::process::Output, began: std::time::Instant| {
+        (!res.status.success() || !made()) && (pressure.short_since(began) || was_killed(&res.status) || killed_words(&String::from_utf8_lossy(&res.stderr)))
+    };
+    let began = std::time::Instant::now();
+    let res = pressure.watching(gate, || cmd.output())?;
+    if !short(&res, began) {
+        return Ok((res, String::new()));
+    }
+    eprintln!("The linker stopped while memory was short ({}): linking once more when memory is free", pressure.lowest_words());
+    wait_for_memory(gate, gate.margin, std::time::Duration::from_secs(120), &pressure);
+    let began = std::time::Instant::now();
+    let res = pressure.watching(gate, || cmd.output())?;
+    let memory = if short(&res, began) { format!("{}\n", ran_out_of_memory_words("linking", pressure.lowest(), gate.total)) } else { String::new() };
+    Ok((res, memory))
+}
+
+/// Whether a failed compile's output has nothing a compiler says about
+/// code: no diagnostic ("x.c:3:1: error: ...", "x.c(3): error C2065",
+/// "fatal error"), no crash report, not out of memory. Then something
+/// between Homeport and the compiler failed (a container's tools, a
+/// launcher), and trying again is right. The generated C doesn't have
+/// errors a second try would hide: one that does fails again.
+fn not_the_code(out: &str) -> bool {
+    let s = out.to_ascii_lowercase();
+    !(s.contains(": error:") || s.contains("): error c") || s.contains("fatal error")
+        || s.contains("please submit a bug report") || s.contains("internal compiler error") || s.contains("out of memory") || s.contains("out of heap")
+        || out == STOPPED_FOR_MEMORY)
+}
+
+/// What a compiler driver says when the linker (or its own second
+/// process) was killed from outside.
+fn killed_words(said: &str) -> bool {
+    let s = said.to_ascii_lowercase();
+    s.contains("unable to execute command: killed") || s.contains("terminated with signal 9") || s.contains("killed signal terminated program")
 }
 
 /// Where a module is linked before it replaces `out` (beside it, so the
@@ -452,21 +496,43 @@ fn response_file(dir: &Path, sources: &[String], ext: &str) -> Result<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompilerBoxChoice {
     KeepCompiler,
+    /// The compiler box (distrobox), and when that can't be had, the
+    /// portable compiler.
     UseBox,
+    /// No distrobox here: the portable compiler (crate::portcc).
+    Portable,
     NoBox,
 }
 
 /// Pure policy for the Linux fallback. A compiler chosen by the user is
-/// never silently replaced, even when it does not work.
-fn compiler_box_choice(linux: bool, compiler_works: bool, user_chose: bool, disabled: bool, distrobox: bool) -> CompilerBoxChoice {
+/// never silently replaced, even when it does not work. `portable`: the
+/// portable compiler runs on this kind of machine.
+///
+/// Without distrobox a Steam Deck's Prepare used to end here in seconds
+/// with "no working C compiler" (game stats, 0.4.10, twice in a row):
+/// SteamOS has distrobox, but not inside the container Steam starts
+/// Homeport in when a compatibility tool is forced on its shortcut.
+fn compiler_box_choice(linux: bool, compiler_works: bool, user_chose: bool, disabled: bool, distrobox: bool, portable: bool) -> CompilerBoxChoice {
     if compiler_works {
         CompilerBoxChoice::KeepCompiler
     } else if linux && !user_chose && !disabled && distrobox {
         CompilerBoxChoice::UseBox
+    } else if linux && !user_chose && !disabled && portable {
+        CompilerBoxChoice::Portable
     } else {
         CompilerBoxChoice::NoBox
     }
 }
+
+/// Whether distrobox is here (SWRC_TEST_NO_DISTROBOX=1: act as if not, to
+/// test the portable compiler on a machine that has it).
+#[cfg(target_os = "linux")]
+fn distrobox_here() -> bool {
+    !std::env::var("SWRC_TEST_NO_DISTROBOX").is_ok_and(|v| v == "1") && command_on_path("distrobox").is_some()
+}
+
+/// Whether the portable compiler (crate::portcc) runs on this machine.
+const PORTABLE_HERE: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
 
 fn compiler_tool(opt_level: u32, compiler: Option<&Path>) -> std::result::Result<cc::Tool, String> {
     let target = host_target();
@@ -481,6 +547,10 @@ fn compiler_tool(opt_level: u32, compiler: Option<&Path>) -> std::result::Result
         .host(target)
         .opt_level(opt_level)
         .cargo_metadata(false)
+        // (Not cc's "cargo:warning=Compiler family detection failed" in a
+        // player's build log, right before the compiler that was found: it
+        // read as a crash.)
+        .cargo_warnings(false)
         .try_get_compiler()
         .map_err(|e| e.to_string())
 }
@@ -603,11 +673,14 @@ pub fn compiler_state() -> CompilerState {
     let user_chose = std::env::var_os("CC").is_some() || std::env::var_os("SWRC_CC").is_some();
     let disabled = std::env::var("SWRC_NO_BOX").is_ok_and(|v| v == "1");
     #[cfg(target_os = "linux")]
-    let distrobox = command_on_path("distrobox").is_some();
+    let distrobox = distrobox_here();
     #[cfg(not(target_os = "linux"))]
     let distrobox = false;
-    match compiler_box_choice(cfg!(target_os = "linux"), false, user_chose, disabled, distrobox) {
-        CompilerBoxChoice::UseBox => CompilerState::SetUpByPrepare { box_: true },
+    match compiler_box_choice(cfg!(target_os = "linux"), false, user_chose, disabled, distrobox, PORTABLE_HERE) {
+        // The portable compiler, set up by an earlier Prepare.
+        #[cfg(target_os = "linux")]
+        CompilerBoxChoice::Portable if portable_ready(Kind::SharedLibrary, 2, &[]).is_some() => CompilerState::Ready(crate::portcc::installed().unwrap_or_default()),
+        CompilerBoxChoice::UseBox | CompilerBoxChoice::Portable => CompilerState::SetUpByPrepare { box_: true },
         CompilerBoxChoice::NoBox if cfg!(windows) && !user_chose && !disabled => CompilerState::SetUpByPrepare { box_: false },
         _ => CompilerState::Missing(failure),
     }
@@ -707,15 +780,17 @@ fn working_compiler(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: cr
     let user_chose = std::env::var_os("CC").is_some() || std::env::var_os("SWRC_CC").is_some();
     let disabled = std::env::var("SWRC_NO_BOX").is_ok_and(|v| v == "1");
     #[cfg(target_os = "linux")]
-    let distrobox = command_on_path("distrobox").is_some();
+    let distrobox = distrobox_here();
     #[cfg(not(target_os = "linux"))]
     let distrobox = false;
-    match compiler_box_choice(cfg!(target_os = "linux"), compiler_works, user_chose, disabled, distrobox) {
+    match compiler_box_choice(cfg!(target_os = "linux"), compiler_works, user_chose, disabled, distrobox, PORTABLE_HERE) {
         CompilerBoxChoice::KeepCompiler => Ok(selected.unwrap()),
         #[cfg(target_os = "linux")]
-        CompilerBoxChoice::UseBox => distrobox_compiler(kind, opt_level, gcc_flags, progress),
+        CompilerBoxChoice::UseBox => own_compiler(true, kind, opt_level, gcc_flags, progress, &failure),
+        #[cfg(target_os = "linux")]
+        CompilerBoxChoice::Portable => own_compiler(false, kind, opt_level, gcc_flags, progress, &failure),
         #[cfg(not(target_os = "linux"))]
-        CompilerBoxChoice::UseBox => unreachable!(),
+        CompilerBoxChoice::UseBox | CompilerBoxChoice::Portable => unreachable!(),
         #[cfg(windows)]
         CompilerBoxChoice::NoBox if !user_chose && !disabled => install_build_tools(kind, opt_level, gcc_flags, progress, &failure),
         CompilerBoxChoice::NoBox if cfg!(windows) => Err(Error::Compile(
@@ -728,7 +803,7 @@ fn working_compiler(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: cr
             } else if disabled {
                 " The automatic compiler box is off because SWRC_NO_BOX=1."
             } else {
-                " Distrobox was not found."
+                " Homeport has no compiler of its own for this kind of computer, and Distrobox was not found."
             };
             Err(Error::Compile(format!(
                 "SteamOS or this Linux installation has no working C compiler.{chosen} Install gcc/clang with the C library headers (for example, build-essential), then press Prepare game again.\n\nCompiler check: {failure}"
@@ -745,6 +820,14 @@ fn working_compiler(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: cr
 /// manager, else (no winget, or winget failed) with Microsoft's own
 /// installer, or adds the C++ part to Build Tools that lack it. Windows
 /// asks the player to allow it. SWRC_NO_BOX=1 turns this off.
+///
+/// One try that doesn't end with a working compiler isn't the end
+/// (`next_step`; game stats 0.4.6 to 0.4.9: five Prepares stopped here in
+/// under a minute, each on the first thing that went wrong): another
+/// installer being busy and a failed download are waited out and tried
+/// again, a winget that failed or installed nothing is followed by
+/// Microsoft's own installer, and Build Tools that are there without the
+/// Windows SDK (or the compiler) get exactly those parts added.
 #[cfg(windows)]
 fn install_build_tools(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: crate::Progress, failure: &str) -> Result<cc::Tool> {
     const WORKLOAD: &str = "Microsoft.VisualStudio.Workload.VCTools";
@@ -773,108 +856,356 @@ fn install_build_tools(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress:
         }
     }
     progress("compiler.setup", 0, 0);
+    let program_files = PathBuf::from(std::env::var_os("ProgramFiles(x86)").unwrap_or_else(|| "C:\\Program Files (x86)".into()));
+    let installer = program_files.join("Microsoft Visual Studio").join("Installer");
+    // Build Tools already there without the C++ part: add it to that copy.
+    // (Visual Studio itself names it differently; Build Tools go beside it.)
+    let found = || -> Vec<VsInstance> {
+        // (An old vswhere knows neither -utf8 nor -prerelease.)
+        [&["-prerelease", "-utf8"][..], &[]]
+            .iter()
+            .map(|more| {
+                quiet(Command::new(installer.join("vswhere.exe")))
+                    .args(["-products", "Microsoft.VisualStudio.Product.BuildTools", "-format", "json"])
+                    .args(*more)
+                    .output()
+                    .ok()
+                    .map(|o| vs_instances(&String::from_utf8_lossy(&o.stdout)))
+                    .unwrap_or_default()
+            })
+            .find(|v| !v.is_empty())
+            .unwrap_or_default()
+    };
+    let existing = found();
+    // The drive must hold them: said now, with the numbers, not by the
+    // installer's code after its download.
+    let need = if existing.is_empty() { BUILD_TOOLS_BYTES } else { BUILD_TOOLS_BYTES / 4 };
+    if let Some(free) = free_bytes(&program_files).filter(|f| *f < need) {
+        let drive = program_files.display().to_string().chars().take(2).collect::<String>();
+        return Err(fail(SetupFail::Disk, short_of_room(&drive, need, free)));
+    }
     eprintln!(
         "Installing Microsoft's C++ Build Tools (once, 10 to 20 minutes, needs the internet). Windows will ask you to allow it."
     );
-    let installer = PathBuf::from(std::env::var_os("ProgramFiles(x86)").unwrap_or_else(|| "C:\\Program Files (x86)".into()))
-        .join("Microsoft Visual Studio")
-        .join("Installer");
-    // Build Tools already there without the C++ part: add it to that copy.
-    // (Visual Studio itself names it differently; Build Tools go beside it.)
-    let existing: Vec<PathBuf> = quiet(Command::new(installer.join("vswhere.exe")))
-        .args(["-products", "Microsoft.VisualStudio.Product.BuildTools", "-property", "installationPath"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).collect())
-        .unwrap_or_default();
     let options = ["--add", WORKLOAD, "--includeRecommended", "--passive", "--wait", "--norestart"];
+    let modify = |path: &Path, extra: &[String]| -> Vec<String> {
+        ["modify".to_string(), "--installPath".into(), path.display().to_string()].into_iter().chain(extra.iter().cloned()).collect()
+    };
     // The installer's own logs from here on say why it failed (A13).
     let started = std::time::SystemTime::now();
-    let code = if let Some(path) = existing.first() {
-        let args: Vec<String> = ["modify".to_string(), "--installPath".into(), path.display().to_string()]
-            .into_iter()
-            .chain(options.iter().map(|o| o.to_string()))
-            .collect();
-        run_elevated(&installer.join("setup.exe"), &args).map_err(|e| fail(SetupFail::NoStart, format!("Visual Studio Installer didn't start ({e})")))?
+    // Not on every Windows (LTSC, a stripped or older Windows 10).
+    let winget = quiet(Command::new("winget")).arg("--version").output().is_ok_and(|o| o.status.success());
+    let mut method = if !existing.is_empty() {
+        Method::Modify
+    } else if winget {
+        Method::Winget
     } else {
-        // Not on every Windows (LTSC, a stripped or older Windows 10).
-        let winget = quiet(Command::new("winget")).arg("--version").output().is_ok_and(|o| o.status.success());
-        let by_winget = if winget {
-            let args: Vec<String> = [
-                "install",
-                "--id",
-                "Microsoft.VisualStudio.2022.BuildTools",
-                "--exact",
-                "--source",
-                "winget",
-                "--accept-package-agreements",
-                "--accept-source-agreements",
-                "--disable-interactivity",
-                "--override",
-            ]
-            .map(String::from)
-            .into_iter()
-            .chain([options.join(" ")])
-            .collect();
-            Some(run_elevated(Path::new("winget"), &args).map_err(|e| fail(SetupFail::NoStart, format!("winget didn't start ({e})")))?)
-        } else {
-            eprintln!("This Windows has no winget: using Microsoft's own Build Tools installer instead.");
-            None
-        };
-        match by_winget {
-            // Done, or a reason another installer won't help with.
-            Some(c) if c == 0 || install_problem(c).is_some_and(|p| p != InstallProblem::Other) => c,
-            _ => {
-                if let Some(c) = by_winget {
-                    eprintln!("winget couldn't install the Build Tools (exit code {c}): trying Microsoft's own installer instead.");
-                }
+        eprintln!("This Windows has no winget: using Microsoft's own Build Tools installer instead.");
+        Method::Bootstrapper
+    };
+    let mut tries = Tries::default();
+    loop {
+        let instances = found();
+        let code = match method {
+            Method::Modify => {
+                let Some(i) = instances.first() else {
+                    method = Method::Bootstrapper;
+                    continue;
+                };
+                let args = modify(&i.path, &options.map(String::from));
+                run_elevated(&installer.join("setup.exe"), &args).map_err(|e| fail(SetupFail::NoStart, format!("Visual Studio Installer didn't start ({e})")))?
+            }
+            Method::AddParts => {
+                // Chosen only with an instance and parts to add (below).
+                let parts = tries.parts.clone();
+                let Some(i) = instances.first() else {
+                    return Err(fail(SetupFail::NoEffect, "the Build Tools were removed while Homeport was setting them up. Press Prepare game again".into()));
+                };
+                eprintln!("The Build Tools are installed, but the compiler doesn't work with them yet: adding the parts it needs ({}). Windows will ask again.", parts.join(", "));
+                let extra: Vec<String> = parts.iter().flat_map(|p| ["--add".to_string(), p.clone()]).chain(["--passive", "--wait", "--norestart"].map(String::from)).collect();
+                run_elevated(&installer.join("setup.exe"), &modify(&i.path, &extra)).map_err(|e| fail(SetupFail::NoStart, format!("Visual Studio Installer didn't start ({e})")))?
+            }
+            Method::Winget => {
+                let args: Vec<String> = [
+                    "install",
+                    "--id",
+                    "Microsoft.VisualStudio.2022.BuildTools",
+                    "--exact",
+                    "--source",
+                    "winget",
+                    "--accept-package-agreements",
+                    "--accept-source-agreements",
+                    "--disable-interactivity",
+                    "--override",
+                ]
+                .map(String::from)
+                .into_iter()
+                .chain([options.join(" ")])
+                .collect();
+                run_elevated(Path::new("winget"), &args).map_err(|e| fail(SetupFail::NoStart, format!("winget didn't start ({e})")))?
+            }
+            Method::Bootstrapper => {
+                tries.bootstrapper = true;
                 let setup = vs_bootstrapper().map_err(|(why, what)| fail(why, what))?;
                 let args: Vec<String> = options.iter().map(|o| o.to_string()).collect();
                 let c = run_elevated(&setup, &args).map_err(|e| fail(SetupFail::NoStart, format!("Microsoft's installer didn't start ({e})")));
                 let _ = std::fs::remove_file(&setup);
                 c?
             }
+        };
+        let problem = install_problem(code);
+        if !matches!(problem, None | Some(InstallProblem::Restart)) {
+            eprint!("{}", installer_said(code, &installer_log_candidates(), started));
         }
+        let outcome = match problem {
+            Some(p) if p != InstallProblem::Restart => Outcome::Stopped(p),
+            _ => {
+                if let Some(tool) = works() {
+                    progress("compiler.setup", 1, 1);
+                    return Ok(tool);
+                }
+                let now = found();
+                // The parts the compiler needs that these Build Tools can
+                // add: looked for once, for `next_step`.
+                if tries.parts.is_empty() && !tries.parts_added {
+                    tries.parts = now.first().and_then(|i| std::fs::read_to_string(i.catalog()).ok()).map(|c| parts_to_add(&c)).unwrap_or_default();
+                }
+                Outcome::Done { restart: problem == Some(InstallProblem::Restart) || now.iter().any(|i| i.reboot_required), build_tools_there: !now.is_empty() }
+            }
+        };
+        match next_step(method, &outcome, &tries) {
+            Next::Again { wait_secs } => {
+                match outcome {
+                    Outcome::Stopped(InstallProblem::Busy) => {
+                        tries.busy += 1;
+                        eprintln!("Another installer is running (Windows Update, or another program's setup): waiting a minute, then trying again (try {} of {BUSY_TRIES}). Windows will ask again.", tries.busy + 1);
+                    }
+                    _ => {
+                        tries.network += 1;
+                        eprintln!("The installer couldn't download its files: trying again in half a minute. Windows will ask again.");
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(wait_secs));
+            }
+            Next::Use(m) => {
+                match (method, m) {
+                    (Method::Winget, Method::Bootstrapper) => eprintln!("winget couldn't install the Build Tools (exit code {code}): trying Microsoft's own installer instead. Windows will ask again."),
+                    (_, Method::Bootstrapper) => eprintln!("Visual Studio Installer stopped (exit code {code}): trying Microsoft's own Build Tools installer instead. Windows will ask again."),
+                    _ => {}
+                }
+                if m == Method::AddParts {
+                    tries.parts_added = true;
+                }
+                method = m;
+            }
+            Next::GiveUp => {
+                return Err(match outcome {
+                    Outcome::Stopped(p) => fail(SetupFail::of(p), install_problem_words(p, code)),
+                    Outcome::Done { restart: true, .. } => fail(SetupFail::Restart, "the install needs Windows to restart before the compiler works: restart Windows to finish the Build Tools install, then press Prepare game again".into()),
+                    Outcome::Done { .. } => {
+                        // The installer said it was done (often at once: the
+                        // C++ part was there already) and the compiler still
+                        // fails the check: installing again won't change
+                        // that, so say what the check found.
+                        let check = compiler_tool(opt_level, None)
+                            .map_err(|e| format!("no C compiler found: {e}"))
+                            .and_then(|t| check_compiler(&t, kind, opt_level, gcc_flags, true))
+                            .err()
+                            .unwrap_or_default();
+                        let why = after_install(&check);
+                        let tried = if tries.parts_added { " Homeport also added the compiler and Windows SDK parts itself, and that didn't help." } else { "" };
+                        let what = match why {
+                            SetupFail::NoSdk => format!(
+                                "the Build Tools are installed, but the compiler can't find the C library and Windows SDK files ({}).{tried} Open Visual Studio Installer, press Modify on Build Tools, and under Individual components tick \"MSVC ... x64/x86 build tools\" and the newest \"Windows 11 SDK\"; press Modify, then press Prepare game again",
+                                cap_error_text(&check, 1)
+                            ),
+                            _ => format!(
+                                "the installer finished, but the compiler still doesn't work ({}).{tried} Restart Windows; if it still fails, open Visual Studio Installer and choose Repair on Build Tools, then press Prepare game again",
+                                cap_error_text(&check, 1)
+                            ),
+                        };
+                        fail(why, what)
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// What the Build Tools take on the system drive, with room to unpack.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const BUILD_TOOLS_BYTES: u64 = 8 << 30;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn short_of_room(drive: &str, need: u64, free: u64) -> String {
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
+    format!(
+        "drive {drive} is too full for them: they need about {} there and it has {} free. Free up {} on {drive}, then press Prepare game again",
+        gb(need),
+        gb(free),
+        gb(need - free)
+    )
+}
+
+/// Free bytes on the drive that holds `path`.
+#[cfg(windows)]
+pub fn free_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    }
+    let mut p = path.to_path_buf();
+    while !p.exists() {
+        p = p.parent()?.to_path_buf();
+    }
+    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: a NUL-terminated path and three out-pointers to locals.
+    (unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) } != 0).then_some(avail)
+}
+
+/// How the Build Tools are being installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum Method {
+    /// Visual Studio Installer adds the C++ workload to Build Tools found.
+    Modify,
+    /// It adds the single parts the compiler needs (`parts_to_add`).
+    AddParts,
+    Winget,
+    /// Microsoft's own installer, downloaded.
+    Bootstrapper,
+}
+
+/// What one run of an installer came to, when no compiler works after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum Outcome {
+    /// It stopped with a problem (never Restart).
+    Stopped(InstallProblem),
+    /// It said it was done (`restart`: and that Windows must restart).
+    Done { restart: bool, build_tools_there: bool },
+}
+
+/// What was tried so far.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct Tries {
+    busy: u32,
+    network: u32,
+    bootstrapper: bool,
+    /// Parts the found Build Tools can add (`parts_to_add`), and whether
+    /// they were.
+    parts: Vec<String>,
+    parts_added: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum Next {
+    /// The same installer once more, after a wait.
+    Again { wait_secs: u64 },
+    Use(Method),
+    GiveUp,
+}
+
+/// Tries after another installer was busy (a minute apart).
+const BUSY_TRIES: u32 = 5;
+
+/// What the setup does after a run that left no working compiler. A No to
+/// Windows' prompt, a full drive and a restart that is due are the
+/// player's to settle: nothing more is tried, and nothing asks twice.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn next_step(method: Method, outcome: &Outcome, tries: &Tries) -> Next {
+    use InstallProblem as P;
+    match *outcome {
+        Outcome::Stopped(P::Declined | P::Disk | P::Restart) => Next::GiveUp,
+        Outcome::Stopped(P::Busy) if tries.busy + 1 < BUSY_TRIES => Next::Again { wait_secs: 60 },
+        Outcome::Stopped(P::Network) if tries.network < 1 => Next::Again { wait_secs: 30 },
+        Outcome::Stopped(P::Busy | P::Network) => Next::GiveUp,
+        // A code that says nothing: winget's own trouble (its sources, a
+        // package it can't find), or an old Visual Studio Installer that
+        // can't change its Build Tools. Microsoft's installer brings its
+        // own, new one.
+        Outcome::Stopped(P::Other) if matches!(method, Method::Winget | Method::Modify) && !tries.bootstrapper => Next::Use(Method::Bootstrapper),
+        Outcome::Stopped(P::Other) => Next::GiveUp,
+        Outcome::Done { restart: true, .. } => Next::GiveUp,
+        // Done, and the compiler still doesn't work with the Build Tools
+        // that are there: the workload was "there already" without the
+        // Windows SDK or the compiler itself (a trimmed install, parts
+        // removed since). Those parts by name, once.
+        Outcome::Done { build_tools_there: true, .. } if !tries.parts_added && !tries.parts.is_empty() => Next::Use(Method::AddParts),
+        // winget said done and installed nothing.
+        Outcome::Done { build_tools_there: false, .. } if method == Method::Winget && !tries.bootstrapper => Next::Use(Method::Bootstrapper),
+        Outcome::Done { .. } => Next::GiveUp,
+    }
+}
+
+/// A Visual Studio product vswhere found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct VsInstance {
+    id: String,
+    path: PathBuf,
+    reboot_required: bool,
+}
+
+impl VsInstance {
+    /// Its list of everything it can install (Visual Studio Installer's).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn catalog(&self) -> PathBuf {
+        PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into()))
+            .join("Microsoft")
+            .join("VisualStudio")
+            .join("Packages")
+            .join("_Instances")
+            .join(&self.id)
+            .join("catalog.json")
+    }
+}
+
+/// The instances in `vswhere -format json`'s answer.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn vs_instances(json: &str) -> Vec<VsInstance> {
+    let Ok(serde_json::Value::Array(list)) = serde_json::from_str::<serde_json::Value>(json.trim_start_matches('\u{feff}')) else { return Vec::new() };
+    list.iter()
+        .filter_map(|i| {
+            Some(VsInstance {
+                id: i.get("instanceId")?.as_str()?.to_owned(),
+                path: PathBuf::from(i.get("installationPath")?.as_str()?),
+                reboot_required: i.get("isRebootRequired").and_then(|v| v.as_bool()).unwrap_or(false),
+            })
+        })
+        .filter(|i| !i.id.is_empty() && i.id.chars().all(|c| c.is_ascii_alphanumeric()))
+        .collect()
+}
+
+/// The parts a compile needs, by the names this Visual Studio's own
+/// catalog has for them: the x64 compiler and the newest Windows SDK
+/// (Windows 11's, else Windows 10's). Names differ by version, so only
+/// ones the catalog lists are asked for.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parts_to_add(catalog: &str) -> Vec<String> {
+    const PREFIX: &str = "Microsoft.VisualStudio.Component.";
+    let mut ids = std::collections::BTreeSet::new();
+    for (at, _) in catalog.match_indices(PREFIX) {
+        let id: String = catalog[at..].chars().take(120).take_while(|c| c.is_ascii_alphanumeric() || *c == '.').collect();
+        ids.insert(id);
+    }
+    let mut parts = Vec::new();
+    let tools = format!("{PREFIX}VC.Tools.x86.x64");
+    if ids.contains(&tools) {
+        parts.push(tools);
+    }
+    let newest = |family: &str| -> Option<String> {
+        let p = format!("{PREFIX}{family}.");
+        ids.iter().filter_map(|i| Some((i.strip_prefix(&p)?.parse::<u32>().ok()?, i.clone()))).max().map(|(_, i)| i)
     };
-    let problem = install_problem(code);
-    if !matches!(problem, None | Some(InstallProblem::Restart)) {
-        eprint!("{}", installer_said(code, &installer_log_candidates(), started));
+    if let Some(sdk) = newest("Windows11SDK").or_else(|| newest("Windows10SDK")) {
+        parts.push(sdk);
     }
-    let restart = problem == Some(InstallProblem::Restart);
-    match problem {
-        None | Some(InstallProblem::Restart) => {}
-        Some(p) => return Err(fail(SetupFail::of(p), install_problem_words(p, code))),
-    }
-    match works() {
-        Some(tool) => {
-            progress("compiler.setup", 1, 1);
-            Ok(tool)
-        }
-        None if restart => Err(fail(SetupFail::Restart, "the install needs Windows to restart before the compiler works: restart Windows to finish the Build Tools install, then press Prepare game again".into())),
-        None => {
-            // The installer said it was done (often at once: the C++ part
-            // was there already) and the compiler still fails the check:
-            // installing again won't change that, so say what the check
-            // found.
-            let check = compiler_tool(opt_level, None)
-                .map_err(|e| format!("no C compiler found: {e}"))
-                .and_then(|t| check_compiler(&t, kind, opt_level, gcc_flags, true))
-                .err()
-                .unwrap_or_default();
-            let why = after_install(&check);
-            let what = match why {
-                SetupFail::NoSdk => format!(
-                    "the Build Tools are installed, but the compiler can't find the C library and Windows SDK files ({}). Open Visual Studio Installer, press Modify on Build Tools, and under Individual components tick \"MSVC ... x64/x86 build tools\" and the newest \"Windows 11 SDK\"; press Modify, then press Prepare game again",
-                    cap_error_text(&check, 1)
-                ),
-                _ => format!(
-                    "the installer finished, but the compiler still doesn't work ({}). Restart Windows; if it still fails, open Visual Studio Installer and choose Repair on Build Tools, then press Prepare game again",
-                    cap_error_text(&check, 1)
-                ),
-            };
-            Err(fail(why, what))
-        }
-    }
+    parts
 }
 
 /// The line Homeport reads the Build Tools installer's exit code from (game
@@ -975,6 +1306,7 @@ fn home_as_tilde(text: &str) -> String {
 
 /// Why an installer (Visual Studio's, or winget's for it) stopped, from its
 /// exit code; None: it worked.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InstallProblem {
     /// Installed; Windows should restart.
@@ -990,6 +1322,7 @@ enum InstallProblem {
     Other,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn install_problem(code: i32) -> Option<InstallProblem> {
     use InstallProblem::*;
     // Visual Studio Installer's exit codes, Windows' (1223, 1602, 1618) and
@@ -1006,6 +1339,7 @@ fn install_problem(code: i32) -> Option<InstallProblem> {
     })
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn install_problem_words(p: InstallProblem, code: i32) -> String {
     match p {
         InstallProblem::Declined => "the install was cancelled: Windows' prompt wasn't allowed, or the installer's window was closed. Press Prepare game again, choose Yes when Windows asks, and leave the installer open until it finishes".into(),
@@ -1017,49 +1351,120 @@ fn install_problem_words(p: InstallProblem, code: i32) -> String {
     }
 }
 
-/// Runs `program` with administrator rights: PowerShell starts it with the
-/// "runas" verb, which shows Windows' prompt ("Do you want to allow…"),
-/// and waits. Returns its exit code (1223 when the prompt was answered No).
+/// Runs `program` with administrator rights: Windows starts it with the
+/// "runas" verb, which shows its prompt ("Do you want to allow…"), and
+/// this waits for it. Returns its exit code (1223 when the prompt was
+/// answered No).
 ///
 /// Only a No to the prompt (Windows' error 1223) counts as declined: any
 /// other reason it couldn't be started (the program missing, blocked by a
-/// security program) is an error with Windows' own words. 0.4.9 (with
-/// Start-Process, whose error hides Windows' code) took every one of them
-/// for a No.
+/// security program) is an error with Windows' own words. 0.4.9 (through
+/// PowerShell's Start-Process, whose error hides Windows' code) took every
+/// one of them for a No.
 #[cfg(windows)]
 fn run_elevated(program: &Path, args: &[String]) -> std::io::Result<i32> {
     run_shell(program, args, "runas")
 }
 
 /// `run_elevated` with another verb ("open" in tests: no prompt, hidden).
+///
+/// Windows' own ShellExecuteEx, not a PowerShell script (0.4.8 to 0.4.10):
+/// PowerShell is switched off or limited on some PCs (a policy, a security
+/// program, its "constrained language" mode, in which the script couldn't
+/// make the object it started the installer with), and each of those was a
+/// failed compiler setup.
 #[cfg(windows)]
 fn run_shell(program: &Path, args: &[String], verb: &str) -> std::io::Result<i32> {
-    let quote = |a: &str| format!("'{}'", a.replace('\'', "''"));
-    let arg_list = args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ");
-    let hidden = if verb == "runas" { "" } else { "$i.WindowStyle = 'Hidden'; " };
-    let script = format!(
-        "try {{ $i = New-Object System.Diagnostics.ProcessStartInfo; $i.FileName = {}; $i.Arguments = {}; $i.Verb = {}; {hidden}$i.UseShellExecute = $true; $p = [System.Diagnostics.Process]::Start($i); if (-not $p) {{ [Console]::Out.WriteLine('{START_FAILED}no process was started'); exit 1 }}; $p.WaitForExit(); exit $p.ExitCode }} catch {{ $e = $_.Exception; $w = $e; while ($w -and -not ($w -is [System.ComponentModel.Win32Exception])) {{ $w = $w.InnerException }}; if ($w -and $w.NativeErrorCode -eq 1223) {{ exit 1223 }}; if ($w) {{ $e = $w }}; [Console]::Out.WriteLine('{START_FAILED}' + $e.Message); exit 1 }}",
-        quote(&program.display().to_string()),
-        quote(&arg_list),
-        quote(verb)
-    );
-    let out = quiet(Command::new("powershell")).args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]).stdin(std::process::Stdio::null()).output()?;
-    let code = out.status.code().unwrap_or(1);
-    if let Some(why) = start_failed(&String::from_utf8_lossy(&out.stdout)) {
-        return Err(std::io::Error::other(why));
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct ShellExecuteInfo {
+        size: u32,
+        mask: u32,
+        window: *mut c_void,
+        verb: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show: i32,
+        instance: *mut c_void,
+        id_list: *mut c_void,
+        class: *const u16,
+        class_key: *mut c_void,
+        hot_key: u32,
+        icon_or_monitor: *mut c_void,
+        process: *mut c_void,
     }
-    Ok(code)
-}
-
-/// What run_elevated's PowerShell says when it couldn't start the program.
-const START_FAILED: &str = "homeport: could not start: "; // (no ' : it sits in a PowerShell '...' string)
-
-/// PowerShell's reason, from run_elevated's output (one line, at most 200
-/// characters).
-#[cfg_attr(not(windows), allow(dead_code))]
-fn start_failed(out: &str) -> Option<String> {
-    let why = out.lines().find_map(|l| l.trim().strip_prefix(START_FAILED.trim_end()))?.trim();
-    Some(if why.is_empty() { "no reason given".into() } else { why.chars().take(200).collect() })
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, model: u32) -> i32;
+        fn CoUninitialize();
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+        fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const NOCLOSEPROCESS: u32 = 0x40;
+    const NOASYNC: u32 = 0x100;
+    const FLAG_NO_UI: u32 = 0x400;
+    let wide = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain([0]).collect() };
+    let arg_list = args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ");
+    let (file, parameters, verb_w) = (wide(program.as_os_str()), wide(arg_list.as_ref()), wide(verb.as_ref()));
+    let show = if verb == "runas" { 1 } else { 0 };
+    // On a thread of its own: the shell wants a single-threaded COM
+    // apartment, and this thread may have another kind.
+    std::thread::spawn(move || -> std::io::Result<i32> {
+        let mut info = ShellExecuteInfo {
+            size: std::mem::size_of::<ShellExecuteInfo>() as u32,
+            mask: NOCLOSEPROCESS | NOASYNC | FLAG_NO_UI,
+            window: std::ptr::null_mut(),
+            verb: verb_w.as_ptr(),
+            file: file.as_ptr(),
+            parameters: parameters.as_ptr(),
+            directory: std::ptr::null(),
+            show,
+            instance: std::ptr::null_mut(),
+            id_list: std::ptr::null_mut(),
+            class: std::ptr::null(),
+            class_key: std::ptr::null_mut(),
+            hot_key: 0,
+            icon_or_monitor: std::ptr::null_mut(),
+            process: std::ptr::null_mut(),
+        };
+        // SAFETY: `info` is a whole SHELLEXECUTEINFOW whose strings are
+        // NUL-terminated and outlive the call; the process handle it gives
+        // back is waited on, read and closed once.
+        unsafe {
+            // 0x2 | 0x4: apartment-threaded, no OLE1 DDE.
+            let com = CoInitializeEx(std::ptr::null_mut(), 0x2 | 0x4) >= 0;
+            let ok = ShellExecuteExW(&mut info) != 0;
+            let error = std::io::Error::last_os_error();
+            let result = if !ok {
+                // 1223: the player answered No to Windows' prompt.
+                if error.raw_os_error() == Some(1223) { Ok(1223) } else { Err(error) }
+            } else if info.process.is_null() {
+                Err(std::io::Error::other("no process was started"))
+            } else {
+                let mut code = 1u32;
+                WaitForSingleObject(info.process, u32::MAX);
+                let got = GetExitCodeProcess(info.process, &mut code) != 0;
+                CloseHandle(info.process);
+                if got { Ok(code as i32) } else { Err(std::io::Error::last_os_error()) }
+            };
+            if com {
+                CoUninitialize();
+            }
+            result
+        }
+    })
+    .join()
+    .unwrap_or_else(|_| Err(std::io::Error::other("the installer's starter stopped")))
 }
 
 /// The line swrc says which part of Windows' automatic compiler setup
@@ -1208,7 +1613,14 @@ fn vs_bootstrapper() -> std::result::Result<PathBuf, (SetupFail, String)> {
     if !out.status.success() {
         let _ = std::fs::remove_file(&path);
         let said = String::from_utf8_lossy(&out.stderr).lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(200).collect::<String>();
-        return Err((SetupFail::Download, download_words(out.status.code(), &said)));
+        // curl doesn't use Windows' own proxy settings (a school's or
+        // company's network, some VPNs and filters): Windows' downloader
+        // does, so it is tried before giving up.
+        eprintln!("curl couldn't download Microsoft's installer (exit {}): trying Windows' own downloader.", out.status.code().map_or("?".into(), |c| c.to_string()));
+        if !download_with_windows("https://aka.ms/vs/17/release/vs_BuildTools.exe", &path) {
+            let _ = std::fs::remove_file(&path);
+            return Err((SetupFail::Download, download_words(out.status.code(), &said)));
+        }
     }
     let p = path.display().to_string().replace('\'', "''");
     let check = format!(
@@ -1223,6 +1635,24 @@ fn vs_bootstrapper() -> std::result::Result<PathBuf, (SetupFail, String)> {
         ));
     }
     Ok(path)
+}
+
+/// Downloads `url` to `to` with PowerShell's Invoke-WebRequest, which goes
+/// through the proxy Windows is set up with. Whether a file came.
+#[cfg(windows)]
+fn download_with_windows(url: &str, to: &Path) -> bool {
+    let quote = |a: &str| format!("'{}'", a.replace('\'', "''"));
+    let script = format!(
+        "$ProgressPreference = 'SilentlyContinue'; try {{ [Net.ServicePointManager]::SecurityProtocol = 3072 }} catch {{}}; try {{ Invoke-WebRequest -UseBasicParsing -Uri {} -OutFile {} -ErrorAction Stop; exit 0 }} catch {{ exit 1 }}",
+        quote(url),
+        quote(&to.display().to_string())
+    );
+    quiet(Command::new("powershell"))
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .stdin(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+        && std::fs::metadata(to).is_ok_and(|m| m.len() > 100_000)
 }
 
 #[cfg(target_os = "linux")]
@@ -1253,49 +1683,309 @@ fn box_exists() -> Result<bool> {
     Ok(text.lines().any(|line| line.split('|').any(|part| part.trim() == "homeport-build")))
 }
 
+/// Whether the file at `path` holds exactly `text`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn launcher_is_current(path: &Path, text: &str) -> bool {
+    std::fs::read(path).is_ok_and(|b| b == text.as_bytes())
+}
+
 #[cfg(target_os = "linux")]
 fn box_wrapper() -> Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .ok_or_else(|| box_failure("writing its compiler launcher", "no home or XDG data folder was found"))?;
-    let folder = data.join("homeport");
+    box_wrapper_in(&data.join("homeport"))
+}
+
+/// The compiler's launcher in `folder`, written when it isn't there yet.
+#[cfg(target_os = "linux")]
+fn box_wrapper_in(folder: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
     let path = folder.join("cc-box.sh");
-    std::fs::create_dir_all(&folder).map_err(|e| box_failure("writing its compiler launcher", e))?;
+    std::fs::create_dir_all(folder).map_err(|e| box_failure("writing its compiler launcher", e))?;
     // SWRC_CC_LIMIT (seconds, set by run_limited): clang is stopped inside
     // the box too; a signal sent from outside never reaches it there.
-    std::fs::write(
-        &path,
-        "#!/bin/sh\nexec distrobox enter --name homeport-build -- timeout -k 5 \"${SWRC_CC_LIMIT:-0}\" clang \"$@\"\n",
-    )
-        .map_err(|e| box_failure("writing its compiler launcher", e))?;
+    const LAUNCHER: &str = "#!/bin/sh\nexec distrobox enter --name homeport-build -- timeout -k 5 \"${SWRC_CC_LIMIT:-0}\" clang \"$@\"\n";
+    // Written only when it isn't there as it should be: a file written
+    // again is a "new compiler" to the build (its time changes), and every
+    // Prepare on a Steam Deck compiled every file again, also the one that
+    // carried on after a Build that had stopped (0.4.6 to 0.4.10).
+    if !launcher_is_current(&path, LAUNCHER) {
+        std::fs::write(&path, LAUNCHER).map_err(|e| box_failure("writing its compiler launcher", e))?;
+    }
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|e| box_failure("making its compiler launcher executable", e))?;
     Ok(path)
 }
 
+/// Runs distrobox for a step of the box's setup. What it says is passed on
+/// as it comes (the setup takes minutes), and the end of it goes into the
+/// error when it fails: "exit status: 1" alone told nobody why (game stats
+/// 0.4.6: a SteamOS handheld's setup failed in under a minute, reason
+/// unknown).
 #[cfg(target_os = "linux")]
-fn run_box_setup(args: &[&str], step: &str) -> Result<()> {
-    let status = quiet(Command::new("distrobox")).args(args).status().map_err(|e| box_failure(step, e))?;
-    if status.success() { Ok(()) } else { Err(box_failure(step, status)) }
+fn run_box_setup(distrobox: &Path, args: &[&str], step: &str) -> Result<()> {
+    use std::io::BufRead;
+    let mut child = quiet(Command::new(distrobox))
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| box_failure(step, e))?;
+    let mut last: std::collections::VecDeque<String> = Default::default();
+    if let Some(err) = child.stderr.take() {
+        for line in std::io::BufReader::new(err).split(b'\n').map_while(|l| l.ok()) {
+            let line = String::from_utf8_lossy(&line).trim_end().to_string();
+            eprintln!("{line}");
+            if !line.trim().is_empty() {
+                if last.len() == 3 {
+                    last.pop_front();
+                }
+                last.push_back(line.trim().chars().take(200).collect());
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| box_failure(step, e))?;
+    if status.success() {
+        return Ok(());
+    }
+    let said = last.into_iter().collect::<Vec<_>>().join(" / ");
+    Err(box_failure(step, if said.is_empty() { status.to_string() } else { format!("{said} ({status})") }))
 }
 
+/// Where the box's Ubuntu comes from: Docker Hub, which turns unsigned-in
+/// computers away after a number of downloads ("toomanyrequests"), then
+/// the same image from Amazon's public copy of Docker's library.
 #[cfg(target_os = "linux")]
-fn install_box_tools() -> Result<()> {
-    run_box_setup(
-        &["enter", "homeport-build", "--", "sudo", "apt-get", "update"],
-        "updating Ubuntu's package list",
-    )?;
-    run_box_setup(
-        &["enter", "homeport-build", "--", "sudo", "apt-get", "install", "-y", "clang", "build-essential"],
-        "installing clang and the C system files",
-    )
+const BOX_IMAGES: [&str; 2] = ["docker.io/library/ubuntu:24.04", "public.ecr.aws/docker/library/ubuntu:24.04"];
+
+#[cfg(target_os = "linux")]
+fn remove_box(distrobox: &Path) {
+    let _ = quiet(Command::new(distrobox)).args(["rm", "--force", "homeport-build"]).stdin(std::process::Stdio::null()).output();
+}
+
+/// An error's own words (without "C build failed: " before them).
+#[cfg(target_os = "linux")]
+fn said(e: &Error) -> String {
+    match e {
+        Error::Compile(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Makes the box, from the first image that can be had. When neither
+/// source gives it, both are asked once more after half a minute (`wait`):
+/// a connection that isn't up yet (a Deck just woken, Wi-Fi still joining)
+/// or a Podman still starting often is by then. Game stats, 0.4.10: a
+/// Steam Deck's setup failed in under a minute, twice, and worked half an
+/// hour later.
+#[cfg(target_os = "linux")]
+fn create_box(distrobox: &Path, wait: &dyn Fn(u64)) -> Result<()> {
+    let mut failed = None;
+    for round in 0..2 {
+        if round > 0 {
+            eprintln!("{}\nTrying to make the compiler box once more in 30 seconds.", failed.as_ref().map(said).unwrap_or_default());
+            wait(30);
+            remove_box(distrobox);
+        }
+        for (n, image) in BOX_IMAGES.iter().enumerate() {
+            if n > 0 {
+                eprintln!("The Ubuntu image couldn't be had from Docker Hub: trying another source for it.");
+                // What the failed try left, if anything.
+                remove_box(distrobox);
+            }
+            match run_box_setup(distrobox, &["create", "--yes", "--name", "homeport-build", "--image", image], "creating the Ubuntu 24.04 container") {
+                Ok(()) => return Ok(()),
+                Err(e) => failed = Some(e),
+            }
+        }
+    }
+    Err(failed.unwrap())
+}
+
+/// clang and the C system files, in the box. Each step is tried twice
+/// (`wait`: sleeps that many seconds between): a package server that
+/// doesn't answer, or a box still starting, often does the second time.
+#[cfg(target_os = "linux")]
+fn install_box_tools(distrobox: &Path, wait: &dyn Fn(u64)) -> Result<()> {
+    let steps: [(&[&str], &str); 2] = [
+        (&["enter", "homeport-build", "--", "sudo", "apt-get", "update"], "updating Ubuntu's package list"),
+        (&["enter", "homeport-build", "--", "sudo", "apt-get", "install", "-y", "clang", "build-essential"], "installing clang and the C system files"),
+    ];
+    for (args, step) in steps {
+        if let Err(first) = run_box_setup(distrobox, args, step) {
+            eprintln!("{first}\nTrying that once more in 20 seconds.");
+            wait(20);
+            run_box_setup(distrobox, args, step)?;
+        }
+    }
+    Ok(())
+}
+
+/// Makes the box when it isn't there, and installs the compiler in it. A
+/// box that is there and can't be used (left half-made by a setup that was
+/// stopped, or broken by a system update) is Homeport's own: it is removed
+/// and made anew, once.
+#[cfg(target_os = "linux")]
+fn set_up_box(distrobox: &Path, mut exists: bool, wait: &dyn Fn(u64)) -> Result<()> {
+    loop {
+        if !exists {
+            create_box(distrobox, wait)?;
+        }
+        match install_box_tools(distrobox, wait) {
+            Ok(()) => return Ok(()),
+            Err(e) if exists => {
+                eprintln!("{e}\nThe compiler box that was there can't be used: removing it and making it anew.");
+                remove_box(distrobox);
+                exists = false;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The compiler box, when it is there and its clang works now (nothing is
+/// set up).
+#[cfg(target_os = "linux")]
+fn box_ready(kind: Kind, opt_level: u32, gcc_flags: &[&str]) -> Option<cc::Tool> {
+    if !box_exists().ok()? {
+        return None;
+    }
+    let tool = compiler_tool(opt_level, Some(&box_wrapper().ok()?)).ok()?;
+    check_compiler(&tool, kind, opt_level, gcc_flags, false).ok()?;
+    Some(tool)
+}
+
+/// The portable compiler, when an earlier Prepare set it up and it works
+/// now (nothing is set up). One that is there and doesn't compile is taken
+/// away: the next setup brings it anew.
+#[cfg(target_os = "linux")]
+fn portable_ready(kind: Kind, opt_level: u32, gcc_flags: &[&str]) -> Option<cc::Tool> {
+    let launcher = crate::portcc::installed()?;
+    let tool = compiler_tool(opt_level, Some(&launcher)).ok()?;
+    match check_compiler(&tool, kind, opt_level, gcc_flags, false) {
+        Ok(()) => Some(tool),
+        Err(e) => {
+            eprintln!("Note: Homeport's portable compiler didn't work ({}); setting it up again.", cap_error_text(&e, 1));
+            crate::portcc::forget();
+            None
+        }
+    }
+}
+
+/// What a failed setup of the portable compiler says, with the step for
+/// that part.
+#[cfg(target_os = "linux")]
+fn portable_failure(e: &crate::portcc::Failed) -> String {
+    use crate::portcc::Failed as F;
+    let step = match e {
+        F::Download(_) => "Check the internet connection, then press Prepare game again.",
+        F::Checksum(_) => "Something between this computer and the internet changed the download (a sign-in page of a Wi-Fi network, a proxy or a filter): open a web page to sign in, or use another connection, then press Prepare game again.",
+        F::Folder(_) => "Check that your home folder can be written to and has 600 MB free, then press Prepare game again.",
+        F::Unpack(_) => "Check that your home folder has 600 MB free, then press Prepare game again.",
+    };
+    format!("{e}. {step}")
+}
+
+/// Sets up the portable compiler (crate::portcc: a 57 MB download, about
+/// 420 MB in Homeport's own folder, no Podman, nothing installed on the
+/// system) and checks that it compiles.
+#[cfg(target_os = "linux")]
+fn portable_compiler(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: crate::Progress) -> std::result::Result<cc::Tool, String> {
+    eprintln!(
+        "Setting up Homeport's own compiler (once: a 57 MB download, about 420 MB on disk, needs the internet): Zig {}'s clang {}",
+        crate::portcc::ZIG_VERSION,
+        crate::portcc::CLANG_VERSION
+    );
+    let launcher = match crate::portcc::set_up(&mut *progress) {
+        // A connection that isn't up yet (a Deck just woken, Wi-Fi still
+        // joining) often is half a minute later: once more, then.
+        Err(crate::portcc::Failed::Download(e)) => {
+            eprintln!("{e}\nTrying the download once more in 30 seconds.");
+            std::thread::sleep(std::time::Duration::from_secs(if std::env::var_os("SWRC_ZIG_URL").is_some() { 1 } else { 30 }));
+            crate::portcc::set_up(progress)
+        }
+        other => other,
+    }
+    .map_err(|e| portable_failure(&e))?;
+    let checked = compiler_tool(opt_level, Some(&launcher)).and_then(|tool| check_compiler(&tool, kind, opt_level, gcc_flags, true).map(|()| tool));
+    match checked {
+        Ok(tool) => {
+            eprintln!("Homeport's own compiler is ready.");
+            Ok(tool)
+        }
+        Err(e) => {
+            crate::portcc::forget();
+            Err(format!("it was set up, but didn't compile ({}). Press Prepare game again; if it stops here again, send us the log.", cap_error_text(&e, 2)))
+        }
+    }
+}
+
+/// Linux with no working C compiler (a Steam Deck: SteamOS has none):
+/// Homeport's own. In this order: the compiler box when it is ready, the
+/// portable compiler when it is ready, then setting up the box (when
+/// distrobox is here), and when that can't be done, or there is no
+/// distrobox, setting up the portable compiler. Only when neither can be
+/// had does Prepare stop, saying what each said.
+///
+/// A box that can't be made is not the player's to fix (game stats,
+/// 0.4.10: a Steam Deck's Prepare ended at this step in under a minute,
+/// twice): Podman's storage, the image's download and Steam's own
+/// container around Homeport are all outside what a player chose.
+#[cfg(target_os = "linux")]
+fn own_compiler(distrobox: bool, kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: crate::Progress, failure: &str) -> Result<cc::Tool> {
+    if distrobox
+        && let Some(tool) = box_ready(kind, opt_level, gcc_flags)
+    {
+        progress("compiler.setup", 1, 1);
+        return Ok(tool);
+    }
+    if PORTABLE_HERE
+        && let Some(tool) = portable_ready(kind, opt_level, gcc_flags)
+    {
+        progress("compiler.setup", 1, 1);
+        return Ok(tool);
+    }
+    let boxed = if distrobox { Some(distrobox_compiler(kind, opt_level, gcc_flags, &mut *progress)) } else { None };
+    own_compiler_after(boxed, PORTABLE_HERE, failure, &mut || portable_compiler(kind, opt_level, gcc_flags, progress))
+}
+
+/// The rest of `own_compiler`, with what the box's setup gave (`boxed`;
+/// None: no distrobox here) and the portable compiler's setup as `portable`
+/// (`can_port`: it runs on this machine).
+#[cfg(target_os = "linux")]
+fn own_compiler_after<T>(boxed: Option<Result<T>>, can_port: bool, failure: &str, portable: &mut dyn FnMut() -> std::result::Result<T, String>) -> Result<T> {
+    let box_said = match boxed {
+        Some(Ok(tool)) => return Ok(tool),
+        Some(Err(e)) => Some(said(&e)),
+        None => None,
+    };
+    if !can_port {
+        return Err(Error::Compile(box_said.unwrap_or_else(|| format!("This Linux installation has no working C compiler.\n\nCompiler check: {failure}"))));
+    }
+    match &box_said {
+        Some(said) => eprintln!("{said}\nThe compiler box can't be had here: Homeport sets up its own compiler instead."),
+        None => eprintln!("This system has no C compiler, and no distrobox for a compiler box: Homeport sets up its own compiler."),
+    }
+    portable().map_err(|ported| {
+        let boxed = match &box_said {
+            Some(said) => format!("\n\nThe compiler box was tried first: {said}"),
+            None => String::new(),
+        };
+        Error::Compile(format!("Homeport couldn't set up its compiler: {ported}{boxed}\n\nCompiler check before the setup: {}", cap_error_text(failure, 3)))
+    })
 }
 
 #[cfg(target_os = "linux")]
 fn distrobox_compiler(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: crate::Progress) -> Result<cc::Tool> {
     progress("compiler.setup", 0, 0);
-    let exists = box_exists()?;
+    // Podman not answering at the first ask (still starting after a wake
+    // or a system update) is asked once more.
+    let exists = box_exists().or_else(|first| {
+        eprintln!("{}\nAsking once more in 10 seconds.", said(&first));
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        box_exists()
+    })?;
     let wrapper = box_wrapper()?;
     if exists
         && let Ok(tool) = compiler_tool(opt_level, Some(&wrapper))
@@ -1306,15 +1996,26 @@ fn distrobox_compiler(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: 
     }
 
     eprintln!("Setting up the compiler (once, about 5 minutes, needs the internet)");
-    if !exists {
-        run_box_setup(
-            &["create", "--yes", "--name", "homeport-build", "--image", "docker.io/library/ubuntu:24.04"],
-            "creating the Ubuntu 24.04 container",
-        )?;
-    }
-    install_box_tools()?;
-    let tool = compiler_tool(opt_level, Some(&wrapper)).map_err(|e| box_failure("starting clang after installing it", e))?;
-    check_compiler(&tool, kind, opt_level, gcc_flags, true).map_err(|e| box_failure("checking clang after installing it", cap_error_text(&e, 1)))?;
+    let distrobox = Path::new("distrobox");
+    let sleep = |secs: u64| std::thread::sleep(std::time::Duration::from_secs(secs));
+    set_up_box(distrobox, exists, &sleep)?;
+    let checked = |force: bool| -> Result<cc::Tool> {
+        let tool = compiler_tool(opt_level, Some(&wrapper)).map_err(|e| box_failure("starting clang after installing it", e))?;
+        check_compiler(&tool, kind, opt_level, gcc_flags, force).map_err(|e| box_failure("checking clang after installing it", cap_error_text(&e, 1)))?;
+        Ok(tool)
+    };
+    let tool = match checked(true) {
+        Ok(tool) => tool,
+        // Installed in a box that was there before, and clang still doesn't
+        // run in it: that box anew, once.
+        Err(e) if exists => {
+            eprintln!("{e}\nThe compiler box that was there can't be used: removing it and making it anew.");
+            remove_box(distrobox);
+            set_up_box(distrobox, false, &sleep)?;
+            checked(true)?
+        }
+        Err(e) => return Err(e),
+    };
     progress("compiler.setup", 1, 1);
     Ok(tool)
 }
@@ -1440,6 +2141,38 @@ fn run_parallel(
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| default_jobs(std::thread::available_parallelism().map_or(4, |n| n.get()), mem_gate().total));
     let gate = mem_gate();
+    // The last build of these files ran out of memory (see LOW_MEMORY_FILE):
+    // fewer compilers at once from the start.
+    if let Some(n) = read_low_memory_jobs(dir)
+        && n < threads
+    {
+        threads = n.max(1);
+        eprintln!(
+            "The last build was short of memory: compiling {threads} file{} at once this time",
+            if threads == 1 { "" } else { "s" }
+        );
+    }
+    // (The note stays until a build ends well, without "failed": that is
+    // this build's to say.)
+    if let Some(n) = read_low_memory_jobs(dir) {
+        write_low_memory_jobs(dir, n, false);
+    }
+    // Free memory while this build runs, the compilers running here (one
+    // is stopped when memory runs out) and how many may run at once.
+    let pressure = Pressure::new(gate.margin);
+    let running: Mutex<Vec<std::sync::Arc<RunningCompiler>>> = Mutex::new(Vec::new());
+    // Files stopped to free memory (how often), and the files that failed
+    // while memory was short (built again alone, once).
+    let stopped: Mutex<HashMap<String, u32>> = Mutex::new(HashMap::new());
+    let memory_retried: Mutex<std::collections::HashSet<String>> = Mutex::new(Default::default());
+    // Files whose compiler didn't get to the code (see not_the_code): put
+    // back once; and when the compiler was last checked to start at all.
+    let put_back: Mutex<std::collections::HashSet<String>> = Mutex::new(Default::default());
+    let revived: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    // Estimates grow by half with every compiler stopped for memory (in
+    // hundredths; at most four times): this compiler takes more than the
+    // measurements the estimates come from.
+    let scale = AtomicU64::new(100);
     // MSVC itself (not clang-cl): its own memory estimate.
     let msvc_cl = flags.contains(&"/c") && !tool.path().to_string_lossy().to_ascii_lowercase().contains("clang");
     // MSVC's cl or clang-cl (Windows): split pieces start light (SPLIT_MARK).
@@ -1448,6 +2181,9 @@ fn run_parallel(
     // or goes away, each of its connections goes on as a compiler here, and
     // there can be more of them than this machine has threads.
     let here = (Mutex::new(threads.max(1)), std::sync::Condvar::new());
+    // How many that is now: one fewer for every compiler stopped because
+    // memory ran out, never under one.
+    let slots = AtomicUsize::new(threads.max(1));
     // A linked PC that compiles for this machine (Homeport's "Prepare on my
     // PC"): one connection per file it compiles at once. Only for gcc-style
     // compilers (a Linux build); a helper that doesn't answer is skipped.
@@ -1525,6 +2261,8 @@ fn run_parallel(
             let (queue, done, files_done, errors, retry_alone, light, tool_args, lighter_files, here, helper, raised) =
                 (&queue, &done, &files_done, &errors, &retry_alone, &light, &tool_args, &lighter_files, &here, &helper, &raised);
             let (flow, at_pc, pc_waiting) = (&flow, &at_pc, &pc_waiting);
+            let (pressure, running, stopped, memory_retried, scale, slots) = (&pressure, &running, &stopped, &memory_retried, &scale, &slots);
+            let (put_back, revived) = (&put_back, &revived);
             let done_ok = &done_ok;
             sc.spawn(move || {
                 // Whether this worker is counted in flow.remotes.
@@ -1569,6 +2307,7 @@ fn run_parallel(
                     drop(f);
                     let _in_flight = InFlight(flow);
                     let (src, size) = (&src, &size);
+                    let began = std::time::Instant::now();
                     let mut preprocessed: Option<(Vec<String>, Vec<u8>)> = None;
                     // Whether it was compiled here (not on the PC) last.
                     let ran_here = std::cell::Cell::new(false);
@@ -1639,11 +2378,16 @@ fn run_parallel(
                         *here.1.wait_while(here.0.lock().unwrap(), |free| *free == 0).unwrap() -= 1;
                         // Not before there is memory for it (see MemGate).
                         let est = if msvc_cl { gate.learned(msvc_estimate(*size, gate.total), *size) } else { gate.estimate(*size) };
+                        let est = est.saturating_mul(scale.load(Ordering::Relaxed)) / 100;
+                        let est = gate.total.map_or(est, |t| est.min(t / 2));
                         let est = est.max(raised.lock().unwrap().get(src.as_str()).copied().unwrap_or(0));
                         let room = gate.acquire(src, est);
                         let mut c = quiet(tool.to_command());
                         c.current_dir(dir).args(flags).arg(src);
-                        let result = run_limited(c, limit);
+                        let me = std::sync::Arc::new(RunningCompiler { src: src.to_string(), started: std::time::Instant::now(), stop: Default::default() });
+                        running.lock().unwrap().push(me.clone());
+                        let result = run_watched(c, limit, Some(&me.stop));
+                        running.lock().unwrap().retain(|r| !std::sync::Arc::ptr_eq(r, &me));
                         // What it took (or had when it ran out of heap: at
                         // least that much) teaches the next estimates.
                         if matches!(&result, Ok(Some((ok, out))) if *ok || heap_exhausted(out))
@@ -1652,8 +2396,25 @@ fn run_parallel(
                             gate.learn(*size, peak);
                         }
                         drop(room);
-                        *here.0.lock().unwrap() += 1;
-                        here.1.notify_one();
+                        // Stopped because memory ran out: its place goes
+                        // too (the last one stays), so fewer run at once
+                        // for the rest of this build.
+                        let gone = stopped_for_memory(&result) && {
+                            let mut now = slots.load(Ordering::SeqCst);
+                            loop {
+                                if now <= 1 {
+                                    break false;
+                                }
+                                match slots.compare_exchange(now, now - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                                    Ok(_) => break true,
+                                    Err(n) => now = n,
+                                }
+                            }
+                        };
+                        if !gone {
+                            *here.0.lock().unwrap() += 1;
+                            here.1.notify_one();
+                        }
                         result
                     };
                     // A file still compiling after the limit is built again
@@ -1664,7 +2425,13 @@ fn run_parallel(
                     // every file takes longer on the clock, and Kirby 1.1.0
                     // built so had a normal file go lighter and the game dip
                     // below 30 fps.
-                    let split = msvc_style && starts_with_mark(&dir.join(src), SPLIT_MARK);
+                    // The pieces of a giant granule start light with every
+                    // compiler: clang 18 on Linux takes 9 to 10 minutes of
+                    // compiler time at -O2 for each 12 MB piece of Animal
+                    // Crossing 3.0.3 (66 of them) on a fast PC, so every one
+                    // ran into the limit and was built again lighter; on a
+                    // Steam Deck that was most of a five-hour build.
+                    let split = starts_with_mark(&dir.join(src), SPLIT_MARK);
                     let marked: Option<Vec<&str>> = light
                         .as_ref()
                         .filter(|_| is_marked_light(&dir.join(src)) || split)
@@ -1673,8 +2440,9 @@ fn run_parallel(
                     // a marked giant): its register coalescer took two
                     // thirds of 300 s per 12 MB piece of Animal Crossing
                     // 3.0.3 at /O1; without it, 128 s. (Not gcc: no -mllvm.)
+                    let clang = if msvc_style { !msvc_cl } else { tool.is_like_clang() };
                     let marked: Option<Vec<&str>> = marked.map(|mut m| {
-                        if msvc_style && !msvc_cl {
+                        if clang {
                             m.extend(["-mllvm", "-join-liveintervals=false"]);
                         }
                         m
@@ -1683,7 +2451,12 @@ fn run_parallel(
                     let forced: Option<Vec<&str>> =
                         at_o0(src).then(|| flags.iter().copied().chain([if flags.contains(&"/c") { "/Od" } else { "-O0" }]).collect());
                     let flags: &[&str] = forced.as_deref().or(marked.as_deref()).unwrap_or(flags);
-                    let limit = if forced.is_some() { None } else { light.as_ref().map(|_| Limit::cpu(slow)) };
+                    // A piece that starts light on Linux gets the time the
+                    // lighter try had there before (three times the limit):
+                    // on a Steam Deck the compiler's own time can't be seen,
+                    // the clock counts, and past it comes no optimisation.
+                    let patient = split && !msvc_style && marked.is_some();
+                    let limit = if forced.is_some() { None } else { light.as_ref().map(|_| Limit::cpu(if patient { slow * 3 } else { slow })) };
                     let mut result = run(flags, limit);
                     // Too slow on this machine (a Steam Deck) while the PC
                     // helps: the PC compiles it, with the optimisation asked
@@ -1701,9 +2474,9 @@ fn run_parallel(
                         && let Some(light) = &light
                     {
                         eprintln!(
-                            "{src}: past {} of compiler time (or {} on the clock): built with lighter optimisation: game may run slower; rebuild when the PC is quiet",
-                            minutes(slow),
-                            minutes(slow * WALL_BACKSTOP)
+                            "{src} is taking a long time (past {} of compiler time, or {} on the clock), so it's being built with lighter optimisation. The game will still work; rebuilding later when the machine is idle can make it a little faster.",
+                            minutes(if patient { slow * 3 } else { slow }),
+                            minutes(if patient { slow * 3 } else { slow } * WALL_BACKSTOP)
                         );
                         let lighter: Vec<&str> = light.iter().map(String::as_str).collect();
                         // Still going after three times as long (Animal
@@ -1716,7 +2489,7 @@ fn run_parallel(
                         level = Some(LightLevel::Light);
                         if matches!(result, Ok(None)) {
                             eprintln!(
-                                "{src}: still compiling after {} more of compiler time: built without optimisation: game may run slower there",
+                                "{src} is still taking a long time ({} more of compiler time), so it's being built without optimisation. The game will still work; only this part of it may run a little slower.",
                                 minutes(slow * 3)
                             );
                             let none = if flags.contains(&"/c") { "/Od" } else { "-O0" };
@@ -1740,6 +2513,89 @@ fn run_parallel(
                         matches!(r, Ok(Some((false, out))) if out.contains("PLEASE submit a bug report") || out.contains("internal compiler error") || out.contains("fatal error C1001") || out.contains("probably out of memory"))
                     };
                     let msvc_style = flags.contains(&"/c");
+                    // Stopped to free memory (see Valve): back in the queue,
+                    // to start when there is room for twice what it was
+                    // expected to take. After three stops, on its own after
+                    // the others.
+                    if stopped_for_memory(&result) {
+                        let times = {
+                            let mut s = stopped.lock().unwrap();
+                            let n = s.entry(src.clone()).or_insert(0);
+                            *n += 1;
+                            *n
+                        };
+                        if times >= 3 {
+                            eprintln!("{src}: stopped {times} times to free memory: building it on its own after the others");
+                            retry_alone.lock().unwrap().push((src.clone(), true));
+                            done.fetch_add(*size, Ordering::Relaxed);
+                            files_done.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        {
+                            let mut r = raised.lock().unwrap();
+                            let was = r.get(src.as_str()).copied().unwrap_or(0).max(gate.estimate(*size));
+                            let more = was.saturating_mul(2).max(GB);
+                            r.insert(src.clone(), gate.total.map_or(more, |t| more.min(t / 2)));
+                        }
+                        queue.lock().unwrap().push_front((src.clone(), *size));
+                        continue;
+                    }
+                    // Failed while memory was short, or killed from outside
+                    // (the system's out-of-memory guard; on a Steam Deck the
+                    // container's tools may add a line of their own): what
+                    // it printed can't be trusted to be the cause. Once more
+                    // on its own after the others, with the same optimisation
+                    // first, rather than failing the build or going straight
+                    // to no optimisation.
+                    if matches!(&result, Ok(Some((false, _)))) {
+                        pressure.sample(gate.available());
+                    }
+                    if let Ok(Some((false, out))) = &result
+                        && !heap_exhausted(out)
+                        && (pressure.short_since(began) || out.contains("probably out of memory") || killed_words(out))
+                        && memory_retried.lock().unwrap().insert(src.clone())
+                    {
+                        eprintln!(
+                            "{src}: the compiler stopped while memory was short ({}): building it again on its own after the others",
+                            pressure.lowest_words()
+                        );
+                        retry_alone.lock().unwrap().push((src.clone(), true));
+                        done.fetch_add(*size, Ordering::Relaxed);
+                        files_done.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    // It failed, but not on the code: what came back isn't a
+                    // compiler's message about the file (on a Steam Deck the
+                    // build container had stopped, or its tools failed to
+                    // start the compiler: every file after that "failed" at
+                    // once, and the build with them). The compiler is started
+                    // once by itself (which brings the container back; one
+                    // worker at a time), and the file goes back in the queue.
+                    // A second time: on its own after the others.
+                    if let Ok(Some((false, out))) = &result
+                        && not_the_code(out)
+                    {
+                        let said = out.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("nothing").chars().take(160).collect::<String>();
+                        if put_back.lock().unwrap().insert(src.clone()) {
+                            eprintln!("{src}: the compiler didn't get to the code ({said}): trying it again");
+                            {
+                                let mut last = revived.lock().unwrap();
+                                if !msvc_style && last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(20)) {
+                                    let _ = quiet(Command::new(tool.path())).arg("--version").output();
+                                    *last = Some(std::time::Instant::now());
+                                }
+                            }
+                            queue.lock().unwrap().push_front((src.clone(), *size));
+                            continue;
+                        }
+                        if memory_retried.lock().unwrap().insert(src.clone()) {
+                            eprintln!("{src}: the compiler didn't get to the code again ({said}): building it on its own after the others");
+                            retry_alone.lock().unwrap().push((src.clone(), true));
+                            done.fetch_add(*size, Ordering::Relaxed);
+                            files_done.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    }
                     // MSVC out of its heap (C1060/C1002: too many compilers
                     // at once for the memory, see compiler_job): once more
                     // beside the others, waiting for room for what it
@@ -1781,6 +2637,10 @@ fn run_parallel(
                     if crashed(&result) {
                         let none = if msvc_style { "/Od" } else { "-O0" };
                         eprintln!("{src}: the compiler crashed: building it again with {none}");
+                        if let Ok(Some((_, out))) = &result {
+                            let end = LAST_END.with(|e| e.borrow().clone());
+                            eprintln!("{src}: the compiler ended with {}", compiler_said(out, end.as_deref()));
+                        }
                         let again: Vec<&str> = flags.iter().copied().chain([none]).collect();
                         result = run(&again, None);
                         level = Some(LightLevel::None);
@@ -1827,8 +2687,35 @@ fn run_parallel(
         let mut low_since: Option<std::time::Instant> = None;
         let mut said_pc = (0usize, 0usize);
         let mut pc_logged: Option<std::time::Instant> = None;
+        let mut valve = Valve::default();
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
+            // Memory running out under the compilers already started (they
+            // grew past their estimates, or another program took it): the
+            // one started last is stopped and waits for room, before the
+            // machine swaps to a crawl or the system kills something.
+            {
+                let free = gate.available();
+                pressure.sample(free);
+                let r = running.lock().unwrap();
+                let live = r.iter().filter(|c| !c.stop.load(Ordering::SeqCst)).count();
+                if valve.step(std::time::Instant::now(), free, pressure.critical, live)
+                    && let Some(last) = r.iter().filter(|c| !c.stop.load(Ordering::SeqCst)).max_by_key(|c| c.started)
+                {
+                    last.stop.store(true, Ordering::SeqCst);
+                    let now = scale.load(Ordering::Relaxed);
+                    scale.store((now * 3 / 2).min(400), Ordering::Relaxed);
+                    let left = slots.load(Ordering::SeqCst).saturating_sub(1).max(1);
+                    eprintln!(
+                        "Memory is full ({:.1} GB free): stopping {} to free some; it is built again when there is room, and {left} file{} compiled at once from here on",
+                        free.unwrap_or(0) as f64 / GB as f64,
+                        last.src,
+                        if left == 1 { " is" } else { "s are" }
+                    );
+                    // Remembered, should this build not reach its end.
+                    write_low_memory_jobs(dir, left, false);
+                }
+            }
             let d = done.load(Ordering::Relaxed);
             let f = files_done.load(Ordering::Relaxed);
             progress("compile", d, total);
@@ -1903,14 +2790,25 @@ fn run_parallel(
         tries.push((lighter, Some(if light.is_some() { LightLevel::Light } else { LightLevel::None })));
         tries.push((none, Some(LightLevel::None)));
         let mut level = None;
+        // On its own, and not before memory is back (another program may
+        // hold it for a while): up to two minutes.
+        wait_for_memory(gate, gate.margin, std::time::Duration::from_secs(120), &pressure);
+        // Whether memory was short (or the compiler killed) in the last try.
+        let mut short = false;
         for (f, l) in tries {
             let mut c = quiet(tool.to_command());
             c.current_dir(dir).args(&f).arg(&src);
-            result = run_limited(c, None);
+            let began = std::time::Instant::now();
+            result = pressure.watching(gate, || run_limited(c, None));
             level = l;
             if matches!(result, Ok(Some((true, _)))) {
                 break;
             }
+            short = matches!(&result, Ok(Some((false, out))) if pressure.short_since(began) || out.contains("probably out of memory") || heap_exhausted(out));
+        }
+        // Failed for memory even alone: the build's error says so.
+        if short && !matches!(result, Ok(Some((true, _)))) {
+            pressure.note_failure();
         }
         match result {
             Ok(Some((true, _))) => {
@@ -1946,7 +2844,194 @@ fn run_parallel(
         let _ = std::fs::write(&list, all.iter().map(|f| format!("{}\t{}\n", f.src, f.level.name())).collect::<String>());
     }
     // Each file said so above; the summary is the caller's (swrc build).
-    if e.is_empty() { Ok(()) } else { Err(compiler_output_error(e)) }
+    if e.is_empty() {
+        // Next time with the usual number of compilers again.
+        let _ = std::fs::remove_file(dir.join(LOW_MEMORY_FILE));
+        return Ok(());
+    }
+    // Memory ran out and building the files again alone didn't help: said
+    // first, in fixed words (Homeport reads "ran out of memory" as the
+    // cause and builds again with fewer compilers), and remembered for
+    // the next build of these files.
+    if pressure.failed() {
+        write_low_memory_jobs(dir, (slots.load(Ordering::SeqCst) / 2).max(1), true);
+        e = format!("{}\n{e}", ran_out_of_memory_words("compiling", pressure.lowest(), gate.total));
+    }
+    Err(compiler_output_error(e))
+}
+
+/// The first line of a build that failed for memory: Homeport's window
+/// tells it from a compiler error by these words (errors.rs: "ran out of
+/// memory"), so they stay as they are.
+pub const RAN_OUT_OF_MEMORY: &str = "The computer ran out of memory while ";
+
+fn ran_out_of_memory_words(doing: &str, lowest: Option<u64>, total: Option<u64>) -> String {
+    let gb = |b: u64| b as f64 / GB as f64;
+    let measured = match (lowest, total) {
+        (Some(l), Some(t)) => format!(" (free memory fell to {:.1} GB of {:.1} GB)", gb(l), gb(t)),
+        (Some(l), None) => format!(" (free memory fell to {:.1} GB)", gb(l)),
+        _ => String::new(),
+    };
+    format!(
+        "{RAN_OUT_OF_MEMORY}{doing}{measured}, and trying again with nothing else compiling didn't help. Close other programs and press Prepare game again: the files already built are kept, and fewer are compiled at once."
+    )
+}
+
+/// Beside the C files while a build that ran out of memory hasn't ended
+/// well: how many compilers the next build of them starts with (a
+/// number), then LOW_MEMORY_FAILED when the last build failed for memory
+/// (Homeport's window then runs the build again by itself). Gone after a
+/// build that succeeded.
+pub const LOW_MEMORY_FILE: &str = "swrc_low_memory.txt";
+pub const LOW_MEMORY_FAILED: &str = "failed";
+
+fn read_low_memory_jobs(dir: &Path) -> Option<usize> {
+    std::fs::read_to_string(dir.join(LOW_MEMORY_FILE)).ok()?.split_whitespace().next()?.parse::<usize>().ok().filter(|n| *n >= 1)
+}
+
+fn write_low_memory_jobs(dir: &Path, jobs: usize, failed: bool) {
+    let _ = std::fs::write(dir.join(LOW_MEMORY_FILE), format!("{}{}\n", jobs.max(1), if failed { format!(" {LOW_MEMORY_FAILED}") } else { String::new() }));
+}
+
+/// A compiler running here, for the valve: `stop` set ends it (run_watched).
+struct RunningCompiler {
+    src: String,
+    started: std::time::Instant,
+    stop: std::sync::atomic::AtomicBool,
+}
+
+fn stopped_for_memory(r: &std::io::Result<Option<(bool, String)>>) -> bool {
+    matches!(r, Ok(Some((false, out))) if out == STOPPED_FOR_MEMORY)
+}
+
+/// How long free memory must stay under the critical mark before a
+/// compiler is stopped, and the pause before the next one is.
+const CRITICAL_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+const STOP_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Decides when a running compiler is stopped to free memory: free memory
+/// under `critical` for CRITICAL_FOR without a break, more than one
+/// compiler running (the last one is never stopped: a build always goes
+/// on), and STOP_EVERY since the last stop (its memory takes a moment to
+/// come back).
+#[derive(Default)]
+struct Valve {
+    critical_since: Option<std::time::Instant>,
+    last_stop: Option<std::time::Instant>,
+}
+
+impl Valve {
+    fn step(&mut self, now: std::time::Instant, free: Option<u64>, critical: u64, running: usize) -> bool {
+        if !free.is_some_and(|f| f < critical) {
+            self.critical_since = None;
+            return false;
+        }
+        let since = *self.critical_since.get_or_insert(now);
+        if now.duration_since(since) < CRITICAL_FOR || running < 2 || self.last_stop.is_some_and(|t| now.duration_since(t) < STOP_EVERY) {
+            return false;
+        }
+        self.last_stop = Some(now);
+        true
+    }
+}
+
+/// Free memory as one build saw it: the least there was, when it was last
+/// short, and whether a compiler was stopped or failed for it.
+struct Pressure {
+    /// Under this, memory is short: a compiler that fails then may have
+    /// failed for that (half the margin, as the "almost full" note).
+    short: u64,
+    /// Under this, something is about to give: a compiler is stopped (a
+    /// quarter of the margin: 0.5 GB on a 16 GB machine).
+    critical: u64,
+    born: std::time::Instant,
+    lowest: std::sync::atomic::AtomicU64,
+    /// Milliseconds after `born` when memory was last short, plus one (0: never).
+    last_short: std::sync::atomic::AtomicU64,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl Pressure {
+    fn new(margin: u64) -> Pressure {
+        Pressure {
+            short: margin / 2,
+            critical: (margin / 4).max(256 * MB),
+            born: std::time::Instant::now(),
+            lowest: std::sync::atomic::AtomicU64::new(u64::MAX),
+            last_short: Default::default(),
+            failed: Default::default(),
+        }
+    }
+
+    fn sample(&self, free: Option<u64>) {
+        use std::sync::atomic::Ordering;
+        let Some(free) = free else { return };
+        self.lowest.fetch_min(free, Ordering::Relaxed);
+        if free < self.short {
+            self.last_short.store(self.born.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether memory was short at some moment since `t`.
+    fn short_since(&self, t: std::time::Instant) -> bool {
+        let last = self.last_short.load(std::sync::atomic::Ordering::Relaxed);
+        last > 0 && last > t.saturating_duration_since(self.born).as_millis() as u64
+    }
+
+    fn note_failure(&self) {
+        self.failed.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn failed(&self) -> bool {
+        self.failed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn lowest(&self) -> Option<u64> {
+        Some(self.lowest.load(std::sync::atomic::Ordering::Relaxed)).filter(|l| *l != u64::MAX)
+    }
+
+    fn lowest_words(&self) -> String {
+        self.lowest().map_or("free memory unknown".to_string(), |l| format!("{:.1} GB free at the least", l as f64 / GB as f64))
+    }
+
+    /// Runs `f` with free memory sampled twice a second meanwhile (where
+    /// no progress loop does it: the files built alone, the link).
+    fn watching<T>(&self, gate: &MemGate, f: impl FnOnce() -> T) -> T {
+        let on = std::sync::atomic::AtomicBool::new(true);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while on.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.sample(gate.available());
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            });
+            let r = f();
+            on.store(false, std::sync::atomic::Ordering::SeqCst);
+            r
+        })
+    }
+}
+
+/// Waits, at most `max`, until `need` bytes of memory are free (at once
+/// where free memory can't be read).
+fn wait_for_memory(gate: &MemGate, need: u64, max: std::time::Duration, pressure: &Pressure) {
+    let began = std::time::Instant::now();
+    let mut said = false;
+    while let Some(free) = gate.available().filter(|_| gate.check) {
+        pressure.sample(Some(free));
+        if free >= need || began.elapsed() >= max {
+            break;
+        }
+        if !said {
+            said = true;
+            eprintln!(
+                "waiting for memory: {:.1} GB free, {:.1} GB wanted before the next compile (closing other programs helps)",
+                free as f64 / GB as f64,
+                need as f64 / GB as f64
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
 
 /// MSVC's own out-of-memory errors: C1060 "compiler is out of heap space",
@@ -2037,7 +3122,7 @@ fn parse_light_list(text: &str) -> Vec<LightFile> {
 pub fn light_summary(files: &[LightFile]) -> String {
     let names: Vec<String> = files.iter().map(|f| format!("{} ({})", f.src, f.level.name())).collect();
     format!(
-        "{} file{} built with lighter optimisation: game may run slower; rebuild when the PC is quiet: {}",
+        "{} file{} built with lighter optimisation (the game works; rebuilding later when the machine is idle can make it a little faster): {}",
         files.len(),
         if files.len() == 1 { "" } else { "s" },
         names.join(", ")
@@ -2191,6 +3276,10 @@ thread_local! {
     /// The most memory the last compiler run_limited ran on this thread
     /// committed (Windows; None elsewhere or when unknown).
     static LAST_PEAK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// How the compiler last run by run_watched on this thread ended
+    /// ("exit status: 1", "signal: 11 (SIGSEGV)"); None when it was stopped
+    /// here or never started.
+    static LAST_END: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The most memory a finished process committed.
@@ -2205,17 +3294,44 @@ fn peak_commit(child: &std::process::Child) -> Option<u64> {
 
 /// Runs `cmd`, collecting its output; None when it was still running after
 /// `limit` (it is stopped). Some((succeeded, stdout + stderr)) otherwise.
-pub(crate) fn run_limited(mut cmd: Command, limit: Option<Limit>) -> std::io::Result<Option<(bool, String)>> {
+pub(crate) fn run_limited(cmd: Command, limit: Option<Limit>) -> std::io::Result<Option<(bool, String)>> {
+    run_watched(cmd, limit, None)
+}
+
+/// What run_watched says of a compiler it stopped because `stop` was set
+/// (memory ran out, see Valve): not a failure of the file.
+const STOPPED_FOR_MEMORY: &str = "stopped to free memory";
+
+/// Whether a compiler's end was a kill from outside: signal 9, or 137
+/// from a launcher that passes it on (the Steam Deck's build container).
+/// With nothing asked of it here, that is the system's out-of-memory guard.
+fn was_killed(status: &std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal() == Some(libc::SIGKILL) || status.code() == Some(137)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        false
+    }
+}
+
+/// run_limited, and stopped as soon as `stop` is set (the result is then
+/// Some((false, STOPPED_FOR_MEMORY))).
+pub(crate) fn run_watched(mut cmd: Command, limit: Option<Limit>, stop: Option<&std::sync::atomic::AtomicBool>) -> std::io::Result<Option<(bool, String)>> {
     LAST_PEAK.with(|p| p.set(None));
+    LAST_END.with(|e| *e.borrow_mut() = None);
     use std::io::Read;
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    // Its own process group, so stopping it reaches everything it started:
-    // on a Steam Deck the compiler runs in the build container behind
-    // wrappers and `podman exec`, which passes the signal in. Killing only
-    // the first process left the compiler running for hours, its output
-    // pipes open, and this waiting for them.
+    // Its own process group, so stopping it reaches everything it started
+    // on this side (wrappers, gcc's cc1, the portable compiler's clang).
+    // Killing only the first process left the compiler running for hours,
+    // its output pipes open, and this waiting for them. The compiler in a
+    // Steam Deck's build container is in no group of ours: see cc_run.
     #[cfg(unix)]
-    if limit.is_some() {
+    if limit.is_some() || stop.is_some() {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
@@ -2231,9 +3347,21 @@ pub(crate) fn run_limited(mut cmd: Command, limit: Option<Limit>) -> std::io::Re
         }
         cmd.env(stop_on_term::OWNER, std::process::id().to_string());
     }
+    // This one compile, for the processes it becomes wherever they run.
+    // For the log, and to know its processes by: the file (the last argument).
+    let name = cmd.get_args().last().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    let mut seen = cc_run::Seen::new(&name);
+    #[cfg(target_os = "linux")]
+    cmd.env(cc_run::RUN, &seen.mark);
+    #[cfg(not(target_os = "linux"))]
+    let mut seen = Seen::default();
     let mut child = cmd.spawn()?;
     #[cfg(windows)]
     compiler_job::admit(&child);
+    // After the shared job: this one nests inside it.
+    #[cfg(windows)]
+    seen.hold(&child);
     // Drain both pipes while it runs, so a chatty compiler can't block.
     let mut out = child.stdout.take();
     let mut err = child.stderr.take();
@@ -2253,8 +3381,6 @@ pub(crate) fn run_limited(mut cmd: Command, limit: Option<Limit>) -> std::io::Re
             s
         }),
     ];
-    // For the log: the file (the last argument).
-    let name = cmd.get_args().last().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
     let started = std::time::Instant::now();
     let mut cpu = None;
     let mut polls = 0u32;
@@ -2265,24 +3391,31 @@ pub(crate) fn run_limited(mut cmd: Command, limit: Option<Limit>) -> std::io::Re
             LAST_PEAK.with(|p| p.set(peak_commit(&child)));
             break Some(status);
         }
+        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst)) {
+            stop_tree(&mut child, &seen);
+            return Ok(Some((false, STOPPED_FOR_MEMORY.to_string())));
+        }
         if let Some(l) = limit {
             // The compiler's own time, about once a second.
             if polls.is_multiple_of(5) {
-                cpu = cpu_time(&child);
+                cpu = cpu_time(&child, &mut seen);
             }
             polls += 1;
             let wall = started.elapsed();
             if over_limit(l, wall, cpu) {
                 let used = cpu.map_or("unknown".to_string(), |c| format!("{:.0} s", c.as_secs_f64()));
-                eprintln!("{name}: stopped after {used} of compiler time, {:.0} s on the clock", wall.as_secs_f64());
-                stop_tree(&mut child);
+                eprintln!("{name}: taking too long this way ({used} of compiler time, {:.0} s on the clock): trying it another way", wall.as_secs_f64());
+                stop_tree(&mut child, &seen);
                 break None;
             }
-            if !said_busy && wall >= l.cpu && l.wall > l.cpu {
+            // (Not for a compiler a second or two short of its limit: with
+            // the Steam Deck's compiler time seen, every file that was
+            // about to be stopped said it was kept first.)
+            if !said_busy && wall >= l.cpu && l.wall > l.cpu && cpu.is_none_or(|c| c < l.cpu * 9 / 10) {
                 said_busy = true;
                 let used = cpu.map_or(0.0, |c| c.as_secs_f64());
                 eprintln!(
-                    "{name}: {:.0} s on the clock but {used:.0} s of compiler time: the PC is busy, it keeps its optimisation",
+                    "{name}: {:.0} s on the clock but {used:.0} s of compiler time: the machine is busy, so the file keeps its full optimisation",
                     wall.as_secs_f64()
                 );
             }
@@ -2304,7 +3437,42 @@ pub(crate) fn run_limited(mut cmd: Command, limit: Option<Limit>) -> std::io::Re
     {
         text = format!("the compiler stopped without a message ({s}): probably out of memory");
     }
+    // Killed, whatever its launchers printed on the way out (the Deck's
+    // container tools say a line of their own): the same.
+    if let Some(s) = status
+        && was_killed(&s)
+        && !text.contains("probably out of memory")
+    {
+        text = format!("{}\nthe compiler was killed ({s}): probably out of memory", text.trim_end());
+    }
+    LAST_END.with(|e| *e.borrow_mut() = status.map(|s| s.to_string()));
     Ok(status.map(|s| (s.success(), text)))
+}
+
+/// For the log, when a compile is given up on at this optimisation: how
+/// the compiler ended and the lines that tell why, so a crash of the
+/// compiler can be told from a kill, a stop from outside or a launcher's
+/// error ("the compiler crashed" alone said none of it: on a Steam Deck
+/// twelve pieces of Animal Crossing 3.0.3 went to -O0 and nobody could
+/// say why).
+fn compiler_said(out: &str, end: Option<&str>) -> String {
+    // A crash report ends in a stack dump (addresses, then where the
+    // reproduction files went): the lines that name the error, the pass
+    // and the function come first, so those are kept, then the end.
+    let lines: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let telling = |l: &&&str| {
+        let s = l.to_ascii_lowercase();
+        ["error", "assertion", "running pass", "stack dump", "killed", "signal", "out of memory"].iter().any(|w| s.contains(w))
+    };
+    let mut keep: Vec<&str> = lines.iter().filter(telling).take(4).copied().collect();
+    for l in lines.iter().rev().take(3).rev() {
+        if !keep.contains(l) {
+            keep.push(l);
+        }
+    }
+    let said = keep.iter().map(|l| l.chars().take(240).collect::<String>()).collect::<Vec<_>>().join(" | ");
+    let said = if said.is_empty() { "nothing".to_string() } else { said };
+    format!("{}; it said: {said}", end.unwrap_or("end unknown"))
 }
 
 /// How long a compile may run before it is stopped (see over_limit).
@@ -2360,7 +3528,7 @@ fn over_limit(limit: Limit, wall: std::time::Duration, cpu: Option<std::time::Du
 
 /// The CPU time (user and kernel) a running compiler has used so far.
 #[cfg(windows)]
-fn cpu_time(child: &std::process::Child) -> Option<std::time::Duration> {
+fn cpu_time(child: &std::process::Child, _seen: &mut Seen) -> Option<std::time::Duration> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::GetProcessTimes;
@@ -2375,10 +3543,15 @@ fn cpu_time(child: &std::process::Child) -> Option<std::time::Duration> {
 }
 
 /// Linux: every process of the compiler's process group (its own, see
-/// run_limited: gcc runs cc1 as a child), with their finished children.
+/// run_limited: gcc runs cc1 as a child), with their finished children,
+/// and the processes of this compile outside the group (see cc_run: on a
+/// Steam Deck clang runs in the build container, and the group's wrappers
+/// use a second of processor time in all, so every file was judged by the
+/// clock there: "1 s of compiler time, 300 s on the clock").
 #[cfg(target_os = "linux")]
-fn cpu_time(child: &std::process::Child) -> Option<std::time::Duration> {
+fn cpu_time(child: &std::process::Child, seen: &mut Seen) -> Option<std::time::Duration> {
     let group = child.id() as u64;
+    let outside = seen.outside();
     // SAFETY: sysconf has no preconditions.
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     let hz = if hz > 0 { hz as u64 } else { 100 };
@@ -2391,7 +3564,7 @@ fn cpu_time(child: &std::process::Child) -> Option<std::time::Duration> {
         }
         let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else { continue };
         if let Some((pgrp, t)) = parse_proc_stat(&stat)
-            && pgrp == group
+            && (pgrp == group || name.to_str().and_then(|n| n.parse::<libc::pid_t>().ok()).is_some_and(|pid| outside.contains(&pid)))
         {
             ticks += t;
             seen = true;
@@ -2414,29 +3587,200 @@ fn parse_proc_stat(stat: &str) -> Option<(u64, u64)> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn cpu_time(_child: &std::process::Child) -> Option<std::time::Duration> {
+fn cpu_time(_child: &std::process::Child, _seen: &mut Seen) -> Option<std::time::Duration> {
     None
 }
 
-/// Stops a compiler run by run_limited and what it started: its process
-/// group asked first (TERM, which `podman exec` passes into the container),
-/// then killed.
-fn stop_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let pg = child.id() as libc::pid_t;
-        unsafe { libc::kill(-pg, libc::SIGTERM) };
-        let asked = std::time::Instant::now();
-        while asked.elapsed() < std::time::Duration::from_secs(5) {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+/// Stops a compiler run by run_limited and everything it became: its
+/// process group and, on Linux, the processes of this compile outside it
+/// (see cc_run) are asked first (TERM), then killed. Back only when they
+/// are gone, so the memory they held is free for whoever looks next (the
+/// memory gate, the lighter try of the same file).
+#[cfg(unix)]
+fn stop_tree(child: &mut std::process::Child, seen: &Seen) {
+    let pg = child.id() as libc::pid_t;
+    #[cfg(target_os = "linux")]
+    let others = || seen.pids();
+    #[cfg(not(target_os = "linux"))]
+    let others = || {
+        let _ = seen;
+        Vec::<libc::pid_t>::new()
+    };
+    let asked = std::time::Instant::now();
+    let mut told: Vec<libc::pid_t> = Vec::new();
+    let mut gone = false;
+    unsafe { libc::kill(-pg, libc::SIGTERM) };
+    // Five seconds to end by themselves, three more for the kill to land.
+    while asked.elapsed() < std::time::Duration::from_secs(8) {
+        let kill = asked.elapsed() >= std::time::Duration::from_secs(5);
+        if kill {
+            unsafe { libc::kill(-pg, libc::SIGKILL) };
         }
-        unsafe { libc::kill(-pg, libc::SIGKILL) };
+        let left = others();
+        for pid in &left {
+            // TERM once each, KILL as often as it takes.
+            if kill || !told.contains(pid) {
+                told.push(*pid);
+                unsafe { libc::kill(*pid, if kill { libc::SIGKILL } else { libc::SIGTERM }) };
+            }
+        }
+        gone = gone || matches!(child.try_wait(), Ok(Some(_)));
+        if gone && left.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    unsafe { libc::kill(-pg, libc::SIGKILL) };
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Windows: the compiler and every process it started (see cc_tree).
+#[cfg(not(unix))]
+fn stop_tree(child: &mut std::process::Child, seen: &Seen) {
+    #[cfg(windows)]
+    seen.end();
+    #[cfg(not(windows))]
+    let _ = seen;
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// One running compile's processes, to stop them all and (Linux) to add
+/// up their time.
+#[cfg(target_os = "linux")]
+type Seen = cc_run::Seen;
+#[cfg(windows)]
+type Seen = cc_tree::Seen;
+#[cfg(not(any(windows, target_os = "linux")))]
+type Seen = ();
+
+/// One compile's processes on Windows: a job of its own (inside the one
+/// all compilers share, see compiler_job), so a compiler driver that runs
+/// the real compiler as a second process is stopped with it. Killing only
+/// the first process left the second one running, with its memory.
+#[cfg(windows)]
+mod cc_tree {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject};
+
+    /// The job's handle (0: none, only the first process is known).
+    #[derive(Default)]
+    pub struct Seen(isize);
+
+    impl Seen {
+        /// Puts a compiler just started into a new job; what it starts
+        /// from now on is in it too.
+        pub fn hold(&mut self, child: &std::process::Child) {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: the handles are the child's (open while it lives)
+            // and the job's own, closed here or in drop.
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return;
+                }
+                if AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+                    CloseHandle(job);
+                    return;
+                }
+                self.0 = job as isize;
+            }
+        }
+
+        /// Ends every process in the job.
+        pub fn end(&self) {
+            if self.0 != 0 {
+                // SAFETY: the job's handle is open until drop.
+                unsafe { TerminateJobObject(self.0 as _, 1) };
+            }
+        }
+    }
+
+    impl Drop for Seen {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: opened in hold, closed once.
+                unsafe { CloseHandle(self.0 as _) };
+            }
+        }
+    }
+}
+
+/// One compile's processes on Linux, wherever they run. On a Steam Deck
+/// the compiler runs in the build container: `distrobox enter` hands the
+/// command to the container's own process tree, so clang is no child of
+/// the launcher, in no process group of ours, and a signal to the launcher
+/// (or its end) never reaches it. A compile "stopped" at its time limit or
+/// to free memory went on in there for up to an hour holding 1-3 GB: the
+/// memory gate counted on memory that never came back, the lighter try of
+/// the file ran beside the first, and the first could write its object
+/// file after the lighter one was recorded (so the next Prepare compiled
+/// it again). The container shares the computer's process list and passes
+/// the environment on: each compile carries a mark of its own there, and
+/// its processes are found by it (as stop_on_term finds a whole build's).
+///
+/// The mark alone is not enough to stop a process for: when the container
+/// was down and this compile's `distrobox enter` started it, the
+/// container's own keeper (conmon) has the starter's whole environment,
+/// mark included, and stopping it would end the container under every
+/// other compile. A process of the compile also names the compiled file
+/// on its command line (clang, `timeout ... clang`, the launchers): only
+/// those are counted and stopped.
+#[cfg(target_os = "linux")]
+mod cc_run {
+    /// The compile a process belongs to: "<build's process id>-<number>".
+    pub const RUN: &str = "SWRC_CC_RUN";
+
+    pub struct Seen {
+        pub mark: String,
+        /// The file compiled (the command's last argument).
+        file: String,
+        /// The compile's processes as last found.
+        known: Vec<libc::pid_t>,
+        looks: u32,
+    }
+
+    impl Seen {
+        pub fn new(file: &str) -> Seen {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Seen { mark: format!("{}-{n}", std::process::id()), file: file.to_string(), known: Vec::new(), looks: 0 }
+        }
+
+        /// The running processes of this compile, in its process group or not.
+        pub fn pids(&self) -> Vec<libc::pid_t> {
+            let named = |pid: &libc::pid_t| {
+                let file = self.file.as_bytes();
+                file.is_empty() || std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.windows(file.len()).any(|w| w == file))
+            };
+            super::marked(RUN, &self.mark).into_iter().filter(named).collect()
+        }
+
+        /// The marked processes, for the compiler's time (asked about once
+        /// a second). Every process's environment is read only every
+        /// fifth time; between, the known ones are taken as they are (one
+        /// that ended is simply not there to count).
+        pub fn outside(&mut self) -> &[libc::pid_t] {
+            if self.looks.is_multiple_of(5) {
+                self.known = self.pids();
+            }
+            self.looks += 1;
+            &self.known
+        }
+    }
+}
+
+/// The running processes (not this one) with `var`=`value` in their
+/// environment. Another user's can't be read and are never ours.
+#[cfg(target_os = "linux")]
+fn marked(var: &str, value: &str) -> Vec<libc::pid_t> {
+    let mark = format!("{var}={value}");
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
+        .filter(|pid| *pid != std::process::id() as libc::pid_t)
+        .filter(|pid| std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == mark.as_bytes())))
+        .collect()
 }
 
 /// Runs a compiler over `sources`, reporting "compile" progress by the bytes
@@ -2601,12 +3945,7 @@ mod stop_on_term {
 
     /// The running processes marked as `owner`'s.
     fn owned(owner: &str) -> Vec<libc::pid_t> {
-        let mark = format!("{OWNER}={owner}");
-        let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
-        all.filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
-            .filter(|pid| *pid != std::process::id() as libc::pid_t)
-            .filter(|pid| std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == mark.as_bytes())))
-            .collect()
+        super::marked(OWNER, owner)
     }
 
     /// Asks them to stop, for two seconds, then kills what is left.
@@ -2973,6 +4312,13 @@ impl SimMemory {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Free memory as a test's build sees it on its own thread (where
+    /// run_parallel watches it; the compilers' threads see the real one).
+    static FREE_FOR_TEST: std::cell::Cell<Option<fn() -> u64>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) struct MemTicket<'a> {
     gate: &'a MemGate,
     est: u64,
@@ -3076,6 +4422,10 @@ impl MemGate {
 
     /// Free memory now (the pretended machine's with SWRC_TEST_MEM_*).
     fn available(&self) -> Option<u64> {
+        #[cfg(test)]
+        if let Some(f) = FREE_FOR_TEST.with(|t| t.get()) {
+            return Some(f());
+        }
         let real = memory_status().map(|m| m.1)?;
         Some(self.sim.map_or(real, |s| s.avail(real)))
     }
@@ -3197,7 +4547,7 @@ mod slow_tests {
         let target = "x86_64-unknown-linux-gnu";
         let tool = cc::Build::new().compiler(&slow).target(target).host(target).opt_level(2).cargo_metadata(false).get_compiler();
         // As in a player's Sword log (0.4.7 Deck, Windows PC): 35 files,
-        // swrc_glue.c among them, "stopped after 0-1 s of compiler time, 300
+        // swrc_glue.c among them, "0-1 s of compiler time, 300
         // s on the clock", then again at 900 s, then built without
         // optimisation here, 297 minutes in all.
         let sources: Vec<String> = (0..39).map(|i| format!("swrc_funcs_{i}.c")).chain(["swrc_glue.c".to_string()]).collect();
@@ -3426,6 +4776,453 @@ mod slow_tests {
     }
 
     #[test]
+    fn a_compiler_is_stopped_when_memory_stays_full() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let critical = GB / 2;
+        let mut v = Valve::default();
+        // Plenty free, or unknown: nothing.
+        assert!(!v.step(at(0), Some(8 * GB), critical, 7));
+        assert!(!v.step(at(500), None, critical, 7));
+        // Full, but only for a moment (a compiler ended and gave it back).
+        assert!(!v.step(at(1000), Some(100 * MB), critical, 7));
+        assert!(!v.step(at(2000), Some(100 * MB), critical, 7));
+        assert!(!v.step(at(2500), Some(3 * GB), critical, 7));
+        assert!(!v.step(at(5000), Some(100 * MB), critical, 7));
+        // Full for three seconds: the one started last is stopped...
+        assert!(!v.step(at(7500), Some(100 * MB), critical, 7));
+        assert!(v.step(at(8000), Some(100 * MB), critical, 7));
+        // ...and the next only 15 s later, should it still be full.
+        assert!(!v.step(at(9000), Some(100 * MB), critical, 6));
+        assert!(!v.step(at(22_000), Some(0), critical, 6));
+        assert!(v.step(at(23_000), Some(0), critical, 6));
+        // The last compiler is never stopped: the build goes on.
+        assert!(!v.step(at(60_000), Some(0), critical, 1));
+        assert!(!v.step(at(90_000), Some(0), critical, 0));
+    }
+
+    #[test]
+    fn memory_that_was_short_is_remembered() {
+        use std::time::Duration;
+        // A 16 GB machine keeps 2 GB: short under 1 GB, critical under 0.5 GB.
+        let p = Pressure::new(memory_margin(Some(15 * GB)));
+        assert_eq!((p.short, p.critical), (GB, GB / 2));
+        // A 64 GB one keeps 6.4 GB.
+        assert_eq!(Pressure::new(memory_margin(Some(64 * GB))).critical, 64 * GB / 40);
+        let before = std::time::Instant::now();
+        assert!(!p.short_since(before) && p.lowest().is_none() && !p.failed());
+        p.sample(None);
+        p.sample(Some(6 * GB));
+        assert!(!p.short_since(before));
+        assert_eq!(p.lowest(), Some(6 * GB));
+        std::thread::sleep(Duration::from_millis(20));
+        p.sample(Some(300 * MB));
+        p.sample(Some(5 * GB));
+        assert!(p.short_since(before));
+        assert_eq!(p.lowest(), Some(300 * MB));
+        assert_eq!(p.lowest_words(), "0.3 GB free at the least");
+        // A compile started after memory came back wasn't touched by it.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!p.short_since(std::time::Instant::now()));
+        // The words Homeport's window reads as "out of memory".
+        let said = ran_out_of_memory_words("compiling", p.lowest(), Some(15 * GB));
+        assert!(said.starts_with("The computer ran out of memory while compiling (free memory fell to 0.3 GB of 15.0 GB)"), "{said}");
+    }
+
+    #[test]
+    fn a_build_out_of_memory_starts_the_next_with_fewer() {
+        let dir = std::env::temp_dir().join(format!("swrc-lowmem-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_low_memory_jobs(&dir), None);
+        write_low_memory_jobs(&dir, 3, false);
+        assert_eq!(read_low_memory_jobs(&dir), Some(3));
+        write_low_memory_jobs(&dir, 0, true);
+        assert_eq!(read_low_memory_jobs(&dir), Some(1));
+        assert_eq!(std::fs::read_to_string(dir.join(LOW_MEMORY_FILE)).unwrap(), "1 failed\n");
+        std::fs::write(dir.join(LOW_MEMORY_FILE), "many\n").unwrap();
+        assert_eq!(read_low_memory_jobs(&dir), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_kill_is_told_from_an_error() {
+        let run = |script: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", script]);
+            run_limited(c, None).unwrap().unwrap()
+        };
+        // Killed with a line of the launcher's own before it (a container's
+        // tools), killed in silence, and 137 passed on by a launcher.
+        for script in ["echo 'Error: something the container said' >&2; kill -9 $$", "kill -9 $$", "echo x; exit 137"] {
+            let (ok, out) = run(script);
+            assert!(!ok && out.contains("probably out of memory"), "{script}: {out}");
+        }
+        // An error in the code stays what it is.
+        let (ok, out) = run("echo 'a.c:1:1: error: nope' >&2; exit 1");
+        assert!(!ok && !out.contains("out of memory"), "{out}");
+        // Stopped by the valve: said so, and its group with it.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let t = std::time::Instant::now();
+        let r = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let mut c = Command::new("sh");
+            c.args(["-c", "sleep 60 & wait"]);
+            run_watched(c, None, Some(&stop))
+        });
+        assert!(stopped_for_memory(&r), "{r:?}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?}", t.elapsed());
+    }
+
+    /// The Steam Deck's build container, as far as stopping goes: the
+    /// compiler runs in another session, no child of the launcher and in
+    /// no process group of ours, and ignores being asked nicely once.
+    /// Stopped for memory or at its time limit, nothing of the compile is
+    /// left running, and the call is back only when it is gone. What only
+    /// carries the compile's mark (the container's keeper, when this
+    /// compile started the container) is left alone.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_stopped_compile_leaves_nothing_running_outside_its_group() {
+        let id = format!("deckkill-{}", std::process::id());
+        let left = |which: &str| marked("SWRC_TEST_COMPILE", &format!("{id}-{which}")).len();
+        // sh <launcher> <file>: the launcher stays (as `distrobox enter`
+        // does) while the "compiler" (`before`; tail ... <file>) and the
+        // "keeper" (no file on its command line) run detached from it.
+        let cmd = |which: &str, before: &str| {
+            let mut c = Command::new("sh");
+            let script = format!(
+                "setsid sh -c '{before} exec tail -f /dev/null \"$1\"' cc \"$1\" > /dev/null 2>&1 < /dev/null &\nsetsid tail -f /dev/null > /dev/null 2>&1 < /dev/null &\nsleep 300"
+            );
+            c.args(["-c", &script, "launcher", &format!("{id}-{which}.c")]);
+            c.env("SWRC_TEST_COMPILE", format!("{id}-{which}"));
+            c
+        };
+        let end = |which: &str| {
+            for pid in marked("SWRC_TEST_COMPILE", &format!("{id}-{which}")) {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        };
+        // Stopped to free memory.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let t = std::time::Instant::now();
+        let r = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                assert!(left("mem") >= 3, "the test's compiler didn't start");
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            run_watched(cmd("mem", ""), None, Some(&stop))
+        });
+        assert!(stopped_for_memory(&r), "{r:?}");
+        assert_eq!(left("mem"), 1, "only the keeper stays");
+        assert!(t.elapsed() < std::time::Duration::from_secs(4), "{:?}", t.elapsed());
+        end("mem");
+        // Past its limit, and deaf to TERM: killed.
+        let t = std::time::Instant::now();
+        let r = run_limited(cmd("limit", "trap \"\" TERM;"), Some(Limit::wall(std::time::Duration::from_secs(1))));
+        assert!(matches!(r, Ok(None)), "{r:?}");
+        assert_eq!(left("limit"), 1);
+        assert!(t.elapsed() < std::time::Duration::from_secs(12), "{:?}", t.elapsed());
+        end("limit");
+        // Another compile of the same build is left alone.
+        let mut other = cmd("other", "").spawn().unwrap();
+        let r = run_limited(cmd("limit2", ""), Some(Limit::wall(std::time::Duration::from_secs(1))));
+        assert!(matches!(r, Ok(None)), "{r:?}");
+        assert!(left("other") >= 3 && left("limit2") == 1);
+        end("other");
+        end("limit2");
+        let _ = other.wait();
+    }
+
+    /// The time of a compiler that runs outside the launcher's process
+    /// group (the Steam Deck's container) is seen: it read as "1 s" there
+    /// and every file was judged by the clock.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn compiler_time_outside_the_group_is_measured() {
+        use std::os::unix::process::CommandExt;
+        let file = format!("deckkill-time-{}.c", std::process::id());
+        let mut seen = cc_run::Seen::new(&file);
+        let mut c = Command::new("sh");
+        c.args(["-c", "setsid sh -c 'while :; do :; done' cc \"$1\" > /dev/null 2>&1 < /dev/null & sleep 300", "launcher", &file]);
+        c.env(cc_run::RUN, &seen.mark).process_group(0);
+        let mut child = c.spawn().unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let enough = |t: Option<std::time::Duration>| t.is_some_and(|t| t >= std::time::Duration::from_millis(300));
+        let mut t = cpu_time(&child, &mut seen);
+        while !enough(t) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            t = cpu_time(&child, &mut seen);
+        }
+        stop_tree(&mut child, &seen);
+        assert!(enough(t), "{t:?}");
+        assert!(seen.pids().is_empty());
+    }
+
+    /// Windows: a compiler driver's second process is stopped with it
+    /// (only the first was; the second went on with its memory).
+    #[test]
+    #[cfg(windows)]
+    fn a_stopped_compile_takes_its_second_process_with_it() {
+        let mark = std::env::temp_dir().join(format!("swrc-deckkill-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        // The "driver" (cmd) waits for the "compiler" (powershell), which
+        // would write the file after six seconds.
+        let mut c = Command::new("cmd");
+        c.args(["/c", "powershell", "-NoProfile", "-Command"]).arg(format!("Start-Sleep 6; Set-Content -LiteralPath '{}' x", mark.display()));
+        let r = run_limited(c, Some(Limit::wall(std::time::Duration::from_secs(2))));
+        assert!(matches!(r, Ok(None)), "{r:?}");
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        assert!(!mark.exists(), "the second process went on after the stop");
+    }
+
+    #[test]
+    fn a_crash_is_logged_with_what_the_compiler_said() {
+        let out = "PLEASE submit a bug report to https://github.com/llvm/llvm-project/issues/ and include the crash backtrace.\nStack dump:\n0.\tProgram arguments: clang -O1 -c x.c\n1.\t<eof> parser at end of file\n2.\tCode generation\n3.\tRunning pass 'Function Pass Manager' on module 'x.c'.\n4.\tRunning pass 'Machine Instruction Scheduler' on function '@swrc_f_1'\n #0 0x00007f llvm::sys::PrintStackTrace\n #1 0x00007f abort\nclang: error: clang frontend command failed with exit code 139 (use -v to see invocation)\nclang: note: diagnostic msg: /tmp/x-1.c\nclang: note: diagnostic msg: /tmp/x-1.sh\n";
+        let said = compiler_said(out, Some("exit status: 1"));
+        assert!(said.starts_with("exit status: 1; it said: "), "{said}");
+        assert!(said.contains("Machine Instruction Scheduler") && said.contains("exit code 139") && said.contains("x-1.sh"), "{said}");
+        assert!(!said.contains("PrintStackTrace"), "{said}");
+        // Killed, or nothing at all: said as it is.
+        let said = compiler_said("the compiler stopped without a message (exit status: 137): probably out of memory", Some("exit status: 137"));
+        assert!(said.starts_with("exit status: 137; it said: the compiler stopped without a message"), "{said}");
+        assert_eq!(compiler_said("\n \n", None), "end unknown; it said: nothing");
+        // A long line is cut, the log stays readable.
+        assert!(compiler_said(&"x".repeat(5000), Some("signal: 11 (SIGSEGV)")).len() < 300);
+    }
+
+    /// A compiler for the memory tests: clang, but a file named in `plan`
+    /// ("<file> <times> <how>" a line: kill, or fail = a launcher's error
+    /// after two seconds) goes wrong its first <times> compiles, and every
+    /// compile takes `sleep` seconds first. Each compile is a line in calls.log.
+    #[cfg(unix)]
+    fn memory_test_compiler(dir: &Path, clang: &Path, sleep: u32, plan: &str) -> cc::Tool {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(dir.join("plan.txt"), plan).unwrap();
+        let cc = bin.join("clang");
+        std::fs::write(
+            &cc,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" -c \"*) ;; *) exec {c} \"$@\";; esac\nfor a; do f=$a; done\necho \"$f\" >> calls.log\nn=$(grep -c \"^$f\\$\" calls.log)\nwhile read name times how; do\n  if [ \"$name\" = \"$f\" ] && [ \"$n\" -le \"$times\" ]; then\n    if [ \"$how\" = kill ]; then echo 'Error: something the container said' >&2; kill -9 $$; fi\n    sleep 2; echo 'Error: crun: the container could not start it' >&2; exit 1\n  fi\ndone < plan.txt\nsleep {sleep}\nexec {c} \"$@\"\n",
+                c = clang.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let target = "x86_64-unknown-linux-gnu";
+        cc::Build::new().compiler(&cc).target(target).host(target).opt_level(2).cargo_metadata(false).get_compiler()
+    }
+
+    #[cfg(unix)]
+    fn calls(dir: &Path, file: &str) -> usize {
+        std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default().lines().filter(|l| *l == file).count()
+    }
+
+    /// Memory fills up under the compilers (a Steam Deck, Animal Crossing
+    /// 3.0.3, game stats of 0.4.9: free memory at 0, the build failed
+    /// after 295 minutes): one compiler is stopped, its file waits and is
+    /// built when memory is back, and the build ends well.
+    #[test]
+    #[cfg(unix)]
+    fn a_build_that_fills_memory_stops_a_compiler_and_goes_on() {
+        let Some(clang) = crate::remote::helper_clang() else {
+            eprintln!("no clang here: skipped");
+            return;
+        };
+        if memory_status().is_none_or(|m| m.1 < 6 * GB) || std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+            eprintln!("too little memory free or one core: only one compiler at a time here: skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("swrc-valve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = memory_test_compiler(&dir, &clang, 5, "");
+        let sources: Vec<String> = (0..4).map(|i| format!("swrc_funcs_{i}.c")).collect();
+        for (i, s) in sources.iter().enumerate() {
+            std::fs::write(dir.join(s), format!("int f{i}(int a) {{ return a * {i}; }}\n")).unwrap();
+        }
+        // Full for the first seven seconds of this build, then free again.
+        static T0: OnceLock<std::time::Instant> = OnceLock::new();
+        T0.get_or_init(std::time::Instant::now);
+        FREE_FOR_TEST.with(|f| f.set(Some(|| if T0.get().unwrap().elapsed() < std::time::Duration::from_secs(7) { 100 * MB } else { 12 * GB })));
+        let r = run_parallel(&tool, &dir, &sources, &["-std=c11", "-w", "-O2", "-c", "-fPIC"], None, &|_| {}, &mut |_, _, _| {});
+        FREE_FOR_TEST.with(|f| f.set(None));
+        r.unwrap();
+        for s in &sources {
+            assert_eq!(&std::fs::read(dir.join(s).with_extension("o")).unwrap()[..4], b"\x7fELF", "{s}");
+        }
+        // One was stopped (after 3 s of full memory) and compiled again.
+        let all: usize = sources.iter().map(|s| calls(&dir, s)).sum();
+        assert_eq!(all, sources.len() + 1, "{}", std::fs::read_to_string(dir.join("calls.log")).unwrap());
+        // Built at the optimisation asked for, and nothing left for the next build.
+        assert!(!dir.join(LIGHT_LIST).exists() && !dir.join(LOW_MEMORY_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Compilers that the system kills, or that fail with some launcher's
+    /// words while memory is short, don't fail the build: their files are
+    /// built again alone at the end, with the optimisation asked for. An
+    /// error in the code is still a compiler error, not "out of memory".
+    #[test]
+    #[cfg(unix)]
+    fn compilers_lost_to_low_memory_are_run_again_alone() {
+        let Some(clang) = crate::remote::helper_clang() else {
+            eprintln!("no clang here: skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("swrc-lowmem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = memory_test_compiler(&dir, &clang, 0, "kill.c 1 kill\nbox.c 1 fail\n");
+        let sources: Vec<String> = ["a.c", "kill.c", "box.c", "wrong.c", "b.c"].iter().map(|s| s.to_string()).collect();
+        for (i, s) in sources.iter().enumerate() {
+            std::fs::write(dir.join(s), format!("int f{i}(int a) {{ return a * {i}; }}\n")).unwrap();
+        }
+        std::fs::write(dir.join("wrong.c"), "int w(int a) { return b; }\n").unwrap();
+        // Short of memory (not full: no compiler is stopped) for six seconds.
+        static T0: OnceLock<std::time::Instant> = OnceLock::new();
+        T0.get_or_init(std::time::Instant::now);
+        FREE_FOR_TEST.with(|f| f.set(Some(|| if T0.get().unwrap().elapsed() < std::time::Duration::from_secs(6) { mem_gate().margin * 3 / 8 } else { 12 * GB })));
+        let flags = ["-std=c11", "-w", "-O2", "-c", "-fPIC"];
+        let e = run_parallel(&tool, &dir, &sources, &flags, None, &|_| {}, &mut |_, _, _| {}).unwrap_err().to_string();
+        assert!(e.contains("undeclared identifier 'b'") && !e.contains("out of memory") && !e.contains("crun"), "{e}");
+        for s in ["a.c", "kill.c", "box.c", "b.c"] {
+            assert_eq!(&std::fs::read(dir.join(s).with_extension("o")).unwrap()[..4], b"\x7fELF", "{s}");
+        }
+        // Each lost one compiled twice; the wrong one at most twice (when
+        // memory was seen short at its first try).
+        assert_eq!((calls(&dir, "kill.c"), calls(&dir, "box.c"), calls(&dir, "a.c")), (2, 2, 1));
+        assert!((1..=2).contains(&calls(&dir, "wrong.c")));
+        assert!(!dir.join(LIGHT_LIST).exists() && !dir.join(LOW_MEMORY_FILE).exists());
+        std::fs::write(dir.join("wrong.c"), "int w(int a) { return a; }\n").unwrap();
+        run_parallel(&tool, &dir, &["wrong.c".to_string()], &flags, None, &|_| {}, &mut |_, _, _| {}).unwrap();
+        FREE_FOR_TEST.with(|f| f.set(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What isn't about the code is tried again: once in the queue (the
+    /// compiler started by itself first, which brings a stopped build
+    /// container back), then alone; a third failure is the build's.
+    #[test]
+    #[cfg(unix)]
+    fn a_launcher_that_fails_is_tried_again() {
+        assert!(not_the_code("Error: unable to start container \"homeport-build\": container state improper"));
+        assert!(not_the_code("Container homeport-build is not running.\nStarting container..."));
+        assert!(not_the_code("An error creating the exec session; the container is stopped"));
+        assert!(!not_the_code("swrc_funcs_3.c:10:5: error: use of undeclared identifier 'b'"));
+        assert!(!not_the_code("swrc_funcs_3.c(10): error C2065: 'b': undeclared identifier"));
+        assert!(!not_the_code("clang: error: unable to execute command: Killed"));
+        assert!(!not_the_code("PLEASE submit a bug report to https://x and include the crash backtrace"));
+        assert!(!not_the_code("LLVM ERROR: out of memory"));
+        assert!(!not_the_code("the compiler stopped without a message (signal: 9): probably out of memory"));
+        let Some(clang) = crate::remote::helper_clang() else {
+            eprintln!("no clang here: skipped");
+            return;
+        };
+        let flags = ["-std=c11", "-w", "-O2", "-c", "-fPIC"];
+        for (times, calls_then) in [(1, 2), (2, 3), (5, 5)] {
+            let dir = std::env::temp_dir().join(format!("swrc-launcher-{}-{times}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let tool = memory_test_compiler(&dir, &clang, 0, &format!("box.c {times} fail\n"));
+            let sources: Vec<String> = ["a.c", "box.c", "b.c"].iter().map(|s| s.to_string()).collect();
+            for (i, s) in sources.iter().enumerate() {
+                std::fs::write(dir.join(s), format!("int f{i}(int a) {{ return a * {i}; }}\n")).unwrap();
+            }
+            let r = run_parallel(&tool, &dir, &sources, &flags, None, &|_| {}, &mut |_, _, _| {});
+            assert_eq!(calls(&dir, "box.c"), calls_then, "{times} failures");
+            if times < 5 {
+                r.unwrap();
+                assert_eq!(&std::fs::read(dir.join("box.c").with_extension("o")).unwrap()[..4], b"\x7fELF");
+                assert!(!dir.join(LIGHT_LIST).exists(), "built lighter after {times} launcher failures");
+            } else {
+                // The queue, the queue again, then alone: as asked, lighter, none.
+                let e = r.unwrap_err().to_string();
+                assert!(e.contains("crun") && !e.contains("out of memory"), "{e}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The pieces of a giant granule (Animal Crossing 3.0.3 has 66) start
+    /// with lighter optimisation on Linux too, clang without its register
+    /// coalescer; other files keep what was asked for.
+    #[test]
+    #[cfg(unix)]
+    fn split_pieces_start_light_on_linux() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(clang) = crate::remote::helper_clang() else {
+            eprintln!("no clang here: skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("swrc-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let cc = bin.join("clang");
+        std::fs::write(&cc, format!("#!/bin/sh\ncase \" $* \" in *\" -c \"*) echo \"$*\" >> args.log;; esac\nexec {} \"$@\"\n", clang.display())).unwrap();
+        std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let target = "x86_64-unknown-linux-gnu";
+        let tool = cc::Build::new().compiler(&cc).target(target).host(target).opt_level(2).cargo_metadata(false).get_compiler();
+        std::fs::write(dir.join("swrc_funcs_1_p2.c"), format!("{SPLIT_MARK}\nint a(int x) {{ return x + 1; }}\n")).unwrap();
+        std::fs::write(dir.join("swrc_funcs_2.c"), "int b(int x) { return x + 2; }\n").unwrap();
+        let sources = ["swrc_funcs_1_p2.c".to_string(), "swrc_funcs_2.c".to_string()];
+        run_parallel(&tool, &dir, &sources, &["-std=c11", "-w", "-O2", "-c", "-fPIC"], None, &|_| {}, &mut |_, _, _| {}).unwrap();
+        let said = std::fs::read_to_string(dir.join("args.log")).unwrap();
+        let line = |f: &str| said.lines().find(|l| l.ends_with(f)).unwrap_or_else(|| panic!("{f} not compiled: {said}")).to_string();
+        let piece = line("swrc_funcs_1_p2.c");
+        // (The last -O counts: cc's own comes first.)
+        assert!(piece.rfind(" -O1 ") > piece.rfind(" -O2 ") && piece.contains("-mllvm -join-liveintervals=false") && piece.contains("-DSWRC_NO_FORCE_INLINE"), "{piece}");
+        let plain = line("swrc_funcs_2.c");
+        assert!(plain.contains(" -O2 ") && !plain.contains(" -O1 ") && !plain.contains("-mllvm"), "{plain}");
+        for s in &sources {
+            assert_eq!(&std::fs::read(dir.join(s).with_extension("o")).unwrap()[..4], b"\x7fELF", "{s}");
+        }
+        // Not in the list of files a busy machine left lighter: it is how they are built.
+        assert!(!dir.join(LIGHT_LIST).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file whose compiler is killed every time, alone too: the build
+    /// fails as out of memory (not "compiler failed"), the next build of
+    /// it starts with fewer compilers, and one that ends well forgets that.
+    #[test]
+    #[cfg(unix)]
+    fn out_of_memory_to_the_end_is_said_and_remembered() {
+        let Some(clang) = crate::remote::helper_clang() else {
+            eprintln!("no clang here: skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("swrc-oom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The first try, then alone: as asked, lighter, without optimisation.
+        let tool = memory_test_compiler(&dir, &clang, 0, "kill.c 4 kill\n");
+        let sources: Vec<String> = ["a.c", "kill.c"].iter().map(|s| s.to_string()).collect();
+        for (i, s) in sources.iter().enumerate() {
+            std::fs::write(dir.join(s), format!("int f{i}(int a) {{ return a * {i}; }}\n")).unwrap();
+        }
+        let flags = ["-std=c11", "-w", "-O2", "-c", "-fPIC"];
+        let e = run_parallel(&tool, &dir, &sources, &flags, None, &|_| {}, &mut |_, _, _| {}).unwrap_err().to_string();
+        assert!(e.starts_with(&format!("C build failed: {RAN_OUT_OF_MEMORY}compiling")), "{e}");
+        assert_eq!(calls(&dir, "kill.c"), 4);
+        assert!(read_low_memory_jobs(&dir).is_some_and(|n| n >= 1));
+        assert!(std::fs::read_to_string(dir.join(LOW_MEMORY_FILE)).unwrap().contains(LOW_MEMORY_FAILED));
+        // Pressed Prepare again: only the lost file is compiled, and it works.
+        run_parallel(&tool, &dir, &["kill.c".to_string()], &flags, None, &|_| {}, &mut |_, _, _| {}).unwrap();
+        assert_eq!(read_low_memory_jobs(&dir), None);
+        assert_eq!(&std::fs::read(dir.join("kill.c").with_extension("o")).unwrap()[..4], b"\x7fELF");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn slow_files_go_by_compiler_time() {
         use std::time::Duration;
         let m = |n: u64| Duration::from_secs(n * 60);
@@ -3480,10 +5277,14 @@ mod slow_tests {
         let mut child = c.spawn().unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let enough = |t: Option<std::time::Duration>| t.is_some_and(|t| t >= std::time::Duration::from_millis(300));
-        let mut t = cpu_time(&child);
+        #[cfg(target_os = "linux")]
+        let mut seen = cc_run::Seen::new("");
+        #[cfg(not(target_os = "linux"))]
+        let mut seen = Seen::default();
+        let mut t = cpu_time(&child, &mut seen);
         while !enough(t) && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            t = cpu_time(&child);
+            t = cpu_time(&child, &mut seen);
         }
         let _ = child.kill();
         let _ = child.wait();
@@ -3502,7 +5303,7 @@ mod slow_tests {
             ]
         );
         let s = light_summary(&files);
-        assert!(s.starts_with("2 files built with lighter optimisation: game may run slower; rebuild when the PC is quiet"), "{s}");
+        assert!(s.starts_with("2 files built with lighter optimisation (the game works; rebuilding later when the machine is idle can make it a little faster): "), "{s}");
         assert!(s.ends_with("swrc_funcs_42.c (O1), swrc_funcs_7.c (O0)"), "{s}");
         assert_eq!(minutes(std::time::Duration::from_secs(300)), "5 min");
         assert_eq!(minutes(std::time::Duration::from_secs(90)), "90 s");
@@ -3518,12 +5319,23 @@ mod slow_tests {
 
     #[test]
     fn compiler_box_respects_platform_environment_and_flags() {
-        assert_eq!(compiler_box_choice(true, false, false, false, true), CompilerBoxChoice::UseBox);
-        assert_eq!(compiler_box_choice(true, true, false, false, true), CompilerBoxChoice::KeepCompiler);
-        assert_eq!(compiler_box_choice(true, false, true, false, true), CompilerBoxChoice::NoBox);
-        assert_eq!(compiler_box_choice(true, false, false, true, true), CompilerBoxChoice::NoBox);
-        assert_eq!(compiler_box_choice(true, false, false, false, false), CompilerBoxChoice::NoBox);
-        assert_eq!(compiler_box_choice(false, false, false, false, true), CompilerBoxChoice::NoBox);
+        for portable in [false, true] {
+            assert_eq!(compiler_box_choice(true, false, false, false, true, portable), CompilerBoxChoice::UseBox);
+            assert_eq!(compiler_box_choice(true, true, false, false, true, portable), CompilerBoxChoice::KeepCompiler);
+            assert_eq!(compiler_box_choice(true, false, true, false, true, portable), CompilerBoxChoice::NoBox);
+            assert_eq!(compiler_box_choice(true, false, false, true, true, portable), CompilerBoxChoice::NoBox);
+            assert_eq!(compiler_box_choice(false, false, false, false, true, portable), CompilerBoxChoice::NoBox);
+        }
+        // No distrobox (a Steam Deck's Homeport started inside Steam's
+        // container; game stats, 0.4.10: "no compiler" in seconds): the
+        // portable compiler, not "install a compiler".
+        assert_eq!(compiler_box_choice(true, false, false, false, false, true), CompilerBoxChoice::Portable);
+        assert_eq!(compiler_box_choice(true, false, false, false, false, false), CompilerBoxChoice::NoBox);
+        assert_eq!(compiler_box_choice(true, true, false, false, false, true), CompilerBoxChoice::KeepCompiler);
+        // A compiler the player chose, or the setup turned off: never.
+        assert_eq!(compiler_box_choice(true, false, true, false, false, true), CompilerBoxChoice::NoBox);
+        assert_eq!(compiler_box_choice(true, false, false, true, false, true), CompilerBoxChoice::NoBox);
+        assert_eq!(compiler_box_choice(false, false, false, false, false, true), CompilerBoxChoice::NoBox);
     }
 
     #[test]
@@ -3637,6 +5449,192 @@ mod slow_tests {
     }
 }
 
+/// The compiler box's setup against a stand-in for distrobox: a script
+/// that notes what it was asked and fails as its scenario says.
+#[cfg(all(test, target_os = "linux"))]
+mod box_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A stand-in that fails the calls matching `fail` (a line each: a
+    /// word of the call, and how many times it fails) and writes every
+    /// call into `calls`.
+    fn stand_in(name: &str, fail: &[(&str, u32)]) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("swrc-box-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut script = String::from("#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/calls\"\n");
+        for (i, (word, times)) in fail.iter().enumerate() {
+            script += &format!(
+                "case \"$*\" in *\"{word}\"*) n=$(cat \"$d/n{i}\" 2>/dev/null || echo 0); if [ \"$n\" -lt {times} ]; then echo $((n+1)) > \"$d/n{i}\"; echo 'Error: toomanyrequests: rate limit' >&2; exit 1; fi;; esac\n"
+            );
+        }
+        script += "exit 0\n";
+        let path = dir.join("distrobox");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (path, dir)
+    }
+
+    fn calls(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("calls")).unwrap_or_default().lines().map(str::to_owned).collect()
+    }
+
+    /// The launcher is written once: the build takes a compiler whose
+    /// file changed for another compiler, and compiles everything again.
+    #[test]
+    fn the_launcher_is_not_written_again() {
+        let dir = std::env::temp_dir().join(format!("swrc-box-launcher-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cc-box.sh");
+        assert!(!launcher_is_current(&path, "#!/bin/sh\n"));
+        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        assert!(launcher_is_current(&path, "#!/bin/sh\n"));
+        assert!(!launcher_is_current(&path, "#!/bin/sh\nexec clang\n"));
+        // The real one: the same file, untouched, the second time, and so
+        // the same compiler to the build.
+        let first = box_wrapper_in(&dir.join("homeport")).unwrap();
+        assert!(std::fs::read_to_string(&first).unwrap().contains("distrobox enter --name homeport-build"));
+        let written = std::fs::metadata(&first).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let second = box_wrapper_in(&dir.join("homeport")).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(std::fs::metadata(&second).unwrap().modified().unwrap(), written);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_new_box_is_made_and_filled() {
+        let (bx, dir) = stand_in("plain", &[]);
+        set_up_box(&bx, false, &|_| {}).unwrap();
+        let c = calls(&dir);
+        assert_eq!(c.len(), 3, "{c:?}");
+        assert!(c[0].starts_with("create --yes --name homeport-build --image docker.io/library/ubuntu:24.04"));
+        assert!(c[1].ends_with("apt-get update") && c[2].ends_with("apt-get install -y clang build-essential"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn docker_hub_turning_us_away_is_not_the_end() {
+        let (bx, dir) = stand_in("hub", &[("docker.io", 9)]);
+        set_up_box(&bx, false, &|_| {}).unwrap();
+        let c = calls(&dir);
+        assert!(c.iter().any(|l| l.contains("--image public.ecr.aws/docker/library/ubuntu:24.04")), "{c:?}");
+        assert!(c.iter().any(|l| l == "rm --force homeport-build"), "{c:?}");
+        assert!(c.last().unwrap().ends_with("apt-get install -y clang build-essential"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Neither source giving the image at first (no connection yet) is
+    /// waited out once.
+    #[test]
+    fn a_box_that_cant_be_made_at_first_is_tried_again_after_a_wait() {
+        let (bx, dir) = stand_in("late", &[("create", 2)]);
+        let waited = std::cell::Cell::new(0);
+        set_up_box(&bx, false, &|s| waited.set(waited.get() + s)).unwrap();
+        assert_eq!(waited.get(), 30);
+        let c = calls(&dir);
+        assert_eq!(c.iter().filter(|l| l.starts_with("create ")).count(), 3, "{c:?}");
+        assert!(c.last().unwrap().ends_with("apt-get install -y clang build-essential"));
+        let _ = std::fs::remove_dir_all(dir);
+        // Still not: the end of the box (and the portable compiler's turn).
+        let (bx, dir) = stand_in("never", &[("create", 99)]);
+        let Error::Compile(text) = set_up_box(&bx, false, &|_| {}).unwrap_err() else { panic!() };
+        assert!(text.contains("while creating the Ubuntu 24.04 container") && text.contains("toomanyrequests"), "{text}");
+        assert_eq!(calls(&dir).iter().filter(|l| l.starts_with("create ")).count(), 4);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_package_server_that_fails_once_is_asked_again() {
+        let (bx, dir) = stand_in("apt", &[("apt-get update", 1)]);
+        let waited = std::cell::Cell::new(0);
+        set_up_box(&bx, false, &|s| waited.set(waited.get() + s)).unwrap();
+        assert_eq!(waited.get(), 20);
+        assert_eq!(calls(&dir).iter().filter(|l| l.ends_with("apt-get update")).count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_box_that_cant_be_used_is_made_anew_once() {
+        // The box is there; entering it fails twice (the first step and
+        // its second try), then works in the new box.
+        let (bx, dir) = stand_in("broken", &[("apt-get update", 2)]);
+        set_up_box(&bx, true, &|_| {}).unwrap();
+        let c = calls(&dir);
+        let rm = c.iter().position(|l| l == "rm --force homeport-build").expect("removed");
+        let create = c.iter().position(|l| l.starts_with("create ")).expect("made anew");
+        assert!(rm < create, "{c:?}");
+        assert!(c.last().unwrap().ends_with("apt-get install -y clang build-essential"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A box that can't be made isn't the end: the portable compiler is
+    /// set up instead (game stats, 0.4.10: a Steam Deck's Prepare ended at
+    /// the compiler step in under a minute, twice).
+    #[test]
+    fn a_box_that_cant_be_made_gives_way_to_the_portable_compiler() {
+        let failed = || Some(Err::<&str, _>(box_failure("creating the Ubuntu 24.04 container", "Error: toomanyrequests (exit status: 125)")));
+        let mut asked = 0;
+        let got = own_compiler_after(failed(), true, "no cc", &mut || {
+            asked += 1;
+            Ok("portable")
+        });
+        assert_eq!((got.unwrap(), asked), ("portable", 1));
+        // A box that was made is used, and nothing else is set up.
+        let got = own_compiler_after(Some(Ok("box")), true, "no cc", &mut || panic!("not asked"));
+        assert_eq!(got.unwrap(), "box");
+        // No distrobox at all (Homeport inside Steam's container).
+        let got = own_compiler_after(None, true, "no cc", &mut || Ok("portable"));
+        assert_eq!(got.unwrap(), "portable");
+    }
+
+    /// Both failing says what each said, as a setup that failed (never
+    /// "install a compiler"), with the compiler check's words last.
+    #[test]
+    fn neither_compiler_says_what_each_said() {
+        let failed = || Some(Err::<&str, _>(box_failure("creating the Ubuntu 24.04 container", "Error: toomanyrequests (exit status: 125)")));
+        let Error::Compile(text) = own_compiler_after(failed(), true, "no C compiler found: x", &mut || Err("the download stopped (exit status: 6). Check the internet connection, then press Prepare game again.".into())).unwrap_err() else { panic!() };
+        assert!(text.starts_with("Homeport couldn't set up its compiler: the download stopped (exit status: 6). Check the internet connection"), "{text}");
+        assert!(text.contains("\n\nThe compiler box was tried first: Homeport couldn't set up its compiler box while creating the Ubuntu 24.04 container: Error: toomanyrequests"), "{text}");
+        assert!(text.ends_with("Compiler check before the setup: no C compiler found: x"), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("install gcc"), "{text}");
+        let Error::Compile(text) = own_compiler_after(None::<Result<&str>>, true, "no C compiler found: x", &mut || Err("the download stopped.".into())).unwrap_err() else { panic!() };
+        assert!(text.starts_with("Homeport couldn't set up its compiler: the download stopped.\n\nCompiler check"), "{text}");
+        // A machine the portable compiler doesn't run on: the box's own words.
+        let Error::Compile(text) = own_compiler_after(failed(), false, "x", &mut || panic!("not asked")).unwrap_err() else { panic!() };
+        assert!(text.starts_with("Homeport couldn't set up its compiler box while creating"), "{text}");
+    }
+
+    /// Each part of a failed portable setup says its own step.
+    #[test]
+    fn a_failed_portable_setup_says_the_step_for_its_part() {
+        use crate::portcc::Failed as F;
+        assert!(portable_failure(&F::Download("the download stopped (exit status: 6)".into())).ends_with("(exit status: 6). Check the internet connection, then press Prepare game again."));
+        assert!(portable_failure(&F::Checksum("the download didn't match".into())).contains("sign-in page"));
+        assert!(portable_failure(&F::Folder("couldn't make /x".into())).contains("600 MB free"));
+        assert!(portable_failure(&F::Unpack("couldn't unpack the compiler".into())).contains("600 MB free"));
+    }
+
+    #[test]
+    fn a_setup_that_keeps_failing_says_what_distrobox_said() {
+        let (bx, dir) = stand_in("down", &[("create", 99)]);
+        let e = set_up_box(&bx, false, &|_| {}).unwrap_err().to_string();
+        assert!(e.contains("while creating the Ubuntu 24.04 container") && e.contains("toomanyrequests: rate limit") && e.contains("exit status: 1"), "{e}");
+        // Both sources were tried, twice (once more after a wait), and it
+        // stopped there.
+        assert_eq!(calls(&dir).iter().filter(|l| l.starts_with("create ")).count(), 4);
+        // A new box that can't be filled is not made over and over.
+        let (bx, dir2) = stand_in("apt-down", &[("apt-get install", 99)]);
+        let e = set_up_box(&bx, false, &|_| {}).unwrap_err().to_string();
+        assert!(e.contains("installing clang and the C system files"), "{e}");
+        assert_eq!(calls(&dir2).iter().filter(|l| l.starts_with("create ")).count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+}
+
 #[cfg(test)]
 mod name_tests {
     use super::version_in;
@@ -3694,24 +5692,125 @@ mod installer_tests {
         assert!(download_words(None, "").contains("curl exit ?"));
     }
 
-    #[test]
-    fn a_program_that_couldnt_start_is_not_a_no() {
-        assert_eq!(start_failed(&format!("{START_FAILED}The system cannot find the file specified\r\n")).as_deref(), Some("The system cannot find the file specified"));
-        assert_eq!(start_failed("installing...\n"), None);
-        assert_eq!(start_failed(START_FAILED).as_deref(), Some("no reason given"));
-    }
-
-    /// run_elevated's PowerShell, with the "open" verb (no prompt): a
-    /// program's exit code comes back, a missing one is an error with
-    /// Windows' words (0.4.9 said 1223, "declined", for both).
+    /// run_elevated's starter, with the "open" verb (no prompt): a
+    /// program's exit code comes back, arguments with spaces arrive whole,
+    /// and a missing program is an error with Windows' words (0.4.9 said
+    /// 1223, "declined", for both).
     #[cfg(windows)]
     #[test]
     fn the_elevated_runner_tells_a_missing_program_from_its_code() {
         let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32").join("cmd.exe");
         assert_eq!(run_shell(&cmd, &["/c".into(), "exit".into(), "7".into()], "open").unwrap(), 7);
+        let note = std::env::temp_dir().join(format!("homeport runner test {}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&note);
+        assert_eq!(run_shell(&cmd, &["/c".into(), "type".into(), "nul".into(), ">".into(), note.display().to_string()], "open").unwrap(), 0);
+        assert!(note.is_file(), "an argument with spaces arrives as one");
+        let _ = std::fs::remove_file(&note);
         let missing = std::env::temp_dir().join("homeport-no-such-installer-4242.exe");
         let e = run_shell(&missing, &[], "open").unwrap_err().to_string();
         assert!(!e.is_empty() && !e.contains("1223"), "{e}");
+    }
+
+    /// One thing going wrong is not the end of the setup: what it does
+    /// next, for every way a run of an installer can end without a
+    /// working compiler.
+    #[test]
+    fn the_setup_tries_the_next_thing() {
+        use InstallProblem as P;
+        let none = Tries::default();
+        let done = |there| Outcome::Done { restart: false, build_tools_there: there };
+        // The player's to settle: nothing more is tried.
+        for p in [P::Declined, P::Disk] {
+            for m in [Method::Modify, Method::Winget, Method::Bootstrapper, Method::AddParts] {
+                assert_eq!(next_step(m, &Outcome::Stopped(p), &none), Next::GiveUp);
+            }
+        }
+        assert_eq!(next_step(Method::Winget, &Outcome::Done { restart: true, build_tools_there: true }, &none), Next::GiveUp);
+        // Another installer busy: waited out, a few times.
+        assert_eq!(next_step(Method::Winget, &Outcome::Stopped(P::Busy), &none), Next::Again { wait_secs: 60 });
+        assert_eq!(next_step(Method::Winget, &Outcome::Stopped(P::Busy), &Tries { busy: BUSY_TRIES - 2, ..none.clone() }), Next::Again { wait_secs: 60 });
+        assert_eq!(next_step(Method::Winget, &Outcome::Stopped(P::Busy), &Tries { busy: BUSY_TRIES - 1, ..none.clone() }), Next::GiveUp);
+        // A failed download: once more.
+        assert_eq!(next_step(Method::Bootstrapper, &Outcome::Stopped(P::Network), &none), Next::Again { wait_secs: 30 });
+        assert_eq!(next_step(Method::Bootstrapper, &Outcome::Stopped(P::Network), &Tries { network: 1, ..none.clone() }), Next::GiveUp);
+        // winget's own trouble, or a Visual Studio Installer that can't
+        // change its Build Tools: Microsoft's installer, once.
+        assert_eq!(next_step(Method::Winget, &Outcome::Stopped(P::Other), &none), Next::Use(Method::Bootstrapper));
+        assert_eq!(next_step(Method::Modify, &Outcome::Stopped(P::Other), &none), Next::Use(Method::Bootstrapper));
+        assert_eq!(next_step(Method::Bootstrapper, &Outcome::Stopped(P::Other), &Tries { bootstrapper: true, ..none.clone() }), Next::GiveUp);
+        assert_eq!(next_step(Method::Winget, &Outcome::Stopped(P::Other), &Tries { bootstrapper: true, ..none.clone() }), Next::GiveUp);
+        // winget "done" with nothing installed.
+        assert_eq!(next_step(Method::Winget, &done(false), &none), Next::Use(Method::Bootstrapper));
+        assert_eq!(next_step(Method::Bootstrapper, &done(false), &Tries { bootstrapper: true, ..none.clone() }), Next::GiveUp);
+        // Done at once and still no working compiler (the report of 0.4.9):
+        // the missing parts by name, once; then what the check says.
+        let parts = Tries { parts: vec!["Microsoft.VisualStudio.Component.Windows11SDK.26100".into()], ..none.clone() };
+        assert_eq!(next_step(Method::Modify, &done(true), &parts), Next::Use(Method::AddParts));
+        assert_eq!(next_step(Method::Winget, &done(true), &parts), Next::Use(Method::AddParts));
+        assert_eq!(next_step(Method::AddParts, &done(true), &Tries { parts_added: true, ..parts.clone() }), Next::GiveUp);
+        // A catalog that names no such parts: nothing to add.
+        assert_eq!(next_step(Method::Modify, &done(true), &none), Next::GiveUp);
+        // Whatever happens, it ends: no state goes round for ever.
+        for start in [Method::Modify, Method::Winget, Method::Bootstrapper] {
+            for outcome in [Outcome::Stopped(P::Busy), Outcome::Stopped(P::Network), Outcome::Stopped(P::Other), done(true), done(false)] {
+                let (mut m, mut t, mut steps) = (start, parts.clone(), 0);
+                loop {
+                    t.bootstrapper |= m == Method::Bootstrapper;
+                    match next_step(m, &outcome, &t) {
+                        Next::GiveUp => break,
+                        Next::Again { .. } => match outcome {
+                            Outcome::Stopped(P::Busy) => t.busy += 1,
+                            _ => t.network += 1,
+                        },
+                        Next::Use(n) => {
+                            t.parts_added |= n == Method::AddParts;
+                            m = n;
+                        }
+                    }
+                    steps += 1;
+                    assert!(steps < 12, "{start:?} {outcome:?} goes round");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn build_tools_found_and_the_parts_they_can_add() {
+        let json = "\u{feff}[{\"instanceId\":\"1a2b3c4d\",\"installationPath\":\"C:\\\\Program Files (x86)\\\\Microsoft Visual Studio\\\\2022\\\\BuildTools\",\"isComplete\":true,\"isRebootRequired\":true},{\"instanceId\":\"..\\\\evil\",\"installationPath\":\"x\"},{\"installationPath\":\"no id\"}]";
+        let found = vs_instances(json);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].id, "1a2b3c4d");
+        assert!(found[0].reboot_required && found[0].path.to_string_lossy().ends_with("BuildTools"));
+        assert!(found[0].catalog().ends_with("_Instances/1a2b3c4d/catalog.json") || found[0].catalog().ends_with("_Instances\\1a2b3c4d\\catalog.json"));
+        assert!(vs_instances("").is_empty() && vs_instances("Error 0x57: unknown option").is_empty() && vs_instances("[]").is_empty());
+        // Visual Studio 2022's names, as its catalog.json has them.
+        let catalog = r#"{"packages":[{"id":"Microsoft.VisualStudio.Component.Windows10SDK","x":1},{"id":"Microsoft.VisualStudio.Component.Windows10SDK.19041"},{"id":"Microsoft.VisualStudio.Component.Windows10SDK.IpOverUsb"},{"id":"Microsoft.VisualStudio.Component.Windows11SDK.22621"},{"id":"Microsoft.VisualStudio.Component.Windows11SDK.26100"},{"id":"Microsoft.VisualStudio.Component.VC.Tools.x86.x64"},{"id":"Microsoft.VisualStudio.Component.VC.Tools.ARM64"}]}"#;
+        assert_eq!(parts_to_add(catalog), ["Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "Microsoft.VisualStudio.Component.Windows11SDK.26100"]);
+        // An older one: Windows 10's SDK, the newest of them.
+        let older = r#"{"id":"Microsoft.VisualStudio.Component.Windows10SDK.17763"},{"id":"Microsoft.VisualStudio.Component.Windows10SDK.19041"},{"id":"Microsoft.VisualStudio.Component.VC.Tools.x86.x64"}"#;
+        assert_eq!(parts_to_add(older), ["Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "Microsoft.VisualStudio.Component.Windows10SDK.19041"]);
+        assert!(parts_to_add("{}").is_empty());
+    }
+
+    /// This PC's own Build Tools, when it has them: found, with a catalog
+    /// that names the parts.
+    #[cfg(windows)]
+    #[test]
+    fn this_pcs_build_tools_name_their_parts() {
+        let vswhere = PathBuf::from(std::env::var_os("ProgramFiles(x86)").unwrap_or_else(|| "C:\\Program Files (x86)".into())).join("Microsoft Visual Studio").join("Installer").join("vswhere.exe");
+        let Ok(out) = Command::new(vswhere).args(["-products", "Microsoft.VisualStudio.Product.BuildTools", "-format", "json", "-prerelease", "-utf8"]).output() else { return };
+        let Some(first) = vs_instances(&String::from_utf8_lossy(&out.stdout)).into_iter().next() else { return };
+        let Ok(catalog) = std::fs::read_to_string(first.catalog()) else { return };
+        let parts = parts_to_add(&catalog);
+        assert!(parts.iter().any(|p| p.ends_with("VC.Tools.x86.x64")) && parts.iter().any(|p| p.contains("SDK.")), "{parts:?}");
+    }
+
+    #[test]
+    fn a_full_system_drive_is_said_with_its_numbers() {
+        let w = short_of_room("C:", 8 << 30, 3 << 30);
+        assert!(w.contains("need about 8.0 GB") && w.contains("has 3.0 GB free") && w.contains("Free up 5.0 GB on C:"), "{w}");
+        #[cfg(windows)]
+        assert!(free_bytes(&std::env::temp_dir().join("not/there")).is_some_and(|f| f > 0));
     }
 
     /// A failed Build Tools install: its exit code and the end of its own

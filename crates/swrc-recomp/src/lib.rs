@@ -15,6 +15,7 @@ pub mod jumptable;
 pub mod lift;
 pub mod oldsched;
 pub mod patch;
+pub mod portcc;
 pub mod remote;
 pub mod source_check;
 pub mod tidy;

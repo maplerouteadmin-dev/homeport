@@ -16,6 +16,7 @@ pub mod fxaa;
 pub mod geometry;
 pub mod masked_clear;
 pub mod gpuprof;
+pub mod subtrace;
 pub mod counters;
 pub mod fault;
 pub mod occlusion;
@@ -109,6 +110,25 @@ static WRITES_IMPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// falling back to a CPU copy at record time (Backend::written_in_place).
 pub fn set_writes_imported(on: bool) {
     WRITES_IMPORTED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+static COMPUTE_SHADOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game (quirks.rs): a compute dispatch's storage buffers in imported
+/// pools (the computer's memory) are copied into GPU memory before it and
+/// the ones it writes copied back after. Tomodachi Life's face paint
+/// editor runs a small neural network (about 40 dispatches every other
+/// frame, few workgroups, many reads each): read from imported memory it
+/// took 28 ms of GPU time a frame on an NVIDIA PC and the editor ran at
+/// 27 fps; copied, 4 ms and 60 fps. Only on devices that import all guest
+/// memory (vk::draw shadow_in). SWRC_COMPUTE_SHADOW=1 any title,
+/// SWRC_NO_COMPUTE_SHADOW=1 off.
+pub fn set_compute_shadow(on: bool) {
+    COMPUTE_SHADOW.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn compute_shadow() -> bool {
+    (COMPUTE_SHADOW.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_COMPUTE_SHADOW")) && !crate::env_flag!("SWRC_NO_COMPUTE_SHADOW")
 }
 
 pub fn writes_imported() -> bool {
@@ -685,6 +705,7 @@ impl Device {
             (device_fault, c"VK_EXT_device_fault"),
             (gpl, c"VK_KHR_pipeline_library"),
             (gpl, c"VK_EXT_graphics_pipeline_library"),
+            (subtrace::wanted() && has(c"VK_EXT_calibrated_timestamps"), c"VK_EXT_calibrated_timestamps"),
         ] {
             if on {
                 enabled.push(n.as_ptr());

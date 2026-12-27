@@ -1109,6 +1109,7 @@ pub fn handler(name: &str) -> Option<Handler> {
             c.ret(0);
         }),
         "nvnWindowSetPresentInterval" => h(|c| {
+            crate::vk::subtrace::event(|| format!("title sets present interval {}", c.arg(1)));
             hold_thirty(c);
             c.w32(c.arg(0) + win::INTERVAL, forced_interval(c.arg(1) as u32))
         }),

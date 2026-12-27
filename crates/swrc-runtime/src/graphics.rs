@@ -275,6 +275,17 @@ pub fn set_shown_size(w: usize, h: usize) {
 
 pub fn shown_size() -> Option<(u32, u32)> {
     let v = SHOWN_SIZE.load(Ordering::Relaxed);
+    if v == 0 {
+        // SWRC_SHOWN_SIZE=<w>x<h>: a run without a window reads its frames
+        // back at that size (FSR 1 and all), to measure what a window of
+        // that size costs the GPU queue thread.
+        static ASKED: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+        return *ASKED.get_or_init(|| {
+            let v = crate::envs::var("SWRC_SHOWN_SIZE")?;
+            let (w, h) = v.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        });
+    }
     (v != 0).then_some(((v >> 32) as u32, v as u32))
 }
 

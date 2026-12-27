@@ -17,7 +17,7 @@ const SHIELD: u64 = 0x0100_8DB0_08C2_C000;
 const LINKS_AWAKENING: u64 = 0x0100_6BB0_0C6F_0000;
 /// The Legend of Zelda: Echoes of Wisdom.
 const ECHOES: u64 = 0x0100_8CF0_1BAA_C000;
-const TENNIS_ACES: u64 = 0x0100_bde0_0862_a000;
+pub const TENNIS_ACES: u64 = 0x0100_bde0_0862_a000;
 const GOLF_SUPER_RUSH: u64 = 0x0100_c9c0_0e25_c000;
 /// The Legend of Zelda: Breath of the Wild.
 pub const BREATH_OF_THE_WILD: u64 = 0x0100_7EF0_0011_E000;
@@ -63,8 +63,10 @@ const MARIO_STRIKERS: u64 = 0x0100_1940_1051_C000;
 const FIRE_EMBLEM_THREE_HOUSES: u64 = 0x0100_55D0_09F7_8000;
 /// Paper Mario: The Origami King.
 const PAPER_MARIO_ORIGAMI_KING: u64 = 0x0100_A390_0C3E_2000;
+/// Super Mario Bros. Wonder (update 1.2.1).
+pub const MARIO_WONDER: u64 = 0x0100_1510_0B51_4000;
 /// The Legend of Zelda: Skyward Sword HD (update 1.0.1).
-const SKYWARD_SWORD_HD: u64 = 0x0100_2DA0_1348_4000;
+pub const SKYWARD_SWORD_HD: u64 = 0x0100_2DA0_1348_4000;
 /// KINGDOM HEARTS HD 1.5+2.5 ReMIX: a launcher (index 0) and its games
 /// (1 KH Final Mix, 2 Re:Chain of Memories, 3 KH II Final Mix, 4 Birth by
 /// Sleep Final Mix, 5 the theater), program ids base + index.
@@ -112,7 +114,17 @@ const TOMODACHI_GROUND_TABLE: u32 = 160 * 256 / 8;
 pub fn set_shader_keys(title: u64) {
     // Tokyo Mirage Sessions' control sections are 0x850 bytes, followed in
     // memory by pointers the game relocated (offsets in its files).
-    if matches!(title, ODYSSEY | BREATH_OF_THE_WILD | TOKYO_MIRAGE) {
+    // Mario Tennis Aces' are 0x848 bytes (42,018 of its 49,797 programs),
+    // followed by two pointers (at 0x848 and 0x860) that are offsets in its
+    // files and addresses once loaded: the keys differed from Prepare's
+    // and from one run to the next, so every match translated or copied
+    // about 600 shaders again and none of its pipelines could be built
+    // ahead.
+    // Mario Golf: Super Rush (the same engine on a newer NVN): most of its
+    // sections are the full 0x880 bytes, but those of its compute programs
+    // and some pixel programs are 0x850, followed by three such pointers
+    // (0x850, 0x860 or 0x868, 0x870): a different key in every run.
+    if matches!(title, ODYSSEY | BREATH_OF_THE_WILD | TOKYO_MIRAGE | TENNIS_ACES | GOLF_SUPER_RUSH) {
         crate::vk::shader::set_trim_control(true);
     }
     if unreal_engine(title) {
@@ -125,6 +137,11 @@ pub fn set_shader_keys(title: u64) {
     }
     if title == TOMODACHI_LIFE {
         crate::vk::shader::set_texture_table(TOMODACHI_GROUND_TABLE);
+        // Its face paint editor's compute shaders in the Maxwell code's
+        // order: folded, a Steam Deck ran them at 28 fps
+        // (vk::shader::set_unfolded_compute). Linux only: on Windows (an
+        // NVIDIA PC) they stay folded, as they were measured fine there.
+        crate::vk::shader::set_unfolded_compute(cfg!(target_os = "linux"));
     }
     if matches!(title, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
         crate::vk::shader::set_feedback(true);
@@ -220,6 +237,17 @@ fn skyward_audio_catchup_target(c: &mut GuestCall) {
     let state = c.arg(19);
     if state == 0 {
         return;
+    }
+    if crate::env_flag!("SWRC_SSHD_STRMLOG") {
+        let cur = c.r32(state + 0x148);
+        let t = c.arg(22) as u32;
+        if cur != t {
+            eprintln!(
+                "[strm] {:.3} s {state:x}: target {t} current {cur} ring {} block {} | 14c {} 150 {} 154 {} 158 {} 134 {} 138 {} 120 {} flags {:08x} {:08x}",
+                crate::services::audren_engine::clock_us() as f64 / 1e6,
+                c.r32(state + 0x144), c.r32(state + 0xf8), c.r32(state + 0x14c), c.r32(state + 0x150), c.r32(state + 0x154), c.r32(state + 0x158), c.r32(state + 0x134), c.r32(state + 0x138), c.r32(state + 0x120), c.r32(state + 0x110), c.r32(state + 0x118)
+            );
+        }
     }
     let target = c.arg(22) as u32;
     let frames = c.r32(state + 0x144);
@@ -1114,7 +1142,15 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // ring wrap, the unsigned delta becomes huge and its catch-up holds
         // the sound mutex for minutes. Prepared 1.0.1 builds reject only a
         // target outside the catch-up ring (the hook is build-ID checked).
-        k.log_line("[quirks] Skyward Sword HD: one npad style per controller, idle handheld samples, invalid audio catch-up targets discarded when hooked".to_string());
+        // Its sound layer (the Wii's, kept) queues each stream voice's
+        // sound 40 ms at a time and takes a voice that played all of it as
+        // ended: after one hitch of a tenth of a second (a slow processor or disk,
+        // the driver building shaders) the music or the cutscene's sound
+        // stayed off until the next one started. The renderer waits for
+        // its sound thread instead of playing such a voice out
+        // (SWRC_AUDIO_WAIT_FRAMES=0: as before).
+        crate::services::audren::set_waits_for_updates(2);
+        k.log_line("[quirks] Skyward Sword HD: one npad style per controller, idle handheld samples, invalid audio catch-up targets discarded when hooked, the audio renderer waits for a late sound thread".to_string());
     }
     if kingdom_hearts_1525(k.program_id) {
         // Every frame it reads the console's controls (the Handheld npad)
@@ -1179,11 +1215,13 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::vk::pipeline::set_draws_wait(true);
         k.log_line("[quirks] Super Mario Odyssey: draws wait for their shaders and pipelines (SWRC_SMO_ASYNC=1: off)".to_string());
     }
-    if matches!(k.program_id, ODYSSEY | BREATH_OF_THE_WILD | TOKYO_MIRAGE) {
+    if matches!(k.program_id, ODYSSEY | BREATH_OF_THE_WILD | TOKYO_MIRAGE | TENNIS_ACES | GOLF_SUPER_RUSH) {
         // Its shaders' cache keys match the ones `swrc shaders` prepares
         // (which sets this for the title too). Breath of the Wild's were
         // also different in every run for the shaders it streams in.
-        // Tokyo Mirage Sessions' tails hold pointers it relocated.
+        // Tokyo Mirage Sessions' tails hold pointers it relocated, Mario
+        // Tennis Aces' too, and those of Mario Golf: Super Rush's 0x850-byte
+        // sections (set_shader_keys).
         crate::vk::shader::set_trim_control(true);
     }
     if k.program_id == ODYSSEY && !crate::env_flag!("SWRC_SMO_LATE_SAMPLERS") {
@@ -1272,6 +1310,8 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // the ground's uniform buffer; without them the island was black.
         crate::vk::pipeline::set_uniform_handles(true);
         crate::vk::shader::set_texture_table(TOMODACHI_GROUND_TABLE);
+        // (As set_shader_keys: the face paint editor's compute shaders.)
+        crate::vk::shader::set_unfolded_compute(cfg!(target_os = "linux"));
         // Each Mii's face is drawn as plain RGBA8 and worn as sRGB, one
         // texture seen in two formats; without its texels it was black.
         crate::vk::set_format_aliases(true);
@@ -1287,7 +1327,15 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // instead of 80, 45 s in one frame. The pools the GPU writes are
         // imported there (vk/mod.rs; SWRC_NO_IMPORT_WRITTEN=1: off).
         crate::vk::set_import_written(true);
-        k.log_line("[quirks] Tomodachi Life: small linear targets read back (what the cursor points at); texture handles read from the game's uniform buffers; pictures keep their texels across formats; pools the GPU writes imported".to_string());
+        // Those compute shaders are a small neural network run every other
+        // frame in the editor (about 40 dispatches of few workgroups). On a
+        // PC, where the GPU reads their storage buffers from the computer's
+        // memory, they took 28 ms of GPU time a frame (27 fps in the
+        // editor): the buffers are copied into GPU memory around each
+        // dispatch (vk/mod.rs; SWRC_NO_COMPUTE_SHADOW=1: off). A Steam Deck
+        // is left as it was (its shaders are unfolded instead).
+        crate::vk::set_compute_shadow(true);
+        k.log_line("[quirks] Tomodachi Life: small linear targets read back (what the cursor points at); texture handles read from the game's uniform buffers; pictures keep their texels across formats; pools the GPU writes imported; compute storage buffers copied to GPU memory per dispatch where all guest memory is imported (a PC; not where it is copied, as on a Steam Deck)".to_string());
     }
     if k.program_id == TOMODACHI_LIFE {
         // Cut-out models (a Mii's face, food in the hand, the ring at a

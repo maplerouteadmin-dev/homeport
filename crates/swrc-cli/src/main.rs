@@ -21,7 +21,9 @@ mod hang;
 #[macro_use]
 mod say;
 mod cri;
+mod narc;
 mod nros;
+mod resume;
 mod setup;
 mod space;
 
@@ -453,11 +455,114 @@ fn is_update_nca(n: &Nca) -> bool {
     n.program_id & 0xFFF == 0x800 || n.sections.iter().any(|s| matches!(s.encryption_type, 4 | 6))
 }
 
+/// What a dump file holds, by its NCAs (not by its name or where it was
+/// put): a base game, an update and DLC, each with the game it is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Holds {
+    /// The base game's title id.
+    pub game: Option<u64>,
+    /// The game an update in it is for.
+    pub update_for: Option<u64>,
+    /// The game its add-on content is for (the first one's).
+    pub dlc_for: Option<u64>,
+}
+
+pub(crate) fn holds(ncas: &NcaList) -> Holds {
+    let program = |update: bool| ncas.iter().filter(|(_, n)| n.content_type == ContentType::Program && is_update_nca(n) == update).map(|(_, n)| n.program_id).min();
+    Holds {
+        game: program(false).map(|id| id & !0xFFF),
+        update_for: program(true).map(|id| id & !0xFFF),
+        dlc_for: ncas
+            .iter()
+            .filter(|(_, n)| matches!(n.content_type, ContentType::Data | ContentType::PublicData) && n.program_id & 0xFFF != 0)
+            .map(|(_, n)| dlc_base(n.program_id))
+            .next(),
+    }
+}
+
+/// The chosen files, each in the place its contents belong: a file given
+/// as DLC that is the game's update becomes the update, one given as an
+/// update that is its DLC becomes DLC, the base game given among the extras
+/// while an update sits in its place is swapped with it, and a second copy
+/// of the base game among the extras is left out. `files`: what each file
+/// holds (None: it couldn't be read; it stays where it was put, and the
+/// step that opens it says why). Anything else (another game's files) stays
+/// too, for the same reason. The second value: what was moved, in words.
+///
+/// Homeport's window can only guess a file's kind from its ticket or its
+/// name; a dump with neither (a cartridge's update, a renamed file) was
+/// "not a game dump" or "has no update program" at the first step.
+pub(crate) fn sorted_roles(common: &Common, files: &dyn Fn(&Path) -> Option<Holds>) -> (Common, Vec<String>) {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+    let mut notes = Vec::new();
+    let mut c = Common {
+        keys: common.keys.clone(),
+        title_keys: common.title_keys.clone(),
+        nsp: common.nsp.clone(),
+        update: Vec::new(),
+        dlc: Vec::new(),
+        program: common.program,
+    };
+    let mut extras: Vec<(PathBuf, bool)> = common.update.iter().map(|p| (p.clone(), true)).chain(common.dlc.iter().map(|p| (p.clone(), false))).collect();
+    // The base game among the extras, and something else in its place.
+    let base = files(&c.nsp);
+    if let Some(b) = base.filter(|b| b.game.is_none())
+        && let Some(of) = b.update_for.or(b.dlc_for)
+        && let Some(at) = extras.iter().position(|(p, _)| files(p).is_some_and(|h| h.game == Some(of)))
+    {
+        let (game, _) = extras.remove(at);
+        notes.push(format!("{} is the base game and {} is {}: used that way round.", name(&game), name(&c.nsp), if b.update_for.is_some() { "its update" } else { "its DLC" }));
+        extras.push((std::mem::replace(&mut c.nsp, game), b.update_for.is_some()));
+    }
+    let game = files(&c.nsp).and_then(|h| h.game);
+    for (p, as_update) in extras {
+        let (update, dlc) = match (files(&p), game) {
+            (Some(h), Some(g)) => {
+                if h.game == Some(g) && h.update_for != Some(g) && h.dlc_for != Some(g) {
+                    notes.push(format!("{} is the base game again: left out.", name(&p)));
+                    continue;
+                }
+                match (h.update_for == Some(g), h.dlc_for == Some(g)) {
+                    (false, false) => (as_update, !as_update),
+                    found => found,
+                }
+            }
+            _ => (as_update, !as_update),
+        };
+        if update && !as_update {
+            notes.push(format!("{} is the game's update, not DLC: used as the update.", name(&p)));
+        }
+        if dlc && as_update && !update {
+            notes.push(format!("{} is the game's DLC, not an update: used as DLC.", name(&p)));
+        }
+        if update {
+            c.update.push(p.clone());
+        }
+        if dlc {
+            c.dlc.push(p);
+        }
+    }
+    (c, notes)
+}
+
 fn load(common: &Common) -> Result<Loaded> {
     let mut keys = KeySet::from_prod_file(&common.keys).with_context(|| format!("reading {}", common.keys.display()))?;
     if let Some(p) = &common.title_keys {
         keys.add_title_keys_file(p).with_context(|| format!("reading {}", p.display()))?;
     }
+    // Each file in the place its contents belong (`sorted_roles`); with no
+    // update or DLC chosen there is nothing to sort.
+    let sorted;
+    let common = if common.update.is_empty() && common.dlc.is_empty() {
+        common
+    } else {
+        let (c, notes) = sorted_roles(common, &|p| open_archive(p, &keys).ok().map(|(_, ncas, _)| holds(&ncas)));
+        for n in notes {
+            println!("Note: {n}");
+        }
+        sorted = c;
+        &sorted
+    };
     let mut loaded = load_base(common, &keys)?;
     let base_id = loaded.meta.title_id.clone();
     let same_game = |id: u64| format!("{:016x}", id & !0xFFF) == base_id;
@@ -718,7 +823,7 @@ fn safe_name(name: &str) -> Result<&str> {
 }
 fn extract(loaded: Loaded, out: &Path, browse: bool) -> Result<Metadata> {
     let mut one = [(loaded, out.to_path_buf())];
-    space::check(&mut one, browse)?;
+    space::check(&mut one, browse, None)?;
     let [(mut loaded, _)] = one;
     fs::create_dir_all(out)?;
     // An earlier extract's browsable copy is out of date now (and as large
@@ -1378,6 +1483,41 @@ fn bare_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
     out
 }
 
+/// The graphics programs of a shader compiler's output kept as it is (The
+/// Legend of Zelda: Skyward Sword HD: the 30 files of Shaders/custom, and
+/// the 2,096 in Shaders/Shaders.arc.gz, a gzip of an archive that is read
+/// here as one block): each stage's control section with its code right
+/// after it, at a multiple of 8 bytes. As `bare_programs`, without its
+/// second reading of each as a compute program.
+fn compiler_output_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
+    use swrc_runtime::vk::shader::{CONTROL_SIZE, Program, Stage};
+    let u32at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
+    let mut out = Vec::new();
+    for ctl in (0..b.len().saturating_sub(CONTROL_SIZE)).step_by(8) {
+        if b[ctl..ctl + 4] != [0x34, 0x12, 0x76, 0x98] {
+            continue;
+        }
+        let code = ctl + CONTROL_SIZE;
+        let Some(length) = u32at(ctl + 0x704).filter(|&n| n >= 0x40 && code + n <= b.len()) else {
+            continue;
+        };
+        if let Ok(prog) = Program::parse(&b[ctl..code], &b[code..code + length])
+            && prog.stage != Stage::Compute
+        {
+            out.push(prog);
+        }
+    }
+    out
+}
+
+/// What gzip packed (up to 512 MB).
+fn gunzip(b: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(b).take(512 << 20).read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
 fn embedded_bnsh_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
     let mut out = Vec::new();
     let mut at = 0;
@@ -1491,6 +1631,17 @@ fn primitive_drawer_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program>
 
 fn no_shab() -> bool {
     std::env::var("SWRC_NO_SHAB").is_ok_and(|v| v == "1")
+}
+
+/// Whether a file of Super Mario Bros. Wonder's RomFS is one of the zstd
+/// streams its shaders are in: the game's shader archives (Shader/: a
+/// .bfsha and a SARC), the engine's (Lib/agl, Lib/gsys: SARCs of .sharcb),
+/// its effects (Effect/*.esetb.byml.zs) and its layouts (Layout/*.blarc.zs,
+/// each with its own). The other 18,000 files (sound, models, stages) hold
+/// none of the programs two plays drew with, and aren't read.
+fn wonder_shader_stream(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zs"))
+        && path.components().any(|c| ["Shader", "Lib", "Effect", "Layout"].iter().any(|d| c.as_os_str() == *d))
 }
 
 /// `swrc shaders`: every program in the RomFS's .bnsh* files, and in the
@@ -1645,7 +1796,7 @@ fn shaders(s: &Shaders) -> Result<()> {
         list_text.lines().filter_map(|l| l.split_once('\t')).map(|(k, a)| (k.to_string(), a.trim().to_string())).collect();
     let hal = !known.is_empty();
     BOTH_READINGS.store(hal, std::sync::atomic::Ordering::Relaxed);
-    SHAB_848.store(hal || title == Some(swrc_runtime::quirks::BREATH_OF_THE_WILD), std::sync::atomic::Ordering::Relaxed);
+    SHAB_848.store(hal || title == Some(swrc_runtime::quirks::MARIO_WONDER) || title == Some(swrc_runtime::quirks::BREATH_OF_THE_WILD), std::sync::atomic::Ordering::Relaxed);
     let (mut files, mut archives, mut nested, mut packed, mut sniffed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     // Programs in SARCs within an archive's SARCs (see the archives below).
     let mut deep: Vec<swrc_runtime::vk::shader::Program> = Vec::new();
@@ -1662,13 +1813,44 @@ fn shaders(s: &Shaders) -> Result<()> {
     let mut models = Vec::new();
     // Tokyo Mirage Sessions' CRI CPK archives.
     let mut cpks = Vec::new();
+    // Mario Tennis Aces' NARC archives (models and effects; textures, .ntex,
+    // left out), read for its list (narc.rs).
+    let tennis = title == Some(swrc_runtime::quirks::TENNIS_ACES);
+    let mut narcs = Vec::new();
+    // Skyward Sword HD keeps its shader compiler's output as it is, in a
+    // folder of its own (files with no extension, and a gzip of an archive
+    // of them): Prepare found none, so a first play translated every
+    // shader it drew with (225 from the start to Skyloft).
+    let sshd = title == Some(swrc_runtime::quirks::SKYWARD_SWORD_HD);
+    let mut compiled = Vec::new();
+    // Super Mario Bros. Wonder keeps every shader in zstd streams (.zs),
+    // which only games with a list were read for: Prepare found none, so a
+    // first play translated each one it drew with (649 from the title to
+    // the end of a first course). See `wonder_shader_stream`; its
+    // executable holds the rest (15 of a first play's 435 programs).
+    let wonder = title == Some(swrc_runtime::quirks::MARIO_WONDER);
+    let mut streams = Vec::new();
     for item in all {
         let ext = item.0.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if wonder && wonder_shader_stream(&item.0) && item.1.is_none_or(|(_, size)| size <= 512 << 20) {
+            streams.push(item);
+            continue;
+        }
         let sarc = sarcs && ext == "sarc";
+        if sshd {
+            if item.0.components().any(|c| c.as_os_str() == "Shaders") && item.1.is_none_or(|(_, size)| size <= 64 << 20) {
+                compiled.push(item);
+            }
+            continue;
+        }
         if mk8 && matches!(ext.as_str(), "bfres" | "ptcl" | "szs") {
             if hal && item.1.is_none_or(|(_, size)| size <= 512 << 20) {
                 models.push(item);
             }
+            continue;
+        }
+        if tennis && hal && matches!(ext.as_str(), "narc" | "nptl") {
+            narcs.push(item);
             continue;
         }
         match kind(&item.0) {
@@ -1694,7 +1876,7 @@ fn shaders(s: &Shaders) -> Result<()> {
     // So have Breath of the Wild's and Kirby's (the list games: `hal`), and
     // Tokyo Mirage Sessions' (most of what it draws with: 23 of the first 35
     // programs a run used are in its main.elf, the rest in its CPKs).
-    if (title == Some(swrc_runtime::quirks::BREATH_OF_THE_WILD) || title == Some(swrc_runtime::quirks::TOKYO_MIRAGE) || hal)
+    if (title == Some(swrc_runtime::quirks::BREATH_OF_THE_WILD) || title == Some(swrc_runtime::quirks::TOKYO_MIRAGE) || wonder || hal)
         && let Some(main) = s.romfs.parent().map(|d| d.join("exefs").join("main.elf")).filter(|f| f.is_file())
     {
         nested.push((main, None));
@@ -1774,13 +1956,37 @@ fn shaders(s: &Shaders) -> Result<()> {
             // there (90 more) was never drawn with, and 47 of them failed.
             if title == Some(swrc_runtime::quirks::TOMODACHI_LIFE) {
                 for p in bare_programs(&b) {
-                    if known.contains(&p.key()) && keys.insert(p.key()) {
+                    // (SWRC_KEY_MAP_UNFOLDED: also those listed by their
+                    // key before, to map it.)
+                    let listed = known.contains(&p.key())
+                        || std::env::var_os("SWRC_KEY_MAP_UNFOLDED").is_some() && {
+                            let was = swrc_runtime::vk::shader::unfolded_compute();
+                            swrc_runtime::vk::shader::set_unfolded_compute(false);
+                            let k = p.key();
+                            swrc_runtime::vk::shader::set_unfolded_compute(was);
+                            known.contains(&k)
+                        };
+                    if listed && keys.insert(p.key()) {
                         programs.push(p);
                     }
                 }
             }
         } else {
             shader_files(&b, 0, &mut add);
+        }
+        if programs.len() > before {
+            files.push(f.clone());
+        }
+    }
+    for (i, f) in compiled.iter().enumerate() {
+        report("shader archives", i as u64, compiled.len() as u64);
+        let b = read(f)?;
+        let plain = if b.starts_with(&[0x1f, 0x8b]) { gunzip(&b) } else { None };
+        let before = programs.len();
+        for p in compiler_output_programs(plain.as_deref().unwrap_or(&b)) {
+            if keys.insert(p.key()) {
+                programs.push(p);
+            }
         }
         if programs.len() > before {
             files.push(f.clone());
@@ -1839,6 +2045,23 @@ fn shaders(s: &Shaders) -> Result<()> {
             files.push(f.clone());
         }
     }
+    for (i, f) in streams.iter().enumerate() {
+        report("shader archives", i as u64, streams.len() as u64);
+        let b = read(f)?;
+        let Some(plain) = unpack_by_magic(&b) else { continue };
+        let before = programs.len();
+        shader_files(&plain, 0, &mut |b: &[u8]| {
+            let shab = if no_shab() { Vec::new() } else { bahs_programs(b) };
+            for p in embedded_bnsh_programs(b).into_iter().chain(shab) {
+                if keys.insert(p.key()) {
+                    programs.push(p);
+                }
+            }
+        });
+        if programs.len() > before {
+            files.push(f.clone());
+        }
+    }
     // What the files every game is read for hold (those above) is kept
     // whether or not it's on a game's list.
     let standard = keys.clone();
@@ -1871,6 +2094,31 @@ fn shaders(s: &Shaders) -> Result<()> {
         let before = programs.len();
         for m in gfpak_members(&read(f)?) {
             for p in embedded_bnsh_programs(&m) {
+                if keys.insert(p.key()) {
+                    programs.push(p);
+                }
+            }
+        }
+        if programs.len() > before {
+            files.push(f.clone());
+        }
+    }
+    // Mario Tennis Aces: every file in its NARCs, decompressed. The models
+    // hold .bfsha archives with BNSHs in them.
+    // SWRC_NARC_FOUND=<file>: "<archive>\t<key>\t<alike key>" for each
+    // program in each archive (to see which archives a game's play uses).
+    let mut narc_found = std::env::var_os("SWRC_NARC_FOUND").and_then(|f| fs::File::create(f).ok()).map(std::io::BufWriter::new);
+    for (i, f) in narcs.iter().enumerate() {
+        report("shader archives", i as u64, narcs.len() as u64);
+        let b = read(f)?;
+        let before = programs.len();
+        for stored in narc::files(&b).unwrap_or_default() {
+            let Some(plain) = narc::unpack(stored) else { continue };
+            for p in embedded_bnsh_programs(&plain) {
+                if let Some(w) = narc_found.as_mut() {
+                    use std::io::Write;
+                    let _ = writeln!(w, "{}\t{}\t{}", f.0.display(), p.key(), p.alike_key());
+                }
                 if keys.insert(p.key()) {
                     programs.push(p);
                 }
@@ -1926,9 +2174,10 @@ fn shaders(s: &Shaders) -> Result<()> {
     // a game is read for, those our own play used are translated here (the
     // rest when the game needs one, as without a list).
     // SWRC_SHADERS_FOUND=<file>: the keys of every program found, one a
-    // line (for working out which of a game's shaders Prepare finds).
+    // line with its alike key after a tab (for working out which of a
+    // game's shaders Prepare finds).
     if let Some(f) = std::env::var_os("SWRC_SHADERS_FOUND") {
-        let _ = fs::write(f, programs.iter().map(|p| p.key() + "\n").collect::<String>());
+        let _ = fs::write(f, programs.iter().map(|p| format!("{}\t{}\n", p.key(), p.alike_key())).collect::<String>());
     }
     // SWRC_SHADER_DUMP=<dir>: each program found as <key>.bin (code), .ctl
     // (control section) and .c1, as the runtime's SWRC_KEEP_SHADER_CODE
@@ -1944,15 +2193,27 @@ fn shaders(s: &Shaders) -> Result<()> {
     }
     // SWRC_KEY_MAP=<file>: each program's key before 0.4.9 and now, where
     // they differ (texture tables: vk::shader::OLD_TABLE_KEYS), for carrying
-    // a game's lists over.
+    // a game's lists over. With SWRC_KEY_MAP_UNFOLDED=1: before and after
+    // its compute shaders were translated unfolded (Tomodachi Life after
+    // 0.4.9, vk::shader::set_unfolded_compute).
     if let Some(f) = std::env::var_os("SWRC_KEY_MAP") {
         use std::sync::atomic::Ordering::Relaxed;
+        let unfolded = std::env::var_os("SWRC_KEY_MAP_UNFOLDED").is_some();
+        let was = swrc_runtime::vk::shader::unfolded_compute();
         let mut out = String::new();
         for p in &programs {
             let new = p.key();
-            swrc_runtime::vk::shader::OLD_TABLE_KEYS.store(true, Relaxed);
-            let old = p.key();
-            swrc_runtime::vk::shader::OLD_TABLE_KEYS.store(false, Relaxed);
+            let old = if unfolded {
+                swrc_runtime::vk::shader::set_unfolded_compute(false);
+                let k = p.key();
+                swrc_runtime::vk::shader::set_unfolded_compute(was);
+                k
+            } else {
+                swrc_runtime::vk::shader::OLD_TABLE_KEYS.store(true, Relaxed);
+                let k = p.key();
+                swrc_runtime::vk::shader::OLD_TABLE_KEYS.store(false, Relaxed);
+                k
+            };
             if old != new {
                 out += &format!("{old}\t{new}\n");
             }
@@ -1973,7 +2234,8 @@ fn shaders(s: &Shaders) -> Result<()> {
         // over (each .bfres its own copy, with a control section the game
         // changes once loaded: 1,783 listed came to 13,085 found): one of
         // each alike is enough, play finds it by that (vk::shader::ALIKE).
-        if mk8 {
+        // Mario Tennis Aces' too (each model and effect archive its own).
+        if mk8 || tennis {
             let mut seen = std::collections::HashSet::new();
             programs.retain(|p| standard.contains(&p.key()) || known.contains(&p.key()) || seen.insert(p.alike_key()));
         }
@@ -2068,14 +2330,33 @@ fn shaders(s: &Shaders) -> Result<()> {
             from_list.extend(swrc_runtime::nvn::list_variants(&k).into_iter().filter(|(base, _)| by_key.contains_key(base)));
         }
     }
+    // Mario Tennis Aces: the variant each of its programs is drawn with,
+    // worked out from the program (tennis_variant).
+    let mut ruled = Vec::new();
+    if tennis && std::env::var_os("SWRC_NO_VARIANT_RULE").is_none() {
+        for p in &programs {
+            if let Some(extra) = tennis_variant(&s.out, p) {
+                ruled.push((p.key(), extra));
+            }
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     let variants: Vec<_> = swrc_runtime::vk::shader::parse_variants(&text)
         .into_iter()
         .chain(from_list)
+        .chain(ruled)
         .filter_map(|(k, extra)| {
-            let p = *by_key.get(&k)?;
-            // (For a list's key of a program alike: under that key too.)
-            let key = swrc_runtime::vk::shader::Translator::variant_key_of(&k, &extra);
+            // A list may name a program by its alike key (a game whose keys
+            // in play differ from its files'): made under the key the
+            // program has here, where play looks for it (adopt_alike).
+            let (p, key) = match by_key.get(&k) {
+                // (For a list's key of a program alike: under that key too.)
+                Some(p) => (*p, swrc_runtime::vk::shader::Translator::variant_key_of(&k, &extra)),
+                None => {
+                    let p = *by_alike.get(&k)?;
+                    (p, swrc_runtime::vk::shader::Translator::variant_key(p, &extra))
+                }
+            };
             (!cached(&key) && seen.insert(key.clone())).then_some((p, extra, key))
         })
         .collect();
@@ -2132,6 +2413,68 @@ fn shaders(s: &Shaders) -> Result<()> {
     Ok(())
 }
 
+/// Mario Tennis Aces: the variant (extra job fields) the program `p`,
+/// translated into `cache`, is drawn with. Each of its programs is drawn
+/// in one pass (measured: of 4,524 pixel programs in play 33 were drawn
+/// both plain and as a variant), and the pass decides the variant:
+/// - a model's pixel program that writes four targets draws into the
+///   G-buffer, whose third is unsigned float ("uflt": [2]);
+/// - one that writes fewer (effects, the deferred lighting, transparent
+///   parts) draws into the unsigned float scene ("uflt": [0]), or a plain
+///   target (its translation without a variant: made anyway);
+/// - a vertex program that reads input 7 and not 3 is a skinned model's,
+///   its bone indices integers ("attr": {"7": "uint"}).
+///
+/// Without these a first match translated 284 variants while playing (a
+/// list from play covers only the courts and characters played).
+fn tennis_variant(cache: &Path, p: &swrc_runtime::vk::shader::Program) -> Option<serde_json::Map<String, serde_json::Value>> {
+    use swrc_runtime::vk::shader::Stage;
+    let key = p.key();
+    let extra = match p.stage {
+        Stage::Fragment => {
+            let res: serde_json::Value = serde_json::from_slice(&fs::read(cache.join(format!("{key}.res.json"))).ok()?).ok()?;
+            // Four bits a target: the components written.
+            let written = res["frag_out_map"].as_u64()?;
+            let target = if written >> 8 & 0xF != 0 { 2 } else { 0 };
+            serde_json::json!({ "uflt": [target] })
+        }
+        Stage::Vertex => {
+            let b = fs::read(cache.join(format!("{key}.spv"))).ok()?;
+            let words: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let inputs = spirv_input_locations(&words);
+            if !inputs.contains(&7) || inputs.contains(&3) {
+                return None;
+            }
+            serde_json::json!({ "attr": { "7": "uint" } })
+        }
+        _ => return None,
+    };
+    extra.as_object().cloned()
+}
+
+/// The locations of a SPIR-V module's input variables.
+fn spirv_input_locations(words: &[u32]) -> Vec<u32> {
+    let (mut location, mut inputs) = (HashMap::new(), Vec::new());
+    let mut i = 5;
+    while i < words.len() {
+        let (op, n) = (words[i] & 0xffff, (words[i] >> 16) as usize);
+        if n == 0 || i + n > words.len() {
+            break;
+        }
+        match op {
+            // OpDecorate <id> Location <n>
+            71 if n == 4 && words[i + 2] == 30 => {
+                location.insert(words[i + 1], words[i + 3]);
+            }
+            // OpVariable <type> <id> Input
+            59 if n >= 4 && words[i + 3] == 1 => inputs.push(words[i + 2]),
+            _ => {}
+        }
+        i += n;
+    }
+    inputs.iter().filter_map(|id| location.get(id).copied()).collect()
+}
+
 /// Games whose pipelines Prepare builds with the graphics driver (`swrc
 /// prebuild`; SWRC_PREBUILD=1 for any game, 0 for none): built while
 /// playing, a Steam Deck spent the first minute of Kirby and the Forgotten
@@ -2149,6 +2492,9 @@ const PREBUILD_TITLES: &[u64] = &[
     0x0100_abf0_0896_8000, // Pokémon Sword (Shield's list)
     0x0100_51f0_207b_2000, // Tomodachi Life: Living the Dream: 1,394 of 1,428
     swrc_runtime::quirks::MARIO_KART_8_DELUXE,
+    swrc_runtime::quirks::TENNIS_ACES, // Mario Tennis Aces: all of two first matches' (542 took 21 s)
+    swrc_runtime::quirks::SKYWARD_SWORD_HD, // 315 of 315
+    swrc_runtime::quirks::MARIO_WONDER,
 ];
 
 /// Of PREBUILD_TITLES, those whose compute shaders Prepare builds too
@@ -2238,6 +2584,10 @@ const KNOWN_PIPELINES: &[(&str, &[u8])] = &[
     ("0100187003a36000", include_bytes!("../../../games/pipelines/010003f003a34000.list.gz")),
     // Mario Kart 8 Deluxe: menus and Grand Prix races (0.4.5).
     ("0100152000022000", include_bytes!("../../../games/pipelines/0100152000022000.list.gz")),
+    // Skyward Sword HD: the opening and the first hour around Skyloft (0.4.11).
+    ("01002da013484000", include_bytes!("../../../games/pipelines/01002da013484000.list.gz")),
+    // Super Mario Bros. Wonder: the opening, the first world's map and its first course (0.4.11).
+    ("010015100b514000", include_bytes!("../../../games/pipelines/010015100b514000.list.gz")),
 ];
 
 /// The shader variants (program key and extra job fields, as in a
@@ -2248,6 +2598,9 @@ const KNOWN_VARIANTS: &[(&str, &[u8])] = &[
     ("01004d300c5ae000", include_bytes!("../../../games/variants/01004d300c5ae000.list.gz")),
     ("010051f0207b2000", include_bytes!("../../../games/variants/010051f0207b2000.list.gz")),
     ("0100152000022000", include_bytes!("../../../games/variants/0100152000022000.list.gz")),
+    // Mario Tennis Aces: by alike key, those play needed that its rule
+    // (tennis_variant) doesn't give.
+    ("0100bde00862a000", include_bytes!("../../../games/variants/0100bde00862a000.list.gz")),
 ];
 
 /// The shader programs (keys) our own runs of each game translated, for
@@ -2272,6 +2625,12 @@ const KNOWN_SHADERS: &[(&str, &[u8])] = &[
     // programs (25,315 alike); a race uses about a thousand, nearly all
     // changed a little once loaded (alike).
     ("0100152000022000", include_bytes!("../../../games/shaders/0100152000022000.list.gz")),
+    // Mario Tennis Aces: its NARCs (models, effects) hold 49,797 programs
+    // (43,377 keys, 9,936 graphics programs alike). The list: every NARC
+    // graphics program's alike key (one translation each; play finds the
+    // other copies by it), the stages of its listed pipelines by key, and
+    // what earlier play drew with.
+    ("0100bde00862a000", include_bytes!("../../../games/shaders/0100bde00862a000.list.gz")),
 ];
 
 /// The title id a game's known lists are kept under: FireRed and LeafGreen's
@@ -2356,8 +2715,23 @@ fn run() -> Result<()> {
             let mut loaded = load(&e.common)?;
             check_supported(&mut loaded)?;
             let browse = e.browse || swrc_runtime::envs::flag("SWRC_BROWSE");
-            let meta = extract(loaded, &e.out, browse)?;
-            println!("extracted title {} to {}", meta.title_id, e.out.display());
+            // The same files as the last Prepare, and everything it took
+            // out of them still there: not copied again (resume.rs).
+            let program = e.common.program.or_else(|| std::env::var("SWRC_PROGRAM").ok().and_then(|v| v.trim().parse().ok()));
+            let inputs = resume::extract_inputs(&e.common.nsp, &e.common.update, &e.common.dlc, program, browse);
+            if resume::extract_done(&e.out, inputs.as_deref(), browse) {
+                let size = fs::metadata(e.out.join("romfs.bin")).map(|m| m.len()).unwrap_or(0);
+                println!(
+                    "The game's files are the same as at the last Prepare, and what it took out of them is all there ({} of game files, the code): not copied again.",
+                    megabytes(size)
+                );
+                println!("extracted title {} to {} (kept from the last Prepare)", loaded.meta.title_id, e.out.display());
+            } else {
+                resume::extract_begins(&e.out);
+                let meta = extract(loaded, &e.out, browse)?;
+                resume::extract_finished(&e.out, inputs.as_deref(), browse);
+                println!("extracted title {} to {}", meta.title_id, e.out.display());
+            }
         }
         Command::CheckSpace(CheckSpace { extract: mut e, programs }) => {
             let mut all = vec![(load(&e.common)?, e.out.clone())];
@@ -2368,7 +2742,9 @@ fn run() -> Result<()> {
                 e.common.program = Some(index);
                 all.push((load(&e.common)?, e.out.join("programs").join(index.to_string())));
             }
-            space::check(&mut all, e.browse || swrc_runtime::envs::flag("SWRC_BROWSE"))?;
+            // With what the compiler setup takes first, when this Prepare
+            // will run one (the next step).
+            space::check(&mut all, e.browse || swrc_runtime::envs::flag("SWRC_BROWSE"), space::compiler_room())?;
         }
         Command::RemoveRomfsFolder(r) => remove_romfs_folder(&r)?,
         Command::RemoveBuildFiles(r) => remove_build_files(&r),
@@ -4029,6 +4405,10 @@ fn run_module(r: &Run) -> Result<i32> {
                     return;
                 }
                 let secs = started.elapsed().as_secs();
+                // SWRC_START_LOG=1: the stage and counts every 5 s too.
+                if swrc_runtime::env_flag!("SWRC_START_LOG") && started.elapsed().as_millis() % 5000 < 500 {
+                    eprintln!("[start] {:.1} s: {}", started.elapsed().as_secs_f32(), swrc_runtime::startup::log_line());
+                }
                 // Ten minutes is plenty to show the cause; no more lines.
                 if secs > 600 {
                     return;
@@ -4048,7 +4428,7 @@ fn run_module(r: &Run) -> Result<i32> {
                     _ => String::new(),
                 };
                 read_at_last = read;
-                eprintln!("[start] no picture yet after {secs} s{reading}{}", start_watch::threads());
+                eprintln!("[start] no picture yet after {secs} s{reading}{}; {}", start_watch::threads(), swrc_runtime::startup::log_line());
             }
         });
     }
@@ -4440,14 +4820,20 @@ fn builtin_config(input: &Path) -> Option<(&'static str, &'static str)> {
 }
 
 fn recomp(r: &Recomp) -> Result<()> {
+    // Everything that decides the C goes into `same` (resume.rs): when it
+    // is what the last recompile had, and its C files are all still there,
+    // they are kept.
+    let mut same = resume::RecompInputs::new();
     let cfg = match &r.config {
         Some(p) => {
             let text = fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            same.add("settings", text.as_bytes());
             swrc_recomp::Config::parse(&text).with_context(|| format!("parsing {}", p.display()))?
         }
         None => match builtin_config(&r.input) {
             Some((tid, text)) => {
                 println!("Using the recompile settings for {tid}.");
+                same.add("settings", text.as_bytes());
                 swrc_recomp::Config::parse(text).with_context(|| format!("parsing the settings for {tid}"))?
             }
             None => swrc_recomp::Config::default(),
@@ -4463,6 +4849,7 @@ fn recomp(r: &Recomp) -> Result<()> {
             .collect();
         if !learned.is_empty() {
             println!("Adding {} function entries learned from earlier runs.", learned.len());
+            same.add("learned", text.as_bytes());
             cfg.functions.extend(learned);
         }
     }
@@ -4509,6 +4896,26 @@ fn recomp(r: &Recomp) -> Result<()> {
         println!("Found {} IPS/pchtxt code patches.", patches.len());
     }
     let code: u64 = inputs.iter().map(|(_, b)| b.len() as u64).sum();
+    for (name, bytes) in &inputs {
+        same.add(name, bytes);
+    }
+    for p in &patches {
+        same.add("patch", p.sha256.as_bytes());
+    }
+    for why in &skipped {
+        same.add("patch left out", why.as_bytes());
+    }
+    let npdm_bytes = if r.input.is_dir() { fs::read(r.input.join("main.npdm")).unwrap_or_default() } else { Vec::new() };
+    same.add("npdm", &npdm_bytes);
+    let same = same.finish();
+    if resume::recomp_done(&r.out, &same) {
+        println!(
+            "The code, its settings and its patches are the same as at the last Prepare, and the C made from them is all there: not converted again ({} of compressed code).",
+            megabytes(code)
+        );
+        return Ok(());
+    }
+    resume::recomp_begins(&r.out);
     println!("Recompiling {} ({} of compressed code)...", names.join(", "), megabytes(code));
     let started = std::time::Instant::now();
     let mut report = reporter();
@@ -4550,6 +4957,7 @@ fn recomp(r: &Recomp) -> Result<()> {
     if r.input.is_dir() && npdm.is_file() {
         fs::copy(&npdm, r.out.join("main.npdm")).context("copying main.npdm")?;
     }
+    resume::recomp_finished(&r.out, &same);
     let rep = &out.report;
     if rep.modules.len() > 1 {
         let names: Vec<&str> = rep.modules.iter().map(|m| m.name.as_str()).collect();
@@ -4600,6 +5008,76 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Files chosen in the wrong place go where their contents belong;
+    /// what can't be placed stays, for the step that opens it to name.
+    #[test]
+    fn chosen_files_are_sorted_by_what_they_hold() {
+        const G: u64 = 0x0100_6A80_0016_E000;
+        const OTHER: u64 = 0x0100_0000_0001_0000;
+        let base = Holds { game: Some(G), ..Default::default() };
+        let update = Holds { update_for: Some(G), ..Default::default() };
+        let dlc = Holds { dlc_for: Some(G), ..Default::default() };
+        let kinds = |p: &Path| -> Option<Holds> {
+            match p.to_str().unwrap() {
+                "base.nsp" | "base copy.nsp" => Some(base),
+                "update.nsp" => Some(update),
+                "dlc1.nsp" | "dlc2.nsp" => Some(dlc),
+                "card.xci" => Some(Holds { game: Some(G), update_for: Some(G), ..Default::default() }),
+                "other update.nsp" => Some(Holds { update_for: Some(OTHER), ..Default::default() }),
+                "other game.nsp" => Some(Holds { game: Some(OTHER), ..Default::default() }),
+                _ => None,
+            }
+        };
+        let common = |nsp: &str, update: &[&str], dlc: &[&str]| Common {
+            keys: PathBuf::from("prod.keys"),
+            title_keys: None,
+            nsp: PathBuf::from(nsp),
+            update: update.iter().map(PathBuf::from).collect(),
+            dlc: dlc.iter().map(PathBuf::from).collect(),
+            program: None,
+        };
+        let sort = |c: Common| {
+            let (c, notes) = sorted_roles(&c, &kinds);
+            let s = |v: &[PathBuf]| v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(",");
+            (c.nsp.display().to_string(), s(&c.update), s(&c.dlc), notes)
+        };
+        // Right already: unchanged, nothing said.
+        assert_eq!(sort(common("base.nsp", &["update.nsp"], &["dlc1.nsp", "dlc2.nsp"])), ("base.nsp".into(), "update.nsp".into(), "dlc1.nsp,dlc2.nsp".into(), vec![]));
+        // Everything given as an update (a window that couldn't tell).
+        let (nsp, up, dl, notes) = sort(common("base.nsp", &["dlc1.nsp", "update.nsp", "dlc2.nsp"], &[]));
+        assert_eq!((nsp.as_str(), up.as_str(), dl.as_str()), ("base.nsp", "update.nsp", "dlc1.nsp,dlc2.nsp"));
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("dlc1.nsp is the game's DLC, not an update"), "{notes:?}");
+        // The update given as DLC.
+        let (_, up, dl, notes) = sort(common("base.nsp", &[], &["update.nsp", "dlc1.nsp"]));
+        assert_eq!((up.as_str(), dl.as_str()), ("update.nsp", "dlc1.nsp"));
+        assert!(notes[0].contains("update.nsp is the game's update, not DLC"), "{notes:?}");
+        // The update chosen as the game, the game among the extras.
+        let (nsp, up, dl, notes) = sort(common("update.nsp", &["base.nsp"], &["dlc1.nsp"]));
+        assert_eq!((nsp.as_str(), up.as_str(), dl.as_str()), ("base.nsp", "update.nsp", "dlc1.nsp"));
+        assert!(notes[0].contains("base.nsp is the base game and update.nsp is its update"), "{notes:?}");
+        // The base game twice.
+        let (nsp, up, _, notes) = sort(common("base.nsp", &["base copy.nsp", "update.nsp"], &[]));
+        assert_eq!((nsp.as_str(), up.as_str()), ("base.nsp", "update.nsp"));
+        assert!(notes[0].contains("base copy.nsp is the base game again"), "{notes:?}");
+        // A game card with its update on it, and a newer update beside it.
+        assert_eq!(sort(common("card.xci", &["update.nsp"], &[])), ("card.xci".into(), "update.nsp".into(), String::new(), vec![]));
+        // Not this game's, or unreadable: where it was put (the step that
+        // opens it says what it is), and an update alone stays the "game".
+        assert_eq!(sort(common("base.nsp", &["other update.nsp", "broken.nsp"], &["other game.nsp"])), ("base.nsp".into(), "other update.nsp,broken.nsp".into(), "other game.nsp".into(), vec![]));
+        assert_eq!(sort(common("update.nsp", &[], &[])), ("update.nsp".into(), String::new(), String::new(), vec![]));
+        assert_eq!(sort(common("update.nsp", &["other game.nsp"], &[])).0, "update.nsp");
+    }
+
+    #[test]
+    fn a_modules_input_locations_are_found() {
+        // Header, then: id 3 at location 7, id 4 at location 3; 3 is an
+        // input variable, 4 an output.
+        let w = [0x0723_0203, 0x0001_0000, 0, 8, 0, 4 << 16 | 71, 3, 30, 7, 4 << 16 | 71, 4, 30, 3, 4 << 16 | 59, 1, 3, 1, 4 << 16 | 59, 1, 4, 3];
+        assert_eq!(spirv_input_locations(&w), vec![7]);
+        assert!(spirv_input_locations(&w[..7]).is_empty());
+    }
 
     /// last_run.log's system block: the cards Vulkan lists, and the compiler
     /// from the game's last build log (also one kept from before).
@@ -4737,6 +5215,47 @@ mod tests {
             o.extend(c);
         }
         o
+    }
+
+    /// A shader compiler's output file (Skyward Sword HD's Shaders folder):
+    /// a pixel and a vertex program, each a control section with its code
+    /// behind it; found as they are and inside a gzip, never read as compute.
+    #[test]
+    fn compiler_output_programs_are_found() {
+        use std::io::Write;
+        use swrc_runtime::vk::shader::{CONTROL_SIZE, Stage};
+        let mut file = vec![0u8; 0x2d0];
+        for (sph, length) in [(2u32, 0x100usize), (1 | 1 << 10, 0x200)] {
+            let mut control = vec![0u8; CONTROL_SIZE];
+            control[..4].copy_from_slice(&[0x34, 0x12, 0x76, 0x98]);
+            control[0x20..0x24].copy_from_slice(&(CONTROL_SIZE as u32).to_le_bytes());
+            control[0x700..0x704].copy_from_slice(&(length as u32).to_le_bytes());
+            control[0x704..0x708].copy_from_slice(&(length as u32).to_le_bytes());
+            let mut code = vec![0x11u8; length];
+            code[0x30..0x34].copy_from_slice(&sph.to_le_bytes());
+            file.extend(control);
+            file.extend(code);
+        }
+        file.extend([0u8; 0x40]);
+        let found = compiler_output_programs(&file);
+        assert_eq!(found.iter().map(|p| p.stage).collect::<Vec<_>>(), [Stage::Fragment, Stage::Vertex]);
+        assert_eq!(found[1].code.len(), 0x200 - 0x30);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&file).unwrap();
+        let packed = gz.finish().unwrap();
+        assert_eq!(compiler_output_programs(&packed).len(), 0);
+        assert_eq!(compiler_output_programs(&gunzip(&packed).unwrap()).len(), 2);
+    }
+
+    /// Super Mario Bros. Wonder's shaders: the zstd streams of four folders.
+    #[test]
+    fn wonders_shader_streams_are_told_by_folder() {
+        for yes in ["Shader/SecredUber.Product.100.product.Nin_NX_NVN.bfsha.zs", "Lib/agl/agl_resource.Nin_NX_NVN.release.sarc.zs", "Effect/static.Nin_NX_NVN.esetb.byml.zs", "Layout/AccountSelect.Nin_NX_NVN.blarc.zs"] {
+            assert!(wonder_shader_stream(Path::new(yes)), "{yes}");
+        }
+        for no in ["Model/PlayerMario.bfres.zs", "Pack/Bootup.Nin_NX_NVN.pack.zs", "Shader/readme.txt", "Voice/Layout.bars.zs"] {
+            assert!(!wonder_shader_stream(Path::new(no)), "{no}");
+        }
     }
 
     #[test]

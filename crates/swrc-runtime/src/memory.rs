@@ -672,7 +672,42 @@ pub fn mapped_now(addr: u64, len: u64) -> bool {
     if len == 0 {
         return true;
     }
-    PUBLISHED.read().as_ref().is_some_and(|r| fully_mapped_in(r, addr, end))
+    // As `GuestMemory::fully_mapped`: most checks fall in a region one of
+    // the last did. (A title's main thread asks for every pointer of every
+    // command it records, 35,000 commands a frame in Animal Crossing: the
+    // lock and the B-tree walk were 3% of that thread.)
+    let cur_gen = PUBLISHED_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if LAST_PUBLISHED.with(|l| {
+        l.iter().any(|c| {
+            let (g, s, e) = c.get();
+            g == cur_gen && addr >= s && end <= e
+        })
+    }) {
+        return true;
+    }
+    let p = PUBLISHED.read();
+    let Some(regions) = p.as_ref() else { return false };
+    let ok = fully_mapped_in(regions, addr, end);
+    if ok
+        && let Some((&s, r)) = regions.range(..=addr).next_back()
+        && end <= s + r.size
+    {
+        let n = LAST_PUBLISHED_NEXT.get();
+        LAST_PUBLISHED.with(|l| l[n].set((cur_gen, s, s + r.size)));
+        LAST_PUBLISHED_NEXT.set((n + 1) % 4);
+    }
+    ok
+}
+
+/// Counts the changes of `PUBLISHED` (0: none yet). Raised after the new
+/// mappings are in place, under their lock: a range remembered from the old
+/// ones carries the old count and is asked for again.
+static PUBLISHED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    /// `mapped_now`'s last regions: (PUBLISHED_GEN, start, end).
+    static LAST_PUBLISHED: [std::cell::Cell<(u64, u64, u64)>; 4] = const { [const { std::cell::Cell::new((0, 0, 0)) }; 4] };
+    static LAST_PUBLISHED_NEXT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub struct GuestMemory {
@@ -799,7 +834,9 @@ impl GuestMemory {
 
     fn publish(&self) {
         if self.owner {
-            *PUBLISHED.write() = Some(self.regions.clone());
+            let mut p = PUBLISHED.write();
+            *p = Some(self.regions.clone());
+            PUBLISHED_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 

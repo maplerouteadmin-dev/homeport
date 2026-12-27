@@ -74,7 +74,7 @@ Played a game further than this page says? Tell us in #test-reports on
 | Tomodachi Life: Living the Dream | 1.0.4 (update needed) | 🟡 About 30 fps | Not tested yet |
 | Pokémon FireRed and LeafGreen (Nintendo Switch) | 1.0.0 (no update), every language | 🟡 60 fps | 🟡 60 fps |
 | Pokémon: Let's Go, Pikachu! / Let's Go, Eevee! | 1.0.2 (update needed) | 🟡 30 fps | 🟡 30 fps |
-| Tokyo Mirage Sessions #FE Encore | 1.0.0 (no update) | 🟡 30 fps; the story stops before meeting Tsubasa | 🟡 30 fps (a short check) |
+| Tokyo Mirage Sessions #FE Encore | 1.0.0 (no update) | 🟡 30 fps; tested through meeting Tsubasa and the audition into the first Idolasphere; first battle not yet tested, please report | 🟡 30 fps (a short check) |
 
 Below, each game in more detail.
 
@@ -724,16 +724,34 @@ Below, each game in more detail.
 - **Version:** 1.0.0, the game alone (it has no update).
 - **PC:** 🟡 In progress. 30 fps, as on the Switch. Tested: a new game,
   the settings, the prologue and the opening movies, the Topic tutorial,
-  walking around Daitama OBS and talking to people there, the menu, saving,
-  and continuing from that save after a restart.
+  walking around Daitama OBS and talking to people there, meeting Tsubasa
+  (with the answer you choose), the scenes that follow (the audition and
+  the attack), walking through the darkened Daitama OBS to the gate, and
+  the first steps in the Idolasphere (Daitama Upper Lv., up to Touma's
+  Topic), the menu, saving along the way, and continuing from those saves
+  after a restart.
 - **Steam Deck:** 🟡 a short check: continuing a save and walking around
   Daitama OBS at 30 fps, using about 2.7 GB of graphics memory.
 - **Good to know:** it's the first 32-bit Switch game Homeport supports.
   Preparing it also makes its shaders, from the game's own archives.
-- **Known problem:** the story currently stops before meeting Tsubasa.
-  She doesn't appear in Daitama OBS, so the audition, the first battle
-  and everything after can't be reached yet. We're working on it.
-- **Not tested yet:** sound hasn't been checked by ear.
+- **Preparing:** checked with Homeport 0.4.10 exactly as released, into an
+  empty folder: about 20 minutes on our PC (13 of them copying the 12 GB
+  dump from a network drive, 2 for the shaders, 5 for building), 13 GB on
+  disk. The game made this way was then played from Daitama OBS around the
+  queue to Tsubasa, through the audition and the attack, and through the
+  gate into the Idolasphere, and continued from its saves.
+- **Finding Tsubasa in Daitama OBS:** she stands in the audition queue,
+  behind a railing, and you can't walk into the queue. As on a Switch, go
+  around it: walk right along the railing to its end, follow the corridor
+  up and around the end of the queue, and come back along its other side
+  until "Talk" appears next to her. Earlier versions of this page said she
+  doesn't appear and that the story stops here. That was our mistake: the
+  game was fine, we hadn't found the way round.
+- **First battle not yet tested, please report:** nobody here has played
+  the first battle or anything after it. If you get there, tell us on
+  Discord how it went (the battle screen, the controls, winning, saving
+  afterwards), whether it worked or not.
+- **Also not tested:** sound hasn't been checked by ear.
 
 ---
 

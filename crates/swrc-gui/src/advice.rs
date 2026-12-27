@@ -318,7 +318,7 @@ fn memory(step: &str, code: Option<C>, m: &Measured, p: Platform) -> Advice {
     let how = match code {
         Some(C::Sigkill) if plenty => "The system ended it with signal 9 (killed). That is usually the out-of-memory guard, but memory didn't look full when Homeport last measured it, so something else may have stopped it.".to_string(),
         Some(C::Sigkill) => "The system ended it with signal 9 (killed): Linux's out-of-memory guard does that when memory runs out.".to_string(),
-        _ if step == "Build" => "The C compiler needed more memory than the computer had free: each of a big game's largest files takes 1 to 3 GB to compile, and other programs had the rest. Homeport now builds fewer files at once when memory is short, and the files already built are kept.".to_string(),
+        _ if step == "Build" => "The C compiler needed more memory than the computer had free: each of a big game's largest files takes 1 to 3 GB to compile, and other programs had the rest. Homeport stops compilers when memory fills up, builds those files again one at a time, and runs the build again by itself with fewer at once; this time that wasn't enough. The files already built are kept.".to_string(),
         _ => "It needed more memory than the computer had free.".to_string(),
     };
     let mut steps = vec!["Close other programs while Homeport prepares, above all web browsers, other games and launchers.".to_string()];
@@ -591,13 +591,13 @@ fn compiler_missing(last: &str, p: Platform) -> Advice {
             "Then press Prepare game again.".into(),
         ],
         Platform::Linux => vec![
-            "Install clang with your package manager: `sudo apt install clang` (Ubuntu, Mint, Debian), `sudo dnf install clang` (Fedora), `sudo pacman -S clang` (Arch).".to_string(),
-            "Then press Prepare game again.".into(),
+            "Make sure the computer is online and press Prepare game again: when no C compiler is installed, Homeport sets up its own (a 57 MB download into your home folder).".to_string(),
+            "Or install clang with your package manager: `sudo apt install clang` (Ubuntu, Mint, Debian), `sudo dnf install clang` (Fedora), `sudo pacman -S clang` (Arch), then press Prepare game again.".into(),
         ],
         Platform::Deck { .. } => vec![
-            "Make sure the Deck is online: the first Prepare sets up Homeport's compiler box (about 5 minutes, a 300 MB download).".to_string(),
+            "Make sure the Deck is online: the first Prepare sets up Homeport's compiler by itself (a compiler box, about 5 minutes and a 300 MB download; when the box can't be made, Homeport's own small compiler, a 57 MB download).".to_string(),
             "Press Prepare game again.".into(),
-            "If it keeps failing, the Steam Deck guide says how to make the box by hand (Desktop Mode, Konsole).".into(),
+            "If it stops here again, send us the log: nothing needs installing by hand on a Steam Deck. (The Steam Deck guide also says how to make the box by hand in Desktop Mode, Konsole.)".into(),
         ],
     };
     Advice {

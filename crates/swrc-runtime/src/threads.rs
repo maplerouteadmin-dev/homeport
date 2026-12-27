@@ -203,6 +203,18 @@ pub fn take_frame_waits() -> Vec<(u64, (u64, u64, u32, u64))> {
 
 /// Handles the thread and synchronisation SVCs; returns false for others.
 pub fn dispatch(g: &mut Guard, cv: &Condvar, cpu: &mut Cpu, imm: u32) -> bool {
+    if matches!(imm, 0x0B | 0x18 | 0x1A | 0x1C | 0x34) && crate::vk::subtrace::on() {
+        // (SWRC_SUBTRACE: a thread's blocking system calls over 1 ms.)
+        let t = Instant::now();
+        let (lr, x0, x1) = (cpu.x[30], cpu.x[0], cpu.x[1]);
+        let id = current_id(cpu);
+        let r = dispatch_inner(g, cv, cpu, imm);
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        if ms > 1.0 {
+            crate::vk::subtrace::event(|| format!("thread {id} was {ms:.1} ms in svc 0x{imm:x} (x0 0x{x0:x}, x1 0x{x1:x}) called from 0x{lr:x}"));
+        }
+        return r;
+    }
     if matches!(imm, 0x0B | 0x18 | 0x1A | 0x1C | 0x34) && crate::env_flag!("SWRC_SLOWFRAMES") {
         // For a sleep, the caller field carries the requested time (us) in
         // its top bits: (requested us << 40) | caller.

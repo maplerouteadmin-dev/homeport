@@ -94,6 +94,10 @@ pub(crate) fn check(common: &Common, out: &Path, programs: u64, deep: bool) -> A
             Err(e) => Err(key_problem(&e, p, have).unwrap_or(Files::NotADump { file: name(p) })),
         }
     };
+    // Each file where its contents belong, as Prepare takes them
+    // (`sorted_roles`): a file put in the wrong place is not a problem.
+    let (sorted, _) = super::sorted_roles(common, &|p| open(p).ok().map(|n| super::holds(&n)));
+    let common = &sorted;
     let mut files = match classify(common, &open) {
         Ok(()) => facts(common),
         Err(f) => (f, false),
