@@ -1,19 +1,23 @@
 //! Required updates: a feed with `min_version` above this Homeport's version
-//! (updater.rs) keeps it from preparing or playing until it has updated.
-//! The window and the controller home screen then show only the "Update
-//! required" screen (Update now, Update later, Quit). Update later, after a
-//! warning, lets everything work as before with an "Update available
-//! (recommended)" banner, until the next start asks again. A game started
-//! from Steam or a shortcut (`--launch`) never waits for the screen.
+//! (updater.rs) keeps it from preparing a game until it has updated: the
+//! fixes a required update brings are for Prepare (a build that fails after
+//! an hour and a half is worse than an update first). Playing a prepared
+//! game works as always, with an "Update available (recommended)" banner.
 //!
-//! Nothing is interrupted: the screen is only for a requirement known when
-//! Homeport starts (its first look at the feed, or what it last heard). One
-//! found later, or while a game or a Prepare runs, only gets the banner, and
-//! the screen comes at the next start.
+//! Pressing Prepare (or Prepare again, a rebuild, any of its steps) on an
+//! out-of-date Homeport shows the "Update required" screen at that moment,
+//! in the window and on the controller home screen: Update now, Update
+//! later, Cancel. Update later, after a warning, goes on with the Prepare
+//! that was asked for and lets everything work with the banner until the
+//! next start. A game started from Steam or a shortcut (`--launch`) never
+//! waits.
+//!
+//! Nothing is interrupted: the screen only comes when Prepare is pressed,
+//! never over a game or a Prepare that runs.
 //!
 //! Nobody is locked out: offline (the feed can't be read) only a required
 //! update read in the last 7 days counts, and after an update that failed
-//! the screen offers "Play anyway this time".
+//! the screen offers to go on anyway this time.
 
 use std::path::PathBuf;
 
@@ -43,24 +47,50 @@ pub enum Choice {
     Back,
     Restart,
     Quit,
+    /// Not now: back to Homeport, nothing prepared.
+    Cancel,
     PlayAnyway,
     Page,
 }
 
 impl SwrcApp {
-    /// The update this Homeport must make before it prepares or plays;
-    /// None after "Play anyway this time" or Update later (or one found
-    /// during this session).
+    /// The update this Homeport must make before it prepares a game; None
+    /// after "anyway this time" or Update later.
     pub fn update_needed(&self) -> Option<&updater::Release> {
         if self.update_skip || self.update_deferred { None } else { self.update_must.as_ref() }
     }
 
-    /// A required update put off until the next start: offered by the
-    /// banner ("Update available (recommended)"), unless it is already
-    /// being installed, is in, or failed (those have banners of their own).
+    /// A required update while its screen isn't up (Prepare not pressed
+    /// yet, or put off until the next start): offered by the banner
+    /// ("Update available (recommended)"), unless it is already being
+    /// installed, is in, or failed (those have banners of their own).
     pub fn update_recommended(&self) -> Option<&updater::Release> {
         let busy = matches!(self.update_state, UpdateState::Installing(..) | UpdateState::Installed(_) | UpdateState::NotInstalled(..));
-        if self.update_deferred && !busy { self.update_must.as_ref() } else { None }
+        if !self.update_wanted() && !self.update_skip && !busy { self.update_must.as_ref() } else { None }
+    }
+
+    /// The screen was asked for: Prepare was pressed (or, as before, a
+    /// `--launch` waits for it).
+    fn update_wanted(&self) -> bool {
+        self.update_at_prepare.is_some() || self.launch.is_some()
+    }
+
+    /// Prepare (or one of its steps) was pressed: true when a required
+    /// update comes first. The screen is up from now, and `action` goes on
+    /// after Update later or "anyway this time".
+    pub fn update_before(&mut self, action: crate::Action) -> bool {
+        if self.update_needed().is_none() {
+            return false;
+        }
+        self.update_at_prepare = Some(action);
+        true
+    }
+
+    /// The Prepare that waited behind the screen goes on.
+    fn go_on_after_update_screen(&mut self) {
+        if let Some(action) = self.update_at_prepare.take() {
+            self.start(action);
+        }
     }
 
     /// Update later (after its warning): everything works as before, with
@@ -72,10 +102,10 @@ impl SwrcApp {
         self.couch.update_offered = self.update_must.as_ref().map(|r| r.version.clone());
     }
 
-    /// The Update required screen is shown now: an update is needed and
-    /// nothing runs (a game, or a Prepare, finishes first).
+    /// The Update required screen is shown now: Prepare was pressed, an
+    /// update is needed and nothing runs.
     pub fn update_screen_due(&self) -> bool {
-        self.update_needed().is_some() && !self.running && !self.game_on()
+        self.update_wanted() && self.update_needed().is_some() && !self.running && !self.game_on()
     }
 
     /// What a check of the feed found, for the requirement: a feed that was
@@ -95,13 +125,11 @@ impl SwrcApp {
                 }
             }
         }
+        let _ = known;
         if self.update_must.is_none() {
             self.update_deferred = false;
             self.update_warn = false;
-        } else if !known && (self.update_looked || self.running || self.game_on()) {
-            // Found during the session (not at its start), or while
-            // something runs: never over what the player is doing.
-            self.put_update_off();
+            self.update_at_prepare = None;
         }
     }
 
@@ -110,11 +138,16 @@ impl SwrcApp {
         match &self.update_state {
             UpdateState::Installing(..) => vec![Choice::Quit],
             UpdateState::Installed(_) => vec![Choice::Restart, Choice::Quit],
-            UpdateState::NotInstalled(..) => vec![Choice::Update, Choice::Quit, Choice::PlayAnyway, Choice::Page],
+            UpdateState::NotInstalled(..) => vec![Choice::Update, self.leave(), Choice::PlayAnyway, Choice::Page],
             // The safe choice first (A): pressing A twice never skips the update.
             _ if self.update_warn => vec![Choice::Back, Choice::KeepThisVersion],
-            _ => vec![Choice::Update, Choice::Later, Choice::Quit],
+            _ => vec![Choice::Update, Choice::Later, self.leave()],
         }
+    }
+
+    /// Cancel on the screen Prepare brought up; Quit for a `--launch`.
+    fn leave(&self) -> Choice {
+        if self.launch.is_some() { Choice::Quit } else { Choice::Cancel }
     }
 
     pub fn choose_update(&mut self, ctx: &egui::Context, c: Choice) {
@@ -129,7 +162,12 @@ impl SwrcApp {
             Choice::KeepThisVersion => {
                 if self.update_warn {
                     self.put_update_off();
+                    self.go_on_after_update_screen();
                 }
+            }
+            Choice::Cancel => {
+                self.update_at_prepare = None;
+                self.update_warn = false;
             }
             Choice::Back => self.update_warn = false,
             Choice::Restart => self.restart(ctx),
@@ -142,6 +180,7 @@ impl SwrcApp {
                     return;
                 }
                 self.update_skip = true;
+                self.go_on_after_update_screen();
                 if self.launch.is_some() {
                     *PLAY_AFTER.lock().unwrap_or_else(|e| e.into_inner()) = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -171,7 +210,7 @@ impl SwrcApp {
                 (
                     "The update didn't go in".into(),
                     format!(
-                        "Homeport couldn't update to {}: {why}\n\nTry again, or download Homeport {}{page} and unpack it over your Homeport folder. {keep}\nYou can also play this once with the version you have.",
+                        "Homeport couldn't update to {}: {why}\n\nTry again, or download Homeport {}{page} and unpack it over your Homeport folder. {keep}\nYou can also go on this once with the version you have.",
                         r.version, r.version
                     ),
                 )
@@ -180,7 +219,7 @@ impl SwrcApp {
             _ => (
                 "Update required".into(),
                 format!(
-                    "Homeport {} is out with fixes. Update to keep playing. {keep}{}",
+                    "Homeport {} is out with fixes for preparing games. Update before you prepare this one. {keep}{}",
                     r.version,
                     if self.update_offline { "\n(Couldn't check for updates just now: this is what Homeport last heard.)" } else { "" }
                 ),
@@ -196,7 +235,8 @@ impl SwrcApp {
             Choice::Back => "Back",
             Choice::Restart => "Restart Homeport now",
             Choice::Quit => "Quit",
-            Choice::PlayAnyway => "Play anyway this time",
+            Choice::Cancel => "Cancel",
+            Choice::PlayAnyway => "Go on anyway this time",
             Choice::Page => "Download page",
         }
     }

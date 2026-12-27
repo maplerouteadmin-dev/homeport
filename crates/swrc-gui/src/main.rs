@@ -106,6 +106,28 @@ fn time_left_text(left: Option<f64>, fraction: f32) -> Option<String> {
     }
 }
 
+/// Under the compile bar: what compiles now (`now`: files, the longest
+/// for, on its own after the others) and, when no file has finished for a
+/// while (`done` files so far, the last `quiet` ago), that Homeport is
+/// still working. A Steam Deck's Prepare sat at "0 compiled" for half an
+/// hour and was cancelled twice as stuck.
+fn compiling_note(now: Option<(u64, Duration, bool)>, done: u64, quiet: Duration) -> Option<String> {
+    use swrc_recomp::compile::{STILL_WORKING, compiling_now_text, still_working};
+    let now = now.and_then(|(files, longest, alone)| compiling_now_text(files, longest, alone));
+    match (now, still_working(done, quiet)) {
+        (Some(n), true) => Some(format!("{n}. {STILL_WORKING}")),
+        (Some(n), false) => Some(n),
+        (None, true) => Some(STILL_WORKING.to_string()),
+        (None, false) => None,
+    }
+}
+
+/// The time left while compiling: no guess before a few files are done
+/// (a first guess said 966 min), then as `time_left_text`.
+fn compile_time_left(files_done: u64, left: Option<f64>, fraction: f32) -> Option<String> {
+    if files_done < 3 { Some(" · working out the time left…".to_string()) } else { time_left_text(left, fraction) }
+}
+
 /// The Build step's note when it compiles fewer files at once to fit in
 /// memory (level 1) or memory is almost full (2); `gb`: the PC's memory, 0
 /// when unknown.
@@ -587,6 +609,10 @@ struct SwrcApp {
     update_deferred: bool,
     /// Update later was pressed: its warning is on the screen.
     update_warn: bool,
+    /// Prepare (or one of its steps) was pressed while an update is
+    /// required: the Update required screen is up, and this goes on after
+    /// Update later (mandatory.rs).
+    update_at_prepare: Option<Action>,
     /// The feed was looked at once in this session already (a requirement
     /// found after that never brings the screen up).
     update_looked: bool,
@@ -650,6 +676,11 @@ struct SwrcApp {
     /// Compiling on a linked PC ("Compile on: My PC"): the files there now,
     /// and how many of them wait there for their turn.
     pc_files: Option<(u64, u64)>,
+    /// What compiles here now: files, the longest of them for (when
+    /// told), and whether it is one file on its own after the others.
+    compiling_now: Option<(u64, Duration, Instant, bool)>,
+    /// The files-done count, and since when it has been that.
+    files_moved: (u64, Instant),
     /// What the last "Find automatically" said, per step (keys, game).
     keys_note: String,
     game_note: String,
@@ -874,6 +905,7 @@ impl Default for SwrcApp {
             update_must: None,
             update_skip: false,
             update_deferred: false,
+            update_at_prepare: None,
             update_warn: false,
             update_looked: false,
             update_offline: false,
@@ -912,6 +944,8 @@ impl Default for SwrcApp {
             files: None,
             memory_limited: None,
             pc_files: None,
+            compiling_now: None,
+            files_moved: (0, Instant::now()),
             keys_note: String::new(),
             game_note: String::new(),
             found_games: Vec::new(),
@@ -2784,11 +2818,10 @@ impl SwrcApp {
         if self.running {
             return;
         }
-        if matches!(action, Action::Prepare | Action::Play)
-            && let Some(r) = self.update_needed()
-        {
-            let v = r.version.clone();
-            return self.say(format!("Homeport {v} is out with fixes. Update to keep playing."));
+        // A required update comes before a Prepare (never before playing):
+        // its screen is up now, and the Prepare goes on from there.
+        if !matches!(action, Action::Play | Action::Info) && self.update_before(action) {
+            return;
         }
         let play = action == Action::Play;
         let mut commands = match self.commands(action) {
@@ -3161,13 +3194,37 @@ impl SwrcApp {
                     self.phase = None;
                     self.memory_limited = None;
                     self.pc_files = None;
+                    self.compiling_now = None;
+                    self.files_moved = (0, Instant::now());
                     self.log.push_str(&format!("\n── {title} ──\n"));
                 }
                 JobEvent::Line(line) => {
                     self.log.push_str(&line);
                     self.log.push('\n');
                 }
-                JobEvent::Progress { phase, done, total } if phase == "compile.files" => self.files = Some((done, total)),
+                JobEvent::Progress { phase, done, total } if phase == "compile.files" => {
+                    if done != self.files_moved.0 || self.files.is_none() {
+                        self.files_moved = (done, Instant::now());
+                    }
+                    self.files = Some((done, total));
+                }
+                // What compiles now (files, seconds the longest has run),
+                // and one file on its own after the others (seconds; 0
+                // when it's done). The solo try's word wins while it runs.
+                JobEvent::Progress { phase, done, total } if phase == "compile.now" => {
+                    if !self.compiling_now.is_some_and(|c| c.3) {
+                        self.compiling_now = Some((done, Duration::from_secs(total), Instant::now(), false));
+                    }
+                }
+                JobEvent::Progress { phase, done, .. } if phase == "compile.alone" => {
+                    if done == 0 {
+                        self.compiling_now = None;
+                        // Nothing else moves the count now: its wait starts.
+                        self.files_moved.1 = Instant::now();
+                    } else {
+                        self.compiling_now = Some((1, Duration::from_secs(done), Instant::now(), true));
+                    }
+                }
                 JobEvent::Progress { phase, done, total } if phase == "compile.remote" => self.pc_files = Some((done, total)),
                 JobEvent::Progress { phase, done, total } if phase == "compile.memory" => self.memory_limited = (done > 0).then_some((done, total)),
                 JobEvent::Progress { phase, done, total } => match &mut self.phase {
@@ -3302,6 +3359,16 @@ impl SwrcApp {
         if !self.running {
             self.receiver = None;
         }
+    }
+
+    /// What compiles now and whether Homeport is still working, while
+    /// compiling (see the free `compiling_note`).
+    fn compiling_note(&self) -> Option<String> {
+        if self.phase.as_ref().is_none_or(|p| p.phase != "compile") || !self.running {
+            return None;
+        }
+        let now = self.compiling_now.map(|(n, longest, at, alone)| (n, longest + at.elapsed(), alone));
+        compiling_note(now, self.files.map_or(0, |f| f.0), self.files_moved.1.elapsed())
     }
 
     /// Notes the running Prepare for the next start (lastrun.rs).
@@ -3910,7 +3977,11 @@ impl SwrcApp {
             let files = if left == 1 { "file is".to_string() } else { format!("{left} files are") };
             text.push_str(&format!(" · the last {files} large and can take several minutes"));
         } else if p.phase != "analyze" && p.done < p.total {
-            if let Some(t) = time_left_text(p.left(), fraction) {
+            let t = match self.files {
+                Some((done, _)) if p.phase == "compile" => compile_time_left(done, p.left(), fraction),
+                _ => time_left_text(p.left(), fraction),
+            };
+            if let Some(t) = t {
                 text.push_str(&t);
             }
         }
@@ -3926,6 +3997,11 @@ impl SwrcApp {
             && let Some((at, waiting)) = self.pc_files
         {
             ui.label(pc_note(at, waiting));
+        }
+        if let Some(note) = self.compiling_note() {
+            ui.label(note);
+            // Counted up every second, not only when swrc says.
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
         let remark = remarks[(in_phase.as_secs() / 8) as usize % remarks.len()];
         ui.weak(remark);
@@ -7847,6 +7923,29 @@ mod tests {
         // The guess counted down to nothing at 47%: not "almost done".
         assert_eq!(time_left_text(Some(0.0), 0.47).as_deref(), Some(" · taking longer than expected"));
         assert_eq!(time_left_text(Some(2.0), 0.95).as_deref(), Some(" · almost done"));
+    }
+
+    #[test]
+    fn a_compile_whose_count_sits_still_says_what_it_is_doing() {
+        let min = |m: u64| Duration::from_secs(m * 60);
+        // No guess before three files are done (a first one said 966 min).
+        assert_eq!(compile_time_left(0, Some(57_960.0), 0.01).as_deref(), Some(" · working out the time left…"));
+        assert_eq!(compile_time_left(2, Some(600.0), 0.05).as_deref(), Some(" · working out the time left…"));
+        assert!(compile_time_left(3, Some(600.0), 0.05).unwrap().contains("left"));
+        // Just started: what compiles, nothing more.
+        assert_eq!(compiling_note(Some((6, Duration::from_secs(20), false)), 0, Duration::from_secs(20)).as_deref(), Some("Compiling 6 files now"));
+        // Nothing finished for 28 minutes (Arceus on a Steam Deck).
+        let n = compiling_note(Some((6, min(14), false)), 0, min(28)).unwrap();
+        assert!(n.starts_with("Compiling 6 files now (the longest for 14 min). "), "{n}");
+        assert!(n.contains("Homeport is still working"), "{n}");
+        // One file on its own after the others, 12 minutes in.
+        let n = compiling_note(Some((1, min(12), true)), 240, min(12)).unwrap();
+        assert!(n.starts_with("Compiling a large file on its own (12 min so far). "), "{n}");
+        // Files finishing: no reassurance needed.
+        assert_eq!(compiling_note(Some((4, min(2), false)), 50, min(1)).as_deref(), Some("Compiling 4 files now (the longest for 2 min)"));
+        // Nothing compiling here (all on a linked PC), quiet a while.
+        assert!(compiling_note(None, 10, min(5)).unwrap().contains("still working"));
+        assert_eq!(compiling_note(None, 10, min(1)), None);
     }
 
     #[test]

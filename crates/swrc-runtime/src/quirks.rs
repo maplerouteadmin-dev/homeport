@@ -305,9 +305,13 @@ pub fn completes_friend_calls(program_id: u64) -> bool {
 /// for one check to finish, mostly never saw it finish (title in ~1 start
 /// in 5). Groove Coaster likewise saw its add-on list change, and asked
 /// "DLC downloaded. Re-enter SELECT MUSIC?" each time its song list came
-/// up. Other games were all brought up on the old answer.
+/// up. Bowser's Fury, handheld, runs its main loop twice per picture (30 fps
+/// on the console) and holds each pass to a vsync with TryWaitSystemEvent on
+/// the display's vsync event: always "signalled", it made two game steps per
+/// 60 Hz present, and the game ran at double speed or more on the Steam Deck.
+/// Other games were all brought up on the old answer.
 pub fn tells_unsignaled_resets(program_id: u64) -> bool {
-    matches!(program_id, CIVILIZATION_7 | MARIO_KART_8_DELUXE | GROOVE_COASTER)
+    matches!(program_id, CIVILIZATION_7 | MARIO_KART_8_DELUXE | GROOVE_COASTER | WORLD_3D)
 }
 
 /// Whether an offline network request has no applet to show (nifm

@@ -4,6 +4,41 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.12 (2026-12-27)
+
+A required update, for preparing games on Windows.
+
+- **A required update no longer stops you playing.** When an update is
+  required, Homeport asks for it when you press Prepare (Update now,
+  Update later or Cancel), not when it starts. Games you have prepared
+  play as always, with an "Update available (recommended)" line.
+
+Fixes:
+
+- **Windows: a new PC gets the fast compiler.** On a PC where Homeport had
+  just installed Microsoft's Build Tools, setting up its own fast compiler
+  could fail ("'string.h' file not found"), and the game was then built
+  with Microsoft's compiler, which takes several times as long and far
+  more memory. Homeport now gives its compiler the folders Microsoft's
+  compiler uses when it doesn't find them by itself.
+- **Windows: one file can no longer fail a Prepare.** With Microsoft's
+  compiler, a big game (Luigi's Mansion 3) could fail after an hour and a
+  half with "out of memory" on a PC that had plenty: many compilers ran
+  into Homeport's own memory limit together, one of them fell over, and
+  its second try right then failed too. Such a file is now built again on
+  its own after the others, the last time without the limit, and files are
+  no longer built without optimisation just because the compilers were
+  short of memory together (so the game runs as fast as it should).
+- **Windows: a file built on its own can't hold up a Prepare for long.**
+  It now goes to lighter optimisation after the same time limit as the
+  others, instead of compiling for as long as it takes.
+- **A Prepare that is working no longer looks stuck.** While the count of
+  compiled files sits still (big first files, especially on a Steam Deck),
+  the progress says what is compiling and for how long, and that Homeport
+  is still working. No time-left guess before a few files are done.
+- **Bowser's Fury no longer runs too fast in handheld mode.** It now plays
+  at 30 fps with normal game speed, like on the Switch.
+
 ## 0.4.11 (2026-12-27)
 
 What is new:

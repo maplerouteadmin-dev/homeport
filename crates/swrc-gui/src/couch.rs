@@ -1613,6 +1613,12 @@ impl SwrcApp {
             let (words, done) = self.couch_progress();
             let bar = Rect::from_center_size(pos2(cx, rect.bottom() - 84.0), vec2(460.0, 8.0));
             p.text(pos2(cx, bar.top() - 14.0), Align2::CENTER_CENTER, words, plain(15.0), WHITE);
+            // What compiles now, and that it's still working when the
+            // count sits still (main.rs compiling_note).
+            if let Some(note) = self.compiling_note() {
+                p.text(pos2(cx, bar.top() - 38.0), Align2::CENTER_CENTER, note, plain(14.0), WHITE.gamma_multiply(0.8));
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+            }
             p.rect_filled(bar, 4.0, brand::NAVY.gamma_multiply(0.8));
             p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * done.max(0.02), bar.height())), 4.0, brand::SAND);
         }

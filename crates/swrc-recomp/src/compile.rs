@@ -278,7 +278,7 @@ pub fn build_with_flags(
     } else {
         std::env::current_dir()?.join(out)
     };
-    let mut cmd: Command = quiet(tool.to_command());
+    let mut cmd: Command = tool_cmd(&tool);
     cmd.current_dir(dir);
     let compiler_id = incremental::compiler_identity(&tool);
     if tool.is_like_msvc() {
@@ -332,7 +332,7 @@ pub fn build_with_flags(
                 let per_file: Vec<&str> = flags.iter().copied().filter(|f| *f != "/MP").collect();
                 run_parallel(&tool, dir, &stale, &per_file, None, &record, progress)?;
             } else {
-                let mut c = quiet(tool.to_command());
+                let mut c = tool_cmd(&tool);
                 c.current_dir(dir).args(&flags).args(&stale);
                 run_compiler(c, dir, &stale, "obj", progress)?;
                 for s in &stale {
@@ -619,15 +619,46 @@ fn check_compiler(tool: &cc::Tool, kind: Kind, opt_level: u32, gcc_flags: &[&str
     let result = (|| -> std::result::Result<(), String> {
         std::fs::create_dir_all(&folder).map_err(|e| format!("could not make the compiler check folder: {e}"))?;
         std::fs::write(&source, text).map_err(|e| format!("could not write the compiler check: {e}"))?;
-        let mut cmd = quiet(tool.to_command());
-        cmd.current_dir(&folder).args(&flags).arg(&source);
-        let output = cmd.output().map_err(|e| format!("could not start {}: {e}", tool.path().display()))?;
-        if output.status.success() {
-            Ok(())
+        let run = || -> std::result::Result<(), String> {
+            let mut cmd = tool_cmd(tool);
+            cmd.current_dir(&folder).args(&flags).arg(&source);
+            let output = cmd.output().map_err(|e| format!("could not start {}: {e}", tool.path().display()))?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                let details = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                Err(details.trim().to_string())
+            }
+        };
+        let plain = run();
+        // SWRC_TEST_CLANG_BLIND=1: act as if clang-cl found no headers by
+        // itself, to test the borrowed folders on a PC where it does.
+        #[cfg(windows)]
+        let plain = if is_clang(tool) && msvc_env::lent(tool.path()).is_empty() && std::env::var("SWRC_TEST_CLANG_BLIND").is_ok_and(|v| v == "1") {
+            Err("SWRC_TEST_CLANG_BLIND=1".to_string())
         } else {
-            let details = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-            Err(details.trim().to_string())
+            plain
+        };
+        // clang-cl looks for Microsoft's headers and libraries by itself,
+        // and can miss what Microsoft's own compiler finds (right after
+        // Homeport installed the Build Tools: "fatal error: 'string.h' file
+        // not found", and that PC built Luigi's Mansion 3 with Microsoft's
+        // compiler for 93 minutes, then failed). Once more with the
+        // folders Microsoft's compiler uses (INCLUDE, LIB, PATH); when
+        // that works, every command of this clang-cl gets them.
+        #[cfg(windows)]
+        if plain.is_err()
+            && is_clang(tool)
+            && msvc_env::lend(tool.path())
+        {
+            let with = run();
+            if with.is_ok() {
+                eprintln!("Note: clang-cl didn't find Microsoft's headers by itself; it is given the folders Microsoft's compiler uses.");
+                return with;
+            }
+            msvc_env::take_back(tool.path());
         }
+        plain
     })();
     let _ = std::fs::remove_file(&source);
     let _ = std::fs::remove_dir(&folder);
@@ -2177,6 +2208,11 @@ fn run_parallel(
     let msvc_cl = flags.contains(&"/c") && !tool.path().to_string_lossy().to_ascii_lowercase().contains("clang");
     // MSVC's cl or clang-cl (Windows): split pieces start light (SPLIT_MARK).
     let msvc_style = flags.contains(&"/c");
+    // Whether the compilers run under a memory limit of ours (compiler_job).
+    #[cfg(windows)]
+    let memory_limited = compiler_job::each().is_some();
+    #[cfg(not(windows))]
+    let memory_limited = false;
     // The compilers that may run here at once: when the PC refuses the files
     // or goes away, each of its connections goes on as a compiler here, and
     // there can be more of them than this machine has threads.
@@ -2382,7 +2418,7 @@ fn run_parallel(
                         let est = gate.total.map_or(est, |t| est.min(t / 2));
                         let est = est.max(raised.lock().unwrap().get(src.as_str()).copied().unwrap_or(0));
                         let room = gate.acquire(src, est);
-                        let mut c = quiet(tool.to_command());
+                        let mut c = tool_cmd(tool);
                         c.current_dir(dir).args(flags).arg(src);
                         let me = std::sync::Arc::new(RunningCompiler { src: src.to_string(), started: std::time::Instant::now(), stop: Default::default() });
                         running.lock().unwrap().push(me.clone());
@@ -2601,7 +2637,7 @@ fn run_parallel(
                     // beside the others, waiting for room for what it
                     // reached; then on its own after the others, with the
                     // same optimisation first.
-                    if matches!(&result, Ok(Some((false, out))) if heap_exhausted(out)) {
+                    if matches!(&result, Ok(Some((false, out))) if heap_exhausted(out) || starved_crash(out, msvc_cl, memory_limited)) {
                         let reached = LAST_PEAK.with(|p| p.get()).unwrap_or(0);
                         // It reached (nearly) all one compiler may have: the
                         // same again won't fit beside others, and alone
@@ -2655,6 +2691,24 @@ fn run_parallel(
                         files_done.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
+                    // Failed, and not with an error in the code (which
+                    // would fail the same way every time): no file fails
+                    // the build while others compile beside it. Luigi's
+                    // Mansion 3 with Microsoft's compiler, game stats of
+                    // 0.4.10: eleven compilers at the memory limit, one
+                    // crashed, its /Od try right then printed only the
+                    // file's name and failed, and with it a 93-minute
+                    // Prepare. On its own after the others.
+                    if let Ok(Some((false, out))) = &result
+                        && !code_error(out)
+                    {
+                        let said = out.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("nothing").chars().take(160).collect::<String>();
+                        eprintln!("{src}: the compiler failed without an error in the code ({said}): building it again on its own after the others");
+                        retry_alone.lock().unwrap().push((src.clone(), false));
+                        done.fetch_add(*size, Ordering::Relaxed);
+                        files_done.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     match result {
                         Ok(Some((true, _))) => {
                             // In the manifest now: a build stopped later
@@ -2688,6 +2742,13 @@ fn run_parallel(
         let mut said_pc = (0usize, 0usize);
         let mut pc_logged: Option<std::time::Instant> = None;
         let mut valve = Valve::default();
+        // What runs now, said every few seconds ("@progress compile.now
+        // <files compiling> <seconds the longest has run>"), and since when
+        // no file has finished: a Prepare whose count sits still for half
+        // an hour (Arceus' first files on a Steam Deck) must not look stuck.
+        let mut said_now: Option<(usize, std::time::Instant)> = None;
+        let mut moved = (usize::MAX, std::time::Instant::now());
+        let mut still_noted: Option<std::time::Instant> = None;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
             // Memory running out under the compilers already started (they
@@ -2720,6 +2781,28 @@ fn run_parallel(
             let f = files_done.load(Ordering::Relaxed);
             progress("compile", d, total);
             progress("compile.files", f as u64, jobs.len() as u64);
+            let (now_files, longest) = {
+                let r = running.lock().unwrap();
+                let live = r.iter().filter(|c| !c.stop.load(Ordering::SeqCst));
+                (live.clone().count(), live.map(|c| c.started.elapsed()).max().unwrap_or_default())
+            };
+            if said_now.is_none_or(|(n, t)| n != now_files || t.elapsed() >= std::time::Duration::from_secs(5)) {
+                said_now = Some((now_files, std::time::Instant::now()));
+                progress("compile.now", now_files as u64, longest.as_secs());
+            }
+            if moved.0 != f {
+                moved = (f, std::time::Instant::now());
+            }
+            // In the log too (and on the command line), every 3 minutes
+            // while nothing finishes.
+            let quiet = moved.1.elapsed();
+            if quiet >= STILL_WORKING_AFTER
+                && still_noted.is_none_or(|t| t.elapsed() >= STILL_WORKING_AFTER)
+                && let Some(now) = compiling_now_text(now_files as u64, longest, false)
+            {
+                still_noted = Some(std::time::Instant::now());
+                eprintln!("{now}. {STILL_WORKING}");
+            }
             // "@progress compile.remote <files at the PC> <of them waiting
             // there for their turn>": the bar can sit still for minutes
             // while the PC works through big files; say where they are.
@@ -2771,38 +2854,59 @@ fn run_parallel(
     // compiling, lighter optimisation first and none if that fails too.
     let retry_alone = retry_alone.into_inner().unwrap();
     #[cfg(windows)]
-    if !retry_alone.is_empty() {
+    let went_alone = !retry_alone.is_empty();
+    #[cfg(windows)]
+    if went_alone {
         compiler_job::alone();
     }
     for (src, own_flags_first) in retry_alone {
         let mut result = Ok(None);
-        let asked: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
-        let lighter: Vec<String> = light.clone().unwrap_or_else(|| asked.clone());
-        let none: Vec<String> = flags
-            .iter()
-            .map(|f| f.to_string())
-            .chain([if flags.contains(&"/c") { "/Od" } else { "-O0" }.to_string()])
-            .collect();
-        let mut tries: Vec<(Vec<String>, Option<LightLevel>)> = Vec::new();
-        if own_flags_first {
-            tries.push((asked, None));
-        }
-        tries.push((lighter, Some(if light.is_some() { LightLevel::Light } else { LightLevel::None })));
-        tries.push((none, Some(LightLevel::None)));
+        let tries = alone_tries(flags, light.as_deref(), own_flags_first, slow);
         let mut level = None;
         // On its own, and not before memory is back (another program may
         // hold it for a while): up to two minutes.
         wait_for_memory(gate, gate.margin, std::time::Duration::from_secs(120), &pressure);
         // Whether memory was short (or the compiler killed) in the last try.
         let mut short = false;
-        for (f, l) in tries {
-            let mut c = quiet(tool.to_command());
+        let last = tries.len() - 1;
+        for (i, (f, l, limit)) in tries.into_iter().enumerate() {
+            // The last try (no optimisation: little memory, a second or
+            // two) runs without the compilers' memory limit, and not
+            // before memory is back: nothing of ours may be why it fails.
+            if i == last && i > 0 {
+                #[cfg(windows)]
+                compiler_job::unlimited();
+                wait_for_memory(gate, gate.margin, std::time::Duration::from_secs(60), &pressure);
+            }
+            let mut c = tool_cmd(tool);
             c.current_dir(dir).args(&f).arg(&src);
             let began = std::time::Instant::now();
-            result = pressure.watching(gate, || run_limited(c, None));
+            // Said while it runs ("@progress compile.alone <seconds>"): it
+            // can take many minutes with nothing else moving.
+            result = std::thread::scope(|s| {
+                let job = s.spawn(|| pressure.watching(gate, || run_limited(c, limit)));
+                let mut noted = std::time::Instant::now();
+                while !job.is_finished() {
+                    progress("compile.alone", began.elapsed().as_secs(), 0);
+                    if noted.elapsed() >= STILL_WORKING_AFTER {
+                        noted = std::time::Instant::now();
+                        eprintln!("Compiling {src} on its own ({}). {STILL_WORKING}", so_far(began.elapsed()));
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                job.join().unwrap_or_else(|_| Err(std::io::Error::other("the compile's thread failed")))
+            });
+            progress("compile.alone", 0, 0);
             level = l;
             if matches!(result, Ok(Some((true, _)))) {
                 break;
+            }
+            // Past the time limit on its own too: the same as beside the
+            // others, lighter optimisation and then none, so one file
+            // can't hold a Prepare for long (Luigi's Mansion 3's
+            // swrc_funcs_99.c ran over 40 min of compiler time at /O2 here).
+            if let (Ok(None), Some(limit)) = (&result, limit) {
+                eprintln!("{}", alone_slow_note(&src, limit, i + 1 < last));
             }
             short = matches!(&result, Ok(Some((false, out))) if pressure.short_since(began) || out.contains("probably out of memory") || heap_exhausted(out));
         }
@@ -2830,6 +2934,10 @@ fn run_parallel(
 "
             )),
         }
+    }
+    #[cfg(windows)]
+    if went_alone {
+        compiler_job::restore();
     }
     // Recorded beside the objects, so the list outlives this build: the
     // files compiled now replace their old lines.
@@ -3034,6 +3142,32 @@ fn wait_for_memory(gate: &MemGate, need: u64, max: std::time::Duration, pressure
     }
 }
 
+/// Whether a failed compile's output names an error in the code itself
+/// ("x.c:3:1: error: ...", "x.c(3): error C2065: ..."): that fails the
+/// same way every time, so it is reported, not tried again. A compiler's
+/// "fatal error" (out of heap, internal error, a file it couldn't open)
+/// is not one.
+fn code_error(out: &str) -> bool {
+    out.lines().any(|l| {
+        let s = l.to_ascii_lowercase().replace(") : ", "): ");
+        // With its place in the file ("...:10:5: error:"): not the
+        // driver's own "clang: error: unable to execute command".
+        let placed = s.find(": error:").is_some_and(|at| s[..at].ends_with(|c: char| c.is_ascii_digit()));
+        !s.contains("fatal error") && (placed || s.contains("): error c"))
+    })
+}
+
+/// Microsoft's compiler "crashed" (C1001, internal compiler error) while
+/// the compilers run under the memory limit: with the compilers together
+/// at the limit, the one whose next request is refused may say C1060 or
+/// C1002, or fall over with C1001. The same retries as out of heap (again
+/// when there is room, then on its own), not /Od right then beside the
+/// others: Luigi's Mansion 3 had 111 of its 245 files built without
+/// optimisation that way.
+fn starved_crash(out: &str, msvc_cl: bool, memory_limited: bool) -> bool {
+    msvc_cl && memory_limited && out.contains("C1001")
+}
+
 /// MSVC's own out-of-memory errors: C1060 "compiler is out of heap space",
 /// C1002 "compiler is out of heap space in pass 2".
 fn heap_exhausted(out: &str) -> bool {
@@ -3140,6 +3274,92 @@ pub fn pc_status(at: usize, waiting: usize) -> String {
 }
 
 /// "5 min", "90 s".
+/// Said while compiling when nothing has finished for a while: the count
+/// of files done can sit still for half an hour (Arceus' first files on a
+/// Steam Deck), and players cancelled such Prepares thinking them stuck.
+pub const STILL_WORKING: &str = "Big files take a while, especially on a Steam Deck. Homeport is still working.";
+
+/// How long no file may finish before STILL_WORKING is said (and said
+/// again in the log).
+pub const STILL_WORKING_AFTER: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Whether STILL_WORKING belongs under the compile progress: `done` files
+/// finished, the last of them (or the start) `quiet` ago. Before the
+/// first file it comes sooner: that wait is the one that looks stuck.
+pub fn still_working(done: u64, quiet: std::time::Duration) -> bool {
+    quiet >= STILL_WORKING_AFTER || (done == 0 && quiet >= std::time::Duration::from_secs(60))
+}
+
+/// "12 min so far", "under a minute so far".
+fn so_far(d: std::time::Duration) -> String {
+    match d.as_secs() / 60 {
+        0 => "under a minute so far".to_string(),
+        m => format!("{m} min so far"),
+    }
+}
+
+/// What is compiling right now, for the progress text: `files` compiling,
+/// the longest of them for `longest`; `alone`: one file on its own after
+/// the others. None when nothing compiles here.
+pub fn compiling_now_text(files: u64, longest: std::time::Duration, alone: bool) -> Option<String> {
+    match files {
+        0 => None,
+        _ if alone => Some(format!("Compiling a large file on its own ({})", so_far(longest))),
+        1 => Some(format!("Compiling 1 file now ({})", so_far(longest))),
+        n if longest.as_secs() < 60 => Some(format!("Compiling {n} files now")),
+        n => Some(format!("Compiling {n} files now (the longest for {} min)", longest.as_secs() / 60)),
+    }
+}
+
+/// The tries of a file built on its own after the others, with the time
+/// limit of each: its own flags first when asked (the normal limit), then
+/// lighter optimisation (three times it, as beside the others), then none
+/// (no limit: it finishes in a second or two). Without a lighter set
+/// (`light` None) nothing is limited, as beside the others.
+fn alone_tries(
+    flags: &[&str],
+    light: Option<&[String]>,
+    own_flags_first: bool,
+    slow: std::time::Duration,
+) -> Vec<(Vec<String>, Option<LightLevel>, Option<Limit>)> {
+    let asked: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+    let lighter: Vec<String> = light.map(<[String]>::to_vec).unwrap_or_else(|| asked.clone());
+    let none: Vec<String> = flags
+        .iter()
+        .map(|f| f.to_string())
+        .chain([if flags.contains(&"/c") { "/Od" } else { "-O0" }.to_string()])
+        .collect();
+    let limited = light.is_some();
+    let mut tries = Vec::new();
+    if own_flags_first {
+        tries.push((asked, None, limited.then(|| Limit::cpu(slow))));
+    }
+    tries.push((
+        lighter,
+        Some(if limited { LightLevel::Light } else { LightLevel::None }),
+        limited.then(|| Limit::cpu(slow * 3)),
+    ));
+    tries.push((none, Some(LightLevel::None), None));
+    tries
+}
+
+/// What a file built on its own says when it went past `limit`.
+/// `lighter_next`: the next try is lighter optimisation, not none.
+fn alone_slow_note(src: &str, limit: Limit, lighter_next: bool) -> String {
+    if lighter_next {
+        format!(
+            "{src} is taking a long time on its own too (past {} of compiler time, or {} on the clock), so it's being built with lighter optimisation. The game will still work; rebuilding later when the machine is idle can make it a little faster.",
+            minutes(limit.cpu),
+            minutes(limit.wall)
+        )
+    } else {
+        format!(
+            "{src} is still taking a long time ({} more of compiler time), so it's being built without optimisation. The game will still work; only this part of it may run a little slower.",
+            minutes(limit.cpu)
+        )
+    }
+}
+
 fn minutes(d: std::time::Duration) -> String {
     if d.as_secs() >= 60 && d.as_secs().is_multiple_of(60) { format!("{} min", d.as_secs() / 60) } else { format!("{} s", d.as_secs()) }
 }
@@ -3166,7 +3386,7 @@ fn remote_compile(
         // Named relative to `dir`, where the compiler runs.
         let name = Path::new(src).with_extension("swrc_pre.i");
         let tmp = dir.join(&name);
-        let mut cmd = quiet(tool.to_command());
+        let mut cmd = tool_cmd(tool);
         cmd.current_dir(dir)
             .args(flags.iter().filter(|f| **f != "-c"))
             .arg("-E")
@@ -3874,6 +4094,79 @@ fn run_compiler(mut cmd: Command, dir: &Path, sources: &[String], ext: &str, pro
     Ok(())
 }
 
+/// The compiler's command, opening no window (see quiet), and on Windows
+/// with Microsoft's folders for a clang-cl that didn't find them (msvc_env).
+fn tool_cmd(tool: &cc::Tool) -> Command {
+    #[allow(unused_mut)]
+    let mut c = quiet(tool.to_command());
+    #[cfg(windows)]
+    for (k, v) in msvc_env::lent(tool.path()) {
+        c.env(k, v);
+    }
+    c
+}
+
+/// Windows: the environment Microsoft's compiler is run with (INCLUDE,
+/// LIB, PATH and the like, as cc finds them: the newest Build Tools and
+/// Windows SDK), lent to a clang-cl whose own search for the headers
+/// failed (see check_compiler).
+#[cfg(windows)]
+mod msvc_env {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    type Env = Vec<(OsString, OsString)>;
+    static LENT: Mutex<Option<HashMap<PathBuf, Env>>> = Mutex::new(None);
+
+    /// What Microsoft's cl would be run with; None when it isn't found or
+    /// has nothing to add.
+    fn of_cl() -> Option<Env> {
+        #[cfg(test)]
+        if let Some(e) = FOR_TEST.with(|t| t.borrow().clone()) {
+            return e;
+        }
+        let cl = cc::windows_registry::find_tool(super::host_target(), "cl.exe")?;
+        #[allow(deprecated)]
+        let env: Env = cl.env().to_vec();
+        env.iter().any(|(k, _)| k.eq_ignore_ascii_case("INCLUDE")).then_some(env)
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// of_cl's answer for a test (Some(None): no Microsoft compiler).
+        pub(super) static FOR_TEST: std::cell::RefCell<Option<Option<Env>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// From now on `clang`'s commands get Microsoft's environment. False
+    /// when there is none to lend or it already has it.
+    pub(super) fn lend(clang: &Path) -> bool {
+        let mut l = LENT.lock().unwrap_or_else(|e| e.into_inner());
+        let map = l.get_or_insert_with(HashMap::new);
+        if map.contains_key(clang) {
+            return false;
+        }
+        match of_cl() {
+            Some(env) => {
+                map.insert(clang.to_path_buf(), env);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn take_back(clang: &Path) {
+        if let Some(map) = LENT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            map.remove(clang);
+        }
+    }
+
+    pub(super) fn lent(tool: &Path) -> Env {
+        LENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(tool).cloned()).unwrap_or_default()
+    }
+}
+
 /// A command that opens no window: on Windows 11 with Windows Terminal as
 /// the default console, every compiler process otherwise flashed a terminal
 /// window while Homeport prepared a game.
@@ -4080,6 +4373,30 @@ mod compiler_job {
     /// What one compiler may commit beside others, when there is a limit.
     pub(super) fn each() -> Option<u64> {
         job().map(|j| side_by_side(j.1.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
+    /// No limit from now on (the last try of a file built on its own).
+    pub(super) fn unlimited() {
+        if let Some(j) = job() {
+            unsafe {
+                let info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                SetInformationJobObject(
+                    j.0 as _,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+            }
+        }
+    }
+
+    /// Side by side again, under the limit (after the files built on
+    /// their own: a process that lives on builds more games).
+    pub(super) fn restore() {
+        if let Some(j) = job() {
+            let l = j.1.load(std::sync::atomic::Ordering::Relaxed);
+            set(j.0, l, side_by_side(l));
+        }
     }
 
     /// From now on one compiler at a time: it may have the whole limit.
@@ -4997,7 +5314,8 @@ mod slow_tests {
     }
 
     /// A compiler for the memory tests: clang, but a file named in `plan`
-    /// ("<file> <times> <how>" a line: kill, or fail = a launcher's error
+    /// ("<file> <times> <how>" a line: kill, ice = an internal compiler
+    /// error, mute = only the file's name, or fail = a launcher's error
     /// after two seconds) goes wrong its first <times> compiles, and every
     /// compile takes `sleep` seconds first. Each compile is a line in calls.log.
     #[cfg(unix)]
@@ -5010,7 +5328,7 @@ mod slow_tests {
         std::fs::write(
             &cc,
             format!(
-                "#!/bin/sh\ncase \" $* \" in *\" -c \"*) ;; *) exec {c} \"$@\";; esac\nfor a; do f=$a; done\necho \"$f\" >> calls.log\nn=$(grep -c \"^$f\\$\" calls.log)\nwhile read name times how; do\n  if [ \"$name\" = \"$f\" ] && [ \"$n\" -le \"$times\" ]; then\n    if [ \"$how\" = kill ]; then echo 'Error: something the container said' >&2; kill -9 $$; fi\n    sleep 2; echo 'Error: crun: the container could not start it' >&2; exit 1\n  fi\ndone < plan.txt\nsleep {sleep}\nexec {c} \"$@\"\n",
+                "#!/bin/sh\ncase \" $* \" in *\" -c \"*) ;; *) exec {c} \"$@\";; esac\nfor a; do f=$a; done\necho \"$f\" >> calls.log\nn=$(grep -c \"^$f\\$\" calls.log)\nwhile read name times how; do\n  if [ \"$name\" = \"$f\" ] && [ \"$n\" -le \"$times\" ]; then\n    if [ \"$how\" = ice ]; then echo \"$f: internal compiler error: in something\" >&2; exit 1; fi\n    if [ \"$how\" = mute ]; then echo \"$f\"; exit 1; fi\n    if [ \"$how\" = kill ]; then echo 'Error: something the container said' >&2; kill -9 $$; fi\n    sleep 2; echo 'Error: crun: the container could not start it' >&2; exit 1\n  fi\ndone < plan.txt\nsleep {sleep}\nexec {c} \"$@\"\n",
                 c = clang.display()
             ),
         )
@@ -5415,6 +5733,162 @@ mod slow_tests {
         assert_eq!(g.ratios.lock().unwrap().len(), 5);
     }
     const KB_FOR_TEST: u64 = 1024;
+
+    /// Luigi's Mansion 3 with Microsoft's compiler (game stats of 0.4.10):
+    /// a compiler crashed beside ten others at the memory limit, its try
+    /// without optimisation right then printed only the file's name and
+    /// failed, and the build with it. Now that file is built on its own
+    /// after the others, and the build ends well.
+    #[test]
+    #[cfg(unix)]
+    fn a_crash_whose_second_try_says_nothing_is_built_alone() {
+        let Some(clang) = crate::remote::helper_clang() else {
+            eprintln!("no clang here: skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("swrc-mute-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Crashes, then (-O0, beside the others) says only its name; alone it compiles.
+        let tool = memory_test_compiler(&dir, &clang, 0, "swrc_funcs_107.c 1 ice\nswrc_funcs_107.c 2 mute\n");
+        let sources: Vec<String> = ["a.c", "swrc_funcs_107.c", "b.c"].iter().map(|s| s.to_string()).collect();
+        for (i, s) in sources.iter().enumerate() {
+            std::fs::write(dir.join(s), format!("int f{i}(int a) {{ return a * {i}; }}\n")).unwrap();
+        }
+        let flags = ["-std=c11", "-w", "-O2", "-c", "-fPIC"];
+        run_parallel(&tool, &dir, &sources, &flags, None, &|_| {}, &mut |_, _, _| {}).unwrap();
+        assert_eq!(calls(&dir, "swrc_funcs_107.c"), 3);
+        assert_eq!(&std::fs::read(dir.join("swrc_funcs_107.o")).unwrap()[..4], b"\x7fELF");
+        // Built lighter, and listed as such.
+        assert!(std::fs::read_to_string(dir.join(LIGHT_LIST)).unwrap().contains("swrc_funcs_107.c"));
+        let _ = std::fs::remove_dir_all(&dir);
+        // An error in the code is still the build's, at once: no more tries.
+        let dir = std::env::temp_dir().join(format!("swrc-mute2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = memory_test_compiler(&dir, &clang, 0, "");
+        std::fs::write(dir.join("bad.c"), "int f(int a) { return b; }\n").unwrap();
+        let e = run_parallel(&tool, &dir, &["bad.c".to_string()], &["-std=c11", "-O2", "-c", "-fPIC"], None, &|_| {}, &mut |_, _, _| {}).unwrap_err().to_string();
+        assert!(e.contains("undeclared identifier 'b'"), "{e}");
+        assert_eq!(calls(&dir, "bad.c"), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_errors_in_the_code_fail_a_file_at_once() {
+        assert!(code_error("swrc_funcs_3.c:10:5: error: use of undeclared identifier 'b'\n1 error generated."));
+        assert!(code_error("swrc_funcs_3.c(10): error C2065: 'b': undeclared identifier"));
+        assert!(code_error("A:\\x\\swrc_funcs_3.c(10) : error C2065: 'b': undeclared identifier"));
+        // What the player's log had: the file's name and nothing else.
+        assert!(!code_error("swrc_funcs_107.c\n"));
+        assert!(!code_error("cl : Command line warning D9025 : overriding '/O2' with '/Od'\nswrc_funcs_107.c"));
+        assert!(!code_error(""));
+        // As Microsoft's compiler says them at the memory limit (measured: 5.6 GB, /O2).
+        assert!(!code_error("swrc_funcs_107.c\nA:\\g\\swrc_funcs_107.c(932) : fatal error C1002: compiler is out of heap space in pass 2"));
+        assert!(!code_error("swrc_funcs_3.c(1): fatal error C1060: compiler is out of heap space"));
+        assert!(!code_error("swrc_funcs_3.c(77) : fatal error C1001: Internal compiler error."));
+        assert!(!code_error("clang: error: unable to execute command: Killed"));
+        assert!(!code_error("LLVM ERROR: out of memory"));
+        assert!(!code_error("the compiler stopped without a message (exit status: 1): probably out of memory"));
+        assert!(!code_error("Error: crun: the container could not start it"));
+    }
+
+    #[test]
+    fn the_progress_says_what_is_compiling_while_the_count_sits_still() {
+        let min = |m: u64| std::time::Duration::from_secs(m * 60);
+        assert_eq!(compiling_now_text(0, min(5), false), None);
+        assert_eq!(compiling_now_text(6, min(14), false).as_deref(), Some("Compiling 6 files now (the longest for 14 min)"));
+        assert_eq!(compiling_now_text(6, std::time::Duration::from_secs(20), false).as_deref(), Some("Compiling 6 files now"));
+        assert_eq!(compiling_now_text(1, min(3), false).as_deref(), Some("Compiling 1 file now (3 min so far)"));
+        assert_eq!(compiling_now_text(1, min(12), true).as_deref(), Some("Compiling a large file on its own (12 min so far)"));
+        assert_eq!(compiling_now_text(1, std::time::Duration::from_secs(30), true).as_deref(), Some("Compiling a large file on its own (under a minute so far)"));
+        // Nothing finished yet: after a minute. Later: after 3 minutes.
+        assert!(!still_working(0, std::time::Duration::from_secs(30)));
+        assert!(still_working(0, min(1)));
+        assert!(!still_working(40, min(2)));
+        assert!(still_working(40, min(3)));
+        assert!(STILL_WORKING.contains("still working"));
+    }
+
+    #[test]
+    fn a_file_built_on_its_own_keeps_the_time_limit_until_the_last_try() {
+        let slow = std::time::Duration::from_secs(300);
+        let light: Vec<String> = ["/c", "/O1"].iter().map(|f| f.to_string()).collect();
+        let tries = alone_tries(&["/c", "/O2"], Some(&light), true, slow);
+        assert_eq!(tries.len(), 3);
+        assert_eq!(tries[0].0, ["/c", "/O2"]);
+        assert_eq!(tries[0].1, None);
+        assert_eq!(tries[0].2, Some(Limit::cpu(slow)));
+        assert_eq!(tries[1].0, light);
+        assert_eq!(tries[1].1, Some(LightLevel::Light));
+        assert_eq!(tries[1].2, Some(Limit::cpu(slow * 3)));
+        assert_eq!(tries[2].0, ["/c", "/O2", "/Od"]);
+        assert_eq!(tries[2].1, Some(LightLevel::None));
+        // No optimisation finishes in seconds: never stopped.
+        assert_eq!(tries[2].2, None);
+        // Lighter first (out of memory twice): limited, then none.
+        let tries = alone_tries(&["-c", "-O2"], Some(&light), false, slow);
+        assert_eq!(tries.len(), 2);
+        assert_eq!(tries[0].2, Some(Limit::cpu(slow * 3)));
+        assert_eq!(tries[1].0, ["-c", "-O2", "-O0"]);
+        assert_eq!(tries[1].2, None);
+        // No lighter set (asked for -O0 and the like): nothing limited.
+        let tries = alone_tries(&["-c", "-O0"], None, true, slow);
+        assert!(tries.iter().all(|t| t.2.is_none()));
+        // The notes say which way it goes next.
+        assert!(alone_slow_note("swrc_funcs_99.c", Limit::cpu(slow), true).contains("past 5 min of compiler time, or 20 min on the clock"));
+        assert!(alone_slow_note("swrc_funcs_99.c", Limit::cpu(slow * 3), false).contains("15 min more of compiler time"));
+        assert!(alone_slow_note("swrc_funcs_99.c", Limit::cpu(slow * 3), false).contains("without optimisation"));
+    }
+
+    #[test]
+    fn a_crash_of_microsofts_compiler_at_the_memory_limit_is_out_of_memory() {
+        let ice = "swrc_funcs_60.c\nswrc_funcs_60.c(4411) : fatal error C1001: Internal compiler error.\n(compiler file 'msc1.cpp', line 1589)";
+        assert!(starved_crash(ice, true, true));
+        // No limit of ours (SWRC_BUILD_JOB_LIMIT_MB=0), or clang-cl: a crash is a crash.
+        assert!(!starved_crash(ice, true, false));
+        assert!(!starved_crash(ice, false, true));
+        assert!(!starved_crash("swrc_funcs_60.c(1): error C2065: 'x': undeclared identifier", true, true));
+    }
+
+    /// A clang-cl that can't find Microsoft's headers by itself (0.4.10,
+    /// right after Homeport installed the Build Tools: "'string.h' file
+    /// not found", and the game was built with Microsoft's compiler) is
+    /// given the folders Microsoft's compiler uses, in the check and in
+    /// every command after it.
+    #[test]
+    #[cfg(windows)]
+    fn clang_cl_without_headers_borrows_microsofts_folders() {
+        let dir = std::env::temp_dir().join(format!("swrc-lend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fake = |name: &str| {
+            let d = dir.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            let p = d.join("clang-cl.cmd");
+            std::fs::write(&p, "@echo off\r\nif \"%SWRC_FAKE_INCLUDE%\"==\"\" (echo headers.c: fatal error: 'string.h' file not found& exit /b 1)\r\nexit /b 0\r\n").unwrap();
+            let t = host_target();
+            cc::Build::new().compiler(&p).target(t).host(t).opt_level(2).cargo_metadata(false).cargo_warnings(false).get_compiler()
+        };
+        let has = |c: &Command| c.get_envs().any(|(k, v)| k == "SWRC_FAKE_INCLUDE" && v.is_some_and(|v| v == "found"));
+        // No Microsoft compiler to borrow from: the check's own failure.
+        let tool = fake("none");
+        msvc_env::FOR_TEST.with(|t| *t.borrow_mut() = Some(None));
+        let e = check_compiler(&tool, Kind::SharedLibrary, 2, &[], true).unwrap_err();
+        assert!(e.contains("'string.h' file not found"), "{e}");
+        assert!(!has(&tool_cmd(&tool)));
+        // With one: the check passes, and its commands carry the folders.
+        let tool = fake("lent");
+        msvc_env::FOR_TEST.with(|t| *t.borrow_mut() = Some(Some(vec![("SWRC_FAKE_INCLUDE".into(), "found".into())])));
+        check_compiler(&tool, Kind::SharedLibrary, 2, &[], true).unwrap();
+        assert!(has(&tool_cmd(&tool)));
+        // Checked again (the Build step's own check): still fine, lent once.
+        check_compiler(&tool, Kind::SharedLibrary, 2, &[], true).unwrap();
+        assert!(has(&tool_cmd(&tool)));
+        // Another compiler's commands are left as they are.
+        assert!(!has(&tool_cmd(&fake("other"))));
+        msvc_env::FOR_TEST.with(|t| *t.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn msvc_heap_errors_are_out_of_memory() {

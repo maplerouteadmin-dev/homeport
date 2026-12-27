@@ -1403,10 +1403,11 @@ fn required(v: &str) -> updater::Release {
     updater::Release { min_version: Some(v.into()), ..release(v) }
 }
 
-/// A required update (the feed's min_version): the Update required screen
-/// covers the controller home screen and the window, A updates, B is Update
-/// later, X quits; nothing is prepared or played meanwhile, a game that plays
-/// is never interrupted, and after a failed update X plays anyway this time. A feed
+/// A required update (the feed's min_version) is required before preparing a
+/// game, not before playing one: at the start only the banner line; pressing
+/// Prepare brings the Update required screen over the controller home screen
+/// and the window, A updates, B is Update later, X cancels; a game that plays
+/// is never interrupted, and after a failed update X goes on anyway this time. A feed
 /// without min_version keeps the old card with Later. (With
 /// HOMEPORT_PICTURES=folder: pictures of each.)
 #[test]
@@ -1420,8 +1421,8 @@ fn a_required_update_comes_first() {
     d.frames(&mut app, 5);
     assert!(!app.update_screen_due() && app.couch.menus.last().is_some_and(|m| m.title == "Homeport 9.9.9 is ready"));
     home(&mut app);
-    // Required, as at the start of a session (found later, it would only
-    // get the banner): the screen, and no card with Later under it.
+    // Required, as at the start of a session: no screen, only the banner's
+    // line, and no card with Later.
     app.update_looked = false;
     let (tx, rx) = std::sync::mpsc::channel();
     tx.send(UpdateMsg::Checked(Ok(Some(required("9.9.9"))))).unwrap();
@@ -1429,17 +1430,34 @@ fn a_required_update_comes_first() {
     app.poll_updates();
     app.couch.update_offered = None;
     d.frames(&mut app, 5);
+    assert!(!app.update_screen_due() && app.update_recommended().is_some(), "the screen came up at the start");
+    assert!(d.stage.find("Update required", None).is_none());
+    assert!(app.couch.menus.is_empty(), "a card for a required update");
+    // Prepare is pressed: the screen, and nothing is prepared.
+    app.output = String::new();
+    app.log.clear();
+    app.start(Action::Prepare);
+    assert!(!app.running && app.log.is_empty(), "the Prepare went on");
+    d.frames(&mut app, 5);
     assert!(app.update_screen_due());
     assert!(app.couch.menus.is_empty(), "a card under the screen");
     assert!(d.stage.find("Update required", None).is_some(), "no title");
-    assert!(d.stage.find("A  Update now", None).is_some() && d.stage.find("B  Update later", None).is_some() && d.stage.find("X  Quit", None).is_some(), "no A/B/X buttons");
+    assert!(d.stage.find("A  Update now", None).is_some() && d.stage.find("B  Update later", None).is_some() && d.stage.find("X  Cancel", None).is_some(), "no A/B/X buttons");
     assert!(d.stage.find("Later", None).is_none());
     d.shot(&mut app, "required_1_controller");
-    assert_eq!(app.update_choices(), [mandatory::Choice::Update, mandatory::Choice::Later, mandatory::Choice::Quit]);
-    // Nothing starts meanwhile.
-    app.play_target = games[0].clone();
-    app.start(Action::Play);
-    assert!(!app.running);
+    assert_eq!(app.update_choices(), [mandatory::Choice::Update, mandatory::Choice::Later, mandatory::Choice::Cancel]);
+    // X: Cancel. Back in Homeport, nothing prepared, the banner's line again.
+    d.press(&mut app, Nav::Saves);
+    d.frames(&mut app, 3);
+    assert!(!app.update_screen_due() && !app.running && app.log.is_empty() && app.update_recommended().is_some(), "X didn't cancel");
+    assert!(d.stage.find("Update required", None).is_none());
+    // Every step of Prepare asks; looking at a dump (Inspect) doesn't.
+    for step in [Action::Extract, Action::Recompile, Action::Build, Action::Mend, Action::Prepare] {
+        app.update_at_prepare = None;
+        app.start(step);
+        assert!(app.update_at_prepare == Some(step) && app.update_screen_due());
+    }
+    d.frames(&mut app, 3);
     // A game already playing goes on; the screen comes after it.
     (app.running, app.action) = (true, Some(Action::Play));
     assert!(!app.update_screen_due());
@@ -1450,15 +1468,18 @@ fn a_required_update_comes_first() {
     assert!(d.stage.find("Updating Homeport", None).is_some());
     app.update_state = UpdateState::NotInstalled("it may not change its own folder".into(), required("9.9.9"));
     d.frames(&mut app, 3);
-    assert!(d.stage.find("A  Try again", None).is_some() && d.stage.find("X  Play anyway this time", None).is_some() && d.stage.find("Y  Download page", None).is_some());
+    assert!(d.stage.find("A  Try again", None).is_some() && d.stage.find("X  Go on anyway this time", None).is_some() && d.stage.find("Y  Download page", None).is_some());
     d.shot(&mut app, "required_2_controller_failed");
     d.press(&mut app, Nav::Saves);
-    assert!(app.update_skip && !app.update_screen_due(), "X didn't play anyway");
+    assert!(app.update_skip && !app.update_screen_due(), "X didn't go on anyway");
+    // ... with the Prepare that was asked for (here it has no folder to work in).
+    assert!(app.update_at_prepare.is_none() && app.log.contains("Choose a working folder."), "the Prepare didn't go on: {}", app.log);
     d.frames(&mut app, 3);
     assert!(d.stage.find("Update required", None).is_none());
-    // Play anyway only after a failure (Y does nothing on the screen).
+    // Going on anyway only after a failure (Y does nothing on the screen).
     app.update_skip = false;
     app.update_state = UpdateState::Available(required("9.9.9"));
+    app.start(Action::Prepare);
     d.frames(&mut app, 3);
     d.press(&mut app, Nav::More);
     assert!(!app.update_skip && app.update_screen_due());
@@ -1512,6 +1533,9 @@ fn update_later_lets_the_player_go_on() {
     let mut app = couch_app(&mut d, &games);
     let ctx = d.stage.ctx.clone();
     found_required(&mut app, "9.9.9");
+    app.output = String::new();
+    app.log.clear();
+    app.start(Action::Prepare);
     d.frames(&mut app, 5);
     assert!(app.update_screen_due() && d.stage.find("B  Update later", None).is_some());
     // B: the warning, still over everything.
@@ -1533,6 +1557,14 @@ fn update_later_lets_the_player_go_on() {
     d.press(&mut app, Nav::Back);
     d.frames(&mut app, 5);
     assert!(app.update_deferred && !app.update_screen_due() && app.update_needed().is_none());
+    // The Prepare that was asked for went on (here it has no folder to work in).
+    assert!(app.update_at_prepare.is_none() && app.log.contains("Choose a working folder."), "the Prepare didn't go on: {}", app.log);
+    // Prepare again in this session: no screen.
+    app.start(Action::Prepare);
+    assert!(app.update_at_prepare.is_none() && !app.update_screen_due());
+    // (What the Prepare without a folder said is closed again.)
+    home(&mut app);
+    d.frames(&mut app, 3);
     assert!(!matches!(app.update_state, UpdateState::Installing(..)), "the warning updated");
     assert!(!app.running && app.couch.menus.is_empty(), "the B press went on to the shelf");
     assert_eq!(app.update_recommended().map(|r| r.version.as_str()), Some("9.9.9"));
@@ -1555,13 +1587,17 @@ fn update_later_lets_the_player_go_on() {
     d.shot(&mut app, "later_3_window_banner");
     // Desktop: the screen's buttons in order, Update now first.
     app.update_deferred = false;
+    app.start(Action::Prepare);
     d.frames(&mut app, 5);
-    let (now, later, quit) = (d.stage.find("Update now", None).unwrap(), d.stage.find("Update later", None).unwrap(), d.stage.find("Quit", None).unwrap());
+    let (now, later, quit) = (d.stage.find("Update now", None).unwrap(), d.stage.find("Update later", None).unwrap(), d.stage.find("Cancel", None).unwrap());
     assert!(now.left() < later.left() && later.left() < quit.left());
     d.shot(&mut app, "later_4_window_screen");
-    // The next start: asked again.
+    // The next start: asked again, when Prepare is pressed.
     let mut app = couch_app(&mut d, &games);
     found_required(&mut app, "9.9.9");
+    d.frames(&mut app, 5);
+    assert!(!app.update_screen_due() && app.update_recommended().is_some());
+    app.start(Action::Prepare);
     d.frames(&mut app, 5);
     assert!(app.update_screen_due());
     let _ = std::fs::remove_dir_all(&root);
@@ -1569,7 +1605,7 @@ fn update_later_lets_the_player_go_on() {
 
 /// A required update found during a session (a look every few hours, or
 /// while a Prepare or a game runs) never takes over the screen: only the
-/// banner, and the screen at the next start.
+/// banner, until Prepare is pressed.
 #[test]
 fn a_required_update_found_later_never_interrupts() {
     let (root, games) = library("updmid");
@@ -1592,6 +1628,12 @@ fn a_required_update_found_later_never_interrupts() {
     (app.running, app.action) = (false, None);
     d.frames(&mut app, 5);
     assert!(!app.update_screen_due() && app.update_recommended().is_some());
+    // The next Prepare asks.
+    app.start(Action::Prepare);
+    assert!(app.update_screen_due() && !app.running);
+    // A feed that no longer requires it takes the screen away.
+    found(&mut app, None);
+    assert!(!app.update_screen_due() && app.update_at_prepare.is_none());
     let _ = std::fs::remove_dir_all(&root);
 }
 
