@@ -525,6 +525,31 @@ mod tests {
         .unwrap();
     }
 
+    /// The amiibo page as devices.rs lays it out:
+    /// SWRC_AMIIBO_PREVIEW=out.bmp cargo test -p swrc-runtime --lib menu_ui::tests::amiibo_preview -- --ignored
+    #[test]
+    #[ignore]
+    fn amiibo_preview() {
+        let (w, h) = (1280usize, 800usize);
+        let mut buf = vec![0x3060a0u32; w * h];
+        let l = |t: &str, sel: bool| (t.to_string(), sel);
+        let lines = vec![
+            l("amiibo   Esc: back   Up/Down: select   Enter: tap", false),
+            l("", false),
+            l("Remove amiibo", false),
+            l("Isabelle     on the reader", false),
+            l("K.K. Slider", true),
+            l("Tom Nook", false),
+            l("", false),
+            l("Isabelle is on the reader.", false),
+            l("Put your own amiibo dumps (.bin) in the amiibo folder beside Homeport. A taps the one you choose and goes back to the game; what the game saves to it is kept for this game only, never in your file.", false),
+        ];
+        draw(&mut buf, w, h, 0, &lines, true, 0);
+        let rgba: Vec<u8> = buf.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+        let out = std::env::var("SWRC_AMIIBO_PREVIEW").unwrap_or_else(|_| "amiibo_preview.bmp".into());
+        crate::display::Frame { width: w as u32, height: h as u32, rgba }.write_bmp(std::path::Path::new(&out)).unwrap();
+    }
+
     #[test]
     fn pages_become_rows() {
         let lines: Vec<(String, bool)> = vec![

@@ -340,6 +340,17 @@ Microsoft's free C++ Build Tools.
   window says it's done, close it.
 - "Restart Windows to finish the Build Tools install": do that, then press
   **Prepare game** again.
+- "The Build Tools are installed, but ... the Windows SDK they need is
+  missing": open **Visual Studio Installer** (Start menu), press **Modify**
+  on Build Tools (or your Visual Studio), choose **Individual components**,
+  tick **MSVC ... x64/x86 build tools (Latest)** and the newest
+  **Windows 11 SDK**, press **Modify**, then press **Prepare game** again.
+  Installing again doesn't help here: the C++ part is there, the SDK isn't.
+- "Couldn't download Microsoft's installer": the PC is offline, or a proxy,
+  VPN or security program blocks downloads from Microsoft. The message
+  says curl's reason.
+- "The installer couldn't be started": a security program may have
+  blocked it; restart Windows and check its blocked list.
 
 ## Stutter, pop-in and slow frames
 

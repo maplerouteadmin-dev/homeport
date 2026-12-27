@@ -94,6 +94,13 @@ same Wi-Fi; Homeport, or its save sync helper, must be running on the
 PC). Only the two linked machines can use this: each message is checked
 against the secret they made when you linked them, but not encrypted. If the PC can't be
 reached, the Deck compiles by itself, as it would anyway.
+While it builds, the Deck shows under the compile bar what the PC is
+doing ("Waiting for your PC: 9 files queued there, 5 compiling"). The
+Deck compiles a few small files itself; one that takes it too long goes
+to the PC instead, so nothing is built with lighter optimisation because
+the Deck was slow. With both on 0.4.10 or later, the Deck waits for the PC
+as long as it answers; the time limit counts only the PC's own compiler
+time, not the files waiting there.
 
 You can also prepare the game on a Linux PC and copy the working folder to
 the Deck.

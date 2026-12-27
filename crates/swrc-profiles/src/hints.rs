@@ -34,7 +34,8 @@ pub fn failure(step: Step, error: P, code: Option<Code>) -> Hint {
         P::DumpNotFound => h("game file can't be opened (named); connect the drive / choose again", "player: drive or file moved"),
         P::Unreadable => h("drive read error (CRC/IO); check the drive, copy elsewhere", "player: failing drive or card"),
         P::NoWriteAccess => h("can't write the games folder; choose another folder / allow access", "player: folder permissions. Us: check the GUI's folder pick"),
-        P::NoCompiler | P::CompilerSetup => h("no C compiler; install steps for the OS", "player: install. Us: if repeated, the setup flow is broken"),
+        P::CompilerSetup => setup(code),
+        P::NoCompiler => h("no C compiler; install steps for the OS", "player: install. Us: if repeated, the setup flow is broken"),
         P::CompilerCrashed => h("compiler crashed (Homeport side); prepare again, send the log", "us: read the log; often memory, else a compiler bug on this file"),
         P::CompilerFailed => h("build failed, cause unknown; prepare again, send the log", "us: bug: the C didn't compile (see the file number)"),
         P::HomeportCrashed => h("Homeport crashed (a bug); prepare again, send the log", "us: bug in swrc at this step; ask for the log"),
@@ -45,6 +46,27 @@ pub fn failure(step: Step, error: P, code: Option<Code>) -> Hint {
         P::CopyFailed => h("fonts couldn't be copied into the game folder", "player: folder permissions"),
         P::Cancelled => h("(pressed Cancel)", "nothing"),
         P::Other => h("Homeport doesn't know why; asked for the log", "us: unknown failure: read the log, add a reason"),
+    }
+}
+
+/// Windows' automatic compiler setup failed: by the part that failed
+/// (0.4.10 on; before, "exit 1" for all of them).
+fn setup(code: Option<Code>) -> Hint {
+    use Code as C;
+    match code {
+        Some(C::SetupDeclined) => h("Windows' prompt was declined; prepare again and choose Yes", "player: allow the prompt"),
+        Some(C::SetupBusy | C::SetupWaited) => h("another installer was running; let it finish or restart", "player: wait/restart"),
+        Some(C::SetupDownload) => h("installer download failed; check internet/proxy/security program", "player: connection. Us: if many, aka.ms link or proxy issue"),
+        Some(C::SetupNetwork) => h("installer couldn't download its files; check internet", "player: connection"),
+        Some(C::SetupUnsigned) => h("download not signed by Microsoft; other connection or install by hand", "player: proxy/filter. Us: check the bootstrapper link"),
+        Some(C::SetupNoStart) => h("installer didn't start; restart, check security program", "us: read the log (PowerShell's reason); AV or policy?"),
+        Some(C::SetupDisk) => h("C: full during the install; free about 7 GB", "player: free space"),
+        Some(C::SetupRestart) => h("installed, restart Windows", "player: restart"),
+        Some(C::SetupNoSdk) => h("Build Tools there, Windows SDK missing; tick it in VS Installer", "player: add the SDK. Us: could add the SDK component ourselves"),
+        Some(C::SetupNoEffect) => h("installer done, compiler still broken; restart, then Repair", "us: read the log (the compiler check's words)"),
+        Some(C::SetupInstaller) => h("installer failed (its code); restart, else install by hand", "us: look up the installer's exit code"),
+        Some(C::Io | C::Crc | C::ReadOnly | C::Denied) => h("the compiler (or its box) couldn't start: file error; restart, repair", "us: read the log"),
+        _ => h("compiler setup failed, no part named (before 0.4.10 / Linux box); install steps", "us: ask for the log"),
     }
 }
 
@@ -68,6 +90,9 @@ mod tests {
             let h = super::failure(super::Step::Build, *e, None);
             assert!(!h.told.is_empty() && h.told.len() < 100 && h.fix.len() < 100, "{e:?}");
         }
+        // Each part of the compiler setup that can fail has its own words.
+        let setup: Vec<&str> = super::Code::ALL.iter().filter(|c| c.text().starts_with("setup ")).map(|c| super::failure(super::Step::Compiler, super::P::CompilerSetup, Some(*c)).told).collect();
+        assert!(setup.len() >= 12 && setup.iter().all(|t| t.len() < 100 && !t.contains("no C compiler")), "{setup:?}");
         for k in super::CrashKind::ALL {
             assert!(!super::crash(*k).told.is_empty());
         }

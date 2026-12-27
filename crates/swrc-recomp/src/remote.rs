@@ -204,6 +204,9 @@ pub struct Conn {
     key: [u8; 32],
     sent: u64,
     got: u64,
+    /// The helper says how each file is getting on while it waits or
+    /// compiles (0.4.10 and later; see HEARTBEAT).
+    heartbeats: bool,
 }
 
 impl Conn {
@@ -334,12 +337,14 @@ impl Helper {
             key: hmac(&self.secret, &[b"compile-key", &theirs, &mine]),
             sent: 0,
             got: 0,
+            heartbeats: false,
         };
         let hello = c.recv_json()?;
         if let Some(e) = hello.get("error").and_then(|e| e.as_str()) {
             return Err(std::io::Error::other(e.to_owned()));
         }
         let slots = hello.get("slots").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 64) as usize;
+        c.heartbeats = hello.get("heartbeats").and_then(|v| v.as_bool()) == Some(true);
         Ok((c, slots))
     }
 }
@@ -348,17 +353,64 @@ impl Helper {
 /// and before too).
 const REFUSED: &str = "the helper doesn't take the flag";
 
+/// How a file sent to the helper is getting on there (from its heartbeats).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum There {
+    /// Waiting for its turn: for memory, or behind the PC's own build.
+    Waiting,
+    /// Its compiler is running.
+    Compiling,
+}
+
+/// A helper that sends heartbeats sends one this often while a file waits
+/// or compiles there...
+const HEARTBEAT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// ... and the asking machine gives up on it when none came for this long
+/// (the PC went away, or its network did).
+const HEARTBEAT_WAIT: Duration = Duration::from_secs(120);
+/// A helper from before heartbeats (0.4.9 and earlier) says nothing until
+/// the file is done, and the time limit only starts once its compiler
+/// runs: the time a file may wait there for its turn on top.
+const OLD_HELPER_QUEUE: Duration = Duration::from_secs(45 * 60);
+
+/// How long to wait for a helper's next message about a file.
+fn answer_wait(heartbeats: bool, limit: Option<crate::compile::Limit>) -> Duration {
+    if heartbeats {
+        return HEARTBEAT_WAIT;
+    }
+    limit.map_or(Duration::from_secs(3 * 3600), |l| l.wall + Duration::from_secs(120) + OLD_HELPER_QUEUE)
+}
+
 /// Compiles one preprocessed file there with `flags`: Some((succeeded,
 /// compiler output, object file)), or None when it was still compiling
-/// after `limit`. An error when the connection broke or the helper refused
-/// the file (ErrorKind::Unsupported): it can still be compiled here.
-pub fn compile(c: &mut Conn, flags: &[String], source: &[u8], limit: Option<crate::compile::Limit>) -> std::io::Result<Option<(bool, String, Vec<u8>)>> {
-    // Generous: a big file can take minutes, and the limit runs there.
-    let wait = limit.map_or(Duration::from_secs(3 * 3600), |l| l.wall + Duration::from_secs(120));
-    c.s.set_read_timeout(Some(wait))?;
-    c.send_json(job_message(flags, limit))?;
+/// after `limit` (the PC's own compiler time, counted from when its
+/// compiler started: waiting for its turn there doesn't count). An error
+/// when the connection broke or the helper refused the file
+/// (ErrorKind::Unsupported): it can still be compiled here. `there`: told
+/// how the file is getting on, when the helper says (heartbeats).
+pub fn compile(
+    c: &mut Conn,
+    flags: &[String],
+    source: &[u8],
+    limit: Option<crate::compile::Limit>,
+    there: &dyn Fn(There),
+) -> std::io::Result<Option<(bool, String, Vec<u8>)>> {
+    c.s.set_read_timeout(Some(answer_wait(c.heartbeats, limit)))?;
+    let mut job = job_message(flags, limit);
+    if c.heartbeats {
+        job["heartbeats"] = serde_json::Value::Bool(true);
+    }
+    c.send_json(job)?;
     c.send(&pack(source))?;
-    let r = c.recv_json()?;
+    let r = loop {
+        let r = c.recv_json()?;
+        match r.get("state").and_then(|v| v.as_str()) {
+            Some("waiting") => there(There::Waiting),
+            Some("compiling") => there(There::Compiling),
+            Some(_) => {}
+            None => break r,
+        }
+    };
     if r.get("timed_out").and_then(|v| v.as_bool()) == Some(true) {
         return Ok(None);
     }
@@ -559,6 +611,7 @@ fn serve_with(mut s: TcpStream, secret: Option<&[u8]>, guest: &mut Guest, allowe
         key: hmac(secret, &[b"compile-key", &mine, &theirs]),
         sent: 0,
         got: 0,
+        heartbeats: false,
     };
     if !allowed_here() {
         return c.send_json(serde_json::json!({ "error": SWITCHED_OFF }));
@@ -566,7 +619,7 @@ fn serve_with(mut s: TcpStream, secret: Option<&[u8]>, guest: &mut Guest, allowe
     let Some(clang) = helper_clang() else {
         return c.send_json(serde_json::json!({ "error": "this PC has no clang yet: prepare a game on it once, and Homeport sets up its compiler" }));
     };
-    c.send_json(serde_json::json!({ "slots": helper_slots() }))?;
+    c.send_json(serde_json::json!({ "slots": helper_slots(), "heartbeats": true }))?;
     let dir = std::env::temp_dir().join(format!("homeport-compile-{}", hex(&nonce()[..6])));
     std::fs::create_dir_all(&dir)?;
     let result = (|| -> std::io::Result<()> {
@@ -606,10 +659,46 @@ fn serve_with(mut s: TcpStream, secret: Option<&[u8]>, guest: &mut Guest, allowe
                 cmd.env_remove(v);
             }
             cmd.current_dir(&dir).args(&flags).args(["-x", "cpp-output", "-o"]).arg(&obj).arg(&src);
-            // This PC's memory too (its own builds share the check).
+            // This PC's memory too (its own builds share the check). The
+            // time limit starts when the compiler does: a file that waited
+            // here for its turn isn't made lighter for it.
             let gate = crate::compile::mem_gate();
-            let _room = gate.acquire("a linked machine's file", gate.estimate(source.len() as u64));
-            match crate::compile::run_limited(cmd, limit)? {
+            let est = gate.estimate(source.len() as u64);
+            let started = std::sync::atomic::AtomicBool::new(false);
+            let work = || {
+                let _room = gate.acquire("a linked machine's file", est);
+                crate::compile::refresh_helper_job_limit();
+                started.store(true, std::sync::atomic::Ordering::Relaxed);
+                crate::compile::run_limited(cmd, limit)
+            };
+            // An asking machine of 0.4.10 or later hears every HEARTBEAT
+            // how the file is getting on, so it waits as long as this PC
+            // is there, however long the queue here.
+            let wants_heartbeats = job.get("heartbeats").and_then(|v| v.as_bool()) == Some(true);
+            let result = if wants_heartbeats {
+                std::thread::scope(|sc| -> std::io::Result<_> {
+                    let h = sc.spawn(work);
+                    let mut last = Instant::now();
+                    let mut said: Option<bool> = None;
+                    loop {
+                        if h.is_finished() {
+                            return h.join().unwrap_or_else(|_| Err(std::io::Error::other("the compiler's thread failed")));
+                        }
+                        let now = started.load(std::sync::atomic::Ordering::Relaxed);
+                        if said != Some(now) || last.elapsed() >= HEARTBEAT {
+                            said = Some(now);
+                            last = Instant::now();
+                            // The other side gone: the compile still ends
+                            // (by its limit at most), its answer unsent.
+                            let _ = c.send_json(serde_json::json!({ "state": if now { "compiling" } else { "waiting" } }));
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                })?
+            } else {
+                work()?
+            };
+            match result {
                 None => c.send_json(serde_json::json!({ "timed_out": true }))?,
                 Some((ok, out)) => {
                     let bytes = if ok { std::fs::read(&obj).unwrap_or_default() } else { Vec::new() };
@@ -683,7 +772,7 @@ pub(crate) mod tests {
         }
         let key = nonce();
         type Ask = fn(&mut Conn, &[String], &[u8]) -> std::io::Result<(bool, String, Vec<u8>)>;
-        let asks: [Ask; 3] = [ask_0_4_0, ask_0_4_1, |c, f, s| compile(c, f, s, None).map(|r| r.unwrap())];
+        let asks: [Ask; 3] = [ask_0_4_0, ask_0_4_1, |c, f, s| compile(c, f, s, None, &|_| {}).map(|r| r.unwrap())];
         for ask in asks {
             let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let at = l.local_addr().unwrap().to_string();
@@ -701,6 +790,42 @@ pub(crate) mod tests {
             assert!(ask(&mut c, &flags, b"int b;\n").is_err());
             t.join().unwrap().unwrap();
         }
+    }
+
+    /// A helper of this version says how a file is getting on (waiting,
+    /// compiling) to an asking machine of this version, so it waits as
+    /// long as the PC is there; one from before heartbeats gets one answer,
+    /// as before (the 0.4.x asks above), and is given the time its queue
+    /// may take on top of the limit.
+    #[test]
+    fn heartbeats_while_a_file_waits_and_compiles() {
+        if helper_clang().is_none() {
+            eprintln!("no clang here: skipped");
+            return;
+        }
+        let h = test_helper(false);
+        let (mut c, _) = h.connect().unwrap();
+        assert!(c.heartbeats);
+        let seen = Mutex::new(Vec::new());
+        let flags = ["-c".to_string(), "-O2".to_string(), "--target=x86_64-unknown-linux-gnu".to_string()];
+        let (ok, out, obj) = compile(&mut c, &flags, b"int a(int x) { return x + 1; }\n", Some(crate::compile::Limit::cpu(Duration::from_secs(60))), &|t| {
+            seen.lock().unwrap().push(t)
+        })
+        .unwrap()
+        .unwrap();
+        assert!(ok, "{out}");
+        assert_eq!(&obj[..4], b"\x7fELF");
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.first(), Some(&There::Waiting), "{seen:?}");
+        assert!(seen.contains(&There::Compiling), "{seen:?}");
+        // The same connection goes on with the next file.
+        assert!(compile(&mut c, &flags, b"int b;\n", None, &|_| {}).unwrap().unwrap().0);
+        // Waiting for the next message: a beat's worth with heartbeats; the
+        // limit, a reply's time and the PC's queue without.
+        let l = crate::compile::Limit::cpu(Duration::from_secs(300));
+        assert_eq!(answer_wait(true, Some(l)), HEARTBEAT_WAIT);
+        assert!(HEARTBEAT_WAIT >= HEARTBEAT * 6);
+        assert_eq!(answer_wait(false, Some(l)), Duration::from_secs(1200 + 120) + OLD_HELPER_QUEUE);
     }
 
     /// The CPU limit goes to the helper beside the clock; an older build's
@@ -861,7 +986,7 @@ pub(crate) mod tests {
             .collect();
         let src = b"int add(int a, int b) { return a + b; }
 ";
-        let (ok, out, obj) = compile(&mut c, &flags, src, None).unwrap().unwrap();
+        let (ok, out, obj) = compile(&mut c, &flags, src, None, &|_| {}).unwrap().unwrap();
         assert!(ok, "{out}");
         assert_eq!(&obj[..4], b"ELF");
         // Refused (flags, and sources that would read a file here): not a
@@ -871,7 +996,7 @@ pub(crate) mod tests {
         let name = private.to_string_lossy().replace('\\', "/");
         let refused = |flags: &[String], source: &str, why: &str| {
             let (mut c, _) = h.connect().unwrap();
-            let e = compile(&mut c, flags, source.as_bytes(), None).unwrap_err();
+            let e = compile(&mut c, flags, source.as_bytes(), None, &|_| {}).unwrap_err();
             assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
             assert!(e.to_string().contains(why) && !e.to_string().contains("PRIVATE"), "{source}: {e}");
             for old in [ask_0_4_0, ask_0_4_1] {

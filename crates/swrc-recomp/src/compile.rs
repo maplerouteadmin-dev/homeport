@@ -748,11 +748,9 @@ fn working_compiler(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: cr
 #[cfg(windows)]
 fn install_build_tools(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress: crate::Progress, failure: &str) -> Result<cc::Tool> {
     const WORKLOAD: &str = "Microsoft.VisualStudio.Workload.VCTools";
-    let fail = |what: String| {
-        Error::Compile(format!(
-            "Homeport couldn't install Microsoft's C++ Build Tools: {what}. If it keeps failing, install them yourself from https://visualstudio.microsoft.com/visual-cpp-build-tools/ (tick \"Desktop development with C++\"), then press Prepare game again.\n\nCompiler check: {failure}"
-        ))
-    };
+    // Each failure says which part failed (`SETUP_REASON`, for the advice
+    // and game stats) and what to do about that part.
+    let fail = |why: SetupFail, what: String| setup_error(why, &what, failure);
     let works = || -> Option<cc::Tool> {
         let tool = compiler_tool(opt_level, None).ok()?;
         check_compiler(&tool, kind, opt_level, gcc_flags, true).is_ok().then_some(tool)
@@ -766,7 +764,7 @@ fn install_build_tools(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress:
         let start = std::time::Instant::now();
         while vs_installer_running() {
             if start.elapsed() > std::time::Duration::from_secs(90 * 60) {
-                return Err(fail("Microsoft's Visual Studio Installer is still running after 90 minutes: let it finish or close its window, then press Prepare game again".into()));
+                return Err(fail(SetupFail::Waited, "Microsoft's Visual Studio Installer is still running after 90 minutes: let it finish or close its window, then press Prepare game again".into()));
             }
             std::thread::sleep(std::time::Duration::from_secs(5));
         }
@@ -797,7 +795,7 @@ fn install_build_tools(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress:
             .into_iter()
             .chain(options.iter().map(|o| o.to_string()))
             .collect();
-        run_elevated(&installer.join("setup.exe"), &args).map_err(|e| fail(format!("the installer didn't start ({e})")))?
+        run_elevated(&installer.join("setup.exe"), &args).map_err(|e| fail(SetupFail::NoStart, format!("Visual Studio Installer didn't start ({e})")))?
     } else {
         // Not on every Windows (LTSC, a stripped or older Windows 10).
         let winget = quiet(Command::new("winget")).arg("--version").output().is_ok_and(|o| o.status.success());
@@ -818,7 +816,7 @@ fn install_build_tools(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress:
             .into_iter()
             .chain([options.join(" ")])
             .collect();
-            Some(run_elevated(Path::new("winget"), &args).map_err(|e| fail(format!("winget didn't start ({e})")))?)
+            Some(run_elevated(Path::new("winget"), &args).map_err(|e| fail(SetupFail::NoStart, format!("winget didn't start ({e})")))?)
         } else {
             eprintln!("This Windows has no winget: using Microsoft's own Build Tools installer instead.");
             None
@@ -830,9 +828,9 @@ fn install_build_tools(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress:
                 if let Some(c) = by_winget {
                     eprintln!("winget couldn't install the Build Tools (exit code {c}): trying Microsoft's own installer instead.");
                 }
-                let setup = vs_bootstrapper().map_err(fail)?;
+                let setup = vs_bootstrapper().map_err(|(why, what)| fail(why, what))?;
                 let args: Vec<String> = options.iter().map(|o| o.to_string()).collect();
-                let c = run_elevated(&setup, &args).map_err(|e| fail(format!("Microsoft's installer didn't start ({e})")));
+                let c = run_elevated(&setup, &args).map_err(|e| fail(SetupFail::NoStart, format!("Microsoft's installer didn't start ({e})")));
                 let _ = std::fs::remove_file(&setup);
                 c?
             }
@@ -845,21 +843,36 @@ fn install_build_tools(kind: Kind, opt_level: u32, gcc_flags: &[&str], progress:
     let restart = problem == Some(InstallProblem::Restart);
     match problem {
         None | Some(InstallProblem::Restart) => {}
-        Some(p) => return Err(fail(install_problem_words(p, code))),
+        Some(p) => return Err(fail(SetupFail::of(p), install_problem_words(p, code))),
     }
     match works() {
         Some(tool) => {
             progress("compiler.setup", 1, 1);
             Ok(tool)
         }
-        None if restart => Err(fail("the install needs Windows to restart before the compiler works: restart Windows to finish the Build Tools install, then press Prepare game again".into())),
+        None if restart => Err(fail(SetupFail::Restart, "the install needs Windows to restart before the compiler works: restart Windows to finish the Build Tools install, then press Prepare game again".into())),
         None => {
-            let why = compiler_tool(opt_level, None)
-                .map_err(|e| format!("the compiler wasn't found after installing ({e})"))
-                .and_then(|t| check_compiler(&t, kind, opt_level, gcc_flags, true).map_err(|e| format!("the compiler didn't work after installing ({})", cap_error_text(&e, 1))))
+            // The installer said it was done (often at once: the C++ part
+            // was there already) and the compiler still fails the check:
+            // installing again won't change that, so say what the check
+            // found.
+            let check = compiler_tool(opt_level, None)
+                .map_err(|e| format!("no C compiler found: {e}"))
+                .and_then(|t| check_compiler(&t, kind, opt_level, gcc_flags, true))
                 .err()
                 .unwrap_or_default();
-            Err(fail(format!("{why}; restarting Windows may finish the install")))
+            let why = after_install(&check);
+            let what = match why {
+                SetupFail::NoSdk => format!(
+                    "the Build Tools are installed, but the compiler can't find the C library and Windows SDK files ({}). Open Visual Studio Installer, press Modify on Build Tools, and under Individual components tick \"MSVC ... x64/x86 build tools\" and the newest \"Windows 11 SDK\"; press Modify, then press Prepare game again",
+                    cap_error_text(&check, 1)
+                ),
+                _ => format!(
+                    "the installer finished, but the compiler still doesn't work ({}). Restart Windows; if it still fails, open Visual Studio Installer and choose Repair on Build Tools, then press Prepare game again",
+                    cap_error_text(&check, 1)
+                ),
+            };
+            Err(fail(why, what))
         }
     }
 }
@@ -1004,20 +1017,166 @@ fn install_problem_words(p: InstallProblem, code: i32) -> String {
     }
 }
 
-/// Runs `program` with administrator rights: PowerShell's Start-Process
-/// -Verb RunAs shows Windows' prompt ("Do you want to allow…") and waits.
-/// Returns its exit code (1223 when the prompt was answered No).
+/// Runs `program` with administrator rights: PowerShell starts it with the
+/// "runas" verb, which shows Windows' prompt ("Do you want to allow…"),
+/// and waits. Returns its exit code (1223 when the prompt was answered No).
+///
+/// Only a No to the prompt (Windows' error 1223) counts as declined: any
+/// other reason it couldn't be started (the program missing, blocked by a
+/// security program) is an error with Windows' own words. 0.4.9 (with
+/// Start-Process, whose error hides Windows' code) took every one of them
+/// for a No.
 #[cfg(windows)]
 fn run_elevated(program: &Path, args: &[String]) -> std::io::Result<i32> {
+    run_shell(program, args, "runas")
+}
+
+/// `run_elevated` with another verb ("open" in tests: no prompt, hidden).
+#[cfg(windows)]
+fn run_shell(program: &Path, args: &[String], verb: &str) -> std::io::Result<i32> {
     let quote = |a: &str| format!("'{}'", a.replace('\'', "''"));
     let arg_list = args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ");
+    let hidden = if verb == "runas" { "" } else { "$i.WindowStyle = 'Hidden'; " };
     let script = format!(
-        "try {{ $p = Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode }} catch {{ exit 1223 }}",
+        "try {{ $i = New-Object System.Diagnostics.ProcessStartInfo; $i.FileName = {}; $i.Arguments = {}; $i.Verb = {}; {hidden}$i.UseShellExecute = $true; $p = [System.Diagnostics.Process]::Start($i); if (-not $p) {{ [Console]::Out.WriteLine('{START_FAILED}no process was started'); exit 1 }}; $p.WaitForExit(); exit $p.ExitCode }} catch {{ $e = $_.Exception; $w = $e; while ($w -and -not ($w -is [System.ComponentModel.Win32Exception])) {{ $w = $w.InnerException }}; if ($w -and $w.NativeErrorCode -eq 1223) {{ exit 1223 }}; if ($w) {{ $e = $w }}; [Console]::Out.WriteLine('{START_FAILED}' + $e.Message); exit 1 }}",
         quote(&program.display().to_string()),
-        quote(&arg_list)
+        quote(&arg_list),
+        quote(verb)
     );
-    let status = quiet(Command::new("powershell")).args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]).status()?;
-    Ok(status.code().unwrap_or(1))
+    let out = quiet(Command::new("powershell")).args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]).stdin(std::process::Stdio::null()).output()?;
+    let code = out.status.code().unwrap_or(1);
+    if let Some(why) = start_failed(&String::from_utf8_lossy(&out.stdout)) {
+        return Err(std::io::Error::other(why));
+    }
+    Ok(code)
+}
+
+/// What run_elevated's PowerShell says when it couldn't start the program.
+const START_FAILED: &str = "homeport: could not start: "; // (no ' : it sits in a PowerShell '...' string)
+
+/// PowerShell's reason, from run_elevated's output (one line, at most 200
+/// characters).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn start_failed(out: &str) -> Option<String> {
+    let why = out.lines().find_map(|l| l.trim().strip_prefix(START_FAILED.trim_end()))?.trim();
+    Some(if why.is_empty() { "no reason given".into() } else { why.chars().take(200).collect() })
+}
+
+/// The line swrc says which part of Windows' automatic compiler setup
+/// failed on, before its error: one of `SetupFail`'s words (the same as
+/// game stats' `Code` words, swrc-profiles).
+pub const SETUP_REASON: &str = "Compiler setup reason: ";
+
+/// Which part of Windows' automatic compiler setup (Microsoft's C++ Build
+/// Tools) failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupFail {
+    Waited,
+    NoStart,
+    Download,
+    Unsigned,
+    Declined,
+    Busy,
+    Network,
+    Disk,
+    Restart,
+    Installer,
+    NoSdk,
+    NoEffect,
+}
+
+impl SetupFail {
+    pub const ALL: &'static [SetupFail] = &[
+        SetupFail::Waited,
+        SetupFail::NoStart,
+        SetupFail::Download,
+        SetupFail::Unsigned,
+        SetupFail::Declined,
+        SetupFail::Busy,
+        SetupFail::Network,
+        SetupFail::Disk,
+        SetupFail::Restart,
+        SetupFail::Installer,
+        SetupFail::NoSdk,
+        SetupFail::NoEffect,
+    ];
+
+    /// Its word (game stats' `Code` text).
+    pub fn word(self) -> &'static str {
+        match self {
+            SetupFail::Waited => "setup installer still running",
+            SetupFail::NoStart => "setup installer didn't start",
+            SetupFail::Download => "setup download failed",
+            SetupFail::Unsigned => "setup installer not signed",
+            SetupFail::Declined => "setup declined",
+            SetupFail::Busy => "setup another installer",
+            SetupFail::Network => "setup installer offline",
+            SetupFail::Disk => "setup drive full",
+            SetupFail::Restart => "setup restart needed",
+            SetupFail::Installer => "setup installer failed",
+            SetupFail::NoSdk => "setup no windows sdk",
+            SetupFail::NoEffect => "setup still not working",
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn of(p: InstallProblem) -> SetupFail {
+        match p {
+            InstallProblem::Restart => SetupFail::Restart,
+            InstallProblem::Declined => SetupFail::Declined,
+            InstallProblem::Busy => SetupFail::Busy,
+            InstallProblem::Network => SetupFail::Network,
+            InstallProblem::Disk => SetupFail::Disk,
+            InstallProblem::Other => SetupFail::Installer,
+        }
+    }
+}
+
+/// The part that failed, from what swrc said (`SETUP_REASON`; the last one).
+pub fn setup_reason(log: &str) -> Option<SetupFail> {
+    log.lines().rev().find_map(|l| {
+        let w = l.trim().strip_prefix(SETUP_REASON)?.trim();
+        SetupFail::ALL.iter().copied().find(|f| f.word() == w)
+    })
+}
+
+/// The error of a failed setup says the part (`SETUP_REASON`) in the log
+/// first. The text never tells the player to install a compiler as if
+/// nothing had been tried: it says what Homeport's own setup did.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn setup_error(why: SetupFail, what: &str, failure: &str) -> Error {
+    eprintln!("{SETUP_REASON}{}", why.word());
+    let failure = cap_error_text(failure, 3);
+    Error::Compile(format!("Homeport couldn't install Microsoft's C++ Build Tools: {what}.\n\nCompiler check before the install: {failure}"))
+}
+
+/// Words the compiler check says when the C library's or the Windows SDK's
+/// headers aren't found (cl, clang-cl).
+const NO_HEADERS: &[&str] = &["c1083", "c1034", "cannot open include file", "no include path set", "file not found"];
+
+/// The installer finished and the compiler still fails `check` (what the
+/// check said): missing headers, or something else.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn after_install(check: &str) -> SetupFail {
+    let c = check.to_ascii_lowercase();
+    if NO_HEADERS.iter().any(|w| c.contains(w)) { SetupFail::NoSdk } else { SetupFail::NoEffect }
+}
+
+/// What a failed download of Microsoft's installer says: curl's own reason
+/// (`said`, its first line: an address at most) by its exit code.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn download_words(code: Option<i32>, said: &str) -> String {
+    let what = match code {
+        Some(5 | 6) => "the computer couldn't find Microsoft's download server (no internet, or a DNS or proxy problem)",
+        Some(7) => "the computer couldn't connect to Microsoft's download server (no internet, or a firewall or proxy blocks it)",
+        Some(28) => "the download timed out",
+        Some(35 | 51 | 53 | 54 | 58 | 59 | 60 | 77 | 83 | 90 | 91) => "the secure connection to Microsoft failed (a proxy, filter or security program that checks HTTPS can cause this; so can a wrong clock)",
+        Some(22) => "Microsoft's server refused the download",
+        Some(23) => "the download couldn't be written to the temporary folder",
+        _ => "the download stopped",
+    };
+    let said = if said.is_empty() { String::new() } else { format!(": {said}") };
+    format!("couldn't download Microsoft's installer: {what} (curl exit {}{said}). Check the internet connection (and any proxy or security program), then press Prepare game again", code.map_or("?".into(), |c| c.to_string()))
 }
 
 /// Whether Microsoft's Visual Studio Installer (or its bootstrapper) runs.
@@ -1038,17 +1197,18 @@ fn vs_installer_running() -> bool {
 /// with Windows' curl into the temporary folder; used only when Windows
 /// says it is signed by Microsoft.
 #[cfg(windows)]
-fn vs_bootstrapper() -> std::result::Result<PathBuf, String> {
+fn vs_bootstrapper() -> std::result::Result<PathBuf, (SetupFail, String)> {
     let path = std::env::temp_dir().join(format!("homeport-vs_BuildTools-{}.exe", std::process::id()));
     let out = quiet(Command::new("curl.exe"))
         .args(["-q", "-f", "-s", "-S", "-L", "--retry", "3", "--connect-timeout", "30", "-o"])
         .arg(&path)
         .arg("https://aka.ms/vs/17/release/vs_BuildTools.exe")
         .output()
-        .map_err(|e| format!("couldn't start curl to download Microsoft's installer ({e})"))?;
+        .map_err(|e| (SetupFail::NoStart, format!("couldn't start curl to download Microsoft's installer ({e})")))?;
     if !out.status.success() {
         let _ = std::fs::remove_file(&path);
-        return Err("couldn't download Microsoft's installer: check the internet connection, then press Prepare game again".into());
+        let said = String::from_utf8_lossy(&out.stderr).lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(200).collect::<String>();
+        return Err((SetupFail::Download, download_words(out.status.code(), &said)));
     }
     let p = path.display().to_string().replace('\'', "''");
     let check = format!(
@@ -1057,7 +1217,10 @@ fn vs_bootstrapper() -> std::result::Result<PathBuf, String> {
     let signed = quiet(Command::new("powershell")).args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &check]).status().is_ok_and(|s| s.success());
     if !signed {
         let _ = std::fs::remove_file(&path);
-        return Err("the downloaded installer isn't signed by Microsoft, so Homeport didn't run it".into());
+        return Err((
+            SetupFail::Unsigned,
+            "the downloaded installer isn't signed by Microsoft, so Homeport didn't run it (a proxy, filter or security program may have changed the download). Press Prepare game again; if it keeps happening, install the Build Tools yourself from visualstudio.microsoft.com/visual-cpp-build-tools (tick \"Desktop development with C++\")".into(),
+        ));
     }
     Ok(path)
 }
@@ -1326,6 +1489,34 @@ fn run_parallel(
     // finishes in 509 s).
     let slow = slow_limit() * if msvc_cl { 12 } else { 1 };
     let light = light_flags(flags);
+    // With a linked PC: the files this machine found too slow (past the
+    // limit here), for the PC to compile at full optimisation; the jobs
+    // being worked on anywhere (the PC's connections wait for them, as one
+    // may yet come their way); and the connections still to the PC.
+    struct Flow {
+        for_pc: std::collections::VecDeque<(String, u64)>,
+        in_flight: usize,
+        remotes: usize,
+    }
+    let flow = (
+        Mutex::new(Flow {
+            for_pc: Default::default(),
+            in_flight: 0,
+            remotes: remote_count,
+        }),
+        std::sync::Condvar::new(),
+    );
+    struct InFlight<'a>(&'a (Mutex<Flow>, std::sync::Condvar));
+    impl Drop for InFlight<'_> {
+        fn drop(&mut self) {
+            self.0.0.lock().unwrap_or_else(|e| e.into_inner()).in_flight -= 1;
+            self.0.1.notify_all();
+        }
+    }
+    // Files at the PC now, and how many of them wait there for their turn
+    // (a helper of 0.4.10 or later says so; see remote::There).
+    let at_pc = AtomicUsize::new(0);
+    let pc_waiting = AtomicUsize::new(0);
     progress("compile", 0, total);
     progress("compile.files", 0, jobs.len() as u64);
     std::thread::scope(|sc| {
@@ -1333,35 +1524,118 @@ fn run_parallel(
         for mut remote in workers {
             let (queue, done, files_done, errors, retry_alone, light, tool_args, lighter_files, here, helper, raised) =
                 (&queue, &done, &files_done, &errors, &retry_alone, &light, &tool_args, &lighter_files, &here, &helper, &raised);
+            let (flow, at_pc, pc_waiting) = (&flow, &at_pc, &pc_waiting);
             let done_ok = &done_ok;
             sc.spawn(move || {
+                // Whether this worker is counted in flow.remotes.
+                let mut counted = remote.is_some();
                 loop {
-                    let job = {
-                        let mut q = queue.lock().unwrap();
-                        if remote.is_some() || remote_count == 0 { q.pop_front() } else { q.pop_back() }
+                    let mut f = flow.0.lock().unwrap();
+                    if counted && remote.is_none() {
+                        counted = false;
+                        f.remotes -= 1;
+                    }
+                    let job = loop {
+                        // The PC's connections take what was too slow here
+                        // first (and anyone, once no connection is left).
+                        if (remote.is_some() || f.remotes == 0)
+                            && let Some(j) = f.for_pc.pop_front()
+                        {
+                            break Some(j);
+                        }
+                        let j = {
+                            let mut q = queue.lock().unwrap();
+                            if remote.is_some() || remote_count == 0 { q.pop_front() } else { q.pop_back() }
+                        };
+                        if j.is_some() {
+                            break j;
+                        }
+                        // A file still compiling here may yet be too slow.
+                        if remote.is_some() && f.in_flight > 0 {
+                            f = flow.1.wait_timeout(f, std::time::Duration::from_secs(1)).unwrap().0;
+                            continue;
+                        }
+                        break None;
                     };
-                    let Some((src, size)) = job else { break };
+                    let Some((src, size)) = job else {
+                        if counted {
+                            f.remotes -= 1;
+                        }
+                        drop(f);
+                        flow.1.notify_all();
+                        break;
+                    };
+                    f.in_flight += 1;
+                    drop(f);
+                    let _in_flight = InFlight(flow);
                     let (src, size) = (&src, &size);
                     let mut preprocessed: Option<(Vec<String>, Vec<u8>)> = None;
+                    // Whether it was compiled here (not on the PC) last.
+                    let ran_here = std::cell::Cell::new(false);
                     let mut run = |flags: &[&str], limit: Option<Limit>| {
                         if let Some(c) = remote.as_mut() {
                             let linked = || helper.as_ref().is_some_and(|h| h.still_linked());
-                            match remote_compile(c, &linked, tool, dir, src, flags, tool_args, limit, &mut preprocessed) {
-                                Err(_) if !linked() => {
-                                    eprintln!("{src}: the PC isn't linked any more: compiling here");
-                                    remote = None;
+                            let mut reconnects = 0u32;
+                            loop {
+                                // Counted while it is there (see the progress below).
+                                let waiting = std::cell::Cell::new(false);
+                                let there = |t: crate::remote::There| {
+                                    let w = t == crate::remote::There::Waiting;
+                                    if w != waiting.replace(w) {
+                                        if w {
+                                            pc_waiting.fetch_add(1, Ordering::Relaxed);
+                                        } else {
+                                            pc_waiting.fetch_sub(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                };
+                                at_pc.fetch_add(1, Ordering::Relaxed);
+                                let r = remote_compile(c, &linked, tool, dir, src, flags, tool_args, limit, &mut preprocessed, &there);
+                                at_pc.fetch_sub(1, Ordering::Relaxed);
+                                if waiting.get() {
+                                    pc_waiting.fetch_sub(1, Ordering::Relaxed);
                                 }
-                                Ok(r) => return Ok(r),
-                                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                                    eprintln!("{src}: the PC doesn't take this file ({e}): compiling here instead");
-                                    remote = None;
+                                match r {
+                                    Err(_) if !linked() => {
+                                        eprintln!("{src}: the PC isn't linked any more: compiling here");
+                                    }
+                                    Ok(r) => {
+                                        ran_here.set(false);
+                                        return Ok(r);
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                                        eprintln!("{src}: the PC doesn't take this file ({e}): compiling here instead");
+                                    }
+                                    Err(e) => {
+                                        // A moment of bad Wi-Fi, or the PC's
+                                        // Homeport restarted: connected again,
+                                        // the file goes once more. Tried after
+                                        // 5, 10 and 15 s (30 s in all): a failed
+                                        // try waits for the next one (on a
+                                        // Steam Deck all six connections gave
+                                        // up 5 s after a 6 s break when only
+                                        // the first try was made).
+                                        let mut again = None;
+                                        if let Some(h) = helper.as_ref() {
+                                            while again.is_none() && reconnects < RECONNECTS {
+                                                reconnects += 1;
+                                                std::thread::sleep(std::time::Duration::from_secs(5 * reconnects as u64));
+                                                again = h.connect().ok().map(|(c, _)| c);
+                                            }
+                                        }
+                                        if let Some(again) = again {
+                                            eprintln!("{src}: the PC stopped answering ({e}): connected again, sending it once more");
+                                            *c = again;
+                                            continue;
+                                        }
+                                        eprintln!("{src}: the PC stopped answering ({e}): compiling here instead");
+                                    }
                                 }
-                                Err(e) => {
-                                    eprintln!("{src}: the PC stopped answering ({e}): compiling here instead");
-                                    remote = None;
-                                }
+                                break;
                             }
+                            remote = None;
                         }
+                        ran_here.set(true);
                         *here.1.wait_while(here.0.lock().unwrap(), |free| *free == 0).unwrap() -= 1;
                         // Not before there is memory for it (see MemGate).
                         let est = if msvc_cl { gate.learned(msvc_estimate(*size, gate.total), *size) } else { gate.estimate(*size) };
@@ -1411,6 +1685,17 @@ fn run_parallel(
                     let flags: &[&str] = forced.as_deref().or(marked.as_deref()).unwrap_or(flags);
                     let limit = if forced.is_some() { None } else { light.as_ref().map(|_| Limit::cpu(slow)) };
                     let mut result = run(flags, limit);
+                    // Too slow on this machine (a Steam Deck) while the PC
+                    // helps: the PC compiles it, with the optimisation asked
+                    // for, rather than this machine with less.
+                    if matches!(result, Ok(None)) && ran_here.get() {
+                        let mut f = flow.0.lock().unwrap();
+                        if f.remotes > 0 {
+                            eprintln!("{src}: past {} here: the PC compiles it instead, with full optimisation", minutes(slow));
+                            f.for_pc.push_back((src.clone(), *size));
+                            continue;
+                        }
+                    }
                     let mut level = forced.is_some().then_some(LightLevel::None);
                     if matches!(result, Ok(None))
                         && let Some(light) = &light
@@ -1540,12 +1825,28 @@ fn run_parallel(
         // free memory has been under half the margin.
         let mut said_memory = 0u64;
         let mut low_since: Option<std::time::Instant> = None;
+        let mut said_pc = (0usize, 0usize);
+        let mut pc_logged: Option<std::time::Instant> = None;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
             let d = done.load(Ordering::Relaxed);
             let f = files_done.load(Ordering::Relaxed);
             progress("compile", d, total);
             progress("compile.files", f as u64, jobs.len() as u64);
+            // "@progress compile.remote <files at the PC> <of them waiting
+            // there for their turn>": the bar can sit still for minutes
+            // while the PC works through big files; say where they are.
+            if remote_count > 0 {
+                let now = (at_pc.load(Ordering::Relaxed), pc_waiting.load(Ordering::Relaxed));
+                if now != said_pc {
+                    said_pc = now;
+                    progress("compile.remote", now.0 as u64, now.1 as u64);
+                }
+                if now.0 > 0 && pc_logged.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
+                    pc_logged = Some(std::time::Instant::now());
+                    eprintln!("{}", pc_status(now.0, now.1));
+                }
+            }
             // "@progress compile.memory <level> <GB of memory>": 1 when
             // fewer compilers run at once than asked for, to fit in memory;
             // 2 while memory has been almost full for 20 s (the compilers
@@ -1743,6 +2044,16 @@ pub fn light_summary(files: &[LightFile]) -> String {
     )
 }
 
+/// The log's line on the files at the linked PC: `at` there, `waiting` of
+/// them for their turn.
+pub fn pc_status(at: usize, waiting: usize) -> String {
+    let files = |n: usize| if n == 1 { "1 file".to_string() } else { format!("{n} files") };
+    match (at - waiting.min(at), waiting) {
+        (busy, 0) => format!("PC: compiling {} there", files(busy)),
+        (busy, w) => format!("waiting for PC: {} queued there, {} compiling", files(w), busy),
+    }
+}
+
 /// "5 min", "90 s".
 fn minutes(d: std::time::Duration) -> String {
     if d.as_secs() >= 60 && d.as_secs().is_multiple_of(60) { format!("{} min", d.as_secs() / 60) } else { format!("{} s", d.as_secs()) }
@@ -1764,6 +2075,7 @@ fn remote_compile(
     tool_args: &[String],
     limit: Option<Limit>,
     pre: &mut Option<(Vec<String>, Vec<u8>)>,
+    there: &dyn Fn(crate::remote::There),
 ) -> std::io::Result<Option<(bool, String)>> {
     if pre.as_ref().is_none_or(|(with, _)| with.iter().ne(flags.iter())) {
         // Named relative to `dir`, where the compiler runs.
@@ -1796,7 +2108,7 @@ fn remote_compile(
     if !linked() {
         return Err(gone());
     }
-    let answer = crate::remote::compile(c, &all, source, limit)?;
+    let answer = crate::remote::compile(c, &all, source, limit, there)?;
     if !linked() {
         return Err(gone());
     }
@@ -1817,7 +2129,17 @@ fn remote_compile(
 /// How long one file may compile before it is built again with lighter
 /// optimisation (SWRC_COMPILE_SLOW_SECS, default 5 minutes).
 fn slow_limit() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(d) = SLOW_FOR_TEST.with(|s| s.get()) {
+        return d;
+    }
     std::time::Duration::from_secs(std::env::var("SWRC_COMPILE_SLOW_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(300))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// slow_limit for a test's build (run_parallel reads it on the caller's thread).
+    static SLOW_FOR_TEST: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
 }
 
 /// `flags` with the optimisation level lowered to 1, or None when they
@@ -1999,6 +2321,11 @@ pub struct Limit {
 /// PC (a game running, other builds, compilers waiting for memory) slows
 /// every file down, and that alone must not make one lighter.
 const WALL_BACKSTOP: u32 = 4;
+
+/// How often a file's connection to a linked PC is made again after it
+/// broke, 5 s more apart each time (5, 10, 15 s), before this machine
+/// compiles the rest itself.
+const RECONNECTS: u32 = 3;
 
 impl Limit {
     /// `cpu` of the compiler's own time, four times that on the clock.
@@ -2369,7 +2696,8 @@ mod compiler_job {
     /// swrc_funcs_37.c-41.c pass 9 GB at /O2) fails early instead of
     /// holding all the memory for a quarter of an hour; built again alone
     /// it may have all of it.
-    struct Job(isize, u64);
+    /// (The handle, the total limit, whether SWRC_BUILD_JOB_LIMIT_MB fixed it.)
+    struct Job(isize, std::sync::atomic::AtomicU64, bool);
 
     fn set(h: isize, total: u64, each: u64) -> bool {
         unsafe {
@@ -2393,7 +2721,8 @@ mod compiler_job {
     fn job() -> Option<&'static Job> {
         static JOB: OnceLock<Option<Job>> = OnceLock::new();
         JOB.get_or_init(|| {
-            let limit = match std::env::var("SWRC_BUILD_JOB_LIMIT_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
+            let asked = std::env::var("SWRC_BUILD_JOB_LIMIT_MB").ok().and_then(|v| v.parse::<u64>().ok());
+            let limit = match asked {
                 Some(0) => return None,
                 Some(mb) => mb * super::MB,
                 None => super::mem_gate().job_limit()?,
@@ -2404,20 +2733,36 @@ mod compiler_job {
             }
             let gb = |b: u64| b as f64 / super::GB as f64;
             eprintln!("Compilers may use up to {:.1} GB of memory together, {:.1} GB each", gb(limit), gb(side_by_side(limit)));
-            Some(Job(h as isize, limit))
+            Some(Job(h as isize, limit.into(), asked.is_some()))
         })
         .as_ref()
     }
 
     /// What one compiler may commit beside others, when there is a limit.
     pub(super) fn each() -> Option<u64> {
-        job().map(|j| side_by_side(j.1))
+        job().map(|j| side_by_side(j.1.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
     /// From now on one compiler at a time: it may have the whole limit.
     pub(super) fn alone() {
         if let Some(j) = job() {
-            set(j.0, j.1, j.1);
+            let l = j.1.load(std::sync::atomic::Ordering::Relaxed);
+            set(j.0, l, l);
+        }
+    }
+
+    /// A process that lives on (Homeport on a PC that compiles for a
+    /// linked Steam Deck) made its job with what was free at its first
+    /// compile, maybe while a game ran: with more free now and nothing else
+    /// compiling, the limit is raised to it (never lowered).
+    pub(super) fn raise(to: u64) {
+        use std::sync::atomic::Ordering;
+        if let Some(j) = job()
+            && !j.2
+            && to > j.1.load(Ordering::Relaxed)
+            && set(j.0, to, side_by_side(to))
+        {
+            j.1.store(to, Ordering::Relaxed);
         }
     }
 
@@ -2476,6 +2821,21 @@ fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
             .map(|kb| kb * 1024)
     };
     Some((field("MemTotal")?, field("MemAvailable")?))
+}
+
+/// For a file compiled for a linked machine, its memory ticket just taken:
+/// when it is the only compiler here, the job limit follows what is free
+/// now (Windows; see compiler_job::raise).
+pub(crate) fn refresh_helper_job_limit() {
+    #[cfg(windows)]
+    {
+        let g = mem_gate();
+        if g.running() == 1
+            && let Some(a) = g.available()
+        {
+            compiler_job::raise(a.saturating_sub(g.margin).max(2 * GB));
+        }
+    }
 }
 
 /// About how much memory the compiler takes for a C file of `size` bytes:
@@ -2672,6 +3032,12 @@ impl MemGate {
         self.held_back.load(std::sync::atomic::Ordering::Relaxed).then(|| self.total_gb())
     }
 
+    /// Compilers running now (their tickets taken).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn running(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).running
+    }
+
     /// The machine's memory in whole GB (0: unknown).
     pub(crate) fn total_gb(&self) -> u64 {
         self.total.map_or(0, |t| (t + GB / 2) / GB)
@@ -2797,6 +3163,199 @@ mod slow_tests {
             assert!(e.contains("undeclared identifier 'b'"), "old PC: {old}: {e}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A Steam Deck with a linked PC: a file past the limit here (its
+    /// compiler's time unseen, as in the Deck's build container: the clock)
+    /// goes to the PC at full optimisation instead of being built lighter
+    /// here, and the build doesn't wait for this machine's slow compile.
+    #[test]
+    #[cfg(unix)]
+    fn too_slow_here_goes_to_the_pc() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(clang) = crate::remote::helper_clang() else {
+            eprintln!("no clang here: skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("swrc-handoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // This machine's compiler: preprocesses at once, compiles after a
+        // minute (in a session of its own, like the Deck's container).
+        // (cc's own checks of the compiler run at once too.)
+        let slow = bin.join("clang");
+        std::fs::write(
+            &slow,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" -E \"*) exec {c} \"$@\";; *\" -c \"*) exec setsid -w sh -c 'sleep 60; exec \"$0\" \"$@\"' {c} \"$@\";; esac\nexec {c} \"$@\"\n",
+                c = clang.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let target = "x86_64-unknown-linux-gnu";
+        let tool = cc::Build::new().compiler(&slow).target(target).host(target).opt_level(2).cargo_metadata(false).get_compiler();
+        // As in a player's Sword log (0.4.7 Deck, Windows PC): 35 files,
+        // swrc_glue.c among them, "stopped after 0-1 s of compiler time, 300
+        // s on the clock", then again at 900 s, then built without
+        // optimisation here, 297 minutes in all.
+        let sources: Vec<String> = (0..39).map(|i| format!("swrc_funcs_{i}.c")).chain(["swrc_glue.c".to_string()]).collect();
+        for (i, s) in sources.iter().enumerate() {
+            std::fs::write(dir.join(s), format!("int f{i}(int a) {{ return a * {i}; }}\n")).unwrap();
+        }
+        let flags = ["-std=c11", "-w", "-O2", "-c", "-fPIC"];
+        SLOW_FOR_TEST.with(|s| s.set(Some(std::time::Duration::from_secs(2))));
+        let t = std::time::Instant::now();
+        let mut said = Vec::new();
+        run_parallel(&tool, &dir, &sources, &flags, Some(crate::remote::tests::test_helper(false)), &|_| {}, &mut |k, a, b| {
+            if k == "compile.remote" {
+                said.push((a, b));
+            }
+        })
+        .unwrap();
+        SLOW_FOR_TEST.with(|s| s.set(None));
+        assert!(t.elapsed() < std::time::Duration::from_secs(50), "waited for the slow compiler here: {:?}", t.elapsed());
+        for s in &sources {
+            assert_eq!(&std::fs::read(dir.join(s).with_extension("o")).unwrap()[..4], b"\x7fELF", "{s}");
+        }
+        // None built lighter.
+        assert!(!dir.join(LIGHT_LIST).exists() || std::fs::read_to_string(dir.join(LIGHT_LIST)).unwrap().trim().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Steam Deck with a linked PC whose connections all break while the
+    /// first file is on its way (Wi-Fi gone, or the PC's Homeport
+    /// restarted) and come back 7 s later: every connection is made again
+    /// (the first try, after 5 s, finds nobody; the second, 10 s later,
+    /// does) and the PC compiles the rest. Nothing is compiled here, where
+    /// every compile takes a minute and would end lighter.
+    #[test]
+    #[cfg(unix)]
+    fn the_pc_comes_back_after_a_break() {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let Some(clang) = crate::remote::helper_clang() else {
+            eprintln!("no clang here: skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("swrc-break-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let slow = bin.join("clang");
+        std::fs::write(
+            &slow,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" -E \"*) exec {c} \"$@\";; *\" -c \"*) exec setsid -w sh -c 'sleep 60; exec \"$0\" \"$@\"' {c} \"$@\";; esac\nexec {c} \"$@\"\n",
+                c = clang.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Between this machine and the PC: passes frames on, and breaks
+        // every connection at the first file (a connection's third frame,
+        // after hello and proof), then answers nobody for 7 s.
+        let mut helper = crate::remote::tests::test_helper(false);
+        let pc = helper.addr.clone();
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let at = l.local_addr().unwrap();
+        helper.addr = at.to_string();
+        let open: Arc<Mutex<Vec<TcpStream>>> = Default::default();
+        let broke = Arc::new(AtomicBool::new(false));
+        let (open2, broke2) = (open.clone(), broke.clone());
+        std::thread::spawn(move || {
+            let mut l = l;
+            l.set_nonblocking(true).unwrap();
+            let mut was_down = false;
+            loop {
+                if broke2.load(Ordering::SeqCst) && !was_down {
+                    // Nobody answers on the port for 7 s.
+                    was_down = true;
+                    open2.lock().unwrap().clear();
+                    drop(l);
+                    std::thread::sleep(std::time::Duration::from_secs(7));
+                    l = TcpListener::bind(at).unwrap();
+                    l.set_nonblocking(true).unwrap();
+                }
+                let s = match l.accept() {
+                    Ok((s, _)) => s,
+                    Err(_) => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        continue;
+                    }
+                };
+                s.set_nonblocking(false).unwrap();
+                let to = TcpStream::connect(&pc).unwrap();
+                {
+                    let mut o = open2.lock().unwrap();
+                    o.push(s.try_clone().unwrap());
+                    o.push(to.try_clone().unwrap());
+                }
+                let (mut from_pc, mut to_here) = (to.try_clone().unwrap(), s.try_clone().unwrap());
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from_pc, &mut to_here);
+                    let _ = to_here.shutdown(Shutdown::Both);
+                });
+                let (mut here, mut to_pc, broke, open) = (s, to, broke2.clone(), open2.clone());
+                std::thread::spawn(move || {
+                    let mut frames = 0;
+                    loop {
+                        let mut n = [0u8; 4];
+                        if here.read_exact(&mut n).is_err() {
+                            break;
+                        }
+                        let mut b = vec![0u8; u32::from_le_bytes(n) as usize];
+                        if here.read_exact(&mut b).is_err() {
+                            break;
+                        }
+                        frames += 1;
+                        if frames == 3 {
+                            let o = open.lock().unwrap();
+                            if !broke.swap(true, Ordering::SeqCst) {
+                                for s in o.iter() {
+                                    let _ = s.shutdown(Shutdown::Both);
+                                }
+                                break;
+                            }
+                        }
+                        if to_pc.write_all(&n).and_then(|_| to_pc.write_all(&b)).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = to_pc.shutdown(Shutdown::Both);
+                    let _ = here.shutdown(Shutdown::Both);
+                });
+            }
+        });
+        let target = "x86_64-unknown-linux-gnu";
+        let tool = cc::Build::new().compiler(&slow).target(target).host(target).opt_level(2).cargo_metadata(false).get_compiler();
+        let sources: Vec<String> = (0..12).map(|i| format!("swrc_funcs_{i}.c")).collect();
+        for (i, s) in sources.iter().enumerate() {
+            std::fs::write(dir.join(s), format!("int f{i}(int a) {{ return a * {i}; }}\n")).unwrap();
+        }
+        let flags = ["-std=c11", "-w", "-O2", "-c", "-fPIC"];
+        SLOW_FOR_TEST.with(|s| s.set(Some(std::time::Duration::from_secs(2))));
+        let t = std::time::Instant::now();
+        run_parallel(&tool, &dir, &sources, &flags, Some(helper), &|_| {}, &mut |_, _, _| {}).unwrap();
+        SLOW_FOR_TEST.with(|s| s.set(None));
+        assert!(broke.load(Ordering::SeqCst), "the connections never broke");
+        assert!(t.elapsed() < std::time::Duration::from_secs(50), "compiled here after the break: {:?}", t.elapsed());
+        for s in &sources {
+            assert_eq!(&std::fs::read(dir.join(s).with_extension("o")).unwrap()[..4], b"\x7fELF", "{s}");
+        }
+        assert!(!dir.join(LIGHT_LIST).exists() || std::fs::read_to_string(dir.join(LIGHT_LIST)).unwrap().trim().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_pc_status_line() {
+        assert_eq!(pc_status(3, 0), "PC: compiling 3 files there");
+        assert_eq!(pc_status(14, 9), "waiting for PC: 9 files queued there, 5 compiling");
+        assert_eq!(pc_status(1, 1), "waiting for PC: 1 file queued there, 0 compiling");
     }
 
     /// Incremental builds with the real compiler: unchanged files reuse
@@ -3096,6 +3655,64 @@ mod name_tests {
 mod installer_tests {
     use super::*;
     use std::time::{Duration, SystemTime};
+
+    /// Which part of the Build Tools setup failed: said on its own line,
+    /// read back by the last one; the words are game stats' (checked
+    /// against swrc-profiles in swrc-gui's errors tests).
+    #[test]
+    fn the_setup_names_the_part_that_failed() {
+        for f in SetupFail::ALL {
+            let log = format!("── C compiler ──\n{SETUP_REASON}{}\nerror: Homeport couldn't install Microsoft's C++ Build Tools: x.", f.word());
+            assert_eq!(setup_reason(&log), Some(*f));
+            assert!(f.word().starts_with("setup ") && f.word().len() < 40);
+        }
+        assert_eq!(setup_reason(&format!("{SETUP_REASON}setup declined\n{SETUP_REASON}setup drive full\n")), Some(SetupFail::Disk));
+        assert_eq!(setup_reason(&format!("{SETUP_REASON}something new")), None);
+        assert_eq!(setup_reason("error: Homeport couldn't install Microsoft's C++ Build Tools: winget didn't start"), None);
+        let Error::Compile(text) = setup_error(SetupFail::Download, "couldn't download it", "no C compiler found: x\ny\nz\nw") else { panic!() };
+        assert!(text.starts_with("Homeport couldn't install Microsoft's C++ Build Tools: couldn't download it.\n\nCompiler check before the install: no C compiler found: x"), "{text}");
+        assert!(!text.contains("install them yourself"), "{text}");
+    }
+
+    /// The installer said it was done and the compiler still fails: missing
+    /// headers (the Windows SDK) told apart from anything else.
+    #[test]
+    fn a_finished_install_that_didnt_help_says_why() {
+        assert_eq!(after_install("headers.c(1): fatal error C1083: Cannot open include file: 'string.h': No such file or directory"), SetupFail::NoSdk);
+        assert_eq!(after_install("headers.c(1): fatal error C1034: string.h: no include path set"), SetupFail::NoSdk);
+        assert_eq!(after_install("headers.c:1:10: fatal error: 'string.h' file not found"), SetupFail::NoSdk);
+        assert_eq!(after_install("no C compiler found: failed to find tool \"cl.exe\""), SetupFail::NoEffect);
+        assert_eq!(after_install("could not start cl.exe: program not found"), SetupFail::NoEffect);
+    }
+
+    #[test]
+    fn a_failed_download_says_curls_reason() {
+        let w = download_words(Some(6), "curl: (6) Could not resolve host: aka.ms");
+        assert!(w.contains("couldn't find Microsoft's download server") && w.contains("curl exit 6: curl: (6) Could not resolve host: aka.ms"), "{w}");
+        assert!(download_words(Some(60), "").contains("secure connection"));
+        assert!(download_words(Some(7), "").contains("firewall or proxy"));
+        assert!(download_words(None, "").contains("curl exit ?"));
+    }
+
+    #[test]
+    fn a_program_that_couldnt_start_is_not_a_no() {
+        assert_eq!(start_failed(&format!("{START_FAILED}The system cannot find the file specified\r\n")).as_deref(), Some("The system cannot find the file specified"));
+        assert_eq!(start_failed("installing...\n"), None);
+        assert_eq!(start_failed(START_FAILED).as_deref(), Some("no reason given"));
+    }
+
+    /// run_elevated's PowerShell, with the "open" verb (no prompt): a
+    /// program's exit code comes back, a missing one is an error with
+    /// Windows' words (0.4.9 said 1223, "declined", for both).
+    #[cfg(windows)]
+    #[test]
+    fn the_elevated_runner_tells_a_missing_program_from_its_code() {
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32").join("cmd.exe");
+        assert_eq!(run_shell(&cmd, &["/c".into(), "exit".into(), "7".into()], "open").unwrap(), 7);
+        let missing = std::env::temp_dir().join("homeport-no-such-installer-4242.exe");
+        let e = run_shell(&missing, &[], "open").unwrap_err().to_string();
+        assert!(!e.is_empty() && !e.contains("1223"), "{e}");
+    }
 
     /// A failed Build Tools install: its exit code and the end of its own
     /// logs (errors log first) go into prepare.log, read back by Homeport.

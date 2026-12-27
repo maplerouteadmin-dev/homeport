@@ -4,6 +4,82 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.10 (unreleased)
+
+What is new:
+
+- **amiibo: use your own amiibo dumps.** Put your `.bin` files (or Flipper
+  Zero `.nfc` files) in the new `amiibo` folder next to Homeport. In a game that uses amiibo, open
+  Homeport's menu (F1, or − and + together on a controller), choose
+  Game > amiibo and pick one: the game sees it on the reader. Remove amiibo
+  takes it off. What a game saves to an amiibo goes to a copy for that game
+  only; your own file is never changed. Encrypted dumps need your own
+  `key_retail.bin` next to your `prod.keys`; without it a game can still
+  tell which amiibo it is, but can't read or save its data. Homeport never
+  includes or downloads amiibo or keys. See docs/amiibo.md. With no amiibo
+  in the folder, nothing changes.
+- **Code mods that put code in the spare space at the end of the game's
+  code now work.** Patches like the Animal Crossing 3.0.3 3440x1440
+  ultrawide mod write new code and tables into the unused rest of the
+  last memory page of a part of the game. Homeport used to leave the
+  whole patch out ("it changes bytes outside the program's code and
+  data"). It now applies them the way emulators do. This also covers
+  patches that set starting values in the game's zero-filled memory.
+  Press Prepare again on the game once after updating so the mod is
+  built in.
+- **60 fps mods that patch the system's frame pacing now reach 60 fps.**
+  Animal Crossing 3.0.3's "60 FPS + SpeedFix" sets the interval between
+  frames in the SDK's own display code (enabler_sdk.pchtxt). Homeport
+  draws frames itself, so that code never ran and the game stayed at
+  30 fps. Homeport now reads the patched value and paces frames to it.
+
+What is fixed:
+
+- **"Compile on: My PC" no longer makes a Steam Deck's build slow and
+  lighter.** With a PC helping, the Deck still compiled some files itself;
+  on the busy Deck those passed the 5-minute limit ("stopped after 0 s of
+  compiler time, 300 s on the clock") and were built again with lighter
+  optimisation, while the PC sat nearly idle waiting for them. Now a file
+  that is too slow on the Deck goes to the PC and is compiled there with
+  full optimisation. A PC with Homeport 0.4.10 also tells the Deck how each
+  file is getting on, so the Deck waits for the PC as long as it answers,
+  however many files are queued there; the time limit only counts the PC's
+  own compiler time. A moment of lost Wi-Fi reconnects instead of moving
+  the rest of the build to the Deck. Under the compile bar the Deck shows
+  what the PC is doing ("Waiting for your PC: 9 files queued there, 5
+  compiling"). A PC that compiles for a Deck also uses more of its memory
+  when more is free than when its first file came. Older Decks and PCs
+  still work with 0.4.10, as before.
+- **Windows: when Homeport's automatic C++ Build Tools setup fails, it
+  says which part failed and what to do** (download blocked, Windows'
+  prompt declined, installer didn't start, another installer running, the
+  Windows SDK missing from Build Tools that are already installed...),
+  instead of the old "install a compiler" steps. Game stats carry that
+  part as a fixed word ("setup no windows sdk"), so causes can be told
+  apart. A program that couldn't be started is no longer reported as
+  "declined"; a failed download says curl's reason; a fast-compiler setup
+  stopped part way no longer leaves its 276 MB download behind for good,
+  and putting it in place retries while a security program scans it.
+- **A game whose file is gone now says so.** When a game's .nsp or .xci
+  isn't there any more (an SD card or drive taken out, the file moved), Set
+  it up shows "✖ Game files: … isn't there any more" with what to do,
+  instead of "Checking your game files…" for ever, and its tile on the
+  home screen shows "File missing". Without prod.keys the tile now says
+  "Needs your keys" instead of "Almost there".
+- **"Last played" counts every session.** A game played only to its title
+  screen (nothing saved) still showed the last time it saved, such as "7
+  days ago". Save sync still goes by the last session that saved.
+- **The save picker's "Play time" line stays on its card** when the card
+  has four lines (players, saved, last played, play time).
+- **Full screen "Set up a game": the arrow keys, E (Next), Q and F1 work**,
+  as on the other screens; before, only Tab moved on that page.
+- **Mario Tennis Aces is sharp again on a Steam Deck.** The game lowers
+  its picture's resolution when it thinks the graphics chip is too slow,
+  and Homeport was telling it the wrong time, so on a Deck matches were
+  drawn far below 720p (the match intro as low as 512 x 288) and only the
+  players looked sharp. It now gets the graphics chip's real time, as
+  Mario Golf already did, and stays at full resolution.
+
 ## 0.4.9 (2026-12-26)
 
 What is new:

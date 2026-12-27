@@ -118,8 +118,21 @@ fn memory_note(level: u64, gb: u64) -> String {
     }
 }
 
+/// Under the compile bar while a linked PC compiles ("Compile on: My PC"):
+/// `at` files there, `waiting` of them for their turn.
+fn pc_note(at: u64, waiting: u64) -> String {
+    let files = |n: u64| if n == 1 { "1 file".to_string() } else { format!("{n} files") };
+    let busy = at - waiting.min(at);
+    match (busy, waiting) {
+        (0, 0) => "Your PC is ready for the next file".to_string(),
+        (b, 0) => format!("Your PC is compiling {}", files(b)),
+        (b, w) => format!("Waiting for your PC: {} queued there, {b} compiling", files(w)),
+    }
+}
+
 /// Friendly name and a few rotating remarks per phase reported by `swrc`.
 mod advice;
+mod amiibo;
 mod couch;
 mod buildfiles;
 mod discord;
@@ -614,6 +627,9 @@ struct SwrcApp {
     /// or memory is almost full (2), and the machine's memory in GB (0:
     /// unknown).
     memory_limited: Option<(u64, u64)>,
+    /// Compiling on a linked PC ("Compile on: My PC"): the files there now,
+    /// and how many of them wait there for their turn.
+    pc_files: Option<(u64, u64)>,
     /// What the last "Find automatically" said, per step (keys, game).
     keys_note: String,
     game_note: String,
@@ -857,6 +873,7 @@ impl Default for SwrcApp {
             phase: None,
             files: None,
             memory_limited: None,
+            pc_files: None,
             keys_note: String::new(),
             game_note: String::new(),
             found_games: Vec::new(),
@@ -2120,7 +2137,7 @@ impl SwrcApp {
                 egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 220.0).show(ui, |ui| {
                     // Most recently played first.
                     let mut order: Vec<usize> = (0..slots.slots.len()).collect();
-                    order.sort_by_key(|&i| std::cmp::Reverse(slots.slots[i].last_played));
+                    order.sort_by_key(|&i| std::cmp::Reverse(slots.slots[i].played()));
                     for i in order {
                         let s = slots.slots[i].clone();
                         let last_used = s.id == slots.current;
@@ -2173,10 +2190,10 @@ impl SwrcApp {
                                             ui.label(look::strong(&s.name, 18.0).color(brand::TEXT));
                                         }
                                         let on = if s.device.is_empty() { String::new() } else { format!(" on {}", s.device) };
-                                        let when = if s.last_played == 0 {
+                                        let when = if s.played() == 0 {
                                             "Not played yet".to_owned()
                                         } else {
-                                            format!("Last played {}{on}", ago_text(s.last_played))
+                                            format!("Last played {}{on}", ago_text(s.played()))
                                         };
                                         ui.label(egui::RichText::new(when).color(brand::MUTED));
                                         ui.label(egui::RichText::new(format!("Play time: {}", games::play_time_text(s.play_secs))).color(brand::MUTED));
@@ -2859,6 +2876,7 @@ impl SwrcApp {
                         .chain(version_env.iter().cloned())
                         .chain(warmshare::game_env(&play_folder))
                         .chain(gamestats::game_env(&play_folder, &played_with))
+                        .chain(amiibo::game_env(&play_folder))
                         .collect(),
                     (Some(id), "build") => match net::compile_helper_env(id) {
                         Ok(env) => env,
@@ -2996,6 +3014,7 @@ impl SwrcApp {
                     self.step = (index, count, title.to_owned());
                     self.phase = None;
                     self.memory_limited = None;
+                    self.pc_files = None;
                     self.log.push_str(&format!("\n── {title} ──\n"));
                 }
                 JobEvent::Line(line) => {
@@ -3003,6 +3022,7 @@ impl SwrcApp {
                     self.log.push('\n');
                 }
                 JobEvent::Progress { phase, done, total } if phase == "compile.files" => self.files = Some((done, total)),
+                JobEvent::Progress { phase, done, total } if phase == "compile.remote" => self.pc_files = Some((done, total)),
                 JobEvent::Progress { phase, done, total } if phase == "compile.memory" => self.memory_limited = (done > 0).then_some((done, total)),
                 JobEvent::Progress { phase, done, total } => match &mut self.phase {
                     Some(p) if p.phase == phase => p.report(done, total),
@@ -3748,6 +3768,11 @@ impl SwrcApp {
         {
             let color = if level >= 2 { brand::WARN } else { brand::TEXT };
             ui.label(egui::RichText::new(memory_note(level, gb)).color(color));
+        }
+        if p.phase == "compile"
+            && let Some((at, waiting)) = self.pc_files
+        {
+            ui.label(pc_note(at, waiting));
         }
         let remark = remarks[(in_phase.as_secs() / 8) as usize % remarks.len()];
         ui.weak(remark);
@@ -5616,8 +5641,10 @@ impl eframe::App for SwrcApp {
         self.frame(context);
     }
 
-    /// Full screen's controller drives the dialogs as a keyboard does.
-    fn raw_input_hook(&mut self, _context: &egui::Context, input: &mut egui::RawInput) {
+    /// Full screen's controller drives the dialogs as a keyboard does; the
+    /// keyboard's arrows move on the Set up page as the controller does.
+    fn raw_input_hook(&mut self, context: &egui::Context, input: &mut egui::RawInput) {
+        self.couch_key_hook(context, &mut input.events);
         input.events.append(&mut self.couch.keys);
     }
 
@@ -7592,6 +7619,13 @@ mod tests {
         // The guess counted down to nothing at 47%: not "almost done".
         assert_eq!(time_left_text(Some(0.0), 0.47).as_deref(), Some(" · taking longer than expected"));
         assert_eq!(time_left_text(Some(2.0), 0.95).as_deref(), Some(" · almost done"));
+    }
+
+    #[test]
+    fn pc_note_says_where_the_files_are() {
+        assert_eq!(pc_note(0, 0), "Your PC is ready for the next file");
+        assert_eq!(pc_note(1, 0), "Your PC is compiling 1 file");
+        assert_eq!(pc_note(14, 9), "Waiting for your PC: 9 files queued there, 5 compiling");
     }
 
     #[test]

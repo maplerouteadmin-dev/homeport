@@ -409,42 +409,86 @@ fn read_file(file: PathBuf) -> Result<Vec<Patch>> {
     }
 }
 
-fn segment_at(nso: &mut Nso, offset: u64) -> Option<(&mut Segment, usize)> {
-    for segment in [&mut nso.text, &mut nso.rodata, &mut nso.data] {
+const PAGE: u64 = 0x1000;
+
+/// Which of the module's three segments a byte at `offset` (from the
+/// module's start) belongs to as it is mapped: the stored bytes, then the
+/// rest of their last page (zeros: a code cave at the end of .text is
+/// still executable, rodata padding still readable), and for .data its
+/// .bss after it, up to the page after that. Emulators (yuzu and its
+/// successors, Ryujinx) and Atmosphère's loader patch this mapped image,
+/// so patches put code and tables there. Nothing past the module's last
+/// page, nothing in the header.
+fn mapped_segment(nso: &Nso, offset: u64) -> Option<usize> {
+    let segments = [&nso.text, &nso.rodata, &nso.data];
+    for (index, segment) in segments.iter().enumerate() {
         let start = u64::from(segment.memory_offset);
-        if offset >= start && offset - start < segment.bytes.len() as u64 {
-            return Some((segment, (offset - start) as usize));
+        let mut end = start + segment.bytes.len() as u64;
+        if index == 2 {
+            end += u64::from(nso.bss_size);
+        }
+        let mut end = end.next_multiple_of(PAGE);
+        // Never into a later segment (they can share a page when unaligned).
+        for later in &segments[index + 1..] {
+            let s = u64::from(later.memory_offset);
+            if s > start {
+                end = end.min(s);
+            }
+        }
+        if offset >= start && offset < end {
+            return Some(index);
         }
     }
     None
 }
 
+fn segment_mut(nso: &mut Nso, index: usize) -> &mut Segment {
+    match index {
+        0 => &mut nso.text,
+        1 => &mut nso.rodata,
+        _ => &mut nso.data,
+    }
+}
+
 /// Applies one patch to decompressed NSO segments and returns the number of
-/// bytes whose value actually changed. A patch with any byte outside the
-/// module's stored segments (its header, page padding, .bss) changes
-/// nothing and says why: applying the rest could leave half a patch (a
-/// branch into a code cave that isn't there), and such code can't be
-/// converted anyway.
+/// bytes whose value actually changed. Bytes in a segment's page padding or
+/// in .bss make the segment's stored bytes longer (zeros up to them; the
+/// .bss shrinks by as much), so they are loaded as the module's initial
+/// contents and code there is recompiled as part of .text. A patch with any
+/// byte outside the mapped module (its header, past its last page)
+/// changes nothing and says why: applying the rest could leave half a
+/// patch (a branch into a code cave that isn't there).
 pub fn apply(nso: &mut Nso, patch: &Patch) -> std::result::Result<usize, String> {
+    // Where each byte goes, checked before anything is written.
+    let mut writes: Vec<(usize, u64, u8)> = Vec::new();
     for record in &patch.records {
-        for index in 0..record.data.len() as u64 {
-            let at = record.offset.checked_add(index).and_then(|o| o.checked_sub(NSO_HEADER_SIZE));
-            if at.and_then(|o| segment_at(nso, o)).is_none() {
+        for (index, value) in record.data.iter().copied().enumerate() {
+            let at = record.offset.checked_add(index as u64).and_then(|o| o.checked_sub(NSO_HEADER_SIZE));
+            let Some((at, segment)) = at.and_then(|o| Some((o, mapped_segment(nso, o)?))) else {
                 return Err(format!(
                     "it changes bytes outside the program's code and data (at 0x{:x}), which Homeport can't apply",
-                    record.offset.saturating_add(index)
+                    record.offset.saturating_add(index as u64)
                 ));
-            }
+            };
+            writes.push((segment, at, value));
         }
     }
     let mut changed = 0;
-    for record in &patch.records {
-        for (index, value) in record.data.iter().copied().enumerate() {
-            let Some((segment, within)) = segment_at(nso, record.offset + index as u64 - NSO_HEADER_SIZE) else { continue };
-            if segment.bytes[within] != value {
-                segment.bytes[within] = value;
-                changed += 1;
+    for (segment, at, value) in writes {
+        let within = (at - u64::from(segment_mut(nso, segment).memory_offset)) as usize;
+        let len = segment_mut(nso, segment).bytes.len();
+        if within >= len {
+            // Grown to whole words, so code there decodes as instructions.
+            let grown = (within + 1).next_multiple_of(4);
+            if segment == 2 {
+                nso.bss_size = nso.bss_size.saturating_sub((grown - len) as u32);
             }
+            segment_mut(nso, segment).bytes.resize(grown, 0);
+        }
+        let byte = &mut segment_mut(nso, segment).bytes[within];
+        if *byte != value {
+            *byte = value;
+            changed += 1;
         }
     }
     Ok(changed)
@@ -598,10 +642,10 @@ mod tests {
         assert_eq!(&nso.text.bytes[2..4], &[1, 2]);
         assert_eq!(&nso.rodata.bytes[1..3], &[3, 4]);
         assert_eq!(apply(&mut nso, &patch).unwrap(), 0);
-        // Any byte into the header, the gap between segments (page padding)
-        // or past the end (.bss): the whole patch is left out, nothing of it
-        // applied, not even its bytes that would fit.
-        for outside in [Record { offset: 0xfe, data: vec![9, 9, 5] }, Record { offset: 0x106, data: vec![7; 4] }, Record { offset: 0x123, data: vec![6, 6] }] {
+        // Any byte into the header or past the module's last page: the whole
+        // patch is left out, nothing of it applied, not even its bytes that
+        // would fit.
+        for outside in [Record { offset: 0xfe, data: vec![9, 9, 5] }, Record { offset: 0x1100, data: vec![7; 4] }, Record { offset: 0x10ff, data: vec![6, 6] }] {
             let half = Patch {
                 file: path("test.ips"),
                 build_id: vec![0; 16],
@@ -612,6 +656,61 @@ mod tests {
             assert!(apply(&mut nso, &half).is_err());
             assert_eq!(nso, before, "nothing changed");
         }
+    }
+
+    /// The 3440x1440 ultrawide patch for Animal Crossing 3.0.3 puts code in
+    /// the rest of .text's last page (main 0x3f06e00, .text ends at
+    /// 0x3f06df0) and a table in rodata's (0x4724200, rodata ends at
+    /// 0x47241fc): applied as emulators apply it, to the mapped image.
+    #[test]
+    fn applies_in_page_padding_and_bss_as_the_mapped_image() {
+        let mut nso = Nso {
+            text: Segment { memory_offset: 0, bytes: vec![0x11; 0xdf0] },
+            rodata: Segment { memory_offset: 0x1000, bytes: vec![0x22; 0x1fc] },
+            data: Segment { memory_offset: 0x2000, bytes: vec![0x33; 0x930] },
+            bss_size: 0x6d0,
+            module_id: [0; 32],
+        };
+        let patch = Patch::from_pchtxt(
+            path("3440x1440.pchtxt"),
+            "@nsobid-00000000000000000000000000000000\n@flag offset_shift 0x100\n@enabled\n\
+            0DEC EF43BEA9\n0E00 EF43BEA9\n0E04 F10B00F9\n0FFC 1F2003D5\n1200 48030000\n2930 01\n2F00 0203\n",
+        )
+        .unwrap();
+        assert_eq!(apply(&mut nso, &patch).unwrap(), 4 + 7 + 4 + 2 + 1 + 2, "zero bytes written over zeros change nothing");
+        // .text reaches the cave's last word: the recompiler decodes it as code.
+        assert_eq!(nso.text.bytes.len(), 0x1000);
+        assert_eq!(&nso.text.bytes[0xdec..0xdf0], &[0xef, 0x43, 0xbe, 0xa9]);
+        assert_eq!(&nso.text.bytes[0xdf0..0xe00], &[0; 16], "zeros up to the cave");
+        assert_eq!(&nso.text.bytes[0xe00..0xe08], &[0xef, 0x43, 0xbe, 0xa9, 0xf1, 0x0b, 0x00, 0xf9]);
+        assert_eq!(nso.rodata.bytes.len(), 0x204);
+        assert_eq!(&nso.rodata.bytes[0x200..], &[0x48, 0x03, 0, 0]);
+        // .data grows into .bss, which shrinks by as much: same end.
+        assert_eq!(nso.data.bytes.len(), 0xf04);
+        assert_eq!(nso.data.bytes[0x930], 1);
+        assert_eq!(&nso.data.bytes[0xf00..0xf02], &[2, 3]);
+        assert_eq!(nso.data.bytes.len() as u32 + nso.bss_size, 0x930 + 0x6d0);
+        // Loaded, the image has them where the emulator put them, .text
+        // covers the cave, and .bss still ends where it did.
+        let image = crate::image::from_module(&nso, 0x800_0000).unwrap();
+        assert_eq!(image.text, (0x800_0000, 0x800_1000));
+        assert!(image.in_text(0x800_0e00) && image.in_text(0x800_0ffc));
+        assert_eq!(image.data.1, 0x800_2000 + 0x1000);
+        assert_eq!(&image.raw[0x2f00..0x2f02], &[2, 3]);
+        assert_eq!(image.raw[0x2f02], 0);
+        assert_eq!(apply(&mut nso, &patch).unwrap(), 0, "again: nothing more changes");
+        // Past .bss's last page, or into the header: left out.
+        for bad in ["@flag offset_shift 0x100\n3000 01", "0000 01", "@flag offset_shift 0x100\n2FFF 0101"] {
+            let p = Patch::from_pchtxt(path("x.pchtxt"), &format!("@nsobid-00000000000000000000000000000000\n@enabled\n{bad}\n")).unwrap();
+            assert!(apply(&mut nso.clone(), &p).is_err(), "{bad}");
+        }
+        // Padding is never another segment's: an unaligned rodata starting
+        // inside .text's last page ends .text's padding there.
+        let mut tight = nso.clone();
+        tight.text.bytes.truncate(0xdf0);
+        tight.rodata.memory_offset = 0xe00;
+        assert_eq!(mapped_segment(&tight, 0xdf8), Some(0));
+        assert_eq!(mapped_segment(&tight, 0xe00), Some(1));
     }
 
     fn plain_nso(module_id: [u8; 32]) -> Vec<u8> {

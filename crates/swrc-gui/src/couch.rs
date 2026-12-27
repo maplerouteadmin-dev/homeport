@@ -259,9 +259,50 @@ pub struct Couch {
     /// Times Steam's on-screen keyboard was asked for, and asked to close.
     pub keyboard_asked: u32,
     pub keyboard_closed: u32,
+    /// Keys pressed on the Set up page that move as the controller does
+    /// (taken out of the window's input by `couch_key_hook`).
+    key_navs: Vec<Nav>,
     /// Controller presses made by tests, as if from a pad.
     #[cfg(test)]
     pub test_presses: Vec<Nav>,
+}
+
+/// The keyboard's arrows, E, Q and F1 on the Set up page: taken out of the
+/// window's input as the controller's presses (egui alone moves only with
+/// Tab there, and only once something has the focus). Enter and Space too
+/// while nothing has the focus; on a control they stay egui's. In a text
+/// field (`typing`) only Up and Down, which go on to the next control as
+/// the controller's do; the rest types.
+pub fn nav_keys(events: &mut Vec<egui::Event>, focused: bool, typing: bool) -> Vec<Nav> {
+    use egui::Key as K;
+    let of = |key: K| {
+        Some(match key {
+            K::ArrowUp => Nav::Up,
+            K::ArrowDown => Nav::Down,
+            _ if typing => return None,
+            K::ArrowLeft => Nav::Left,
+            K::ArrowRight => Nav::Right,
+            K::E => Nav::Next,
+            K::Q => Nav::Prev,
+            K::F1 => Nav::Menu,
+            K::Enter | K::Space if !focused => Nav::Ok,
+            _ => return None,
+        })
+    };
+    let mut navs = Vec::new();
+    events.retain(|e| match e {
+        egui::Event::Key { key, pressed, modifiers, .. } if modifiers.is_none() => match of(*key) {
+            Some(n) => {
+                if *pressed {
+                    navs.push(n);
+                }
+                false
+            }
+            None => true,
+        },
+        _ => true,
+    });
+    navs
 }
 
 const CLICK: egui::Sense = egui::Sense::CLICK;
@@ -813,6 +854,10 @@ impl SwrcApp {
             v.push(nav);
             self.couch.kind = Some(kind);
         }
+        if !self.couch.key_navs.is_empty() {
+            v.append(&mut self.couch.key_navs);
+            self.couch.kind = Some(Kind::Keyboard);
+        }
         #[cfg(test)]
         v.append(&mut self.couch.test_presses);
         // While a game has the controller, it isn't for Homeport.
@@ -1039,6 +1084,20 @@ impl SwrcApp {
             }
             ctx.request_repaint();
         }
+    }
+
+    /// The window's own input, before the frame: on the Set up page (no
+    /// dialog or menu over it) the keys that move become the controller's
+    /// presses (`nav_keys`). The controller's
+    /// own keys (`couch.keys`) are added after this, so they stay keys.
+    pub fn couch_key_hook(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
+        let set_up = self.couch.on && self.couch.screen == Screen::SetUp && self.couch.menus.is_empty();
+        if !set_up || self.dialog_open() || (self.running && self.action == Some(Action::Play)) {
+            return;
+        }
+        let focused = ctx.memory(|m| m.focused()).is_some();
+        let navs = nav_keys(events, focused, typing(ctx));
+        self.couch.key_navs.extend(navs);
     }
 
     /// The controller in a dialog: moves are arrow keys, A is Enter.
@@ -1474,7 +1533,12 @@ impl SwrcApp {
             Some(e) if crate::net::being_played(&e.folder) => format!("Playing now   ·   {}", versions_text(e)),
             Some(e) if e.ready && e.last_played > 0 => format!("Last played {}   ·   {}", ago_text(e.last_played), versions_text(e)),
             Some(e) if e.ready => format!("Ready when you are   ·   {}", versions_text(e)),
-            Some(_) => "Almost there: it only has to be prepared".to_owned(),
+            // The checklist found something to fix (setup.rs): what, not
+            // "almost there".
+            Some(e) => match self.setup_badge(&e.folder) {
+                Some(b) if b != "Ready to prepare" => format!("{b}: choose Set it up to see what to do"),
+                _ => "Almost there: it only has to be prepared".to_owned(),
+            },
             None => "Dump your own copy, and Homeport does the rest".to_owned(),
         };
         p.text(pos2(cx, y + 38.0), Align2::CENTER_CENTER, line, plain(17.0), WHITE.gamma_multiply(0.82));
@@ -1611,13 +1675,13 @@ impl SwrcApp {
                     }
                     let g = fitted(&p, &s.name, bold(20.0), WHITE, size.x - 36.0);
                     p.galley(pos2(x, pic.bottom() + 10.0), g, WHITE);
-                    let when = if s.last_played == 0 {
+                    let when = if s.played() == 0 {
                         "Not played yet".to_owned()
                     } else {
-                        format!("{}   ·   {}", ago_text(s.last_played), games::play_time_text(s.play_secs))
+                        format!("{}   ·   {}", ago_text(s.played()), games::play_time_text(s.play_secs))
                     };
                     p.text(pos2(x, pic.bottom() + 48.0), Align2::LEFT_CENTER, when, plain(15.0), quiet);
-                    if s.id == slots.current && s.last_played > 0 {
+                    if s.id == slots.current && s.played() > 0 {
                         p.text(pos2(x, pic.bottom() + 69.0), Align2::LEFT_CENTER, "The one you played last", plain(14.0), mix(art.accent, WHITE, 0.3));
                     }
                 }
@@ -1849,7 +1913,7 @@ pub fn versions_text(e: &games::Entry) -> String {
 /// Last played first.
 fn save_order(slots: &games::Slots) -> Vec<usize> {
     let mut v: Vec<usize> = (0..slots.slots.len()).collect();
-    v.sort_by_key(|i| std::cmp::Reverse(slots.slots[*i].last_played));
+    v.sort_by_key(|i| std::cmp::Reverse(slots.slots[*i].played()));
     v
 }
 
@@ -1926,6 +1990,68 @@ pub fn follow_focus(ui: &egui::Ui, seen: Option<egui::Id>) -> Option<egui::Id> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    fn key(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// The keys that move on the Set up page come out of the input as the
+    /// controller's presses; the rest stay. Enter stays egui's on a control.
+    #[test]
+    fn the_set_up_page_keys_move() {
+        use egui::Key as K;
+        let mut ev = vec![key(K::ArrowDown, true), key(K::ArrowDown, false), key(K::E, true), egui::Event::Text("e".into()), key(K::Enter, true), key(K::A, true)];
+        assert_eq!(nav_keys(&mut ev, true, false), [Nav::Down, Nav::Next]);
+        assert_eq!(ev, [egui::Event::Text("e".into()), key(K::Enter, true), key(K::A, true)]);
+        let mut ev = vec![key(K::Enter, true), key(K::Q, true), key(K::F1, true)];
+        assert_eq!(nav_keys(&mut ev, false, false), [Nav::Ok, Nav::Prev, Nav::Menu]);
+        assert!(ev.is_empty());
+        // In a text field: Up and Down go on, the rest types.
+        let mut ev = vec![key(K::ArrowLeft, true), key(K::E, true), key(K::ArrowDown, true), key(K::Enter, true)];
+        assert_eq!(nav_keys(&mut ev, true, true), [Nav::Down]);
+        assert_eq!(ev, [key(K::ArrowLeft, true), key(K::E, true), key(K::Enter, true)]);
+        // Shift+Tab and Ctrl+arrows stay egui's.
+        let mut ev = vec![egui::Event::Key { key: K::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL }];
+        assert!(nav_keys(&mut ev, true, false).is_empty() && ev.len() == 1);
+    }
+
+    /// "Set up a game" full screen: the keyboard's arrows and E, and the
+    /// controller's Down and Next, move the focus (on the Deck only Tab did).
+    #[test]
+    fn the_set_up_page_moves_with_arrows_and_a_pad() {
+        use crate::padwalk::{Pad, couch_app, library};
+        let (root, list) = library("setupkeys");
+        let mut d = Pad::new();
+        let mut app = couch_app(&mut d, &list);
+        let ctx = d.stage.ctx.clone();
+        (app.page, app.couch.screen) = (crate::Page::SetUp, Screen::SetUp);
+        d.frames(&mut app, 5);
+        // Where the focus is (its words and place: two "Browse…" differ; a
+        // text field has no words).
+        let at = |d: &Pad| d.stage.focus.clone();
+        let start = at(&d);
+        let press = |app: &mut SwrcApp, d: &mut Pad, k: egui::Key| {
+            let mut ev = vec![key(k, true), key(k, false)];
+            app.couch_key_hook(&ctx, &mut ev);
+            assert!(ev.is_empty(), "{k:?} stayed a key");
+            d.frames(app, 10);
+            at(d)
+        };
+        let first = press(&mut app, &mut d, egui::Key::ArrowDown);
+        assert!(first.is_some() && first != start, "Down: {start:?} -> {first:?}");
+        let next = press(&mut app, &mut d, egui::Key::E);
+        assert!(next.is_some() && next != first, "E: {first:?} -> {next:?}");
+        let down = press(&mut app, &mut d, egui::Key::ArrowDown);
+        assert!(down.is_some() && down != next, "Down: {next:?} -> {down:?}");
+        // The controller.
+        d.press(&mut app, Nav::Next);
+        let pad = at(&d);
+        assert!(pad.is_some() && pad != down, "pad Next: {down:?} -> {pad:?}");
+        d.press(&mut app, Nav::Up);
+        assert!(at(&d).is_some() && at(&d) != pad, "pad Up stayed on {pad:?}");
+        assert_eq!(app.couch.screen, Screen::SetUp);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// A backup comes back with the controller alone: Saves, More, Restore a
     /// backup…, one of them. (With HOMEPORT_PICTURES and a GPU: pictures too.)

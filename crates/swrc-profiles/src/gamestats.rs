@@ -317,6 +317,35 @@ words!(
         ReadOnly = "read-only drive",
         Exit1 = "exit 1",
         Exit2 = "exit 2",
+        // The part of Windows' automatic compiler setup (Microsoft's C++
+        // Build Tools) that failed, from 0.4.10 on: swrc says it on its
+        // "Compiler setup reason:" line (swrc_recomp::compile::SETUP_REASON)
+        // with these same words.
+        /// Microsoft's installer was still running after 90 minutes.
+        SetupWaited = "setup installer still running",
+        /// The installer (or winget, or PowerShell) couldn't be started.
+        SetupNoStart = "setup installer didn't start",
+        /// Microsoft's installer couldn't be downloaded.
+        SetupDownload = "setup download failed",
+        /// The downloaded installer wasn't signed by Microsoft.
+        SetupUnsigned = "setup installer not signed",
+        /// Windows' prompt was answered No, or the installer was closed.
+        SetupDeclined = "setup declined",
+        /// Another installer was running.
+        SetupBusy = "setup another installer",
+        /// The installer couldn't download its files.
+        SetupNetwork = "setup installer offline",
+        /// The drive filled up.
+        SetupDisk = "setup drive full",
+        /// Installed, Windows needs a restart.
+        SetupRestart = "setup restart needed",
+        /// The installer stopped with another error (its code is `exit`).
+        SetupInstaller = "setup installer failed",
+        /// The installer finished, and the compiler still lacks the C
+        /// library / Windows SDK headers.
+        SetupNoSdk = "setup no windows sdk",
+        /// The installer finished, and the compiler still doesn't work.
+        SetupNoEffect = "setup still not working",
     }
 );
 

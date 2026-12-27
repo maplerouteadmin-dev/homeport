@@ -215,6 +215,7 @@ pub fn advise(step: &str, exit: Option<i32>, log: &str, m: &Measured, p: Platfor
         P::Unreadable => unreadable(r.code, &last, p),
         P::NoWriteAccess => no_write_access(r.code, p),
         P::CompilerSetup if matches!(r.code, Some(C::Io | C::Crc | C::ReadOnly | C::Denied)) => compiler_broken(r.code, errors::step_section(log, step), p),
+        P::CompilerSetup if p == Platform::Windows || swrc_recomp::compile::setup_reason(errors::step_section(log, step)).is_some() => compiler_setup(errors::step_section(log, step), &last),
         P::NoCompiler | P::CompilerSetup => compiler_missing(&last, p),
         P::CompilerCrashed => compiler_crashed(&text, m),
         P::CompilerFailed => compiler_failed(&text, exit),
@@ -610,6 +611,78 @@ fn compiler_missing(last: &str, p: Platform) -> Advice {
             Platform::Linux => "the-build-step-fails",
             Platform::Deck { .. } => "steam-deck-and-game-mode",
         },
+    }
+}
+
+/// Windows: Homeport's own setup of Microsoft's C++ Build Tools failed
+/// (`said`: what the compiler step said; its `SETUP_REASON` line says which
+/// part). The player is told that part and what fixes it, not to "install
+/// a compiler" as if nothing had been tried (game stats 0.4.9: "compiler
+/// setup failed", told the old install steps).
+fn compiler_setup(said: &str, last: &str) -> Advice {
+    use swrc_recomp::compile::SetupFail as F;
+    let why = swrc_recomp::compile::setup_reason(said);
+    // swrc's own sentence, from after "Build Tools: " (it names the part
+    // and the next step), without the compiler check behind it.
+    let detail = said
+        .lines()
+        .rev()
+        .find_map(|l| l.split_once("Microsoft's C++ Build Tools: ").map(|(_, r)| r.trim().trim_end_matches('.').to_string()))
+        .unwrap_or_else(|| last.to_string());
+    let again = "Then press Prepare game again.".to_string();
+    let send = "If it fails the same way again, send us the log (Send the log, below): it has the installer's own words.".to_string();
+    let by_hand = "If it keeps failing: install the Build Tools yourself from visualstudio.microsoft.com/visual-cpp-build-tools (tick \"Desktop development with C++\", keep the Windows SDK ticked), restart Windows, then press Prepare game again.".to_string();
+    let (what, steps): (&str, Vec<String>) = match why {
+        Some(F::Declined) => (
+            "Windows' prompt to install the C++ Build Tools wasn't allowed.",
+            vec!["Press Prepare game again, and choose Yes when Windows asks whether to allow the installer.".into(), "Leave the installer's window open until it finishes (10 to 20 minutes).".into()],
+        ),
+        Some(F::Busy | F::Waited) => (
+            "Another installer was running, so the C++ Build Tools couldn't be installed.",
+            vec!["Let Visual Studio Installer or Windows Update finish (or restart Windows).".into(), again],
+        ),
+        Some(F::Download) => (
+            "Homeport couldn't download Microsoft's installer for the C++ Build Tools.",
+            vec!["Check that this PC is online, and that no proxy, VPN or security program blocks downloads from Microsoft (aka.ms, download.visualstudio.microsoft.com).".into(), again, by_hand],
+        ),
+        Some(F::Network) => (
+            "Microsoft's installer couldn't download the C++ Build Tools.",
+            vec!["Check the internet connection (and any proxy, VPN or security program).".into(), again, by_hand],
+        ),
+        Some(F::Unsigned) => (
+            "The downloaded installer didn't carry Microsoft's signature, so Homeport didn't run it.",
+            vec!["A proxy, web filter or security program may have changed the download: press Prepare game again on another connection, or pause that program.".into(), by_hand],
+        ),
+        Some(F::NoStart) => (
+            "The C++ Build Tools installer couldn't be started.",
+            vec!["A security program may have blocked it, or the installer itself is damaged: restart Windows, and check your security program's blocked list.".into(), again, by_hand],
+        ),
+        Some(F::Disk) => ("The drive filled up while the C++ Build Tools were installing.", vec!["Free up about 7 GB on C: (Settings > System > Storage).".into(), again]),
+        Some(F::Restart) => ("The C++ Build Tools are installed; Windows needs a restart to finish.", vec!["Restart Windows.".into(), again]),
+        Some(F::NoSdk) => (
+            "The C++ Build Tools are installed, but the Windows SDK they need is missing.",
+            vec![
+                "Open Visual Studio Installer (Start menu), press Modify on \"Build Tools\" (or your Visual Studio), choose Individual components, and tick \"MSVC ... x64/x86 build tools (Latest)\" and the newest \"Windows 11 SDK\".".into(),
+                "Press Modify and wait for it to finish.".into(),
+                again,
+            ],
+        ),
+        Some(F::NoEffect) => (
+            "The C++ Build Tools installer finished, but the compiler still doesn't work.",
+            vec!["Restart Windows, then press Prepare game again.".into(), "If it still fails: open Visual Studio Installer, choose More > Repair on Build Tools, then press Prepare game again.".into(), send],
+        ),
+        Some(F::Installer) | None => (
+            "Homeport's automatic install of Microsoft's C++ Build Tools failed.",
+            vec!["Restart Windows, then press Prepare game again.".into(), by_hand, send],
+        ),
+    };
+    Advice {
+        what: what.into(),
+        cause: format!("Preparing compiles the game's converted code, and this PC had no working C compiler, so Homeport tried to install Microsoft's free C++ Build Tools itself. That failed: {detail}."),
+        known: true,
+        ours: false,
+        steps,
+        anchor: "c-build-tools-windows",
     }
 }
 
@@ -1114,6 +1187,32 @@ mod tests {
         // Reading the game's files still blames the drive.
         let a = advise("Extract", Some(1), "── Extract ──\nerror: reading the romfs: Input/output error (os error 5)", &Measured::default(), DECK);
         assert_eq!(a.what, "The drive couldn't read part of a file.");
+    }
+
+    /// Windows' automatic Build Tools setup failed: the player is told which
+    /// part and what fixes it, not the old "install a compiler" steps (game
+    /// stats 0.4.9, Wonder: "compiler setup failed (exit 1)", told install
+    /// steps).
+    #[test]
+    fn a_failed_compiler_setup_says_which_part() {
+        use swrc_recomp::compile::{SETUP_REASON, SetupFail as F};
+        let log = |f: F, what: &str| format!("── C compiler ──\nInstalling Microsoft's C++ Build Tools (once, 10 to 20 minutes, needs the internet). Windows will ask you to allow it.\n{SETUP_REASON}{}\nerror: Homeport couldn't install Microsoft's C++ Build Tools: {what}.\n\nCompiler check before the install: no C compiler found: failed to find tool \"cl.exe\"", f.word());
+        let a = advise("C compiler", Some(1), &log(F::NoSdk, "the Build Tools are installed, but the compiler can't find the C library and Windows SDK files (C1083)"), &Measured::default(), WIN);
+        assert!(a.what.contains("Windows SDK") && a.steps[0].contains("Visual Studio Installer") && a.steps[0].contains("Windows 11 SDK"), "{a:?}");
+        assert!(a.cause.contains("tried to install") && a.cause.contains("can't find the C library"), "{}", a.cause);
+        let a = advise("C compiler", Some(1), &log(F::Download, "couldn't download Microsoft's installer: the download timed out (curl exit 28)"), &Measured::default(), WIN);
+        assert!(a.what.contains("download") && a.steps[0].contains("proxy") && a.cause.contains("curl exit 28"), "{a:?}");
+        let a = advise("C compiler", Some(1), &log(F::Declined, "the install was cancelled"), &Measured::default(), WIN);
+        assert!(a.steps[0].contains("choose Yes"), "{a:?}");
+        for f in F::ALL {
+            let a = advise("C compiler", Some(1), &log(*f, "x"), &Measured::default(), WIN);
+            assert!(!a.what.contains("couldn't find or set up"), "{f:?}: {a:?}");
+            assert!(!a.steps.is_empty() && a.anchor == "c-build-tools-windows", "{f:?}");
+            assert!(!a.steps[0].starts_with("Press Prepare game again, and when Windows asks to allow the C++ Build Tools install") || *f == F::Declined, "{f:?}");
+        }
+        // An older swrc's words (no part named): still about the setup.
+        let a = advise("C compiler", Some(1), "── C compiler ──\nerror: Homeport couldn't install Microsoft's C++ Build Tools: winget didn't start (x).", &Measured::default(), WIN);
+        assert!(a.what.contains("automatic install") && a.cause.contains("winget didn't start"), "{a:?}");
     }
 
     /// Every failure kind gets its own words and steps, and only anchors

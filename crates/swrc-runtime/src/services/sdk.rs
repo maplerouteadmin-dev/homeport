@@ -1257,10 +1257,12 @@ pub fn register(r: &mut super::Registry, shared_fonts: Option<PathBuf>, dlc: Vec
 
 // ---------------------------------------------------------------- nfp:user
 
-/// amiibo (`nfp:user`) and NFC (`nfc:user`) as on a console with no NFC
+/// amiibo (`nfp:user`) and NFC (`nfc:user`). With no amiibo set up (none in
+/// the player's amiibo folder, crate::amiibo) as on a console with no NFC
 /// reader: the interface is created and initialized, lists no devices, and
 /// its events never fire. Animal Crossing creates it at start and read
-/// through a null interface when the stub returned none.
+/// through a null interface when the stub returned none. With amiibo, nfp:user
+/// has one reader (crate::amiibo::Device) that holds the one the player taps.
 struct NfpUser {
     name: &'static str,
 }
@@ -1275,6 +1277,8 @@ impl Service for NfpUser {
             0 => Reply::ok().move_service(Box::new(NfpIUser {
                 name: if self.name == "nfp:user" { "nfp IUser" } else { "nfc IUser" },
                 state: 0,
+                amiibo: false,
+                npad: 0,
             })),
             _ => Reply::ok(),
         }
@@ -1285,6 +1289,10 @@ struct NfpIUser {
     name: &'static str,
     /// 0: not initialized, 1: initialized.
     state: u32,
+    /// The amiibo reader is on (nfp:user with amiibo set up).
+    amiibo: bool,
+    /// The reader's controller (its device handle too).
+    npad: u32,
 }
 
 impl Service for NfpIUser {
@@ -1301,12 +1309,21 @@ impl Service for NfpIUser {
             // Initialize / Finalize
             0 => {
                 self.state = 1;
+                self.amiibo = self.name == "nfp IUser" && crate::amiibo::open(ctx.program_id);
                 Reply::ok()
             }
             1 => {
                 self.state = 0;
+                if self.amiibo
+                    && let Some(d) = crate::amiibo::reader().as_mut()
+                {
+                    d.finalize();
+                }
                 Reply::ok()
             }
+            // GetState
+            19 => Reply::ok().u32(self.state),
+            _ if self.amiibo => self.amiibo_call(ctx, req),
             // ListDevices -> count: none.
             2 => {
                 let _ = write_out(ctx, req, 0, &[]);
@@ -1314,11 +1331,117 @@ impl Service for NfpIUser {
             }
             // AttachActivateEvent / AttachDeactivateEvent / AttachAvailabilityChangeEvent
             17 | 18 | 23 => event(),
-            // GetState
-            19 => Reply::ok().u32(self.state),
             // Anything about a device: there is none (2115-0064, "device not found").
             _ => Reply::err(115 | (64 << 9)),
         }
+    }
+}
+
+impl NfpIUser {
+    /// nfp:user's commands with the amiibo reader (crate::amiibo).
+    fn amiibo_call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        use crate::amiibo::res;
+        // Each command the game uses, once (for logs of amiibo bring-ups).
+        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if req.cmd < 64 && SEEN.fetch_or(1 << req.cmd, std::sync::atomic::Ordering::Relaxed) & (1 << req.cmd) == 0 {
+            eprintln!("[amiibo] the game calls nfp command {}", req.cmd);
+        }
+        let input = |ctx: &mut Ctx| match req.in_buffer(0) {
+            Some(b) if b.size > 0 => ctx.mem.read_vec(b.addr, b.size as usize).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let done = |r: Result<(), u32>| match r {
+            Ok(()) => Reply::ok(),
+            Err(e) => Reply::err(e),
+        };
+        let out = |ctx: &mut Ctx, r: Result<&[u8], u32>| match r {
+            Ok(b) => {
+                let _ = write_out(ctx, req, 0, b);
+                Reply::ok()
+            }
+            Err(e) => Reply::err(e),
+        };
+        let mii = crate::services::mii::profile_char_info();
+        let mut guard = crate::amiibo::reader();
+        let Some(d) = guard.as_mut() else { return Reply::err(res::DEVICE_NOT_FOUND) };
+        let trace = |what: &str, r: &Reply| {
+            if r.result != 0 {
+                eprintln!("[amiibo] {what}: {:#x}", r.result);
+            } else {
+                eprintln!("[amiibo] {what}");
+            }
+        };
+        let r = match req.cmd {
+            // ListDevices: the reader, on the console's own controls when
+            // they're connected (handheld), else on player 1's controller.
+            2 => {
+                self.npad = if crate::input::npad_config().connected[crate::input::HANDHELD_INDEX as usize] { 0x20 } else { 0 };
+                let _ = write_out(ctx, req, 0, &(self.npad as u64).to_le_bytes());
+                return Reply::ok().u32(1);
+            }
+            // StartDetection / StartDetectionWithFilter / StopDetection
+            3 | 25 => done(d.start_detection()),
+            4 => done(d.stop_detection()),
+            // Mount(handle, model type, target) / Unmount
+            5 => done(d.mount(req.arg_u32(8), req.arg_u32(12))),
+            6 => done(d.unmount()),
+            // OpenApplicationArea(handle, access id)
+            7 => done(d.open_app_area(req.arg_u32(8))),
+            // GetApplicationArea -> size
+            8 => match d.app_area() {
+                Ok(a) => {
+                    let n = write_out(ctx, req, 0, a).unwrap_or(0);
+                    Reply::ok().u32(n as u32)
+                }
+                Err(e) => Reply::err(e),
+            },
+            9 => done(d.set_app_area(&input(ctx))),
+            10 => done(d.flush()),
+            // Restore (from the console's backup): there's nothing to restore.
+            11 => Reply::ok(),
+            // CreateApplicationArea / RecreateApplicationArea(handle, access id, data)
+            12 => done(d.create_app_area(req.arg_u32(8), &input(ctx))),
+            24 => done(d.recreate_app_area(req.arg_u32(8), &input(ctx))),
+            13 => out(ctx, d.tag_info().as_ref().map(|b| &b[..]).map_err(|e| *e)),
+            14 => out(ctx, d.register_info(mii).as_ref().map(|b| &b[..]).map_err(|e| *e)),
+            15 => out(ctx, d.common_info().as_ref().map(|b| &b[..]).map_err(|e| *e)),
+            16 => out(ctx, d.model_info().as_ref().map(|b| &b[..]).map_err(|e| *e)),
+            17 | 18 | 23 => {
+                let e = match req.cmd {
+                    17 => d.activate.clone(),
+                    18 => d.deactivate.clone(),
+                    _ => d.availability.clone(),
+                };
+                let mut r = Reply::ok();
+                r.copy.push(Object::Event(e));
+                return r;
+            }
+            20 => return Reply::ok().u32(d.state as u32),
+            21 => return Reply::ok().u32(self.npad),
+            22 => return Reply::ok().u32(swrc_formats::amiibo::APP_AREA_SIZE as u32),
+            _ => return Reply::ok(),
+        };
+        trace(
+            match req.cmd {
+                3 | 25 => "StartDetection",
+                4 => "StopDetection",
+                5 => "Mount",
+                6 => "Unmount",
+                7 => "OpenApplicationArea",
+                8 => "GetApplicationArea",
+                9 => "SetApplicationArea",
+                10 => "Flush",
+                11 => "Restore",
+                12 => "CreateApplicationArea",
+                24 => "RecreateApplicationArea",
+                13 => "GetTagInfo",
+                14 => "GetRegisterInfo",
+                15 => "GetCommonInfo",
+                _ => "GetModelInfo",
+            },
+            &r,
+        );
+        r
     }
 }
 

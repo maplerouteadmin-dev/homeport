@@ -235,6 +235,11 @@ pub struct Slot {
     /// The profiles that have played it (their ids, 32 hex digits; see
     /// swrc_profiles). None recorded: a save from before profiles.
     pub players: Vec<String>,
+    /// When a session with it last ended on this computer, whether the game
+    /// saved or not (closed at the title screen). Only shown ("Last
+    /// played"): save sync goes by `last_played`, which a session that saved
+    /// nothing leaves as it was.
+    pub opened: u64,
 }
 
 /// A new save's shared id: 16 hex digits from the time, the process and
@@ -440,7 +445,7 @@ pub fn blocks(games: &[String]) -> Vec<Vec<Entry>> {
             name: name(&folder),
             version: version_name(&folder),
             ready: is_prepared(&folder),
-            last_played: Slots::load(&folder).slots.iter().map(|s| s.last_played).max().unwrap_or(0),
+            last_played: Slots::load(&folder).slots.iter().map(Slot::played).max().unwrap_or(0),
             older: older
                 .into_iter()
                 .map(|o| {
@@ -516,6 +521,12 @@ impl Slot {
     /// the game in one that wasn't recorded (the battery, a power cut).
     pub fn progress(&self) -> u64 {
         self.last_played.max(self.saved_at)
+    }
+
+    /// When it was last played, to show: its last session here even if
+    /// that saved nothing.
+    pub fn played(&self) -> u64 {
+        self.last_played.max(self.opened)
     }
 
     /// Records progress made on this computer. Always later than before,
@@ -617,6 +628,7 @@ impl Slots {
                     saved_at: num("saved_at"),
                     base: num("base"),
                     players: swrc_profiles::parse_players(s.get("players").unwrap_or(&serde_json::Value::Null)),
+                    opened: num("opened"),
                 };
                 // Only plain relative folders inside the game's folder (on
                 // Windows "C:x" and "\\x" aren't absolute, yet lead outside:
@@ -649,6 +661,7 @@ impl Slots {
                 saved_at: 0,
                 base: 0,
                 players: Vec::new(),
+                opened: 0,
             });
         }
         if !slots.iter().any(|s| s.id == current) {
@@ -687,6 +700,9 @@ impl Slots {
                 }
                 if !s.players.is_empty() {
                     v["players"] = s.players.clone().into();
+                }
+                if s.opened > 0 {
+                    v["opened"] = s.opened.into();
                 }
                 v
             })
@@ -751,6 +767,7 @@ impl Slots {
             saved_at: 0,
             base: 0,
             players: Vec::new(),
+            opened: 0,
         });
         id
     }
@@ -846,6 +863,7 @@ impl Slots {
             saved_at: 0,
             base: 0,
             players,
+            opened: 0,
         });
         all.store(folder);
         // (A full disk: the list stayed as it was.)
@@ -948,6 +966,8 @@ impl Slots {
             if before.of(&dir) != after.of(&dir) {
                 s.advance(now_secs());
             }
+            // Shown as last played even when it saved nothing.
+            s.opened = now_secs().max(s.opened);
             s.play_secs += secs;
         }
         all.store(folder);
@@ -1296,6 +1316,7 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
         .envs(crate::online::game_env())
         .envs(crate::warmshare::game_env(&folder))
         .envs(crate::gamestats::game_env(&folder, &picked.version))
+        .envs(crate::amiibo::game_env(&folder))
         .envs(picked.env.iter().cloned());
     if picked.holds_its_own() {
         crate::net::holds_its_own(&folder);
@@ -1690,6 +1711,32 @@ mod tests {
         std::fs::write(g.join("save/main"), b"longer still").unwrap();
         Slots::finish_session(&g, "1", 60, &before);
         assert_eq!(Slots::load(&g).slots[0].base, ahead);
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    /// Played only to the title screen (nothing saved): the save shows as
+    /// played just now, yet save sync's `last_played` stays as it was.
+    #[test]
+    fn a_session_that_saved_nothing_still_shows_as_played() {
+        let g = scratch_game("opened");
+        let week_ago = now_secs() - 7 * 24 * 3600;
+        let mut all = Slots::load(&g);
+        (all.slots[0].last_played, all.slots[0].synced) = (week_ago, week_ago);
+        all.store(&g);
+        let before = Before::look(&g);
+        Slots::finish_session(&g, "1", 30, &before);
+        let s = Slots::load(&g).slots[0].clone();
+        assert_eq!((s.last_played, s.synced, s.play_secs), (week_ago, week_ago, 30));
+        assert!(s.opened.abs_diff(now_secs()) < 5 && s.played() == s.opened, "{s:?}");
+        // The library's tile goes by it too.
+        let e = &blocks(&[g.display().to_string()])[0][0];
+        assert_eq!(e.last_played, s.opened);
+        // An older Homeport's list (no "opened") reads as before.
+        let mut all = Slots::load(&g);
+        all.slots[0].opened = 0;
+        all.store(&g);
+        assert!(!std::fs::read_to_string(g.join(Slots::NAME)).unwrap().contains("opened"));
+        assert_eq!(Slots::load(&g).slots[0].played(), week_ago);
         let _ = std::fs::remove_dir_all(&g);
     }
 

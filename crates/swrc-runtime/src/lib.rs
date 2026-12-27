@@ -28,6 +28,7 @@ pub mod ipc;
 pub mod kernel;
 pub mod abi32;
 pub mod acnh_miles;
+pub mod amiibo;
 pub mod la_jobs;
 pub mod dread;
 pub mod options;

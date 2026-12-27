@@ -417,7 +417,7 @@ fn pad_button_label(button: gilrs::Button, nintendo: bool) -> String {
 /// The menu page a panel belongs to (menu_ui::PAGES).
 fn page_of(panel: Panel) -> usize {
     match panel {
-        Panel::Game(_) => 0,
+        Panel::Game(_) | Panel::Amiibo(_) => 0,
         Panel::List(_) | Panel::Pad { .. } | Panel::Keys { .. } => 1,
         Panel::Graphics(_) => 2,
         Panel::Performance => 3,
@@ -829,6 +829,8 @@ pub struct Devices {
     /// place for the next to connect, so a pad that drops out and comes
     /// back is the same player again.
     slots: Vec<Option<gilrs::GamepadId>>,
+    /// Game > amiibo's list (the amiibo folder's .bin files when it opened).
+    amiibo_files: Vec<PathBuf>,
 }
 
 /// A device taking part in party play.
@@ -914,10 +916,14 @@ enum Panel {
     Performance,
     /// Debugging tools, selected row.
     Debug(usize),
+    /// Game > amiibo: Remove amiibo, then the files in the amiibo folder
+    /// (Devices::amiibo_files); selected row.
+    Amiibo(usize),
 }
 
 /// Rows of the Debug page.
 const DEBUG_ROWS: usize = 2;
+const AMIIBO_TITLE: &str = "amiibo   Esc: back   Up/Down: select   Enter: tap";
 const DEBUG_TITLE: &str = "Debug   F1/Esc: close   Tab: controllers   Up/Down: select   Enter: do it";
 
 /// Rows of a controller's page before its buttons: layout, prompts.
@@ -964,6 +970,7 @@ impl Devices {
             joining: None,
             party: None,
             slots: Vec::new(),
+            amiibo_files: Vec::new(),
             typed: Default::default(),
             held_dir: None,
             hold_until_release: false,
@@ -1598,10 +1605,39 @@ impl Devices {
             Panel::Debug(_) if keys.contains(&Key::Escape) => None,
             Panel::Game(_) if keys.contains(&Key::Tab) => Some(Panel::List(0)),
             Panel::Game(_) if keys.contains(&Key::Escape) => None,
+            Panel::Amiibo(_) if keys.contains(&Key::Tab) => Some(Panel::List(0)),
+            Panel::Amiibo(_) if keys.contains(&Key::Escape) => Some(Panel::Game(2 + crate::options::offered().len())),
+            Panel::Amiibo(sel) => {
+                // Remove amiibo, then the files.
+                let last = self.amiibo_files.len();
+                let mut sel = sel.min(last);
+                for k in keys {
+                    match k {
+                        Key::Up => sel = sel.saturating_sub(1),
+                        Key::Down => sel = (sel + 1).min(last),
+                        // Tapped (or taken off): back to the game, which
+                        // sees it at once.
+                        Key::Enter if sel == 0 => {
+                            crate::amiibo::remove();
+                            crate::menu_ui::notify("amiibo removed.");
+                            return None;
+                        }
+                        Key::Enter => {
+                            let note = crate::amiibo::tap(&self.amiibo_files[sel - 1]);
+                            crate::menu_ui::notify(&note);
+                            return None;
+                        }
+                        _ => {}
+                    }
+                }
+                Some(Panel::Amiibo(sel))
+            }
             Panel::Game(sel) => {
-                // Resume, Report, the game's options, Switch profile, Quit.
+                // Resume, Report, the game's options, amiibo (when the
+                // game uses them), Switch profile, Quit.
                 let options = crate::options::offered();
-                let switch = 2 + options.len();
+                let amiibo = crate::amiibo::offered().then_some(2 + options.len());
+                let switch = 2 + options.len() + amiibo.is_some() as usize;
                 let quit = switch + 1;
                 let mut sel = sel.min(quit);
                 for k in keys {
@@ -1610,7 +1646,7 @@ impl Devices {
                         Key::Down => sel = (sel + 1).min(quit),
                         Key::Enter if sel == 0 => return None,
                         // A game's option: at once, and saved.
-                        Key::Enter | Key::Left | Key::Right if (2..switch).contains(&sel) => {
+                        Key::Enter | Key::Left | Key::Right if (2..2 + options.len()).contains(&sel) => {
                             let o = options[sel - 2];
                             o.set(!o.on());
                             self.settings.game_options.insert(o.key.to_string(), o.on());
@@ -1621,6 +1657,13 @@ impl Devices {
                         Key::Enter if sel == 1 => {
                             self.problem_requested = true;
                             return None;
+                        }
+                        // amiibo: the list of the player's figures.
+                        Key::Enter | Key::Right if Some(sel) == amiibo => {
+                            self.amiibo_files = crate::amiibo::files();
+                            let (on, _) = crate::amiibo::status();
+                            let at = on.and_then(|p| self.amiibo_files.iter().position(|f| *f == p)).map_or(0, |i| i + 1);
+                            return Some(Panel::Amiibo(at));
                         }
                         // Switch profile: the game closes as with Quit and
                         // starts again at Who's playing?.
@@ -2027,8 +2070,13 @@ impl Devices {
                     let v = if o.on() { "On" } else { "Off" };
                     lines.push((format!("{}     < {v} >", o.label), sel == 2 + i));
                 }
-                lines.push(("Switch profile".to_string(), sel == 2 + options.len()));
-                lines.push(("Quit game".to_string(), sel == 3 + options.len()));
+                let amiibo = crate::amiibo::offered() as usize;
+                if amiibo == 1 {
+                    let on = crate::amiibo::status().0.and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
+                    lines.push((format!("amiibo     {}", on.unwrap_or_else(|| "none".into())), sel == 2 + options.len()));
+                }
+                lines.push(("Switch profile".to_string(), sel == 2 + options.len() + amiibo));
+                lines.push(("Quit game".to_string(), sel == 3 + options.len() + amiibo));
                 lines.push((String::new(), false));
                 lines.push((
                     "Report a problem here (or F9 while playing) keeps this moment for a report you send from Homeport later, and returns to the game."
@@ -2038,12 +2086,41 @@ impl Devices {
                 for o in &options {
                     lines.push((o.note.to_string(), false));
                 }
+                if amiibo == 1 {
+                    lines.push(("amiibo: choose one of yours to tap it on the reader when the game asks for one.".to_string(), false));
+                }
                 if !self.game_note.is_empty() {
                     lines.push((self.game_note.clone(), false));
                 }
                 lines.push((String::new(), false));
                 lines.push((
                     "Switch profile closes the game and starts it again at Who's playing? (to play as someone else, or add a profile). Quit game closes the game. Save in the game first: progress since the game last saved is lost.".to_string(),
+                    false,
+                ));
+            }
+            Panel::Amiibo(sel) => {
+                lines.push((AMIIBO_TITLE.to_string(), false));
+                lines.push((String::new(), false));
+                let (on, note) = crate::amiibo::status();
+                lines.push(("Remove amiibo".to_string(), sel == 0));
+                // A window of the list around the selection.
+                let n = self.amiibo_files.len();
+                let first = sel.saturating_sub(8).min(n.saturating_sub(12));
+                for (i, f) in self.amiibo_files.iter().enumerate().skip(first).take(12) {
+                    let name = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let name: String = name.chars().take(40).collect();
+                    let mark = if on.as_ref() == Some(f) { "on the reader" } else { "" };
+                    lines.push((format!("{name}     {mark}"), sel == i + 1));
+                }
+                lines.push((String::new(), false));
+                if n == 0 {
+                    lines.push(("The amiibo folder has no amiibo files (.bin or .nfc) now.".to_string(), false));
+                }
+                if !note.is_empty() {
+                    lines.push((note, false));
+                }
+                lines.push((
+                    "Put your own amiibo dumps (.bin or Flipper .nfc) in the amiibo folder beside Homeport. A taps the one you choose and goes back to the game; what the game saves to it is kept for this game only, never in your file.".to_string(),
                     false,
                 ));
             }

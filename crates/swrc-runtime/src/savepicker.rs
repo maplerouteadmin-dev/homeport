@@ -188,6 +188,23 @@ pub(crate) fn input(nav: Nav) {
     }
 }
 
+/// A row's height, at 720 lines high.
+const ROW_H: f32 = 132.0;
+
+/// Where a save card's words go, at 720 lines high: the name's top, the
+/// first line's top, from one line to the next, and the lines' size. Up to
+/// three lines as always; four or more (players, saved, last played, play
+/// time) closer together and a little smaller, so the last one stays on the
+/// card.
+fn card_words(lines: usize) -> (f32, f32, f32, f32) {
+    if lines <= 3 {
+        return (18.0, 56.0, 24.0, 17.0);
+    }
+    let (top, size) = (44.0, 15.0);
+    let step = ((ROW_H - 8.0 - top - size * 1.25) / (lines - 1) as f32).min(20.0);
+    (12.0, top, step, size)
+}
+
 const BG: u32 = 0x2b2b2b;
 const CARD: u32 = 0x363636;
 const TEXT: u32 = 0xffffff;
@@ -210,7 +227,7 @@ pub(crate) fn draw(buf: &mut [u32], w: usize, h: usize, controller: bool) {
     // Rows: picture on the left, name and details beside it; the window
     // scrolls to keep the selected row in view.
     let n = r.cards.len() + 1 + r.opts.extra.is_some() as usize;
-    let row_h = 132.0 * s;
+    let row_h = ROW_H * s;
     let gap = 14.0 * s;
     let top = 92.0 * s;
     let bottom = h as f32 - 70.0 * s;
@@ -247,9 +264,10 @@ pub(crate) fn draw(buf: &mut [u32], w: usize, h: usize, controller: bool) {
                     }
                 }
                 let lx = tx + tw + 22.0 * s;
-                text_at(&mut c, f, lx, y + 18.0 * s, 24.0 * s, &card.name, TEXT);
+                let (name_y, first, step, size) = card_words(card.lines.len());
+                text_at(&mut c, f, lx, y + name_y * s, 24.0 * s, &card.name, TEXT);
                 for (k, l) in card.lines.iter().enumerate() {
-                    text_at(&mut c, f, lx, y + 56.0 * s + k as f32 * 24.0 * s, 17.0 * s, l, MUTED);
+                    text_at(&mut c, f, lx, y + (first + k as f32 * step) * s, size * s, l, MUTED);
                 }
             }
             None => {
@@ -339,6 +357,21 @@ mod tests {
 
     /// The picker is one for the process: tests that show it take turns.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    /// Every line of a card stays on it (the fourth, "Play time", ran off
+    /// the bottom), the name stays above them, and lines don't overlap.
+    #[test]
+    fn card_words_stay_on_the_card() {
+        for n in 0..=5 {
+            let (name, first, step, size) = card_words(n);
+            assert!(name + 24.0 * 1.25 <= first, "{n} lines: name over the lines");
+            let last = first + n.saturating_sub(1) as f32 * step + size * 1.25;
+            assert!(last <= ROW_H - 6.0, "{n} lines: last ends at {last}");
+            assert!(n < 2 || step >= size, "{n} lines: overlap");
+        }
+        // The usual three are where they always were.
+        assert_eq!(card_words(3), (18.0, 56.0, 24.0, 17.0));
+    }
 
     /// cargo test -p swrc-runtime --lib savepicker -- --ignored preview
     #[test]

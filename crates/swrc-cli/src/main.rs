@@ -3184,7 +3184,7 @@ fn choose_save(game: &Path, title: &str, who: &swrc_profiles::Uid, multi: bool, 
         let mut cards = Vec::new();
         for s in order {
             let id = text(s, "id");
-            let played = num(s, "last_played");
+            let played = num(s, "last_played").max(num(s, "opened"));
             let saved = num(s, "saved_at");
             let mut lines = Vec::new();
             let players: Vec<String> = swrc_profiles::slot_players(s)
@@ -3450,7 +3450,7 @@ fn slots_for<'a>(
     who: &swrc_profiles::Uid,
     profiles: &swrc_profiles::Store,
 ) -> (Vec<&'a serde_json::Value>, Vec<&'a serde_json::Value>) {
-    let played = |s: &serde_json::Value| s.get("last_played").and_then(|x| x.as_u64()).unwrap_or(0);
+    let played = |s: &serde_json::Value| ["last_played", "opened"].iter().filter_map(|k| s.get(k).and_then(|x| x.as_u64())).max().unwrap_or(0);
     let shown = |s: &serde_json::Value| {
         let players: Vec<swrc_profiles::Uid> = swrc_profiles::slot_players(s)
             .into_iter()

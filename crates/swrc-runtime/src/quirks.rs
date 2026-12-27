@@ -1161,6 +1161,14 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::vk::set_import_written(true);
         k.log_line("[quirks] Mario Tennis/Golf: pools the GPU writes imported where memory is copied".to_string());
     }
+    if k.program_id == TENNIS_ACES {
+        // Golf's engine picks its render size from its GPU time the same
+        // way (two time stamps a frame): with the queue thread's clock it
+        // read our recording time and a handheld match on the Steam Deck
+        // was drawn below 720 rows, blurred but for the players.
+        crate::vk::counters::set(true);
+        k.log_line("[quirks] Mario Tennis: counters are the GPU's (SWRC_NO_GPU_COUNTERS=1: off)".to_string());
+    }
     if k.program_id == ODYSSEY && !crate::env_flag!("SWRC_SMO_ASYNC") {
         // It renders its colour grading table (8x8x8, one draw into eight
         // layers) and its environment cube maps once, when a scene loads.
@@ -1305,6 +1313,62 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // with emulated cores 60000 frames ran clean at a steady 60 fps.
         k.log_line("[quirks] Link's Awakening: emulated core scheduling (SWRC_NO_CORES=1: off)".to_string());
     }
+    // Last, so a player's patch wins over a game's own held rate above.
+    sdk_swap_interval_patch(k, layout);
+}
+
+/// The SDK's Surface::queueBuffer (android libgui inside nnSdk) copies the
+/// surface's swap interval (`ldr w11, [x21, #0xf24]`) into each queued
+/// buffer; the words around it are the same in nnSdk builds from 2020 on
+/// (Animal Crossing 3.0.3, Breath of the Wild, Echoes of Wisdom, Unicorn
+/// Overlord, Civilization VII).
+const QUEUE_BUFFER_BEFORE: [u32; 4] = [0xb94f_02a9, 0xb94f_06aa, 0xf81e_03bf, 0x381e_83bf];
+const QUEUE_BUFFER_AFTER: [u32; 3] = [0x321d_0108, 0xa97f_37ac, 0xf900_07f9];
+const QUEUE_BUFFER_LOAD: u32 = 0xb94f_26ab;
+
+/// The interval a code patch put in place of that load: `mov w11, #n`
+/// (movz, or orr from wzr for 1), n from 1 to 4.
+fn patched_swap_interval(word: u32) -> Option<u32> {
+    let n = match word {
+        0x3200_03eb => 1,
+        w if w & 0xffe0_001f == 0x5280_000b => (w >> 5) & 0xffff,
+        _ => return None,
+    };
+    (1..=4).contains(&n).then_some(n)
+}
+
+/// Where Surface::queueBuffer loads the swap interval in an SDK module's
+/// code (its words, from the module's start), and what is there now.
+fn find_swap_interval_site(text: &[u8]) -> Option<(usize, u32)> {
+    let words: Vec<u32> = text.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+    let n = QUEUE_BUFFER_BEFORE.len();
+    words.windows(n + 1 + QUEUE_BUFFER_AFTER.len()).position(|w| w[..n] == QUEUE_BUFFER_BEFORE && w[n + 1..] == QUEUE_BUFFER_AFTER).map(|i| ((i + n) * 4, words[i + n]))
+}
+
+/// A code patch for the SDK that fixes the swap interval of every queued
+/// frame (Animal Crossing 3.0.3's "60 FPS" enabler_sdk.pchtxt: 2 -> 1).
+/// Homeport draws and presents NVN itself, so the SDK's window code never
+/// runs and the patch changed nothing: its value becomes the present
+/// interval Homeport holds instead, as the console would show frames.
+fn sdk_swap_interval_patch(k: &mut Kernel, layout: &Layout) {
+    let Some(sdk) = layout.modules.iter().find(|m| m.name == "sdk" && !m.late) else {
+        return;
+    };
+    let (from, to) = sdk.text;
+    let mut text = vec![0u8; to.saturating_sub(from) as usize];
+    if text.is_empty() || k.mem.read(from, &mut text).is_err() {
+        return;
+    }
+    let Some((at, word)) = find_swap_interval_site(&text) else { return };
+    if word == QUEUE_BUFFER_LOAD {
+        return;
+    }
+    let Some(n) = patched_swap_interval(word) else {
+        k.log_line(format!("[quirks] SDK swap interval at sdk+{:#x} is patched with {word:#010x}, not understood: left to the game", from - sdk.base + at as u64));
+        return;
+    };
+    crate::nvn::objects::set_held_interval(n);
+    k.log_line(format!("[quirks] a code patch sets the swap interval of every frame to {n} (sdk+{:#x}): present interval {n} held, {} fps", from - sdk.base + at as u64, 60 / n));
 }
 
 /// The NintendoSDK version the game was built with, from the
@@ -1376,6 +1440,35 @@ fn fine_timer() {
 
 #[cfg(test)]
 mod tests {
+    /// The words of Animal Crossing 3.0.3's sdk at 0x19cfe0.., with the
+    /// swap interval load (or a patch's word) in the middle.
+    fn queue_buffer(word: u32) -> Vec<u8> {
+        let mut words = vec![0xd503_201f; 7];
+        words.extend(super::QUEUE_BUFFER_BEFORE);
+        words.push(word);
+        words.extend(super::QUEUE_BUFFER_AFTER);
+        words.push(0xd65f_03c0);
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn sdk_swap_interval_patch_is_found_and_read() {
+        use super::{QUEUE_BUFFER_LOAD, find_swap_interval_site, patched_swap_interval};
+        assert_eq!(find_swap_interval_site(&queue_buffer(QUEUE_BUFFER_LOAD)), Some((44, QUEUE_BUFFER_LOAD)));
+        // enabler_sdk.pchtxt (Animal Crossing 3.0.3 60 FPS): 0019CFF0 2B008052.
+        let word = u32::from_le_bytes([0x2b, 0x00, 0x80, 0x52]);
+        assert_eq!(find_swap_interval_site(&queue_buffer(word)), Some((44, word)));
+        assert_eq!(patched_swap_interval(word), Some(1));
+        assert_eq!(patched_swap_interval(0x5280_004b), Some(2), "mov w11, #2");
+        assert_eq!(patched_swap_interval(0x3200_03eb), Some(1), "orr w11, wzr, #1");
+        for other in [QUEUE_BUFFER_LOAD, 0x5280_000b, 0x5280_00ab, 0x5280_002a, 0x52a0_002b, 0xd503_201f] {
+            assert_eq!(patched_swap_interval(other), None, "{other:#x}");
+        }
+        let mut moved = queue_buffer(QUEUE_BUFFER_LOAD);
+        moved[28] ^= 1;
+        assert_eq!(find_swap_interval_site(&moved), None, "another SDK's code");
+    }
+
     /// A script as HAL's archives hold it: header, constants, code, name.
     fn script(name: &str, constants: &[u32], code: &[u8]) -> Vec<u8> {
         let mut u = b"XBIN4\x12\x02\0".to_vec();

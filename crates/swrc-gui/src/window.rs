@@ -635,8 +635,8 @@ impl SwrcApp {
         }
         // Its saves, the last one played first.
         let slots = games::Slots::load(&e.folder);
-        let mut order: Vec<&games::Slot> = slots.slots.iter().filter(|s| s.last_played > 0).collect();
-        order.sort_by_key(|s| std::cmp::Reverse(s.last_played));
+        let mut order: Vec<&games::Slot> = slots.slots.iter().filter(|s| s.played() > 0).collect();
+        order.sort_by_key(|s| std::cmp::Reverse(s.played()));
         if e.ready && !order.is_empty() {
             ui.label(strong("Pick up where you left off", 18.0).color(WHITE));
             ui.add_space(4.0);
@@ -694,7 +694,7 @@ impl SwrcApp {
         }
         let g = fitted(p, &s.name, bold(15.0), WHITE, w - 28.0);
         p.galley(pos2(rect.left() + 14.0, at.bottom() + 8.0), g, WHITE);
-        let when = format!("{}   ·   {}", ago_text(s.last_played), games::play_time_text(s.play_secs));
+        let when = format!("{}   ·   {}", ago_text(s.played()), games::play_time_text(s.play_secs));
         let g = fitted(p, &when, plain(12.5), brand::MUTED, w - 28.0);
         p.galley(pos2(rect.left() + 14.0, at.bottom() + 30.0), g, brand::MUTED);
         r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Play this save").clicked()

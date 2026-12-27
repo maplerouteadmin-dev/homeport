@@ -108,6 +108,7 @@ pub fn set_up(progress: crate::Progress) -> Result<PathBuf, String> {
     let tools = tools_dir().ok_or("no folder for Homeport's tools (LOCALAPPDATA isn't set)")?;
     let dir = folder().ok_or("no folder for Homeport's tools")?;
     std::fs::create_dir_all(&tools).map_err(|e| format!("couldn't make {}: {e}", tools.display()))?;
+    clean_leftovers(&tools, std::time::SystemTime::now());
     // Per process: two Prepares at once each set up their own, and the
     // first to finish is kept.
     let pid = std::process::id();
@@ -287,8 +288,47 @@ fn finish(partial: &Path, dir: &Path) -> Result<(), String> {
     if installed_clang_cl().is_some() {
         return Ok(()); // another Prepare finished first
     }
-    let _ = std::fs::remove_dir_all(dir);
-    std::fs::rename(partial, dir).map_err(|e| format!("couldn't put the fast compiler in place ({e})"))
+    // A security program scanning the new clang-cl.exe (or an old folder's)
+    // holds it for a moment: a few tries before giving up.
+    let mut tries = 0;
+    loop {
+        let _ = std::fs::remove_dir_all(dir);
+        match std::fs::rename(partial, dir) {
+            Ok(()) => return Ok(()),
+            Err(_) if installed_clang_cl().is_some() => return Ok(()),
+            Err(e) if tries >= 4 => return Err(format!("couldn't put the fast compiler in place ({e})")),
+            Err(_) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+/// How old another Prepare's download or unpacked folder must be to count
+/// as left over (a setup takes minutes).
+const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(3 * 3600);
+
+/// Takes away what a setup stopped part way left (Prepare cancelled or
+/// Homeport closed during it: a 276 MB download, a half-unpacked folder,
+/// named by that process): 0.4.8 and 0.4.9 kept them for ever. Only names
+/// of this module's own, older than `LEFTOVER_AGE` at `now`.
+fn clean_leftovers(tools: &Path, now: std::time::SystemTime) {
+    let archive = format!("llvm-{LLVM_VERSION}-");
+    let partial = format!("llvm-{LLVM_VERSION}.partial-");
+    let Ok(entries) = std::fs::read_dir(tools) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let ours = name.strip_prefix(&archive).and_then(|r| r.strip_suffix(".tar.zst")).or_else(|| name.strip_prefix(&partial));
+        if !ours.is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && pid != std::process::id().to_string()) {
+            continue;
+        }
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age > LEFTOVER_AGE);
+        if old {
+            let p = e.path();
+            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -353,6 +393,27 @@ mod tests {
         assert!(!dir.join("lib/never-read.txt").exists());
         assert!(!dir.join("bin/clangd.exe").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leftovers_of_a_stopped_setup_are_taken_away() {
+        let tools = std::env::temp_dir().join(format!("homeport-fastcc-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tools);
+        std::fs::create_dir_all(tools.join(format!("llvm-{LLVM_VERSION}.partial-4242/bin"))).unwrap();
+        std::fs::create_dir_all(tools.join(format!("llvm-{LLVM_VERSION}/bin"))).unwrap();
+        for f in [format!("llvm-{LLVM_VERSION}-4242.tar.zst"), format!("llvm-{LLVM_VERSION}-{}.tar.zst", std::process::id()), "notes.txt".into(), format!("llvm-{LLVM_VERSION}-x.tar.zst")] {
+            std::fs::write(tools.join(f), b"x").unwrap();
+        }
+        // Fresh: another Prepare may be setting up now.
+        clean_leftovers(&tools, std::time::SystemTime::now());
+        assert!(tools.join(format!("llvm-{LLVM_VERSION}-4242.tar.zst")).exists());
+        // Hours later: only the other process's download and folder go.
+        clean_leftovers(&tools, std::time::SystemTime::now() + LEFTOVER_AGE * 2);
+        assert!(!tools.join(format!("llvm-{LLVM_VERSION}-4242.tar.zst")).exists());
+        assert!(!tools.join(format!("llvm-{LLVM_VERSION}.partial-4242")).exists());
+        assert!(tools.join(format!("llvm-{LLVM_VERSION}-{}.tar.zst", std::process::id())).exists());
+        assert!(tools.join(format!("llvm-{LLVM_VERSION}/bin")).is_dir() && tools.join("notes.txt").exists() && tools.join(format!("llvm-{LLVM_VERSION}-x.tar.zst")).exists());
+        let _ = std::fs::remove_dir_all(&tools);
     }
 
     #[test]

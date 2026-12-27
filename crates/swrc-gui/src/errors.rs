@@ -343,7 +343,21 @@ pub fn reason(step: &str, exit_code: Option<i32>, log: &str) -> Reason {
         exit = Some(c);
         code = code_of(Some(c));
     }
+    // Which part of the automatic setup failed (0.4.10 on: swrc says it):
+    // the code, so game stats tell the causes apart (0.4.9 sent only
+    // "exit 1" for all of them).
+    if error == P::CompilerSetup
+        && let Some(why) = swrc_recomp::compile::setup_reason(step_section(log, step))
+    {
+        code = setup_code(why);
+    }
     Reason { step: stage, error, code, exit, game }
+}
+
+/// Game stats' word for the part of the compiler setup that failed (the
+/// same words: swrc_recomp's `SetupFail::word`).
+pub fn setup_code(why: swrc_recomp::compile::SetupFail) -> Option<swrc_profiles::gamestats::Code> {
+    swrc_profiles::gamestats::Code::ALL.iter().copied().find(|c| c.text() == why.word())
 }
 
 /// What the system says of a file it couldn't read (CRC or I/O error).
@@ -827,6 +841,16 @@ mod tests {
         // An earlier step's line doesn't count.
         let w = reason("C compiler", Some(1), &format!("Build Tools installer exit code: 5\n{}", "── C compiler ──\nerror: Homeport couldn't install Microsoft's C++ Build Tools: winget didn't start"));
         assert_eq!((w.code, w.exit), (Some(C::Exit1), Some(1)));
+        // 0.4.10: swrc names the part of the setup that failed; game stats
+        // get it as the code (0.4.9's two Wonder reports: only "exit 1").
+        for f in swrc_recomp::compile::SetupFail::ALL {
+            let code = setup_code(*f).unwrap_or_else(|| panic!("game stats has no word for {f:?}"));
+            let log = format!("── C compiler ──\n{}{}\nerror: Homeport couldn't install Microsoft's C++ Build Tools: x.\n\nCompiler check before the install: Access is denied. (os error 5)", swrc_recomp::compile::SETUP_REASON, f.word());
+            assert_eq!(r("C compiler", Some(1), &log), (S::Compiler, P::CompilerSetup, Some(code)), "{f:?}");
+        }
+        let log = format!("── C compiler ──\n{INSTALLER}{}setup installer failed\nerror: Homeport couldn't install Microsoft's C++ Build Tools: the installer stopped (exit code 5007)", swrc_recomp::compile::SETUP_REASON, INSTALLER = "Build Tools installer exit code: 5007 (0x0000138F)\n");
+        let w = reason("C compiler", Some(1), &log);
+        assert_eq!((w.code, w.exit), (Some(C::SetupInstaller), Some(5007)));
         // A file error at the compiler check is the compiler (or its box)
         // not starting: it reads no game file (game stats 0.4.6, Smash on
         // a SteamOS handheld, "compiler: file unreadable (io error)").

@@ -2,6 +2,7 @@
 
 pub mod bktr;
 pub mod compressed;
+pub mod amiibo;
 pub mod arc;
 pub mod elf;
 pub mod keys;

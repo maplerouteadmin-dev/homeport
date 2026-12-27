@@ -52,7 +52,8 @@ After preparing a game (or trying to prepare one Homeport doesn't support):
 the version, system, processor, memory and game as above, how many minutes
 it took, and if it failed (or you pressed Cancel), at which step and why
 (both from fixed lists, with what the system said, such as "access
-violation" or "sigkill"). When it stopped because the drive was too small:
+violation" or "sigkill"; when Windows' automatic compiler setup failed,
+which part of it, such as "setup download failed"). When it stopped because the drive was too small:
 how many GB the game needed and how many were free, rounded (whole GB up
 to 20, then to 5 GB). And to find out why it failed:
 

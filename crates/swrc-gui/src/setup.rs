@@ -116,6 +116,8 @@ struct State {
     /// Stamps read lately (a file's size and time, at most every 2 s: the
     /// list is drawn every frame, and dumps may be on a network drive).
     stamps: HashMap<Inputs, (Instant, Stamp)>,
+    /// Whether a game's files are there, read lately (as the stamps).
+    present: HashMap<PathBuf, (Instant, bool)>,
     ctx: Option<egui::Context>,
 }
 
@@ -142,7 +144,31 @@ pub fn forget() {
         s.fonts.clear();
         s.compiler = None;
         s.stamps.clear();
+        s.present.clear();
     });
+}
+
+/// Whether the file is there (read at most every 2 s, as the stamps).
+fn present(p: &Path) -> bool {
+    with(|s| {
+        if let Some((at, there)) = s.present.get(p)
+            && at.elapsed() < Duration::from_secs(2)
+        {
+            return *there;
+        }
+        let there = p.exists();
+        s.present.insert(p.to_path_buf(), (Instant::now(), there));
+        there
+    })
+}
+
+/// The game's file or one of its extras isn't there any more (a drive or
+/// card taken out, the file moved): said at once, without the files check,
+/// which needs the keys and would only say the same.
+pub fn missing(nsp: &str, extras: &[String]) -> Option<Answer> {
+    let gone = std::iter::once(nsp).chain(extras.iter().map(String::as_str)).map(str::trim).filter(|p| !p.is_empty()).find(|p| !present(Path::new(p)))?;
+    let file = Path::new(gone).file_name().map_or_else(|| gone.to_owned(), |n| n.to_string_lossy().into_owned());
+    Some(Answer { files: Files::Missing { file }, space: None, folder: Vec::new(), base_release_differs: false, damaged: None })
 }
 
 fn stamp(s: &mut State, i: &Inputs) -> Stamp {
@@ -417,6 +443,8 @@ pub fn checklist(f: &Facts) -> Vec<Line> {
         v.push(line(Some(Mark::Block), "Game files", "Choose your game in step 2.", Vec::new(), None));
     } else {
         match &f.files {
+            // No keys: the check can't open the game yet (it never starts).
+            None if !f.keys_file => v.push(line(Some(Mark::Warn), "Game files", "Checked once your keys are there.", Vec::new(), None)),
             None => v.push(line(None, "Game files", "Checking your game files…", Vec::new(), None)),
             Some(a) if a.files.about_keys() => {}
             Some(a) => {
@@ -609,15 +637,12 @@ impl crate::SwrcApp {
     pub(crate) fn checklist(&self, folder: Option<&Path>) -> Vec<Line> {
         let inputs = self.setup_inputs(folder);
         let out = inputs.as_ref().map(|i| i.out.clone()).unwrap_or_else(|| PathBuf::from(self.output.trim()));
-        let game_file = match folder {
-            Some(f) => crate::games::GameFile::read(f).is_some_and(|g| Path::new(g.nsp.trim()).is_file() || !g.nsp.trim().is_empty()),
-            None => !self.nsp.trim().is_empty(),
-        };
+        let (nsp, extras) = self.game_files(folder);
         let facts = Facts {
             keys_file: Path::new(self.keys.trim()).is_file(),
             fonts: self.fonts_fact(&out),
-            game_file,
-            files: inputs.as_ref().and_then(|i| files(i)),
+            game_file: !nsp.trim().is_empty(),
+            files: missing(&nsp, &extras).or_else(|| inputs.as_ref().and_then(|i| files(i))),
             compiler: compiler(),
             memory_total: swrc_recomp::compile::memory_status().map(|(t, _)| t),
             windows: cfg!(windows),
@@ -628,9 +653,25 @@ impl crate::SwrcApp {
     /// The library tile's words for a game not prepared yet: what to fix,
     /// or that it's ready to prepare (None: not checked yet).
     pub(crate) fn setup_badge(&self, folder: &Path) -> Option<&'static str> {
+        let (nsp, extras) = self.game_files(Some(folder));
+        if let Some(a) = missing(&nsp, &extras) {
+            return badge(&a);
+        }
+        if !nsp.trim().is_empty() && !Path::new(self.keys.trim()).is_file() {
+            return Some("Needs your keys");
+        }
         let i = self.setup_inputs(Some(folder))?;
         let a = files(&i)?;
         Some(badge(&a).unwrap_or("Ready to prepare"))
+    }
+
+    /// The game's file and its extras (updates, DLC), for the game in
+    /// `folder` or the chosen one.
+    fn game_files(&self, folder: Option<&Path>) -> (String, Vec<String>) {
+        match folder {
+            Some(f) => (crate::games::GameFile::read(f).map(|g| g.nsp).unwrap_or_default(), crate::read_game_extras(f)),
+            None => (self.nsp.clone(), self.extras.clone()),
+        }
     }
 
     /// The checklist as a card (`deep`: offer the byte-by-byte check).
@@ -780,6 +821,56 @@ mod tests {
         assert!(blocks(&l));
         assert!(first_problem(&l).is_none(), "checking isn't a problem");
         assert!(l.iter().any(|l| l.text == "Checking your game files…"));
+    }
+
+    /// No prod.keys: the files check can't start, and the line says why
+    /// instead of "Checking…" for ever.
+    #[test]
+    fn without_keys_the_files_line_doesnt_wait() {
+        let mut f = ok_facts();
+        (f.keys_file, f.files) = (false, None);
+        let l = checklist(&f);
+        assert!(!l.iter().any(|l| l.mark.is_none()), "{l:?}");
+        assert_eq!(first_problem(&l).unwrap().item, "Keys");
+        assert!(l.iter().any(|l| l.item == "Game files" && l.text == "Checked once your keys are there."));
+    }
+
+    /// A game whose file isn't there any more (homeport_game.json pointing
+    /// at a file on a card taken out): a ✖ with what to do, with or without
+    /// keys, and the tile says so.
+    #[test]
+    fn a_missing_game_file_is_said_at_once() {
+        let tmp = std::env::temp_dir().join(format!("hp-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game = tmp.join("games").join("Tomodachi");
+        std::fs::create_dir_all(&game).unwrap();
+        let here = tmp.join("here.nsp");
+        std::fs::write(&here, b"PFS0").unwrap();
+        let gone = tmp.join("card").join("Tomodachi Life.nsp");
+        assert!(missing(&here.display().to_string(), &[]).is_none());
+        let a = missing(&gone.display().to_string(), &[]).unwrap();
+        assert_eq!(a.files, Files::Missing { file: "Tomodachi Life.nsp".into() });
+        // An update gone is said too.
+        let u = missing(&here.display().to_string(), &[String::new(), gone.display().to_string()]).unwrap();
+        assert_eq!(u.files.badge(), "File missing");
+
+        for keys_file in [false, true] {
+            let mut f = ok_facts();
+            (f.keys_file, f.files) = (keys_file, Some(a.clone()));
+            let l = checklist(&f);
+            let line = l.iter().find(|l| l.item == "Game files").unwrap();
+            assert_eq!((line.mark, line.fix), (Some(Mark::Block), Some(Fix::CheckAgain)), "{l:?}");
+            assert!(line.text.contains("Tomodachi Life.nsp") && !line.steps.is_empty());
+        }
+
+        let json = |nsp: &Path| serde_json::json!({ "nsp": nsp.display().to_string() }).to_string();
+        let mut app = crate::SwrcApp::default();
+        app.keys = String::new();
+        std::fs::write(game.join(crate::games::GameFile::NAME), json(&gone)).unwrap();
+        assert_eq!(app.setup_badge(&game), Some("File missing"));
+        std::fs::write(game.join(crate::games::GameFile::NAME), json(&here)).unwrap();
+        assert_eq!(app.setup_badge(&game), Some("Needs your keys"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
