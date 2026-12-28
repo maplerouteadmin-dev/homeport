@@ -466,6 +466,15 @@ fn not_the_code(out: &str) -> bool {
         || out == STOPPED_FOR_MEMORY)
 }
 
+/// A linked PC's compiler refused the code itself (an error about the
+/// file, not a crash or running out of memory there, which the usual
+/// retries handle): the file is compiled on this machine instead.
+fn pc_code_error(out: &str) -> bool {
+    let s = out.to_ascii_lowercase();
+    s.contains(": error:")
+        && !(s.contains("please submit a bug report") || s.contains("internal compiler error") || s.contains("out of memory") || s.contains("out of heap") || out == STOPPED_FOR_MEMORY)
+}
+
 /// What a compiler driver says when the linker (or its own second
 /// process) was killed from outside.
 fn killed_words(said: &str) -> bool {
@@ -2289,6 +2298,9 @@ fn run_parallel(
     // (a helper of 0.4.10 or later says so; see remote::There).
     let at_pc = AtomicUsize::new(0);
     let pc_waiting = AtomicUsize::new(0);
+    // With a linked PC: the size of C (bytes) from which a file is left to
+    // the PC. Halved below a file that was too slow here.
+    let local_max = std::sync::atomic::AtomicU64::new(u64::MAX);
     progress("compile", 0, total);
     progress("compile.files", 0, jobs.len() as u64);
     std::thread::scope(|sc| {
@@ -2296,7 +2308,7 @@ fn run_parallel(
         for mut remote in workers {
             let (queue, done, files_done, errors, retry_alone, light, tool_args, lighter_files, here, helper, raised) =
                 (&queue, &done, &files_done, &errors, &retry_alone, &light, &tool_args, &lighter_files, &here, &helper, &raised);
-            let (flow, at_pc, pc_waiting) = (&flow, &at_pc, &pc_waiting);
+            let (flow, at_pc, pc_waiting, local_max) = (&flow, &at_pc, &pc_waiting, &local_max);
             let (pressure, running, stopped, memory_retried, scale, slots) = (&pressure, &running, &stopped, &memory_retried, &scale, &slots);
             let (put_back, revived) = (&put_back, &revived);
             let done_ok = &done_ok;
@@ -2317,12 +2329,27 @@ fn run_parallel(
                         {
                             break Some(j);
                         }
+                        // This machine, with the PC there, takes only
+                        // files under what it found too slow before.
+                        let mut too_big = false;
                         let j = {
                             let mut q = queue.lock().unwrap();
-                            if remote.is_some() || remote_count == 0 { q.pop_front() } else { q.pop_back() }
+                            if remote.is_some() || remote_count == 0 || f.remotes == 0 {
+                                if remote.is_some() || remote_count == 0 { q.pop_front() } else { q.pop_back() }
+                            } else if q.back().is_some_and(|(_, size)| *size < local_max.load(Ordering::Relaxed)) {
+                                q.pop_back()
+                            } else {
+                                too_big = !q.is_empty();
+                                None
+                            }
                         };
                         if j.is_some() {
                             break j;
+                        }
+                        // What is left is for the PC, as long as it is there.
+                        if too_big {
+                            f = flow.1.wait_timeout(f, std::time::Duration::from_secs(1)).unwrap().0;
+                            continue;
                         }
                         // A file still compiling here may yet be too slow.
                         if remote.is_some() && f.in_flight > 0 {
@@ -2347,8 +2374,14 @@ fn run_parallel(
                     let mut preprocessed: Option<(Vec<String>, Vec<u8>)> = None;
                     // Whether it was compiled here (not on the PC) last.
                     let ran_here = std::cell::Cell::new(false);
+                    // The PC's compiler failed on this file once: its later
+                    // tries (lighter optimisation, -O0) are made here too.
+                    let pc_failed = std::cell::Cell::new(false);
                     let mut run = |flags: &[&str], limit: Option<Limit>| {
-                        if let Some(c) = remote.as_mut() {
+                        // The PC's compiler failed on this file: it is
+                        // compiled here, and the PC keeps the next files.
+                        let mut here_once = false;
+                        if let Some(c) = remote.as_mut().filter(|_| !pc_failed.get()) {
                             let linked = || helper.as_ref().is_some_and(|h| h.still_linked());
                             let mut reconnects = 0u32;
                             loop {
@@ -2373,6 +2406,20 @@ fn run_parallel(
                                 match r {
                                     Err(_) if !linked() => {
                                         eprintln!("{src}: the PC isn't linked any more: compiling here");
+                                    }
+                                    // An error from the PC's compiler, which
+                                    // is not this machine's: another clang
+                                    // version can refuse what this one's
+                                    // headers made (0.4.11, a Steam Deck's
+                                    // clang 18 headers on a PC's clang 20+:
+                                    // swrc_glue.c failed the whole build
+                                    // after 15 hours). This machine's own
+                                    // compiler has the last word on the code.
+                                    Ok(Some((false, out))) if pc_code_error(&out) => {
+                                        let said = out.lines().map(str::trim).find(|l| l.contains("error")).unwrap_or("no message").chars().take(160).collect::<String>();
+                                        eprintln!("{src}: the PC's compiler failed on it ({said}): compiling it here instead");
+                                        pc_failed.set(true);
+                                        here_once = true;
                                     }
                                     Ok(r) => {
                                         ran_here.set(false);
@@ -2408,7 +2455,9 @@ fn run_parallel(
                                 }
                                 break;
                             }
-                            remote = None;
+                            if !here_once {
+                                remote = None;
+                            }
                         }
                         ran_here.set(true);
                         *here.1.wait_while(here.0.lock().unwrap(), |free| *free == 0).unwrap() -= 1;
@@ -2500,7 +2549,16 @@ fn run_parallel(
                     if matches!(result, Ok(None)) && ran_here.get() {
                         let mut f = flow.0.lock().unwrap();
                         if f.remotes > 0 {
-                            eprintln!("{src}: past {} here: the PC compiles it instead, with full optimisation", minutes(slow));
+                            // Files this size and larger are the PC's from
+                            // now on: no 5 minutes lost here on each (0.4.11,
+                            // a Steam Deck: 524 of 529 files sent to the PC
+                            // after 5 minutes here, a 15-hour Prepare).
+                            let was = local_max.fetch_min(*size / 2, Ordering::Relaxed);
+                            if *size / 2 < was {
+                                eprintln!("{src}: past {} here: the PC compiles it instead, with full optimisation; this machine takes only files under {} KB from now on", minutes(slow), *size / 2 / 1024);
+                            } else {
+                                eprintln!("{src}: past {} here: the PC compiles it instead, with full optimisation", minutes(slow));
+                            }
                             f.for_pc.push_back((src.clone(), *size));
                             continue;
                         }
@@ -3544,6 +3602,20 @@ pub(crate) fn run_watched(mut cmd: Command, limit: Option<Limit>, stop: Option<&
     LAST_PEAK.with(|p| p.set(None));
     LAST_END.with(|e| *e.borrow_mut() = None);
     use std::io::Read;
+    // This one compile, for the processes it becomes wherever they run
+    // (named by the file, the last argument).
+    #[cfg(target_os = "linux")]
+    let mut seen = cc_run::Seen::new(&cmd.get_args().last().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default());
+    // Its mark on its command line too, which every process can read and
+    // every launcher passes on: a build container that doesn't forward the
+    // environment, or whose processes' environment can't be read here,
+    // hid the compiler's time (0.4.11, a Steam Deck on SteamOS 3.10: "1 s
+    // of compiler time, 300 s on the clock" for 524 of 529 files). Before
+    // the file, which stays the last argument.
+    #[cfg(target_os = "linux")]
+    if cc_run::takes_mark(&cmd) {
+        cmd = cc_run::with_mark_arg(&cmd, &cc_run::mark_arg(&seen.mark));
+    }
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     // Its own process group, so stopping it reaches everything it started
     // on this side (wrappers, gcc's cc1, the portable compiler's clang).
@@ -3567,11 +3639,8 @@ pub(crate) fn run_watched(mut cmd: Command, limit: Option<Limit>, stop: Option<&
         }
         cmd.env(stop_on_term::OWNER, std::process::id().to_string());
     }
-    // This one compile, for the processes it becomes wherever they run.
-    // For the log, and to know its processes by: the file (the last argument).
+    // For the log: the file (the last argument).
     let name = cmd.get_args().last().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
-    #[cfg(target_os = "linux")]
-    let mut seen = cc_run::Seen::new(&name);
     #[cfg(target_os = "linux")]
     cmd.env(cc_run::RUN, &seen.mark);
     #[cfg(not(target_os = "linux"))]
@@ -3952,6 +4021,39 @@ mod cc_run {
     /// The compile a process belongs to: "<build's process id>-<number>".
     pub const RUN: &str = "SWRC_CC_RUN";
 
+    /// The compile's mark as an argument: a macro nothing uses.
+    pub fn mark_arg(mark: &str) -> String {
+        format!("-D__{RUN}={mark}")
+    }
+
+    /// Whether `cmd` compiles a C file (its last argument) to an object
+    /// with a gcc-style compiler (not a link, a preprocessing, another
+    /// machine's preprocessed file or a shell's -c), where one more -D
+    /// changes nothing.
+    pub fn takes_mark(cmd: &std::process::Command) -> bool {
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        args.last().is_some_and(|f| f.ends_with(".c")) && args.iter().any(|a| a == "-c") && !args.iter().any(|a| a == "-E" || a == "cpp-output" || a == "/c")
+    }
+
+    /// `cmd` again with `arg` before its last argument (the file).
+    pub fn with_mark_arg(cmd: &std::process::Command, arg: &str) -> std::process::Command {
+        let mut args: Vec<std::ffi::OsString> = cmd.get_args().map(|a| a.to_os_string()).collect();
+        let at = args.len().saturating_sub(1);
+        args.insert(at, arg.into());
+        let mut c = std::process::Command::new(cmd.get_program());
+        c.args(args);
+        for (k, v) in cmd.get_envs() {
+            match v {
+                Some(v) => c.env(k, v),
+                None => c.env_remove(k),
+            };
+        }
+        if let Some(d) = cmd.get_current_dir() {
+            c.current_dir(d);
+        }
+        c
+    }
+
     pub struct Seen {
         pub mark: String,
         /// The file compiled (the command's last argument).
@@ -3968,13 +4070,24 @@ mod cc_run {
             Seen { mark: format!("{}-{n}", std::process::id()), file: file.to_string(), known: Vec::new(), looks: 0 }
         }
 
+        #[cfg(test)]
+        pub fn for_mark(file: &str, mark: &str) -> Seen {
+            Seen { mark: mark.to_string(), file: file.to_string(), known: Vec::new(), looks: 0 }
+        }
+
         /// The running processes of this compile, in its process group or not.
         pub fn pids(&self) -> Vec<libc::pid_t> {
             let named = |pid: &libc::pid_t| {
                 let file = self.file.as_bytes();
                 file.is_empty() || std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.windows(file.len()).any(|w| w == file))
             };
-            super::marked(RUN, &self.mark).into_iter().filter(named).collect()
+            let mut pids = super::marked(RUN, &self.mark);
+            for pid in super::with_arg(&mark_arg(&self.mark)) {
+                if !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+            pids.into_iter().filter(named).collect()
         }
 
         /// The marked processes, for the compiler's time (asked about once
@@ -4000,6 +4113,17 @@ fn marked(var: &str, value: &str) -> Vec<libc::pid_t> {
     all.filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
         .filter(|pid| *pid != std::process::id() as libc::pid_t)
         .filter(|pid| std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == mark.as_bytes())))
+        .collect()
+}
+
+/// The running processes (not this one) with the argument `arg` on their
+/// command line (readable for every process, whoever runs it).
+#[cfg(target_os = "linux")]
+fn with_arg(arg: &str) -> Vec<libc::pid_t> {
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
+        .filter(|pid| *pid != std::process::id() as libc::pid_t)
+        .filter(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.split(|b| *b == 0).any(|v| v == arg.as_bytes())))
         .collect()
 }
 
@@ -4855,8 +4979,9 @@ mod slow_tests {
         std::fs::write(
             &slow,
             format!(
-                "#!/bin/sh\ncase \" $* \" in *\" -E \"*) exec {c} \"$@\";; *\" -c \"*) exec setsid -w sh -c 'sleep 60; exec \"$0\" \"$@\"' {c} \"$@\";; esac\nexec {c} \"$@\"\n",
-                c = clang.display()
+                "#!/bin/sh\ncase \" $* \" in *\" -E \"*) exec {c} \"$@\";; *\" -c \"*) echo x >> {here}; exec setsid -w sh -c 'sleep 60; exec \"$0\" \"$@\"' {c} \"$@\";; esac\nexec {c} \"$@\"\n",
+                c = clang.display(),
+                here = dir.join("here.txt").display()
             ),
         )
         .unwrap();
@@ -4888,7 +5013,46 @@ mod slow_tests {
         }
         // None built lighter.
         assert!(!dir.join(LIGHT_LIST).exists() || std::fs::read_to_string(dir.join(LIGHT_LIST)).unwrap().trim().is_empty());
+        // Once a file was too slow here, files of its size are the PC's:
+        // each of this machine's compilers tried one at most (0.4.11: 524
+        // of 529 files sat 5 minutes here first).
+        let here = std::fs::read_to_string(dir.join("here.txt")).unwrap_or_default().lines().count();
+        let local = std::thread::available_parallelism().map_or(4, |n| n.get()).max(2) / 2;
+        assert!(here <= local, "{here} files tried here, {local} compilers here");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The compile's mark is on its command line too (a build container
+    /// that doesn't pass the environment on still shows the compiler's
+    /// processes, so its time is seen), only for a compile to an object.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_compile_mark_is_on_the_command_line() {
+        let mut c = Command::new("cc");
+        c.args(["-O2", "-c", "swrc_funcs_1.c"]);
+        assert!(cc_run::takes_mark(&c));
+        let mut e = Command::new("cc");
+        e.args(["-O2", "-E", "-o", "a.i", "swrc_funcs_1.c"]);
+        assert!(!cc_run::takes_mark(&e));
+        let mut pc = Command::new("clang");
+        pc.args(["-O2", "-c", "-x", "cpp-output", "-o", "job.o", "job.i"]);
+        assert!(!cc_run::takes_mark(&pc));
+        let mut sh = Command::new("sh");
+        sh.args(["-c", "exit 1"]);
+        assert!(!cc_run::takes_mark(&sh), "a shell's -c");
+        let m = cc_run::with_mark_arg(&c, "-D__SWRC_CC_RUN=1-2");
+        assert_eq!(m.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(), ["-O2", "-c", "-D__SWRC_CC_RUN=1-2", "swrc_funcs_1.c"], "the file stays last");
+        let mark = cc_run::Seen::new("swrc_kat_mark_probe.c").mark;
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 5", "sh", &cc_run::mark_arg(&mark), "swrc_kat_mark_probe.c"])
+            .env_clear()
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let seen = cc_run::Seen::for_mark("swrc_kat_mark_probe.c", &mark);
+        assert!(seen.pids().contains(&(child.id() as libc::pid_t)), "found by its command line, without its environment");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// A Steam Deck with a linked PC whose connections all break while the
@@ -5423,6 +5587,20 @@ mod slow_tests {
         run_parallel(&tool, &dir, &["wrong.c".to_string()], &flags, None, &|_| {}, &mut |_, _, _| {}).unwrap();
         FREE_FOR_TEST.with(|f| f.set(None));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An error a linked PC's compiler gives about the code sends the file
+    /// back to this machine's compiler (0.4.11: a Steam Deck's clang 18
+    /// headers, preprocessed there, were refused by the PC's newer clang);
+    /// a crash or running out of memory there goes through the usual retries.
+    #[test]
+    fn a_pc_code_error_is_compiled_here() {
+        assert!(pc_code_error("In file included from swrc_glue.c:204:\nmmintrin.h:531:12: error: invalid conversion between vector type '__m64' (vector of 1 'long long' value) and integer type 'int' of different size"));
+        assert!(pc_code_error("swrc_funcs_3.c:10:5: error: use of undeclared identifier 'b'"));
+        assert!(!pc_code_error("clang: error: unable to execute command: Killed\nLLVM ERROR: out of memory"));
+        assert!(!pc_code_error("PLEASE submit a bug report to https://x\nswrc_funcs_3.c:1:1: error: x"));
+        assert!(!pc_code_error(STOPPED_FOR_MEMORY));
+        assert!(!pc_code_error("Container homeport-build is not running."));
     }
 
     /// What isn't about the code is tried again: once in the queue (the

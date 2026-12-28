@@ -1622,6 +1622,9 @@ pub(crate) fn record_descriptors(
         && descriptor_infos_eq(b, buffer_infos)
         && image_infos_eq(i, image_infos)
     {
+        if super::trail::on() {
+            super::trail::same_descriptors();
+        }
         return;
     }
     // Texel buffer views (carried in `buffer_infos`), as the array Vulkan
@@ -1629,6 +1632,9 @@ pub(crate) fn record_descriptors(
     let mut texel: Vec<vk::BufferView> = Vec::new();
     let texel_types = [vk::DescriptorType::UNIFORM_TEXEL_BUFFER, vk::DescriptorType::STORAGE_TEXEL_BUFFER];
     let spans: Vec<_> = spans.collect();
+    if super::trail::on() {
+        super::trail::descriptors(buffer_infos, image_infos, &spans);
+    }
     texel.reserve(spans.iter().filter(|s| texel_types.contains(&s.1)).map(|s| s.4).sum());
     for (binding, ty, buffer, start, n) in spans {
         // `WriteDescriptorSet` only carries raw pointers. They remain valid
@@ -1829,6 +1835,16 @@ pub(crate) fn record_state_and_draw(
                 );
             }
         }
+        let trail = super::trail::on().then(|| {
+            super::trail::begin(dv, cb, pipeline, || {
+                format!(
+                    "draw {count}x{instances} first {first} base {base_vertex} indexed {:?} indirect {} vbs {:?}",
+                    index.map(|(b, o, t)| (vk::Handle::as_raw(b), o, t.as_raw())),
+                    indirect.is_some(),
+                    vbs.iter().map(|(s, b, o, n, st)| (*s, vk::Handle::as_raw(*b), *o, *n, *st)).collect::<Vec<_>>()
+                )
+            })
+        });
         match index {
             Some((b, o, t)) => {
                 if k.index != Some((b, o, t.as_raw())) {
@@ -1842,6 +1858,9 @@ pub(crate) fn record_state_and_draw(
                 }
             }
             None => dv.cmd_draw(cb, count, instances.max(1), first, base_instance),
+        }
+        if let Some(n) = trail {
+            super::trail::end(cb, n);
         }
     }
 }
@@ -2338,9 +2357,13 @@ impl Backend {
         unsafe {
             let dv = &self.dev.device;
             dv.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p.pipeline);
+            let trail = super::trail::on().then(|| super::trail::begin(dv, cb, p.pipeline, || format!("dispatch {groups:?} indirect {counts:?}")));
             match counts {
                 Some((buf, off)) => dv.cmd_dispatch_indirect(cb, buf, off),
                 None => dv.cmd_dispatch(cb, groups[0], groups[1], groups[2]),
+            }
+            if let Some(n) = trail {
+                super::trail::end(cb, n);
             }
         }
         crate::stats::span("dispatch: barrier", || self.barrier());

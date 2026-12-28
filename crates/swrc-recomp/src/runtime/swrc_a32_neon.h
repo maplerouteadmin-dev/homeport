@@ -584,10 +584,18 @@ SWRC_INLINE uint32_t swrc_a32_vldst(SwrcCpu *c, uint8_t *m, int load, int elems,
  * switches the host to round-to-nearest around itself. Flush-to-zero and
  * the default NaN are done in software (swrc_a32_lf / swrc_a32_fr). */
 #if defined(_M_X64) || defined(__x86_64__)
+#if defined(__GNUC__) || defined(__clang__)
+/* stmxcsr/ldmxcsr themselves: no <xmmintrin.h> (see SWRC_SETCSR in swrc_glue.c). */
+static inline unsigned swrc_a32_getcsr(void) { unsigned v; __asm__ __volatile__("stmxcsr %0" : "=m"(v)); return v; }
+static inline void swrc_a32_setcsr(unsigned v) { __asm__ __volatile__("ldmxcsr %0" : : "m"(v)); }
+#else
 #include <xmmintrin.h>
+#define swrc_a32_getcsr() _mm_getcsr()
+#define swrc_a32_setcsr(v) _mm_setcsr(v)
+#endif
 #define SWRC_A32_RN_BEGIN(c, fl) unsigned swrc_mx_ = 0; int swrc_rn_ = (fl) && (((c)->fpcr >> 22) & 3) != 0; \
-    if (swrc_rn_) { swrc_mx_ = _mm_getcsr(); _mm_setcsr(swrc_mx_ & ~0x6000u); }
-#define SWRC_A32_RN_END() if (swrc_rn_) _mm_setcsr(swrc_mx_)
+    if (swrc_rn_) { swrc_mx_ = swrc_a32_getcsr(); swrc_a32_setcsr(swrc_mx_ & ~0x6000u); }
+#define SWRC_A32_RN_END() if (swrc_rn_) swrc_a32_setcsr(swrc_mx_)
 #else
 #include <fenv.h>
 #define SWRC_A32_RN_BEGIN(c, fl) int swrc_mx_ = 0; int swrc_rn_ = (fl) && (((c)->fpcr >> 22) & 3) != 0; \

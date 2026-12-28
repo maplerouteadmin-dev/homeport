@@ -1413,6 +1413,14 @@ impl Cache {
 
     /// The pipeline for `key` (created on first use).
     pub fn get(&mut self, dev: &Device, key: &Key, stages: &[StageInput]) -> Result<Arc<Pipeline>, String> {
+        let r = self.get_inner(dev, key, stages);
+        if let Ok(p) = &r {
+            super::trail::name(p.pipeline, || format!("{} (streams {:?}{})", key.stages.join(" + "), key.streams, if p.linked { ", linked" } else { "" }));
+        }
+        r
+    }
+
+    fn get_inner(&mut self, dev: &Device, key: &Key, stages: &[StageInput]) -> Result<Arc<Pipeline>, String> {
         if let Some(p) = self.pipelines.get(key)
             && !p.linked
         {
@@ -1643,6 +1651,14 @@ impl Cache {
 
     /// The compute pipeline of a translated compute stage.
     pub fn get_compute(&mut self, dev: &Device, s: &StageInput) -> Result<Arc<Pipeline>, String> {
+        let r = self.get_compute_inner(dev, s);
+        if let Ok(p) = &r {
+            super::trail::name(p.pipeline, || s.key.to_string());
+        }
+        r
+    }
+
+    fn get_compute_inner(&mut self, dev: &Device, s: &StageInput) -> Result<Arc<Pipeline>, String> {
         if let Some(p) = self.compute.get(s.key) {
             return p.clone();
         }

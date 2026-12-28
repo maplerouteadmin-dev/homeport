@@ -1347,6 +1347,16 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // reported as 8 ms of GPU time at most, so it keeps 1280x720.
         crate::vk::counters::set_frame_cap_us(8_000);
         k.log_line("[quirks] Mario Tennis: counters are the GPU's, at most 8 ms a frame (SWRC_NO_GPU_COUNTERS=1: off, SWRC_GPU_FRAME_CAP_US=0: no limit)".to_string());
+        // Handheld (the Steam Deck) with a second controller, it saw the
+        // console's own controls and another controller connected at once
+        // and asked for controllers every few seconds (one player: the
+        // one-controller applet, 44 times in 7 minutes; two players: the
+        // Connect controllers screen over the match). The applet's answer
+        // now leaves only the chosen controllers connected, as a console's.
+        if !crate::env_flag!("SWRC_APPLET_KEEP_ALL") {
+            crate::input::applet_choice_connects();
+            k.log_line("[quirks] Mario Tennis: the controller applet's answer decides which controllers stay connected (SWRC_APPLET_KEEP_ALL=1: off)".to_string());
+        }
     }
     if k.program_id == ODYSSEY && !crate::env_flag!("SWRC_SMO_ASYNC") {
         // It renders its colour grading table (8x8x8, one draw into eight

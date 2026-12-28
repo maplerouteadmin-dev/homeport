@@ -4,6 +4,61 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.15 (unreleased)
+
+A small fix release: no new games. It fixes a failed build on the Steam
+Deck, two-player games on the Steam Deck, and a grey screen for game
+folders with Japanese (or other non-English) letters in their name.
+
+What is fixed:
+
+- **Steam Deck with "Compile on: My PC": Prepare no longer fails at the
+  very end.** After hours of building, one small file failed with
+  "invalid conversion between vector type '__m64'" (in mmintrin.h). The
+  Deck and the PC used different versions of the compiler, and one of
+  Homeport's own files used a part of it that changed between them. That
+  file no longer needs it, and if the PC's compiler ever refuses a file
+  again, the Deck now compiles that file itself instead of stopping the
+  whole build. Who it affects: Steam Deck players who let a PC help with
+  Prepare. If your build failed this way, press Prepare game again after
+  updating: the files that were already built are kept.
+- **Steam Deck with a PC helping: Prepare is much faster.** On some
+  SteamOS versions Homeport couldn't see the compiler working on the
+  Deck, so it stopped nearly every file after 5 minutes and sent it to
+  the PC to start again (the log said "1 s of compiler time, 300 s on
+  the clock"). Homeport now sees the compiler properly, and once one file
+  turns out too slow for the Deck, files that big and bigger go straight
+  to the PC.
+- **Two or more players on the Steam Deck (Game Mode).** In Game Mode
+  Steam gives every controller the same name ("Steam Virtual Gamepad"),
+  so Homeport mixed them up: player 2 kept dropping back to "press a
+  button", and both controllers shared one set of settings. Each
+  controller now keeps its own player and settings, the Connect
+  controllers screen names them apart ("Steam Deck controls", "Xbox
+  controller", numbered when two are alike), a controller that drops out for a moment keeps its
+  place for 5 seconds, and a controller no longer shows up twice.
+- **Mario Tennis Aces with two or more controllers in handheld mode:** the
+  "Connect controllers" screen kept popping up every few seconds, in menus
+  and in matches. Now only the controllers you chose there stay
+  connected, as on a console, and the screen stays away.
+- **Game folders with Japanese or other non-English letters in their
+  name (Windows): grey screen with music.** Golf Story in a folder named
+  "Golf Story ゴルフストーリー" played its music over a grey picture,
+  because Homeport's shader translator got the folder's name garbled and
+  couldn't make any of the game's shaders. Names in any language work
+  now (accents and emoji too). No need to prepare the game again or to
+  rename the folder.
+
+Also new (for helping with bug reports):
+
+- **GPU trail, for "GPU lost" / "GPU page fault" crashes:** set
+  `SWRC_GPU_TRAIL=1` and the log names the last draws the graphics card
+  was working on when it gave up, with their shaders and buffers (with
+  AMD's markers on Radeon cards). It is off unless you turn it on, and
+  changes nothing when off. We may ask AMD Radeon players who see Breath of
+  the Wild stop on a "GPU page fault" to run with it. `SWRC_AMD_LIMITS=1`
+  (for testing on other cards) uses AMD's buffer sizes.
+
 ## 0.4.14 (unreleased)
 
 Two new games, Homeport and your games in your language, and a sign

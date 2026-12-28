@@ -70,6 +70,7 @@ pub fn lose_at(frame: u64) {
 }
 
 fn report() {
+    super::trail::report();
     let g = FAULT.lock().unwrap_or_else(|p| p.into_inner());
     let Some(d) = g.as_ref() else {
         eprintln!("[vk] GPU lost; this driver can't say why");

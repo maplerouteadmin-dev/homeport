@@ -597,23 +597,34 @@ impl InputSettings {
 /// A connected gamepad as seen by the assignment logic.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PadInfo {
+    /// Its settings key (see padslots::pad_key).
     pub id: String,
     pub name: String,
+    /// What the player sees it called (Steam's name for the real
+    /// controller behind a virtual one, else the friendly name).
+    pub label: String,
 }
 
 /// Players for the connected gamepads, in connection order: a saved setting
-/// wins (matched by id, each entry used once); otherwise pads take players
-/// 1, 2, 3... in order, skipping players already given to saved pads.
+/// wins (matched by id, each entry used once; a Steam virtual gamepad's
+/// id has Steam's slot, and an entry saved with the bare UUID still fits
+/// it if no entry has the full id); otherwise pads take players 1, 2, 3...
+/// in order, skipping players already given to saved pads.
 pub fn assign_players(settings: &InputSettings, pads: &[PadInfo]) -> Vec<u8> {
     let mut used_entries = vec![false; settings.gamepads.len()];
-    let mut out: Vec<Option<u8>> = pads
-        .iter()
-        .map(|p| {
-            let i = settings.gamepads.iter().enumerate().position(|(i, g)| !used_entries[i] && g.id == p.id)?;
-            used_entries[i] = true;
-            Some(settings.gamepads[i].player)
-        })
-        .collect();
+    let mut out: Vec<Option<u8>> = vec![None; pads.len()];
+    for exact in [true, false] {
+        for (o, p) in out.iter_mut().zip(pads) {
+            if o.is_some() || p.id.is_empty() {
+                continue;
+            }
+            let fits = |g: &GamepadSetting| if exact { g.id == p.id } else { g.id == crate::padslots::key_uuid(&p.id) && g.id != p.id };
+            if let Some(i) = settings.gamepads.iter().enumerate().position(|(i, g)| !used_entries[i] && fits(g)) {
+                used_entries[i] = true;
+                *o = Some(settings.gamepads[i].player);
+            }
+        }
+    }
     let mut taken: Vec<u8> = out.iter().flatten().copied().filter(|p| *p > 0).collect();
     let mut next = 1u8;
     for slot in out.iter_mut().filter(|s| s.is_none()) {
@@ -779,6 +790,15 @@ mod cursor {
     pub fn release() {}
 }
 
+/// Steam's names for its virtual gamepads, by slot: the file Steam names in
+/// `SteamVirtualGamepadInfo` for the games it starts (SDL reads it too).
+fn read_steam_names() -> Vec<crate::padslots::SteamSlot> {
+    std::env::var_os("SteamVirtualGamepadInfo")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| crate::padslots::parse_steam_info(&t))
+        .unwrap_or_default()
+}
+
 /// All host input devices for one window.
 pub struct Devices {
     pub settings: InputSettings,
@@ -825,10 +845,15 @@ pub struct Devices {
     /// The players chosen last time the game asked: device order is player
     /// order, and devices that didn't join drive no one. Lasts the session.
     party: Option<Vec<Joiner>>,
-    /// Each controller's place this session: one that goes away leaves its
-    /// place for the next to connect, so a pad that drops out and comes
-    /// back is the same player again.
-    slots: Vec<Option<gilrs::GamepadId>>,
+    /// Each controller's place this session, by a stable key (padslots.rs):
+    /// a pad that drops out and comes back is the same player again, and
+    /// for a moment its player stays connected.
+    slots: crate::padslots::PadSlots<gilrs::GamepadId>,
+    /// Steam's virtual gamepad slots: the real controllers' names, vendors
+    /// and products (SteamVirtualGamepadInfo).
+    steam_names: Vec<crate::padslots::SteamSlot>,
+    /// SDL_GAMECONTROLLER_IGNORE_DEVICES: real controllers Steam turned virtual.
+    steam_ignore: Vec<(u16, u16)>,
     /// Game > amiibo's list (the amiibo folder's files when it opened):
     /// each file, the figure's name and what it is.
     amiibo_files: Vec<(PathBuf, String, String)>,
@@ -970,7 +995,11 @@ impl Devices {
             keyboard_open: false,
             joining: None,
             party: None,
-            slots: Vec::new(),
+            slots: Default::default(),
+            steam_names: read_steam_names(),
+            steam_ignore: std::env::var("SDL_GAMECONTROLLER_IGNORE_DEVICES")
+                .map(|v| crate::padslots::parse_ignore_list(&v))
+                .unwrap_or_default(),
             amiibo_files: Vec::new(),
             typed: Default::default(),
             held_dir: None,
@@ -1120,64 +1149,99 @@ impl Devices {
 
     fn refresh_pads(&mut self) {
         let Some(g) = self.gilrs.as_mut() else { return };
+        let mut changed = false;
         while let Some(ev) = g.next_event() {
             match ev.event {
                 gilrs::EventType::Connected => {
                     let pad = g.gamepad(ev.id);
-                    eprintln!("swrc: controller connected: {}", pad.name());
+                    eprintln!("swrc: controller connected: {} ({})", pad.name(), pad.os_name());
+                    changed = true;
                 }
-                gilrs::EventType::Disconnected => eprintln!("swrc: controller disconnected"),
+                gilrs::EventType::Disconnected => {
+                    eprintln!("swrc: controller disconnected: {}", g.gamepad(ev.id).os_name());
+                    changed = true;
+                }
                 gilrs::EventType::ButtonPressed(button, _) => self.pad_presses.push((ev.id, button)),
                 _ => {}
             }
         }
-        let connected: Vec<gilrs::GamepadId> = g.gamepads().filter(|(_, p)| p.is_connected()).map(|(id, _)| id).collect();
-        // Places: a pad that went away frees its place; a new one takes the
-        // first free place, else a new one at the end.
-        for slot in self.slots.iter_mut() {
-            if slot.is_some_and(|id| !connected.contains(&id)) {
-                *slot = None;
-            }
+        if changed {
+            self.steam_names = read_steam_names();
         }
-        for id in &connected {
-            if !self.slots.contains(&Some(*id)) {
-                match self.slots.iter_mut().find(|s| s.is_none()) {
-                    Some(free) => *free = Some(*id),
-                    None => self.slots.push(Some(*id)),
-                }
-            }
+        use crate::padslots::{hidden_by_steam, is_steam_virtual, pad_key, steam_slot};
+        let steam_present = g
+            .gamepads()
+            .any(|(_, p)| p.is_connected() && is_steam_virtual(p.vendor_id(), p.product_id(), p.os_name()));
+        // (id, key, Steam slot), Steam's pads first in slot order (as SDL
+        // lists them), then the others as gilrs has them.
+        let mut connected: Vec<(gilrs::GamepadId, String, Option<u32>)> = g
+            .gamepads()
+            // (The real pads behind Steam's: the ones Steam's environment
+            // lists, and the ones its slot file names.)
+            .filter(|(_, p)| {
+                let behind: Vec<(u16, u16)> = self.steam_ignore.iter().copied().chain(self.steam_names.iter().map(|s| (s.vendor, s.product))).collect();
+                p.is_connected() && !hidden_by_steam(p.vendor_id(), p.product_id(), steam_present, &behind)
+            })
+            .map(|(id, p)| {
+                let uuid: String = p.uuid().iter().map(|b| format!("{b:02x}")).collect();
+                let slot = is_steam_virtual(p.vendor_id(), p.product_id(), p.os_name()).then(|| steam_slot(p.os_name())).flatten();
+                (id, pad_key(&uuid, slot), slot)
+            })
+            .collect();
+        connected.sort_by_key(|(_, _, slot)| slot.unwrap_or(u32::MAX));
+        let keyed: Vec<(gilrs::GamepadId, String)> = connected.iter().map(|(id, k, _)| (*id, k.clone())).collect();
+        let before = self.slots.ids();
+        self.slots.update(&keyed, std::time::Instant::now());
+        if self.slots.ids() != before {
+            eprintln!("swrc: controller places: {:?}", self.slots.ids());
         }
         // The pads in place order.
         self.pads = self
             .slots
-            .iter()
+            .ids()
+            .into_iter()
             .flatten()
             .map(|id| {
-                let p = g.gamepad(*id);
-                let uuid: String = p.uuid().iter().map(|b| format!("{b:02x}")).collect();
+                let p = g.gamepad(id);
+                let (key, slot) = connected.iter().find(|(c, ..)| *c == id).map(|(_, k, s)| (k.clone(), *s)).unwrap_or_default();
+                let steam_name = slot.and_then(|s| self.steam_names.iter().find(|n| n.slot == s && !n.name.is_empty()).map(|n| n.name.clone()));
+                let label = match steam_name {
+                    Some(n) => friendly_pad_name(&n),
+                    None if is_steam_virtual(p.vendor_id(), p.product_id(), p.os_name()) => "Steam controller".to_string(),
+                    None => friendly_pad_name(p.name()),
+                };
                 (
-                    *id,
+                    id,
                     PadInfo {
-                        id: uuid,
+                        id: key,
                         name: p.name().to_string(),
+                        label,
                     },
                 )
             })
             .collect();
     }
 
+    /// The pads' labels, told apart where equal.
+    fn pad_labels(&self) -> Vec<String> {
+        let l: Vec<(usize, String)> = self.pads.iter().map(|(id, info)| (self.slot_of(*id), info.label.clone())).collect();
+        crate::padslots::distinct_labels(&l)
+    }
+
     /// The place of a connected pad.
     fn slot_of(&self, id: gilrs::GamepadId) -> usize {
-        self.slots.iter().position(|s| *s == Some(id)).unwrap_or(usize::MAX)
+        self.slots.place_of(id).unwrap_or(usize::MAX)
     }
 
     /// The saved setting of pad `index`, or one with its defaults.
     fn pad_setting(&self, index: usize) -> GamepadSetting {
         let info = &self.pads[index].1;
+        let legacy = crate::padslots::key_uuid(&info.id);
         self.settings
             .gamepads
             .iter()
             .find(|g| g.id == info.id)
+            .or_else(|| self.settings.gamepads.iter().find(|g| g.id == legacy))
             .cloned()
             .unwrap_or_else(|| GamepadSetting {
                 id: info.id.clone(),
@@ -1194,15 +1258,13 @@ impl Devices {
     fn pad_setting_mut(&mut self, index: usize) -> &mut GamepadSetting {
         let info = self.pads[index].1.clone();
         if !self.settings.gamepads.iter().any(|g| g.id == info.id) {
+            // Starts from what it used before (a setting saved by UUID only).
+            let mut new = self.pad_setting(index);
             let (_, current) = self.players();
-            self.settings.gamepads.push(GamepadSetting {
-                id: info.id.clone(),
-                name: info.name.clone(),
-                player: current[index],
-                layout: Layout::Auto,
-                prompts: Default::default(),
-                bindings: Default::default(),
-            });
+            new.id = info.id.clone();
+            new.name = info.name.clone();
+            new.player = current[index];
+            self.settings.gamepads.push(new);
         }
         self.settings.gamepads.iter_mut().find(|g| g.id == info.id).unwrap()
     }
@@ -1225,13 +1287,28 @@ impl Devices {
     /// Players for (keyboard, each pad) as played now: the party's order
     /// while one was chosen, else the settings.
     fn live_players(&self) -> (u8, Vec<u8>) {
-        let (kb, pads) = self.players();
-        let Some(party) = &self.party else { return (kb, pads) };
+        let (kb, by_place) = self.place_players();
+        (kb, self.pads.iter().map(|(id, _)| by_place.get(self.slot_of(*id)).copied().unwrap_or(0)).collect())
+    }
+
+    /// Players for (keyboard, each place) as played now.
+    fn place_players(&self) -> (u8, Vec<u8>) {
+        let (kb, by_place) = self.players_by_place();
+        let Some(party) = &self.party else { return (kb, by_place) };
         let player = |j: Joiner| party.iter().position(|p| *p == j).map(|i| i as u8 + 1).unwrap_or(0);
-        (
-            player(Joiner::Keyboard),
-            self.pads.iter().map(|(id, _)| player(Joiner::Pad(self.slot_of(*id)))).collect(),
-        )
+        (player(Joiner::Keyboard), (0..self.slots.len()).map(|i| player(Joiner::Pad(i))).collect())
+    }
+
+    /// Players whose controller went away a moment ago: they stay
+    /// connected (with no input) for padslots::GRACE.
+    fn held_players(&self) -> Vec<u8> {
+        let (_, by_place) = self.place_players();
+        self.slots
+            .held(std::time::Instant::now())
+            .into_iter()
+            .filter_map(|i| by_place.get(i).copied())
+            .filter(|p| *p > 0)
+            .collect()
     }
 
     /// The "Connect controllers" screen's input: presses join, player 1
@@ -1278,34 +1355,45 @@ impl Devices {
             .iter()
             .map(|j| match j {
                 Joiner::Keyboard => "Keyboard".to_string(),
-                Joiner::Pad(slot) => self
-                    .pads
-                    .iter()
-                    .find(|(p, _)| self.slot_of(*p) == *slot)
-                    .map(|(_, i)| i.name.clone())
-                    .unwrap_or_default(),
+                Joiner::Pad(slot) => {
+                    let labels = self.pad_labels();
+                    self.pads
+                        .iter()
+                        .position(|(p, _)| self.slot_of(*p) == *slot)
+                        .map(|i| labels[i].clone())
+                        .unwrap_or_else(|| "(reconnecting)".to_string())
+                }
             })
             .collect()
     }
 
     /// Players for (keyboard, each pad), current settings applied.
     fn players(&self) -> (u8, Vec<u8>) {
+        let (kb, by_slot) = self.players_by_place();
+        let pads = self.pads.iter().map(|(id, _)| by_slot.get(self.slot_of(*id)).copied().unwrap_or(0)).collect();
+        (kb, pads)
+    }
+
+    /// Players for (keyboard, each place), current settings applied.
+    fn players_by_place(&self) -> (u8, Vec<u8>) {
         // Assigned over the places, a free one standing in for its pad (so
         // the others keep their numbers while it is away).
+        // (An away pad's place keeps its key, so its saved player too.)
         let infos: Vec<PadInfo> = self
             .slots
-            .iter()
-            .map(|s| match s.and_then(|id| self.pads.iter().find(|(p, _)| *p == id)) {
+            .ids()
+            .into_iter()
+            .zip(self.slots.keys())
+            .map(|(s, key)| match s.and_then(|id| self.pads.iter().find(|(p, _)| *p == id)) {
                 Some((_, info)) => info.clone(),
                 None => PadInfo {
-                    id: String::new(),
+                    id: key.unwrap_or_default(),
                     name: String::new(),
+                    label: String::new(),
                 },
             })
             .collect();
-        let by_slot = assign_players(&self.settings, &infos);
-        let pads = self.pads.iter().map(|(id, _)| by_slot.get(self.slot_of(*id)).copied().unwrap_or(0)).collect();
-        (self.settings.keyboard.player, pads)
+        (self.settings.keyboard.player, assign_players(&self.settings, &infos))
     }
 
     fn set_pad_player(&mut self, index: usize, player: u8) {
@@ -1548,6 +1636,11 @@ impl Devices {
         }
         for (i, player) in pad_players.iter().enumerate() {
             samples.push((*player, self.pad_sample(i)));
+        }
+        // A controller that dropped out a moment ago: its player is still
+        // there (no input), so the game doesn't ask for controllers again.
+        for player in self.held_players() {
+            samples.push((player, (0, (0, 0), (0, 0))));
         }
         self.update_prompts(&pad_players);
         let mut merged = merge(&samples);
@@ -2158,8 +2251,9 @@ impl Devices {
                 lines.push((ROWS_TITLE.to_string(), false));
                 lines.push((String::new(), false));
                 lines.push((format!("Keyboard & mouse            {}", label(kb)), sel == 0));
+                let labels = self.pad_labels();
                 for (i, (_, info)) in self.pads.iter().enumerate() {
-                    let name = friendly_pad_name(&info.name);
+                    let name = &labels[i];
                     let layout = resolve_layout(self.pad_setting(i).layout, &info.name);
                     let tag = match layout {
                         Layout::Labels => "labels",
@@ -2383,6 +2477,7 @@ mod tests {
         PadInfo {
             id: id.into(),
             name: id.into(),
+            label: id.into(),
         }
     }
 
@@ -2407,6 +2502,28 @@ mod tests {
         s.gamepads.push(g("b", 1));
         s.gamepads.push(g("c", 0));
         assert_eq!(assign_players(&s, &[pad("a"), pad("b"), pad("c")]), [2, 1, 0]);
+    }
+
+    #[test]
+    fn steam_virtual_pads_with_one_name_are_two_players() {
+        // Two Steam Virtual Gamepads: one UUID, told apart by Steam's slot.
+        let (a, b) = (crate::padslots::pad_key("28de", Some(0)), crate::padslots::pad_key("28de", Some(1)));
+        let mut s = InputSettings::default();
+        assert_eq!(assign_players(&s, &[pad(&a), pad(&b)]), [1, 2]);
+        // A setting saved before ids had the slot (bare UUID, player 1)
+        // fits one of them; the other still gets its own player.
+        s.gamepads.push(GamepadSetting {
+            id: "28de".into(),
+            name: "Steam Virtual Gamepad".into(),
+            player: 1,
+            layout: Layout::Auto,
+            prompts: Default::default(),
+            bindings: Default::default(),
+        });
+        assert_eq!(assign_players(&s, &[pad(&a), pad(&b)]), [1, 2]);
+        // A place with no key (never the case for an away pad, whose place
+        // keeps its key) takes no saved setting.
+        assert_eq!(assign_players(&s, &[pad(""), pad(&b)]), [2, 1]);
     }
 
     #[test]

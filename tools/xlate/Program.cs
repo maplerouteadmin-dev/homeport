@@ -291,8 +291,13 @@ static class SwrcXlate
     {
         if (args.Length == 1 && args[0] == "--serve")
         {
+            // UTF-8 both ways, not the console's code page: a game folder with
+            // Japanese in its name gave paths that didn't exist (Golf Story).
+            var utf8 = new System.Text.UTF8Encoding(false);
+            var input = new StreamReader(Console.OpenStandardInput(), utf8);
+            var output = new StreamWriter(Console.OpenStandardOutput(), utf8) { AutoFlush = false };
             string line;
-            while ((line = Console.ReadLine()) != null)
+            while ((line = input.ReadLine()) != null)
             {
                 if (line.Length == 0) continue;
                 string key = "?", err;
@@ -306,8 +311,8 @@ static class SwrcXlate
                     err = Translate(job, o);
                 }
                 catch (Exception e) { err = $"{e.GetType().Name}: {e.Message.Split('\n')[0]}"; }
-                Console.WriteLine(err == null ? $"ok {key}" : $"fail {key} {err}");
-                Console.Out.Flush();
+                output.Write((err == null ? $"ok {key}" : $"fail {key} {err}") + "\n");
+                output.Flush();
             }
             return 0;
         }

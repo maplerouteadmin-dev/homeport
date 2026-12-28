@@ -201,7 +201,16 @@ void swrc_return_to(SwrcCpu *c, uint8_t *m, uint64_t addr) {
  * FZ on around their physics. MXCSR is per host thread, as FPCR is per
  * guest thread. */
 #if defined(_M_X64) || defined(__x86_64__)
+#if defined(__GNUC__) || defined(__clang__)
+/* ldmxcsr itself, not _mm_setcsr: <xmmintrin.h> brings <mmintrin.h>, whose
+ * MMX builtins clang 20 removed. A file preprocessed with an older clang's
+ * headers (a Steam Deck's, compiled on a linked PC) then failed there
+ * ("invalid conversion between vector type '__m64' ..."). */
+#define SWRC_SETCSR(v) do { unsigned swrc_csr_ = (v); __asm__ __volatile__("ldmxcsr %0" : : "m"(swrc_csr_)); } while (0)
+#else
 #include <xmmintrin.h>
+#define SWRC_SETCSR(v) _mm_setcsr(v)
+#endif
 #endif
 void swrc_set_fpcr(SwrcCpu *c, uint32_t v) {
     c->fpcr = v;
@@ -209,7 +218,7 @@ void swrc_set_fpcr(SwrcCpu *c, uint32_t v) {
     static const unsigned rc[4] = { 0x0000u, 0x4000u, 0x2000u, 0x6000u }; /* RN RP RM RZ */
     unsigned m = 0x1F80u | rc[(v >> 22) & 3];
     if (v & (1u << 24)) m |= 0x8040u; /* FTZ | DAZ */
-    _mm_setcsr(m);
+    SWRC_SETCSR(m);
 #endif
 }
 

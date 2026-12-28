@@ -509,6 +509,9 @@ pub struct NpadConfig {
     /// exchanges two: party play hands the controller that pressed L and R
     /// to the resident who asked).
     pub entry_of: [usize; MAX_PLAYERS],
+    /// What the controller applet's last answer left connected (only with
+    /// applet_choice_connects).
+    pub chosen: Option<AppletChoice>,
 }
 
 pub const NPAD_ENTRIES: usize = 10;
@@ -542,6 +545,52 @@ pub fn idle_handheld_samples() {
 static HANDHELD_DOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn handheld_when_docked() {
     HANDHELD_DOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The controller applet's answer decides what stays connected, as on a
+/// console (quirks.rs): the players who were chosen (No1 to No n), the
+/// console's own controls only when they are the one chosen controller;
+/// every other controller is away until the game asks again. Mario Tennis
+/// Aces on a Steam Deck (handheld: player 1 is also the Handheld npad)
+/// saw the handheld controls and another controller at once and asked for
+/// controllers again every few seconds, in menus and in matches.
+static APPLET_CHOICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn applet_choice_connects() {
+    APPLET_CHOICE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What the controller applet's last answer left connected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppletChoice {
+    /// Npads No1 to No `players` stay connected.
+    pub players: usize,
+    /// The Handheld npad stays connected.
+    pub handheld: bool,
+}
+
+impl AppletChoice {
+    /// From an answer: `players` joined (None: cancelled, nothing changes),
+    /// `selected` the npad id a one-player answer names (0x20 = Handheld).
+    pub fn from_answer(players: Option<u8>, single: bool, selected: u32) -> Option<AppletChoice> {
+        let n = players? as usize;
+        Some(if (single || n == 1) && selected == 0x20 {
+            AppletChoice { players: 0, handheld: true }
+        } else {
+            AppletChoice { players: n.max(1), handheld: false }
+        })
+    }
+}
+
+/// Records the controller applet's answer (applet.rs), where it decides
+/// what stays connected (applet_choice_connects).
+pub fn applet_answered(players: Option<u8>, single: bool, selected: u32) {
+    if !APPLET_CHOICE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if let Some(c) = AppletChoice::from_answer(players, single, selected) {
+        eprintln!("[hid] controller applet: npads No1-No{} stay connected{}", c.players, if c.handheld { ", and the handheld controls" } else { "" });
+        npad_config().chosen = Some(c);
+    }
 }
 
 /// The console's own controls (the Handheld npad) stay disconnected in
@@ -597,6 +646,7 @@ impl Default for NpadConfig {
             connected: [false; NPAD_ENTRIES],
             dropped: [false; NPAD_ENTRIES],
             entry_of: std::array::from_fn(|i| i),
+            chosen: None,
         }
     }
 }
@@ -726,7 +776,8 @@ impl HidWriter {
         // and switches to handheld assignment, over and over.)
         let handheld_ok = !NO_HANDHELD.load(std::sync::atomic::Ordering::Relaxed)
             && (crate::graphics::handheld() || HANDHELD_DOCKED.load(std::sync::atomic::Ordering::Relaxed))
-            && cfg.style_set.is_none_or(|s| s & STYLE_HANDHELD != 0) && cfg.ids.as_ref().is_none_or(|ids| ids.contains(&0x20));
+            && cfg.style_set.is_none_or(|s| s & STYLE_HANDHELD != 0) && cfg.ids.as_ref().is_none_or(|ids| ids.contains(&0x20))
+            && cfg.chosen.is_none_or(|c| c.handheld);
         // `player` is the npad entry here; the controller driving it is
         // the host player assigned to it (swaps exchange them).
         for player in 0..MAX_PLAYERS {
@@ -748,6 +799,8 @@ impl HidWriter {
                 cfg.dropped[player] = false;
             }
             let full = if cfg.dropped[player] { None } else { full };
+            // Not chosen by the controller applet's last answer: away.
+            let full = if cfg.chosen.is_some_and(|c| player >= c.players) { None } else { full };
             let style = player_style(cfg, player);
             let (full, (st, device, attrs, lifos)) = match style {
                 Some(s) => (full, s),
@@ -1128,6 +1181,36 @@ mod tests {
         assert_eq!(held[1], button::B);
         assert_eq!(held[2], button::UP | button::STICK_L_UP);
         assert_eq!(held_by(&script, 30), [0; MAX_PLAYERS]);
+    }
+
+    #[test]
+    fn the_controller_applets_answer_decides_who_stays_connected() {
+        // Cancelled: nothing changes.
+        assert_eq!(AppletChoice::from_answer(None, true, 0), None);
+        // One controller, No1 chosen: the handheld controls go away.
+        assert_eq!(AppletChoice::from_answer(Some(1), true, 0), Some(AppletChoice { players: 1, handheld: false }));
+        // One controller, the handheld chosen: No1 and the rest go away.
+        assert_eq!(AppletChoice::from_answer(Some(1), true, 0x20), Some(AppletChoice { players: 0, handheld: true }));
+        // Two players: No1 and No2, no handheld.
+        assert_eq!(AppletChoice::from_answer(Some(2), false, 0), Some(AppletChoice { players: 2, handheld: false }));
+        // Three controllers on the host, two chosen: the third is away.
+        let mut mem = GuestMemory::new().unwrap();
+        let shm = 0x10_0000;
+        mem.map(shm, 0x40000, state::SHARED, perm::RW).unwrap();
+        let entry = |p: u64| shm + NPAD + p * NPAD_ENTRY;
+        let input = InputState::default();
+        input.set_player(1, Some((0, (0, 0), (0, 0))));
+        input.set_player(2, Some((button::A, (0, 0), (0, 0))));
+        let mut w = HidWriter::default();
+        let mut cfg = NpadConfig { chosen: AppletChoice::from_answer(Some(2), false, 0), ..Default::default() };
+        w.update_with(&mut mem, shm, &input, &mut cfg);
+        assert_eq!(mem.read_u32(entry(0) + STYLE_SET).unwrap(), STYLE_FULL_KEY);
+        assert_eq!(mem.read_u32(entry(1) + STYLE_SET).unwrap(), STYLE_FULL_KEY);
+        assert_eq!(mem.read_u32(entry(2) + STYLE_SET).unwrap(), 0);
+        // (Its buttons don't bring it back, unlike a game's DisconnectNpad.)
+        w.update_with(&mut mem, shm, &input, &mut cfg);
+        assert_eq!(mem.read_u32(entry(2) + STYLE_SET).unwrap(), 0);
+        assert_eq!(mem.read_u32(entry(8) + STYLE_SET).unwrap(), 0);
     }
 
     #[test]

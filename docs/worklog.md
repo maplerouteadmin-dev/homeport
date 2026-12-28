@@ -4012,3 +4012,33 @@ Both games rebased onto 0.4.11 and moved from UNRELEASED to supported
 - **Steam Deck:** Super Mario Galaxy 2 (Linux build from WSL): the title and
   the file select at 60 fps, 1.2 GB of graphics memory at most.
 - Animal Crossing and Shield boot at 30 fps with the final build.
+
+### Local multiplayer on the Steam Deck (28 December, padfix-0415)
+
+Report: Mario Tennis Aces 2P/4P Free Play on a Deck in Game Mode, 0.4.11:
+Connect controllers every 5-30 s, both players "Steam Virtual Gamepad", P2
+back to "press a button".
+- In Game Mode every pad is a Steam virtual gamepad (evdev 28de:11ff,
+  version 1, name "Microsoft X-Box 360 pad N", N = Steam's slot): gilrs
+  names them all "Steam Virtual Gamepad" with one UUID. Settings (by
+  UUID) merged them. Steam also leaves the real pad visible next to its
+  virtual one (a uinput test pad got "pad 1" and stayed listed itself);
+  Steam sets SDL_GAMECONTROLLER_IGNORE_DEVICES and SteamVirtualGamepadInfo
+  for games so SDL hides the real ones and names the virtual ones.
+- The popups: handheld mode makes player 1 also the Handheld npad, and
+  Tennis, seeing the handheld controls and another controller at once,
+  calls the controller applet again and again. PC headless, two players:
+  handheld 44 one-controller requests in 7 minutes (1P Free Play), 27
+  two-player requests with 2P chosen; docked 0. On a console the applet's
+  answer disconnects the controllers not chosen.
+- Fix: padslots.rs (key = UUID + Steam slot, places kept by key, 5 s
+  grace with the player still connected, real pads behind Steam's hidden,
+  names from Steam's slot file, equal names numbered) and, for Tennis
+  only, the applet answer leaves No1..No n connected (handheld only when
+  it is the one chosen; SWRC_APPLET_KEEP_ALL=1 off).
+- Deck (windowed, fake Steam pads 28de:11ff that Steam ignores; real
+  Steam-taken test pads can't be pressed: Steam's own UI gets the
+  presses): old build 70 requests in 4 minutes of menus; fixed build 2
+  requests in the whole run (the two the player asked for), join screen
+  "Xbox controller 3/4", split-screen match, each virtual pad re-created
+  mid-match without a request.

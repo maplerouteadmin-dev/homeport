@@ -1033,6 +1033,13 @@ impl Backend {
                 })
             });
         let res = super::draw::Resources::new(&dev)?;
+        if super::trail::wanted() {
+            let has_marker = unsafe { dev.instance.enumerate_device_extension_properties(dev.physical) }
+                .unwrap_or_default()
+                .iter()
+                .any(|e| e.extension_name_as_c_str() == Ok(c"VK_AMD_buffer_marker"));
+            super::trail::init(&dev, has_marker.then(|| ash::amd::buffer_marker::Device::new(&dev.instance, &dev.device)));
+        }
         let geo_on = cfg!(target_os = "linux") && !dev.import_all && !crate::env_flag!("SWRC_NO_GEOMETRY_CACHE");
         let gpuprof = super::gpuprof::GpuProf::new(d, SLOTS, dev.limits.timestamp_period);
         if let Some(p) = &gpuprof {

@@ -25,6 +25,7 @@ pub mod record;
 pub mod room;
 pub mod shader;
 pub mod target;
+pub mod trail;
 pub mod updates;
 
 use ash::vk;
@@ -722,6 +723,7 @@ impl Device {
             (feedback_loop, c"VK_EXT_attachment_feedback_loop_layout"),
             (feedback_loop, c"VK_KHR_dynamic_rendering_local_read"),
             (device_fault, c"VK_EXT_device_fault"),
+            (trail::wanted() && has(c"VK_AMD_buffer_marker"), c"VK_AMD_buffer_marker"),
             (gpl, c"VK_KHR_pipeline_library"),
             (gpl, c"VK_EXT_graphics_pipeline_library"),
             (subtrace::wanted() && has(c"VK_EXT_calibrated_timestamps"), c"VK_EXT_calibrated_timestamps"),
@@ -828,7 +830,15 @@ impl Device {
             .push_next(&mut v11_props)
             .push_next(&mut v13_props);
         unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
-        let limits = props2.properties.limits;
+        let mut limits = props2.properties.limits;
+        // SWRC_AMD_LIMITS=1: the buffer ranges of AMD's GPUs (4 GB uniform
+        // and storage buffers; NVIDIA's uniform ones stop at 64 KB), to
+        // follow AMD's paths on another GPU (with validation).
+        if crate::env_flag!("SWRC_AMD_LIMITS") {
+            limits.max_uniform_buffer_range = u32::MAX;
+            limits.max_storage_buffer_range = u32::MAX;
+            eprintln!("[vk] SWRC_AMD_LIMITS: uniform and storage buffer ranges as on AMD GPUs");
+        }
         // Subgroups of 32 for the titles that need them (`set_warp32`), where
         // the GPU can be asked for them and wouldn't use 32 by itself.
         let warp32 = if WARP32.load(std::sync::atomic::Ordering::Relaxed)

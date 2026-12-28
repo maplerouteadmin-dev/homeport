@@ -45,6 +45,7 @@ pub mod net;
 pub mod not_run;
 pub mod nvn;
 pub mod panics;
+pub mod padslots;
 pub mod party;
 pub mod playlock;
 pub mod present;

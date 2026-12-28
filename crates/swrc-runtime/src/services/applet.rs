@@ -738,6 +738,7 @@ impl LibraryApplet {
                 let req = controller_request().unwrap_or_default();
                 let n = crate::input::CONNECTED_PLAYERS.load(std::sync::atomic::Ordering::Relaxed);
                 let n = if req.single { 1 } else { (n as u8).clamp(req.min, req.max) };
+                crate::input::applet_answered(Some(n), req.single, selected_npad());
                 crate::party::result(Some(n), selected_npad())
             }
             _ => vec![0u8; 0x10],
@@ -872,6 +873,7 @@ impl Service for LibraryApplet {
                                 Some(n) => eprintln!("[swrc] applet: controllers: {n} players joined"),
                                 None => eprintln!("[swrc] applet: controllers: cancelled"),
                             }
+                            crate::input::applet_answered(players, false, 0);
                             output.lock().unwrap_or_else(|e| e.into_inner()).push_back(crate::party::result(players, 0));
                             out.signal();
                             finished.signal();

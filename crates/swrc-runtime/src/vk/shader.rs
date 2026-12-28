@@ -604,6 +604,29 @@ fn parse_res(json: &[u8]) -> Result<Translated, String> {
     })
 }
 
+/// `json` with every character past ASCII written as a \u escape: the
+/// request line is plain ASCII whatever code page swrc_xlate reads its input
+/// in. (.NET on Windows read it in the console's code page, so a game folder
+/// with Japanese in its name gave paths that didn't exist, and every shader
+/// translated in play failed: Golf Story ゴルフストーリー, a grey screen.)
+fn ascii_json(json: &str) -> std::borrow::Cow<'_, str> {
+    if json.is_ascii() {
+        return json.into();
+    }
+    let mut out = String::with_capacity(json.len() + 16);
+    for c in json.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for u in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{u:04x}"));
+            }
+        }
+    }
+    out.into()
+}
+
 struct Service {
     child: Child,
     stdin: ChildStdin,
@@ -613,10 +636,12 @@ struct Service {
 impl Service {
     /// One request, one answer line. An error: the process is gone.
     fn ask(&mut self, req: &str) -> std::io::Result<String> {
-        writeln!(self.stdin, "{req}")?;
+        writeln!(self.stdin, "{}", ascii_json(req))?;
         self.stdin.flush()?;
-        let mut line = String::new();
-        self.stdout.read_line(&mut line)?;
+        let mut bytes = Vec::new();
+        self.stdout.read_until(b'\n', &mut bytes)?;
+        // (An older swrc_xlate answers in the console's code page.)
+        let line = String::from_utf8_lossy(&bytes).into_owned();
         // (Cut off, or nothing at all: it ended.)
         if !line.ends_with('\n') {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
@@ -1385,6 +1410,15 @@ fn preload(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_to_the_translator_are_ascii() {
+        let req = serde_json::json!({ "out": "G:\\Homeport Games\\Golf Story ゴルフストーリー\\shader_cache\\tmp-1-0", "k": "😀" }).to_string();
+        let line = ascii_json(&req);
+        assert!(line.is_ascii());
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), serde_json::from_str::<serde_json::Value>(&req).unwrap());
+        assert!(matches!(ascii_json("{\"a\":1}"), std::borrow::Cow::Borrowed(_)));
+    }
 
     fn program(sph0: u32, length: u32, c1: u32) -> (Vec<u8>, Vec<u8>) {
         let mut control = vec![0u8; CONTROL_SIZE];
