@@ -464,6 +464,11 @@ fn run_step(cli: &Path, args: &[OsString], play: Option<&Path>, env: &[(String, 
         .args(args)
         .envs(env.iter().cloned())
         .env("SWRC_PROGRESS", "1")
+        // Nothing to read: with Homeport started from Konsole, a step's
+        // tools got the terminal, and the Steam Deck's container launcher,
+        // reading it from a compile's process group, was stopped by the
+        // system for good (0.4.15: Deck-only builds never ended).
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]

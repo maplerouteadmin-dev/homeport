@@ -419,6 +419,7 @@ impl Hle {
         crate::la_jobs::install(&mut h);
         crate::dread::install(&mut h);
         crate::acnh_miles::install(&mut h);
+        crate::totk_pick::install(&mut h);
         crate::smo::install(&mut h);
         crate::fiber::install(&mut h);
         crate::quirks::install_hooks(&mut h);

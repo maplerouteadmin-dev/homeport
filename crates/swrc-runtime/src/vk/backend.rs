@@ -116,6 +116,35 @@ struct Mirror {
     version: u64,
 }
 
+/// A storage buffer kept in GPU memory (set_resident_storage).
+struct Resident {
+    buffer: vk::Buffer,
+    _memory: vk::DeviceMemory,
+    /// The CPU write count when guest memory was last copied in.
+    writes: u64,
+    /// Guest memory must be copied in (new, or the CPU wrote it, or a draw
+    /// used guest memory in place meanwhile).
+    stale: bool,
+    /// Bound since the last copy back to guest memory.
+    used: bool,
+}
+
+static RESIDENT_STORAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game, where guest memory is imported (a PC): storage buffers stay in
+/// GPU memory, copied in from guest memory when the CPU has written it, and
+/// copied back at the end of every submission they were used in (so a CPU
+/// that waits for the GPU reads the results). Tears of the Kingdom's
+/// lighting pass adds atomically into one in a loop: 65 ms a frame in system
+/// memory. SWRC_NO_RESIDENT_STORAGE=1: off; SWRC_RESIDENT_STORAGE=1: on.
+pub fn set_resident_storage(on: bool) {
+    RESIDENT_STORAGE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn resident_storage_on() -> bool {
+    (RESIDENT_STORAGE.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_RESIDENT_STORAGE")) && !crate::env_flag!("SWRC_NO_RESIDENT_STORAGE")
+}
+
 const MIRROR_CHANGES: u8 = 4;
 
 /// Unions spans closer than `gap`.
@@ -572,6 +601,8 @@ pub struct Backend {
     pending_reads: Vec<PendingRead>,
     /// Pool base -> its GPU copy (None: could not be made).
     mirrors: crate::fasthash::FastMap<u64, Option<Mirror>>,
+    /// Storage buffers kept in GPU memory (set_resident_storage), by guest range.
+    resident: std::collections::HashMap<(u64, u64), Resident>,
     /// The CPU-written images' spans as of the last poll (`poll_writes`).
     poll_cache: PollCache,
     /// Pool pages written by the GPU before the pool was mirrored.
@@ -1092,6 +1123,7 @@ impl Backend {
             chunk_draws: 0,
             chunk_frame: (0, 0),
             mirrors: Default::default(),
+            resident: Default::default(),
             poll_cache: PollCache::default(),
             gpu_written: Vec::new(),
             ranges: Default::default(),
@@ -1276,6 +1308,7 @@ impl Backend {
         if !self.recording {
             return;
         }
+        self.flush_resident();
         self.copy_watched();
         self.end_rendering();
         // (Updates kept back until now, written by `end_rendering`.)
@@ -2682,8 +2715,9 @@ impl Backend {
     ) -> Result<bool, String> {
         let Some(img) = self.images.get(&key) else { return Ok(false) };
         let level = level.min(img.levels.saturating_sub(1));
-        // A decoded ASTC image no longer has the guest's block layout.
-        if img.astc {
+        // A decoded ASTC image no longer has the guest's block layout; nor
+        // has 16-bit depth kept as float (target::set_depth16_float).
+        if img.astc || (img.surface.format == 0x32 && img.format == vk::Format::D32_SFLOAT) {
             return Ok(false);
         }
         if img.depth && depth_converts(img.surface.format, img.format) {
@@ -2855,7 +2889,9 @@ impl Backend {
         let f = img.surface.format;
         let same_bytes = super::target::vk_format(f).is_some_and(|(v, _)| v == img.format);
         let converted = img.depth && depth_converts(f, img.format);
-        if img.astc || !(same_bytes || converted) || r.d > 1 {
+        // (Tears of the Kingdom's 16-bit depth kept as a 32-bit float: not
+        // the guest's bytes.)
+        if img.astc || !(same_bytes || converted) || (f == 0x32 && img.format == vk::Format::D32_SFLOAT) || r.d > 1 {
             return Ok(false);
         }
         let (bw, bh) = super::target::block_dims(f);
@@ -3159,6 +3195,107 @@ impl Backend {
         Ok((m.buffer, addr - base))
     }
 
+    /// The GPU copy of storage buffer [addr, addr + size) to bind, if it is
+    /// current (set_resident_storage); None: bind guest memory this time.
+    pub(super) fn resident_storage(&mut self, mem: &GuestMemory, addr: u64, size: u64) -> Option<(vk::Buffer, u64)> {
+        if size == 0 || !self.dev.import_all || !resident_storage_on() || !crate::memory::tracks_writes() {
+            return None;
+        }
+        // In an imported pool, or nothing to copy from.
+        self.res.guest_in_place(&self.dev, mem, addr, size)?;
+        // Within a larger one (bound with other sizes): that one, so that
+        // every draw sees the others' writes.
+        if !self.resident.contains_key(&(addr, size))
+            && let Some(r) = self.resident_reader(addr, size)
+        {
+            return Some(r);
+        }
+        if !self.resident.contains_key(&(addr, size)) {
+            let d = &self.dev.device;
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+            let buffer = unsafe { d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None) }.ok()?;
+            let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+            let mt = self.dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            let memory = unsafe { d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) }.ok()?;
+            unsafe { d.bind_buffer_memory(buffer, memory, 0) }.ok()?;
+            if self.resident.is_empty() {
+                eprintln!("[vk] storage buffers are kept in GPU memory (SWRC_NO_RESIDENT_STORAGE=1: off)");
+            }
+            self.resident.insert(
+                (addr, size),
+                Resident {
+                    buffer,
+                    _memory: memory,
+                    writes: 0,
+                    stale: true,
+                    used: false,
+                },
+            );
+        }
+        let r = self.resident.get_mut(&(addr, size)).unwrap();
+        if !r.stale && !crate::memory::unwritten_since(addr, size, r.writes) {
+            r.stale = true;
+        }
+        if r.stale {
+            // Copied in at the end of this submission (no copies inside a
+            // render pass); guest memory meanwhile.
+            return None;
+        }
+        r.used = true;
+        Some((r.buffer, 0))
+    }
+
+    /// A storage buffer the shader only reads: the GPU copy of a buffer
+    /// that holds it (`resident_storage`), when there is an up-to-date one,
+    /// for what other draws of this submission wrote there (else read in
+    /// guest memory, until the copy back at the end of the submission).
+    pub(super) fn resident_reader(&mut self, addr: u64, size: u64) -> Option<(vk::Buffer, u64)> {
+        if self.resident.is_empty() || size == 0 {
+            return None;
+        }
+        let (&(base, _), r) = self.resident.iter_mut().find(|((b, n), r)| *b <= addr && addr + size <= b + n && !r.stale)?;
+        if !crate::memory::unwritten_since(base, size + (addr - base), r.writes) {
+            return None;
+        }
+        r.used = true;
+        Some((r.buffer, addr - base))
+    }
+
+    /// At the end of a submission: GPU copies of storage buffers used in it
+    /// go back to guest memory, stale ones are brought up to date.
+    fn flush_resident(&mut self) {
+        if self.resident.is_empty() {
+            return;
+        }
+        let todo: Vec<((u64, u64), bool)> = self.resident.iter().filter(|(_, r)| r.used || r.stale).map(|(k, r)| (*k, r.stale)).collect();
+        if todo.is_empty() {
+            return;
+        }
+        let Some(mem) = self.mem_view.take() else { return };
+        self.barrier();
+        let writes = crate::memory::write_count();
+        for ((addr, size), stale) in todo {
+            let Ok((guest, off)) = self.res.guest_written(&self.dev, &mem, addr, size) else { continue };
+            let r = self.resident.get_mut(&(addr, size)).unwrap();
+            let buffer = r.buffer;
+            if stale {
+                r.stale = false;
+                r.writes = writes;
+            }
+            r.used = false;
+            let cb = self.cmd();
+            unsafe {
+                if stale {
+                    self.d().cmd_copy_buffer(cb, guest, buffer, &[vk::BufferCopy { src_offset: off, dst_offset: 0, size }]);
+                } else {
+                    self.d().cmd_copy_buffer(cb, buffer, guest, &[vk::BufferCopy { src_offset: 0, dst_offset: off, size }]);
+                }
+            }
+        }
+        self.barrier();
+        self.mem_view = Some(mem);
+    }
+
     fn make_mirror(&mut self, mem: &GuestMemory, base: u64, size: u64) -> Option<Mirror> {
         // Only pools the GPU can read in place (imported) are mirrored.
         let (src, _) = self.res.guest(&self.dev, mem, base, size).ok()?;
@@ -3264,6 +3401,18 @@ impl Backend {
     fn update_on_gpu(&mut self, mem: &GuestMemory, addr: u64, data: &[u8]) -> bool {
         let n = data.len() & !3;
         if n == 0 || n > 0x1_0000 || !addr.is_multiple_of(4) {
+            return false;
+        }
+        // Where draws read copies of their uniform buffers, taken as they
+        // are recorded (super::draw::copy_uniforms on a PC), the update is
+        // a write to guest memory now (false: the caller makes it): later
+        // draws' copies have it, earlier draws keep theirs. Made on the GPU
+        // into memory the copies had been taken from, it never reached them,
+        // and draws used constants from some earlier time (Tears of the
+        // Kingdom: a HUD shadow quad drawn with a lighting pass's full-screen
+        // matrix and colour, a blurred purple blob over the middle of the
+        // picture; on its loading screens a blurred band).
+        if self.dev.import_all && super::draw::copy_uniforms() && mem.is_mapped(addr, n as u64) {
             return false;
         }
         let Some((buf, off)) = self.res.guest_in_place(&self.dev, mem, addr, n as u64) else {

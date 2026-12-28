@@ -2041,6 +2041,14 @@ fn prepare(
             None => return Err(format!("{} could not be translated for its bound state", s.key)),
         }
     }
+    let mut blends = blends;
+    if crate::vk::shader::mask_unwritten()
+        && let Some(map) = order.iter().find(|s| s.program.stage == ShaderStage::Fragment).and_then(|s| s.spirv.frag_out_map)
+    {
+        for (i, b) in blends.iter_mut().enumerate() {
+            b.mask &= map.checked_shr(4 * i as u32).unwrap_or(0) & 0xF;
+        }
+    }
     let key = Key {
         stages: order.iter().map(|s| s.key.to_string()).collect(),
         attribs,

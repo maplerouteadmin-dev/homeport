@@ -100,7 +100,7 @@ pub fn set_import_written(on: bool) {
 }
 
 fn import_written_wanted() -> bool {
-    IMPORT_WRITTEN.load(std::sync::atomic::Ordering::Relaxed)
+    IMPORT_WRITTEN.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_IMPORT_WRITTEN")
 }
 
 static WRITES_IMPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -153,6 +153,41 @@ pub fn layered_targets() -> bool {
 }
 
 static STORAGE_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static CUSTOM_BORDERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sampler border colours other than transparent black, opaque black and
+/// opaque white are kept (VK_EXT_custom_border_color) instead of rounded
+/// to the nearest of those three. Tears of the Kingdom samples its grass map
+/// with a (0.5, 0.5, 0.5, 0.5) border. Per game (quirks.rs), before the
+/// device is made; SWRC_CUSTOM_BORDERS=1 for any, SWRC_NO_CUSTOM_BORDERS=1 off.
+pub fn set_custom_borders(on: bool) {
+    CUSTOM_BORDERS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn custom_borders() -> bool {
+    (CUSTOM_BORDERS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_CUSTOM_BORDERS")) && !crate::env_flag!("SWRC_NO_CUSTOM_BORDERS")
+}
+
+static LAST_VERTEX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_VERTEX_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Flat (not interpolated) values come from a primitive's last vertex, as
+/// on the console, not Vulkan's first (VK_EXT_provoking_vertex). Per game
+/// (quirks.rs), before the device is made; SWRC_LAST_VERTEX=1 for any,
+/// SWRC_NO_LAST_VERTEX=1 off.
+pub fn set_last_vertex(on: bool) {
+    LAST_VERTEX.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn last_vertex_wanted() -> bool {
+    (LAST_VERTEX.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_LAST_VERTEX")) && !crate::env_flag!("SWRC_NO_LAST_VERTEX")
+}
+
+/// The device was made with last-vertex flat values (pipelines ask for them).
+pub fn last_vertex() -> bool {
+    LAST_VERTEX_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 static EMPTY_TARGETS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -525,6 +560,8 @@ pub struct Device {
     /// colour target it writes, each pixel what earlier draws left there.
     /// Only made use of by titles with `self_reads`.
     pub feedback_loop: bool,
+    /// VK_EXT_custom_border_color (only for titles with `custom_borders`).
+    pub custom_border: bool,
     /// VK_EXT_graphics_pipeline_library with fast linking: a new pipeline is
     /// linked on the spot from shader libraries compiled ahead (see
     /// pipeline::Libraries) while the optimised one is built in the
@@ -699,6 +736,19 @@ impl Device {
                     && p.graphics_pipeline_library_fast_linking != 0
                     && p.graphics_pipeline_library_independent_interpolation_decoration != 0
             };
+        let custom_border = custom_borders() && has(c"VK_EXT_custom_border_color") && {
+            let mut f = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+            unsafe { instance.get_physical_device_features2(physical, &mut f2) };
+            f.custom_border_colors != 0 && f.custom_border_color_without_format != 0
+        };
+        let provoking = last_vertex_wanted() && has(c"VK_EXT_provoking_vertex") && {
+            let mut f = vk::PhysicalDeviceProvokingVertexFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+            unsafe { instance.get_physical_device_features2(physical, &mut f2) };
+            f.provoking_vertex_last != 0
+        };
+        LAST_VERTEX_ON.store(provoking, std::sync::atomic::Ordering::Relaxed);
         // What the GPU choked on, told when it is lost (fault.rs).
         let device_fault = has(c"VK_EXT_device_fault") && {
             let mut f = vk::PhysicalDeviceFaultFeaturesEXT::default();
@@ -724,6 +774,8 @@ impl Device {
             (feedback_loop, c"VK_KHR_dynamic_rendering_local_read"),
             (device_fault, c"VK_EXT_device_fault"),
             (trail::wanted() && has(c"VK_AMD_buffer_marker"), c"VK_AMD_buffer_marker"),
+            (custom_border, c"VK_EXT_custom_border_color"),
+            (provoking, c"VK_EXT_provoking_vertex"),
             (gpl, c"VK_KHR_pipeline_library"),
             (gpl, c"VK_EXT_graphics_pipeline_library"),
             (subtrace::wanted() && has(c"VK_EXT_calibrated_timestamps"), c"VK_EXT_calibrated_timestamps"),
@@ -787,6 +839,9 @@ impl Device {
         let mut fbl = vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::default().attachment_feedback_loop_layout(true);
         let mut lr = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default().dynamic_rendering_local_read(true);
         let mut flt = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+        let mut cbc = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default()
+            .custom_border_colors(true)
+            .custom_border_color_without_format(true);
         let mut gplf = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
@@ -812,6 +867,13 @@ impl Device {
         }
         if device_fault {
             info = info.push_next(&mut flt);
+        }
+        if custom_border {
+            info = info.push_next(&mut cbc);
+        }
+        let mut pv = vk::PhysicalDeviceProvokingVertexFeaturesEXT::default().provoking_vertex_last(true);
+        if provoking {
+            info = info.push_next(&mut pv);
         }
         if gpl {
             info = info.push_next(&mut gplf);
@@ -887,6 +949,7 @@ impl Device {
             minmax: v12.sampler_filter_minmax != 0,
             precise_queries: core.occlusion_query_precise != 0,
             feedback_loop,
+            custom_border,
             gpl,
             budget: has(c"VK_EXT_memory_budget"),
         })

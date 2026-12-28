@@ -326,6 +326,26 @@ impl Service for Simple {
             // Animal Crossing checks the island's size before a new
             // resident moves in.
             ("IApplicationFunctions", 25) => Reply::ok().u64(0),
+            // CreateCacheStorage(index, size, journal size) -> (target
+            // media, required size): the cache storage is a host folder
+            // (fs.rs, cache_<index>), on the system memory, nothing more
+            // needed. Tears of the Kingdom makes one at start; answered
+            // "none" it asked to erase data, over and over.
+            // (Tears of the Kingdom only, for now: other titles keep the
+            // unknown-command answer they were tested with.)
+            ("IApplicationFunctions", 27) if ctx.program_id & !0xF == crate::quirks::TEARS_OF_THE_KINGDOM => {
+                let index = req.arg_u32(0) & 0xFFFF;
+                if let Some(root) = super::save_root() {
+                    let dir = root.join(format!("{:016x}", ctx.program_id & !0xF)).join(format!("cache_{index}"));
+                    if let Err(e) = std::fs::create_dir_all(&dir) {
+                        ctx.log.push(format!("[swrc] am: cannot create {}: {e}", dir.display()));
+                    }
+                }
+                Reply::ok().u32(1).u32(0).u64(0)
+            }
+            // GetCacheStorageMax -> (largest index, largest journal size)
+            ("IApplicationFunctions", 29) if ctx.program_id & !0xF == crate::quirks::TEARS_OF_THE_KINGDOM => Reply::ok().u32(16).u32(0).u64(SAVE_DATA_SIZE),
+
             ("IApplicationFunctions", 26) => Reply::ok().u64(SAVE_DATA_SIZE).u64(SAVE_DATA_SIZE / 4),
             // IApplicationFunctions::GetGpuErrorDetectedSystemEvent (130) and
             // GetFriendInvitationStorageChannelEvent (140): events that never

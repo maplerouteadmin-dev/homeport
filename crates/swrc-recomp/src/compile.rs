@@ -2471,6 +2471,10 @@ fn run_parallel(
                         c.current_dir(dir).args(flags).arg(src);
                         let me = std::sync::Arc::new(RunningCompiler { src: src.to_string(), started: std::time::Instant::now(), stop: Default::default() });
                         running.lock().unwrap().push(me.clone());
+                        // With a linked PC, a compiler here that isn't
+                        // using the processor is stopped and the PC takes
+                        // the file; alone, it is left to finish.
+                        IDLE_TO_PC.with(|p| p.set(flow.0.lock().unwrap().remotes > 0));
                         let result = run_watched(c, limit, Some(&me.stop));
                         running.lock().unwrap().retain(|r| !std::sync::Arc::ptr_eq(r, &me));
                         // What it took (or had when it ran out of heap: at
@@ -3576,6 +3580,67 @@ pub(crate) fn run_limited(cmd: Command, limit: Option<Limit>) -> std::io::Result
     run_watched(cmd, limit, None)
 }
 
+thread_local! {
+    /// Set by run_parallel while a linked PC helps: a compiler here that is
+    /// past its limit by the clock with hardly any time seen is stopped as
+    /// before, and the PC compiles the file. Otherwise it is left to finish.
+    static IDLE_TO_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How long a compile's processes may all be stopped by the system before
+/// the file fails (see run_watched).
+#[cfg(all(target_os = "linux", not(test)))]
+const STOPPED_FAILS: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(all(target_os = "linux", test))]
+const STOPPED_FAILS: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A process of this compile in the stopped state (T or t), as "<pid>
+/// (<name>)", while none of them is running.
+#[cfg(target_os = "linux")]
+fn stopped_process(child: &std::process::Child, seen: &mut Seen) -> Option<String> {
+    let group = child.id() as u64;
+    let outside = seen.outside().to_vec();
+    let mut stopped = None;
+    for e in std::fs::read_dir("/proc").ok()?.flatten() {
+        let name = e.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<libc::pid_t>().ok()) else { continue };
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else { continue };
+        let Some(close) = stat.rfind(')') else { continue };
+        let f: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+        let ours = f.get(2).and_then(|g| g.parse::<u64>().ok()) == Some(group) || outside.contains(&pid);
+        if !ours {
+            continue;
+        }
+        match f.first().copied() {
+            Some("T") | Some("t") => {
+                let comm = stat.find('(').map_or("?", |o| &stat[o + 1..close]);
+                stopped.get_or_insert(format!("{pid} ({comm})"));
+            }
+            // Gone but not yet waited for: not a sign either way.
+            Some("Z") | Some("X") => {}
+            _ => return None,
+        }
+    }
+    stopped
+}
+
+/// The error for a compile whose processes the system stopped.
+#[cfg(target_os = "linux")]
+fn stopped_words(file: &str, what: &str) -> String {
+    format!(
+        "{file}: fatal error: the compiler was stopped by the system (process {what}, stopped for over a minute) and can't finish. Close Homeport, start it again from its menu entry or with `./swrc-gui < /dev/null` in Konsole, and press Prepare game: what is done is kept."
+    )
+}
+
+/// The error for a compile that showed no sign of life for `still`.
+fn idle_words(file: &str, wall: std::time::Duration, still: std::time::Duration) -> String {
+    format!(
+        "{file}: fatal error: the compiler did nothing for {} min ({:.0} s on the clock: no compiler time used, no output written), so Homeport stopped it. Press Prepare game again: what is done is kept.",
+        still.as_secs() / 60,
+        wall.as_secs_f64()
+    )
+}
+
 /// What run_watched says of a compiler it stopped because `stop` was set
 /// (memory ran out, see Valve): not a failure of the file.
 const STOPPED_FOR_MEMORY: &str = "stopped to free memory";
@@ -3617,6 +3682,15 @@ pub(crate) fn run_watched(mut cmd: Command, limit: Option<Limit>, stop: Option<&
         cmd = cc_run::with_mark_arg(&cmd, &cc_run::mark_arg(&seen.mark));
     }
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    // Nothing to read: a compiler needs no input, and the Steam Deck's
+    // container launcher (podman exec --interactive) reads it all the same.
+    // With Homeport started from a terminal (Konsole, as docs/steam-deck.md
+    // says), that was the terminal: read from a process group of its own
+    // (below), the system stopped the launcher ("stopped (tty input)")
+    // after clang had written the object, so no compile on the Deck ever
+    // ended (0.4.15, SteamOS 3.10: swrc_glue.c at "1 s of compiler time"
+    // for 20 minutes, again lighter, then at -O0).
+    cmd.stdin(std::process::Stdio::null());
     // Its own process group, so stopping it reaches everything it started
     // on this side (wrappers, gcc's cc1, the portable compiler's clang).
     // Killing only the first process left the compiler running for hours,
@@ -3641,6 +3715,14 @@ pub(crate) fn run_watched(mut cmd: Command, limit: Option<Limit>, stop: Option<&
     }
     // For the log: the file (the last argument).
     let name = cmd.get_args().last().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+    // The object it writes (-o, or the file's name with .o where it runs),
+    // a sign of life when the compiler's time isn't seen.
+    let object = {
+        let args: Vec<_> = cmd.get_args().collect();
+        let named = args.iter().position(|a| *a == "-o").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+        let named = named.or_else(|| Path::new(&name).file_name().map(|f| Path::new(f).with_extension("o")));
+        named.map(|o| cmd.get_current_dir().map_or(o.clone(), |d| d.join(&o)))
+    };
     #[cfg(target_os = "linux")]
     cmd.env(cc_run::RUN, &seen.mark);
     #[cfg(not(target_os = "linux"))]
@@ -3674,6 +3756,13 @@ pub(crate) fn run_watched(mut cmd: Command, limit: Option<Limit>, stop: Option<&
     let mut cpu = None;
     let mut polls = 0u32;
     let mut said_busy = false;
+    let mut said_idle = false;
+    // Signs of life of a compiler whose time isn't seen: its time as
+    // measured or its object file changed (when last).
+    let (mut life_cpu, mut life_obj, mut lively) = (None, None, std::time::Duration::ZERO);
+    // Since when every process of it has been stopped by the system.
+    #[cfg(target_os = "linux")]
+    let mut frozen: Option<std::time::Instant> = None;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             #[cfg(windows)]
@@ -3684,13 +3773,57 @@ pub(crate) fn run_watched(mut cmd: Command, limit: Option<Limit>, stop: Option<&
             stop_tree(&mut child, &seen);
             return Ok(Some((false, STOPPED_FOR_MEMORY.to_string())));
         }
+        // Stopped by the system (state T: a read of the terminal from a
+        // process group of its own, or a stop signal): it can't go on by
+        // itself, whatever limit, and no lighter try helps. A minute of it
+        // (a moment's stop from outside passes) fails the file with the
+        // reason.
+        #[cfg(target_os = "linux")]
+        if polls.is_multiple_of(25) {
+            match stopped_process(&child, &mut seen) {
+                Some(what) if frozen.is_some_and(|t| t.elapsed() >= STOPPED_FAILS) => {
+                    stop_tree(&mut child, &seen);
+                    return Ok(Some((false, stopped_words(&name, &what))));
+                }
+                Some(_) => {
+                    frozen.get_or_insert_with(std::time::Instant::now);
+                }
+                None => frozen = None,
+            }
+        }
+        polls += 1;
         if let Some(l) = limit {
             // The compiler's own time, about once a second.
             if polls.is_multiple_of(5) {
                 cpu = cpu_time(&child, &mut seen);
+                let obj = object.as_ref().and_then(|o| std::fs::metadata(o).ok()).map(|m| (m.len(), m.modified().ok()));
+                if cpu != life_cpu || obj != life_obj {
+                    (life_cpu, life_obj, lively) = (cpu, obj, started.elapsed());
+                }
             }
-            polls += 1;
             let wall = started.elapsed();
+            // Over the limit by the clock, but hardly any compiler time
+            // seen: not slow code, so a lighter try can't be quicker (0.4.15:
+            // swrc_glue.c, a quick file, went lighter and then to -O0 with
+            // "1 s of compiler time", stuck each time). It is left to finish
+            // while it shows signs of life (or the linked PC takes it, see
+            // IDLE_TO_PC); with none for the clock limit, it fails.
+            if over_limit(l, wall, cpu) && !cpu.is_some_and(|c| c * 20 >= wall) && !IDLE_TO_PC.with(|p| p.get()) {
+                if wall.saturating_sub(lively) >= l.wall {
+                    stop_tree(&mut child, &seen);
+                    return Ok(Some((false, idle_words(&name, wall, wall.saturating_sub(lively)))));
+                }
+                if !said_idle {
+                    said_idle = true;
+                    let used = cpu.map_or("no".to_string(), |c| format!("{:.0} s of", c.as_secs_f64()));
+                    eprintln!(
+                        "{name}: {:.0} s on the clock and {used} compiler time seen here: it is left to finish with its optimisation, not started again",
+                        wall.as_secs_f64()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                continue;
+            }
             if over_limit(l, wall, cpu) {
                 let used = cpu.map_or("unknown".to_string(), |c| format!("{:.0} s", c.as_secs_f64()));
                 eprintln!("{name}: taking too long this way ({used} of compiler time, {:.0} s on the clock): trying it another way", wall.as_secs_f64());
@@ -4141,7 +4274,8 @@ fn run_compiler(mut cmd: Command, dir: &Path, sources: &[String], ext: &str, pro
         .collect();
     let total: u64 = watch.iter().map(|w| w.1).sum();
     let started = std::time::SystemTime::now();
-    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    // No input for it either (see run_watched: the Deck's container launcher reads it).
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             Error::Compile(if cfg!(windows) {
@@ -5405,15 +5539,16 @@ mod slow_tests {
         end("mem");
         // Past its limit, and deaf to TERM: killed.
         let t = std::time::Instant::now();
+        // (Doing nothing for its whole limit: it fails, not built again.)
         let r = run_limited(cmd("limit", "trap \"\" TERM;"), Some(Limit::wall(std::time::Duration::from_secs(1))));
-        assert!(matches!(r, Ok(None)), "{r:?}");
+        assert!(matches!(&r, Ok(Some((false, t))) if t.contains("did nothing")), "{r:?}");
         assert_eq!(left("limit"), 1);
         assert!(t.elapsed() < std::time::Duration::from_secs(12), "{:?}", t.elapsed());
         end("limit");
         // Another compile of the same build is left alone.
         let mut other = cmd("other", "").spawn().unwrap();
         let r = run_limited(cmd("limit2", ""), Some(Limit::wall(std::time::Duration::from_secs(1))));
-        assert!(matches!(r, Ok(None)), "{r:?}");
+        assert!(matches!(&r, Ok(Some((false, t))) if t.contains("did nothing")), "{r:?}");
         assert!(left("other") >= 3 && left("limit2") == 1);
         end("other");
         end("limit2");
@@ -5457,7 +5592,9 @@ mod slow_tests {
         let mut c = Command::new("cmd");
         c.args(["/c", "powershell", "-NoProfile", "-Command"]).arg(format!("Start-Sleep 6; Set-Content -LiteralPath '{}' x", mark.display()));
         let r = run_limited(c, Some(Limit::wall(std::time::Duration::from_secs(2))));
-        assert!(matches!(r, Ok(None)), "{r:?}");
+        // (Stopped as too slow, or as doing nothing: cmd's own time is all
+        // that is seen of it.)
+        assert!(matches!(&r, Ok(None)) || matches!(&r, Ok(Some((false, t))) if t.contains("did nothing")), "{r:?}");
         std::thread::sleep(std::time::Duration::from_secs(8));
         assert!(!mark.exists(), "the second process went on after the stop");
     }
@@ -5741,6 +5878,39 @@ mod slow_tests {
         let w = Limit::wall(m(5));
         assert!(over_limit(w, m(5), Some(m(1))));
         assert!(!over_limit(w, m(4), Some(m(1))));
+    }
+
+    /// A compiler that uses no processor time isn't built again lighter: it
+    /// is left to finish (0.4.15, a Steam Deck: swrc_glue.c went lighter,
+    /// then to -O0, at "1 s of compiler time"); stopped by the system, it
+    /// fails with the reason; it is given no input.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_idle_compiler_is_left_to_finish_and_a_stopped_one_fails() {
+        let dir = std::env::temp_dir().join(format!("swrc-idle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Waits 3 s (no compiler time), then writes its object: past the
+        // 1 s limit, within the 4 s on the clock without a sign of life.
+        let mut c = Command::new("sh");
+        c.current_dir(&dir).args(["-c", "sleep 3; echo x > idle.o", "cc", "idle.c"]);
+        let r = run_limited(c, Some(Limit::cpu(std::time::Duration::from_secs(1))));
+        assert!(matches!(&r, Ok(Some((true, _)))), "{r:?}");
+        // Stopped (as podman exec was by a read of the terminal): fails.
+        let t = std::time::Instant::now();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut c = Command::new("sh");
+        c.current_dir(&dir).args(["-c", "kill -STOP $$; echo x > stopped.o", "cc", "stopped.c"]);
+        let r = run_watched(c, Some(Limit::cpu(std::time::Duration::from_secs(60))), Some(&stop));
+        assert!(matches!(&r, Ok(Some((false, t))) if t.contains("stopped by the system")), "{r:?}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(30), "{:?}", t.elapsed());
+        assert!(!dir.join("stopped.o").exists());
+        // No input: what reads it reads nothing at once.
+        let mut c = Command::new("sh");
+        c.current_dir(&dir).args(["-c", "if read x; then echo had-input; else echo no-input; fi", "cc", "input.c"]);
+        let r = run_limited(c, Some(Limit::cpu(std::time::Duration::from_secs(60))));
+        assert!(matches!(&r, Ok(Some((true, t))) if t.contains("no-input")), "{r:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

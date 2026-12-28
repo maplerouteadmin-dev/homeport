@@ -17,7 +17,8 @@
 
 mod cmd;
 pub use cmd::set_pace_at_acquire;
-pub use cmd::{download_image, download_image_late, land_linear_targets, occlusion_on, set_command_fences, set_command_memory_wraps, set_count_small_blocks, set_texture_copies_to_memory, set_zero_layer_views_whole, set_linear_read_back, set_occlusion, set_whole_window};
+pub use cmd::set_exact_conditions;
+pub use cmd::{download_image, download_image_late, land_linear_targets, occlusion_on, set_called_lists_stay, set_command_fences, set_command_memory_wraps, set_stale_lists, set_count_small_blocks, set_texture_copies_to_memory, set_zero_layer_views_whole, set_linear_read_back, set_occlusion, set_whole_window};
 pub use draw::set_sampler_snapshot;
 pub use draw::{exact_depth_equal, follow_depth_direction, set_capture_runs};
 pub use cmd::{track, DELTA_AT, after_unlock, prebuild, PREBUILD_JOURNAL, pace_foreign_present, show_foreign_frame, last_job, texture_info, write_texture_rows};

@@ -67,8 +67,11 @@ a Deck, then several more for the rest. You only do this once per game
     only while it's open. In Konsole, in the `homeport-linux` folder:
 
     ```sh
-    systemd-inhibit --what=sleep:idle --why="Preparing a game" ./swrc-gui
+    systemd-inhibit --what=sleep:idle --why="Preparing a game" ./swrc-gui < /dev/null
     ```
+
+    On Homeport 0.4.15 and earlier the `< /dev/null` is needed; from 0.4.16
+    the command works either way.
 
   - or turn sleep off while plugged in. In Desktop Mode: System Settings >
     Power Management (Energy Saving), the **On AC Power** profile, untick

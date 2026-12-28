@@ -1,0 +1,61 @@
+# The Legend of Zelda: Tears of the Kingdom: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 28 December 2026:
+# SUPPORTED from 0.4.15 (support.rs TESTED). Update 1.5.0 plays on the PC at
+# about 30 fps: a new game from the opening, and a save on Great Sky Island.
+# Ultrahand grabs, moves and attaches objects and Link stays whole (command
+# lists the game still calls are kept: quirk called_lists_stay). The Steam
+# Deck has not been tried.
+# Needed: the recompile settings (games/0100f2c0115b6000.recomp.toml), its
+# zstd shader archives, the per-game settings in quirks.rs (Breath of the
+# Wild's and its own) and the Ultrahand / Recall hooks (totk_pick.rs).
+
+title_id = "0100F2C0115B6000"
+name = "The Legend of Zelda: Tears of the Kingdom"
+versions = ["1.5.0"]
+tested_version = "1.5.0"
+
+# Checkpoints: the scenes the game must reach and pass. status: pass /
+# fail / open (not yet checked).
+[[checkpoint]]
+name = "New game: the descent with Zelda, torch light on both, into the ruins below the castle"
+status = "pass"
+
+[[checkpoint]]
+name = "Autosave, and Continue after a restart"
+status = "pass"
+
+[[checkpoint]]
+name = "A save on Great Sky Island loads: cave walls drawn, no blurred band across the picture"
+status = "pass"
+
+[[checkpoint]]
+name = "Ascend through a ceiling and back"
+status = "pass"
+
+[[checkpoint]]
+name = "Ultrahand: grab an object, move it, attach it to another"
+status = "pass"
+
+[[checkpoint]]
+name = "Link looks right after an object held with Ultrahand is let go (his body used to turn invisible or into shards ~frame 3000)"
+status = "pass"
+
+[[checkpoint]]
+name = "Recall, Fuse and Autobuild"
+status = "open"
+
+[[checkpoint]]
+name = "The first shrine and the paraglider"
+status = "open"
+
+[[checkpoint]]
+name = "Sound checked by ear"
+status = "open"
+
+[[checkpoint]]
+name = "Soak: two hours unattended"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

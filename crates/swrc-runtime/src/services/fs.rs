@@ -210,6 +210,38 @@ impl FspSrv {
         self.save_root.join(format!("{program:016x}")).join(kind)
     }
 
+    /// SaveDataInfo records (0x60 bytes each) of the program's save folders
+    /// that exist: its users' saves and its cache storages (`cache_<index>`).
+    fn save_infos(&self, ctx: &Ctx, cache_only: bool) -> Vec<[u8; 0x60]> {
+        let program = ctx.program_id & !0xF;
+        let mut out = Vec::new();
+        let Ok(dir) = fs::read_dir(self.save_root.join(format!("{program:016x}"))) else {
+            return out;
+        };
+        let mut names: Vec<String> = dir.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        for name in names {
+            let mut rec = [0u8; 0x60];
+            if let Some(i) = name.strip_prefix("cache_").and_then(|i| i.parse::<u16>().ok()) {
+                rec[9] = 5;
+                rec[0x38..0x3A].copy_from_slice(&i.to_le_bytes());
+            } else if let Some(uid) = name.strip_prefix("user_").filter(|u| u.len() == 32 && !cache_only) {
+                rec[9] = 1;
+                for k in 0..16 {
+                    rec[0x10 + k] = u8::from_str_radix(&uid[2 * k..2 * k + 2], 16).unwrap_or(0);
+                }
+            } else {
+                continue;
+            }
+            let id = 0x8000_0000_0000_0000u64 | (out.len() as u64 + 1);
+            rec[0..8].copy_from_slice(&id.to_le_bytes());
+            rec[8] = 1; // user space
+            rec[0x28..0x30].copy_from_slice(&program.to_le_bytes());
+            out.push(rec);
+        }
+        out
+    }
+
     fn open_save(&self, ctx: &mut Ctx, attr: &[u8]) -> Reply {
         let dir = self.save_dir(ctx, attr);
         // Another title's save (a demo's, an earlier game's): only there if
@@ -484,6 +516,18 @@ impl Service for FspSrv {
                     overlays: self.overlays.clone(),
                     save: false,
                 }))
+            }
+            // OpenSaveDataInfoReader / ...BySaveDataSpaceId /
+            // ...OnlyCacheStorage / ...WithFilter: the program's own saves
+            // that exist (cache storage only for 62). Tears of the Kingdom
+            // lists its cache storage before it mounts it, and stops when
+            // the reader is missing.
+            // (Tears of the Kingdom only, for now: other titles keep the
+            // unknown-command answer they were tested with.)
+            60 | 61 | 62 | 68 if ctx.program_id & !0xF == crate::quirks::TEARS_OF_THE_KINGDOM => {
+                let entries = self.save_infos(ctx, req.cmd == 62);
+                ctx.log.push(format!("[swrc] fsp-srv: save data list ({}): {} entries", req.cmd, entries.len()));
+                Reply::ok().move_service(Box::new(SaveDataInfoReader { entries, next: 0 }))
             }
             // GetGlobalAccessLogMode
             1005 => Reply::ok().u32(0),
@@ -891,6 +935,36 @@ impl Directory {
             entries.push(rec);
         }
         Ok(Directory { entries, next: 0 })
+    }
+}
+
+/// ISaveDataInfoReader: the records of save_infos, handed out in turn.
+struct SaveDataInfoReader {
+    entries: Vec<[u8; 0x60]>,
+    next: usize,
+}
+
+impl Service for SaveDataInfoReader {
+    fn name(&self) -> &str {
+        "ISaveDataInfoReader"
+    }
+    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+        match req.cmd {
+            // ReadSaveDataInfo: as many as fit, then 0 when all were read.
+            0 => {
+                let cap = req.out_buffer(0).map(|b| b.size as usize / 0x60).unwrap_or(0);
+                let take = cap.min(self.entries.len() - self.next);
+                let data: Vec<u8> = self.entries[self.next..self.next + take].concat();
+                if take > 0
+                    && let Err(e) = write_out(ctx, req, 0, &data)
+                {
+                    return Reply::err(e);
+                }
+                self.next += take;
+                Reply::ok().u64(take as u64)
+            }
+            c => unknown(ctx, "ISaveDataInfoReader", c),
+        }
     }
 }
 

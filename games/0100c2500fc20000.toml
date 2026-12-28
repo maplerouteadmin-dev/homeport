@@ -1,0 +1,28 @@
+# Splatoon 3: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 28 December 2026:
+# plays from character creation into the Splatlands tutorial on Windows; offline only; Steam Deck untested.
+
+title_id = "0100C2500FC20000"
+name = "Splatoon 3"
+versions = ["12.0.1"]
+tested_version = "12.0.1"
+
+[[checkpoint]]
+name = "Title, character creation, buddy"
+status = "pass"
+
+[[checkpoint]]
+name = "Tutorial: aiming (right stick tilts the controller), camera, ink trail, weapon, balloons, swimming and climbing inked walls"
+status = "pass"
+
+[[checkpoint]]
+name = "Tutorial: the 'look left and right' lesson to the end (a save is written only then)"
+status = "open"
+
+[[checkpoint]]
+name = "Splatsville, Hero Mode's first mission, continuing a save"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

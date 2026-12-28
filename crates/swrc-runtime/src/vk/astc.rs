@@ -6,8 +6,7 @@
 //! https://github.com/Nycolazs/ProjectDodo), itself written from the Khronos
 //! Data Format Specification, "ASTC Compressed Texture Image Formats": block
 //! mode, partitions, colour endpoint modes, integer sequence encoding,
-//! weight infill, void extent. HDR modes decode to the error colour
-//! (magenta).
+//! weight infill, void extent, and HDR endpoint modes.
 
 #[derive(Clone, Copy)]
 struct Block {
@@ -362,6 +361,10 @@ fn clamp8(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
+fn clamp12(v: i32) -> u16 {
+    v.clamp(0, 0xFFF) as u16
+}
+
 /// bit_transfer_signed: `a` becomes a signed 6-bit offset, `b` the base with a's top bit.
 fn transfer(a: &mut i32, b: &mut i32) {
     *b = (*b >> 1) | (*a & 0x80);
@@ -371,16 +374,77 @@ fn transfer(a: &mut i32, b: &mut i32) {
     }
 }
 
-fn set(e: &mut [u8; 4], r: i32, g: i32, b: i32, a: i32) {
-    *e = [clamp8(r), clamp8(g), clamp8(b), clamp8(a)];
+fn set(e: &mut [u16; 4], r: i32, g: i32, b: i32, a: i32) {
+    *e = [clamp8(r) as u16, clamp8(g) as u16, clamp8(b) as u16, clamp8(a) as u16];
 }
 
-fn blue_contract(e: &mut [u8; 4], r: i32, g: i32, b: i32, a: i32) {
+fn blue_contract(e: &mut [u16; 4], r: i32, g: i32, b: i32, a: i32) {
     set(e, (r + b) >> 1, (g + b) >> 1, b, a);
 }
 
-/// Endpoints of one partition from its colour values; None for HDR modes.
-fn endpoints(cem: u32, c: &[u8]) -> Option<([u8; 4], [u8; 4])> {
+#[derive(Clone, Copy, Default)]
+struct Endpoints {
+    e0: [u16; 4],
+    e1: [u16; 4],
+    /// Bit per component; set means the endpoint is a 12-bit HDR LNS value.
+    hdr: u8,
+}
+
+fn sign_extend(v: i32, bits: u32) -> i32 {
+    (v << (32 - bits)) >> (32 - bits)
+}
+
+fn hdr_rgb(c: &[i32], e0: &mut [u16; 4], e1: &mut [u16; 4]) {
+    let (v0, v1, v2, v3, v4, v5) = (c[0], c[1], c[2], c[3], c[4], c[5]);
+    let majcomp = ((v4 & 0x80) >> 7) | ((v5 & 0x80) >> 6);
+    if majcomp == 3 {
+        *e0 = [(v0 << 4) as u16, (v2 << 4) as u16, ((v4 & 0x7F) << 5) as u16, 0x780];
+        *e1 = [(v1 << 4) as u16, (v3 << 4) as u16, ((v5 & 0x7F) << 5) as u16, 0x780];
+        return;
+    }
+
+    let mode = ((v1 & 0x80) >> 7) | ((v2 & 0x80) >> 6) | ((v3 & 0x80) >> 5);
+    let mut a = v0 | ((v1 & 0x40) << 2);
+    let mut b0 = v2 & 0x3F;
+    let mut b1 = v3 & 0x3F;
+    let mut cc = v1 & 0x3F;
+    let dbits = [7, 6, 7, 6, 5, 6, 5, 6][mode as usize];
+    let mut d0 = sign_extend(v4 & 0x7F, dbits);
+    let mut d1 = sign_extend(v5 & 0x7F, dbits);
+    let x = [(v2 >> 6) & 1, (v3 >> 6) & 1, (v4 >> 6) & 1, (v5 >> 6) & 1, (v4 >> 5) & 1, (v5 >> 5) & 1];
+    let ohm = 1 << mode;
+    if ohm & 0xA4 != 0 { a |= x[0] << 9; }
+    if ohm & 0x08 != 0 { a |= x[2] << 9; }
+    if ohm & 0x50 != 0 { a |= x[4] << 9; }
+    if ohm & 0x50 != 0 { a |= x[5] << 10; }
+    if ohm & 0xA0 != 0 { a |= x[1] << 10; }
+    if ohm & 0xC0 != 0 { a |= x[2] << 11; }
+    if ohm & 0x04 != 0 { cc |= x[1] << 6; }
+    if ohm & 0xE8 != 0 { cc |= x[3] << 6; }
+    if ohm & 0x20 != 0 { cc |= x[2] << 7; }
+    if ohm & 0x5B != 0 { b0 |= x[0] << 6; b1 |= x[1] << 6; }
+    if ohm & 0x12 != 0 { b0 |= x[2] << 7; b1 |= x[3] << 7; }
+
+    let sh = (mode >> 1) ^ 3;
+    a <<= sh;
+    b0 <<= sh;
+    b1 <<= sh;
+    cc <<= sh;
+    d0 <<= sh;
+    d1 <<= sh;
+    *e1 = [clamp12(a), clamp12(a - b0), clamp12(a - b1), 0x780];
+    *e0 = [clamp12(a - cc), clamp12(a - b0 - cc - d0), clamp12(a - b1 - cc - d1), 0x780];
+    if majcomp == 1 {
+        e0.swap(0, 1);
+        e1.swap(0, 1);
+    } else if majcomp == 2 {
+        e0.swap(0, 2);
+        e1.swap(0, 2);
+    }
+}
+
+/// Endpoints of one partition from its unquantized colour values.
+fn endpoints(cem: u32, c: &[u8]) -> Option<Endpoints> {
     let mut v = [0i32; 8];
     let n = ((cem >> 2) + 1) as usize * 2;
     for (k, x) in v.iter_mut().enumerate() {
@@ -388,7 +452,8 @@ fn endpoints(cem: u32, c: &[u8]) -> Option<([u8; 4], [u8; 4])> {
             *x = c[k] as i32;
         }
     }
-    let (mut e0, mut e1) = ([0u8; 4], [0u8; 4]);
+    let (mut e0, mut e1) = ([0u16; 4], [0u16; 4]);
+    let mut hdr = 0u8;
     match cem {
         0 => {
             set(&mut e0, v[0], v[0], v[0], 255);
@@ -399,6 +464,23 @@ fn endpoints(cem: u32, c: &[u8]) -> Option<([u8; 4], [u8; 4])> {
             let l1 = (l0 + (v[1] & 0x3F)).min(255);
             set(&mut e0, l0, l0, l0, 255);
             set(&mut e1, l1, l1, l1, 255);
+        }
+        2 => {
+            let (y0, y1) = if v[1] >= v[0] { (v[0] << 4, v[1] << 4) } else { ((v[1] << 4) + 8, (v[0] << 4) - 8) };
+            e0 = [y0 as u16, y0 as u16, y0 as u16, 0x780];
+            e1 = [y1 as u16, y1 as u16, y1 as u16, 0x780];
+            hdr = 0xF;
+        }
+        3 => {
+            let (y0, d) = if v[0] & 0x80 != 0 {
+                (((v[1] & 0xE0) << 4) | ((v[0] & 0x7F) << 2), (v[1] & 0x1F) << 2)
+            } else {
+                (((v[1] & 0xF0) << 4) | ((v[0] & 0x7F) << 1), (v[1] & 0x0F) << 1)
+            };
+            let y1 = (y0 + d).min(0xFFF);
+            e0 = [y0 as u16, y0 as u16, y0 as u16, 0x780];
+            e1 = [y1 as u16, y1 as u16, y1 as u16, 0x780];
+            hdr = 0xF;
         }
         4 => {
             set(&mut e0, v[0], v[0], v[0], v[2]);
@@ -416,9 +498,73 @@ fn endpoints(cem: u32, c: &[u8]) -> Option<([u8; 4], [u8; 4])> {
             set(&mut e0, (v[0] * v[3]) >> 8, (v[1] * v[3]) >> 8, (v[2] * v[3]) >> 8, 255);
             set(&mut e1, v[0], v[1], v[2], 255);
         }
+        7 => {
+            let modeval = ((v[0] & 0xC0) >> 6) | ((v[1] & 0x80) >> 5) | ((v[2] & 0x80) >> 4);
+            let (majcomp, mode) = if modeval & 0xC != 0xC {
+                (modeval >> 2, modeval & 3)
+            } else if modeval != 0xF {
+                (modeval & 3, 4)
+            } else {
+                (0, 5)
+            };
+            let (mut red, mut green, mut blue, mut scale) = (v[0] & 0x3F, v[1] & 0x1F, v[2] & 0x1F, v[3] & 0x1F);
+            let x = [(v[1] >> 6) & 1, (v[1] >> 5) & 1, (v[2] >> 6) & 1, (v[2] >> 5) & 1, (v[3] >> 7) & 1, (v[3] >> 6) & 1, (v[3] >> 5) & 1];
+            let ohm = 1 << mode;
+            if ohm & 0x30 != 0 { green |= x[0] << 6; blue |= x[2] << 6; }
+            if ohm & 0x3A != 0 { green |= x[1] << 5; blue |= x[3] << 5; }
+            if ohm & 0x3D != 0 { scale |= x[6] << 5; }
+            if ohm & 0x2D != 0 { scale |= x[5] << 6; }
+            if ohm & 0x04 != 0 { scale |= x[4] << 7; red |= x[3] << 6; }
+            if ohm & 0x3B != 0 { red |= x[4] << 6; }
+            if ohm & 0x10 != 0 { red |= x[5] << 7; }
+            if ohm & 0x0F != 0 { red |= x[2] << 7; }
+            if ohm & 0x05 != 0 { red |= x[1] << 8; red |= x[0] << 9; }
+            if ohm & 0x0A != 0 { red |= x[0] << 8; }
+            if ohm & 0x02 != 0 { red |= x[6] << 9; red |= x[5] << 10; }
+            if ohm & 0x01 != 0 { red |= x[3] << 10; }
+            let sh = [1, 1, 2, 3, 4, 5][mode as usize];
+            red <<= sh;
+            green <<= sh;
+            blue <<= sh;
+            scale <<= sh;
+            if mode != 5 {
+                green = red - green;
+                blue = red - blue;
+            }
+            if majcomp == 1 { std::mem::swap(&mut red, &mut green); }
+            if majcomp == 2 { std::mem::swap(&mut red, &mut blue); }
+            e1 = [clamp12(red), clamp12(green), clamp12(blue), 0x780];
+            e0 = [clamp12(red - scale), clamp12(green - scale), clamp12(blue - scale), 0x780];
+            hdr = 0xF;
+        }
         10 => {
             set(&mut e0, (v[0] * v[3]) >> 8, (v[1] * v[3]) >> 8, (v[2] * v[3]) >> 8, v[4]);
             set(&mut e1, v[0], v[1], v[2], v[5]);
+        }
+        11 | 14 | 15 => {
+            hdr_rgb(&v, &mut e0, &mut e1);
+            hdr = if cem == 14 { 0x7 } else { 0xF };
+            if cem == 14 {
+                e0[3] = v[6] as u16;
+                e1[3] = v[7] as u16;
+            } else if cem == 15 {
+                let mode = ((v[6] >> 7) & 1) | ((v[7] >> 6) & 2);
+                let mut a0 = v[6] & 0x7F;
+                let mut a1 = v[7] & 0x7F;
+                if mode == 3 {
+                    a0 <<= 5;
+                    a1 <<= 5;
+                } else {
+                    a0 |= (a1 << (mode + 1)) & 0x780;
+                    a1 &= 0x3F >> mode;
+                    a1 = sign_extend(a1, (6 - mode) as u32);
+                    a0 <<= 4 - mode;
+                    a1 = (a0 + (a1 << (4 - mode))).clamp(0, 0xFFF);
+                }
+                e0[3] = a0 as u16;
+                e1[3] = a1 as u16;
+                hdr = 0xF;
+            }
         }
         8 | 12 => {
             let (a0, a1) = if cem == 12 { (v[6], v[7]) } else { (255, 255) };
@@ -459,7 +605,7 @@ fn endpoints(cem: u32, c: &[u8]) -> Option<([u8; 4], [u8; 4])> {
         }
         _ => return None,
     }
-    Some((e0, e1))
+    Some(Endpoints { e0, e1, hdr })
 }
 
 fn hash52(mut p: u32) -> u32 {
@@ -540,8 +686,47 @@ fn error_block(bw: u32, bh: u32, rgba: &mut [u8]) -> bool {
     false
 }
 
+fn note_hdr_block() {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("[astc] HDR blocks: decoded and clamped to 0..1 (RGBA8)");
+    }
+}
+
+/// Converts the 16-bit interpolated ASTC LNS representation to IEEE FP16.
+fn lns_to_fp16(c: u16) -> u16 {
+    let e = (c & 0xF800) >> 11;
+    let m = (c & 0x7FF) as u32;
+    let mt = if m < 512 { 3 * m } else if m >= 1536 { 5 * m - 2048 } else { 4 * m - 512 };
+    let fp = (e << 10) | (mt >> 3) as u16;
+    fp.min(0x7BFF)
+}
+
+fn fp16_to_f32(v: u16) -> f32 {
+    let sign = ((v as u32) & 0x8000) << 16;
+    let exp = (v >> 10) & 0x1F;
+    let mantissa = (v & 0x3FF) as u32;
+    if exp == 0 {
+        let value = mantissa as f32 * (1.0 / 16_777_216.0);
+        if sign != 0 { -value } else { value }
+    } else if exp == 0x1F {
+        f32::from_bits(sign | 0x7F80_0000 | (mantissa << 13))
+    } else {
+        f32::from_bits(sign | (((exp as u32) + 112) << 23) | (mantissa << 13))
+    }
+}
+
+fn fp16_to_unorm8(v: u16) -> u8 {
+    let f = fp16_to_f32(v);
+    if f.is_nan() {
+        0
+    } else {
+        (f.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+}
+
 /// Decodes one 16-byte block of `bw`x`bh` texels into `rgba` (row-major,
-/// 4 bytes a texel). False (and magenta) for HDR or invalid blocks.
+/// 4 bytes a texel). False (and magenta) for invalid blocks.
 pub fn decode_block(src: &[u8; 16], bw: u32, bh: u32, srgb: bool, rgba: &mut [u8]) -> bool {
     let b = Block {
         w: [
@@ -553,7 +738,10 @@ pub fn decode_block(src: &[u8; 16], bw: u32, bh: u32, srgb: bool, rgba: &mut [u8
     if mode & 0x1FF == 0x1FC {
         // Void extent: one colour.
         if mode & 0x200 != 0 {
-            return error_block(bw, bh, rgba);
+            note_hdr_block();
+            let c: [u8; 4] = std::array::from_fn(|k| fp16_to_unorm8(b.get(64 + 16 * k as i32, 16) as u16));
+            rgba[..(bw * bh * 4) as usize].as_chunks_mut::<4>().0.fill(c);
+            return true;
         }
         let c: [u8; 4] = std::array::from_fn(|k| (b.get(64 + 16 * k as i32, 16) >> 8) as u8);
         rgba[..(bw * bh * 4) as usize].as_chunks_mut::<4>().0.fill(c);
@@ -617,14 +805,21 @@ pub fn decode_block(src: &[u8; 16], bw: u32, bh: u32, srgb: bool, rgba: &mut [u8
     for k in 0..ncolors as usize {
         colors[k] = unquantize_color(cv[k], crange);
     }
-    let mut ep = [([0u8; 4], [0u8; 4]); 4];
+    let mut ep = [Endpoints::default(); 4];
     let mut at = 0usize;
+    let mut has_hdr = false;
     for p in 0..partitions as usize {
         match endpoints(cem[p], &colors[at..]) {
-            Some(e) => ep[p] = e,
+            Some(e) => {
+                has_hdr |= e.hdr != 0;
+                ep[p] = e;
+            }
             None => return error_block(bw, bh, rgba),
         }
         at += ((cem[p] >> 2) + 1) as usize * 2;
+    }
+    if has_hdr {
+        note_hdr_block();
     }
     // The weights are stored from bit 127 down.
     let rev = Block {
@@ -656,9 +851,14 @@ pub fn decode_block(src: &[u8; 16], bw: u32, bh: u32, srgb: bool, rgba: &mut [u8
             let o = 4 * (t * bw + s) as usize;
             for c in 0..4 {
                 let wt = if dual && c as u32 == ccs { pw[1] } else { pw[0] } as u32;
-                let (e0, e1) = (ep[part].0[c] as u32, ep[part].1[c] as u32);
-                let (c0, c1) = if srgb { (e0 << 8 | 0x80, e1 << 8 | 0x80) } else { (e0 * 257, e1 * 257) };
-                rgba[o + c] = (((c0 * (64 - wt) + c1 * wt + 32) >> 6) >> 8) as u8;
+                let (e0, e1) = (ep[part].e0[c] as u32, ep[part].e1[c] as u32);
+                if ep[part].hdr & (1 << c) != 0 {
+                    let lns = ((e0 * 16 * (64 - wt) + e1 * 16 * wt + 32) >> 6) as u16;
+                    rgba[o + c] = fp16_to_unorm8(lns_to_fp16(lns));
+                } else {
+                    let (c0, c1) = if srgb { (e0 << 8 | 0x80, e1 << 8 | 0x80) } else { (e0 * 257, e1 * 257) };
+                    rgba[o + c] = (((c0 * (64 - wt) + c1 * wt + 32) >> 6) >> 8) as u8;
+                }
             }
         }
     }
@@ -670,11 +870,17 @@ pub fn decode_block(src: &[u8; 16], bw: u32, bh: u32, srgb: bool, rgba: &mut [u8
 pub fn decode_image(blocks: &[u8], width: u32, height: u32, bw: u32, bh: u32, srgb: bool, rgba: &mut [u8]) {
     let (bx, by) = (width.div_ceil(bw), height.div_ceil(bh));
     let mut texels = [0u8; 12 * 12 * 4];
+    let mut report = Report(0, width, height, bw, bh, [0; 16]);
     for y in 0..by {
         for x in 0..bx {
             let at = ((y * bx + x) * 16) as usize;
             let Some(src) = blocks.get(at..at + 16) else { return };
-            decode_block(src.try_into().unwrap(), bw, bh, srgb, &mut texels);
+            if !decode_block(src.try_into().unwrap(), bw, bh, srgb, &mut texels) {
+                if report.0 == 0 {
+                    report.5.copy_from_slice(src);
+                }
+                report.0 += 1;
+            }
             let w = bw.min(width - x * bw) as usize;
             let h = bh.min(height - y * bh);
             for r in 0..h {
@@ -682,6 +888,29 @@ pub fn decode_image(blocks: &[u8], width: u32, height: u32, bw: u32, bh: u32, sr
                 let src = (r * bw * 4) as usize;
                 rgba[dst..dst + w * 4].copy_from_slice(&texels[src..src + w * 4]);
             }
+        }
+    }
+}
+
+/// Logs (the first few) images with blocks that decoded to the error colour.
+struct Report(u32, u32, u32, u32, u32, [u8; 16]);
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = if self.0 > 0 { N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) } else { 1 };
+        if self.0 > 0 && (n < 20 || n.is_power_of_two()) {
+            let zero = self.5 == [0; 16];
+            eprintln!(
+                "[astc] f{} {}x{} ({}x{} blocks): {} blocks invalid (magenta), image #{n} with such, first {}",
+                crate::nvn::presents(),
+                self.1,
+                self.2,
+                self.3,
+                self.4,
+                self.0,
+                if zero { "all zero".to_string() } else { format!("{:02x?}", self.5) }
+            );
         }
     }
 }
@@ -711,13 +940,25 @@ mod tests {
     }
 
     #[test]
-    fn hdr_void_extent_is_magenta() {
+    fn hdr_void_extent_is_clamped_fp16() {
         let mut blk = [0xFFu8; 16];
-        blk[0] = 0xFC;
-        blk[1] = 0xFF;
+        blk[0..2].copy_from_slice(&0xFFFCu16.to_le_bytes());
+        // 1.0, 0.5, 0.0, 2.0 in IEEE FP16.
+        blk[8..10].copy_from_slice(&0x3C00u16.to_le_bytes());
+        blk[10..12].copy_from_slice(&0x3800u16.to_le_bytes());
+        blk[12..14].copy_from_slice(&0x0000u16.to_le_bytes());
+        blk[14..16].copy_from_slice(&0x4000u16.to_le_bytes());
         let mut out = [0u8; 6 * 6 * 4];
-        assert!(!decode_block(&blk, 6, 6, false, &mut out));
-        assert!(out.as_chunks::<4>().0.iter().all(|p| *p == [0xFF, 0, 0xFF, 0xFF]));
+        assert!(decode_block(&blk, 6, 6, false, &mut out));
+        assert!(out.as_chunks::<4>().0.iter().all(|p| *p == [255, 128, 0, 255]));
+    }
+
+    #[test]
+    fn lns_to_fp16_known_values() {
+        assert_eq!(lns_to_fp16(0x0000), 0x0000);
+        assert_eq!(lns_to_fp16(0x7000), 0x3800); // 0.5
+        assert_eq!(lns_to_fp16(0x7800), 0x3C00); // 1.0
+        assert_eq!(lns_to_fp16(0x8000), 0x4000); // 2.0
     }
 
     #[test]

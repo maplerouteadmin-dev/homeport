@@ -68,9 +68,9 @@ pub struct Voice {
     /// Loops done of the current buffer.
     pub loops_done: i32,
     pub played_samples: u64,
-    /// DecodingBehaviourFlags: 1 = skip pitch and sample-rate conversion
-    /// (one source sample per output sample), 2 = the played sample count
-    /// starts again at a buffer's loop.
+    /// DecodingBehaviourFlags: 1 = the played sample count starts again at
+    /// a buffer's loop, 2 = skip pitch and sample-rate conversion (one
+    /// source sample per output sample).
     pub decoding: u32,
     pub consumed: u32,
     pub dropped: bool,
@@ -269,9 +269,12 @@ impl Voice {
 /// title feeds piece by piece (`Engine::fed_voice_ends`).
 const FED_PIECES: u32 = 2;
 
-/// DecodingBehaviourFlags (VoiceInParameter +0x15C).
-const DECODE_SKIP_PITCH_AND_RATE: u32 = 1;
-const DECODE_RESET_PLAYED_AT_LOOP: u32 = 2;
+/// DecodingBehaviourFlags (VoiceInParameter +0x15C, 16 bits; as Ryujinx's
+/// DecodingBehaviour). These were swapped: Skyward Sword HD sets 1 (reset
+/// at loop) on its voices, which then played at pitch 1 and the renderer's
+/// rate whatever their own pitch (Link's voice too high).
+const DECODE_RESET_PLAYED_AT_LOOP: u32 = 1;
+const DECODE_SKIP_PITCH_AND_RATE: u32 = 2;
 
 impl Voice {
     /// Source samples per output sample.
@@ -390,6 +393,23 @@ pub fn set_old_aux_layout(on: bool) {
     OLD_AUX_LAYOUT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Frames of return data an Aux effect waits for before playing them, and
+/// again after it runs out (0: none, the default; SWRC_AUX_PRIME in
+/// quirks.rs, testing). Tears of the Kingdom misses a return about one
+/// frame in five; this did not help there (it keeps 2-3 frames ahead).
+static AUX_PRIME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn set_aux_prime(frames: u32) {
+    AUX_PRIME.store(frames, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The return buffers (by their info address) playing now (primed).
+static AUX_PLAYING: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// SWRC_OLD_AUX_LAYOUT=1: the older layout for any title (testing).
+fn old_aux_layout() -> bool {
+    OLD_AUX_LAYOUT.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_OLD_AUX_LAYOUT")
+}
+
 /// An Aux effect: each audio frame the renderer writes its input mix into a
 /// circular "send" buffer the title reads, and plays what the title wrote
 /// into a "return" buffer. FMOD (Animal Crossing) mixes the whole game this
@@ -437,7 +457,7 @@ impl Aux {
         // Older renderers (REV4: Mario Kart 8 Deluxe) leave +0x80..+0x8C
         // empty: the capacity is the buffer storage size at +0x58, and a
         // frame is the renderer's sample count (filled in when mixing).
-        if a.total == 0 && OLD_AUX_LAYOUT.load(std::sync::atomic::Ordering::Relaxed) {
+        if a.total == 0 && old_aux_layout() {
             return Aux { total: r32(e, 0x58), ..a };
         }
         a
@@ -448,6 +468,28 @@ impl Aux {
     /// the title's return samples out if a whole frame is there (else None:
     /// the outputs are silent this frame).
     pub fn process(&self, mem: &mut GuestMemory, send: &[i32]) -> Option<Vec<i32>> {
+        let r = self.process_inner(mem, send);
+        // SWRC_AUXLOG=1 (debug): each effect whose frame came back empty,
+        // the first times, with its parameters and the return positions.
+        if r.is_none() && crate::env_flag!("SWRC_AUXLOG") {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if k < 20 || k % 2000 == 0 {
+                let at = |a: u64, o: u64| if a == 0 { u32::MAX } else { mem.read_u32(a + o).unwrap_or(u32::MAX) };
+                eprintln!(
+                    "[aux] no return: {:?} return read {} write {} send read {} write {}",
+                    self,
+                    at(self.return_info, 0x40),
+                    at(self.return_info, 0x04),
+                    at(self.send_info, 0x00),
+                    at(self.send_info, 0x44)
+                );
+            }
+        }
+        r
+    }
+
+    fn process_inner(&self, mem: &mut GuestMemory, send: &[i32]) -> Option<Vec<i32>> {
         if !self.enabled || self.channels == 0 || self.frame == 0 || self.total == 0 || self.send_info == 0 {
             return None;
         }
@@ -474,7 +516,24 @@ impl Aux {
         let r = mem.read_u32(self.return_info + 0x40).ok()? % self.total;
         let cw = mem.read_u32(self.return_info + 0x04).ok()? % self.total;
         let avail = if cw >= r { cw - r } else { cw + self.total - r };
-        if avail < n {
+        let prime = AUX_PRIME.load(std::sync::atomic::Ordering::Relaxed);
+        if prime > 0 {
+            let mut playing = AUX_PLAYING.lock().unwrap();
+            let at = playing.iter().position(|&a| a == self.return_info);
+            if avail < n {
+                // Ran out: wait for `prime` frames again.
+                if let Some(i) = at {
+                    playing.swap_remove(i);
+                }
+                return None;
+            }
+            if at.is_none() {
+                if avail < (prime * n).min(self.total - n) {
+                    return None;
+                }
+                playing.push(self.return_info);
+            }
+        } else if avail < n {
             return None;
         }
         let first = (self.total - r).min(n);
@@ -543,14 +602,98 @@ pub struct Engine {
     /// A renderer at another rate than the output's 48 kHz (Skyward Sword
     /// HD's is 32 kHz): where the next output sample falls, in input
     /// samples after the last one kept here.
-    pub resample: (f64, [i16; 2]),
+    pub resample: To48k,
 }
 
-/// A renderer's stereo frame at `rate` as 48 kHz samples (linear), going
-/// on from the previous frame: `state` is the position of the next output
-/// sample (0 = the previous frame's last sample, 1 = this frame's first)
-/// and that last sample.
-fn to_48k(frame: &[i16], rate: u32, state: &mut (f64, [i16; 2])) -> Vec<i16> {
+/// A renderer's stereo frames at `rate` as 48 kHz samples, going on from
+/// frame to frame: band-limited (windowed sinc, `TAPS` input samples each
+/// side, so the output is that much late) instead of straight lines
+/// between samples, which added images of everything above 16 kHz's
+/// mirror and dulled the top (Skyward Sword HD's 32 kHz renderer: menu
+/// sounds "slightly robotic"). SWRC_AUDIO_LINEAR_48K=1: as before.
+#[derive(Default)]
+pub struct To48k {
+    /// Where the next output sample falls, in input samples from the
+    /// start of the next frame (negative: among the kept ones).
+    pos: f64,
+    /// The last 2 * TAPS input samples (oldest first), as kept for the
+    /// next frame; empty before the first.
+    hist: Vec<[f32; 2]>,
+    /// The linear converter's state (SWRC_AUDIO_LINEAR_48K).
+    linear: (f64, [i16; 2]),
+}
+
+const TAPS: usize = 8;
+
+impl To48k {
+    pub fn convert(&mut self, frame: &[i16], rate: u32) -> Vec<i16> {
+        if crate::env_flag!("SWRC_AUDIO_LINEAR_48K") {
+            return to_48k_linear(frame, rate, &mut self.linear);
+        }
+        let n = frame.len() / 2;
+        if n == 0 {
+            return Vec::new();
+        }
+        let h = TAPS as i64;
+        if self.hist.is_empty() {
+            // Start TAPS samples late: silence before the first frame.
+            self.hist = vec![[0.0; 2]; 2 * TAPS];
+            self.pos = -(TAPS as f64);
+        }
+        let k = self.hist.len() as i64;
+        let at = |i: i64| -> [f32; 2] {
+            if i < 0 {
+                self.hist[(k + i) as usize]
+            } else {
+                let i = i as usize;
+                [frame[i * 2] as f32, frame[i * 2 + 1] as f32]
+            }
+        };
+        let step = rate as f64 / crate::audio::SAMPLE_RATE as f64;
+        // Pass band: to 90% of the lower Nyquist frequency.
+        let cut = 0.9 * (1.0f64).min(1.0 / step);
+        let mut out = Vec::with_capacity((n as f64 / step) as usize * 2 + 4);
+        let mut pos = self.pos;
+        while pos.floor() as i64 + h < n as i64 {
+            let base = pos.floor() as i64;
+            let (mut l, mut r, mut sum) = (0f64, 0f64, 0f64);
+            for j in (base - h + 1)..=(base + h) {
+                let w = sinc_tap(pos - j as f64, cut);
+                let x = at(j);
+                l += x[0] as f64 * w;
+                r += x[1] as f64 * w;
+                sum += w;
+            }
+            // Normalised: flat sound stays exactly flat at every phase.
+            let g = if sum.abs() > 1e-9 { 1.0 / sum } else { 0.0 };
+            out.push((l * g).round().clamp(-32768.0, 32767.0) as i16);
+            out.push((r * g).round().clamp(-32768.0, 32767.0) as i16);
+            pos += step;
+        }
+        self.pos = pos - n as f64;
+        let keep: Vec<[f32; 2]> = ((n as i64 - k)..n as i64).map(at).collect();
+        self.hist = keep;
+        out
+    }
+}
+
+/// A windowed (Blackman) sinc tap `x` input samples from the output
+/// position, low-passed at `cut` of the input's Nyquist frequency.
+fn sinc_tap(x: f64, cut: f64) -> f64 {
+    let t = TAPS as f64;
+    if x.abs() >= t {
+        return 0.0;
+    }
+    let a = std::f64::consts::PI * x * cut;
+    let s = if a.abs() < 1e-9 { 1.0 } else { a.sin() / a };
+    let p = std::f64::consts::PI * x / t;
+    s * (0.42 + 0.5 * p.cos() + 0.08 * (2.0 * p).cos())
+}
+
+/// The old converter: straight lines between samples. `state` is the
+/// position of the next output sample (0 = the previous frame's last
+/// sample, 1 = this frame's first) and that last sample.
+fn to_48k_linear(frame: &[i16], rate: u32, state: &mut (f64, [i16; 2])) -> Vec<i16> {
     let n = frame.len() / 2;
     if n == 0 {
         return Vec::new();
@@ -911,7 +1054,7 @@ impl Engine {
             v.data_source = (r64(p, 0x48), r64(p, 0x50));
             v.mix_id = r32(p, 0x58);
             v.splitter_id = r32(p, 0x5C);
-            v.decoding = r32(p, 0x15C);
+            v.decoding = r32(p, 0x15C) & 0xFFFF;
             for (c, id) in v.channel_resources.iter_mut().enumerate() {
                 *id = r32(p, 0x140 + 4 * c);
             }
@@ -981,12 +1124,13 @@ impl Engine {
                     .map(|id| self.resources.get(id).map_or("-".into(), |m| format!("{:.2?}", &m[..6])))
                     .collect();
                 format!(
-                    "#{i} state {} fmt {} {} Hz x{} pitch {:.2} vol {:.2} mix {} splitter {} gains {} res {:?} bufs {:?} played {} consumed {}",
+                    "#{i} state {} fmt {} {} Hz x{} pitch {:.2} flags {} vol {:.2} mix {} splitter {} gains {} res {:?} bufs {:?} played {} consumed {}",
                     v.play_state,
                     v.format,
                     v.sample_rate,
                     v.channels,
                     v.pitch,
+                    v.decoding,
                     v.volume,
                     v.mix_id,
                     v.splitter_id,
@@ -1190,7 +1334,7 @@ impl Engine {
             }
             for a in self.aux.iter().filter(|a| a.mix_id == m) {
                 // An older layout's frame: the renderer's sample count.
-                let old = a.frame == 0 && a.total != 0 && OLD_AUX_LAYOUT.load(std::sync::atomic::Ordering::Relaxed);
+                let old = a.frame == 0 && a.total != 0 && old_aux_layout();
                 let a = &Aux { frame: if old { samples as u32 } else { a.frame }, ..*a };
                 let c = a.channels as usize;
                 if !a.enabled || bypass {
@@ -1326,7 +1470,7 @@ impl Engine {
         }
         // The output plays 48 kHz: a renderer at another rate is converted
         // (played as it was, 32 kHz sound ran 1.5 times fast with gaps).
-        let frame = if rate != crate::audio::SAMPLE_RATE { to_48k(&frame, rate, &mut self.resample) } else { frame };
+        let frame = if rate != crate::audio::SAMPLE_RATE { self.resample.convert(&frame, rate) } else { frame };
         // SWRC_AUDIO_RAW=<file>: what the renderer plays, appended as raw
         // 48 kHz stereo 16-bit samples (comparing sound between builds).
         if let Some(path) = crate::envs::var("SWRC_AUDIO_RAW") {
@@ -1464,23 +1608,54 @@ mod tests {
     /// of frames, a ramp stays a ramp across frame edges.
     #[test]
     fn a_32k_renderer_plays_at_48k() {
-        let mut state = (0.0, [0i16; 2]);
+        let mut state = To48k::default();
         let mut all = Vec::new();
         for f in 0..100 {
             let frame: Vec<i16> = (0..160).flat_map(|k| {
                 let v = ((f * 160 + k) % 30000) as i16;
                 [v, -v]
             }).collect();
-            all.extend(to_48k(&frame, 32000, &mut state));
+            all.extend(state.convert(&frame, 32000));
         }
         let n = all.len() / 2;
         assert!((n as i64 - 24000).abs() <= 2, "{n} samples");
         // Each output sample is 2/3 of an input sample further on.
-        for i in 10..2000 {
+        for i in 20..2000 {
             let d = all[i * 2] as f64 - all[(i - 1) * 2] as f64;
             assert!((d - 2.0 / 3.0).abs() < 1.01, "step {d} at {i}");
             assert_eq!(all[i * 2], -all[i * 2 + 1]);
         }
+    }
+
+    /// A 10 kHz tone from a 32 kHz renderer: its image at 22 kHz (32 - 10)
+    /// was a quarter as loud as the tone with straight lines; band-limited
+    /// it is gone, and the tone keeps its level.
+    #[test]
+    fn a_32k_tone_has_no_image_at_48k() {
+        let tone = |i: usize| (8000.0 * (2.0 * std::f64::consts::PI * 10000.0 * i as f64 / 32000.0).sin()) as i16;
+        let level = |out: &[i16], f: f64| {
+            let (mut re, mut im) = (0f64, 0f64);
+            let m = 4800;
+            for i in 0..m {
+                let a = 2.0 * std::f64::consts::PI * f * i as f64 / 48000.0;
+                re += out[(1000 + i) * 2] as f64 * a.cos();
+                im += out[(1000 + i) * 2] as f64 * a.sin();
+            }
+            2.0 * (re * re + im * im).sqrt() / m as f64
+        };
+        let mut sinc = To48k::default();
+        let mut lin = (0.0, [0i16; 2]);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for f in 0..60 {
+            let frame: Vec<i16> = (0..160).flat_map(|k| [tone(f * 160 + k); 2]).collect();
+            a.extend(sinc.convert(&frame, 32000));
+            b.extend(to_48k_linear(&frame, 32000, &mut lin));
+        }
+        let (tone_a, img_a) = (level(&a, 10000.0), level(&a, 22000.0));
+        let (tone_b, img_b) = (level(&b, 10000.0), level(&b, 22000.0));
+        assert!(img_b > 0.1 * tone_b, "linear image {img_b} tone {tone_b}");
+        assert!(img_a < 0.003 * tone_a, "sinc image {img_a} tone {tone_a}");
+        assert!((tone_a - 8000.0).abs() < 80.0, "sinc tone {tone_a}");
     }
 
     fn voice_in(is_new: bool, state: u8, rate: u32, buffers: &[(u32, bool)]) -> Vec<u8> {
@@ -1848,6 +2023,24 @@ mod tests {
         e.voice_status(&mut out);
         assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 2);
         assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 0);
+    }
+
+    /// DecodingBehaviourFlags as Ryujinx has them: 1 (reset the played
+    /// count at a loop) keeps the voice's rate and pitch, 2 skips them.
+    #[test]
+    fn decoding_flags_are_reset_at_loop_1_and_skip_rate_2() {
+        for (flags, want) in [(0u16, 120u64), (1, 120), (2, 240), (3, 240)] {
+            let mut e = Engine::new(1);
+            let mut p = voice_in(true, STARTED, 24000, &[(480, false)]);
+            p[0x15C..0x15E].copy_from_slice(&flags.to_le_bytes());
+            // SrcQuality and the bytes after it are not flags.
+            p[0x15E] = 0xFF;
+            e.update_voices(&p);
+            e.tick(240, 48000);
+            let mut out = vec![0u8; VOICE_OUT];
+            e.voice_status(&mut out);
+            assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), want, "flags {flags}");
+        }
     }
 
     /// Mapped memory with `n` stereo PCM16 frames of `v` at 0x1000 (where

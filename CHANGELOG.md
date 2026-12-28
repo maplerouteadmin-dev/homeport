@@ -4,7 +4,82 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
-## 0.4.15 (unreleased)
+## 0.4.16 (unreleased)
+
+Four new games, and a few fixes. As always with new games: we played
+the start of each one, and players find the rest. Please tell us how far
+you get in #test-reports.
+
+New games (each needs the update named here; Homeport checks it at
+Prepare):
+
+- **The Legend of Zelda: Tears of the Kingdom** (1.5.0). Tested on
+  Windows at about 30 fps: the opening with Zelda, Great Sky Island,
+  Ultrahand (pick up, move, stick together), saving and continuing.
+  Preparing it takes a while: about 22 GB of disk space, and on our PC
+  20 minutes to copy the game and an hour to build its code. It needs a
+  lot of memory (16 GB or more recommended). Not tested yet: the Steam
+  Deck, the surface and the Depths.
+- **Ultra Street Fighter II: The Final Challengers** (1.1.1). Tested on
+  Windows at 60 fps: the title, a full Arcade fight, Versus with a second
+  player, the pause menu, the Options, and options and progress kept
+  after a restart. Online play isn't available. Not tested yet: the rest
+  of Arcade, Buddy Battle, Way of the Hado (motion controls), the Steam
+  Deck.
+- **Super Mario Maker 2** (3.0.3). Tested on Windows at 60 fps (short
+  dips at loading screens): Course Maker (placing blocks and playing the
+  course), Story Mode's opening and its first job, saving and continuing.
+  At the title, press **L + R** together, as the game asks. Course World
+  and sharing courses need Nintendo's servers and don't work (Course
+  World goes back to the title screen, no crash). Not tested yet: World
+  Maker, later jobs, two players, the Steam Deck.
+- **Splatoon 3** (12.0.1; the Inkopolis and Side Order add-ons are
+  optional), offline only: online play, the lobby and Splatfests aren't
+  available. Tested on Windows at about 60 fps: making your character
+  and the Splatlands tutorial up to its "look left and right" lesson, 19
+  minutes without a crash. Swimming in ink and climbing inked walls work.
+  The game aims by tilting the controller; on a pad without a motion
+  sensor the right stick tilts it. Not tested yet: the end of the
+  tutorial (the game saves only there), Splatsville, Hero Mode and the
+  Steam Deck.
+
+Fixes:
+
+- **Mario Tennis Aces: may fix the court turning black after a Special
+  Shot or Zone Shot.** Aiming one reads the controller's motion sensor,
+  and Homeport sent this game no motion readings at all. Now every
+  controller reports a sensor held still (aim with the stick). We
+  couldn't make the black screen happen on our machines, so we don't know
+  yet whether this was the cause: if it still happens to you, please send
+  your log.
+- **Skyward Sword HD: voices and sound effects no longer play at the
+  wrong pitch** (Link's voice too high when he runs and rolls, many sound
+  effects off). The audio renderer mixed up two of a sound's playback
+  flags, so it ignored the pitch of voices marked a certain way, and
+  Skyward Sword HD marks all of its voices so. Sound from games whose
+  audio runs at 32 kHz is also converted to 48 kHz more cleanly (less of
+  a harsh, "robotic" edge).
+- **Skyward Sword HD: on the Steam Deck (handheld), buttons were ignored
+  and every press froze the game for a moment; fixed.**
+- **AMD Radeon: likely fix for "the graphics card stopped working"
+  crashes early in Breath of the Wild and Super Mario 3D World.** Homeport
+  now tells the graphics card which drawing program comes next before
+  handing it that program's resources; AMD's Windows driver lost the card
+  when they came the other way round.
+- **Steam Deck: builds on "This Deck" never finished when Homeport was
+  started from Konsole** (the compiler's launcher was paused by the system
+  waiting for keyboard input). Compilers now get no input, and a compiler
+  that's quietly finishing is no longer restarted.
+- **Textures with HDR compression** (ASTC HDR) show their colours instead
+  of magenta, in any game that uses them.
+- Behind the scenes: NVN events (a way games check how far the graphics
+  card has got) now work instead of always answering 0; a graphics memory
+  pool that a game makes again, larger, at the same place is picked up
+  again instead of being copied in full for every draw; and a setting for
+  testers, `SWRC_STALE_LISTS=<frames>`, frees command lists a game hasn't
+  used for that many frames (off unless you set it).
+
+## 0.4.15 (2026-12-28)
 
 A small fix release: no new games. It fixes a failed build on the Steam
 Deck, two-player games on the Steam Deck, and a grey screen for game
@@ -59,7 +134,7 @@ Also new (for helping with bug reports):
   the Wild stop on a "GPU page fault" to run with it. `SWRC_AMD_LIMITS=1`
   (for testing on other cards) uses AMD's buffer sizes.
 
-## 0.4.14 (unreleased)
+## 0.4.14 (2026-12-27)
 
 Two new games, Homeport and your games in your language, and a sign
 when a game builds shaders while you play.

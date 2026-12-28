@@ -710,6 +710,26 @@ thread_local! {
     static LAST_PUBLISHED_NEXT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The writable guest addresses (8-byte aligned) holding the 64-bit `value`,
+/// per the last published mappings (the live script's FIND; debugging).
+pub fn find_u64(value: u64) -> Vec<u64> {
+    let base = HOST_BASE.load(std::sync::atomic::Ordering::Relaxed);
+    let Some(regions) = PUBLISHED.read().clone() else { return Vec::new() };
+    let mut out = Vec::new();
+    if base == 0 {
+        return out;
+    }
+    for (&start, r) in regions.iter().filter(|(_, r)| r.perm & 2 != 0) {
+        // SAFETY: a mapped, readable guest range.
+        let words = unsafe { std::slice::from_raw_parts((base + start as usize) as *const u64, (r.size / 8) as usize) };
+        out.extend(words.iter().enumerate().filter(|(_, w)| **w == value).map(|(i, _)| start + 8 * i as u64));
+        if out.len() > 4096 {
+            break;
+        }
+    }
+    out
+}
+
 pub struct GuestMemory {
     base: *mut u8,
     /// Shared with views (copied only when the owner changes a mapping

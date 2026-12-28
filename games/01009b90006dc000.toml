@@ -1,0 +1,28 @@
+# Super Mario Maker 2: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 28 December 2026:
+# Course Maker and Story Mode's first job play on Windows at 60 fps; Steam Deck untested.
+
+title_id = "01009B90006DC000"
+name = "Super Mario Maker 2"
+versions = ["3.0.3"]
+tested_version = "3.0.3"
+
+[[checkpoint]]
+name = "Title (L + R), Course Maker: place blocks, play the course"
+status = "pass"
+
+[[checkpoint]]
+name = "Story Mode: opening, Chief, Taskmaster, first job (A Downhill Battle)"
+status = "pass"
+
+[[checkpoint]]
+name = "Save written by the game, continued after a restart (Course Maker, Story hub)"
+status = "pass"
+
+[[checkpoint]]
+name = "Course World and other online features fail without crashing"
+status = "pass"
+
+[[checkpoint]]
+name = "World Maker; later Story jobs; two players; Steam Deck"
+status = "open"

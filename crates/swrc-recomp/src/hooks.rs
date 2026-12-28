@@ -99,6 +99,34 @@ const SSHD_V101: &[Site] = &[site(
 /// GOLF_STORY_1_0_1_PATCHES for the default without the runtime's handler.
 const GOLF_STORY_V101: &[Site] = &[site(0x274d64, 0xb9001008, "golf:new_save_language")];
 
+/// The Legend of Zelda: Tears of the Kingdom 1.5.0: the seven sites of
+/// nxnative's Ultrahand / Recall fix ("screen-pick model finalization
+/// lifetime", github.com/seedds/nxnative, dm/games/0100F2C0115B6000/
+/// patches.py; MIT License, Copyright (c) 2026 seedds), found in our dump
+/// by the same instruction patterns (swrc-runtime/src/totk_pick.rs). The
+/// fifth is an instruction patch (TOTK_1_5_0_PATCHES).
+const TOTK_V150: &[Site] = &[
+    // ModelComponent::tryFinalize: cmp w9, w8 (last drawn frame, now)
+    site(0x2c3b70c, 0x6b08013f, "totk:pick_model_component"),
+    // ModelUnit::isRenderFinished: cmp w8, w9
+    site(0x294bb14, 0x6b09011f, "totk:pick_model_unit"),
+    // InstancedModel::isRenderFinished: cmp w8, w9
+    site(0x1ffbbd8, 0x6b09011f, "totk:pick_instanced_model"),
+    // ScreenPicker::read: after ldr x1, [x21, #0x10]
+    site(0x2a2db8, 0xf9400d08, "totk:pick_read"),
+    // GameModelController::tryFinalize: ldr x8, [x0, #0x18]
+    site(0xe36d80, 0xf9400c08, "totk:pick_controller_finalize"),
+    // PreActorModelHandle::freeWrapper: mov x0, x20 before the free
+    site(0x2c1d638, 0xaa1403e0, "totk:pick_wrapper_free"),
+];
+/// The SceneMgr pointer's GOT entry and nn::os::LockMutex / UnlockMutex
+/// (their import stubs), for the scrub.
+const TOTK_V150_DATA: &[(u64, &str)] = &[
+    (0x3ac0c58, "data:totk:scene_mgr_got"),
+    (0x2cce540, "data:totk:lock_mutex"),
+    (0x2cce550, "data:totk:unlock_mutex"),
+];
+
 /// (main module build ID, sites, data addresses: (offset, name)).
 type Table = (&'static str, &'static [Site], &'static [(u64, &'static str)]);
 const TABLES: &[Table] = &[
@@ -122,6 +150,7 @@ const TABLES: &[Table] = &[
         SSHD_V101,
         &[],
     ),
+    ("E14FEFF36CC9362C59B5C36D4D51FCC95343AAEB", TOTK_V150, TOTK_V150_DATA),
 ];
 
 /// Instruction patches: (offset in main, word expected, word written).
@@ -227,6 +256,11 @@ const GOLF_STORY_1_0_1_PATCHES: &[Patch] = &[
     (0x274d5c, 0x320003e8, 0x52800008), // orr w8, wzr, #1 -> mov w8, #0 (LangData.Lang)
 ];
 
+/// Tears of the Kingdom 1.5.0: ScreenPicker::registerCallback starts a
+/// callback's countdown at 3, not 2 (the fifth site of nxnative's
+/// Ultrahand / Recall fix; see TOTK_V150).
+const TOTK_1_5_0_PATCHES: &[Patch] = &[(0x526c44, 0x52800048, 0x52800068)]; // mov w8, #2 -> #3
+
 /// (main module build ID, patches): applied whole or not at all.
 const PATCH_TABLES: &[(&str, &[Patch])] = &[
     ("0F109066E62B8A469E88DBB785D649FC00000000", GOLF_STORY_1_0_1_PATCHES),
@@ -237,6 +271,7 @@ const PATCH_TABLES: &[(&str, &[Patch])] = &[
     // Scarlet 4.0.0: the same code as Violet 4.0.0 but for one version
     // flag (main+0x149c9c8) and the build ID; the same patch.
     ("421C5411B487EB4D049DD065FEC9547773E8E598", VIOLET_4_0_0_PATCHES),
+    ("E14FEFF36CC9362C59B5C36D4D51FCC95343AAEB", TOTK_1_5_0_PATCHES),
 ];
 
 /// Applies this program's instruction patches to the image (both the

@@ -27,6 +27,21 @@ pub fn probe_depth_formats(instance: &ash::Instance, physical: vk::PhysicalDevic
     }
 }
 
+static DEPTH16_FLOAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game (quirks.rs): 16-bit depth is kept as 32-bit float depth (the
+/// guest's layout is unchanged: 2 bytes per pixel). Tears of the Kingdom
+/// writes a class value per pixel as depth (0.5 + class / 510, from the
+/// fragment shader) and lights each class with a pass whose triangles sit
+/// at that depth, tested EQUAL. In D16 that value lies exactly halfway
+/// between two steps for every even class, and the rasterizer and the
+/// fragment depth write round the halfway case differently: those classes
+/// (Link and Zelda) got no light. In float both are exactly the same.
+/// SWRC_NO_DEPTH16_FLOAT=1: off.
+pub fn set_depth16_float(on: bool) {
+    DEPTH16_FLOAT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The Vulkan format of an NVN format, and its bytes per block.
 pub fn vk_format(nvn: u32) -> Option<(vk::Format, u32)> {
     // 24-bit depth where the GPU lacks it (the guest's layout is unchanged:
@@ -37,6 +52,9 @@ pub fn vk_format(nvn: u32) -> Option<(vk::Format, u32)> {
             0x35 => return Some((vk::Format::D32_SFLOAT_S8_UINT, 4)),
             _ => {}
         }
+    }
+    if nvn == 0x32 && DEPTH16_FLOAT.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_DEPTH16_FLOAT") {
+        return Some((vk::Format::D32_SFLOAT, 2));
     }
     use vk::Format as F;
     let f = match nvn {

@@ -15,6 +15,7 @@ pub mod romfs;
 pub mod romfs_layer;
 pub mod ticket;
 pub mod xci;
+pub mod zstd;
 
 use std::io;
 

@@ -1,0 +1,32 @@
+# Ultra Street Fighter II: The Final Challengers: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 28 December 2026:
+# plays an Arcade fight and Versus with two players on Windows at 60 fps; Steam Deck untested.
+
+title_id = "01007330027EE000"
+name = "Ultra Street Fighter II: The Final Challengers"
+versions = ["1.1.1"]
+tested_version = "1.1.1"
+
+[[checkpoint]]
+name = "The save prompt, the title, the main menu"
+status = "pass"
+
+[[checkpoint]]
+name = "Arcade: a full fight (best of three) to Game Over"
+status = "pass"
+
+[[checkpoint]]
+name = "Versus: Player vs. Player with a second controller, into the fight"
+status = "pass"
+
+[[checkpoint]]
+name = "Options (Style Settings) and progress kept after a restart"
+status = "pass"
+
+[[checkpoint]]
+name = "The rest of Arcade; Buddy Battle; Way of the Hado; sound"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

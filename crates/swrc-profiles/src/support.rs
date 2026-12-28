@@ -71,6 +71,10 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("010074f013262000", "Xenoblade Chronicles 3"),
     ("010015e00a1f8000", "Golf Story"),
     ("01006b601380e000", "Kirby's Return to Dream Land Deluxe"),
+    ("0100f2c0115b6000", "The Legend of Zelda: Tears of the Kingdom"),
+    ("01007330027ee000", "Ultra Street Fighter II: The Final Challengers"),
+    ("01009b90006dc000", "Super Mario Maker 2"),
+    ("0100c2500fc20000", "Splatoon 3"),
 ];
 
 /// Pokémon FireRed and LeafGreen (2026): each version and language is a title
@@ -729,6 +733,55 @@ pub const TESTED: &[Tested] = &[
         dlc: &[],
         builds: &[(0, "FA24EA3C3A512C072A2062556C9C9692B3E6ACE1")],
     },
+    Tested {
+        title_id: 0x0100f2c0115b6000,
+        // Tears of the Kingdom with its 1.5.0 update, the only version
+        // tested: the opening and Great Sky Island at about 30 fps on
+        // Windows, Ultrahand, saving and continuing. The Steam Deck is
+        // untested.
+        base: false,
+        update: Some((786432, "1.5.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(786432, "E14FEFF36CC9362C59B5C36D4D51FCC95343AAEB")],
+    },
+    Tested {
+        title_id: 0x01007330027ee000,
+        // Ultra Street Fighter II: The Final Challengers with its update
+        // v131072 (the game calls it 1.1.1; the base game alone wasn't
+        // tried). Played on Windows at 60 fps (Dec 27-28): the title, a
+        // full Arcade fight, Versus with a second player, the Options and
+        // continuing after a restart (options kept).
+        base: false,
+        update: Some((131072, "1.1.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(131072, "8726F5E816B001B2AF588DF35996C4C0")],
+    },
+    Tested {
+        title_id: 0x01009b90006dc000,
+        // Super Mario Maker 2 with its 3.0.3 update, the only version tested
+        // on Windows. Course World (online) needs Nintendo's servers and
+        // doesn't work.
+        base: false,
+        update: Some((458752, "3.0.3")),
+        also: &[],
+        dlc: &[],
+        builds: &[(458752, "C2DC405AC414C37C8B1C50219C7A0F0C")],
+    },
+    Tested {
+        title_id: 0x0100c2500fc20000,
+        // Splatoon 3 with update 12.0.1 and its add-ons, offline only (the
+        // network reads as unavailable). Tested on Windows: character
+        // creation and the Splatlands tutorial up to its "look left and
+        // right" lesson (ink swimming and wall climbing work), 19 minutes
+        // without a crash. Saving, Splatsville and Hero Mode are untested.
+        base: false,
+        update: Some((2883584, "12.0.1")),
+        also: &[],
+        dlc: &[(0x0100c2500fc21065, "Expansion Pass: Inkopolis"), (0x0100c2500fc21066, "Expansion Pass: Side Order")],
+        builds: &[(2883584, "90550D9101B015325E1A1C2D4195ADB462422D52")],
+    },
 ];
 
 /// Games that are being brought up but are not released: not in SUPPORTED,
@@ -1021,8 +1074,8 @@ mod tests {
 
     #[test]
     fn unsupported_games_are_refused() {
-        // Splatoon 3.
-        let s3 = 0x0100c2500fc20000;
+        // A game Homeport doesn't support.
+        let s3 = 0x0100c3800049c000;
         assert_eq!(check(s3, 0, None, None), Err(Refusal::NotSupported { title_id: s3 }));
         let m = check(s3, 1507328, None, None).unwrap_err().to_string();
         assert!(m.contains("isn't supported") && m.contains("#game-requests") && m.contains("discord.gg/J3yEhxJBUa"), "{m}");
@@ -1220,6 +1273,16 @@ mod tests {
             version_in_name("GROOVE COASTER WAI WAI PARTY!!!! [0100EB500D92E800][1376256][1.0.21][UPD].nsp").as_deref(),
             Some("1.0.21")
         );
+    }
+
+    #[test]
+    fn super_mario_maker_2_needs_its_3_0_3_update() {
+        const SMM2: u64 = 0x01009b90006dc000;
+        assert_eq!(name(SMM2), Some("Super Mario Maker 2"));
+        assert_eq!(check(SMM2, 458752, None, Some("3.0.3")), Ok(()));
+        assert_eq!(check(SMM2, 458752, Some("C2DC405AC414C37C8B1C50219C7A0F0C0000000000000000"), None), Ok(()));
+        assert!(matches!(check(SMM2, 458752, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(SMM2, 0, None, None).is_err());
     }
 
     #[test]
@@ -1512,12 +1575,31 @@ mod tests {
     }
 
     #[test]
+    fn tears_of_the_kingdom_needs_1_5_0() {
+        let totk = 0x0100f2c0115b6000;
+        let build = Some("E14FEFF36CC9362C59B5C36D4D51FCC95343AAEB");
+        assert_eq!(name(totk), Some("The Legend of Zelda: Tears of the Kingdom"));
+        assert_eq!(check(totk, 786432, build, None), Ok(()));
+        assert!(matches!(check(totk, 0, None, None), Err(Refusal::WrongVersion { .. })));
+    }
+
+    #[test]
     fn kirbys_return_to_dream_land_deluxe_is_base_only() {
         let kirby = 0x01006b601380e000;
         let build = Some("FA24EA3C3A512C072A2062556C9C9692B3E6ACE1");
         assert_eq!(name(kirby), Some("Kirby's Return to Dream Land Deluxe"));
         assert_eq!(check(kirby, 0, build, None), Ok(()));
         assert!(matches!(check(kirby, 65536, build, None), Err(Refusal::WrongVersion { .. })));
+    }
+
+    #[test]
+    fn ultra_street_fighter_ii_needs_its_update() {
+        const USF2: u64 = 0x01007330027ee000;
+        assert_eq!(name(USF2), Some("Ultra Street Fighter II: The Final Challengers"));
+        assert_eq!(check(USF2, 131072, None, Some("1.1.1")), Ok(()));
+        assert_eq!(check(USF2, 131072, Some("8726F5E816B001B2AF588DF35996C4C000000000000000000000000000000000"), None), Ok(()));
+        assert!(matches!(check(USF2, 131072, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(USF2, 0, None, None).is_err());
     }
 
     #[test]

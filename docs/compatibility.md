@@ -80,6 +80,10 @@ Played a game further than this page says? Tell us in #test-reports on
 | Xenoblade Chronicles 3 | 3.0.0 (update needed), Expansion Pass | 🟡 30 fps | 🟡 A save loads into the world at 21-30 fps (a short check); longer play not tested yet, please report |
 | Golf Story | 1.0.1 (update needed) | 🟡 60 fps | Not tested yet |
 | Kirby's Return to Dream Land Deluxe | 1.0.0 (no update) | 🟡 60 fps; tested from the opening into Stage 1-1 | Not tested |
+| The Legend of Zelda: Tears of the Kingdom | 1.5.0 (update needed) | 🟡 30 fps; tested from the opening and on Great Sky Island | Not tested |
+| Ultra Street Fighter II: The Final Challengers | 1.1.1 (update needed) | 🟡 60 fps; tested: an Arcade fight, Versus with two players, options kept | Not tested yet |
+| Super Mario Maker 2 | 3.0.3 (update needed) | 🟡 60 fps; tested Course Maker and Story Mode's first job | Not tested |
+| Splatoon 3 | 12.0.1 (update needed) | 🟡 about 60 fps; tested into the opening tutorial; offline only | Not tested |
 
 Below, each game in more detail.
 
@@ -869,6 +873,87 @@ Below, each game in more detail.
   hour on it.
 - **Not tested yet:** later levels, bosses, Merry Magoland, Magolor
   Epilogue, two or more players.
+
+---
+
+## The Legend of Zelda: Tears of the Kingdom
+
+- **Title ID:** `0100F2C0115B6000`
+- **Version:** 1.5.0 (the update is needed).
+- **PC:** 🟡 In progress. About 30 fps, as on the Switch. Tested: a new
+  game from the opening (the descent with Zelda, the torch light), a save
+  on Great Sky Island, Ultrahand (picking objects up, moving them and
+  sticking them together), Ascend, saving and continuing after a restart.
+- **Steam Deck:** not tested yet.
+- **Preparing:** a big game: Prepare needs about 22 GB of disk space, and
+  converting and building its code takes a long time and a lot of memory
+  (16 GB or more recommended).
+- **Not tested yet:** Recall, Fuse, Autobuild, shrines, the surface and
+  the Depths, sound by ear.
+
+---
+
+## Ultra Street Fighter II: The Final Challengers
+
+- **Title ID:** `01007330027EE000`
+- **Version:** its update (version 1.1.1 in the game, v131072); the game
+  alone isn't supported.
+- **PC:** 🟡 In progress. 60 fps. Tested: the title, the main menu, a full
+  Arcade fight (best of three, Ryu against Dee Jay, to Game Over and the
+  continue countdown), Versus: Player vs. Player with a second controller
+  (the game asks for two players; both pick a fighter, a stage is chosen
+  and the fight starts), the pause menu and Exit to the main menu,
+  Options: Style Settings (Classic graphics), and continuing after a
+  restart: the game finds its save and keeps the options.
+- **Steam Deck:** not tested yet.
+- **Preparing:** the game needs the console's system data (the bad-word
+  list), which Homeport copies from the firmware with the fonts at
+  Prepare. Its shaders are made while playing (the game has none in its
+  files to make ahead), so a first effect can hitch briefly.
+- **Not tested yet:** the rest of Arcade, Buddy Battle, Training, Way of
+  the Hado (motion controls), Gallery, Color Editor, sound by ear. Online
+  play isn't available.
+
+---
+
+## Super Mario Maker 2
+
+- **Title ID:** `01009B90006DC000`
+- **Version:** 3.0.3, the newest update (needed).
+- **PC:** 🟡 In progress. 60 fps, as on the Switch (short dips at loading
+  screens and the first time an effect is drawn). Tested: the title
+  (it asks for **L + R** together), Course Maker (placing blocks,
+  playing the course), the main menu, Story Mode's opening, talking to
+  the Chief and the Taskmaster, the first job ("A Downhill Battle"),
+  saving (the game saves by itself) and continuing after a restart.
+- **Steam Deck:** not tested yet.
+- **Known issues:** Course World, uploading and downloading courses need
+  Nintendo's servers and don't work; the Coursebot says it couldn't
+  retrieve uploaded courses, and Course World asks for a Maker avatar,
+  then, after "Please wait...", goes back to the title screen (no crash).
+- **Not tested yet:** World Maker, later Story jobs, two or more players,
+  touch controls.
+
+---
+
+## Splatoon 3
+
+- **Title ID:** `0100C2500FC20000`
+- **Version:** update 12.0.1. The Inkopolis and Side Order add-ons are
+  optional.
+- **PC:** 🟡 In progress, offline only. About 60 fps. Tested: the title,
+  character creation, and the Splatlands tutorial up to its "look left and
+  right" lesson: aiming, the camera, following the ink trail, the weapon,
+  popping balloons, swimming in your own ink and up inked walls. 19
+  minutes of play without a crash.
+- **Controls:** the game aims by tilting the controller. On a pad without
+  a motion sensor, or a keyboard, the right stick tilts it for you.
+- **Steam Deck:** not tested yet.
+- **Known issues:** online play, the lobby, Splatfests and anything else
+  that needs Nintendo's servers aren't available.
+- **Not tested yet:** the end of the tutorial (the game writes its first
+  save only then), saving and continuing, Splatsville, Hero Mode, Side
+  Order. Please report how far you get.
 
 ---
 

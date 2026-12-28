@@ -1,0 +1,17 @@
+# Ultra Street Fighter II: The Final Challengers: recompile settings, used
+# by `swrc recomp` for this title id (addresses of update 1.0.2's code).
+#
+# Without end_at_starts, functions ran on into the next ones (7.95 million
+# instructions of C, files up to 59 MB; with it 6.0 million, 14 MB).
+end_at_starts = true
+
+# A switch on (flags & 7) with bit 2 clear (main): offsets from the table
+# at 0x8d90ad8.
+[[jump_tables]]
+branch = 0x80c77e4
+targets = [0x80c77e8, 0x80c7814, 0x80c77e8, 0x80c7834]
+
+# A switch on a value 0-6 (subsdk0): offsets from the table at 0xa0f27c4.
+[[jump_tables]]
+branch = 0x9dbf128
+targets = [0x9dbf174, 0x9dbf300, 0x9dbf1cc, 0x9dbf12c, 0x9dbf12c, 0x9dbf12c, 0x9dbf270]

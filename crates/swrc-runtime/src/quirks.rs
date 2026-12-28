@@ -21,6 +21,8 @@ pub const TENNIS_ACES: u64 = 0x0100_bde0_0862_a000;
 const GOLF_SUPER_RUSH: u64 = 0x0100_c9c0_0e25_c000;
 /// The Legend of Zelda: Breath of the Wild.
 pub const BREATH_OF_THE_WILD: u64 = 0x0100_7EF0_0011_E000;
+/// The Legend of Zelda: Tears of the Kingdom.
+pub const TEARS_OF_THE_KINGDOM: u64 = 0x0100_F2C0_115B_6000;
 /// Super Mario Odyssey.
 pub const ODYSSEY: u64 = 0x0100_0000_0001_0000;
 /// Super Mario 3D World + Bowser's Fury.
@@ -112,6 +114,8 @@ const MARIO_LUIGI_BROTHERSHIP: u64 = 0x0100_6D00_17F7_A000;
 
 /// Tomodachi Life: Living the Dream (update 1.0.4).
 pub const TOMODACHI_LIFE: u64 = 0x0100_51F0_207B_2000;
+/// Splatoon 3 (update 12.0.1).
+const SPLATOON_3: u64 = 0x0100_C250_0FC2_0000;
 /// Its ground's uniform buffer starts with 160 rows of 256 bytes, one for
 /// each kind of ground: colours, and the handles of its textures.
 const TOMODACHI_GROUND_TABLE: u32 = 160 * 256 / 8;
@@ -1062,6 +1066,63 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
             k.log_line("[quirks] Breath of the Wild: emulated core scheduling (SWRC_NO_CORES=1: off)".to_string());
         }
     }
+    if k.program_id == TEARS_OF_THE_KINGDOM {
+        // SWRC_TOTK_OFF=name,...: leave these settings out (finding which
+        // one a picture depends on; debugging).
+        let off_list = crate::envs::var("SWRC_TOTK_OFF").unwrap_or_default();
+        let off = |n: &str| off_list.split(',').any(|o| o == n);
+        // SWRC_AUX_PRIME=<frames> (testing, audren_engine.rs): its two Aux
+        // effects miss their return about one frame in five; waiting for 2
+        // frames changed nothing and for 4 never filled, so it stays off.
+        if let Some(n) = crate::envs::var("SWRC_AUX_PRIME").and_then(|v| v.parse().ok()) {
+            crate::services::audren_engine::set_aux_prime(n);
+        }
+        // Breath of the Wild's engine, grown: its settings to start with
+        // (above, each with its reason). The first picture was tinted
+        // magenta all over, as when a table drawn once is skipped while
+        // its shader is made.
+        // Seven compute programs were still being translated at their
+        // first dispatch, so it was skipped (once-made tables stay unmade).
+        if !off("compute_waits") { crate::vk::shader::set_compute_waits(true); }
+        if !off("draws_wait") { crate::vk::pipeline::set_draws_wait(true); }
+        if !off("linear_read_back") { crate::nvn::set_linear_read_back(256 * 256); }
+        if !off("format_aliases") { crate::vk::set_format_aliases(true); }
+        if !off("import_written") { crate::vk::set_import_written(true); }
+        if !off("storage_images") { crate::vk::set_storage_images(true); }
+        if !off("self_reads") { crate::vk::set_self_reads(true); }
+        if !off("exact_equal") { crate::nvn::exact_depth_equal(); }
+        if !off("depth16_float") { crate::vk::target::set_depth16_float(true); }
+        k.log_line("[quirks] Tears of the Kingdom: draws wait for their shaders, linear images read back, storage images, written pools imported, draws read copies of their own targets".to_string());
+        // Its resolution follows its frame times, the GPU's from counters
+        // (as in Breath of the Wild).
+        if !off("counters") { crate::vk::counters::set(true); }
+        if !off("mask_unwritten") { crate::vk::shader::set_mask_unwritten(true); }
+        if !off("copy_uniforms") { crate::vk::draw::set_copy_uniforms(true); }
+        if !off("resident_storage") { crate::vk::backend::set_resident_storage(true); }
+        // Its cave ambient light comes from a draw with no target bound
+        // (the fragment shader samples the 64x64 cube map into a storage buffer).
+        if !off("empty_targets") { crate::vk::set_empty_targets(true); }
+        // Its grass map is sampled with a (0.5, 0.5, 0.5, 0.5) border.
+        if !off("custom_borders") { crate::vk::set_custom_borders(true); }
+        // Flat values from the last vertex, as on the console.
+        if !off("last_vertex") { crate::vk::set_last_vertex(true); }
+        // Its streamed textures' mip levels are copied to where their views
+        // start (0 left every level past the first zero: magenta).
+        crate::nvn::objects::set_view_offsets(true);
+        if !off("tails") { crate::vk::record::set_tails(true); }
+        if !off("submits_here") { crate::vk::record::set_submits_here(true); }
+        // Its models' command lists lie in blocks that fit them exactly:
+        // by our count of their memory one reached into the next, which was
+        // dropped past 60,000 lists (Link's body without its bones a minute
+        // and a half into a session).
+        if !off("called_lists_stay") {
+            crate::nvn::set_called_lists_stay(true);
+            k.log_line("[quirks] Tears of the Kingdom: command lists still called are kept (SWRC_NO_CALLED_LISTS_STAY=1: off)".to_string());
+        }
+        if crate::sched::enable() {
+            k.log_line("[quirks] Tears of the Kingdom: emulated core scheduling (SWRC_NO_CORES=1: off)".to_string());
+        }
+    }
     if (k.program_id == ARCEUS && !crate::env_flag!("SWRC_NO_CAPTURE_RUNS")) || crate::env_flag!("SWRC_CAPTURE_RUNS") {
         // Jubilife Village skins its people in some 200 captures a frame;
         // a barrier after each cost more GPU time than drawing the village.
@@ -1273,6 +1334,15 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // docked) and takes any button there as the player switching to
         // them: their lifo needs samples, or it read garbage.
         crate::input::idle_handheld_samples();
+        // In handheld mode (a Steam Deck) player 1 was also written to the
+        // console's controls: every press came from two controllers at
+        // once, it opened the one-controller applet (a short freeze), the
+        // answer named No1, and the press was lost; the title screen never
+        // went on. Player 1 is No1 only, as docked (SWRC_SSHD_HANDHELD=1:
+        // as before).
+        if !crate::env_flag!("SWRC_SSHD_HANDHELD") {
+            crate::input::no_handheld();
+        }
         // Its software audio reads the renderer and producer positions under
         // separate locks. If a host preemption makes those reads straddle a
         // ring wrap, the unsigned delta becomes huge and its catch-up holds
@@ -1286,7 +1356,7 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // its sound thread instead of playing such a voice out
         // (SWRC_AUDIO_WAIT_FRAMES=0: as before).
         crate::services::audren::set_waits_for_updates(2);
-        k.log_line("[quirks] Skyward Sword HD: one npad style per controller, idle handheld samples, invalid audio catch-up targets discarded when hooked, the audio renderer waits for a late sound thread".to_string());
+        k.log_line("[quirks] Skyward Sword HD: one npad style per controller, idle handheld samples, player 1 not also the console's controls, invalid audio catch-up targets discarded when hooked, the audio renderer waits for a late sound thread".to_string());
     }
     if kingdom_hearts_1525(k.program_id) {
         // Every frame it reads the console's controls (the Handheld npad)
@@ -1316,6 +1386,28 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // stick turns it (input.rs stick_gyro); the game's R puts them back.
         crate::input::stick_gyro();
         k.log_line("[quirks] Paper Mario: The Origami King: storage images, the right stick tilts the controller".to_string());
+    }
+    if k.program_id == SPLATOON_3 {
+        // Aimed by tilting the controller (motion controls are on by default,
+        // and the first lesson waits for the reticle to reach the Smallfry):
+        // the right stick turns it (input.rs stick_gyro), for pads without a
+        // motion sensor. Slower than other games': its aim multiplies the
+        // turn (at 0.35 turns a second a tap swung it off the screen).
+        crate::input::stick_gyro_at(0.08);
+        k.log_line("[quirks] Splatoon 3: the right stick tilts the controller (0.08 turns a second)".to_string());
+        // What a character stands on it asks the GPU: how many pixels of
+        // three small draws into its ink map pass a stencil test, for its
+        // own team's ink, the other's, and none; the ink map's stencil holds
+        // whose ink lies where. With "one sample passed" for each (what other
+        // titles get) there was ink of both teams everywhere: the squid never
+        // sank into its own ink and could not swim up an inked wall.
+        crate::vk::counters::set(true);
+        k.log_line("[quirks] Splatoon 3: counters are the GPU's (SWRC_NO_GPU_COUNTERS=1: off)".to_string());
+        // And its engine clears a target only when asked (nvn/cmd.rs): the
+        // clear every frame that other titles get wiped that stencil around
+        // the character, and the counts said "no ink".
+        crate::nvn::set_exact_conditions(true);
+        k.log_line("[quirks] Splatoon 3: conditions are tested as written (SWRC_NO_EXACT_CONDITIONS=1: off)".to_string());
     }
     if matches!(k.program_id, TENNIS_ACES | GOLF_SUPER_RUSH) {
         // (One engine: what goes for Tennis goes for Golf.)
@@ -1356,6 +1448,16 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         if !crate::env_flag!("SWRC_APPLET_KEEP_ALL") {
             crate::input::applet_choice_connects();
             k.log_line("[quirks] Mario Tennis: the controller applet's answer decides which controllers stay connected (SWRC_APPLET_KEEP_ALL=1: off)".to_string());
+        }
+        // Special and Zone Shots are aimed by tilting the controller (the
+        // stick aims too). With no motion samples nn::hid left the game's
+        // sensor state unfilled: the aiming camera turned black and every
+        // scene after it stayed black or empty sky until a restart (the
+        // Temple of Bask Zone Shot lesson could not be passed). The sensors
+        // now report a controller held still. SWRC_NO_TENNIS_MOTION=1: off.
+        if !crate::env_flag!("SWRC_NO_TENNIS_MOTION") {
+            crate::input::motion_at_rest_everywhere();
+            k.log_line("[quirks] Mario Tennis: every controller's motion sensor reports it held still".to_string());
         }
     }
     if k.program_id == ODYSSEY && !crate::env_flag!("SWRC_SMO_ASYNC") {

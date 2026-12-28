@@ -221,6 +221,16 @@ pub fn scripted(frame: u64) -> Option<Held> {
                 if w.next() == Some("PEEK") {
                     peek(w.next(), w.next(), w.next().unwrap_or("peek.txt"));
                 }
+                // "FIND <hex value> <file>": the writable guest addresses
+                // holding that 64-bit value, appended to a file (debugging).
+                let mut w = l.split_whitespace();
+                if w.next() == Some("FIND")
+                    && let Some(v) = w.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok())
+                    && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(w.next().unwrap_or("find.txt"))
+                {
+                    use std::io::Write;
+                    let _ = writeln!(f, "{v:x}: {}", crate::memory::find_u64(v).iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" "));
+                }
                 // "TRACK <hex address>[:words] ...": from now on every frame's
                 // time and those words as floats go to track.csv (none:
                 // stop). "DELTASCAN": SWRC_DELTA_SCAN at the next frame.
@@ -621,6 +631,17 @@ pub fn motion_at_rest() {
 
 /// The right stick as the motion sensor sees it: its deflection with
 /// stick_gyro, centred with motion_at_rest, None for no samples.
+/// Every controller's motion sensor lies still (quirks.rs), the Pro
+/// Controller's and the Joy-Con pair's too, not only the console's own
+/// controls: Mario Tennis Aces reads it while a Special or Zone Shot is
+/// aimed, and with no samples its camera took the unfilled state and every
+/// scene after it stayed black.
+static MOTION_AT_REST_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn motion_at_rest_everywhere() {
+    MOTION_AT_REST_ALL.store(true, std::sync::atomic::Ordering::Relaxed);
+    motion_at_rest();
+}
+
 fn motion_input(r: [i32; 2], stick: bool, at_rest: bool) -> Option<[i32; 2]> {
     if stick { Some(r) } else { at_rest.then_some([0, 0]) }
 }
@@ -739,6 +760,8 @@ pub struct HidWriter {
     /// Six-axis samples (stick_gyro): player 1's controller and the
     /// console's own controls.
     motion: [Motion; 2],
+    /// The other players' still sensors (motion_at_rest_everywhere).
+    still: [Motion; MAX_PLAYERS],
     last: Option<Instant>,
     last_generation: u64,
 }
@@ -812,7 +835,11 @@ impl HidWriter {
             cfg.connected[player] = self.players[player].connected;
             if player == 0
                 && let Some((_, _, r)) = full
-                && STICK_GYRO.load(std::sync::atomic::Ordering::Relaxed)
+                && let Some(r) = motion_input(
+                    r,
+                    STICK_GYRO.load(std::sync::atomic::Ordering::Relaxed),
+                    MOTION_AT_REST_ALL.load(std::sync::atomic::Ordering::Relaxed),
+                )
             {
                 let mut six = Vec::new();
                 if st & STYLE_FULL_KEY != 0 {
@@ -822,6 +849,18 @@ impl HidWriter {
                     six.extend([SIXAXIS_DUAL_LEFT, SIXAXIS_DUAL_RIGHT]);
                 }
                 self.motion[0].write(mem, npad, r, &six);
+            } else if player > 0
+                && full.is_some()
+                && MOTION_AT_REST_ALL.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let mut six = Vec::new();
+                if st & STYLE_FULL_KEY != 0 {
+                    six.push(SIXAXIS_FULL_KEY);
+                }
+                if st & STYLE_JOY_DUAL != 0 {
+                    six.extend([SIXAXIS_DUAL_LEFT, SIXAXIS_DUAL_RIGHT]);
+                }
+                self.still[player].write(mem, npad, [0, 0], &six);
             }
             // Player 1 is also the console's own controls (handheld mode):
             // many titles read only the Handheld npad.

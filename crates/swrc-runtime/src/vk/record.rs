@@ -671,6 +671,7 @@ impl Worker {
                     self.push.as_ref(),
                     cb,
                     vk::PipelineBindPoint::GRAPHICS,
+                    r.pipeline,
                     &mut self.k,
                     r.layout,
                     r.push,

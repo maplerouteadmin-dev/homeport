@@ -154,6 +154,30 @@ struct Rec {
 /// `State`: every draw asks, and its lock is the recording threads' too.)
 static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Conditions are tested as the console's GPU does (quirks.rs: Splatoon 3):
+/// SetRenderEnableConditional reads the counter's value where it lies, as the
+/// commands are executed, and what it turns off is left out, clears too.
+/// A time stamp's report has no value: it writes 0 there.
+///
+/// Its engine clears a target with "render if the target's counter is not
+/// zero; report a time stamp to that counter; clear; render": the report
+/// takes the request back, and the next such clear of the target is left out
+/// until the title asks again (writes the counter itself). Other titles get
+/// every such clear once a frame (`conditional_repeat`), which is one too
+/// many for a target that is to keep its contents: Splatoon 3's ink map keeps
+/// whose ink lies where in its stencil, and the sample counts that tell a
+/// character what it stands on are stencil tests there.
+static EXACT_CONDITIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_exact_conditions(on: bool) {
+    EXACT_CONDITIONS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// SWRC_EXACT_CONDITIONS=1 turns it on for any title, SWRC_NO_EXACT_CONDITIONS=1 off.
+fn exact_conditions() -> bool {
+    (EXACT_CONDITIONS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_EXACT_CONDITIONS")) && !crate::env_flag!("SWRC_NO_EXACT_CONDITIONS")
+}
+
 fn rec() -> &'static Mutex<Rec> {
     static R: OnceLock<Mutex<Rec>> = OnceLock::new();
     R.get_or_init(Default::default)
@@ -217,6 +241,12 @@ struct State {
     spans: Spans,
     /// The memory and use of command buffers when their recording began.
     began: crate::fasthash::FastMap<u64, ((u64, u64), u64)>,
+    /// With `set_called_lists_stay`: list -> the frame it was recorded in,
+    /// and whether it was submitted, called or copied since.
+    life: crate::fasthash::FastMap<u64, (u64, bool)>,
+    /// With `set_called_lists_stay`: lists recorded over by our count and
+    /// kept, with the frame they were last looked at.
+    held: std::collections::VecDeque<(u64, u64)>,
     /// The bound depth target during execution (guest address).
     depth: Option<u64>,
     /// Inside SetRenderEnableConditional .. SetRenderEnable.
@@ -284,6 +314,52 @@ pub fn set_command_memory_wraps(on: bool) {
 
 fn command_memory_wraps() -> bool {
     COMMAND_MEMORY_WRAPS.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_COMMAND_WRAPS")
+}
+
+static CALLED_LISTS_STAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A list whose memory a later recording seems to lie over (`Spans`) is
+/// kept while the title goes on calling it. The spans are estimates (16
+/// bytes a command), and Tears of the Kingdom packs the lists of its models
+/// into blocks that fit them exactly: one recorded again with a command more
+/// reached 16 bytes into its neighbour's block by our count, and past 60,000
+/// lists the neighbour was dropped. A minute and a half into a session Link's
+/// body lost the lists binding its bones (drawn with whatever block was
+/// bound before: invisible, or shards).
+/// Lists used for one frame go as before; one called LIVED frames or more
+/// after it was recorded, or never used yet, stays until it has not been
+/// called for HOLD frames.
+/// Per game (quirks.rs); SWRC_NO_CALLED_LISTS_STAY=1: off.
+pub fn set_called_lists_stay(on: bool) {
+    CALLED_LISTS_STAY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn called_lists_stay() -> bool {
+    CALLED_LISTS_STAY.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_CALLED_LISTS_STAY")
+}
+
+/// See `set_called_lists_stay`: frames after its recording from which a
+/// call shows a list is not a frame's own (those run within two, the GPU
+/// thread being that far behind at most); the age a list is judged at; and
+/// how long a kept list may go uncalled (20 minutes at 30 fps).
+const LIVED: u64 = 3;
+const JUDGED: u64 = 6;
+const HOLD: u64 = 36_000;
+
+/// Lists not submitted or called for this many frames go (0: kept until a
+/// limit). For titles that record their lists into memory we never hear of
+/// (no AddCommandMemory: Pikmin 4, Unreal Engine) and submit each once: none
+/// was ever recorded over, so every list stayed (4 a frame, about 0.3 MB
+/// each on the host: 16 GB after six minutes). Per game (quirks.rs);
+/// SWRC_STALE_LISTS=<frames> overrides (0: off).
+static STALE_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_stale_lists(frames: u64) {
+    STALE_LISTS.store(frames, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn stale_lists() -> u64 {
+    crate::envs::var("SWRC_STALE_LISTS").and_then(|v| v.parse().ok()).unwrap_or_else(|| STALE_LISTS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 static COMMAND_FENCES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -373,7 +449,13 @@ fn record_op(cb: u64, op: Op) {
     if op.kind == K::CopyCommands {
         let handles: Vec<u64> = op.data.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
         let lists = {
-            let s = state().lock().unwrap();
+            let mut s = state().lock().unwrap();
+            if called_lists_stay() {
+                let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+                for h in &handles {
+                    s.used(*h, now);
+                }
+            }
             handles.iter().map(|h| s.lists.get(h).map(|e| e.0.clone())).collect::<Option<Vec<_>>>()
         };
         if let Some(lists) = lists {
@@ -385,8 +467,11 @@ fn record_op(cb: u64, op: Op) {
             return;
         }
     }
-    if matches!(op.kind, K::DrawElementsInstanced | K::DrawArrays) {
+    if matches!(op.kind, K::DrawElementsInstanced | K::DrawArrays | K::DrawElements | K::DrawElementsBaseVertex) {
         draw_origin(&op);
+    }
+    if matches!(op.kind, K::BindUniformBuffer | K::BindUniformBuffers) {
+        bind_origin(&op);
     }
     let mut s = rec().lock().unwrap();
     s.recording.entry(cb).or_default().push(op);
@@ -403,8 +488,35 @@ fn draw_origin(op: &Op) {
     });
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let Some((count, instances, most)) = *WANT else { return };
-    if (op.x[3], op.x[7]) == (count, instances) && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < most {
+    let inst = if matches!(op.kind, K::DrawElements | K::DrawElementsBaseVertex) { 1 } else { op.x[7] };
+    if (op.x[3], inst) == (count, instances) && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < most {
         eprintln!("[draw] frame {}: {count} x {instances} recorded by {}\n  {}", super::presents(), crate::crash::backtrace_text(), crate::crash::guest_registers());
+    }
+}
+
+/// SWRC_BIND_BT=<slot>:<hex size>[:<how many>]: the guest call stack and
+/// registers the first times the title binds a vertex uniform block of
+/// that size at that slot (debugging).
+fn bind_origin(op: &Op) {
+    static WANT: std::sync::LazyLock<Option<(u64, u64, u64)>> = std::sync::LazyLock::new(|| {
+        let v = crate::envs::var("SWRC_BIND_BT")?;
+        let mut w = v.split(':');
+        Some((w.next()?.parse().ok()?, u64::from_str_radix(w.next()?, 16).ok()?, w.next().and_then(|n| n.parse().ok()).unwrap_or(4)))
+    });
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some((slot, size, most)) = *WANT else { return };
+    let (at, sz) = if op.kind == K::BindUniformBuffers {
+        match op.data.as_chunks::<16>().0.get(slot.wrapping_sub(op.x[2]) as usize) {
+            Some(r) => (u64::from_le_bytes(r[..8].try_into().unwrap()), u64::from_le_bytes(r[8..].try_into().unwrap())),
+            None => return,
+        }
+    } else if op.x[2] == slot {
+        (op.x[3], op.x[4])
+    } else {
+        return;
+    };
+    if op.x[1] == 0 && sz == size && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < most {
+        eprintln!("[bind] frame {}: slot {slot} {:x}+{size:x} bound by {}\n  {}", super::presents(), at, crate::crash::backtrace_text(), crate::crash::guest_registers());
     }
 }
 
@@ -1335,6 +1447,10 @@ pub fn handler(name: &str) -> Option<Handler> {
                             return None;
                         };
                         e.1 = now;
+                        if let Some(l) = st.life.get_mut(&h) {
+                            l.1 = true;
+                        }
+                        let Some(e) = st.lists.get(&h) else { return None };
                         if crate::env_flag!("SWRC_CMDSTATS") {
                             use std::sync::atomic::Ordering::Relaxed;
                             CMDSTATS[2].fetch_add(1, Relaxed);
@@ -1513,6 +1629,9 @@ fn call_lists(c: &mut Exec, hs: &[u64], ends: &[bool], depth: u32) {
             e.1 = now;
             crate::memory::prefetch(Arc::as_ptr(&e.0) as *const u8, 1);
         }
+        if let Some(l) = s.life.get_mut(run) {
+            l.1 = true;
+        }
     }
     for ((b, h), run) in batch.iter_mut().zip(hs).zip(&runs) {
         *b = (*h, s.lists.get(run).map(|e| e.0.clone()));
@@ -1528,7 +1647,8 @@ fn call_lists(c: &mut Exec, hs: &[u64], ends: &[bool], depth: u32) {
             None => {
                 if crate::env_flag!("SWRC_CMDSTATS") {
                     let why = DROPPED.lock().unwrap().get(&h).copied();
-                    eprintln!("[cmdlist] f{} unknown handle 0x{h:x}: dropped {why:x?}", PRESENTS.load(std::sync::atomic::Ordering::Relaxed));
+                    let over = OVER_WHY.lock().unwrap().remove(&h).unwrap_or_default();
+                    eprintln!("[cmdlist] f{} unknown handle 0x{h:x}: dropped {why:x?} {over}", PRESENTS.load(std::sync::atomic::Ordering::Relaxed));
                 }
                 gpu_error(c, "command calls", format!("unknown command handle 0x{h:x}"))
             }
@@ -1724,7 +1844,15 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
             // condition on a box whose last test passed no samples skips
             // its draws (vk/occlusion.rs).
             K::SetRenderEnableConditional => {
-                let hidden = op.x[1] == 1 && occlusion_on() && gpu().is_some_and(|mut g| g.occlusion_hidden(op.x[2]));
+                let mut hidden = op.x[1] == 1 && occlusion_on() && gpu().is_some_and(|mut g| g.occlusion_hidden(op.x[2]));
+                if exact_conditions() {
+                    // Mode 0 renders when the counter is zero, 1 when not.
+                    let zero = c.k.mem.read_vec(op.x[2], 8).is_ok_and(|b| b.iter().all(|x| *x == 0));
+                    hidden = zero == (op.x[1] == 1);
+                    if crate::env_flag!("SWRC_CONDLOG") {
+                        eprintln!("[cond] f{} mode {} 0x{:x}: {}", PRESENTS.load(std::sync::atomic::Ordering::Relaxed), op.x[1], op.x[2], if hidden { "off" } else { "on" });
+                    }
+                }
                 let mut s = state().lock().unwrap();
                 s.conditional = true;
                 HIDDEN.store(hidden, std::sync::atomic::Ordering::Relaxed);
@@ -1772,7 +1900,8 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                 s.conditional = false;
                 HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
             }
-            K::ClearColor | K::ClearColori | K::ClearColorui | K::ClearDepthStencil if conditional_repeat(op) => {}
+            K::ClearColor | K::ClearColori | K::ClearColorui | K::ClearDepthStencil
+                if if exact_conditions() { HIDDEN.load(std::sync::atomic::Ordering::Relaxed) } else { conditional_repeat(op) } => {}
             K::ClearColor | K::ClearColori | K::ClearColorui => {
                 let index = op.x[1] as usize;
                 let bits: [u32; 4] = std::array::from_fn(|i| op.data.get(4 * i..4 * i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0));
@@ -2088,12 +2217,15 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     c.k.log_line(format!("[nvn] counter type {} reported", op.x[1]));
                 }
                 let again = i > 0 && ops[i - 1].kind == K::ReportCounter;
-                if crate::vk::counters::on() && gpu().is_some_and(|mut g| g.counter_report(op.x[1] as u32, op.x[2], again)) {
+                // (Exact conditions: a time stamp's value is 0, there as
+                // soon as a condition after it is tested.)
+                let stamp = exact_conditions() && matches!(op.x[1], 0 | 16);
+                if !stamp && crate::vk::counters::on() && gpu().is_some_and(|mut g| g.counter_report(op.x[1] as u32, op.x[2], again)) {
                     continue;
                 }
                 let ns = report_clock();
                 let value = match op.x[1] {
-                    0 | 16 => ns,
+                    0 | 16 if !stamp => ns,
                     1 => 1,
                     _ => 0,
                 };
@@ -2105,6 +2237,17 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
             K::ReportValue => {
                 let _ = c.k.mem.write(op.x[2], &(op.x[1] as u32).to_le_bytes());
             }
+            // SignalEvent(cmd, event, mode WRITE 0 / ADD 1, location, flags, value)
+            K::SignalEvent => {
+                let a = c.r64(op.x[1]);
+                if a != 0 {
+                    let v = op.x[5] as u32;
+                    let v = if op.x[2] == 1 { c.r32(a).wrapping_add(v) } else { v };
+                    let _ = c.k.mem.write(a, &v.to_le_bytes());
+                }
+            }
+            // Submissions run in order: nothing to wait for.
+            K::WaitEvent => {}
             // Synchronisation: every submission completes before the next.
             K::Barrier | K::DebugGroup => {}
             K::DrawArrays
@@ -3191,6 +3334,9 @@ fn delta_scan(c: &mut Exec, n: u64) {
 /// bounded), in which frame, with how many draws and from which memory.
 static DROPPED: Mutex<std::collections::BTreeMap<u64, (&'static str, u64, usize, (u64, u64))>> = Mutex::new(std::collections::BTreeMap::new());
 
+/// SWRC_CMDSTATS: which recording went over a list's span.
+static OVER_WHY: Mutex<std::collections::BTreeMap<u64, String>> = Mutex::new(std::collections::BTreeMap::new());
+
 pub(super) static CMDSTATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 fn is_draw(k: K) -> bool {
@@ -3245,6 +3391,10 @@ impl Spans {
             }
             pool.remove(&at);
             self.over.push_back(old);
+            if crate::env_flag!("SWRC_CMDSTATS") {
+                let was = self.of.get(&old).map(|o| o.0);
+                OVER_WHY.lock().unwrap().insert(old, format!("span {at:x}..{end:x} of memory {was:x?} under list {h:#x} span {from:x}..{to:x} of memory {region:x?} in frame {}", PRESENTS.load(std::sync::atomic::Ordering::Relaxed)));
+            }
         }
         pool.insert(from, (to, h));
         // (Most were dropped since, their memory added again.)
@@ -3267,6 +3417,16 @@ impl Spans {
 }
 
 impl State {
+    /// List `h` was copied into a recording (see `set_called_lists_stay`).
+    fn used(&mut self, h: u64, now: u64) {
+        if let Some(l) = self.life.get_mut(&h) {
+            l.1 = true;
+            if let Some(e) = self.lists.get_mut(&h) {
+                e.1 = now;
+            }
+        }
+    }
+
     /// The list a handle runs now. A handle is an address on the console, so
     /// one whose memory was recorded into again runs what is there now:
     /// Breath of the Wild records three small lists of vertex bindings,
@@ -3339,6 +3499,10 @@ fn end_recording(s: &mut State, cmdbuf: u64) -> u64 {
     let handle = s.next_handle;
     let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
     s.lists.insert(handle, (Arc::new(ops), now));
+    let stay = called_lists_stay();
+    if stay {
+        s.life.insert(handle, (now, false));
+    }
     let region = memory.region;
     let began = s.began.remove(&cmdbuf);
     if region != (0, 0) {
@@ -3363,7 +3527,56 @@ fn end_recording(s: &mut State, cmdbuf: u64) -> u64 {
             break;
         }
         let Some(h) = s.spans.over.pop_front() else { break };
+        if stay && let (Some(&(_, called)), Some(&(born, used))) = (s.lists.get(&h), s.life.get(&h)) {
+            if !used || called >= born + LIVED {
+                // Still called, or not shown yet: not a frame's own list.
+                s.held.push_back((h, now));
+                continue;
+            }
+            if now < born + JUDGED {
+                // Too new to tell.
+                s.spans.over.push_back(h);
+                break;
+            }
+        }
         drop_list(s, h, now);
+    }
+    if stay {
+        // Kept lists not called for a long time go after all.
+        for _ in 0..4 {
+            let Some(&(h, _)) = s.held.front().filter(|l| l.1 + HOLD <= now) else { break };
+            s.held.pop_front();
+            match s.lists.get(&h) {
+                Some(l) if l.1 + HOLD > now => s.held.push_back((h, now)),
+                Some(_) => drop_list(s, h, now),
+                None => {}
+            }
+        }
+    }
+    // Lists long unused (per game), looked for every 60 frames; the ones
+    // each buffer recorded last stay.
+    let stale = stale_lists();
+    static LAST_STALE_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if stale > 0 && now >= LAST_STALE_SWEEP.load(std::sync::atomic::Ordering::Relaxed) + 60 {
+        LAST_STALE_SWEEP.store(now, std::sync::atomic::Ordering::Relaxed);
+        let keep: std::collections::HashSet<u64> = s.recent.values().flat_map(|r| r.iter().rev().take(4)).copied().collect();
+        let old: Vec<u64> = s.lists.iter().filter(|(h, (_, used))| used + stale < now && !keep.contains(h)).map(|(h, _)| *h).collect();
+        let mut gone = Vec::with_capacity(old.len());
+        for h in old {
+            if let Some(region) = s.spans.remove(h)
+                && let Some(hs) = s.by_region.get_mut(&region)
+            {
+                hs.remove(h);
+                if hs.live.is_empty() {
+                    s.by_region.remove(&region);
+                }
+            }
+            s.life.remove(&h);
+            if let Some(l) = s.lists.remove(&h) {
+                gone.push(l.0);
+            }
+        }
+        free_later(gone);
     }
     if s.lists.len() > MOST_LISTS {
         let keep: std::collections::HashSet<u64> = s.recent.values().flatten().copied().collect();
@@ -3389,6 +3602,7 @@ fn drop_list(s: &mut State, h: u64, now: u64) {
         }
     }
     let l = s.lists.remove(&h);
+    s.life.remove(&h);
     if crate::env_flag!("SWRC_CMDSTATS") && l.is_some() {
         DROPPED.lock().unwrap().insert(h, ("limit", now, l.map_or(0, |l| l.0.iter().filter(|o| is_draw(o.kind)).count()), (0, 0)));
     }
@@ -3424,6 +3638,7 @@ fn add_command_memory(cb: u64, region: (u64, u64), size: u64) {
                 s.remember(h, region, place, *MOST);
             }
             let l = s.lists.remove(&h);
+            s.life.remove(&h);
             s.spans.remove(h);
             if crate::env_flag!("SWRC_CMDSTATS") {
                 let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
@@ -3447,12 +3662,26 @@ pub(super) static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 
 fn present(c: &mut Exec, window: u64, index: u32) {
     let n = PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    // SWRC_PEEK=hexaddr:bytes (debug): those bytes of guest memory as
+    // floats every 100 frames.
+    if n.is_multiple_of(100)
+        && let Some(v) = crate::envs::var("SWRC_PEEK")
+        && let Some((a, len)) = v.split_once(':')
+        && let (Ok(a), Ok(len)) = (u64::from_str_radix(a.trim_start_matches("0x"), 16), len.parse::<usize>())
+    {
+        let b = c.k.mem.read_vec(a, len).unwrap_or_default();
+        let f: Vec<String> = b.chunks(4).map(|w| format!("{:.3}", f32::from_le_bytes(w.try_into().unwrap_or([0; 4])))).collect();
+        eprintln!("[peek] f{n} {a:x}: {}", f.join(" "));
+    }
     if n.is_multiple_of(300) && crate::env_flag!("SWRC_CMDSTATS") {
         use std::sync::atomic::Ordering::Relaxed;
         let v: Vec<u64> = CMDSTATS.iter().map(|a| a.swap(0, Relaxed)).collect();
         let (recording, kept, places, rewritten) = {
             let s = state().lock().unwrap();
             let places = s.by_region.values().map(|l| l.live.len()).max().unwrap_or(0);
+            if called_lists_stay() {
+                eprintln!("[cmdstats] frame {n}: {} lists recorded over and kept, {} waiting", s.held.len(), s.spans.over.len());
+            }
             (rec().lock().unwrap().recording.len(), s.lists.len(), places, s.rewritten.len())
         };
         eprintln!(
@@ -3478,12 +3707,23 @@ fn present(c: &mut Exec, window: u64, index: u32) {
         std::process::exit(0);
     }
     // SWRC_PEEK=addr,addr: log the u64s there on the first frame (debugging).
-    if n == crate::envs::var("SWRC_PEEK_FRAME").and_then(|v| v.parse().ok()).unwrap_or(1)
+    // An entry a>o1>o2 reads a, then the u64 at (value + o1), and so on;
+    // SWRC_PEEK_EVERY=<frames> repeats it.
+    let every: u64 = crate::envs::var("SWRC_PEEK_EVERY").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if (n == crate::envs::var("SWRC_PEEK_FRAME").and_then(|v| v.parse().ok()).unwrap_or(1) || (every > 0 && n % every == 0))
         && let Ok(list) = std::env::var("SWRC_PEEK")
     {
-        for a in list.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()) {
-            let v = c.r64(a);
-            c.k.log_line(format!("[peek] 0x{a:x} = 0x{v:x}"));
+        for e in list.split(',') {
+            let mut parts = e.split('>').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok());
+            let Some(a) = parts.next() else { continue };
+            let mut v = c.r64(a);
+            for o in parts {
+                if v == 0 {
+                    break;
+                }
+                v = c.r64(v.wrapping_add(o));
+            }
+            c.k.log_line(format!("[peek] f{n} {e} = 0x{v:x}"));
         }
     }
     // SWRC_SLOWFRAMES: each present more than 45 ms after the last, with what

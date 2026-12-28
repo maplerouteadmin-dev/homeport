@@ -717,10 +717,14 @@ fn build(
     if depth_clip_control {
         viewport = viewport.push_next(&mut clip);
     }
-    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+    let mut provoking = vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT::default().provoking_vertex_mode(vk::ProvokingVertexModeEXT::LAST_VERTEX);
+    let mut raster = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::from_raw(key.polygon_mode))
         .depth_clamp_enable(key.depth_clamp)
         .line_width(1.0);
+    if super::last_vertex() {
+        raster = raster.push_next(&mut provoking);
+    }
     let ms = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1)
         .alpha_to_coverage_enable(key.alpha_to_coverage);

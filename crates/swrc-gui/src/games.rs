@@ -2076,7 +2076,7 @@ mod tests {
 
     #[test]
     fn prepare_is_gated() {
-        // Splatoon 3: a game Homeport doesn't support.
+        // A game Homeport doesn't support.
         let (arceus, unsupported) = (0x01001f5010dfa000, 0x0100c3800049c000);
         let upd = |v: u32, h: &str| (Some(v), Some(h.to_owned()));
         // Supported, the right update: prepares.

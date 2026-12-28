@@ -43,6 +43,21 @@ pub fn set_storage_past_size(bytes: u64) {
 /// Vulkan's zeros past 0x160 drew 232,197 as "0,000,197" (quirks.rs). 0: off.
 static UNIFORM_PAST_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+static COPY_UNIFORMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game, where guest memory is imported (a PC): uniform buffers are
+/// copied for the GPU as where it is not, instead of read in place from
+/// system memory. Tears of the Kingdom's lighting pass reads its blocks at
+/// computed offsets in a loop: 65 ms a frame in place.
+/// SWRC_NO_COPY_UNIFORMS=1: off; SWRC_COPY_UNIFORMS=1: on for any title.
+pub fn set_copy_uniforms(on: bool) {
+    COPY_UNIFORMS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn copy_uniforms() -> bool {
+    (COPY_UNIFORMS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_COPY_UNIFORMS")) && !crate::env_flag!("SWRC_NO_COPY_UNIFORMS")
+}
+
 pub fn set_uniform_past_size(bytes: u64) {
     UNIFORM_PAST_SIZE.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
@@ -798,11 +813,13 @@ impl Resources {
     /// `guest` for a uniform buffer: a copy already made in this slot is
     /// reused while guest memory is unwritten (imported memory needs none).
     pub fn guest_uniform(&mut self, dev: &Device, mem: &GuestMemory, addr: u64, size: u64) -> Result<(vk::Buffer, u64), String> {
-        if dev.import_all {
+        let copied = dev.import_all && copy_uniforms() && mem.is_mapped(addr, size);
+        if dev.import_all && !copied {
             return self.guest(dev, mem, addr, size);
         }
         // In a pool imported because the GPU writes it: read in place.
         if dev.host_memory.is_some()
+            && !copied
             && let Some(r) = self.imported_at(addr, addr + size)
         {
             return Ok(r);
@@ -842,6 +859,10 @@ impl Resources {
         let n = crate::memory::write_count();
         let r = match (size == BLOCK as u64).then(|| self.block_copy(dev, mem, addr)).flatten() {
             Some(r) => r,
+            None if copied => {
+                let from = unsafe { std::slice::from_raw_parts(mem.host_base().add(addr as usize), size as usize) };
+                self.transient(dev, from)?
+            }
             None => self.guest(dev, mem, addr, size)?,
         };
         self.copies.insert((addr, size), (r.0, r.1, n));
@@ -981,8 +1002,12 @@ impl Resources {
             // A pool freed and made again, larger, at the same address
             // (Smash between matches): its old import doesn't reach the new
             // end, and the storage buffer there was a copy again. It is
-            // imported again.
-            if !dev.import_all
+            // imported again. Importing every pool too: where no larger
+            // chunk around a pool is mapped, the chunk is the pool itself
+            // (Pikmin 4 made a 4 MB pool again at 5.5 MB, and the old import
+            // left the new one copied in full for every draw: about a
+            // quarter of the GPU thread's time).
+            if (!dev.import_all || !crate::env_flag!("SWRC_NO_REIMPORT_GROWN"))
                 && let Some(Some(old)) = self.imported.get(&cbase)
                 && old.size < csize
                 && !self.retire(cbase, csize)
@@ -1345,7 +1370,7 @@ impl Resources {
         let f = |i: usize| f32::from_bits(w(i));
         // The min filter, with the sampler's own maximum anisotropy and its
         // border colour above it (nvn::objects, RegisterSampler).
-        let (min, mag) = (w(0) & 0xFF, w(1));
+        let (min, mag) = (w(0) & 0xFF, w(1) & 0xFF);
         let own_aniso = ((w(0) >> 8) & 0xFF).clamp(1, 16);
         let filter = |linear: bool| if linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
         // NVN min filters: nearest, linear, then {nearest, linear} x mipmap {nearest, linear}.
@@ -1396,6 +1421,8 @@ impl Resources {
             .border_color(match (w(0) >> 16) & 3 {
                 1 => vk::BorderColor::FLOAT_OPAQUE_BLACK,
                 2 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+                3 if dev.custom_border => vk::BorderColor::FLOAT_CUSTOM_EXT,
+                3 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
                 _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
             });
         // A min or max reduction sampler (nvn::objects, RegisterSampler).
@@ -1405,6 +1432,12 @@ impl Resources {
             _ => vk::SamplerReductionMode::WEIGHTED_AVERAGE,
         });
         let info = if dev.minmax && super::minmax_samplers() && (w(0) >> 20) & 3 != 0 && !compare { info.push_next(&mut reduction) } else { info };
+        // A custom colour (nvn::objects, RegisterSampler).
+        let u = |v: u32| (v & 0xFF) as f32 / 255.0;
+        let mut custom = vk::SamplerCustomBorderColorCreateInfoEXT::default().custom_border_color(vk::ClearColorValue {
+            float32: [u(w(1) >> 8), u(w(1) >> 16), u(w(1) >> 24), u(w(0) >> 24)],
+        });
+        let info = if (w(0) >> 16) & 3 == 3 && dev.custom_border { info.push_next(&mut custom) } else { info };
         let s = unsafe { dev.device.create_sampler(&info, None) }.map_err(|e| format!("vkCreateSampler: {e}"))?;
         self.samplers.insert(key, s);
         self.remember_sampler(key, s);
@@ -1603,6 +1636,7 @@ pub(crate) fn record_descriptors(
     push_dev: Option<&ash::khr::push_descriptor::Device>,
     cb: vk::CommandBuffer,
     point: vk::PipelineBindPoint,
+    pipeline: vk::Pipeline,
     k: &mut DynCache,
     layout: vk::PipelineLayout,
     push: bool,
@@ -1613,6 +1647,20 @@ pub(crate) fn record_descriptors(
     spans: impl Iterator<Item = (u32, vk::DescriptorType, bool, usize, usize)>,
     writes: &mut Vec<vk::WriteDescriptorSet<'static>>,
 ) {
+    // The pipeline is bound before its descriptors are pushed or bound.
+    // (Vulkan allows either order, but AMD's Windows driver lost the GPU
+    // with a page fault on a buffer descriptor of 0xdeadbeef filler when
+    // a push followed a draw with a linked pipeline's descriptor sets and
+    // came before the new pipeline: Breath of the Wild on an RX 9070 XT,
+    // the first draw after each linked one.)
+    if pipeline != vk::Pipeline::null() {
+        if point != vk::PipelineBindPoint::GRAPHICS {
+            unsafe { dv.cmd_bind_pipeline(cb, point, pipeline) };
+        } else if k.pipeline != Some(pipeline) {
+            k.pipeline = Some(pipeline);
+            unsafe { dv.cmd_bind_pipeline(cb, point, pipeline) };
+        }
+    }
     // The same layout and contents as the last push in this command
     // buffer: still bound.
     if push
@@ -2107,7 +2155,7 @@ impl Backend {
                             Some(Res::Guest { addr, size }) if *size > 0 => {
                                 let mut size = (*size).min(limit);
                                 // A copy holds only what the shader can read.
-                                if ty == vk::DescriptorType::UNIFORM_BUFFER && !self.dev.import_all && !crate::env_flag!("SWRC_WHOLE_UNIFORMS") {
+                                if ty == vk::DescriptorType::UNIFORM_BUFFER && (!self.dev.import_all || copy_uniforms()) && !crate::env_flag!("SWRC_WHOLE_UNIFORMS") {
                                     size = size.min(b.reach as u64);
                                 }
                                 // (See UNIFORM_PAST_SIZE.)
@@ -2147,6 +2195,8 @@ impl Backend {
                                             return Ok(r);
                                         }
                                         self.res.guest_uniform(&self.dev, mem, *addr, size)
+                                    } else if let Some(r) = if b.written { self.resident_storage(mem, *addr, size) } else { self.resident_reader(*addr, size) } {
+                                        Ok(r)
                                     } else {
                                         self.res.guest_written(&self.dev, mem, *addr, size)
                                     }
@@ -2306,11 +2356,17 @@ impl Backend {
             return Ok(());
         }
         let cb = self.cmd();
+        let pipeline = if point == vk::PipelineBindPoint::GRAPHICS {
+            views.pipeline.filter(|_| !views.in_loop.is_empty()).unwrap_or(p.pipeline)
+        } else {
+            p.pipeline
+        };
         record_descriptors(
             &self.dev.device,
             self.dev.push.as_ref(),
             cb,
             point,
+            pipeline,
             &mut self.dyn_cache,
             p.layout,
             p.push,
@@ -2356,6 +2412,8 @@ impl Backend {
         }
         unsafe {
             let dv = &self.dev.device;
+            // (Bound with its descriptors too, before them; again here in
+            // case the command buffer changed in between.)
             dv.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p.pipeline);
             let trail = super::trail::on().then(|| super::trail::begin(dv, cb, p.pipeline, || format!("dispatch {groups:?} indirect {counts:?}")));
             match counts {

@@ -437,6 +437,20 @@ pub fn compute_waits() -> bool {
     COMPUTE_WAITS.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_COMPUTE_WAITS")
 }
 
+static MASK_UNWRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game: colour targets a fragment shader doesn't write are left as
+/// they are (write mask 0), as on the console and in Ryujinx; Vulkan leaves
+/// what lands there undefined. Tears of the Kingdom binds one image as two
+/// targets of a pass and writes neither (SWRC_NO_MASK_UNWRITTEN=1: off).
+pub fn set_mask_unwritten(on: bool) {
+    MASK_UNWRITTEN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn mask_unwritten() -> bool {
+    MASK_UNWRITTEN.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_MASK_UNWRITTEN")
+}
+
 /// Whether `p` may be left to the background translators.
 fn may_wait_in_background(p: &Program) -> bool {
     !super::pipeline::draws_wait() && !(p.stage == Stage::Compute && compute_waits())
@@ -508,6 +522,9 @@ pub struct Translated {
     /// Transform feedback, emulated (a vertex shader with captured outputs):
     /// feedback buffer i is storage binding `tfe_base + i`; -1: none.
     pub tfe_base: i32,
+    /// Fragment shaders: the components each colour output writes (4 bits
+    /// per output, Ryujinx's FragmentOutputMap); None when not known.
+    pub frag_out_map: Option<u32>,
 }
 
 impl Translated {
@@ -601,6 +618,7 @@ fn parse_res(json: &[u8]) -> Result<Translated, String> {
             .map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect())
             .unwrap_or_default(),
         tfe_base: v["tfe_base"].as_i64().unwrap_or(-1) as i32,
+        frag_out_map: v["frag_out_map"].as_u64().map(|m| m as u32),
     })
 }
 

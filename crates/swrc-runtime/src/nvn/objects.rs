@@ -715,7 +715,19 @@ pub fn handler(name: &str) -> Option<Handler> {
             // Legends: Z-A builds its depth pyramid with a min sampler.
             let reduction = sampler_mode(c, src, smp::REDUCTION).min(2);
             let min = c.r32(at) & 0xFF;
-            c.w32(at, min | aniso << 8 | border << 16 | reduction << 20);
+            // Any other colour, for the titles that keep it (vk::custom_borders):
+            // 3, its alpha in bits 24-31 here (the reduction keeps bits 20-21) and red, green, blue in bits
+            // 8-31 of the mag filter word, 8 bits each.
+            let rgba: Vec<f32> = (0..4).map(|i| f32::from_bits(c.r32(src + smp::BORDER + 4 * i))).collect();
+            let exact = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]];
+            if crate::vk::custom_borders() && !exact.iter().any(|e| e[..] == rgba[..]) {
+                let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+                let mag = c.r32(at + 4) & 0xFF;
+                c.w32(at + 4, mag | q(rgba[0]) << 8 | q(rgba[1]) << 16 | q(rgba[2]) << 24);
+                c.w32(at, min | aniso << 8 | 3 << 16 | reduction << 20 | q(rgba[3]) << 24);
+            } else {
+                c.w32(at, min | aniso << 8 | border << 16 | reduction << 20);
+            }
             // SWRC_SAMPLERLOG=1: each sampler id the first time it is registered,
             // with the running count (cheap: a title that runs its pool full).
             if crate::env_flag!("SWRC_SAMPLERLOG") {
@@ -865,6 +877,23 @@ pub fn handler(name: &str) -> Option<Handler> {
             c.ret((w.div_ceil(16) * hgt.div_ceil(16) * 4).max(1).next_multiple_of(0x1000))
         }),
         "nvnTextureGetTextureAddress" => h(|c| c.ret(c.r64(c.arg(0) + tex::ADDR))),
+        // nvnTextureGetViewOffset(texture, view): where the view's first
+        // level and layer start in the texture's storage. Tears of the
+        // Kingdom copies each mip level of its streamed textures there; 0
+        // left every level past the first zero (invalid ASTC: magenta).
+        // Per game (set_view_offsets); others get 0 as before.
+        "nvnTextureGetViewOffset" => h(|c| {
+            let (t, v) = (c.arg(0), c.arg(1));
+            if v == 0 || !VIEW_OFFSETS.load(std::sync::atomic::Ordering::Relaxed) {
+                return c.ret(0);
+            }
+            let d = desc_of(c, t);
+            let l = layout::layout(&d);
+            let w = c.r32(v);
+            let level = if w & 1 != 0 { (w >> 16) & 0xFF } else { 0 };
+            let layer = if w & 2 != 0 { c.r32(v + view::MIN_LAYER) & 0xFFFF } else { 0 };
+            c.ret(layer as u64 * l.layer_size + layout::level_offset(&d, &l, level))
+        }),
         // ---- Texture views (16 bytes)
         "nvnTextureViewSetDefaults" => h(|c| c.zero(c.arg(0), 16)),
         "nvnTextureViewSetLevels" => h(|c| {
@@ -981,6 +1010,47 @@ pub fn handler(name: &str) -> Option<Handler> {
                 c.ret(1);
             })
         }
+        // ---- Events: a 32-bit value in a memory pool (builder: pool at 0,
+        // offset at 8; event: address at 0, pool at 8, offset at 16). The
+        // command buffer's SignalEvent writes it when the queue gets there
+        // (Pikmin 4 reuses texture IDs only once its events say the GPU has
+        // passed a frame: without them its pool of IDs ran out).
+        "nvnEventBuilderSetDefaults" => h(|c| c.zero(c.arg(0), 16)),
+        "nvnEventBuilderSetStorage" => h(|c| {
+            c.w64(c.arg(0), c.arg(1));
+            c.w64(c.arg(0) + 8, c.arg(2));
+        }),
+        "nvnEventBuilderGetStorage" => h(|c| {
+            if c.arg(1) != 0 {
+                c.w64(c.arg(1), c.r64(c.arg(0) + 8));
+            }
+            c.ret(c.r64(c.arg(0)))
+        }),
+        "nvnEventInitialize" => h(|c| {
+            let (ev, eb) = (c.arg(0), c.arg(1));
+            let (pool, off) = (c.r64(eb), c.r64(eb + 8));
+            let addr = if pool == 0 { 0 } else { c.r64(pool + mp::MEM).wrapping_add(off) };
+            c.w64(ev, addr);
+            c.w64(ev + 8, pool);
+            c.w64(ev + 16, off);
+            c.ret(u64::from(addr != 0))
+        }),
+        "nvnEventFinalize" | "nvnEventSetDebugLabel" => h(|_| {}),
+        "nvnEventGetMemoryPool" => h(|c| c.ret(c.r64(c.arg(0) + 8))),
+        "nvnEventGetMemoryOffset" => h(|c| c.ret(c.r64(c.arg(0) + 16))),
+        "nvnEventGetValue" => h(|c| {
+            let a = c.r64(c.arg(0));
+            c.ret(if a == 0 { 0 } else { u64::from(c.r32(a)) })
+        }),
+        // Signal(event, mode WRITE 0 / ADD 1, value)
+        "nvnEventSignal" => h(|c| {
+            let a = c.r64(c.arg(0));
+            if a != 0 {
+                let v = c.arg(2) as u32;
+                let v = if c.arg(1) == 1 { c.r32(a).wrapping_add(v) } else { v };
+                c.w32(a, v);
+            }
+        }),
         // ---- Syncs. Submissions run on the GPU queue thread; a fence is
         // the number of the last job queued before it (sync + 8), signalled
         // once the queue has done that job.
@@ -1135,6 +1205,14 @@ pub fn handler(name: &str) -> Option<Handler> {
         "nvnWindowGetNumTextures" => h(|c| c.ret(c.r32(c.arg(0) + win::COUNT) as u64)),
         _ => return None,
     })
+}
+
+static VIEW_OFFSETS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game (quirks.rs): nvnTextureGetViewOffset answers where a view's
+/// level and layer start (Tears of the Kingdom); otherwise 0, as before.
+pub fn set_view_offsets(on: bool) {
+    VIEW_OFFSETS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The present interval to use instead of the title's (SWRC_FORCE_INTERVAL).

@@ -1755,15 +1755,28 @@ fn shaders(s: &Shaders) -> Result<()> {
     /// A file to look in: its path, and where it is in the RomFS image
     /// (None: a file of its own on disk).
     type Item = (PathBuf, Option<(u64, u64)>);
-    fn kind(p: &Path) -> u8 {
-        let ext = p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    /// `zstd`: .zs files are read for what they hold (beside a dictionary
+    /// pack: Tears of the Kingdom); otherwise a .zs is kind 0, as before.
+    fn kind(p: &Path, zstd: bool) -> u8 {
+        let outer = p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let zstd = zstd && outer == "zs";
+        let ext = if zstd {
+            p.file_stem()
+                .and_then(|stem| Path::new(stem).extension())
+                .map(|x| x.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default()
+        } else {
+            outer
+        };
         if p.file_name().is_some_and(|n| n == PRIMITIVE_DRAWER) {
             3
         } else if ext.starts_with("bnsh") {
             1
         } else if ext == "szs" {
             2
-        } else if matches!(ext.as_str(), "pack" | "sbeventpack" | "sesetlist" | "ssarc" | "sblarc" | "sbfarc" | "sbfsha") {
+        } else if matches!(ext.as_str(), "pack" | "sbeventpack" | "sesetlist" | "ssarc" | "sblarc" | "sbfarc" | "sbfsha")
+            || zstd && matches!(ext.as_str(), "bfsha" | "sarc")
+        {
             3
         } else if ext == "bfsha" {
             5
@@ -1834,7 +1847,7 @@ fn shaders(s: &Shaders) -> Result<()> {
     } else {
         walk(&s.romfs, &mut all);
     }
-    let mut read = |item: &Item| -> Result<Vec<u8>> {
+    let mut read_raw = |item: &Item| -> Result<Vec<u8>> {
         match (item.1, image.as_mut()) {
             (Some((at, size)), Some(f)) => {
                 let mut b = Vec::with_capacity(size as usize);
@@ -1848,12 +1861,37 @@ fn shaders(s: &Shaders) -> Result<()> {
             _ => Ok(fs::read(&item.0)?),
         }
     };
+    // (Tears of the Kingdom only: other games with such a pack keep what
+    // they found before.)
+    let dictionary_pack = all
+        .iter()
+        .find(|item| title == Some(swrc_runtime::quirks::TEARS_OF_THE_KINGDOM) && item.0 == Path::new("Pack/ZsDic.pack.zs"))
+        .cloned();
+    let mut zstd = swrc_formats::zstd::Decoder::new();
+    if let Some(pack) = &dictionary_pack {
+        let sarc = zstd.decode(&read_raw(pack)?)?;
+        for dictionary in sarc_files(&sarc) {
+            zstd.add_dictionary(dictionary)?;
+        }
+    }
+    let has_dictionaries = dictionary_pack.is_some();
+    let mut read = |item: &Item| -> Result<Vec<u8>> {
+        let data = read_raw(item)?;
+        // (Without a dictionary pack, .zs files are read as they are:
+        // Echoes of Wisdom's are unpacked by what they start with.)
+        if has_dictionaries && item.0.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zs")) {
+            // One that doesn't decompress is skipped, not the whole step.
+            Ok(zstd.decode(&data).unwrap_or_default())
+        } else {
+            Ok(data)
+        }
+    };
     // SWRC_SHADER_HUNT=<folder of kept shader code, <key>.bin>: says which
     // of the game's files hold that code (raw or decompressed), and stops.
     if let Some(dir) = std::env::var_os("SWRC_SHADER_HUNT") {
         let mut n = 0;
         // The files inside CRI CPK archives too, one by one, decompressed.
-        for item in all.iter().filter(|i| kind(&i.0) == 6) {
+        for item in all.iter().filter(|i| kind(&i.0, has_dictionaries) == 6) {
             let (Ok(mut file), base) = (File::open(item.1.map_or(item.0.as_path(), |_| s.romfs.as_path())), item.1.map_or(0, |(at, _)| at)) else {
                 continue;
             };
@@ -1935,7 +1973,7 @@ fn shaders(s: &Shaders) -> Result<()> {
     // Xenoblade Chronicles 3's archive: each index (.arh) with its data
     // file (.ard) beside it.
     let mut xeno_archives = Vec::new();
-    for item in all.iter().filter(|i| kind(&i.0) == 8) {
+    for item in all.iter().filter(|i| kind(&i.0, has_dictionaries) == 8) {
         if let Some(data) = all.iter().find(|d| d.0 == item.0.with_extension("ard")) {
             xeno_archives.push((item.clone(), data.clone()));
         }
@@ -1952,6 +1990,14 @@ fn shaders(s: &Shaders) -> Result<()> {
     };
     let mut bare = Vec::new();
     for item in all {
+        // .zs files are looked in only beside a dictionary pack (Tears of
+        // the Kingdom) or in a game with a list (sniffed below): other
+        // games keep what they found before.
+        if dictionary_pack.as_ref() == Some(&item)
+            || (dictionary_pack.is_none() && !hal && item.0.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zs")))
+        {
+            continue;
+        }
         let ext = item.0.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         if long_controls == Some(ext.as_str()) && item.1.is_none_or(|(_, size)| size <= 512 << 20) {
             bare.push(item);
@@ -1978,7 +2024,7 @@ fn shaders(s: &Shaders) -> Result<()> {
             narcs.push(item);
             continue;
         }
-        match kind(&item.0) {
+        match kind(&item.0, has_dictionaries) {
             0 if sarc => nested.push(item),
             1 => files.push(item),
             7 => cpks.push(item),
@@ -5122,6 +5168,7 @@ const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     // Tomodachi Life: Living the Dream: addresses of update 1.0.4's code.
     ("010051f0207b2000", include_str!("../../../games/010051f0207b2000.recomp.toml")),
     ("01004a4010fea000", include_str!("../../../games/01004a4010fea000.recomp.toml")),
+    ("0100f2c0115b6000", include_str!("../../../games/0100f2c0115b6000.recomp.toml")),
     // Kingdom Hearts HD 1.5+2.5 ReMIX: its launcher and its five games (one
     // program each) share the libraries the settings are about.
     ("010090c022978000", include_str!("../../../games/010090c022978000.recomp.toml")),
@@ -5141,6 +5188,10 @@ const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     ("0100fd8022daa000", include_str!("../../../games/010099c022b96000.recomp.toml")),
     // Golf Story (Unity, as Sports Story).
     ("010015e00a1f8000", include_str!("../../../games/010015e00a1f8000.recomp.toml")),
+    // Ultra Street Fighter II: The Final Challengers (update v131072's code).
+    ("01007330027ee000", include_str!("../../../games/01007330027ee000.recomp.toml")),
+    // Splatoon 3: addresses of update 12.0.1's code.
+    ("0100c2500fc20000", include_str!("../../../games/0100c2500fc20000.recomp.toml")),
 ];
 
 /// The built-in settings for the game whose ExeFS is `input` (its title id
