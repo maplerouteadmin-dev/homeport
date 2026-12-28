@@ -32,6 +32,9 @@ pub struct GraphicsSettings {
     pub fullscreen: bool,
     /// Performance figures: 0 off, 1 in the title bar, 2 on screen.
     pub stats: u8,
+    /// "Building shaders…" at the top of the picture while shaders are
+    /// made in play (shaderbar.rs).
+    pub shader_bar: bool,
 }
 
 impl Default for GraphicsSettings {
@@ -51,6 +54,7 @@ impl Default for GraphicsSettings {
             handheld: deck,
             fullscreen: false,
             stats: 0,
+            shader_bar: true,
         }
     }
 }
@@ -83,6 +87,7 @@ impl GraphicsSettings {
         FXAA.store(self.fxaa, Ordering::Relaxed);
         FULLSCREEN.store(self.fullscreen, Ordering::Relaxed);
         STATS.store(self.stats.min(2) as u32, Ordering::Relaxed);
+        crate::shaderbar::set_enabled(self.shader_bar);
         if HANDHELD.swap(self.handheld, Ordering::Relaxed) != self.handheld {
             MODE_CHANGES.fetch_add(1, Ordering::Relaxed);
         }

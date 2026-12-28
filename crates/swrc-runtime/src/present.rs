@@ -36,6 +36,18 @@ pub enum Pixels<'a> {
     Rgba(&'a [u8]),
 }
 
+/// A small piece drawn over the frame on its way (the "Building shaders"
+/// strip): at (x, y), `w` x `h` pixels of 0x00RRGGBB. Only these pixels are
+/// converted; the frame itself still goes as one copy.
+#[derive(Clone, Copy)]
+pub struct Patch<'a> {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub px: &'a [u32],
+}
+
 impl Pixels<'_> {
     /// Whether there are `n` pixels.
     fn holds(&self, n: usize) -> bool {
@@ -179,7 +191,7 @@ impl Screen {
     }
 
     /// Shows a frame as `Presenter::present` does. False: draw it the old way.
-    pub fn present(&mut self, win: &minifb::Window, buf: Pixels, w: usize, h: usize, stretch: bool) -> bool {
+    pub fn present(&mut self, win: &minifb::Window, buf: Pixels, patch: Option<Patch>, w: usize, h: usize, stretch: bool) -> bool {
         loop {
             if self.presenter.is_none() {
                 if !self.retry.due(Instant::now()) {
@@ -212,7 +224,7 @@ impl Screen {
             let r = if *FAIL > 0 && n.is_multiple_of(*FAIL) {
                 Err("SWRC_PRESENT_FAIL_EVERY".to_string())
             } else {
-                p.present(buf, w, h, stretch)
+                p.present(buf, patch, w, h, stretch)
             };
             match r {
                 Ok(shown) => {
@@ -577,7 +589,7 @@ impl Presenter {
     /// Shows a `w` x `h` frame. Returns the size the
     /// picture is shown at (the window's, or fitted inside it). Ok(None):
     /// the window could not take a frame this time (resized, minimised, busy).
-    pub fn present(&mut self, buf: Pixels, w: usize, h: usize, stretch: bool) -> Result<Option<(usize, usize)>, String> {
+    pub fn present(&mut self, buf: Pixels, patch: Option<Patch>, w: usize, h: usize, stretch: bool) -> Result<Option<(usize, usize)>, String> {
         if w == 0 || h == 0 || !buf.holds(w * h) {
             return Ok(None);
         }
@@ -612,6 +624,19 @@ impl Presenter {
                     }
                 }
                 Pixels::Rgba(buf) => std::ptr::copy_nonoverlapping(buf.as_ptr(), self.staging_ptr, w * h * 4),
+            }
+            if let Some(p) = patch
+                && p.x + p.w <= w
+                && p.y + p.h <= h
+                && p.px.len() >= p.w * p.h
+            {
+                let dst = self.staging_ptr as *mut u32;
+                for row in 0..p.h {
+                    for (i, q) in p.px[row * p.w..(row + 1) * p.w].iter().enumerate() {
+                        let at = (p.y + row) * w + p.x + i;
+                        dst.add(at).write_unaligned(0xff00_0000 | (q & 0xff00) | ((q >> 16) & 0xff) | ((q & 0xff) << 16));
+                    }
+                }
             }
         }
         let (index, suboptimal) = match unsafe { self.swapchain_fn.acquire_next_image(self.swapchain, TIMEOUT, self.acquired, vk::Fence::null()) } {

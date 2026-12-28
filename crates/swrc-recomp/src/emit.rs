@@ -185,6 +185,9 @@ fn emit_function(out: &mut String, prog: &Program, f: &Function) {
     if prog.small.contains(&f.start) {
         out.push_str("#ifdef __clang__\n__attribute__((minsize))\n#endif\n");
     }
+    if prog.plain.contains(&f.start) {
+        out.push_str("#if defined(__clang__)\n__attribute__((optnone, noinline))\n#elif defined(__GNUC__)\n__attribute__((optimize(\"O0\"), noinline))\n#endif\n");
+    }
     // Serialized: the function runs under one recursive host lock (taken and
     // released around the body, which keeps its own returns and unwinds).
     if serialized(f) && !f.skipped {

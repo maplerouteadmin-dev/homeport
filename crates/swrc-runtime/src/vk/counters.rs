@@ -39,6 +39,27 @@ const MAX_COUNTS: u32 = 256;
 
 static ON: AtomicBool = AtomicBool::new(false);
 
+/// The most GPU time reported for one frame, in µs (0: no limit).
+static FRAME_CAP_US: AtomicU32 = AtomicU32::new(0);
+
+/// The GPU time the title is told one frame took is at most `us` µs
+/// (quirks.rs: Mario Tennis Aces). A title that picks its render size from
+/// its GPU time then keeps its full size when the host's GPU is slower than
+/// its budget for a while (a load, the resolution scale the player chose):
+/// the player's resolution setting decides how much work a frame is, not
+/// the title. SWRC_GPU_FRAME_CAP_US=<µs> sets it (0: off).
+pub fn set_frame_cap_us(us: u32) {
+    FRAME_CAP_US.store(us, Ordering::Relaxed);
+}
+
+fn frame_cap_ns() -> Option<u64> {
+    static ENV: OnceLock<Option<u32>> = OnceLock::new();
+    let us = ENV
+        .get_or_init(|| crate::envs::var("SWRC_GPU_FRAME_CAP_US").and_then(|v| v.parse().ok()))
+        .unwrap_or_else(|| FRAME_CAP_US.load(Ordering::Relaxed));
+    (us > 0).then_some(us as u64 * 1000)
+}
+
 /// Counters are the GPU's own (quirks.rs). SWRC_GPU_COUNTERS=1 turns it on
 /// for any title, SWRC_NO_GPU_COUNTERS=1 off.
 pub fn set(on: bool) {
@@ -88,6 +109,8 @@ struct Submitted {
     /// Stamps and sample queries used; the last stamp is the end.
     stamps: u32,
     counts: u32,
+    /// The frame (presents so far) it was recorded in.
+    frame: u64,
 }
 
 /// The state that carries on from one submission to the next.
@@ -97,13 +120,21 @@ struct Clock {
     busy: u64,
     /// Samples counted since the last reset.
     samples: f64,
+    /// The frame of the last submission applied, and `busy` when it began.
+    frame: u64,
+    frame_start: u64,
 }
 
 impl Clock {
     /// Applies a completed submission: what to write where ({address, value,
     /// time}). `stamps` are in ticks of `period` ns, counted modulo `mask`.
-    fn apply(&mut self, events: &[Event], stamps: &[u64], counts: &[u64], period: f64, mask: u64) -> Vec<(u64, u64, u64)> {
+    fn apply(&mut self, events: &[Event], stamps: &[u64], counts: &[u64], period: f64, mask: u64, frame: u64, cap: Option<u64>) -> Vec<(u64, u64, u64)> {
         let (Some(first), Some(last)) = (stamps.first(), stamps.last()) else { return Vec::new() };
+        if frame != self.frame {
+            (self.frame, self.frame_start) = (frame, self.busy);
+        }
+        // (The clock stops at the frame's cap until the next frame.)
+        let limit = cap.map_or(u64::MAX, |c| self.frame_start.saturating_add(c));
         let ns = |from: u64, to: u64| {
             let d = to.wrapping_sub(from) & mask;
             // (A stamp before `from`: out of order by a hair, not a lap.)
@@ -112,7 +143,7 @@ impl Clock {
         // Its start is stamped once the work before it is done, so a GPU that
         // went straight on starts at the last end.
         let start = self.busy;
-        let at = |n: u32| start + stamps.get(n as usize).map_or(0, |t| ns(*first, *t));
+        let at = |n: u32| (start + stamps.get(n as usize).map_or(0, |t| ns(*first, *t))).min(limit).max(start);
         let mut out = Vec::new();
         for e in events {
             match *e {
@@ -129,7 +160,7 @@ impl Clock {
                 }
             }
         }
-        self.busy = start + ns(*first, *last);
+        self.busy = (start + ns(*first, *last)).min(limit).max(start);
         out
     }
 }
@@ -175,7 +206,7 @@ impl Pools {
             let (Some(stamps), Some(counts)) = (read(self.stamps[s.slot], s.stamps), read(self.counts[s.slot], s.counts)) else {
                 continue;
             };
-            for (addr, value, time) in clock.apply(&s.events, &stamps, &counts, self.period, self.mask) {
+            for (addr, value, time) in clock.apply(&s.events, &stamps, &counts, self.period, self.mask, s.frame, frame_cap_ns()) {
                 write(addr, value, time);
             }
         }
@@ -281,7 +312,14 @@ impl Counters {
     /// it is handed to the GPU, its counters are put in line.
     pub fn end(&mut self, cb: vk::CommandBuffer, slot: usize, value: u64) {
         CounterCmd::Stamp(self.pools.stamps[slot], self.stamps).record(&self.pools.device, cb);
-        let s = Submitted { slot, value, events: std::mem::take(&mut self.events), stamps: self.stamps + 1, counts: self.counts };
+        let s = Submitted {
+            slot,
+            value,
+            events: std::mem::take(&mut self.events),
+            stamps: self.stamps + 1,
+            counts: self.counts,
+            frame: crate::nvn::presents(),
+        };
         self.pools.pending.lock().unwrap().0.push_back(s);
         self.needs_begin = true;
     }
@@ -369,17 +407,31 @@ mod tests {
         let mut c = Clock::default();
         // 2 ns a tick; a frame in two submissions: 100 ticks of work, the
         // GPU idle for 10000, then 50 more.
-        let a = c.apply(&[time(0x10, 1)], &[1000, 1010, 1100], &[], 2.0, u64::MAX);
+        let a = c.apply(&[time(0x10, 1)], &[1000, 1010, 1100], &[], 2.0, u64::MAX, 0, None);
         assert_eq!(a, [(0x10, 20, 20)]);
-        let b = c.apply(&[time(0x20, 1)], &[11100, 11150, 11150], &[], 2.0, u64::MAX);
+        let b = c.apply(&[time(0x20, 1)], &[11100, 11150, 11150], &[], 2.0, u64::MAX, 0, None);
         assert_eq!(b, [(0x20, 300, 300)]);
+    }
+
+    #[test]
+    fn a_frames_time_stops_at_the_cap() {
+        let mut c = Clock::default();
+        // 1 ns a tick, cap 100: frame 1 takes 300 in two submissions.
+        let a = c.apply(&[time(0x10, 1)], &[0, 50, 200], &[], 1.0, u64::MAX, 1, Some(100));
+        assert_eq!(a, [(0x10, 50, 50)]);
+        let b = c.apply(&[time(0x20, 1)], &[0, 100, 100], &[], 1.0, u64::MAX, 1, Some(100));
+        assert_eq!(b, [(0x20, 100, 100)]);
+        // Frame 2 starts where frame 1's clock stopped.
+        let d = c.apply(&[time(0x30, 1)], &[0, 30, 40], &[], 1.0, u64::MAX, 2, Some(100));
+        assert_eq!(d, [(0x30, 130, 130)]);
+        assert_eq!(c.busy, 140);
     }
 
     #[test]
     fn stamps_wrap_around() {
         let mut c = Clock::default();
         let mask = (1 << 36) - 1;
-        let w = c.apply(&[time(0x10, 1)], &[mask - 9, 10, 20], &[], 1.0, mask);
+        let w = c.apply(&[time(0x10, 1)], &[mask - 9, 10, 20], &[], 1.0, mask, 0, None);
         assert_eq!(w, [(0x10, 20, 20)]);
         assert_eq!(c.busy, 30);
     }
@@ -390,13 +442,13 @@ mod tests {
         let report = |sure| Event::Samples { addr: 0x40, stamp: 1, sure };
         let stamps = [0, 5, 5];
         // Counted in two passes at twice the size (four pixels for one).
-        c.apply(&[Event::Reset, Event::Count(0, 4.0)], &[0, 5], &[400], 1.0, u64::MAX);
-        let w = c.apply(&[Event::Count(0, 4.0), report(true)], &stamps, &[200], 1.0, u64::MAX);
+        c.apply(&[Event::Reset, Event::Count(0, 4.0)], &[0, 5], &[400], 1.0, u64::MAX, 0, None);
+        let w = c.apply(&[Event::Count(0, 4.0), report(true)], &stamps, &[200], 1.0, u64::MAX, 0, None);
         assert_eq!(w, [(0x40, 150, 10)]);
         // Hidden; and not known, as a draw was left out.
-        assert_eq!(c.apply(&[Event::Reset, Event::Count(0, 1.0), report(true)], &stamps, &[0], 1.0, u64::MAX)[0].1, 0);
-        assert_eq!(c.apply(&[Event::Reset, report(false)], &stamps, &[], 1.0, u64::MAX)[0].1, 1);
+        assert_eq!(c.apply(&[Event::Reset, Event::Count(0, 1.0), report(true)], &stamps, &[0], 1.0, u64::MAX, 0, None)[0].1, 0);
+        assert_eq!(c.apply(&[Event::Reset, report(false)], &stamps, &[], 1.0, u64::MAX, 0, None)[0].1, 1);
         // One pixel at four times the size is still seen.
-        assert_eq!(c.apply(&[Event::Reset, Event::Count(0, 16.0), report(true)], &stamps, &[1], 1.0, u64::MAX)[0].1, 1);
+        assert_eq!(c.apply(&[Event::Reset, Event::Count(0, 16.0), report(true)], &stamps, &[1], 1.0, u64::MAX, 0, None)[0].1, 1);
     }
 }

@@ -445,7 +445,7 @@ pub fn add_with(sc: &Shortcut, icon: Option<&[u8]>, key: Option<&str>, fetch: &d
     };
     let mut note = note;
     if added.kept > 0 {
-        note.push_str(&format!(" {} picture{} you set yourself stayed.", added.kept, if added.kept == 1 { "" } else { "s" }));
+        note.push_str(&if added.kept == 1 { " 1 picture you set yourself stayed.".to_owned() } else { format!(" {} pictures you set yourself stayed.", added.kept) });
     }
     let restart = if cfg!(windows) {
         "Restart Steam to see it in your library."

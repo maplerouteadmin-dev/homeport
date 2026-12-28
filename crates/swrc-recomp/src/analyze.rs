@@ -128,6 +128,8 @@ pub struct Program {
     pub hooks: BTreeSet<u64>,
     /// Functions compiled for size (the config's `small`).
     pub small: BTreeSet<u64>,
+    /// Functions compiled without optimisation (the config's `plain`).
+    pub plain: BTreeSet<u64>,
 }
 
 /// How a direct branch target is treated from inside function `start`.

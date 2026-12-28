@@ -2725,59 +2725,88 @@ static PREBUILDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// driver's caches hold them and a first play is as smooth as a second:
 /// built in the background during play, a Steam Deck spent its first
 /// minute on them, each draw waiting for one it needed (Kirby and the
-/// Forgotten Land). `progress(done, total)` is called as pipelines finish.
+/// Forgotten Land). `progress(phase, done, total)` is called as the work
+/// moves: "pipelines" counts the pipelines and, with pipeline libraries,
+/// the shader libraries too (compiled alongside, and by every thread once
+/// the pipelines are done: they were uncounted, the bar sat at 100% for
+/// most of the step); a total of 0 is a step without a count
+/// ("compute shaders", "pipeline cache": the driver's cache saved).
 /// None without a Vulkan device.
 ///
 /// With `computes`, the compute shaders in the shader cache are built too
 /// (`compile_computes_on`), before the graphics pipelines.
-pub fn prebuild(threads: usize, computes: bool, progress: &(dyn Fn(usize, usize) + Sync)) -> Option<(usize, usize)> {
-    PREBUILDING.store(true, std::sync::atomic::Ordering::Relaxed);
+pub fn prebuild(threads: usize, computes: bool, progress: &(dyn Fn(&str, usize, usize) + Sync)) -> Option<(usize, usize)> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    PREBUILDING.store(true, Relaxed);
     let gpl = gpu()?.dev.gpl;
     let own = crate::vk::pipeline::warm_list();
     // Then the accepted shared keys (crate::warmshare).
     let shared = crate::warmshare::accepted();
     let keys: Vec<(bool, crate::vk::pipeline::Key)> = own.into_iter().map(|k| (false, k)).chain(shared.into_iter().map(|k| (true, k))).collect();
     let total = keys.len();
-    let done = std::sync::atomic::AtomicUsize::new(0);
-    let built = std::sync::atomic::AtomicUsize::new(0);
+    let libraries = if gpl { library_keys() } else { Vec::new() };
+    // A shader library counts three: about how much longer one takes than
+    // a pipeline linked from them (Mario Tennis Aces on a PC: 12,960
+    // pipelines in 10 s, then 31,781 libraries in 85 s), so the bar moves
+    // at about one speed.
+    const LIB: usize = 3;
+    let all = total + LIB * libraries.len();
+    let done = AtomicUsize::new(0);
+    let built = AtomicUsize::new(0);
     let threads = threads.max(1);
     let chunk = 16;
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    let next = AtomicUsize::new(0);
+    let (lib_next, lib_built) = (AtomicUsize::new(0), AtomicUsize::new(0));
     // Saved once, below.
     crate::vk::pipeline::warm_pass_begin();
     if computes {
+        progress("compute shaders", 0, 0);
         let (n, of, secs) = compile_computes_on(threads);
         println!("Built {n} of {of} compute shaders ahead of play in {secs:.0} s.");
     }
+    progress("pipelines", 0, all);
+    let lib_done = || {
+        let d = done.fetch_add(LIB, Relaxed) + LIB;
+        if (d / LIB).is_multiple_of(chunk) || d == all {
+            progress("pipelines", d, all);
+        }
+    };
     std::thread::scope(|s| {
-        if gpl {
-            s.spawn(|| compile_libraries_on(threads.div_ceil(2).max(1)));
+        // Shader libraries from the start on half the threads...
+        for _ in 0..threads.div_ceil(2).min(libraries.len()) {
+            s.spawn(|| compile_libraries_from(&libraries, &lib_next, &lib_built, &lib_done));
         }
         for _ in 0..threads {
             s.spawn(|| {
                 loop {
-                    let at = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+                    let at = next.fetch_add(chunk, Relaxed);
                     if at >= total {
-                        return;
+                        break;
                     }
                     let part = &keys[at..(at + chunk).min(total)];
                     let (shared, own): (Vec<_>, Vec<_>) = part.iter().partition(|(s, _)| *s);
                     let own: Vec<_> = own.into_iter().map(|(_, k)| k.clone()).collect();
                     let shared: Vec<_> = shared.into_iter().map(|(_, k)| k.clone()).collect();
-                    built.fetch_add(warm_keys(&own, false) + warm_keys(&shared, true), std::sync::atomic::Ordering::Relaxed);
-                    let d = done.fetch_add(part.len(), std::sync::atomic::Ordering::Relaxed) + part.len();
-                    progress(d, total);
+                    built.fetch_add(warm_keys(&own, false) + warm_keys(&shared, true), Relaxed);
+                    let d = done.fetch_add(part.len(), Relaxed) + part.len();
+                    progress("pipelines", d, all);
                 }
+                // ...and on every thread once the pipelines are done.
+                compile_libraries_from(&libraries, &lib_next, &lib_built, &lib_done);
             });
         }
     });
     crate::vk::pipeline::warm_pass_end();
     if let Some(mut g) = gpu() {
+        progress("pipeline cache", 0, 0);
         let g = &mut *g;
         g.res.pipelines.save_now(&g.dev);
     }
     let dir = std::env::var_os("SWRC_SHADER_CACHE").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("shader_cache"));
     let _ = std::fs::remove_file(dir.join(PREBUILD_JOURNAL));
+    if !libraries.is_empty() {
+        println!("Compiled {} of {} shader libraries ahead of play.", lib_built.into_inner(), libraries.len());
+    }
     Some((built.into_inner(), total))
 }
 
@@ -2842,7 +2871,28 @@ fn compile_libraries() {
 }
 
 fn compile_libraries_on(threads: usize) {
-    use crate::vk::pipeline::library::{LibId, PreRasterKey};
+    let keys = library_keys();
+    let started = std::time::Instant::now();
+    let built = std::sync::atomic::AtomicUsize::new(0);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| compile_libraries_from(&keys, &next, &built, &|| {}));
+        }
+    });
+    if crate::env_flag!("SWRC_SLOWFRAMES") {
+        eprintln!(
+            "[pipelines] {} shader libraries of {} cached shaders compiled in {:.1} s",
+            built.into_inner(),
+            keys.len(),
+            started.elapsed().as_secs_f64()
+        );
+    }
+}
+
+/// The vertex and fragment shaders in the shader cache, newest first: the
+/// shader libraries `compile_libraries_on` compiles.
+fn library_keys() -> Vec<String> {
     use crate::vk::shader::Stage;
     let dir = std::env::var_os("SWRC_SHADER_CACHE")
         .map(std::path::PathBuf::from)
@@ -2858,53 +2908,46 @@ fn compile_libraries_on(threads: usize) {
         })
         .collect();
     keys.sort_by(|a, b| b.cmp(a));
-    let started = std::time::Instant::now();
-    let built = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for i in 0..threads {
-            let (keys, built) = (&keys, &built);
-            s.spawn(move || {
-                #[cfg(windows)]
-                unsafe {
-                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
-                #[cfg(target_os = "linux")]
-                unsafe {
-                    libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10);
-                }
-                for (_, key) in keys.iter().skip(i).step_by(threads) {
-                    let (Some(stage), Some(t)) = (Stage::from_key(key), crate::vk::shader::cached(key)) else {
-                        continue;
-                    };
-                    if crate::vk::shader::driver_skips().contains(key) || !t.stage_agrees(key) {
-                        continue;
-                    }
-                    let id = match stage {
-                        Stage::Vertex => LibId::Pre(PreRasterKey::vertex(key, !super::DEPTH_ZERO_TO_ONE.load(std::sync::atomic::Ordering::Relaxed))),
-                        _ => LibId::Frag(key.clone()),
-                    };
-                    let job = {
-                        let Some(mut g) = gpu() else { return };
-                        let g = &mut *g;
-                        g.res.pipelines.lib_prepare(&g.dev, &id, &[(stage, key.as_str(), &t)])
-                    };
-                    if let Some(job) = job {
-                        journal(key);
-                        job.build();
-                        built.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-            });
+    keys.into_iter().map(|(_, k)| k).collect()
+}
+
+/// Compiles shader libraries of `keys` (taken one at a time from `next`,
+/// shared with other threads) until none is left, below the game in
+/// priority; `built` counts those compiled, `each` is called after every
+/// key (compiled, already there or left out).
+fn compile_libraries_from(keys: &[String], next: &std::sync::atomic::AtomicUsize, built: &std::sync::atomic::AtomicUsize, each: &(dyn Fn() + Sync)) {
+    use crate::vk::pipeline::library::{LibId, PreRasterKey};
+    use crate::vk::shader::Stage;
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10);
+    }
+    loop {
+        let Some(key) = keys.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { return };
+        let job = (|| {
+            let (stage, t) = (Stage::from_key(key)?, crate::vk::shader::cached(key)?);
+            if crate::vk::shader::driver_skips().contains(key) || !t.stage_agrees(key) {
+                return None;
+            }
+            let id = match stage {
+                Stage::Vertex => LibId::Pre(PreRasterKey::vertex(key, !super::DEPTH_ZERO_TO_ONE.load(std::sync::atomic::Ordering::Relaxed))),
+                _ => LibId::Frag(key.clone()),
+            };
+            let mut g = gpu()?;
+            let g = &mut *g;
+            g.res.pipelines.lib_prepare(&g.dev, &id, &[(stage, key.as_str(), &t)])
+        })();
+        if let Some(job) = job {
+            journal(key);
+            job.build();
+            built.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-    });
-    if crate::env_flag!("SWRC_SLOWFRAMES") {
-        eprintln!(
-            "[pipelines] {} shader libraries of {} cached shaders compiled in {:.1} s",
-            built.into_inner(),
-            keys.len(),
-            started.elapsed().as_secs_f64()
-        );
+        each();
     }
 }
 
@@ -4077,6 +4120,9 @@ fn show_on(system: &crate::services::System, n: u64, frame: crate::display::Fram
     // SWRC_SHOT_EVERY=N saves every Nth frame as shots/frame_<n>.bmp, at
     // most SWRC_SHOT_MAX frames (default 400, about 3 GB at 1080p): a long
     // live session once filled a disk with them.
+    // (The "Building shaders" strip in them as on screen: looked at every
+    // frame, for its timing.)
+    let bar = crate::envs::var("SWRC_SHOT_EVERY").is_some().then(crate::shaderbar::shot_view).flatten();
     if let Some(every) = crate::envs::var("SWRC_SHOT_EVERY").and_then(|v| v.parse::<u64>().ok())
         && every > 0
         && n.is_multiple_of(every)
@@ -4090,7 +4136,14 @@ fn show_on(system: &crate::services::System, n: u64, frame: crate::display::Fram
             let path = format!("shots/frame_{n:05}.bmp");
             // A message to the player is drawn by the window: shown here too.
             let message = crate::menu_ui::message_text();
-            if let Some(text) = message.clone().or_else(crate::menu_ui::notice) {
+            if let Some(v) = bar {
+                let (w, h) = (frame.width as usize, frame.height as usize);
+                let mut buf: Vec<u32> = frame.rgba.chunks_exact(4).map(|p| u32::from_be_bytes([0, p[0], p[1], p[2]])).collect();
+                crate::shaderbar::draw_on(&mut buf, w, h, &v);
+                let rgba = buf.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+                let (width, height) = (frame.width, frame.height);
+                let _ = crate::display::Frame { width, height, rgba }.write_bmp(std::path::Path::new(&path));
+            } else if let Some(text) = message.clone().or_else(crate::menu_ui::notice) {
                 let (w, h) = (frame.width as usize, frame.height as usize);
                 let mut buf: Vec<u32> = frame.rgba.chunks_exact(4).map(|p| u32::from_be_bytes([0, p[0], p[1], p[2]])).collect();
                 if message.is_some() {

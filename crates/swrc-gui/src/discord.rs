@@ -2,6 +2,8 @@
 //! the Discord page: what linking this Homeport to a Discord account gives
 //! the player, and a button for every step of it (`discordlink`).
 
+#[allow(unused_imports)]
+use crate::i18n::{t, tr};
 use eframe::egui;
 
 use crate::couch::Do;
@@ -55,7 +57,7 @@ impl SwrcApp {
 
     /// A small link with `words`, to the Discord page.
     pub fn discord_link(&mut self, ui: &mut egui::Ui, words: &str, size: f32) {
-        if ui.link(egui::RichText::new(words).size(size)).on_hover_text("Questions, what works, votes on the next games, and linking Homeport so we can help when something fails").clicked() {
+        if ui.link(egui::RichText::new(tr(words)).size(size)).on_hover_text(t("Questions, what works, votes on the next games, and linking Homeport so we can help when something fails")).clicked() {
             self.carry_out(ui.ctx(), Do::Discord);
         }
     }
@@ -87,8 +89,8 @@ impl SwrcApp {
             return false;
         }
         ui.add_space(8.0);
-        ui.label(egui::RichText::new(link::OFFER).color(brand::TEXT));
-        ui.button(link::OFFER_BUTTON).clicked()
+        ui.label(egui::RichText::new(tr(link::OFFER)).color(brand::TEXT));
+        ui.button(tr(link::OFFER_BUTTON)).clicked()
     }
 
     /// Once, after the first game is prepared: what linking gives, with a
@@ -108,14 +110,14 @@ impl SwrcApp {
                 ui.label(look::strong(link::CARD_TITLE, 19.0).color(brand::TEAL));
                 ui.add_space(4.0);
                 for b in link::BENEFITS {
-                    ui.label(egui::RichText::new(format!("•  {b}")).size(14.0).color(brand::TEXT));
+                    ui.label(egui::RichText::new(tr(format!("•  {b}"))).size(14.0).color(brand::TEXT));
                 }
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new(link::PRIVACY).size(12.0).color(brand::MUTED));
+                ui.label(egui::RichText::new(tr(link::PRIVACY)).size(12.0).color(brand::MUTED));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     yes = ui.add(Self::big(link::OFFER_BUTTON, brand::TEAL)).clicked();
-                    no = ui.button(link::NO).clicked();
+                    no = ui.button(tr(link::NO)).clicked();
                 });
             });
         ui.add_space(12.0);
@@ -158,21 +160,21 @@ impl SwrcApp {
                 if let Some(s) = &status {
                     ui.label(look::strong(format!("This device is linked as {}", if s.label.is_empty() { "your device" } else { &s.label }), 17.0).color(brand::TEAL));
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new("If a build fails or a game crashes here, we see it and can message you on Discord with the fix.").color(brand::TEXT));
+                    ui.label(egui::RichText::new(t("If a build fails or a game crashes here, we see it and can message you on Discord with the fix.")).color(brand::TEXT));
                     ui.add_space(8.0);
                     let mut notify = s.notify;
-                    if ui.checkbox(&mut notify, "Notify me when my problem is fixed").changed() {
+                    if ui.checkbox(&mut notify, t("Notify me when my problem is fixed")).changed() {
                         act = Some(Act::Notify(notify));
                     }
                     if !stats_on {
-                        ui.label(egui::RichText::new("Game stats are off, so we can't see failures from this device. Turn them on in Set up a game, or Menu > Game stats.").size(12.0).color(brand::WARN));
+                        ui.label(egui::RichText::new(t("Game stats are off, so we can't see failures from this device. Turn them on in Set up a game, or Menu > Game stats.")).size(12.0).color(brand::WARN));
                     }
                     if s.devices.len() > 1 {
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new("Your linked devices").strong().color(brand::TEXT));
+                        ui.label(egui::RichText::new(t("Your linked devices")).strong().color(brand::TEXT));
                         for d in &s.devices {
                             let here = if d.this { "  (this device)" } else { "" };
-                            ui.label(egui::RichText::new(format!("•  {} · Homeport {}{here}", d.label, d.homeport)).color(brand::MUTED));
+                            ui.label(egui::RichText::new(tr(format!("•  {} · Homeport {}{here}", d.label, d.homeport))).color(brand::MUTED));
                         }
                     }
                     ui.add_space(12.0);
@@ -184,21 +186,21 @@ impl SwrcApp {
                             act = Some(Act::Unlink);
                         }
                     });
-                    ui.label(egui::RichText::new("Unlinking deletes the link on our server. /devices, /unlink and /notify do the same on Discord.").size(12.0).color(brand::MUTED));
+                    ui.label(egui::RichText::new(t("Unlinking deletes the link on our server. /devices, /unlink and /notify do the same on Discord.")).size(12.0).color(brand::MUTED));
                 } else {
                     // What the player gets first, the reassurance second.
                     for b in link::BENEFITS {
-                        ui.label(egui::RichText::new(format!("•  {b}")).size(15.0).color(brand::TEXT));
+                        ui.label(egui::RichText::new(tr(format!("•  {b}"))).size(15.0).color(brand::TEXT));
                         ui.add_space(2.0);
                     }
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(link::PRIVACY).size(12.0).color(brand::MUTED));
+                    ui.label(egui::RichText::new(tr(link::PRIVACY)).size(12.0).color(brand::MUTED));
                     ui.add_space(12.0);
                     if let Some((code, until)) = &live.code {
                         let left = until.saturating_duration_since(std::time::Instant::now()).as_secs();
-                        ui.label(egui::RichText::new("Your code").color(brand::MUTED));
+                        ui.label(egui::RichText::new(t("Your code")).color(brand::MUTED));
                         ui.label(egui::RichText::new(code).monospace().size(34.0).strong().color(brand::SAND));
-                        ui.label(egui::RichText::new(format!("Good for {} more minute{}, once.", left / 60 + 1, if left < 60 { "" } else { "s" })).size(12.0).color(brand::MUTED));
+                        ui.label(egui::RichText::new(tr(if left < 60 { "Good for 1 more minute, once.".to_owned() } else { format!("Good for {} more minutes, once.", left / 60 + 1) })).size(12.0).color(brand::MUTED));
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
                             if ui.add(Self::big("Open Discord", brand::TEAL)).clicked() {
@@ -209,10 +211,10 @@ impl SwrcApp {
                             }
                         });
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new(format!("Open Discord joins our server if you aren't in it yet. After joining, type /link {code} in {LINK_CHANNEL}, or press the How to link button there. This page updates by itself once you're linked.")).color(brand::TEXT));
+                        ui.label(egui::RichText::new(tr(format!("Open Discord joins our server if you aren't in it yet. After joining, type /link {code} in {LINK_CHANNEL}, or press the How to link button there. This page updates by itself once you're linked."))).color(brand::TEXT));
                         ctx.request_repaint_after(std::time::Duration::from_secs(1));
                     } else if !stats_on {
-                        ui.label(egui::RichText::new(link::NEEDS_STATS).color(brand::SAND));
+                        ui.label(egui::RichText::new(tr(link::NEEDS_STATS)).color(brand::SAND));
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             if ui.add(Self::big("Turn on game stats…", brand::TEAL)).clicked() {
@@ -237,17 +239,17 @@ impl SwrcApp {
                             }
                         });
                         if offer {
-                            ui.label(egui::RichText::new("Not asked again either way. It stays under Discord, here and in the Menu.").size(12.0).color(brand::MUTED));
+                            ui.label(egui::RichText::new(t("Not asked again either way. It stays under Discord, here and in the Menu.")).size(12.0).color(brand::MUTED));
                         }
                     }
                 }
                 if live.busy {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new("Asking Homeport's server…").size(12.0).color(brand::MUTED));
+                    ui.label(egui::RichText::new(t("Asking Homeport's server…")).size(12.0).color(brand::MUTED));
                 }
                 if let Some(e) = live.error {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(e).color(brand::WARN));
+                    ui.label(egui::RichText::new(tr(e)).color(brand::WARN));
                 }
             });
         let c = ctx.clone();

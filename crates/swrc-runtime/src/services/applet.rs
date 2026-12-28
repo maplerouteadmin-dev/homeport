@@ -271,7 +271,26 @@ impl Service for Simple {
             ("ISelfController", 90) => Reply::ok().u64(0),
             ("ISelfController", _) => Reply::ok(),
             // IApplicationFunctions::GetDesiredLanguage -> LanguageCode
-            ("IApplicationFunctions", 21) => Reply::ok().u64(u64::from_le_bytes(crate::quirks::desired_language(ctx.program_id))),
+            // (the system language, or the closest the game has: its
+            // control data's languages, as ns does on the console).
+            ("IApplicationFunctions", 21) => {
+                let system = super::set::system_language();
+                let (lang, why) = super::set::desired_language(system, supported_languages());
+                // (Xenoblade 3 has no American English: British instead.)
+                let lang = crate::quirks::language_instead(ctx.program_id, lang);
+                if !LANGUAGE_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let region = super::set::region_for(system);
+                    let mut line = format!(
+                        "[swrc] language: system {system}, region {} ({region}); the game is told {lang}",
+                        super::set::region_name(region)
+                    );
+                    if let Some(why) = why {
+                        line += &format!(" ({why})");
+                    }
+                    ctx.log.push(line);
+                }
+                Reply::ok().u64(super::set::language_code(lang))
+            }
             // IApplicationFunctions::GetDisplayVersion -> char[0x10], the
             // version the game shows (Mario Kart 8 Deluxe on its title
             // screen; it read the reply's header there before).
@@ -988,6 +1007,19 @@ pub fn set_display_version(romfs: Option<&std::path::Path>) {
         v.copy_from_slice(src);
     }
     *DISPLAY_VERSION.lock().unwrap_or_else(|e| e.into_inner()) = v;
+    // Its languages too (SupportedLanguageFlag at 0x302C; 0 when unknown:
+    // GetDesiredLanguage then tells it the system language as it is).
+    let flags = nacp.as_deref().map_or(0, swrc_profiles::language::nacp_flags);
+    SUPPORTED_LANGUAGES.store(flags, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The game's supported-language flags (control.nacp), set_display_version.
+static SUPPORTED_LANGUAGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The language the game was told, logged once.
+static LANGUAGE_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn supported_languages() -> u32 {
+    SUPPORTED_LANGUAGES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn display_version() -> [u8; 16] {

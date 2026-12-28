@@ -1,0 +1,9 @@
+# Kirby's Return to Dream Land Deluxe 1.0.0 (build FA24EA3C...): recompile settings,
+# used by `swrc recomp` for this title id. Addresses are 1.0.0's: check them
+# before an update is supported.
+
+# A 415,000-instruction function that registers the game's objects (one block
+# repeated about 9,900 times; it runs once at the start): 37 MB of C in one
+# function. clang spent 15 minutes on it at -O2 and 15 more at -O1 before the
+# build fell back to no optimisation, half an hour of every Prepare.
+plain = [0x85430e4]

@@ -6,6 +6,8 @@
 //! window that can't be opened, or fails, never keeps the game from
 //! starting.
 
+#[allow(unused_imports)]
+use crate::i18n::{t, tr};
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
@@ -124,7 +126,7 @@ impl Progress {
 pub fn command(folder: &Path) -> i32 {
     let folder = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
     let step = Arc::new(Step::start(&folder));
-    let window = Window { name: games::name(&folder), step: step.clone() };
+    let window = Window { name: games::name(&folder), step: step.clone(), since: std::time::Instant::now() };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(window.name.clone())
@@ -173,6 +175,7 @@ fn icon(folder: &Path) -> egui::IconData {
 struct Window {
     name: String,
     step: Arc<Step>,
+    since: std::time::Instant,
 }
 
 impl eframe::App for Window {
@@ -181,14 +184,15 @@ impl eframe::App for Window {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         ctx.request_repaint_after(Duration::from_millis(200));
-        if draw(ctx, &self.name, self.step.progress.lock().unwrap().phase.as_ref()) {
+        if draw(ctx, &self.name, self.step.progress.lock().unwrap().phase.as_ref(), self.since.elapsed()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 }
 
-/// The window's contents. True: Skip was pressed.
-fn draw(ctx: &egui::Context, name: &str, phase: Option<&PhaseState>) -> bool {
+/// The window's contents (`took`: since the step began). True: Skip was
+/// pressed.
+fn draw(ctx: &egui::Context, name: &str, phase: Option<&PhaseState>, took: Duration) -> bool {
     let mut skip = false;
     egui::CentralPanel::default().frame(egui::Frame::new().fill(brand::PANEL).inner_margin(egui::Margin::same(22))).show(ctx, |ui| {
         ui.vertical_centered(|ui| {
@@ -197,14 +201,25 @@ fn draw(ctx: &egui::Context, name: &str, phase: Option<&PhaseState>) -> bool {
             ui.set_max_width(516.0);
             ui.label(look::strong(name, 19.0));
             ui.add_space(8.0);
-            ui.label(egui::RichText::new(format!("{REFRESHING_SHADERS}.")).color(brand::TEXT));
-            ui.label(egui::RichText::new("This can take a few minutes. The game starts by itself.").color(brand::MUTED));
+            ui.label(egui::RichText::new(tr(format!("{REFRESHING_SHADERS}."))).color(brand::TEXT));
+            let so_far = if took.as_secs() >= 5 { format!(" ({} so far)", crate::duration_text(took)) } else { String::new() };
+            ui.label(egui::RichText::new(format!("{}{so_far}", t("This can take a few minutes. The game starts by itself."))).color(brand::MUTED));
             ui.add_space(12.0);
-            let (what, part) = phase.map_or(("Reading the game's files…", 0.0), |p| (crate::phase_text(&p.phase).0, p.done as f32 / p.total.max(1) as f32));
-            ui.add(egui::ProgressBar::new(part).text(format!("{:.0}%", part * 100.0)));
-            ui.label(egui::RichText::new(what).color(brand::MUTED));
+            // Each part by name; one without a count (or done counting and
+            // still at it) moves and counts its seconds instead of sitting
+            // at 0% or 100%.
+            let (what, part, moving) = phase.map_or_else(
+                || {
+                    let s = if took.as_secs() >= 2 { format!(" {}", crate::duration_text(took)) } else { String::new() };
+                    (format!("Reading the game's files…{s}"), 0.0, true)
+                },
+                |p| (p.status(), p.fraction(), p.uncounted()),
+            );
+            let bar = egui::ProgressBar::new(part).text(if moving { String::new() } else { format!("{:.0}%", part * 100.0) });
+            ui.add(if moving { bar.animate(true) } else { bar });
+            ui.label(egui::RichText::new(tr(what)).color(brand::MUTED));
             ui.add_space(10.0);
-            skip = ui.button("Skip for now").on_hover_text("The game starts now. This goes on the next time you start it.").clicked();
+            skip = ui.button(t("Skip for now")).on_hover_text(t("The game starts now. This goes on the next time you start it.")).clicked();
         });
     });
     skip
@@ -220,15 +235,23 @@ mod tests {
     #[ignore]
     fn picture_of_the_window() {
         let out = std::path::PathBuf::from(std::env::var_os("HOMEPORT_PICTURES").expect("HOMEPORT_PICTURES=folder"));
-        for (file, size) in [("refresh.png", (560, 230)), ("refresh_deck.png", (1280, 800))] {
+        let took = Duration::from_secs(84);
+        let mut counted = PhaseState::new("shaders".into(), 0, 1000);
+        counted.report(420, 1000);
+        let mut saving = PhaseState::new("pipeline cache".into(), 0, 0);
+        saving.started -= Duration::from_secs(12);
+        for (file, size, p) in [
+            ("refresh.png", (560, 230), Some(&counted)),
+            ("refresh_deck.png", (1280, 800), Some(&counted)),
+            ("refresh_saving.png", (560, 230), Some(&saving)),
+            ("refresh_start.png", (560, 230), None),
+        ] {
             let mut stage = crate::pictures::Stage::new(size, 1.0);
             look::install(&stage.ctx);
-            let mut p = PhaseState::new("shaders".into(), 0, 1000);
-            p.report(420, 1000);
             for _ in 0..5 {
-                stage.frame(vec![], false, &mut |ctx| _ = draw(ctx, "Kirby and the Forgotten Land", Some(&p)));
+                stage.frame(vec![], false, &mut |ctx| _ = draw(ctx, "Kirby and the Forgotten Land", p, took));
             }
-            stage.frame(vec![], true, &mut |ctx| _ = draw(ctx, "Kirby and the Forgotten Land", Some(&p))).1.unwrap().save(out.join(file)).unwrap();
+            stage.frame(vec![], true, &mut |ctx| _ = draw(ctx, "Kirby and the Forgotten Land", p, took)).1.unwrap().save(out.join(file)).unwrap();
         }
     }
 }

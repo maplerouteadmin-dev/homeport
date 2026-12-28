@@ -14,6 +14,8 @@
 //! welcome.json beside Homeport's settings holds the version whose news
 //! were seen.
 
+#[allow(unused_imports)]
+use crate::i18n::{t, tr};
 use crate::{PickFor, SwrcApp, brand, look};
 use eframe::egui;
 use std::path::PathBuf;
@@ -122,13 +124,13 @@ pub fn header(ui: &mut egui::Ui, place: Option<(usize, usize)>) -> bool {
     let Some((n, of)) = place else { return false };
     let mut skip = false;
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(format!("Step {n} of {of}")).size(12.0).color(brand::MUTED));
+        ui.label(egui::RichText::new(tr(format!("Step {n} of {of}"))).size(12.0).color(brand::MUTED));
         for i in 1..=of {
             let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
             ui.painter().circle_filled(r.center(), 4.0, if i == n { brand::TEAL } else { brand::EDGE });
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            skip = ui.link(egui::RichText::new("Skip").size(12.0)).clicked();
+            skip = ui.link(egui::RichText::new(t("Skip")).size(12.0)).clicked();
         });
     });
     ui.add_space(8.0);
@@ -204,7 +206,7 @@ impl SwrcApp {
                 ui.set_width(560.0_f32.min(ctx.content_rect().width() - 60.0));
                 done |= header(ui, place);
                 for l in &lines {
-                    ui.label(egui::RichText::new(format!("•  {l}")).size(15.0).color(brand::TEXT));
+                    ui.label(egui::RichText::new(tr(format!("•  {l}"))).size(15.0).color(brand::TEXT));
                     ui.add_space(4.0);
                 }
                 ui.add_space(10.0);

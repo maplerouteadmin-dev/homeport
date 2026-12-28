@@ -19,6 +19,8 @@
 //! update read in the last 7 days counts, and after an update that failed
 //! the screen offers to go on anyway this time.
 
+#[allow(unused_imports)]
+use crate::i18n::{t, tr};
 use std::path::PathBuf;
 
 use eframe::egui;
@@ -262,7 +264,7 @@ impl SwrcApp {
                 // room above, and the buttons before the text, so that they
                 // stay on a Steam Deck's screen.
                 ui.add_space(if again { 0.0 } else { (ui.available_height() * 0.2).min(160.0) });
-                ui.label(egui::RichText::new(title).size(34.0).strong().color(crate::brand::TEXT));
+                ui.label(egui::RichText::new(tr(title)).size(34.0).strong().color(crate::brand::TEXT));
                 ui.add_space(16.0);
                 // Not wider than the screen: set_max_width alone widened it
                 // past a Steam Deck's (the text and buttons were cut off at
@@ -279,7 +281,7 @@ impl SwrcApp {
                             // The main choice stands out (Update now, or
                             // Back to it from the warning).
                             let main = i == 0 && matches!(c, Choice::Update | Choice::Back | Choice::Restart);
-                            let mut button = egui::Button::new(egui::RichText::new(words).size(20.0).color(if main { crate::brand::NAVY } else { crate::brand::TEXT })).min_size(egui::vec2(180.0, 44.0));
+                            let mut button = egui::Button::new(egui::RichText::new(tr(words)).size(20.0).color(if main { crate::brand::NAVY } else { crate::brand::TEXT })).min_size(egui::vec2(180.0, 44.0));
                             if main {
                                 button = button.fill(crate::brand::TEAL);
                             }
@@ -292,9 +294,9 @@ impl SwrcApp {
                 if again {
                     buttons(ui);
                     ui.add_space(20.0);
-                    ui.label(egui::RichText::new(&text).size(17.0).color(crate::brand::TEXT));
+                    ui.label(egui::RichText::new(tr(&text)).size(17.0).color(crate::brand::TEXT));
                 } else {
-                    ui.label(egui::RichText::new(&text).size(19.0).color(crate::brand::TEXT));
+                    ui.label(egui::RichText::new(tr(&text)).size(19.0).color(crate::brand::TEXT));
                     ui.add_space(28.0);
                     buttons(ui);
                 }
@@ -302,7 +304,7 @@ impl SwrcApp {
                     && let Some(page) = updater::download_page(&self.update_feed)
                 {
                     ui.add_space(12.0);
-                    ui.label(egui::RichText::new(page).size(15.0).color(crate::brand::TEXT));
+                    ui.label(egui::RichText::new(tr(page)).size(15.0).color(crate::brand::TEXT));
                 }
             });
         });

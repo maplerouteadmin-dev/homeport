@@ -3,6 +3,8 @@
 //! Laid out on a screen 800 points high whatever its real size (a Steam
 //! Deck's own), so a television shows the same thing, larger.
 
+#[allow(unused_imports)]
+use crate::i18n::{t, tr};
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Vec2, pos2, vec2};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -40,6 +42,13 @@ pub enum Do {
     /// A title of several programs (Kingdom Hearts): what Play starts.
     StartWith(PathBuf),
     UseStart(PathBuf, u32),
+    /// The language menu: a game's (Some) or Homeport's (None), and the
+    /// choice (None: a game uses Homeport's setting).
+    Language(Option<PathBuf>),
+    UseLanguage(Option<PathBuf>, Option<String>),
+    /// Homeport's own words: the choice, and one chosen (None: the games').
+    AppLanguage,
+    UseAppLanguage(Option<String>),
     /// No, to the offer of a version that worked.
     KeepVersion(PathBuf),
     /// The answer to the offer of 60 fps (sixty.rs): yes, or not now.
@@ -119,7 +128,7 @@ pub struct Menu {
 }
 
 impl Menu {
-    fn new(title: impl Into<String>, items: Vec<MenuItem>) -> Menu {
+    pub fn new(title: impl Into<String>, items: Vec<MenuItem>) -> Menu {
         let mut slide = Spring::still(0.0);
         slide.to = 1.0;
         let sel = items.iter().position(|i| i.on).unwrap_or(0);
@@ -320,7 +329,7 @@ const DRAWN: [&str; 5] = ["✕", "○", "□", "△", "☰"];
 
 /// Words cut to fit `width`, with "…".
 pub fn fitted(p: &egui::Painter, s: &str, font: egui::FontId, c: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple_singleline(s.to_owned(), font, c);
+    let mut job = egui::text::LayoutJob::simple_singleline(tr(s), font, c);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width);
     p.layout_job(job)
 }
@@ -329,7 +338,7 @@ fn cap_width(p: &egui::Painter, label: &str, h: f32) -> f32 {
     if DRAWN.contains(&label) {
         return h;
     }
-    (p.layout_no_wrap(label.to_owned(), bold(h * 0.58), WHITE).size().x + h * 0.55).max(h)
+    (p.layout_no_wrap(tr(label.to_owned()), bold(h * 0.58), WHITE).size().x + h * 0.55).max(h)
 }
 
 /// A key or button drawn as a cap; `at` is the middle of its left side.
@@ -359,7 +368,7 @@ fn cap(p: &egui::Painter, at: Pos2, label: &str, h: f32, c: Color32) {
             }
         }
         _ => {
-            p.text(o, Align2::CENTER_CENTER, label, bold(h * 0.58), brand::NAVY);
+            p.text(o, Align2::CENTER_CENTER, tr(label), bold(h * 0.58), brand::NAVY);
         }
     }
 }
@@ -402,6 +411,10 @@ impl SwrcApp {
                 MenuItem::new(format!("Start with: {now}…"), Do::StartWith(f.clone()))
                     .hint("The collection's menu, or one of its games directly"),
             );
+        }
+        if self.couch.on && e.ready {
+            let now = crate::language::for_game(f).map_or("Homeport's setting", crate::language::name);
+            v.push(MenuItem::new(format!("Language: {now}…"), Do::Language(Some(f.clone()))).hint(crate::language::about(f)));
         }
         v.push(MenuItem::new("Properties", Do::Properties(f.clone())));
         v.push(MenuItem::new("Report a problem…", Do::Report(f.clone())));
@@ -544,6 +557,50 @@ impl SwrcApp {
                 self.couch.menus.push(menu);
             }
             Do::StartWith(f) => self.start_with = Some(f),
+            Do::Language(f) => {
+                let now = match &f {
+                    Some(g) => crate::language::for_game(g),
+                    None => Some(crate::language::system()),
+                };
+                let mut items = Vec::new();
+                if let Some(g) = &f {
+                    let label = format!("Use Homeport's setting ({})", crate::language::name(crate::language::system()));
+                    items.push(MenuItem::new(if now.is_none() { format!("{label}   ·   now") } else { label }, Do::UseLanguage(Some(g.clone()), None)));
+                }
+                for (code, name) in crate::language::choices() {
+                    let label = if now == Some(code) { format!("{name}   ·   now") } else { name.to_owned() };
+                    items.push(MenuItem::new(label, Do::UseLanguage(f.clone(), Some(code.to_owned()))));
+                }
+                let at = items.iter().position(|i| i.label.ends_with("·   now")).unwrap_or(0);
+                let title = "Language";
+                let mut menu = Menu::new(title, items);
+                (menu.sel, menu.bar) = (at, Spring::still(at as f32));
+                self.couch.menus.push(menu);
+            }
+            Do::AppLanguage => {
+                let app = crate::language::app();
+                let items: Vec<MenuItem> = crate::language::app_choices()
+                    .into_iter()
+                    .map(|(code, name)| MenuItem::new(if code == app { format!("{name}   ·   now") } else { name }, Do::UseAppLanguage(code.map(str::to_owned))))
+                    .collect();
+                let at = items.iter().position(|i| i.label.ends_with("·   now")).unwrap_or(0);
+                let mut menu = Menu::new("Homeport's words", items);
+                (menu.sel, menu.bar) = (at, Spring::still(at as f32));
+                self.couch.menus.push(menu);
+            }
+            Do::UseAppLanguage(code) => {
+                let words = crate::language::set_app(code.as_deref());
+                self.couch.menus.clear();
+                self.say(words.unwrap_or_else(|e| e));
+            }
+            Do::UseLanguage(f, code) => {
+                let words = match &f {
+                    Some(g) => crate::language::set_game(g, code.as_deref()),
+                    None => crate::language::set_system(code.as_deref().unwrap_or(swrc_profiles::language::DEFAULT)),
+                };
+                self.couch.menus.clear();
+                self.say(words.unwrap_or_else(|e| e));
+            }
             Do::UseStart(f, index) => {
                 let words = match crate::start::choose(&f, index) {
                     Ok(()) => crate::start::said(&f, index),
@@ -855,6 +912,13 @@ impl SwrcApp {
         } else {
             v.push(MenuItem::new(net::LINK_AGAIN, Do::Link).hint(&format!("With {}: update Homeport on both, then link them with a new code", older.join(", "))));
         }
+        v.push(
+            MenuItem::new(format!("Language: {}…", crate::language::name(crate::language::system())), Do::Language(None))
+                .hint("Homeport's words and the console's language: games that follow it start in it. Each game can have its own in its menu"),
+        );
+        let app = crate::language::app();
+        let app_now = app.map_or("Same as the games", crate::language::app_name);
+        v.push(MenuItem::new(format!("Homeport's words: {app_now}…"), Do::AppLanguage).hint("Homeport's own words in another language than the games'"));
         v.push(MenuItem::new("Check for updates", Do::CheckUpdates));
         let hint = if self.discord_linked() { "This device is linked. Devices, fix notices, unlink, and our server" } else { "Link Homeport to Discord: if something fails, we see it and can message you with the fix" };
         v.push(MenuItem::new("Discord", Do::Discord).hint(hint));
@@ -1033,7 +1097,7 @@ impl SwrcApp {
                 let n = found.files();
                 vec![
                     MenuItem::new("Not now", Do::OldCode(found.folder.clone(), false)).hint(words.clone()),
-                    MenuItem::new(format!("Rebuild {n} file{}", if n == 1 { "" } else { "s" }), Do::OldCode(found.folder.clone(), true)).hint(words),
+                    MenuItem::new(if n == 1 { "Rebuild 1 file".to_owned() } else { format!("Rebuild {n} files") }, Do::OldCode(found.folder.clone(), true)).hint(words),
                 ]
             } else {
                 vec![MenuItem::new("OK", Do::OldCode(found.folder.clone(), false)).hint(words)]
@@ -1392,7 +1456,7 @@ impl SwrcApp {
         let anchor = self.anchor_texture(ui.ctx());
         let mark = Rect::from_center_size(pos2(rect.left() + 70.0, y), Vec2::splat(46.0));
         p.image(anchor.id(), mark, look::WHOLE, WHITE);
-        p.text(pos2(mark.right() + 14.0, y - 10.0), Align2::LEFT_CENTER, look::greeting(), bold(21.0), WHITE);
+        p.text(pos2(mark.right() + 14.0, y - 10.0), Align2::LEFT_CENTER, tr(look::greeting()), bold(21.0), WHITE);
         let update;
         let line = if self.update_recommended().is_some() {
             "Update available (recommended): the menu updates Homeport."
@@ -1415,9 +1479,9 @@ impl SwrcApp {
         } else {
             "What are we playing?"
         };
-        p.text(pos2(mark.right() + 14.0, y + 13.0), Align2::LEFT_CENTER, line, plain(15.0), WHITE.gamma_multiply(0.8));
+        p.text(pos2(mark.right() + 14.0, y + 13.0), Align2::LEFT_CENTER, tr(line), plain(15.0), WHITE.gamma_multiply(0.8));
         let (h, m) = look::clock();
-        let mut x = p.text(pos2(rect.right() - 48.0, y), Align2::RIGHT_CENTER, format!("{h}:{m:02}"), bold(24.0), WHITE).left() - 22.0;
+        let mut x = p.text(pos2(rect.right() - 48.0, y), Align2::RIGHT_CENTER, tr(format!("{h}:{m:02}")), bold(24.0), WHITE).left() - 22.0;
         let peers = net::peers();
         if !peers.is_empty() {
             let words = if self.net_busy.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1425,7 +1489,7 @@ impl SwrcApp {
             } else {
                 net::in_step().map(|s| s.0).unwrap_or_default()
             };
-            x = p.text(pos2(x, y), Align2::RIGHT_CENTER, words, plain(14.0), WHITE.gamma_multiply(0.8)).left() - 22.0;
+            x = p.text(pos2(x, y), Align2::RIGHT_CENTER, tr(words), plain(14.0), WHITE.gamma_multiply(0.8)).left() - 22.0;
         }
         let who: Vec<(u8, u32, Option<u32>)> = self
             .profiles
@@ -1522,7 +1586,7 @@ impl SwrcApp {
                     && let Some(b) = self.setup_badge(&e.folder).filter(|b| *b != "Ready to prepare")
                 {
                     let p = ui.painter();
-                    let galley = p.layout_no_wrap(b.to_owned(), look::bold((r.width() * 0.075).max(11.0)), brand::NAVY);
+                    let galley = p.layout_no_wrap(tr(b.to_owned()), look::bold((r.width() * 0.075).max(11.0)), brand::NAVY);
                     let pill = Rect::from_center_size(egui::pos2(r.center().x, r.bottom() - r.height() * 0.12), galley.size() + Vec2::new(16.0, 8.0));
                     p.rect_filled(pill, pill.height() / 2.0, brand::WARN);
                     p.galley(pill.center() - galley.size() / 2.0, galley, brand::NAVY);
@@ -1575,7 +1639,7 @@ impl SwrcApp {
             },
             None => "Dump your own copy, and Homeport does the rest".to_owned(),
         };
-        p.text(pos2(cx, y + 38.0), Align2::CENTER_CENTER, line, plain(17.0), WHITE.gamma_multiply(0.82));
+        p.text(pos2(cx, y + 38.0), Align2::CENTER_CENTER, tr(line), plain(17.0), WHITE.gamma_multiply(0.82));
         // Which of a pair.
         let y = if t.entries.len() > 1 {
             self.couch_pair(ui, pos2(cx, y + 86.0), t, art);
@@ -1612,11 +1676,11 @@ impl SwrcApp {
         if self.running {
             let (words, done) = self.couch_progress();
             let bar = Rect::from_center_size(pos2(cx, rect.bottom() - 84.0), vec2(460.0, 8.0));
-            p.text(pos2(cx, bar.top() - 14.0), Align2::CENTER_CENTER, words, plain(15.0), WHITE);
+            p.text(pos2(cx, bar.top() - 14.0), Align2::CENTER_CENTER, tr(words), plain(15.0), WHITE);
             // What compiles now, and that it's still working when the
             // count sits still (main.rs compiling_note).
             if let Some(note) = self.compiling_note() {
-                p.text(pos2(cx, bar.top() - 38.0), Align2::CENTER_CENTER, note, plain(14.0), WHITE.gamma_multiply(0.8));
+                p.text(pos2(cx, bar.top() - 38.0), Align2::CENTER_CENTER, tr(note), plain(14.0), WHITE.gamma_multiply(0.8));
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
             }
             p.rect_filled(bar, 4.0, brand::NAVY.gamma_multiply(0.8));
@@ -1629,7 +1693,7 @@ impl SwrcApp {
     fn couch_pair(&mut self, ui: &mut egui::Ui, at: Pos2, t: &Tile, art: &Art) {
         let p = ui.painter().clone();
         let short = |e: &games::Entry| e.name.trim_start_matches("Pokémon ").to_owned();
-        let w = t.entries.iter().map(|e| p.layout_no_wrap(short(e), bold(17.0), WHITE).size().x).fold(0.0, f32::max) + 44.0;
+        let w = t.entries.iter().map(|e| p.layout_no_wrap(tr(short(e)), bold(17.0), WHITE).size().x).fold(0.0, f32::max) + 44.0;
         let all = Rect::from_center_size(at, vec2(w * t.entries.len() as f32 + 8.0, 42.0));
         p.rect_filled(all, 21.0, brand::NAVY.gamma_multiply(0.72));
         let part = |i: f32| Rect::from_min_size(all.min + vec2(4.0 + w * i, 4.0), vec2(w, 34.0));
@@ -1639,7 +1703,7 @@ impl SwrcApp {
             let r = part(i as f32);
             let resp = ui.interact(r, ui.id().with(("side", i)), CLICK).on_hover_cursor(egui::CursorIcon::PointingHand);
             let c = if i == t.at { look::ink(art.accent) } else { WHITE.gamma_multiply(0.85) };
-            p.text(r.center(), Align2::CENTER_CENTER, short(e), bold(17.0), c);
+            p.text(r.center(), Align2::CENTER_CENTER, tr(short(e)), bold(17.0), c);
             if resp.clicked() {
                 self.couch.side.insert(t.key.clone(), i);
                 ui.ctx().request_repaint();
@@ -1709,8 +1773,8 @@ impl SwrcApp {
                         }
                         None => {
                             p.rect_filled(pic, 12.0, mix(brand::NAVY, art.accent, 0.22));
-                            p.text(pic.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, "⚓", plain(52.0), art.accent.gamma_multiply(0.7));
-                            p.text(pic.center_bottom() - vec2(0.0, 26.0), Align2::CENTER_CENTER, "Its picture comes after you play", plain(13.0), quiet);
+                            p.text(pic.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, t("⚓"), plain(52.0), art.accent.gamma_multiply(0.7));
+                            p.text(pic.center_bottom() - vec2(0.0, 26.0), Align2::CENTER_CENTER, t("Its picture comes after you play"), plain(13.0), quiet);
                         }
                     }
                     let g = fitted(&p, &s.name, bold(20.0), WHITE, size.x - 36.0);
@@ -1720,16 +1784,16 @@ impl SwrcApp {
                     } else {
                         format!("{}   ·   {}", ago_text(s.played()), games::play_time_text(s.play_secs))
                     };
-                    p.text(pos2(x, pic.bottom() + 48.0), Align2::LEFT_CENTER, when, plain(15.0), quiet);
+                    p.text(pos2(x, pic.bottom() + 48.0), Align2::LEFT_CENTER, tr(when), plain(15.0), quiet);
                     if s.id == slots.current && s.played() > 0 {
-                        p.text(pos2(x, pic.bottom() + 69.0), Align2::LEFT_CENTER, "The one you played last", plain(14.0), mix(art.accent, WHITE, 0.3));
+                        p.text(pos2(x, pic.bottom() + 69.0), Align2::LEFT_CENTER, t("The one you played last"), plain(14.0), mix(art.accent, WHITE, 0.3));
                     }
                 }
                 None => {
                     p.circle_filled(pic.center(), 34.0, art.accent);
                     plus(&p, pic.center(), 15.0, egui::Stroke::new(6.0_f32, look::ink(art.accent)));
-                    p.text(pos2(x, pic.bottom() + 22.0), Align2::LEFT_CENTER, "New save", bold(20.0), WHITE);
-                    p.text(pos2(x, pic.bottom() + 48.0), Align2::LEFT_CENTER, "From the very beginning", plain(15.0), quiet);
+                    p.text(pos2(x, pic.bottom() + 22.0), Align2::LEFT_CENTER, t("New save"), bold(20.0), WHITE);
+                    p.text(pos2(x, pic.bottom() + 48.0), Align2::LEFT_CENTER, t("From the very beginning"), plain(15.0), quiet);
                 }
             }
             if resp.clicked() {
@@ -1745,7 +1809,7 @@ impl SwrcApp {
             }
         }
         let title = format!("Saves: {}", games::name(&folder));
-        ui.painter().text(pos2(left, rect.top() + 52.0), Align2::LEFT_CENTER, title, bold(30.0), WHITE);
+        ui.painter().text(pos2(left, rect.top() + 52.0), Align2::LEFT_CENTER, tr(title), bold(30.0), WHITE);
         (moving, chosen)
     }
 
@@ -1779,12 +1843,16 @@ impl SwrcApp {
         p.galley(pos2(rect.center().x - g.size().x / 2.0, r.bottom() + 40.0), g, WHITE);
         // The shader step again first (games::shader_refresh): how far.
         let words = if self.step.2 == crate::REFRESHING_SHADERS {
-            let done = self.phase.as_ref().filter(|p| p.total > 0).map(|p| format!("   ·   {:.0}%", (p.done as f32 / p.total as f32).clamp(0.0, 1.0) * 100.0));
-            format!("{}…{}", crate::REFRESHING_SHADERS, done.unwrap_or_default())
+            // Each part by name with how far (or its seconds, without a
+            // count): it sat at 0% and 100% for minutes otherwise.
+            let at = self.phase.as_ref().map_or_else(|| "Reading the game's files…".to_owned(), |p| p.status());
+            p.text(pos2(rect.center().x, r.bottom() + 144.0), Align2::CENTER_CENTER, at, plain(17.0), WHITE.gamma_multiply(0.7));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            format!("{}…", crate::REFRESHING_SHADERS)
         } else {
             "Have fun! Homeport will be right here when you're done.".to_owned()
         };
-        p.text(pos2(rect.center().x, r.bottom() + 112.0), Align2::CENTER_CENTER, words, plain(18.0), WHITE.gamma_multiply(0.85));
+        p.text(pos2(rect.center().x, r.bottom() + 112.0), Align2::CENTER_CENTER, tr(words), plain(18.0), WHITE.gamma_multiply(0.85));
     }
 
     /// The bottom of the screen: what the buttons do now (they can be
@@ -1812,7 +1880,7 @@ impl SwrcApp {
         let mut pressed = None;
         let mut x = rect.right() - 48.0;
         for (i, (nav, what)) in hints.iter().enumerate().rev() {
-            let g = p.layout_no_wrap((*what).to_owned(), plain(17.0), WHITE);
+            let g = p.layout_no_wrap(tr((*what).to_owned()), plain(17.0), WHITE);
             let label = kind.button(*nav);
             let w = cap_width(&p, label, 26.0);
             let right = x;
@@ -1830,7 +1898,7 @@ impl SwrcApp {
         }
         // The last message, for a while.
         if let Some(words) = self.told(ui.ctx()) {
-            let g = p.layout(words, plain(16.0), brand::NAVY, 620.0_f32.min(x - rect.left() - 90.0));
+            let g = p.layout(tr(words), plain(16.0), brand::NAVY, 620.0_f32.min(x - rect.left() - 90.0));
             let size = g.size() + vec2(36.0, 22.0);
             let r = Rect::from_min_size(pos2(rect.left() + 48.0, rect.bottom() - 14.0 - size.y), size);
             p.rect_filled(r, 18.0_f32.min(r.height() / 2.0), brand::SAND);
@@ -1869,7 +1937,10 @@ impl SwrcApp {
         let k = m.slide.at;
         // Anything beside the menu closes it.
         let back = ui.interact(rect, ui.id().with("menu back"), CLICK);
-        let w = 470.0;
+        // As wide as its longest item needs (other languages' words run
+        // longer), within reason.
+        let widest = m.items.iter().map(|i| ui.painter().layout_no_wrap(tr(&i.label), bold(19.0), WHITE).size().x).fold(0.0, f32::max);
+        let w = (widest + 84.0).clamp(470.0, (rect.width() * 0.55).max(470.0));
         // Wider than it shows: the spring swings a little past.
         let panel = Rect::from_min_size(pos2(rect.right() - w * k, rect.top()), vec2(w + 60.0, rect.height()));
         let _ = ui.interact(panel, ui.id().with("menu panel"), CLICK);
@@ -1908,7 +1979,7 @@ impl SwrcApp {
         }
         if let Some(i) = m.items.get(m.sel).filter(|i| !i.hint.is_empty()) {
             let c = WHITE.gamma_multiply(0.75);
-            p.galley(pos2(x, top + n * h + 12.0), p.layout(i.hint.clone(), plain(15.0), c, w - 68.0), c);
+            p.galley(pos2(x, top + n * h + 12.0), p.layout(tr(i.hint.clone()), plain(15.0), c, w - 68.0), c);
         }
         if back.clicked() && chosen.is_none() {
             self.couch.menus.pop();

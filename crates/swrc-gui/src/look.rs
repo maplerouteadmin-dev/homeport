@@ -1,6 +1,8 @@
 //! Homeport's look: the fonts, springs for things that move, each game's
 //! colours (taken from its own picture) and the harbour behind it all.
 
+#[allow(unused_imports)]
+use crate::i18n::{t, tr};
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2, pos2, vec2};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,7 +20,7 @@ pub fn plain(size: f32) -> egui::FontId {
 
 /// Bold words for labels and buttons.
 pub fn strong(text: impl Into<String>, size: f32) -> egui::RichText {
-    egui::RichText::new(text).font(bold(size))
+    egui::RichText::new(tr(text.into())).font(bold(size))
 }
 
 /// Rubik (SIL Open Font License, assets/Rubik-OFL.txt), egui's own fonts
@@ -336,8 +338,8 @@ pub fn cover(ui: &egui::Ui, rect: Rect, art: &Art, name: &str, grey: bool, lift:
         }
         None => {
             p.rect_filled(rect, r, mix(brand::CARD, brand::TEAL, 0.16));
-            p.text(rect.center() - vec2(0.0, rect.height() * 0.10), egui::Align2::CENTER_CENTER, "⚓", plain(rect.width() * 0.34), brand::TEAL.gamma_multiply(0.8));
-            let g = p.layout(name.to_owned(), bold((rect.width() * 0.075).max(11.0)), brand::TEXT, rect.width() * 0.84);
+            p.text(rect.center() - vec2(0.0, rect.height() * 0.10), egui::Align2::CENTER_CENTER, t("⚓"), plain(rect.width() * 0.34), brand::TEAL.gamma_multiply(0.8));
+            let g = p.layout(tr(name.to_owned()), bold((rect.width() * 0.075).max(11.0)), brand::TEXT, rect.width() * 0.84);
             // Centred, each line too.
             let mut job = (*g.job).clone();
             job.halign = egui::Align::Center;
@@ -359,7 +361,7 @@ pub struct Pill<'a> {
 
 impl Pill<'_> {
     pub fn width(&self, ui: &egui::Ui) -> f32 {
-        ui.painter().layout_no_wrap(self.text.to_owned(), bold(self.size), Color32::WHITE).size().x + self.size * 2.6
+        ui.painter().layout_no_wrap(tr(self.text.to_owned()), bold(self.size), Color32::WHITE).size().x + self.size * 2.6
     }
 
     pub fn show(&self, ui: &mut egui::Ui) -> egui::Response {
@@ -382,7 +384,7 @@ impl Pill<'_> {
         }
         p.rect_filled(rect, round, fill);
         let c = if self.on { ink(fill) } else { brand::MUTED };
-        p.text(rect.center(), egui::Align2::CENTER_CENTER, self.text, bold(self.size), c);
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, tr(self.text), bold(self.size), c);
     }
 }
 

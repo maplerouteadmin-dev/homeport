@@ -314,6 +314,25 @@ pub fn self_reads() -> bool {
     (SELF_READS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_SELF_READS")) && !crate::env_flag!("SWRC_NO_SELF_READS")
 }
 
+static DEPTH_TWINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game: colour images sampled with depth comparison (a shadow
+/// sampler) are sampled through a depth copy of them (`Backend::compare_view`).
+/// On the console a shadow sampler compares against any format; in Vulkan
+/// only formats with SAMPLED_IMAGE_DEPTH_COMPARISON may be, and R16_UNORM /
+/// R32_SFLOAT have it on no GPU tried. Breath of the Wild renders its
+/// cascaded shadow map (448x448x3) as R16_UNORM colour and samples it with
+/// a compare sampler: the only validation error of its opening, at the very
+/// frames an RX 9070 XT (Windows) lost the GPU with a page fault.
+/// SWRC_DEPTH_TWINS=1 turns it on for any game, SWRC_NO_DEPTH_TWINS=1 off.
+pub fn set_depth_twins(on: bool) {
+    DEPTH_TWINS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn depth_twins() -> bool {
+    (DEPTH_TWINS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_DEPTH_TWINS")) && !crate::env_flag!("SWRC_NO_DEPTH_TWINS")
+}
+
 /// Addresses of the targets draws have sampled while rendering into them.
 static LOOP_WANTED: std::sync::Mutex<std::collections::BTreeSet<u64>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 

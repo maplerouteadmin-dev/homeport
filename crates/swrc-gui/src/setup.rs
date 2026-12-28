@@ -11,6 +11,8 @@
 //! game stats report: a setup that isn't ready is the player's to finish,
 //! not a failed Prepare.
 
+#[allow(unused_imports)]
+use crate::i18n::{t, tr};
 use eframe::egui;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -688,20 +690,20 @@ impl crate::SwrcApp {
                 None => ("…", brand::MUTED),
             };
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new(format!("{sign}  {}:", l.item)).strong().color(colour));
-                ui.label(egui::RichText::new(&l.text).color(if l.mark == Some(Mark::Ok) { brand::MUTED } else { brand::TEXT }));
+                ui.label(egui::RichText::new(tr(format!("{sign}  {}:", l.item))).strong().color(colour));
+                ui.label(egui::RichText::new(tr(&l.text)).color(if l.mark == Some(Mark::Ok) { brand::MUTED } else { brand::TEXT }));
             });
             for (n, s) in l.steps.iter().enumerate() {
                 let step = if l.steps.len() > 1 { format!("{}. {s}", n + 1) } else { s.clone() };
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(22.0);
-                    ui.label(egui::RichText::new(crate::pick::words(&step)).size(13.0).color(brand::MUTED));
+                    ui.label(egui::RichText::new(tr(crate::pick::words(&step))).size(13.0).color(brand::MUTED));
                 });
             }
             if let Some(f) = l.fix {
                 ui.horizontal(|ui| {
                     ui.add_space(22.0);
-                    if ui.small_button(f.label()).clicked() {
+                    if ui.small_button(tr(f.label())).clicked() {
                         pressed = Some(f);
                     }
                 });
@@ -715,13 +717,13 @@ impl crate::SwrcApp {
             ui.horizontal_wrapped(|ui| match deep(&i) {
                 Some(None) => {
                     ui.spinner();
-                    ui.label(egui::RichText::new("Checking every byte of your files (a few minutes)…").size(13.0).color(brand::MUTED));
+                    ui.label(egui::RichText::new(t("Checking every byte of your files (a few minutes)…")).size(13.0).color(brand::MUTED));
                 }
                 Some(Some(_)) => {}
                 None => {
                     if ui
-                        .small_button("Check files byte by byte")
-                        .on_hover_text("Reads all of your dump and compares it with its own checksums, so a damaged copy shows now and not during Prepare. Takes as long as copying the files once.")
+                        .small_button(t("Check files byte by byte"))
+                        .on_hover_text(t("Reads all of your dump and compares it with its own checksums, so a damaged copy shows now and not during Prepare. Takes as long as copying the files once."))
                         .clicked()
                     {
                         start_deep(&i);

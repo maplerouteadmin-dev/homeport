@@ -4,7 +4,103 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
-## 0.4.13 (unreleased)
+## 0.4.14 (unreleased)
+
+Two new games, Homeport and your games in your language, and a sign
+when a game builds shaders while you play.
+
+What is new:
+
+- **New: Kirby's Return to Dream Land Deluxe** (1.0.0, the game without
+  an update; updates aren't tested yet, so Homeport prepares the game
+  alone). Tested on Windows at 60 fps (a few short dips to about 50 in
+  Stage 1-1): the opening movie, the online
+  question, creating a file, the story's opening, the Cookie Country map,
+  the start of Stage 1-1 and Lor Starcutter, with saving and continuing
+  after a restart. Its shaders are made at Prepare (all 954 our play
+  used), so a first play doesn't stutter where we played; elsewhere a new
+  effect can still hitch the first time. Good to know:
+  - When the game asks "Would you like to connect online?", choose
+    **Don't Connect**: online features aren't available (Connect shows a
+    note and asks again).
+  - Not tested yet: later levels, bosses, Merry Magoland, Magolor
+    Epilogue, two or more players, and the Steam Deck. Please report what
+    you find.
+  - One very large part of the game's code (it runs once at the start) is
+    built without optimisation, so Prepare doesn't spend half an hour on
+    it.
+
+- **New, in progress: Golf Story** (with its 1.0.1 update). 60 fps on a
+  PC, from the title through a new Story file's opening to the first
+  shots of golf, and continuing it. A new save starts in English, or in
+  Japanese or Chinese when that is Homeport's game language: this release
+  of the game always started in Japanese, whatever the console's language.
+  The Steam Deck isn't tested yet.
+
+- **Game language.** Choose the console's language for every game (Set
+  up page, or the full-screen menu), or one per game (Advanced on the
+  game's page, or the game's menu in full screen). Games that follow the
+  console's language start in it, or in the closest language they have,
+  as on a Switch. English (US) stays the default.
+
+- **Homeport in your language.** Homeport's window and full-screen menus
+  are now in German, French, Spanish, Italian and Portuguese (Brazil),
+  following the same Language setting (now called **Language**), or the
+  computer's language on a first start when it's one of these.
+  **Homeport's words** sets Homeport's own language apart from the games'.
+  Logs, Copy details, problem reports and support codes stay English.
+
+- **New: "Building shaders…" at the top of the game.** When a game makes
+  new shaders while you play (the moments that can hitch, or where some
+  graphics are missing for an instant), a slim strip at the top of the
+  picture says so, with how many have been made; it goes about a second
+  after the work stops. It doesn't show for a single quick shader, nor for
+  shaders already in the game's shader cache. Turn it off in the in-game
+  menu (F1, or − and + together): Graphics > Show shader building. It
+  takes nothing from the game: no waits in the game's graphics work, drawn
+  only by the window.
+
+What is fixed:
+
+- **Zelda: Breath of the Wild on AMD Radeon RX 9000 (Windows): a likely
+  fix** for the game stopping about a minute in, right after the
+  opening's bright light ("GPU page fault"). The game samples its shadow
+  map in a way Vulkan only allows on depth images; on AMD graphics under
+  Windows Homeport now samples a depth copy of it instead. Not confirmed
+  on an RX 9000 card yet: please tell us. Nothing changes on NVIDIA or
+  the Steam Deck.
+
+- **"Getting the graphics ready" no longer sits at 0% or 100%.** The
+  one-time shader step before a first play (started from Steam, in full
+  screen or in the window) now names each part ("Looking through the game's
+  files for shaders", "Preparing the game's shaders", "Packing the shaders",
+  "Starting the graphics driver", "Building the graphics pipelines", "Saving
+  the graphics driver's cache"). A part without a count, or one still
+  working after its count is done, shows a moving bar and its seconds, and
+  the Steam window shows the time so far. The 0% was a Homeport bug: the
+  window dropped every progress line whose part has a name of more than one
+  word, so the bar never moved while the game's files were read (almost 4
+  minutes for Mario Tennis Aces on a Steam Deck) and stayed at 100% through
+  the shader variants. The file scan is now one bar instead of starting again
+  at 0 for each kind of file, and Mario Tennis Aces' archives are read on
+  several threads (PC: 15 s → 5 s). The biggest wait was
+  uncounted: after the pipelines reached 100%, the graphics driver still
+  compiled every shader as a library (Mario Tennis Aces on a PC: 2 min 23 s
+  at 100%). That work is now in the bar, and all processor threads help
+  once the pipelines are done. The whole step is faster too: Mario Tennis
+  Aces on a PC went from 4 min 4 s to 2 min 52 s (pipelines 151 s → 96 s,
+  shader packing 8.4 s → 2.6 s).
+
+- **Mario Tennis Aces on a Steam Deck: fewer freezes and sound cuts, and
+  a sharper match.** Most of the freezes came from big writes to the SD
+  card during loads (the graphics cache and the shader step's files);
+  these now wait for quiet moments, run in the background, and the shader
+  step finishes writing before the game starts. The sound on Linux has a
+  bigger buffer, so a busy moment no longer cuts it. At 150% scale the
+  match no longer drops below its normal picture size. Tennis doesn't need
+  to be prepared again.
+
+## 0.4.13 (2026-12-27)
 
 New games, and fewer first-play hitches in three more. (The Windows
 compiler fixes and Bowser's Fury's handheld speed came in 0.4.12,

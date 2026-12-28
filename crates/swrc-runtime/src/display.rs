@@ -707,6 +707,10 @@ fn run_window(
     let mut plain = false;
     let mut next_vb: Option<u64> = None;
     let mut overlay_was = false;
+    // The "Building shaders" strip: shown on the last picture drawn, and
+    // when it was last drawn without a new frame (the game held up).
+    let mut bar_was = false;
+    let mut bar_drawn = Instant::now();
     let mut modes_seen = crate::graphics::mode_changes();
     let mut last_size = (0usize, 0usize);
     // Until the game shows a picture that is not all black, a start-up
@@ -951,12 +955,21 @@ fn run_window(
             eprintln!("[window] size {ww}x{wh}, picture {w}x{h}, full screen {}", full.is_some());
         }
         let overlay = devices.overlay_open();
-        if !(redraw || overlay || overlay_was || (ww, wh) != last_size) {
+        // Not over the start-up picture or the menu.
+        let bar = if loading.is_none() && cur.is_some() && !devices.panel_open() { crate::shaderbar::view() } else { None };
+        // While the game shows no new frame (held up by the work), the last
+        // one again with the strip as it changes, ~15 times a second.
+        let bar_stall = (bar.is_some() || bar_was)
+            && shown_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(100))
+            && bar_drawn.elapsed() >= Duration::from_millis(66);
+        if !(redraw || overlay || overlay_was || bar_stall || (ww, wh) != last_size) {
             // Still pumps the window's messages (input, resizing, closing).
             win.update();
             continue;
         }
         overlay_was = overlay;
+        bar_was = bar.is_some();
+        bar_drawn = Instant::now();
         last_size = (ww, wh);
         let draw_t0 = Instant::now();
         // Scale to the window ourselves: Windows' own stretch (GDI
@@ -968,8 +981,13 @@ fn run_window(
         // Nothing of the window's own to draw over the game's frame: it goes
         // to the GPU as it came (one copy; the rest of this is for menus,
         // messages, screenshots and drawing without Vulkan).
+        #[cfg(any(target_os = "linux", windows))]
+        let vulkan = screen.ready();
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let vulkan = false;
         let composed = !plain
             || overlay
+            || (bar.is_some() && !vulkan)
             || devices.screenshot_requested
             || devices.problem_requested
             || report_after.is_some()
@@ -979,7 +997,12 @@ fn run_window(
         if !composed
             && screen.ready()
             && let Some(f) = cur.as_ref()
-            && screen.present(&win, crate::present::Pixels::Rgba(&f.rgba), w, h, crate::graphics::stretch())
+            && {
+                // The strip: only its own few pixels are drawn here.
+                let patch = bar.filter(|_| f.rgba.len() >= w * h * 4).map(|v| crate::shaderbar::patch_for_rgba(&f.rgba, w, h, &v));
+                let patch = patch.as_ref().map(|(x, y, pw, ph, px)| crate::present::Patch { x: *x, y: *y, w: *pw, h: *ph, px });
+                screen.present(&win, crate::present::Pixels::Rgba(&f.rgba), patch, w, h, crate::graphics::stretch())
+            }
         {
             win.update();
             if log_shown {
@@ -1063,9 +1086,14 @@ fn run_window(
         if crate::graphics::stats_mode() == 2 && !devices.overlay_open() {
             crate::menu_ui::draw_stats(&mut buf, w, h, &stats.text);
         }
+        if let Some(v) = bar
+            && buf.len() >= w * h
+        {
+            crate::shaderbar::draw_on(&mut buf, w, h, &v);
+        }
         devices.draw_overlay(&mut buf, w, h);
         #[cfg(any(target_os = "linux", windows))]
-        let presented = screen.present(&win, crate::present::Pixels::Xrgb(&buf), w, h, crate::graphics::stretch());
+        let presented = screen.present(&win, crate::present::Pixels::Xrgb(&buf), None, w, h, crate::graphics::stretch());
         #[cfg(any(target_os = "linux", windows))]
         if presented {
             win.update();

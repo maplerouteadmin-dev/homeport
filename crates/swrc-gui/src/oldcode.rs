@@ -11,6 +11,8 @@
 //!
 //! Linux only (a Mac builds with Apple's clang, Windows with its own).
 
+#[allow(unused_imports)]
+use crate::i18n::{t, tr};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -58,24 +60,33 @@ impl Found {
     pub fn words(&self) -> (String, String) {
         let name = games::name(&self.folder);
         let n = self.files();
-        let parts = if n == 1 { "One part".to_owned() } else { format!("{n} parts") };
-        let were = if n == 1 { "was" } else { "were" };
+        let older = if n == 1 {
+            format!("One part of {name}'s code was built by an older Homeport in a way that can make the game crash or misbehave on Linux.")
+        } else {
+            format!("{n} parts of {name}'s code were built by an older Homeport in a way that can make the game crash or misbehave on Linux.")
+        };
         if self.rebuildable() {
             (
-                format!("Rebuild {n} file{} of {name}?", if n == 1 { "" } else { "s" }),
+                if n == 1 { format!("Rebuild 1 file of {name}?") } else { format!("Rebuild {n} files of {name}?") },
                 format!(
-                    "{parts} of {name}'s code {were} built by an older Homeport in a way that can make the game crash or misbehave on Linux. \
-                     Homeport can build just {} again, which takes a few minutes. The game stays playable as it is until then, and your saves aren't touched.",
-                    if n == 1 { "that file" } else { "those files" }
+                    "{older} {}",
+                    if n == 1 {
+                        "Homeport can build just that file again, which takes a few minutes. The game stays playable as it is until then, and your saves aren't touched."
+                    } else {
+                        "Homeport can build just those files again, which takes a few minutes. The game stays playable as it is until then, and your saves aren't touched."
+                    }
                 ),
             )
         } else {
             (
                 format!("Prepare {name} again?"),
                 format!(
-                    "{parts} of {name}'s code {were} built by an older Homeport in a way that can make the game crash or misbehave on Linux. \
-                     The files needed to rebuild only {} were tidied away after Prepare, so the fix is to prepare the game again. Your saves stay.",
-                    if n == 1 { "that part" } else { "those parts" }
+                    "{older} {}",
+                    if n == 1 {
+                        "The files needed to rebuild only that part were tidied away after Prepare, so the fix is to prepare the game again. Your saves stay."
+                    } else {
+                        "The files needed to rebuild only those parts were tidied away after Prepare, so the fix is to prepare the game again. Your saves stay."
+                    }
                 ),
             )
         }
@@ -131,7 +142,8 @@ impl SwrcApp {
             let still = oldsched::scan(&folder);
             self.old_code.found.retain(|f| f.folder != folder);
             if still.is_empty() {
-                self.say(format!("Rebuilt {n} file{} of {}: it's ready to play.", if n == 1 { "" } else { "s" }, games::name(&folder)));
+                let name = games::name(&folder);
+                self.say(if n == 1 { format!("Rebuilt 1 file of {name}: it's ready to play.") } else { format!("Rebuilt {n} files of {name}: it's ready to play.") });
             } else {
                 // It stopped (the error says why): the game is as it was,
                 // and isn't asked about again until Homeport starts again.
@@ -182,14 +194,14 @@ impl SwrcApp {
             .inner_margin(egui::Margin::same(18))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(crate::look::strong(title, 19.0).color(brand::SAND));
+                ui.label(tr(crate::look::strong(title, 19.0).color(brand::SAND)));
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new(words).size(15.0).color(brand::TEXT));
+                ui.label(egui::RichText::new(tr(words)).size(15.0).color(brand::TEXT));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if found.rebuildable() {
                         let n = found.files();
-                        if ui.add(SwrcApp::big(&format!("Rebuild {n} file{}", if n == 1 { "" } else { "s" }), brand::TEAL)).clicked() {
+                        if ui.add(SwrcApp::big(&if n == 1 { "Rebuild 1 file".to_owned() } else { format!("Rebuild {n} files") }, brand::TEAL)).clicked() {
                             answer = Some(true);
                         }
                         if ui.add(SwrcApp::big("Not now", brand::MUTED)).clicked() {

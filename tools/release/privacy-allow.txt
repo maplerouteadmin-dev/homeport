@@ -8,6 +8,9 @@
 (?<![\d.])10\.0\.0\.0(?![\d.])
 # The example address in Homeport's own "isn't an address" message.
 looks like 100\.101\.102\.103
+# The same message in Homeport's translations (de, es, fr, it, pt-BR).
+(?:wie|como|Somiglia a|parecido com) 100\.101\.102\.103
+(?:ressemble .{0,2})?100\.101\.102\.103, ou au nom d'un ordinateur
 # Authors' addresses inside third-party code (OpenSSL's CRYPTOGAMS, icon
 # and font credits in libraries the shader translator links).
 appro@openssl\.org

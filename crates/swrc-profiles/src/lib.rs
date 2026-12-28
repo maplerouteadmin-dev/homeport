@@ -12,6 +12,7 @@
 pub mod avatar;
 pub mod headroom;
 pub mod hints;
+pub mod language;
 pub mod online_id;
 pub mod gamestats;
 pub mod scrub;

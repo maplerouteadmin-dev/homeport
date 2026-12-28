@@ -931,7 +931,7 @@ const DEBUG_TITLE: &str = "Debug   F1/Esc: close   Tab: controllers   Up/Down: s
 const PAD_ROWS: usize = 2;
 
 /// Rows of the Graphics page.
-const GRAPHICS_ROWS: usize = 6;
+const GRAPHICS_ROWS: usize = 7;
 const KEYS_TITLE: &str = "Keyboard   Esc: back   Up/Down: select   Enter: rebind   Backspace: default";
 const PERF_TITLE: &str = "Performance   F1/Esc: close   Tab: debug";
 /// Text rows the frame-time graph takes on the Performance page.
@@ -1768,7 +1768,8 @@ impl Devices {
                                 2 => g.stretch = !g.stretch,
                                 3 => g.fsr = !g.fsr,
                                 4 => g.fxaa = !g.fxaa,
-                                _ => g.fullscreen = !g.fullscreen,
+                                5 => g.fullscreen = !g.fullscreen,
+                                _ => g.shader_bar = !g.shader_bar,
                             }
                             g.apply();
                         }
@@ -2138,6 +2139,7 @@ impl Devices {
                     format!("Display                 < {} >", if g.fullscreen { "Full screen" } else { "Window" }),
                     sel == 5,
                 ));
+                lines.push((format!("Show shader building    < {} >", if g.shader_bar { "On" } else { "Off" }), sel == 6));
                 lines.push((String::new(), false));
                 let help = match sel {
                     0 => "The size the game draws its picture at. Higher is sharper but more work for the graphics card.",
@@ -2145,7 +2147,8 @@ impl Devices {
                     2 => "Ultrawide and 16:10 screens (Steam Deck): black bars keep the picture's shape.",
                     3 => "When the window is bigger than the picture: AMD FSR 1, sharper than plain scaling.",
                     4 => "Smooths jagged edges in the game's final picture with fast approximate anti-aliasing.",
-                    _ => "Full screen from the start next time too. F11 switches at any time.",
+                    5 => "Full screen from the start next time too. F11 switches at any time.",
+                    _ => "A small \"Building shaders\" strip at the top while new shaders are made in play (a hitch or a moment of missing graphics).",
                 };
                 lines.push((help.to_string(), false));
             }
@@ -2347,6 +2350,33 @@ mod tests {
         d.draw_overlay(&mut buf, w, h);
         assert!(d.overlay_open() && d.panel.is_none());
         assert!(buf != hint && buf[w * h / 2] == 0x406080 && buf[(h - 60) * w + w / 2 - 60] != 0x406080);
+    }
+
+    /// F1 > Graphics > Show shader building: on by default (also in a
+    /// settings file from before it), switched with left/right, kept in the
+    /// settings file for the next start.
+    #[test]
+    fn shader_building_toggle_is_saved() {
+        let dir = std::env::temp_dir().join(format!("swrc-shaderbar-{}", std::process::id()));
+        let path = dir.join("input.toml");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(&path, "[graphics]\nanisotropy = 8\n").unwrap();
+        let mut d = Devices::new(Some(path.clone()));
+        assert!(d.settings.graphics.shader_bar && crate::shaderbar::enabled());
+        let row = Panel::Graphics(GRAPHICS_ROWS - 1);
+        let mut lines = vec![0u32; 1280 * 800];
+        d.panel = Some(row);
+        d.draw_overlay(&mut lines, 1280, 800);
+        assert_eq!(d.panel_input(row, &[minifb::Key::Right], &[]), Some(row));
+        assert!(!d.settings.graphics.shader_bar && !crate::shaderbar::enabled());
+        d.save();
+        let again = Devices::new(Some(path.clone()));
+        assert!(!again.settings.graphics.shader_bar && !crate::shaderbar::enabled());
+        assert_eq!(again.settings.graphics.anisotropy, 8);
+        let mut d = again;
+        d.panel_input(row, &[minifb::Key::Left], &[]);
+        assert!(d.settings.graphics.shader_bar && crate::shaderbar::enabled());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn pad(id: &str) -> PadInfo {

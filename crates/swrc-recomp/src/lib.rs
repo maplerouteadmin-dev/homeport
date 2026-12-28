@@ -125,6 +125,7 @@ pub fn recompile_set_with_patches(inputs: &[(String, &[u8])], cfg: &Config, patc
         eprintln!("swrc-recomp: hook site 0x{a:x} holds 0x{w:08x}, not the instruction expected; this build gets no hooks");
     }
     prog.small = cfg.small.iter().copied().collect();
+    prog.plain = cfg.plain.iter().copied().collect();
     prog.hooks = hook_sites.iter().filter(|(_, n)| !n.starts_with("data:")).map(|(a, _)| *a).collect();
     if let Some(d) = &cfg.stream_dir {
         std::fs::create_dir_all(d)?;

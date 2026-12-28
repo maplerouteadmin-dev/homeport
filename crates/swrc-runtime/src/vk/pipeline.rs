@@ -1196,12 +1196,11 @@ impl Cache {
         self.vk_cache
     }
 
-    /// Counts a new pipeline; saves the cache every SAVE_EVERY of them.
-    fn created(&mut self, dev: &Device) {
+    /// Counts a new pipeline. The cache is saved later, in a quiet moment
+    /// (`tick`), not now: new pipelines come at loads.
+    fn created(&mut self, _dev: &Device) {
         self.unsaved += 1;
-        if self.unsaved >= SAVE_EVERY {
-            self.save_in_background(&dev.device);
-        }
+        note_new_pipeline();
     }
 
     /// Writes the pipeline cache to disk on a thread of its own: the cache of
@@ -1219,13 +1218,34 @@ impl Cache {
         if saver.as_ref().is_some_and(|h| !h.is_finished()) {
             return;
         }
+        // At most one save a minute in play (SWRC_PIPELINE_SAVE_SECS), and
+        // only once no new pipeline came for a while (`quiet_for_a_save`):
+        // the whole cache is written each time, and Mario Tennis Aces' is
+        // 46 MB. On a Steam Deck's SD card 27 saves in ten minutes, most of
+        // them at loads, held the game's own file reads back for seconds
+        // (loads felt frozen). The count stays, so a later quiet moment
+        // saves. (The driver keeps its own disk cache too: what a quit
+        // before the next save loses is built again from it.)
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let secs = *SECS.get_or_init(|| crate::envs::var("SWRC_PIPELINE_SAVE_SECS").and_then(|v| v.parse().ok()).unwrap_or(60));
+        {
+            let mut last = LAST.lock().unwrap();
+            if last.is_some_and(|t| t.elapsed().as_secs() < secs) {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+        }
         self.unsaved = 0;
         // Pipeline caches are synchronized by the driver: reading one out
         // while workers create pipelines with it is allowed.
         let (d, cache) = (d.clone(), self.vk_cache);
         *saver = std::thread::Builder::new()
             .name("swrc-pipeline-save".into())
-            .spawn(move || write_cache(&d, cache))
+            .spawn(move || {
+                crate::host::idle_io();
+                write_cache(&d, cache)
+            })
             .ok();
     }
 
@@ -1262,6 +1282,19 @@ impl Cache {
         self.unsaved = 0;
         write_cache(d, self.vk_cache);
     }
+}
+
+/// When the last new pipeline was made (`note_new_pipeline`).
+static LAST_NEW: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn note_new_pipeline() {
+    *LAST_NEW.lock().unwrap() = Some(std::time::Instant::now());
+}
+
+/// No new pipeline for 10 s: the game is not loading (a pipeline-cache
+/// save then doesn't compete with the game's own file reads).
+fn quiet_for_a_save() -> bool {
+    LAST_NEW.lock().unwrap().is_none_or(|t| t.elapsed().as_secs() >= 10)
 }
 
 /// The background pipeline-cache save in progress, if any.
@@ -1430,7 +1463,10 @@ impl Cache {
             let r = self.build_in_background(dev, key, stages);
             return linked.map_or(r, Ok);
         }
-        let r = self.create(dev, key, stages);
+        let r = {
+            let _counted = crate::shaderbar::pipeline();
+            self.create(dev, key, stages)
+        };
         match &r {
             Ok(p) => {
                 self.pipelines.insert(key.clone(), p.clone());
@@ -1457,7 +1493,9 @@ impl Cache {
         self.building.insert(key.clone());
         let (device, dcc, key) = (dev.device.clone(), dev.depth_clip_control, key.clone());
         let again = Again::of(dev, &key, &modules);
+        let mut counted = crate::shaderbar::pipeline_queued();
         background(Box::new(move || {
+            crate::shaderbar::begin(&mut counted);
             let t = std::time::Instant::now();
             let r = build(&device, dcc, pc, &key, &modules, layout, vk::PipelineCreateFlags::empty()).map(|pipeline| Pipeline {
                 pipeline,
@@ -1495,7 +1533,9 @@ impl Cache {
         let pc = self.vk_cache(dev);
         self.unsaved += 1;
         let (device, dcc, layout, from) = (dev.device.clone(), dev.depth_clip_control, p.layout, p.pipeline);
+        let mut counted = crate::shaderbar::pipeline_queued();
         background(Box::new(move || {
+            crate::shaderbar::begin(&mut counted);
             let flags = vk::PipelineCreateFlags::COLOR_ATTACHMENT_FEEDBACK_LOOP_EXT;
             match build(&device, dcc, pc, &again.key, &again.modules, layout, flags) {
                 Ok(v) => LOOPS_BUILT.lock().unwrap().push((from, v)),
@@ -1506,7 +1546,7 @@ impl Cache {
     }
 
     /// Takes in the pipelines the workers finished.
-    fn collect(&mut self, dev: &Device) {
+    fn collect(&mut self, _dev: &Device) {
         self.collect_libs();
         // Warm-up pipelines: kept when built; one that failed is left to
         // its first draw to try again (and report).
@@ -1525,6 +1565,7 @@ impl Cache {
                     // as a rule: nothing new to save.
                     if remember(&key) {
                         self.unsaved += 1;
+                        note_new_pipeline();
                     }
                     self.install(key, p);
                 }
@@ -1534,9 +1575,6 @@ impl Cache {
                     self.failed.insert(key, e);
                 }
             }
-        }
-        if self.unsaved >= SAVE_EVERY {
-            self.save_in_background(&dev.device);
         }
     }
 
@@ -1554,6 +1592,9 @@ impl Cache {
     /// After a submission completed: destroys the replaced linked pipelines
     /// whose time is up (command buffers in flight are fewer than the count).
     pub fn tick(&mut self, d: &ash::Device) {
+        if self.unsaved >= SAVE_EVERY && quiet_for_a_save() {
+            self.save_in_background(d);
+        }
         if self.retired.is_empty() {
             return;
         }
@@ -1611,6 +1652,7 @@ impl Cache {
             list.sort_by_key(|b| b.binding);
             let (set_layout, layout, push) = self.layout(dev, &list)?;
             let m = self.module(dev, s.key, s.stage, s.t)?;
+            let _counted = crate::shaderbar::pipeline();
             let pipeline = create_compute(&dev.device, pc, m, layout).map_err(|e| format!("vkCreateComputePipelines ({}): {e}", s.key))?;
             Ok(Arc::new(Pipeline {
                 pipeline,

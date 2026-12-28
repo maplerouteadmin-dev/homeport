@@ -1486,6 +1486,7 @@ pub fn install(h: &mut Hle) {
             x.p_next = g.chain(x.p_next);
             x.stage = stage(&mut g, x.stage);
         }
+        let _counted = crate::shaderbar::pipeline();
         let r = (d().fp_v1_0().create_compute_pipelines)(d().handle(), vk::PipelineCache::from_raw(cache), n as u32, v.as_ptr(), std::ptr::null(), g.p(out));
         g.ret(r)
     });
@@ -1844,6 +1845,7 @@ fn create_graphics_pipelines(g: &mut G) {
             x.p_dynamic_state = g.s.one(ds);
         }
     }
+    let _counted = crate::shaderbar::pipeline();
     let r = unsafe {
         (d().fp_v1_0().create_graphics_pipelines)(d().handle(), vk::PipelineCache::from_raw(cache), n as u32, v.as_ptr(), std::ptr::null(), g.p(out))
     };

@@ -69,6 +69,8 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("010099c022b96000", "Super Mario Galaxy"),
     ("0100fd8022daa000", "Super Mario Galaxy 2"),
     ("010074f013262000", "Xenoblade Chronicles 3"),
+    ("010015e00a1f8000", "Golf Story"),
+    ("01006b601380e000", "Kirby's Return to Dream Land Deluxe"),
 ];
 
 /// Pokémon FireRed and LeafGreen (2026): each version and language is a title
@@ -705,6 +707,28 @@ pub const TESTED: &[Tested] = &[
         ],
         builds: &[(786432, "53C172986A67666338092FDE550DC058633EF211")],
     },
+    Tested {
+        title_id: 0x010015e00a1f8000,
+        // Unity (as Sports Story). Played with its 1.0.1 update only; the
+        // base game on its own wasn't tried.
+        base: false,
+        update: Some((65536, "1.0.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(65536, "0F109066E62B8A469E88DBB785D649FC")],
+    },
+    Tested {
+        title_id: 0x01006b601380e000,
+        // Kirby's Return to Dream Land Deluxe without an update (1.0.0), the
+        // only version tested: the opening, the online prompt, the map,
+        // Stage 1-1 and Lor Starcutter at 60 fps on Windows; saving and
+        // continuing. Updates (1.0.1 on) are untested.
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "FA24EA3C3A512C072A2062556C9C9692B3E6ACE1")],
+    },
 ];
 
 /// Games that are being brought up but are not released: not in SUPPORTED,
@@ -1199,6 +1223,16 @@ mod tests {
     }
 
     #[test]
+    fn golf_story_needs_its_1_0_1_update() {
+        const GOLF: u64 = 0x010015e00a1f8000;
+        assert_eq!(name(GOLF), Some("Golf Story"));
+        assert_eq!(check(GOLF, 65536, None, Some("1.0.1")), Ok(()));
+        assert_eq!(check(GOLF, 65536, Some("0F109066E62B8A469E88DBB785D649FC0000000000000000"), None), Ok(()));
+        assert!(matches!(check(GOLF, 65536, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(GOLF, 0, None, None).is_err());
+    }
+
+    #[test]
     fn sports_story_needs_its_1_0_5_update() {
         const SPORTS: u64 = 0x010025b0100d0000;
         assert_eq!(name(SPORTS), Some("Sports Story"));
@@ -1475,6 +1509,15 @@ mod tests {
         }
         assert_eq!(name(0x010099c022b96000), Some("Super Mario Galaxy"));
         assert_eq!(name(0x0100fd8022daa000), Some("Super Mario Galaxy 2"));
+    }
+
+    #[test]
+    fn kirbys_return_to_dream_land_deluxe_is_base_only() {
+        let kirby = 0x01006b601380e000;
+        let build = Some("FA24EA3C3A512C072A2062556C9C9692B3E6ACE1");
+        assert_eq!(name(kirby), Some("Kirby's Return to Dream Land Deluxe"));
+        assert_eq!(check(kirby, 0, build, None), Ok(()));
+        assert!(matches!(check(kirby, 65536, build, None), Err(Refusal::WrongVersion { .. })));
     }
 
     #[test]

@@ -33,6 +33,8 @@ pub const SMASH: u64 = 0x0100_6A80_0016_E000;
 pub const UNICORN_OVERLORD: u64 = 0x0100_6940_1ADB_8000;
 pub const METROID_DREAD: u64 = 0x0100_9380_1237_C000;
 pub const KIRBY_FORGOTTEN_LAND: u64 = 0x0100_4d30_0c5a_e000;
+/// Kirby's Return to Dream Land Deluxe (HAL, 1.0.0).
+pub const KIRBY_DREAM_LAND: u64 = 0x0100_6b60_1380_e000;
 /// Pokémon Scarlet and Violet.
 pub const SCARLET: u64 = 0x0100_A3D0_08C5_C000;
 pub const VIOLET: u64 = 0x0100_8F60_08C5_E000;
@@ -66,6 +68,8 @@ const SUPER_MARIO_GALAXY: u64 = 0x0100_99C0_22B9_6000;
 const SUPER_MARIO_GALAXY_2: u64 = 0x0100_FD80_22DA_A000;
 /// Groove Coaster Future Performers (Unity; update 1.0.15).
 const GROOVE_COASTER_FP: u64 = 0x0100_3F80_212D_8000;
+/// Golf Story (Unity; update 1.0.1).
+const GOLF_STORY: u64 = 0x0100_15E0_0A1F_8000;
 const LUIGIS_MANSION_3: u64 = 0x0100_DCA0_064A_6000;
 /// Mario Strikers: Battle League (update 1.3.2).
 const MARIO_STRIKERS: u64 = 0x0100_1940_1051_C000;
@@ -234,6 +238,33 @@ fn kirby_sixty(scn: &[u8]) -> Result<Vec<(usize, u8)>, String> {
 /// hooks.rs. A handler is inert unless that exact build supplied its site.
 pub fn install_hooks(h: &mut Hle) {
     h.register_guest("sshd:audio_catchup_target", skyward_audio_catchup_target);
+    h.register_guest("golf:new_save_language", golf_story_new_save_language);
+}
+
+/// Golf Story's language for a new save (LangData.Lang: 0 English,
+/// 1 Japanese, 2 Chinese), from a system language: the game's closest, as
+/// GetDesiredLanguage picks it from its control.nacp (English, Japanese,
+/// Simplified Chinese).
+pub fn golf_story_language(system: &str, supported: u32) -> u64 {
+    match crate::services::set::desired_language(system, supported).0 {
+        "ja" => 1,
+        "zh-Hans" | "zh-Hant" => 2,
+        _ => 0,
+    }
+}
+
+/// Golf Story is about to store a new save's language (w8). The game never
+/// asks the system (its release with Japanese and Chinese hard-codes
+/// Japanese); it gets the system language's instead, English by default.
+/// The constructor runs at every start, but a save's Lang file is read over
+/// it afterwards: a save keeps its language (checked: a Japanese save stays
+/// Japanese with the system in English).
+fn golf_story_new_save_language(c: &mut GuestCall) {
+    c.decline();
+    let system = crate::services::set::system_language();
+    let lang = golf_story_language(system, crate::services::applet::supported_languages());
+    c.cpu.x[8] = lang;
+    c.env.with_kernel(&mut |k| k.log_line(format!("[quirks] Golf Story: language for a save without one: {lang} (system {system})")));
 }
 
 /// Skyward Sword HD has just divided a sample position into the target ring
@@ -407,8 +438,8 @@ pub fn vamm_alias_size(program_id: u64) -> u64 {
 /// American English), and a console set to American English answers "en-GB"
 /// for it; with "en-US" the game asked for menu/font/bf3_us.wisty, which
 /// isn't in its archive, and stopped on the missing style before the title.
-pub fn desired_language(program_id: u64) -> [u8; 8] {
-    if program_id == XENOBLADE_3 { *b"en-GB\0\0\0" } else { *b"en-US\0\0\0" }
+pub fn language_instead(program_id: u64, lang: &'static str) -> &'static str {
+    if program_id == XENOBLADE_3 && lang == "en-US" { "en-GB" } else { lang }
 }
 
 /// The memory the process may use. Scarlet and Violet's start-up maps
@@ -662,6 +693,13 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::input::stick_gyro_at(0.07);
         k.log_line("[quirks] Super Mario Galaxy 1 and 2: render passes are split around the texture uploads inside them".to_string());
     }
+    if k.program_id == GOLF_STORY {
+        // Unity again: with a controller shown as Pro Controller and Joy-Con
+        // pair at once it took no buttons at all (stuck on the title); in
+        // handheld mode it played. One style per controller, as Sports Story.
+        crate::input::single_style();
+        k.log_line("[quirks] Golf Story: one npad style per controller".to_string());
+    }
     if k.program_id == SUPER_MARIO_RPG {
         // Unity again: it asks for each npad's vibration devices with its
         // style set, which nn::hid asserts holds one style. With both it
@@ -778,6 +816,23 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::services::applet::set_page_notice(
             "agreement.htdocs/",
             "Kirby's online features aren't available in Homeport: its online agreement can't be shown here. Choose Do Not Use to play.",
+        );
+    }
+    if k.program_id == KIRBY_DREAM_LAND {
+        // As Forgotten Land: GetNpadStyleSet's result goes to
+        // GetVibrationDeviceHandles, which aborts unless it is one style
+        // (it aborted at the first frames).
+        crate::input::single_style();
+        k.log_line("[quirks] Kirby's Return to Dream Land Deluxe: one npad style per controller".to_string());
+        // Compute shaders write images (two each frame from the title on,
+        // light clustering by the look of their work grids).
+        crate::vk::set_storage_images(true);
+        k.log_line("[quirks] Kirby's Return to Dream Land Deluxe: storage images (SWRC_NO_STORAGE_IMAGES=1: off)".to_string());
+        // "Connect", at "Would you like to connect online?", shows an
+        // agreement only the player can accept; closed, the game asks again.
+        crate::services::applet::set_page_notice(
+            "agreement.htdocs/",
+            "Kirby's online features aren't available in Homeport: its online agreement can't be shown here. Choose Don't Connect to play.",
         );
     }
     if matches!(k.program_id, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA) {
@@ -968,6 +1023,13 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // material number in a 16-bit depth target. As LEQUAL (what other
         // games get) a later material painted black over the light.
         crate::nvn::exact_depth_equal();
+        // Its cascaded shadow map is an R16_UNORM colour array sampled
+        // with a shadow sampler, which Vulkan allows on depth formats only:
+        // sampled from a D16 copy. An RX 9070 XT (Windows) lost the GPU
+        // (page fault) the first frames it was used. AMD on Windows only
+        // (vk backend twins_here).
+        crate::vk::set_depth_twins(true);
+        k.log_line("[quirks] Breath of the Wild: shadow samplers read depth copies of colour targets on AMD GPUs (Windows; SWRC_NO_DEPTH_TWINS=1: off)".to_string());
         // Tables and terrain tiles drawn once.
         crate::vk::pipeline::set_draws_wait(true);
         // Each frame it takes the longer of its CPU time and its GPU time
@@ -1277,7 +1339,14 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // read our recording time and a handheld match on the Steam Deck
         // was drawn below 720 rows, blurred but for the players.
         crate::vk::counters::set(true);
-        k.log_line("[quirks] Mario Tennis: counters are the GPU's (SWRC_NO_GPU_COUNTERS=1: off)".to_string());
+        // With the GPU's real times it still went below 720 rows on a
+        // Steam Deck where the GPU fell behind for a while: the match
+        // intro after a load, and at the 1080p setting (2.25 times the
+        // pixels) whole serve views (54 fps). The size the player chose
+        // decides how much a frame costs here, not the title: a frame is
+        // reported as 8 ms of GPU time at most, so it keeps 1280x720.
+        crate::vk::counters::set_frame_cap_us(8_000);
+        k.log_line("[quirks] Mario Tennis: counters are the GPU's, at most 8 ms a frame (SWRC_NO_GPU_COUNTERS=1: off, SWRC_GPU_FRAME_CAP_US=0: no limit)".to_string());
     }
     if k.program_id == ODYSSEY && !crate::env_flag!("SWRC_SMO_ASYNC") {
         // It renders its colour grading table (8x8x8, one draw into eight
@@ -1562,6 +1631,22 @@ fn fine_timer() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn golf_story_new_save_follows_the_system_language() {
+        // Golf Story 1.0.1's control.nacp: English (US), Japanese, Simplified Chinese.
+        const FLAGS: u32 = 0x4005;
+        let lang = super::golf_story_language;
+        assert_eq!(lang("en-US", FLAGS), 0);
+        assert_eq!(lang("en-GB", FLAGS), 0);
+        assert_eq!(lang("de", FLAGS), 0);
+        assert_eq!(lang("ja", FLAGS), 1);
+        assert_eq!(lang("zh-Hans", FLAGS), 2);
+        assert_eq!(lang("zh-Hant", FLAGS), 2);
+        // No control data: still English unless the system is Japanese or Chinese.
+        assert_eq!(lang("fr", 0), 0);
+        assert_eq!(lang("ja", 0), 1);
+    }
+
     /// The words of Animal Crossing 3.0.3's sdk at 0x19cfe0.., with the
     /// swap interval load (or a patch's word) in the middle.
     fn queue_buffer(word: u32) -> Vec<u8> {

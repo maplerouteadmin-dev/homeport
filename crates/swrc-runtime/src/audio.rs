@@ -261,7 +261,11 @@ impl AudioOut {
         if !self.started.load(Ordering::Relaxed) {
             return;
         }
-        let vol = self.volume();
+        // SWRC_VOLUME=0..1: everything quieter (0: silence through the real
+        // device, for tests of the device's timing on someone's speakers).
+        static MASTER: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let master = *MASTER.get_or_init(|| crate::envs::var("SWRC_VOLUME").and_then(|v| v.parse::<f32>().ok()).map_or(1.0, |v| v.clamp(0.0, 1.0)));
+        let vol = self.volume() * master;
         let mut written = 0;
         let mut finished = Vec::new();
         {
@@ -501,6 +505,65 @@ fn followed(_: cpal::Device) -> Option<()> {
     None
 }
 
+/// The device buffer on Linux (ALSA, through PipeWire on a Steam Deck), in
+/// ms: four 10 ms periods.
+#[cfg(target_os = "linux")]
+const LINUX_BUFFER_MS: u32 = 40;
+
+/// Device callbacks later than the buffer lasts (sound cut out), the time
+/// missing, and the longest wait, since the last report.
+static LATE: AtomicU64 = AtomicU64::new(0);
+static LATE_US: AtomicU64 = AtomicU64::new(0);
+static LATE_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+/// Every 10 s with any: "[audio] device ran out N times". (Gaps the device
+/// makes don't show in the audio renderer's "[audren] gaps": our queue
+/// still has sound when the device comes back for it.)
+fn report_late() {
+    let n = LATE.swap(0, Ordering::Relaxed);
+    let (us, max) = (LATE_US.swap(0, Ordering::Relaxed), LATE_MAX_US.swap(0, Ordering::Relaxed));
+    if n > 0 {
+        eprintln!(
+            "[audio] device ran out {n} times in 10 s (about {} ms of silence, longest wait {} ms), frame {}",
+            us / 1000,
+            max / 1000,
+            crate::nvn::presents()
+        );
+    }
+}
+
+/// The audio callback thread a little ahead of the game's threads where the
+/// system lets a user do that without asking: a nicer value down to what the
+/// hard RLIMIT_NICE allows (SteamOS: -8), never below -10. SWRC_NO_AUDIO_BOOST=1: off.
+fn boost_audio_thread() {
+    #[cfg(target_os = "linux")]
+    {
+        if crate::env_flag!("SWRC_NO_AUDIO_BOOST") {
+            return;
+        }
+        unsafe {
+            let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            if libc::getrlimit(libc::RLIMIT_NICE, &mut lim) != 0 {
+                return;
+            }
+            // RLIMIT_NICE n allows nice down to 20 - n.
+            let max = if lim.rlim_max == libc::RLIM_INFINITY { 40 } else { lim.rlim_max.min(40) };
+            let want = 30u64.min(max);
+            if want <= 20 {
+                return;
+            }
+            if lim.rlim_cur < want {
+                lim.rlim_cur = want;
+                let _ = libc::setrlimit(libc::RLIMIT_NICE, &lim);
+            }
+            let nice = 20 - want as i32;
+            let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+            let ok = libc::setpriority(libc::PRIO_PROCESS, tid, nice) == 0;
+            eprintln!("swrc: audio thread nice {nice}: {}", if ok { "set" } else { "not allowed" });
+        }
+    }
+}
+
 /// How often the default device is looked up.
 const FOLLOW_EVERY: Duration = Duration::from_millis(500);
 
@@ -523,6 +586,14 @@ fn play_device(weak: &std::sync::Weak<AudioOut>, stop: &AtomicBool) -> Result<En
     // movie sound, fed one buffer per release, ran dry between periods on a
     // Steam Deck. 48 kHz (the console's rate: nothing to resample) in 10 ms
     // periods, as on Windows.
+    //
+    // cpal's ALSA backend takes a fixed size as the WHOLE buffer and makes
+    // periods of a quarter of it: Fixed(480) was 10 ms of sound in all, in
+    // 2.5 ms periods. Any 10 ms the callback thread (normal priority) waited
+    // for a core was a gap, and on a Steam Deck's four cores that happened
+    // under load: Mario Tennis Aces' sound cut out in matches while our own
+    // queue never ran dry. Four periods of 10 ms: 40 ms of buffer.
+    // SWRC_AUDIO_BUFFER_MS=<ms> sets the whole buffer (10: as before).
     #[allow(unused_mut)]
     let mut configs = vec![default.config()];
     #[cfg(target_os = "linux")]
@@ -535,12 +606,13 @@ fn play_device(weak: &std::sync::Weak<AudioOut>, stop: &AtomicBool) -> Result<En
             .ok()
             .and_then(|mut it| it.any(|c| fits(&c)).then_some(SAMPLE_RATE))
             .unwrap_or(default.sample_rate().0);
+        let ms = crate::envs::var("SWRC_AUDIO_BUFFER_MS").and_then(|v| v.parse::<u32>().ok()).unwrap_or(LINUX_BUFFER_MS).clamp(5, 500);
         configs.insert(
             0,
             cpal::StreamConfig {
                 channels: default.channels(),
                 sample_rate: cpal::SampleRate(rate),
-                buffer_size: cpal::BufferSize::Fixed(rate / 100),
+                buffer_size: cpal::BufferSize::Fixed(rate * ms / 1000),
             },
         );
     }
@@ -558,9 +630,33 @@ fn play_device(weak: &std::sync::Weak<AudioOut>, stop: &AtomicBool) -> Result<En
         let cb_weak = weak.clone();
         let cb_last = last.clone();
         let err_lost = lost.clone();
+        // A callback later than the whole buffer lasts: the device had
+        // nothing to play (the sound cut out), whatever our queue held.
+        let buffer_us = match config.buffer_size {
+            cpal::BufferSize::Fixed(n) => Some(n as u64 * 1_000_000 / rate.max(1) as u64),
+            cpal::BufferSize::Default => None,
+        };
+        let mut prev: Option<Instant> = None;
+        let mut boosted = false;
         let stream = device.build_output_stream(
             config,
             move |data: &mut [f32], _| {
+                let now = Instant::now();
+                if !boosted {
+                    boosted = true;
+                    boost_audio_thread();
+                }
+                if let (Some(p), Some(b)) = (prev, buffer_us)
+                    && now.duration_since(started) > Duration::from_secs(1)
+                {
+                    let gap = now.duration_since(p).as_micros() as u64;
+                    if gap > b + 1_000 {
+                        LATE.fetch_add(1, Ordering::Relaxed);
+                        LATE_US.fetch_add(gap - b, Ordering::Relaxed);
+                        LATE_MAX_US.fetch_max(gap, Ordering::Relaxed);
+                    }
+                }
+                prev = Some(now);
                 cb_last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
                 let frames = data.len() / channels;
                 let need = resampler.need(frames);
@@ -597,8 +693,13 @@ fn play_device(weak: &std::sync::Weak<AudioOut>, stop: &AtomicBool) -> Result<En
         follow = None;
     }
     let mut looked = Instant::now();
+    let mut reported = Instant::now();
     while !stop.load(Ordering::Relaxed) && weak.strong_count() > 0 {
         std::thread::sleep(Duration::from_millis(50));
+        if reported.elapsed() >= Duration::from_secs(10) {
+            reported = Instant::now();
+            report_late();
+        }
         if let Some(f) = follow.as_mut()
             && looked.elapsed() >= FOLLOW_EVERY
         {

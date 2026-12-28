@@ -54,19 +54,20 @@ pub fn contents(folder: &Path, include_save: bool) -> Vec<String> {
     }
     let older = ["last_run.log", "prepare.log"].iter().flat_map(|l| swrc_profiles::older_logs(&folder.join(l))).filter(|p| p.is_file()).count();
     if older > 0 {
-        v.push(format!("The {older} earlier log{} kept from the times before", if older == 1 { "" } else { "s" }));
+        v.push(if older == 1 { "The earlier log kept from the time before".to_owned() } else { format!("The {older} earlier logs kept from the times before") });
     }
     let crashes = newest(&folder.join("crash_reports"), |p| p.is_file()).len().min(3);
     if crashes > 0 {
-        v.push(format!("The last {crashes} crash report{}", if crashes == 1 { "" } else { "s" }));
+        v.push(if crashes == 1 { "The last crash report".to_owned() } else { format!("The last {crashes} crash reports") });
     }
     let marks = marked(folder).len().min(3);
     if marks > 0 {
-        v.push(format!(
-            "{marks} moment{} you marked in the game (a picture and performance figures{})",
-            if marks == 1 { "" } else { "s" },
-            if include_save { ", with a copy of your save at that moment" } else { "" }
-        ));
+        v.push(match (marks, include_save) {
+            (1, false) => "1 moment you marked in the game (a picture and performance figures)".to_owned(),
+            (1, true) => "1 moment you marked in the game (a picture and performance figures, with a copy of your save at that moment)".to_owned(),
+            (_, false) => format!("{marks} moments you marked in the game (a picture and performance figures)"),
+            (_, true) => format!("{marks} moments you marked in the game (a picture and performance figures, with a copy of your save at that moment)"),
+        });
     }
     v.push("What the converter noted about the game's code (no game code or files)".to_owned());
     if include_save && marks == 0 {

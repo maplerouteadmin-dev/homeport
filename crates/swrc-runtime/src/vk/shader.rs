@@ -693,6 +693,8 @@ pub struct Translator {
 pub const PENDING: &str = "shader translation pending";
 
 type Job = (String, Program, serde_json::Map<String, serde_json::Value>);
+/// A queued job, with its count in the "Building shaders" strip.
+type Queued = (Job, Option<crate::shaderbar::Job>);
 
 /// Keys being translated in the background.
 static IN_FLIGHT: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
@@ -700,7 +702,7 @@ static IN_FLIGHT: std::sync::Mutex<Option<std::collections::HashSet<String>>> = 
 /// Queues a translation for the background translators (two, each with its
 /// own swrc_xlate service).
 fn translate_in_background(dir: &Path, job: Job) {
-    static TX: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
+    static TX: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Queued>>> = std::sync::OnceLock::new();
     {
         let mut f = IN_FLIGHT.lock().unwrap();
         if !f.get_or_insert_with(Default::default).insert(job.0.clone()) {
@@ -708,7 +710,7 @@ fn translate_in_background(dir: &Path, job: Job) {
         }
     }
     let tx = TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let (tx, rx) = std::sync::mpsc::channel::<Queued>();
         let rx = Arc::new(std::sync::Mutex::new(rx));
         for i in 0..2 {
             let rx = rx.clone();
@@ -725,7 +727,8 @@ fn translate_in_background(dir: &Path, job: Job) {
                 };
                 loop {
                     let job = rx.lock().unwrap().recv();
-                    let Ok((key, p, extra)) = job else { return };
+                    let Ok(((key, p, extra), mut counted)) = job else { return };
+                    crate::shaderbar::begin(&mut counted);
                     let started = std::time::Instant::now();
                     slow_down(&key);
                     let r = t.translate_with(&p, &extra);
@@ -756,7 +759,7 @@ fn translate_in_background(dir: &Path, job: Job) {
         }
         std::sync::Mutex::new(tx)
     });
-    let _ = tx.lock().unwrap().send(job);
+    let _ = tx.lock().unwrap().send((job, crate::shaderbar::translation_queued()));
 }
 
 /// SWRC_SLOW_SHADERS=ms[:from-to[:key]] (debugging): each background
@@ -920,12 +923,13 @@ impl Translator {
             Some(t) => t,
             None => Arc::new(load(&spv, &res).ok()?),
         };
-        // Copied, not moved: another program may be alike.
-        for (from, ext) in [(&spv, "spv"), (&res, "res.json")] {
-            if from.is_file() {
-                let _ = std::fs::copy(from, self.dir.join(format!("{key}.{ext}")));
-            }
-        }
+        // Copied, not moved: another program may be alike. On a thread of
+        // its own: at a load a hundred or more were copied on the GPU
+        // thread, on a busy Steam Deck SD card ~100 ms each (Mario Tennis
+        // Aces' match start stood still for 18 s).
+        let jobs: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+            [(spv, "spv"), (res, "res.json")].into_iter().map(|(from, ext)| (from, self.dir.join(format!("{key}.{ext}")))).collect();
+        copy_later(jobs);
         PRELOADED.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.to_string(), t.clone());
         self.cache.insert(key.to_string(), t.clone());
         Some(t)
@@ -1021,6 +1025,7 @@ impl Translator {
                 job[k] = v.clone();
             }
             let req = serde_json::json!({ "job": job, "out": work.0.to_string_lossy() });
+            let _counted = if self.sleeps { None } else { crate::shaderbar::translation() };
             let line = match self.ask(&req.to_string()) {
                 // (The draw asks again, as for one still being translated.)
                 Err(e) if self.background && e.starts_with(STOPPED) => {
@@ -1138,6 +1143,42 @@ static PRELOADED: std::sync::Mutex<Option<HashMap<String, Arc<Translated>>>> = s
 /// The single files stay beside it (what's translated later is only there).
 pub const PACK: &str = "translations.pack";
 
+/// Copies files (from, to) on a background thread at idle disk priority, in
+/// order; a copy whose source is gone is skipped.
+fn copy_later(jobs: Vec<(std::path::PathBuf, std::path::PathBuf)>) {
+    type Jobs = std::sync::mpsc::Sender<Vec<(std::path::PathBuf, std::path::PathBuf)>>;
+    static TX: std::sync::OnceLock<Option<std::sync::Mutex<Jobs>>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<(std::path::PathBuf, std::path::PathBuf)>>();
+        std::thread::Builder::new()
+            .name("swrc-shader-copy".into())
+            .spawn(move || {
+                crate::host::idle_io();
+                for jobs in rx {
+                    for (from, to) in jobs {
+                        if from.is_file() {
+                            let _ = std::fs::copy(&from, &to);
+                        }
+                    }
+                }
+            })
+            .ok()
+            .map(|_| std::sync::Mutex::new(tx))
+    });
+    match tx {
+        Some(tx) => {
+            let _ = tx.lock().unwrap().send(jobs);
+        }
+        None => {
+            for (from, to) in jobs {
+                if from.is_file() {
+                    let _ = std::fs::copy(&from, &to);
+                }
+            }
+        }
+    }
+}
+
 /// In a shader cache: "<alike key>\t<key>" for each program `swrc shaders`
 /// translated (`Program::alike_key`): a program the game changed a little
 /// after loading it finds its translation by it. Animal Crossing's 62 such
@@ -1176,32 +1217,46 @@ const PACK_MAGIC: &[u8; 8] = b"SWRCTP1\n";
 /// Writes every translation in `dir` (a .res.json and its .spv) into its
 /// pack. Returns how many.
 pub fn write_pack(dir: &Path) -> std::io::Result<usize> {
+    write_pack_with(dir, &mut |_, _| {})
+}
+
+/// `write_pack`, calling `progress(done, total)` as the translations are
+/// read. They are read on a few threads, a batch at a time (one by one,
+/// 31,792 of Mario Tennis Aces' took 7.6 s on a PC at 100%).
+pub fn write_pack_with(dir: &Path, progress: &mut dyn FnMut(usize, usize)) -> std::io::Result<usize> {
     let mut keys: Vec<String> = std::fs::read_dir(dir)?
         .flatten()
         .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".res.json").map(str::to_string))
         .collect();
     keys.sort();
+    keys.retain(|k| k.len() <= u16::MAX as usize);
     let tmp = dir.join(format!("{PACK}.{}.tmp", std::process::id()));
     let mut n = 0;
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 8);
     {
         let f = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::new(f);
         w.write_all(PACK_MAGIC)?;
         let mut z = lz4_flex::frame::FrameEncoder::new(w);
-        for key in &keys {
-            let (Ok(res), Ok(spv)) = (std::fs::read(dir.join(format!("{key}.res.json"))), std::fs::read(dir.join(format!("{key}.spv")))) else {
-                continue;
-            };
-            if key.len() > u16::MAX as usize {
-                continue;
+        progress(0, keys.len());
+        for (b, batch) in keys.chunks(1024).enumerate() {
+            let read = |key: &String| Some((std::fs::read(dir.join(format!("{key}.res.json"))).ok()?, std::fs::read(dir.join(format!("{key}.spv"))).ok()?));
+            let per = batch.len().div_ceil(threads);
+            let files: Vec<Option<(Vec<u8>, Vec<u8>)>> = std::thread::scope(|s| {
+                let parts: Vec<_> = batch.chunks(per).map(|part| s.spawn(move || part.iter().map(read).collect::<Vec<_>>())).collect();
+                parts.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+            });
+            for (key, file) in batch.iter().zip(files) {
+                let Some((res, spv)) = file else { continue };
+                z.write_all(&(key.len() as u16).to_le_bytes())?;
+                z.write_all(key.as_bytes())?;
+                z.write_all(&(res.len() as u32).to_le_bytes())?;
+                z.write_all(&res)?;
+                z.write_all(&(spv.len() as u32).to_le_bytes())?;
+                z.write_all(&spv)?;
+                n += 1;
             }
-            z.write_all(&(key.len() as u16).to_le_bytes())?;
-            z.write_all(key.as_bytes())?;
-            z.write_all(&(res.len() as u32).to_le_bytes())?;
-            z.write_all(&res)?;
-            z.write_all(&(spv.len() as u32).to_le_bytes())?;
-            z.write_all(&spv)?;
-            n += 1;
+            progress((b * 1024 + batch.len()).min(keys.len()), keys.len());
         }
         let mut w = z.finish().map_err(std::io::Error::other)?;
         w.flush()?;

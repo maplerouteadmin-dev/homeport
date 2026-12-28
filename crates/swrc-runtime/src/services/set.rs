@@ -40,18 +40,12 @@ impl Service for SetSys {
 
 pub struct Set;
 
-/// LanguageCode for "en-US" as a u64.
-const EN_US: u64 = u64::from_le_bytes(*b"en-US\0\0\0");
-
-/// The system's language codes in SystemLanguage order, as the console lists
-/// them (titles turn a language into an index into this list). Firmware
-/// before 4.0.0 listed the first 15 (GetAvailableLanguageCodes).
-const LANGUAGES: [&str; 18] = [
-    "ja", "en-US", "fr", "de", "it", "es", "zh-CN", "ko", "nl", "pt", "ru", "zh-TW", "en-GB", "fr-CA", "es-419", "zh-Hans", "zh-Hant", "pt-BR",
-];
+/// The system's languages (swrc_profiles::language). Firmware before 4.0.0
+/// listed the first 15 (GetAvailableLanguageCodes).
+pub use swrc_profiles::language::{LANGUAGES, desired_language, friendly, region_for, region_name};
 const LEGACY_LANGUAGES: usize = 15;
 
-fn language_code(name: &str) -> u64 {
+pub fn language_code(name: &str) -> u64 {
     let mut b = [0u8; 8];
     b[..name.len()].copy_from_slice(name.as_bytes());
     u64::from_le_bytes(b)
@@ -64,7 +58,7 @@ impl Service for Set {
     fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
         match req.cmd {
             // GetLanguageCode
-            0 => Reply::ok().u64(EN_US),
+            0 => Reply::ok().u64(language_code(system_language())),
             // GetAvailableLanguageCodes / GetAvailableLanguageCodes2 -> buffer of u64, count
             1 | 5 => {
                 let n = if req.cmd == 1 { LEGACY_LANGUAGES } else { LANGUAGES.len() };
@@ -80,9 +74,45 @@ impl Service for Set {
             // GetAvailableLanguageCodeCount / Count2
             3 => Reply::ok().u32(LEGACY_LANGUAGES as u32),
             6 => Reply::ok().u32(LANGUAGES.len() as u32),
-            // GetRegionCode -> u32 (1 = USA)
-            4 => Reply::ok().u32(1),
+            // GetRegionCode -> u32 (1 = USA; follows the system language,
+            // region_for)
+            4 => Reply::ok().u32(region_for(system_language())),
             c => unknown(ctx, "set", c),
         }
+    }
+}
+
+// ------------------------------------------------------------ the language
+
+/// The system language the player chose (Homeport's setting, `swrc run
+/// --language`, or SWRC_LANGUAGE): an index into LANGUAGES. English (US)
+/// unless chosen.
+static SYSTEM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+/// Sets the system language by its code ("fr", "en-GB", ...; case and `_`
+/// for `-` don't matter). Err: not one of the console's.
+pub fn set_system_language(code: &str) -> Result<&'static str, String> {
+    let l = swrc_profiles::language::known(code).ok_or_else(|| format!("unknown language {code:?} (one of: {})", LANGUAGES.join(", ")))?;
+    let i = LANGUAGES.iter().position(|x| *x == l).unwrap_or(1);
+    SYSTEM.store(i, std::sync::atomic::Ordering::Relaxed);
+    Ok(l)
+}
+
+pub fn system_language() -> &'static str {
+    LANGUAGES[SYSTEM.load(std::sync::atomic::Ordering::Relaxed).min(LANGUAGES.len() - 1)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_by_code() {
+        assert_eq!(set_system_language("EN_gb"), Ok("en-GB"));
+        assert_eq!(system_language(), "en-GB");
+        assert!(set_system_language("xx").is_err());
+        assert_eq!(system_language(), "en-GB");
+        set_system_language("en-US").unwrap();
+        assert_eq!(language_code(system_language()), u64::from_le_bytes(*b"en-US\0\0\0"));
     }
 }

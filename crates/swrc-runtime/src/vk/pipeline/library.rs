@@ -437,10 +437,16 @@ impl Cache {
             None => {
                 let Some(job) = self.lib_prepare(dev, &id, stages) else { return Err(()) };
                 if !wait {
-                    super::background_first(Box::new(move || job.build()));
+                    let mut counted = crate::shaderbar::pipeline_queued();
+                    super::background_first(Box::new(move || {
+                        crate::shaderbar::begin(&mut counted);
+                        job.build()
+                    }));
                     return Ok(None);
                 }
+                let counted = crate::shaderbar::pipeline();
                 job.build();
+                drop(counted);
             }
         }
         let t = std::time::Instant::now();

@@ -6,6 +6,8 @@
 //! it by itself: it's gigabytes of someone's disk, and a developer may
 //! want them), and Troubleshooting tools has a button for it any time.
 
+#[allow(unused_imports)]
+use crate::i18n::{t, tr};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
@@ -89,7 +91,7 @@ impl SwrcApp {
             && let Ok((games, bytes, failed)) = rx.try_recv()
         {
             self.old_builds.removing = None;
-            let mut words = format!("Removed the build files of {games} game{}: {} freed.", if games == 1 { "" } else { "s" }, library::size_text(bytes));
+            let mut words = if games == 1 { format!("Removed the build files of 1 game: {} freed.", library::size_text(bytes)) } else { format!("Removed the build files of {games} games: {} freed.", library::size_text(bytes)) };
             if failed > 0 {
                 words.push_str(&format!(" {failed} files were in use and stayed."));
             }
@@ -136,13 +138,13 @@ impl SwrcApp {
             return None;
         }
         let (n, bytes) = (self.old_builds.found.len(), self.old_builds.bytes());
-        let words = format!(
-            "{} still keep{} the build files Prepare made (the game's code as C, and the compiler's output): {} in all. \
-             Playing doesn't need them, and preparing again makes them anew. Homeport now removes them when Prepare is done.",
-            if n == 1 { "One game".to_owned() } else { format!("{n} games") },
-            if n == 1 { "s" } else { "" },
-            library::size_text(bytes)
-        );
+        let size = library::size_text(bytes);
+        let mut words = if n == 1 {
+            format!("One game still keeps the build files Prepare made (the game's code as C, and the compiler's output): {size} in all.")
+        } else {
+            format!("{n} games still keep the build files Prepare made (the game's code as C, and the compiler's output): {size} in all.")
+        };
+        words.push_str(" Playing doesn't need them, and preparing again makes them anew. Homeport now removes them when Prepare is done.");
         Some((format!("Free up {}?", library::size_text(bytes)), words))
     }
 
@@ -169,9 +171,9 @@ impl SwrcApp {
             .inner_margin(egui::Margin::same(18))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(look_strong(title));
+                ui.label(tr(look_strong(title)));
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new(words).size(15.0).color(brand::TEXT));
+                ui.label(egui::RichText::new(tr(words)).size(15.0).color(brand::TEXT));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui.add(SwrcApp::big(&format!("Remove them ({})", library::size_text(bytes)), brand::TEAL)).clicked() {

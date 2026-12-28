@@ -10,6 +10,8 @@
 //! them out (to the Recycle Bin). Reading a dump is swrc_formats::amiibo's,
 //! the same code the game uses. The key file is only checked, never shown.
 
+#[allow(unused_imports)]
+use crate::i18n::{t, tr};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use swrc_formats::amiibo as fmt;
@@ -465,8 +467,8 @@ impl SwrcApp {
                 ui.set_width(520.0_f32.min(ctx.content_rect().width() - 80.0));
                 ui.label(
                     egui::RichText::new(
-                        "Your own amiibo, for games that use them. While playing, open Homeport's menu (F1, or − and + together on a controller), \
-                         choose Game > amiibo and pick one: it is tapped on the reader.",
+                        t("Your own amiibo, for games that use them. While playing, open Homeport's menu (F1, or − and + together on a controller), \
+                         choose Game > amiibo and pick one: it is tapped on the reader."),
                     )
                     .size(12.0)
                     .color(brand::MUTED),
@@ -481,14 +483,14 @@ impl SwrcApp {
                             let bin = if cfg!(windows) { "the Recycle Bin" } else { "the trash" };
                             format!("Remove {} ({}) from the amiibo folder? It goes to {bin}.", e.name, file_name(&e.path))
                         };
-                        ui.label(egui::RichText::new(q).color(brand::TEXT));
+                        ui.label(egui::RichText::new(tr(q)).color(brand::TEXT));
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             let yes = if *refused { "Delete it" } else { "Remove it" };
                             if ui.add(SwrcApp::big(yes, brand::WARN)).clicked() {
                                 op = Some(Op::Remove(e.clone(), *refused));
                             }
-                            let keep = ui.button("Keep it");
+                            let keep = ui.button(t("Keep it"));
                             if keep.clicked() {
                                 op = Some(Op::Keep);
                             }
@@ -498,7 +500,7 @@ impl SwrcApp {
                     let height = (ctx.content_rect().height() - 420.0).clamp(120.0, 320.0);
                     egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                         if page.list.is_empty() {
-                            ui.label(egui::RichText::new("No amiibo yet. Add dumps of your own amiibo (.bin, or Flipper Zero .nfc).").color(brand::MUTED));
+                            ui.label(egui::RichText::new(t("No amiibo yet. Add dumps of your own amiibo (.bin, or Flipper Zero .nfc).")).color(brand::MUTED));
                         }
                         for (e, picture) in page.list.iter().zip(&pictures) {
                             egui::Frame::new().fill(brand::CARD).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
@@ -522,10 +524,10 @@ impl SwrcApp {
                                         ui.add_space(16.0);
                                         ui.label(look::strong(&e.name, 15.0).color(brand::TEXT));
                                         let about = if e.ok { format!("{}   ·   {}", e.about, file_name(&e.path)) } else { format!("{}: {}", file_name(&e.path), e.about) };
-                                        ui.label(egui::RichText::new(about).size(12.0).color(if e.ok { brand::MUTED } else { brand::WARN }));
+                                        ui.label(egui::RichText::new(tr(about)).size(12.0).color(if e.ok { brand::MUTED } else { brand::WARN }));
                                     });
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let r = ui.button("Remove").on_hover_text("Takes it out of the amiibo folder (to the Recycle Bin)");
+                                        let r = ui.button(t("Remove")).on_hover_text(t("Takes it out of the amiibo folder (to the Recycle Bin)"));
                                         if r.clicked() {
                                             op = Some(Op::AskRemove(e.clone()));
                                         }
@@ -536,16 +538,16 @@ impl SwrcApp {
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.add(SwrcApp::big("Add amiibo…", brand::TEAL)).on_hover_text("Copies your .bin or .nfc dumps into the amiibo folder").clicked() {
+                        if ui.add(SwrcApp::big("Add amiibo…", brand::TEAL)).on_hover_text(t("Copies your .bin or .nfc dumps into the amiibo folder")).clicked() {
                             op = Some(Op::Add);
                         }
-                        if !pick::controller_only() && ui.button("Open amiibo folder").clicked() {
+                        if !pick::controller_only() && ui.button(t("Open amiibo folder")).clicked() {
                             op = Some(Op::Folder);
                         }
                     });
                 }
                 for n in &page.note {
-                    ui.label(egui::RichText::new(n).color(brand::SAND));
+                    ui.label(egui::RichText::new(tr(n)).color(brand::SAND));
                 }
                 ui.add_space(10.0);
                 ui.separator();
@@ -555,25 +557,25 @@ impl SwrcApp {
                     Some(Keys::NotKeys(p)) => (format!("Key file: {} isn't the amiibo key file (it should be 160 bytes).", p.display()), brand::WARN),
                     _ => ("Key file: key_retail.bin not found.".to_owned(), brand::SAND),
                 };
-                ui.label(egui::RichText::new(status).color(colour));
+                ui.label(egui::RichText::new(tr(status)).color(colour));
                 if !matches!(page.keys, Some(Keys::Found(_))) {
-                    ui.label(egui::RichText::new(format!("{NO_KEYS} Dump it from your own console; Homeport never includes or downloads it.")).size(12.0).color(brand::MUTED));
+                    ui.label(egui::RichText::new(tr(format!("{NO_KEYS} Dump it from your own console; Homeport never includes or downloads it."))).size(12.0).color(brand::MUTED));
                 }
                 ui.add_space(4.0);
                 ui.add_space(6.0);
                 let mut on = !page.pictures_off;
-                if ui.checkbox(&mut on, "Show amiibo pictures (downloads them from AmiiboAPI)").on_hover_text("Gets from AmiiboAPI's picture collection on GitHub the pictures of the amiibo in your folder (only which figure it is is sent) and keeps them for next time. Off: nothing is downloaded, and Homeport draws its own figures.").changed() {
+                if ui.checkbox(&mut on, t("Show amiibo pictures (downloads them from AmiiboAPI)")).on_hover_text(t("Gets from AmiiboAPI's picture collection on GitHub the pictures of the amiibo in your folder (only which figure it is is sent) and keeps them for next time. Off: nothing is downloaded, and Homeport draws its own figures.")).changed() {
                     op = Some(Op::Pictures(on));
                 }
                 if on {
-                    ui.label(egui::RichText::new("Toy pictures from AmiiboAPI, a community amiibo database (github.com/N3evin/AmiiboAPI).").size(11.0).color(brand::MUTED));
+                    ui.label(egui::RichText::new(t("Toy pictures from AmiiboAPI, a community amiibo database (github.com/N3evin/AmiiboAPI).")).size(11.0).color(brand::MUTED));
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Choose key file…").on_hover_text("Copies your key_retail.bin into the amiibo folder").clicked() {
+                    if ui.button(t("Choose key file…")).on_hover_text(t("Copies your key_retail.bin into the amiibo folder")).clicked() {
                         op = Some(Op::Key);
                     }
-                    if ui.button("Close").clicked() {
+                    if ui.button(t("Close")).clicked() {
                         op = Some(Op::Close);
                     }
                 });

@@ -3,6 +3,8 @@
 //! controller can't use (and may not even show). Elsewhere the system
 //! picker is kept.
 
+#[allow(unused_imports)]
+use crate::i18n::{t, tr};
 use eframe::egui;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -277,24 +279,24 @@ impl Picker {
             .show(ctx, |ui| {
                 ui.set_width(640.0_f32.min(ctx.content_rect().width() - 80.0));
                 let here = self.dir.as_ref().map_or("Places".to_owned(), |d| d.display().to_string());
-                ui.label(egui::RichText::new(here).strong().color(brand::TEXT));
+                ui.label(egui::RichText::new(tr(here)).strong().color(brand::TEXT));
                 if !self.target.folder() {
                     let exts: Vec<String> = self.target.extensions().iter().map(|e| format!(".{e}")).collect();
-                    ui.label(egui::RichText::new(format!("Showing folders and {} files", exts.join(" and "))).color(brand::MUTED));
+                    ui.label(egui::RichText::new(tr(format!("Showing folders and {} files", exts.join(" and ")))).color(brand::MUTED));
                 }
                 if !self.note.is_empty() {
-                    ui.label(egui::RichText::new(&self.note).color(brand::WARN));
+                    ui.label(egui::RichText::new(tr(&self.note)).color(brand::WARN));
                 }
                 ui.add_space(6.0);
                 if let Some(d) = &self.dir
-                    && ui.button("⬆  Up a folder").clicked()
+                    && ui.button(t("⬆  Up a folder")).clicked()
                 {
                     go = Some(d.parent().map(Path::to_path_buf));
                 }
                 let height = (ctx.content_rect().height() - 330.0).clamp(160.0, 400.0);
                 egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                     if self.entries.is_empty() {
-                        ui.label(egui::RichText::new("Nothing to choose here.").color(brand::MUTED));
+                        ui.label(egui::RichText::new(t("Nothing to choose here.")).color(brand::MUTED));
                     }
                     for e in &self.entries {
                         let ticked = self.chosen.contains(&e.path);
@@ -305,7 +307,7 @@ impl Picker {
                         } else {
                             format!("      {}", e.name)
                         };
-                        let b = egui::Button::new(egui::RichText::new(text).size(15.0).color(brand::TEXT))
+                        let b = egui::Button::new(egui::RichText::new(tr(text)).size(15.0).color(brand::TEXT))
                             .selected(ticked)
                             .min_size(egui::vec2(ui.available_width(), 32.0));
                         let r = ui.add(b);
@@ -347,7 +349,7 @@ impl Picker {
                             out = Outcome::Done(self.chosen.clone());
                         }
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(t("Cancel")).clicked() {
                         out = Outcome::Cancel;
                     }
                 });

@@ -62,6 +62,7 @@ pub mod stop_signal;
 mod sv_plants;
 pub mod services;
 pub mod shader;
+pub mod shaderbar;
 pub mod startup;
 pub mod stats;
 pub mod suspend;

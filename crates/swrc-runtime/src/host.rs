@@ -1202,3 +1202,33 @@ fn start_math_test(inner: Arc<Inner>, spec: String) {
         eprintln!("swrc: math test written to mathtest.txt");
     });
 }
+
+/// The calling thread's disk reads and writes at idle priority (Linux; a
+/// no-op elsewhere): background saves and copies wait for the game's own
+/// file reads instead of holding them back on a slow disk (a Steam Deck's SD
+/// card).
+pub fn idle_io() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // ioprio_set(IOPRIO_WHO_PROCESS, this thread, IOPRIO_CLASS_IDLE).
+        const IOPRIO_WHO_PROCESS: libc::c_long = 1;
+        const IOPRIO_CLASS_IDLE: libc::c_long = 3;
+        let tid = libc::syscall(libc::SYS_gettid);
+        libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, tid, IOPRIO_CLASS_IDLE << 13);
+    }
+}
+
+/// Writes what is still waiting in memory for the file system holding `dir`
+/// to the disk, and waits for it (Linux; a no-op elsewhere). After the shader
+/// step: its ~700 MB for Mario Tennis Aces, still being written to a Steam
+/// Deck's SD card when the game started, held the game's own reads back for
+/// seconds at a time in the first minutes of play.
+pub fn flush_dir(dir: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    if let Ok(f) = std::fs::File::open(dir) {
+        use std::os::fd::AsRawFd;
+        unsafe { libc::syncfs(f.as_raw_fd()) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dir;
+}

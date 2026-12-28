@@ -1977,7 +1977,16 @@ impl Backend {
                                 copied.push(k);
                             }
                             // The view the shader's sampler type needs, with the texture's swizzle.
-                            let view = if own && !in_loop { self.self_copy_view(k, want, *swizzle) } else { self.sample_view(k, want, *swizzle) };
+                            // A shadow sampler on a colour format Vulkan can't
+                            // compare against: a depth copy (super::depth_twins).
+                            let twin = if shadow && !own { self.compare_view(k, want, *swizzle) } else { None };
+                            let view = if twin.is_some() {
+                                twin
+                            } else if own && !in_loop {
+                                self.self_copy_view(k, want, *swizzle)
+                            } else {
+                                self.sample_view(k, want, *swizzle)
+                            };
                             let s = self.res.sampler(&self.dev, sampler, shadow, surface.levels > 1)?;
                             view.map(|v| (v, s))
                         }

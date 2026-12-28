@@ -78,6 +78,8 @@ Played a game further than this page says? Tell us in #test-reports on
 | Super Mario Galaxy (Nintendo Switch, 2025) | 1.3.1 (update needed) | 🟡 60 fps; tested into the Star Festival | Not tested yet (Galaxy 2, the same program, starts at 60 fps) |
 | Super Mario Galaxy 2 (Nintendo Switch, 2025) | 1.3.1 (update needed) | 🟡 60 fps; tested through the opening level | 🟡 60 fps to the file select (a short check) |
 | Xenoblade Chronicles 3 | 3.0.0 (update needed), Expansion Pass | 🟡 30 fps | 🟡 A save loads into the world at 21-30 fps (a short check); longer play not tested yet, please report |
+| Golf Story | 1.0.1 (update needed) | 🟡 60 fps | Not tested yet |
+| Kirby's Return to Dream Land Deluxe | 1.0.0 (no update) | 🟡 60 fps; tested from the opening into Stage 1-1 | Not tested |
 
 Below, each game in more detail.
 
@@ -820,6 +822,53 @@ Below, each game in more detail.
   save itself is fine).
 - **Not tested yet:** the rest of the story, Future Redeemed, longer play
   on a Steam Deck.
+
+## Golf Story
+
+- **Title ID:** `010015E00A1F8000`
+- **Version:** the 1.0.1 update (needed: the game alone isn't supported).
+- **PC:** 🟡 In progress. 60 fps. Tested: the title, the main menu, a new
+  Story file through the opening, the first scenes at the club and the
+  first shots of golf, and continuing the file after a restart (the game
+  saves by itself; its first save point is at the start of the story).
+- **Steam Deck:** not tested yet.
+- **Language:** English unless Homeport's game language is Japanese or
+  Chinese, the game's only other languages (any other choice gets
+  English). This release of the game (the one with Japanese and Chinese
+  added) started every new save in Japanese whatever the console's
+  language; Homeport gives a new save the console's language instead. The
+  game keeps its language in its save, so a save keeps its language when
+  Homeport's setting changes. Y (Change Language) in the game's own
+  Settings switches it (checked: English to Japanese).
+- **Preparing:** checked with this version of Homeport into an empty
+  folder: about 13 minutes on our PC (2 to copy the game, 11 to build),
+  2.4 GB on disk. The game has no shaders to make ahead of play.
+- **Not tested yet:** a whole round of golf, later save points, sound.
+
+---
+
+## Kirby's Return to Dream Land Deluxe
+
+- **Title ID:** `01006B601380E000`
+- **Version:** 1.0.0, the game alone. Its updates aren't tested yet, so
+  Homeport prepares the game without them.
+- **PC:** 🟡 In progress. 60 fps, as on the Switch (in Stage 1-1 a few
+  short dips to about 50 on our PC). Tested: the opening
+  movie, the online question, creating a file, the story's opening movie,
+  the Cookie Country map, the start of Stage 1-1 (walking, jumping,
+  inhaling), Lor Starcutter, saving (the game saves by itself when you
+  reach the map) and continuing after a restart.
+- **Steam Deck:** not tested yet.
+- **Known issues:** online features don't work. When the game asks "Would
+  you like to connect online?", choose **Don't Connect**. Connect shows a
+  note and the game asks again.
+- **Preparing:** its shaders are made at Prepare (the 954 our play used,
+  of the 94,000 in its files), so the places we played don't stutter the
+  first time. One very large part of its code, which runs once at the
+  start, is built without optimisation, so the build doesn't spend half an
+  hour on it.
+- **Not tested yet:** later levels, bosses, Merry Magoland, Magolor
+  Epilogue, two or more players.
 
 ---
 

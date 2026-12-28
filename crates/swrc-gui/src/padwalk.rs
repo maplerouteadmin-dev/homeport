@@ -5,6 +5,10 @@ use super::*;
 use couch::{Do, Screen};
 use pad::{Kind, Nav};
 
+thread_local! {
+    static MISSED: std::cell::RefCell<std::collections::BTreeSet<String>> = Default::default();
+}
+
 /// The window, driven by a controller.
 pub struct Pad {
     pub stage: pictures::Stage,
@@ -60,6 +64,19 @@ impl Pad {
 
     pub fn shot(&mut self, app: &mut SwrcApp, name: &str) {
         self.frames(app, 20);
+        // Words drawn in English that the language has (a place that
+        // doesn't look them up): listed by pictures_in_languages.
+        if crate::i18n::current().is_some() {
+            let english = |t: &str| [" the ", " your ", " you ", " is ", " to ", " and "].iter().any(|w| format!(" {} ", t.to_lowercase()).contains(w));
+            let missed: Vec<String> = self
+                .stage
+                .texts
+                .iter()
+                .filter(|t| crate::i18n::words(t) != **t || english(t))
+                .map(|t| if crate::i18n::words(t) != *t { t.clone() } else { format!("(no words) {t}") })
+                .collect();
+            MISSED.with(|m| m.borrow_mut().extend(missed.into_iter().map(|t| format!("{name}: {t}"))));
+        }
         let Some(out) = self.out.clone() else { return };
         let p = self.stage.frame(vec![], true, &mut |ctx| app.frame(ctx)).1.unwrap();
         let path = out.join(format!("{}_{name}.png", self.tag));
@@ -1919,5 +1936,182 @@ fn pictures_of_the_window_fixes() {
     app.full_screen(&ctx, false);
     app.library_pick = pick;
     d.shot(&mut app, "07_games_folder_gone_window");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The game language (language.rs): Homeport's setting in full screen's
+/// menu, a game's own in its menu ("Use Homeport's setting" first), both
+/// chosen with a controller and given to `swrc run` as `--language` (never
+/// for English (US), the default); the window's game page has the same
+/// choice under Advanced. (With HOMEPORT_PICTURES=folder: pictures.)
+#[test]
+fn pad_chooses_the_game_language() {
+    let (root, games) = library("lang");
+    // (Kept in the settings folder: a test one.)
+    crate::language::DIR.with(|d| *d.borrow_mut() = Some(root.join("settings")));
+    let acnh = games[0].clone();
+    for g in &games[..2] {
+        std::fs::create_dir_all(g.join("fonts")).unwrap();
+        std::fs::write(g.join("fonts").join("a.bfttf"), b"x").unwrap();
+    }
+    // Animal Crossing's languages (its control.nacp, 0x7bff: no Portuguese).
+    std::fs::create_dir_all(acnh.join("control")).unwrap();
+    let mut nacp = vec![0u8; 0x4000];
+    nacp[0x302C..0x3030].copy_from_slice(&0x7bffu32.to_le_bytes());
+    std::fs::write(acnh.join("control").join("control.nacp"), nacp).unwrap();
+    let given = |f: &Path| {
+        let slot = games::Slots::load(f).slots[0].clone();
+        let args: Vec<String> = games::play_args(f, &slot).unwrap().into_iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        args.iter().position(|a| a == "--language").map(|i| args[i + 1].clone())
+    };
+    let mut d = if std::env::var_os("HOMEPORT_PICTURES").is_some() { Pad::drawn() } else { Pad::new() };
+    let mut app = couch_app(&mut d, &games);
+    let ctx = d.stage.ctx.clone();
+    assert_eq!(given(&acnh), None, "English (US) by default, and nothing passed");
+
+    // Homeport's setting, from the menu.
+    d.press(&mut app, Nav::Menu);
+    let item = app.couch.menus.last().unwrap().items.iter().find(|i| i.label.starts_with("Language: ")).expect("Language in the menu").clone();
+    assert_eq!(item.label, "Language: English (US)…");
+    app.carry_out(&ctx, item.what);
+    d.frames(&mut app, 5);
+    let menu = app.couch.menus.last().unwrap();
+    assert_eq!(menu.title, "Language");
+    assert_eq!(menu.items.len(), 16);
+    assert_eq!(menu.items[menu.sel].label, "English (US)   ·   now");
+    d.shot(&mut app, "lang_menu_homeport");
+    // Down to Français (en-US is second, French third) and chosen.
+    d.presses(&mut app, &[Nav::Down, Nav::Ok]);
+    assert_eq!(crate::language::system(), "fr");
+    assert!(app.couch.menus.is_empty());
+    assert_eq!(given(&acnh).as_deref(), Some("fr"));
+
+    // The game's own: Deutsch.
+    home(&mut app);
+    let entry = |app: &SwrcApp, f: &Path| app.blocks.iter().flatten().find(|e| e.folder == f).unwrap().clone();
+    let item = app.game_items(&entry(&app, &acnh)).into_iter().find(|i| i.label.starts_with("Language")).expect("Language in the game's menu");
+    assert_eq!(item.label, "Language: Homeport's setting…");
+    assert!(item.hint.contains("starts in Français"), "{}", item.hint);
+    app.carry_out(&ctx, item.what);
+    d.frames(&mut app, 5);
+    let menu = app.couch.menus.last().unwrap();
+    assert_eq!(menu.items[0].label, "Use Homeport's setting (Français (French))   ·   now");
+    assert_eq!(menu.sel, 0);
+    let de = menu.items.iter().find(|i| i.label == "Deutsch (German)").unwrap().what.clone();
+    d.shot(&mut app, "lang_menu_game");
+    app.carry_out(&ctx, de);
+    assert_eq!(crate::language::for_game(&acnh), Some("de"));
+    assert_eq!(given(&acnh).as_deref(), Some("de"));
+    // A language the game lacks: said where it is chosen.
+    crate::language::set_game(&acnh, Some("pt")).unwrap();
+    assert!(crate::language::about(&acnh).contains("has no Português (Portuguese, Portugal): it starts in English (UK)"), "{}", crate::language::about(&acnh));
+    crate::language::set_game(&acnh, Some("de")).unwrap();
+    // Other games keep Homeport's setting.
+    assert_eq!(given(&games[1]).as_deref(), Some("fr"));
+    // Back to Homeport's setting.
+    app.carry_out(&ctx, Do::UseLanguage(Some(acnh.clone()), None));
+    assert_eq!((crate::language::for_game(&acnh), given(&acnh).as_deref()), (None, Some("fr")));
+    crate::language::set_game(&acnh, Some("de")).unwrap();
+
+    // The window: Advanced on the game's page has the choice, and the Set
+    // up card Homeport's.
+    app.full_screen(&ctx, false);
+    d.stage.set_size((1280, 1900));
+    app.carry_out(&ctx, Do::SetUp(acnh.clone()));
+    app.guide = None;
+    d.frames(&mut app, 5);
+    if d.stage.find("Deutsch (German)", None).is_none() {
+        let at = d.stage.find("Advanced", None).expect("Advanced on the page").center();
+        for events in pictures::Stage::click_events(at) {
+            d.stage.frame(events, false, &mut |ctx| app.frame(ctx));
+        }
+        d.frames(&mut app, 5);
+    }
+    assert!(d.stage.find("Deutsch (German)", None).is_some(), "the game's language on its page");
+    assert!(d.stage.nodes.iter().any(|n| n.0.contains("starts in Deutsch (German)")), "what it starts in, on the page");
+    d.shot(&mut app, "lang_window_game_page");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Run by hand (GPU, HOMEPORT_PICTURES=folder): the main screens in English,
+/// German and French, at the window's smallest size and a Steam Deck's,
+/// to see that longer words fit (i18n.rs). HOMEPORT_LANGS=en,de,fr.
+#[test]
+#[ignore]
+fn pictures_in_languages() {
+    let (root, games) = library("langpics");
+    crate::language::DIR.with(|d| *d.borrow_mut() = Some(root.join("settings")));
+    let acnh = games[0].clone();
+    let kirby = games[3].clone();
+    let langs = std::env::var("HOMEPORT_LANGS").unwrap_or_else(|_| "en,de,fr".into());
+    for lang in langs.split(',') {
+        crate::i18n::set((lang != "en").then_some(lang));
+        for size in [(760u32, 560u32), (1280, 800)] {
+            let mut d = Pad::drawn();
+            d.tag = format!("{lang}_{}x{}", size.0, size.1);
+            d.stage.set_size(size);
+            let mut app = couch_app(&mut d, &games);
+            let ctx = d.stage.ctx.clone();
+            // Full screen: home, the menu, a game's menu, Prepare, an error.
+            d.shot(&mut app, "full_home");
+            d.press(&mut app, Nav::Menu);
+            d.shot(&mut app, "full_menu");
+            home(&mut app);
+            let e = app.blocks.iter().flatten().find(|e| e.folder == acnh).unwrap().clone();
+            let items = app.game_items(&e);
+            app.couch.menus.push(couch::Menu::new(&e.name, items));
+            d.shot(&mut app, "full_game_menu");
+            home(&mut app);
+            (app.running, app.action) = (true, Some(Action::Prepare));
+            app.step = (2, 4, "Recompile".into());
+            app.phase = Some(PhaseState::new("compile".into(), 43, 100));
+            app.play_target = kirby.clone();
+            d.shot(&mut app, "full_preparing");
+            (app.running, app.action, app.phase) = (false, None, None);
+            app.log = "── Extract ──\nerror: the updated game's files do not match the dump's hashes (first difference at 0x10000): the dump is damaged, or the update is for another version of the game\n".into();
+            app.show_error("Extract", Some(1), "");
+            d.shot(&mut app, "full_error");
+            home(&mut app);
+            // The window: a game's page, Set up, Prepare, an error.
+            app.full_screen(&ctx, false);
+            d.frames(&mut app, 5);
+            app.shown = Some(acnh.clone());
+            d.shot(&mut app, "window_game");
+            app.carry_out(&ctx, Do::SetUp(kirby.clone()));
+            app.guide = None;
+            d.shot(&mut app, "window_set_up");
+            // Further down Set up: the settings cards.
+            let (w, h) = d.stage.size();
+            for _ in 0..12 {
+                let e = vec![
+                    egui::Event::PointerMoved(egui::pos2(w as f32 * 0.7, h as f32 / 2.0)),
+                    egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -400.0), modifiers: Default::default() },
+                ];
+                d.stage.frame(e, false, &mut |ctx| app.frame(ctx));
+            }
+            d.shot(&mut app, "window_set_up_end");
+            home(&mut app);
+            app.full_screen(&ctx, false);
+            app.shown = Some(kirby.clone());
+            (app.running, app.action) = (true, Some(Action::Prepare));
+            app.step = (2, 4, "Recompile".into());
+            app.phase = Some(PhaseState::new("compile".into(), 43, 100));
+            app.files = Some((43, 100));
+            d.shot(&mut app, "window_preparing");
+            (app.running, app.action, app.phase, app.files) = (false, None, None, None);
+            app.show_error("Extract", Some(1), "");
+            d.shot(&mut app, "window_error");
+            // What Copy details copies stays English.
+            let notice = app.error_notice.as_ref().unwrap();
+            let copied = app.error_report_text(notice);
+            assert!(copied.is_ascii() || !copied.contains("Spiel"), "copied words stay English: {copied}");
+        }
+    }
+    crate::i18n::set(None);
+    MISSED.with(|m| {
+        for t in m.borrow().iter() {
+            println!("NOT LOOKED UP: {t:?}");
+        }
+    });
     let _ = std::fs::remove_dir_all(&root);
 }

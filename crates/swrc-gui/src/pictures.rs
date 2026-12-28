@@ -20,6 +20,8 @@ pub struct Stage {
     /// Every widget that can take the focus (buttons, boxes, fields, links):
     /// its words and place, from the last frame.
     pub focusable: Vec<(String, egui::Rect)>,
+    /// The words of every text drawn in the last frame.
+    pub texts: Vec<String>,
 }
 
 struct Gpu {
@@ -41,7 +43,7 @@ impl Stage {
 
     /// Laid out and read, never drawn: no pictures.
     pub fn without_gpu(size: (u32, u32), scale: f32) -> Stage {
-        Stage { gpu: None, ctx: egui::Context::default(), time: 0.0, size, scale, nodes: Vec::new(), focus: None, focusable: Vec::new() }
+        Stage { gpu: None, ctx: egui::Context::default(), time: 0.0, size, scale, nodes: Vec::new(), focus: None, focusable: Vec::new(), texts: Vec::new() }
     }
 
     /// A different window size from the next frame on.
@@ -108,6 +110,17 @@ impl Stage {
                 .filter(|(_, n)| !n.is_disabled() && matches!(n.role(), Role::Button | Role::CheckBox | Role::RadioButton | Role::TextInput | Role::MultilineTextInput | Role::Link | Role::ComboBox | Role::Slider | Role::SpinButton | Role::Tab))
                 .map(|(_, n)| (words(n), place(n)))
                 .collect();
+        }
+        fn texts(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        self.texts.clear();
+        for c in &out.shapes {
+            texts(&c.shape, &mut self.texts);
         }
         let delay = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(std::time::Duration::MAX);
         let Some(gpu) = &mut self.gpu else { return (delay, None) };

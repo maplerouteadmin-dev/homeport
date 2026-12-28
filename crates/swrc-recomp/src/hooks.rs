@@ -92,6 +92,13 @@ const SSHD_V101: &[Site] = &[site(
     "sshd:audio_catchup_target",
 )];
 
+/// Golf Story 1.0.1: in LangData's constructor, where the new save's
+/// language (w8: 0 English, 1 Japanese, 2 Chinese) is stored. The game never
+/// asks the system for a language; the runtime puts the system language's
+/// there, as the console's language would be (quirks.rs). See
+/// GOLF_STORY_1_0_1_PATCHES for the default without the runtime's handler.
+const GOLF_STORY_V101: &[Site] = &[site(0x274d64, 0xb9001008, "golf:new_save_language")];
+
 /// (main module build ID, sites, data addresses: (offset, name)).
 type Table = (&'static str, &'static [Site], &'static [(u64, &'static str)]);
 const TABLES: &[Table] = &[
@@ -109,6 +116,7 @@ const TABLES: &[Table] = &[
     ("646761F643AFEBB379EDD5E6A5151AF2CEF93DC1", DREAD_V210, &[]),
     ("3CA12DFAAF9C82DA064D1698DF79CDA100000000", SMO_V100, &[]),
     ("B424BE150A8E7D78701CBE7A439D9EBF00000000", SMO_V130, &[]),
+    ("0F109066E62B8A469E88DBB785D649FC00000000", GOLF_STORY_V101, &[]),
     (
         "5441AF3C89F97E1D25A8CCF14C742BF82336D8A8",
         SSHD_V101,
@@ -207,8 +215,21 @@ const UNICORN_1_05_PATCHES: &[Patch] = &[
     (0x5e2de8, 0x9274cd08, 0x9270bd08), // and x8, x8, #~0xfff -> #~0xffff
 ];
 
+/// Golf Story 1.0.1 (the release with Japanese and Chinese added): the game
+/// never asks the system for a language. With no "Lang" file in the save it
+/// makes a new LangData, whose constructor (main+0x274d5c) sets Lang to 1,
+/// Japanese, and saves that; players change it under Settings > Change
+/// Language, which they then have to find in Japanese. Here the default is
+/// 0, English, and the hook site "golf:new_save_language" (GOLF_STORY_V101)
+/// lets the runtime pick the system language's instead. A save that has a
+/// Lang file keeps its language.
+const GOLF_STORY_1_0_1_PATCHES: &[Patch] = &[
+    (0x274d5c, 0x320003e8, 0x52800008), // orr w8, wzr, #1 -> mov w8, #0 (LangData.Lang)
+];
+
 /// (main module build ID, patches): applied whole or not at all.
 const PATCH_TABLES: &[(&str, &[Patch])] = &[
+    ("0F109066E62B8A469E88DBB785D649FC00000000", GOLF_STORY_1_0_1_PATCHES),
     ("AEE8F150DDA1B5A838806E1A5EA6827AD9F3C51E", ARCEUS_1_1_1_PATCHES),
     ("C841FFE2717FF03A13990480C51DA73F091C04FA", UNICORN_1_05_PATCHES),
     ("21450C647B8C5940ED5B68218EA128FD3C5D597D", SSBU_13_0_5_PATCHES),

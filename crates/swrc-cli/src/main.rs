@@ -234,6 +234,12 @@ struct Run {
     /// 60 fps in a game that has that setting (Kirby and the Forgotten Land; off by default)
     #[arg(long)]
     fps60: bool,
+    /// The console's system language (ja, en-US, fr, de, it, es, zh-CN, ko,
+    /// nl, pt, ru, zh-TW, en-GB, fr-CA, es-419, zh-Hans, zh-Hant, pt-BR;
+    /// en-US by default). Games that follow it start in it, or in the
+    /// closest language they have. Same as SWRC_LANGUAGE
+    #[arg(long, value_name = "CODE")]
+    language: Option<String>,
     /// This machine's address for local play, and what its sockets bind to
     /// (two copies on one PC: 127.0.0.1 and 127.0.0.2). Same as SWRC_LDN_IP
     #[arg(long, value_name = "A.B.C.D")]
@@ -1743,6 +1749,9 @@ fn wonder_shader_stream(path: &Path) -> bool {
 /// cache (skipping those already there).
 fn shaders(s: &Shaders) -> Result<()> {
     unsafe { std::env::set_var("SWRC_SYNC_SHADERS", "1") };
+    // Named from the start, before there is a count: reading the RomFS's
+    // list of files took 7 s on a Steam Deck (Mario Tennis Aces, SD card).
+    reporter()("shader archives", 0, 0);
     /// A file to look in: its path, and where it is in the RomFS image
     /// (None: a file of its own on disk).
     type Item = (PathBuf, Option<(u64, u64)>);
@@ -2005,18 +2014,34 @@ fn shaders(s: &Shaders) -> Result<()> {
     let mut programs = Vec::new();
     let mut keys = std::collections::HashSet::new();
     // (Progress from the first file: a Steam Deck spent 45 s reading 3D
-    // World's shader files with the bar at "Starting…".)
+    // World's shader files with the bar at "Starting…".) One count for all
+    // of the files below, by their size: counted per kind of file, the bar
+    // went from 0 to 100% several times.
     let mut report = reporter();
-    for (i, f) in files.iter().enumerate() {
-        report("shader archives", i as u64, (files.len() + archives.len()) as u64);
+    let size_of = |i: &Item| i.1.map_or_else(|| fs::metadata(&i.0).map_or(0, |m| m.len()), |(_, size)| size);
+    let scan_total: u64 = [&files, &archives, &nested, &bare, &compiled, &cpks, &streams, &models, &gfpaks, &narcs, &sniffed, &packed]
+        .iter()
+        .flat_map(|l| l.iter())
+        .map(size_of)
+        .sum::<u64>()
+        .max(1);
+    let scanned = std::cell::Cell::new(0u64);
+    // The bytes before `i`, and `i` counted.
+    let scan = |i: &Item| {
+        let at = scanned.get();
+        scanned.set(at + size_of(i));
+        at.min(scan_total)
+    };
+    for f in files.iter() {
+        report("shader archives", scan(f), scan_total);
         for p in bnsh_programs(&read(f)?) {
             if keys.insert(p.key()) {
                 programs.push(p);
             }
         }
     }
-    for (i, f) in archives.iter().enumerate() {
-        report("shader archives", i as u64, archives.len() as u64);
+    for f in archives.iter() {
+        report("shader archives", scan(f), scan_total);
         let Some(sarc) = yaz0(&read(f)?) else {
             continue;
         };
@@ -2050,8 +2075,8 @@ fn shaders(s: &Shaders) -> Result<()> {
             files.push(f.clone());
         }
     }
-    for (i, f) in nested.iter().enumerate() {
-        report("shader archives", i as u64, nested.len() as u64);
+    for f in nested.iter() {
+        report("shader archives", scan(f), scan_total);
         let b = read(f)?;
         let before = programs.len();
         let mut add = |b: &[u8]| {
@@ -2099,8 +2124,8 @@ fn shaders(s: &Shaders) -> Result<()> {
             files.push(f.clone());
         }
     }
-    for (i, f) in bare.iter().enumerate() {
-        report("shader archives", i as u64, bare.len() as u64);
+    for f in bare.iter() {
+        report("shader archives", scan(f), scan_total);
         let before = programs.len();
         for p in long_control_programs(&read(f)?) {
             if keys.insert(p.key()) {
@@ -2111,8 +2136,8 @@ fn shaders(s: &Shaders) -> Result<()> {
             files.push(f.clone());
         }
     }
-    for (i, f) in compiled.iter().enumerate() {
-        report("shader archives", i as u64, compiled.len() as u64);
+    for f in compiled.iter() {
+        report("shader archives", scan(f), scan_total);
         let b = read(f)?;
         let plain = if b.starts_with(&[0x1f, 0x8b]) { gunzip(&b) } else { None };
         let before = programs.len();
@@ -2132,8 +2157,8 @@ fn shaders(s: &Shaders) -> Result<()> {
     // 124 programs a first play used were prepared (74 without): 12,676
     // programs, translated in about 2 minutes on a PC (579 MB). SWRC_CPK_ALL=1 reads
     // every file in them (working out where a game's shaders are).
-    for (i, f) in cpks.iter().enumerate() {
-        report("shader archives", i as u64, cpks.len() as u64);
+    for f in cpks.iter() {
+        report("shader archives", scan(f), scan_total);
         let (mut file, base) = match f.1 {
             Some((at, _)) => (File::open(&s.romfs)?, at),
             None => (File::open(&f.0)?, 0),
@@ -2178,8 +2203,8 @@ fn shaders(s: &Shaders) -> Result<()> {
             files.push(f.clone());
         }
     }
-    for (i, f) in streams.iter().enumerate() {
-        report("shader archives", i as u64, streams.len() as u64);
+    for f in streams.iter() {
+        report("shader archives", scan(f), scan_total);
         let b = read(f)?;
         let Some(plain) = unpack_by_magic(&b) else { continue };
         let before = programs.len();
@@ -2294,8 +2319,8 @@ fn shaders(s: &Shaders) -> Result<()> {
     }
     // Mario Kart 8 Deluxe's models and effects (see above): only those on
     // its list are kept, as for the archives below.
-    for (i, f) in models.iter().enumerate() {
-        report("shader archives", i as u64, models.len() as u64);
+    for f in models.iter() {
+        report("shader archives", scan(f), scan_total);
         let before = programs.len();
         let mut found = Vec::new();
         model_programs(&read(f)?, 0, &mut found);
@@ -2311,8 +2336,8 @@ fn shaders(s: &Shaders) -> Result<()> {
     // Game Freak's packs (Pokémon Sword and Shield: 59,262 BNSH files in
     // 7,699 .gfpak, LZ4 blocks), read for a game with a list (filtered by it:
     // 36,110 programs, of which our play drew with a few hundred).
-    for (i, f) in gfpaks.iter().enumerate() {
-        report("shader archives", i as u64, gfpaks.len() as u64);
+    for f in gfpaks.iter() {
+        report("shader archives", scan(f), scan_total);
         let before = programs.len();
         for m in gfpak_members(&read(f)?) {
             for p in embedded_bnsh_programs(&m) {
@@ -2330,13 +2355,53 @@ fn shaders(s: &Shaders) -> Result<()> {
     // SWRC_NARC_FOUND=<file>: "<archive>\t<key>\t<alike key>" for each
     // program in each archive (to see which archives a game's play uses).
     let mut narc_found = std::env::var_os("SWRC_NARC_FOUND").and_then(|f| fs::File::create(f).ok()).map(std::io::BufWriter::new);
-    for (i, f) in narcs.iter().enumerate() {
-        report("shader archives", i as u64, narcs.len() as u64);
-        let b = read(f)?;
-        let before = programs.len();
+    // Read and unpacked on several threads, a batch at a time, then taken
+    // in order (one at a time, a Steam Deck spent 204 s of the step's 447
+    // on these, a PC 13 s).
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
+    let romfs_image = s.romfs.is_file().then_some(s.romfs.as_path());
+    let narc_programs = |item: &Item| -> Result<Vec<swrc_runtime::vk::shader::Program>> {
+        let b = match (item.1, romfs_image) {
+            (Some((at, size)), Some(image)) => {
+                let mut f = File::open(image)?;
+                let mut b = Vec::with_capacity(size as usize);
+                f.seek(SeekFrom::Start(at))?;
+                f.take(size).read_to_end(&mut b)?;
+                if b.len() as u64 != size {
+                    bail!("{} is cut short in {}", item.0.display(), image.display());
+                }
+                b
+            }
+            _ => fs::read(&item.0)?,
+        };
+        let mut out = Vec::new();
         for stored in narc::files(&b).unwrap_or_default() {
             let Some(plain) = narc::unpack(stored) else { continue };
-            for p in embedded_bnsh_programs(&plain) {
+            out.extend(embedded_bnsh_programs(&plain));
+        }
+        Ok(out)
+    };
+    for batch in narcs.chunks(workers * 4) {
+        let mut found: Vec<Option<Result<Vec<swrc_runtime::vk::shader::Program>>>> = std::thread::scope(|sc| {
+            let parts: Vec<_> = (0..workers)
+                .map(|w| {
+                    let narc_programs = &narc_programs;
+                    sc.spawn(move || batch.iter().enumerate().skip(w).step_by(workers).map(|(i, f)| (i, narc_programs(f))).collect::<Vec<_>>())
+                })
+                .collect();
+            let mut all: Vec<Option<_>> = (0..batch.len()).map(|_| None).collect();
+            for h in parts {
+                for (i, r) in h.join().unwrap_or_default() {
+                    all[i] = Some(r);
+                }
+            }
+            all
+        });
+        for (f, got) in batch.iter().zip(found.iter_mut()) {
+            report("shader archives", scan(f), scan_total);
+            let got = got.take().unwrap_or_else(|| Err(anyhow::anyhow!("reading {} stopped", f.0.display())))?;
+            let before = programs.len();
+            for p in got {
                 if let Some(w) = narc_found.as_mut() {
                     use std::io::Write;
                     let _ = writeln!(w, "{}\t{}\t{}", f.0.display(), p.key(), p.alike_key());
@@ -2345,13 +2410,13 @@ fn shaders(s: &Shaders) -> Result<()> {
                     programs.push(p);
                 }
             }
-        }
-        if programs.len() > before {
-            files.push(f.clone());
+            if programs.len() > before {
+                files.push(f.clone());
+            }
         }
     }
-    for (i, f) in sniffed.iter().enumerate() {
-        report("shader archives", i as u64, sniffed.len() as u64);
+    for f in sniffed.iter() {
+        report("shader archives", scan(f), scan_total);
         let b = read(f)?;
         // (Tomodachi Life has 40,000 textures as zstd streams: only the
         // start of each is decompressed, to see that it is one.)
@@ -2375,8 +2440,8 @@ fn shaders(s: &Shaders) -> Result<()> {
     // HAL's compressed files (Kirby and the Forgotten Land: models, effects
     // and archives, *.cmp): their shaders are in BNSHs inside (models carry
     // shader archives of their own).
-    for (i, f) in packed.iter().enumerate() {
-        report("shader archives", i as u64, packed.len() as u64);
+    for f in packed.iter() {
+        report("shader archives", scan(f), scan_total);
         let Some(b) = hal_unpack(&read(f)?) else {
             continue;
         };
@@ -2507,6 +2572,9 @@ fn shaders(s: &Shaders) -> Result<()> {
         }
     }
     report("shaders", todo.len() as u64, todo.len() as u64);
+    // What comes before the variants' count (reading the translations for
+    // the variants they need) is shown as that step, with no count yet.
+    report("shader variants", 0, 0);
     worked |= ok > 0;
     let mut broken = failed > 0;
     println!("Prepared {ok} shaders ahead of play ({failed} could not be translated; the game translates those when it needs them).");
@@ -2604,7 +2672,7 @@ fn shaders(s: &Shaders) -> Result<()> {
     }
     // All of the cache's translations in one file, read at the game's start
     // in one go (vk::shader::PACK).
-    match swrc_runtime::vk::shader::write_pack(&s.out) {
+    match swrc_runtime::vk::shader::write_pack_with(&s.out, &mut |done, total| report("shader pack", done as u64, total as u64)) {
         Ok(n) if n > 0 => println!("Packed {n} translations into one file for a quick start."),
         Ok(_) => {}
         Err(e) => println!("Could not pack the translations ({e}); the game reads them one by one."),
@@ -2630,6 +2698,15 @@ fn shaders(s: &Shaders) -> Result<()> {
         let noted = if broken && !worked { swrc_profiles::shaderprep::failed(&s.out, t) } else { swrc_profiles::shaderprep::stamp(&s.out, t) };
         if let Err(e) = noted {
             println!("Could not note the shader step in {}: {e}", s.out.display());
+        }
+    }
+    // On the disk before the game starts (swrc_runtime::host::flush_dir).
+    if cfg!(target_os = "linux") {
+        let t0 = std::time::Instant::now();
+        swrc_runtime::host::flush_dir(&s.out);
+        let secs = t0.elapsed().as_secs_f64();
+        if secs >= 1.0 {
+            println!("Wrote the shaders to the disk in {secs:.0} s.");
         }
     }
     Ok(())
@@ -2705,6 +2782,7 @@ fn spirv_input_locations(words: &[u32]) -> Vec<u32> {
 /// variants translated), each started afterwards to check.
 const PREBUILD_TITLES: &[u64] = &[
     swrc_runtime::quirks::KIRBY_FORGOTTEN_LAND,
+    swrc_runtime::quirks::KIRBY_DREAM_LAND, // 954 of 954 (0.4.13)
     0x0100_8cf0_1baa_c000, // Echoes of Wisdom: 1,083 of 1,083
     0x0100_1f50_10df_a000, // Pokémon Legends: Arceus: 1,027 of 1,032
     0x0100_6f80_0232_6000, // Animal Crossing: 1,736 of 3,775
@@ -2774,7 +2852,10 @@ fn prebuild(p: &Prebuild) -> Result<()> {
     let started = std::time::Instant::now();
     let report = std::sync::Mutex::new(reporter());
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(1).max(1);
-    let Some((built, total)) = swrc_runtime::nvn::prebuild(threads, p.computes, &|done, total| (report.lock().unwrap())("pipelines", done as u64, total as u64)) else {
+    // Before the first count: the graphics driver starts and reads its
+    // cache (a few seconds on a Steam Deck).
+    (report.lock().unwrap())("graphics driver", 0, 0);
+    let Some((built, total)) = swrc_runtime::nvn::prebuild(threads, p.computes, &|phase, done, total| (report.lock().unwrap())(phase, done as u64, total as u64)) else {
         println!("No Vulkan device: the game builds its graphics pipelines while it plays.");
         return Ok(());
     };
@@ -2792,6 +2873,8 @@ const KNOWN_PIPELINES: &[(&str, &[u8])] = &[
     ("010028600ebda000", include_bytes!("../../../games/pipelines/010028600ebda000.list.gz")),
     ("01003d200baa2000", include_bytes!("../../../games/pipelines/01003d200baa2000.list.gz")),
     ("01004d300c5ae000", include_bytes!("../../../games/pipelines/01004d300c5ae000.list.gz")),
+    // Kirby's Return to Dream Land Deluxe: the title, menus, the opening, the map, Lor Starcutter, Stage 1-1 (0.4.13).
+    ("01006b601380e000", include_bytes!("../../../games/pipelines/01006b601380e000.list.gz")),
     // FireRed and LeafGreen (list_title): what their own shader compiler makes at the start.
     ("0100554023408000", include_bytes!("../../../games/pipelines/0100554023408000.list.gz")),
     ("010069401adb8000", include_bytes!("../../../games/pipelines/010069401adb8000.list.gz")),
@@ -2825,6 +2908,8 @@ const KNOWN_PIPELINES: &[(&str, &[u8])] = &[
 const KNOWN_VARIANTS: &[(&str, &[u8])] = &[
     ("010028600ebda000", include_bytes!("../../../games/variants/010028600ebda000.list.gz")),
     ("01004d300c5ae000", include_bytes!("../../../games/variants/01004d300c5ae000.list.gz")),
+    // Kirby's Return to Dream Land Deluxe: the title, menus, the opening, the map, Lor Starcutter, Stage 1-1 (0.4.13).
+    ("01006b601380e000", include_bytes!("../../../games/variants/01006b601380e000.list.gz")),
     ("010051f0207b2000", include_bytes!("../../../games/variants/010051f0207b2000.list.gz")),
     ("0100152000022000", include_bytes!("../../../games/variants/0100152000022000.list.gz")),
     // Mario Tennis Aces: by alike key, those play needed that its rule
@@ -2844,6 +2929,8 @@ const KNOWN_SHADERS: &[(&str, &[u8])] = &[
     ("01001f5010dfa000", include_bytes!("../../../games/shaders/01001f5010dfa000.list.gz")),
     ("010028600ebda000", include_bytes!("../../../games/shaders/010028600ebda000.list.gz")),
     ("01004d300c5ae000", include_bytes!("../../../games/shaders/01004d300c5ae000.list.gz")),
+    // Kirby's Return to Dream Land Deluxe: the title, menus, the opening, the map, Lor Starcutter, Stage 1-1 (0.4.13).
+    ("01006b601380e000", include_bytes!("../../../games/shaders/01006b601380e000.list.gz")),
     ("010051f0207b2000", include_bytes!("../../../games/shaders/010051f0207b2000.list.gz")),
     ("01006bb00c6f0000", include_bytes!("../../../games/shaders/01006bb00c6f0000.list.gz")),
     ("01006f8002326000", include_bytes!("../../../games/shaders/01006f8002326000.list.gz")),
@@ -4343,6 +4430,17 @@ fn run_module(r: &Run) -> Result<i32> {
     // Local play settings travel as the runtime reads them (set before any
     // thread starts).
     swrc_runtime::quirks::set_sixty(r.fps60);
+    // The system language (Homeport's setting, per game or for all).
+    if let Some(code) = r.language.clone().or_else(|| std::env::var("SWRC_LANGUAGE").ok()).filter(|c| !c.trim().is_empty()) {
+        use swrc_runtime::services::set;
+        match set::set_system_language(&code) {
+            Ok(l) => {
+                let region = set::region_for(l);
+                eprintln!("[start] system language {l} ({}), region {} ({region})", set::friendly(l), set::region_name(region));
+            }
+            Err(e) => eprintln!("[start] {e}: the system language stays en-US"),
+        }
+    }
     // Played (not a headless test): measured at 30 for the 60 fps offer.
     swrc_runtime::headroom::allow(!r.headless);
     if r.local_play {
@@ -4994,6 +5092,7 @@ fn set_arg(args: &mut [std::ffi::OsString], flag: &str, value: &Path) {
 /// the runtime takes over.
 const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     ("01001f5010dfa000", include_str!("../../../games/01001f5010dfa000.recomp.toml")),
+    ("01006b601380e000", include_str!("../../../games/01006b601380e000.recomp.toml")),
     ("010069401adb8000", include_str!("../../../games/010069401adb8000.recomp.toml")),
     ("01006a800016e000", include_str!("../../../games/01006a800016e000.recomp.toml")),
     ("01008f6008c5e000", include_str!("../../../games/01008f6008c5e000.recomp.toml")),
@@ -5040,6 +5139,8 @@ const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     // Super Mario Galaxy 2 (the same emulator and module layout): Galaxy's
     // settings.
     ("0100fd8022daa000", include_str!("../../../games/010099c022b96000.recomp.toml")),
+    // Golf Story (Unity, as Sports Story).
+    ("010015e00a1f8000", include_str!("../../../games/010015e00a1f8000.recomp.toml")),
 ];
 
 /// The built-in settings for the game whose ExeFS is `input` (its title id

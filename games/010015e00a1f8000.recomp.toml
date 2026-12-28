@@ -1,0 +1,15 @@
+# Golf Story: recompile settings, used by `swrc recomp` for this title id.
+#
+# A Unity (IL2CPP) game, as Sports Story (the same studio): its C# methods
+# end with a call to a throw helper that never returns, padded with nops to
+# the next method, which mostly only the method tables point at; without
+# these settings methods ran on into the next ones (2.8 GB of C, files of
+# 370 MB).
+end_at_starts = true
+end_at_padded_starts = true
+
+# A switch on a value 0-6 (subsdk0) whose table (0xa6278ac, offsets from the
+# table) the analysis doesn't follow.
+[[jump_tables]]
+branch = 0xa27fb90
+targets = [0xa27fbdc, 0xa27fd68, 0xa27fc34, 0xa27fb94, 0xa27fb94, 0xa27fb94, 0xa27fcd8]

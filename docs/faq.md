@@ -118,6 +118,37 @@ change your files, or go online. Homeport can't tell a good one from a bad
 one. Mods that only replace the game's files (pictures, sounds, text) are
 much safer.
 
+## How do I change a game's language?
+
+Homeport's console speaks English (US) unless you choose otherwise (or
+your computer's language, when Homeport has it: see below). To change it
+for every game, pick **Language** on the Set up page (in full screen: the
+menu, **Language**). To change it for one game,
+open the game's page, then **Advanced** > **Language** (in full screen:
+the game's menu, **Language**); "Use Homeport's setting" is the default.
+It applies the next time the game starts.
+
+Games that follow the console's language (most of Nintendo's, Breath of
+the Wild for example) start in it. If a game doesn't have that language,
+it starts in the closest one it has (English (UK) becomes English (US),
+Canadian French becomes French, and so on), and the game's page says so.
+Some games ask for their language themselves at the start of a new game
+(the Pokémon games) or have it in their own options; a save made in one
+language may stay in it.
+
+## Is Homeport itself in my language?
+
+Homeport's own window and full-screen menus come in German, French,
+Spanish, Italian and Portuguese (Brazil); Portuguese (Portugal), Latin
+American Spanish and Canadian French use the nearest of those. They follow
+the same **Language** setting as the games, and on a first start your
+computer's language when it's one of these. **Homeport's words**, just
+below it, puts Homeport in another language than the games. Japanese,
+Korean and Chinese stay English for now (Homeport doesn't have their
+fonts yet). Logs, Copy details and problem reports stay in English so we
+can read them. Translations can be improved by native speakers in our
+Discord.
+
 ## Why is my game 30 fps? Can it run at 60?
 
 Homeport runs each game at the speed it was made for. Running faster

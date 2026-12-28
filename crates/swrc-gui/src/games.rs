@@ -1214,6 +1214,8 @@ pub fn play_args(folder: &Path, slot: &Slot) -> Result<Vec<OsString>, String> {
     if crate::sixty::on(folder) {
         c.push("--fps60".into());
     }
+    // The game's language (language.rs), when it isn't English (US).
+    c.extend(crate::language::run_args(folder));
     c.extend(["--title".into(), name(folder).into(), "--choose-save".into()]);
     if let Some(ico) = game_ico(folder) {
         c.extend(["--icon".into(), ico.into()]);

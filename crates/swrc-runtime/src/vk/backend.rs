@@ -194,6 +194,34 @@ impl PollCache {
 /// Bound render targets: colours, depth, and each one's (layer, level).
 pub type Bound = (Vec<Option<u64>>, Option<u64>, Vec<(u32, u32)>);
 
+/// Whether the GPU samples `format` with depth comparison (formats lacking
+/// it read through a depth copy, `Backend::compare_view`). Asked once each.
+fn compares(dev: &Device, format: vk::Format) -> bool {
+    static KNOWN: std::sync::Mutex<Vec<(vk::Format, bool)>> = std::sync::Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap();
+    if let Some(&(_, c)) = known.iter().find(|(f, _)| *f == format) {
+        return c;
+    }
+    let mut p3 = vk::FormatProperties3::default();
+    let mut p2 = vk::FormatProperties2::default().push_next(&mut p3);
+    unsafe { dev.instance.get_physical_device_format_properties2(dev.physical, format, &mut p2) };
+    let c = p3.optimal_tiling_features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE_DEPTH_COMPARISON);
+    known.push((format, c));
+    c
+}
+
+/// Whether depth twins are made on this GPU: AMD on Windows only, where an
+/// RX 9070 XT lost the device on Breath of the Wild's shadow map. NVIDIA
+/// and the Steam Deck sampled it fine as it was, so nothing changes there.
+/// SWRC_DEPTH_TWINS=1 makes them on any GPU.
+fn twins_here(dev: &Device) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let vendor = unsafe { dev.instance.get_physical_device_properties(dev.physical) }.vendor_id;
+        crate::env_flag!("SWRC_DEPTH_TWINS") || (cfg!(windows) && vendor == 0x1002)
+    })
+}
+
 /// A host-visible buffer.
 struct Staging {
     buffer: vk::Buffer,
@@ -598,6 +626,10 @@ pub struct Backend {
     /// Copies of colour targets for the draws that sample what they render
     /// into (`super::self_reads`), by image.
     self_copies: std::collections::HashMap<u64, Image>,
+    /// Depth copies of colour images sampled with depth comparison
+    /// (`compare_view`), by image: the copy, the image it was made from
+    /// and that image's `writes` when it was last copied.
+    depth_twins: std::collections::HashMap<u64, (Image, vk::Image, u64)>,
     /// Targets the draw being resolved samples in place: the next pass to
     /// begin has them in the feedback loop layout.
     loop_next: Vec<u64>,
@@ -1075,6 +1107,7 @@ impl Backend {
             subs: Vec::new(),
             layers: 1,
             self_copies: Default::default(),
+            depth_twins: Default::default(),
             loop_next: Vec::new(),
             updates: Vec::new(),
             scaled: false,
@@ -1866,6 +1899,7 @@ impl Backend {
         self.barrier();
         if let Some(i) = self.images.get_mut(&key) {
             i.rendered = true;
+            i.writes += 1;
         }
     }
 
@@ -1885,6 +1919,7 @@ impl Backend {
             if let Some(img) = self.images.get_mut(k) {
                 img.dirty = true;
                 img.rendered = true;
+                img.writes += 1;
             }
         }
         self.unsynced.extend(keys.iter().copied());
@@ -1973,6 +2008,104 @@ impl Backend {
         super::target::copy_all(&self.dev.device, cb, &self.images[&key], &self.self_copies[&key]);
         self.barrier();
         Ok(())
+    }
+
+    /// A view as `want` (`sample_view`) of image `key` for a shadow
+    /// sampler: of a depth copy of it, where `key` is a colour image whose
+    /// format Vulkan can't compare against (`super::depth_twins`). None:
+    /// sample the image itself. The copy is made again when `key` was
+    /// written since (its `writes`), through a buffer (core Vulkan copies
+    /// no colour image into a depth one).
+    pub fn compare_view(&mut self, key: u64, want: vk::ImageViewType, swizzle: u64) -> Option<vk::ImageView> {
+        if !super::depth_twins() {
+            return None;
+        }
+        let img = self.images.get(&key)?;
+        let (twin_format, bpp) = match img.format {
+            vk::Format::R16_UNORM => (0x32u32, 2u64),
+            vk::Format::R32_SFLOAT => (0x34u32, 4u64),
+            _ => return None,
+        };
+        // (Not while it is a bound target: a copy ends the pass.)
+        if img.depth || img.kind == super::target::Kind::Tex3D || self.renders_to(key) || self.depth == Some(key) {
+            return None;
+        }
+        if compares(&self.dev, img.format) || !twins_here(&self.dev) {
+            return None;
+        }
+        let (surface, scale, src, writes, levels) = (img.surface, img.scale, img.image, img.writes, img.levels);
+        if !self.depth_twins.get(&key).is_some_and(|t| t.1 == src && t.0.surface.width == surface.width && t.0.levels == levels) {
+            let mut s = surface;
+            s.format = twin_format;
+            let mut new = match Image::new_scaled(&self.dev, s, scale) {
+                Ok(n) if n.levels == levels && n.dims(0) == self.images[&key].dims(0) => n,
+                Ok(n) => {
+                    n.destroy(&self.dev.device);
+                    return None;
+                }
+                Err(e) => {
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                        eprintln!("[vk] no depth copy of 0x{:x} for a shadow sampler: {e}", surface.addr);
+                    }
+                    return None;
+                }
+            };
+            self.end_pass();
+            let cb = self.cmd();
+            new.transition(&self.dev.device, cb, vk::ImageLayout::GENERAL);
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                eprintln!(
+                    "[vk] shadow sampler on {:?} 0x{:x} {}x{}x{}: sampled from a depth copy",
+                    self.images[&key].format,
+                    surface.addr,
+                    surface.width,
+                    surface.height,
+                    surface.layer_count()
+                );
+            }
+            if let Some(old) = self.depth_twins.insert(key, (new, src, u64::MAX)) {
+                self.retired[self.slot].push(old.0);
+            }
+        }
+        if self.depth_twins[&key].2 != writes {
+            let img = &self.images[&key];
+            let layers = img.surface.layer_count();
+            let mut colour = Vec::new();
+            let mut depth = Vec::new();
+            let mut size = 0u64;
+            for l in 0..levels {
+                let (w, h) = img.dims(l);
+                let region = |aspect| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(size)
+                        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).mip_level(l).layer_count(layers))
+                        .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                };
+                colour.push(region(vk::ImageAspectFlags::COLOR));
+                depth.push(region(vk::ImageAspectFlags::DEPTH));
+                size += w as u64 * h as u64 * layers as u64 * bpp;
+            }
+            let src_image = img.image;
+            let st = self.staging(size, false).ok()?;
+            self.end_pass();
+            self.barrier();
+            let cb = self.cmd();
+            let dst_image = self.depth_twins[&key].0.image;
+            unsafe { self.d().cmd_copy_image_to_buffer(cb, src_image, vk::ImageLayout::GENERAL, st.buffer, &colour) };
+            self.barrier();
+            let cb = self.cmd();
+            unsafe { self.d().cmd_copy_buffer_to_image(cb, st.buffer, dst_image, vk::ImageLayout::GENERAL, &depth) };
+            self.barrier();
+            self.transient[self.slot].push(st);
+            self.stats.copies += 1;
+            if let Some(t) = self.depth_twins.get_mut(&key) {
+                t.2 = writes;
+            }
+        }
+        let dev = &self.dev.device;
+        self.depth_twins.get_mut(&key)?.0.view_as(dev, want, swizzle)
     }
 
     /// `sample_view` of the copy `self_copy` made.
@@ -2629,6 +2762,7 @@ impl Backend {
         if to_image && let Some(i) = self.images.get_mut(&key) {
             i.dirty = true;
             i.rendered = true;
+            i.writes += 1;
         }
         Ok(true)
     }
@@ -2694,6 +2828,7 @@ impl Backend {
         if let Some(i) = self.images.get_mut(&key) {
             i.dirty = true;
             i.rendered = true;
+            i.writes += 1;
         }
         Ok(true)
     }
@@ -3798,6 +3933,10 @@ impl Backend {
     /// After writing a scaled image's shadow: blits it up into the image.
     #[allow(clippy::wrong_self_convention)]
     fn from_guest_sized(&mut self, key: u64) {
+        // (Every upload ends here: its texels changed.)
+        if let Some(i) = self.images.get_mut(&key) {
+            i.writes += 1;
+        }
         if !self.images.get(&key).is_some_and(|i| i.scale != 1.0 && i.shadow.is_some()) {
             return;
         }
@@ -4054,6 +4193,7 @@ impl Backend {
                 if let Some(img) = self.images.get_mut(&a) {
                     img.dirty = true;
                     img.rendered = true;
+                    img.writes += 1;
                 }
             }
             return Some(extent);
@@ -4074,6 +4214,7 @@ impl Backend {
             if let Some(img) = self.images.get_mut(&a) {
                 img.dirty = true;
                 img.rendered = true;
+                img.writes += 1;
             }
         }
         Some(extent)
@@ -4518,6 +4659,7 @@ impl Backend {
         let d = self.images.get_mut(&dst).unwrap();
         d.dirty = true;
         d.rendered = true;
+        d.writes += 1;
         self.barrier();
         self.stats.copies += 1;
     }
@@ -4570,7 +4712,7 @@ impl Drop for Backend {
                 d.destroy_buffer(p.st.buffer, None);
                 d.free_memory(p.st.memory, None);
             }
-            for img in self.images.values().chain(self.parked.iter()) {
+            for img in self.images.values().chain(self.parked.iter()).chain(self.depth_twins.values().map(|t| &t.0)) {
                 img.destroy(d);
             }
             self.res.destroy(d);

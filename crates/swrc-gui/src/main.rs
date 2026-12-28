@@ -66,6 +66,13 @@ impl PhaseState {
     }
 
     fn report(&mut self, done: u64, total: u64) {
+        // A part without a count that now has one: its count starts here.
+        // (The same count from several threads can come out of order.)
+        if self.total == 0 && total > 0 {
+            *self = PhaseState::new(std::mem::take(&mut self.phase), done, total);
+            return;
+        }
+        let done = if total == self.total { done.max(self.done) } else { done };
         let advanced = done > self.done;
         self.done = done;
         self.total = total;
@@ -85,6 +92,31 @@ impl PhaseState {
             None => left,
         };
         self.eta = Some((Instant::now(), left));
+    }
+
+    /// Its part without a count, or one whose count is done while it
+    /// still works (the shader step: what follows its last count): shown
+    /// moving, with its own seconds, so it never looks stuck at 0% or 100%.
+    fn uncounted(&self) -> bool {
+        self.total == 0 || self.done >= self.total
+    }
+
+    /// The bar's fraction (0 without a count).
+    fn fraction(&self) -> f32 {
+        if self.total > 0 { (self.done as f32 / self.total as f32).clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    /// What it is and how far, for a line of its own: "Building the
+    /// graphics pipelines: 42%", "Saving the graphics driver's cache · 12s"
+    /// (an uncounted part's seconds once there are a few).
+    fn status(&self) -> String {
+        let name = phase_text(&self.phase).0;
+        let secs = self.started.elapsed();
+        match () {
+            _ if self.uncounted() && secs >= Duration::from_secs(2) => format!("{name}… {}", duration_text(secs)),
+            _ if self.uncounted() => format!("{name}…"),
+            _ => format!("{name}: {:.0}%", self.fraction() * 100.0),
+        }
     }
 
     /// Seconds left now (counting down since the last report).
@@ -153,6 +185,8 @@ fn pc_note(at: u64, waiting: u64) -> String {
 }
 
 /// Friendly name and a few rotating remarks per phase reported by `swrc`.
+#[allow(unused_imports)]
+use i18n::{t, tr};
 mod advice;
 mod amiibo;
 mod amiibopics;
@@ -166,8 +200,10 @@ mod flow;
 mod focus;
 mod games;
 mod gamestats;
+mod i18n;
 mod icon;
 mod instance;
+mod language;
 mod lastrun;
 mod library;
 mod mods;
@@ -317,6 +353,11 @@ fn phase_text(phase: &str) -> (&'static str, &'static [&'static str]) {
             "Building the graphics pipelines",
             &["Your graphics driver is building them now, so the first play doesn't stop to wait…"],
         ),
+        // The shader step's parts without a count (swrc shaders, prebuild).
+        "shader pack" => ("Packing the shaders for a quick start", &["Putting every translation into one file the game reads at once…"]),
+        "graphics driver" => ("Starting the graphics driver", &["Opening the graphics driver and reading its cache…"]),
+        "compute shaders" => ("Building the compute shaders", &["Your graphics driver is building them now…"]),
+        "pipeline cache" => ("Saving the graphics driver's cache", &["Writing what the driver built, so the game finds it…"]),
         "compile" => (
             "Compiling with the C compiler",
             &[
@@ -334,6 +375,18 @@ fn phase_text(phase: &str) -> (&'static str, &'static [&'static str]) {
         ),
         _ => ("Working", &["…"]),
     }
+}
+
+/// `<phase> <done> <total>` of an `@progress` line; the phase can be words
+/// ("shader archives": read as one word before 0.4.14, such lines were
+/// dropped, and the shader step's bar sat at 0% while the game's files were
+/// read, minutes on a Steam Deck).
+fn progress_line(rest: &str) -> Option<(String, u64, u64)> {
+    let mut it = rest.trim().rsplitn(3, ' ');
+    let total = it.next()?.parse().ok()?;
+    let done = it.next()?.parse().ok()?;
+    let phase = it.next()?.trim();
+    (!phase.is_empty()).then(|| (phase.to_string(), done, total))
 }
 
 /// The step shown while a game's shader step runs again before it plays
@@ -456,17 +509,10 @@ fn run_step(cli: &Path, args: &[OsString], play: Option<&Path>, env: &[(String, 
             for line in std::io::BufReader::new(stream).split(b'\n').map_while(Result::ok) {
                 let line = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned();
                 let event = match line.strip_prefix("@progress ") {
-                    Some(rest) => {
-                        let mut it = rest.split_whitespace();
-                        match (it.next(), it.next().and_then(|v| v.parse().ok()), it.next().and_then(|v| v.parse().ok())) {
-                            (Some(phase), Some(done), Some(total)) => JobEvent::Progress {
-                                phase: phase.to_string(),
-                                done,
-                                total,
-                            },
-                            _ => continue,
-                        }
-                    }
+                    Some(rest) => match progress_line(rest) {
+                        Some((phase, done, total)) => JobEvent::Progress { phase, done, total },
+                        None => continue,
+                    },
                     None => JobEvent::Line(line),
                 };
                 if sender.send(event).is_err() {
@@ -1796,9 +1842,9 @@ impl SwrcApp {
                 ui.add_space(4.0);
                 let row = |ui: &mut egui::Ui, mark: &str, name: &str, words: &str, colour: egui::Color32| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new(mark).size(15.0).color(colour));
-                        ui.label(egui::RichText::new(name).size(15.0).strong().color(brand::TEXT));
-                        ui.label(egui::RichText::new(words).size(15.0).color(brand::MUTED));
+                        ui.label(egui::RichText::new(tr(mark)).size(15.0).color(colour));
+                        ui.label(egui::RichText::new(tr(name)).size(15.0).strong().color(brand::TEXT));
+                        ui.label(egui::RichText::new(tr(words)).size(15.0).color(brand::MUTED));
                     });
                 };
                 for (item, outcome) in &self.queue.done {
@@ -1815,10 +1861,10 @@ impl SwrcApp {
                 }
                 for (i, item) in self.queue.waiting.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(format!("{}.", i + 1)).size(15.0).color(brand::MUTED));
-                        ui.label(egui::RichText::new(&item.name).size(15.0).strong().color(brand::TEXT));
-                        ui.label(egui::RichText::new("waiting").size(15.0).color(brand::MUTED));
-                        if ui.small_button("Remove").on_hover_text("Take it off the queue").clicked() {
+                        ui.label(egui::RichText::new(tr(format!("{}.", i + 1))).size(15.0).color(brand::MUTED));
+                        ui.label(egui::RichText::new(tr(&item.name)).size(15.0).strong().color(brand::TEXT));
+                        ui.label(egui::RichText::new(t("waiting")).size(15.0).color(brand::MUTED));
+                        if ui.small_button(t("Remove")).on_hover_text(t("Take it off the queue")).clicked() {
                             remove = Some(item.folder.clone());
                         }
                     });
@@ -1826,16 +1872,16 @@ impl SwrcApp {
                 ui.add_space(8.0);
                 if busy {
                     if cfg!(windows) {
-                        ui.label(egui::RichText::new("This computer stays awake until they're done. Homeport has to stay open.").size(13.0).color(brand::MUTED));
+                        ui.label(egui::RichText::new(t("This computer stays awake until they're done. Homeport has to stay open.")).size(13.0).color(brand::MUTED));
                     } else {
-                        ui.label(egui::RichText::new("Homeport has to stay open, and the computer awake, until they're done.").size(13.0).color(brand::MUTED));
+                        ui.label(egui::RichText::new(t("Homeport has to stay open, and the computer awake, until they're done.")).size(13.0).color(brand::MUTED));
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        more = ui.button("Add games…").on_hover_text("Prepare more games after these").clicked();
+                        more = ui.button(t("Add games…")).on_hover_text(t("Prepare more games after these")).clicked();
                         cancel = ui
-                            .button("Cancel all")
-                            .on_hover_text("Stops the game being prepared now and takes the others off the queue. Their saves and folders stay.")
+                            .button(t("Cancel all"))
+                            .on_hover_text(t("Stops the game being prepared now and takes the others off the queue. Their saves and folders stay."))
                             .clicked();
                     });
                 } else {
@@ -1884,17 +1930,17 @@ impl SwrcApp {
             .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(18)))
             .show(ctx, |ui| {
                 ui.set_width(480.0_f32.min(ctx.content_rect().width() - 60.0));
-                ui.label("Homeport prepares them one after another, never two at once. Start it before bed: they're ready in the morning.");
+                ui.label(t("Homeport prepares them one after another, never two at once. Start it before bed: they're ready in the morning."));
                 ui.add_space(8.0);
                 if list.is_empty() {
-                    ui.label(egui::RichText::new("Every game set up here is prepared already. To add another, use Add a game and choose its file.").color(brand::MUTED));
+                    ui.label(egui::RichText::new(t("Every game set up here is prepared already. To add another, use Add a game and choose its file.")).color(brand::MUTED));
                 }
                 for (folder, on) in list.iter_mut() {
-                    ui.checkbox(on, games::name(folder));
+                    ui.checkbox(on, tr(games::name(folder)));
                 }
                 if !note.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(&note).color(brand::WARN));
+                    ui.label(egui::RichText::new(tr(&note)).color(brand::WARN));
                 }
                 ui.add_space(10.0);
                 let n = list.iter().filter(|(_, on)| *on).count();
@@ -2305,7 +2351,7 @@ impl SwrcApp {
                                             ui.painter().text(
                                                 rect.center_bottom() - egui::vec2(0.0, 14.0),
                                                 egui::Align2::CENTER_CENTER,
-                                                "No picture yet",
+                                                t("No picture yet"),
                                                 egui::FontId::proportional(12.0),
                                                 brand::MUTED,
                                             );
@@ -2317,7 +2363,7 @@ impl SwrcApp {
                                             ui.horizontal(|ui| {
                                                 let r = ui.add(egui::TextEdit::singleline(&mut rename_text).desired_width(200.0));
                                                 text_menu(&r, &mut rename_text);
-                                                if ui.button("Save name").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                                if ui.button(t("Save name")).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                                     action = Some(("renamed", s.id.clone()));
                                                 }
                                             });
@@ -2330,8 +2376,8 @@ impl SwrcApp {
                                         } else {
                                             format!("Last played {}{on}", ago_text(s.played()))
                                         };
-                                        ui.label(egui::RichText::new(when).color(brand::MUTED));
-                                        ui.label(egui::RichText::new(format!("Play time: {}", games::play_time_text(s.play_secs))).color(brand::MUTED));
+                                        ui.label(egui::RichText::new(tr(when)).color(brand::MUTED));
+                                        ui.label(egui::RichText::new(tr(format!("Play time: {}", games::play_time_text(s.play_secs)))).color(brand::MUTED));
                                         // Who plays it (profiles).
                                         let players: Vec<&swrc_profiles::Profile> = s
                                             .players
@@ -2341,27 +2387,27 @@ impl SwrcApp {
                                             .collect();
                                         if !players.is_empty() {
                                             ui.horizontal_wrapped(|ui| {
-                                                ui.label(egui::RichText::new("Played by").color(brand::MUTED));
+                                                ui.label(egui::RichText::new(t("Played by")).color(brand::MUTED));
                                                 for p in players {
                                                     profile_pic(ui, p.avatar, p.colour, p.look, 9.0);
-                                                    ui.label(egui::RichText::new(&p.name).color(brand::TEXT));
+                                                    ui.label(egui::RichText::new(tr(&p.name)).color(brand::TEXT));
                                                 }
                                             });
                                         }
                                         if last_used {
-                                            ui.label(egui::RichText::new("The save you played last").size(12.0).color(brand::TEAL));
+                                            ui.label(egui::RichText::new(t("The save you played last")).size(12.0).color(brand::TEAL));
                                         }
                                         if !links.is_empty() && s.last_played > 0 {
                                             let names: Vec<&str> = links.iter().map(|p| p.name.as_str()).collect();
                                             if s.synced >= s.last_played {
                                                 ui.label(
-                                                    egui::RichText::new(format!("✔ Synced with {}", names.join(", ")))
+                                                    egui::RichText::new(tr(format!("✔ Synced with {}", names.join(", "))))
                                                         .size(12.0)
                                                         .color(brand::TEAL),
                                                 );
                                             } else {
                                                 ui.label(
-                                                    egui::RichText::new(format!("Not synced with {} since you last played", names.join(", ")))
+                                                    egui::RichText::new(tr(format!("Not synced with {} since you last played", names.join(", "))))
                                                         .size(12.0)
                                                         .color(brand::SAND),
                                                 );
@@ -2370,17 +2416,17 @@ impl SwrcApp {
                                         ui.add_space(4.0);
                                         if confirm.as_deref() == Some(s.id.as_str()) {
                                             ui.label(
-                                                egui::RichText::new(format!(
+                                                egui::RichText::new(tr(format!(
                                                     "Remove \"{}\"? It goes to the save_backups folder, so it can be brought back.",
                                                     s.name
-                                                ))
+                                                )))
                                                 .color(brand::WARN),
                                             );
                                             ui.horizontal(|ui| {
-                                                if ui.button("Yes, remove it").clicked() {
+                                                if ui.button(t("Yes, remove it")).clicked() {
                                                     action = Some(("remove", s.id.clone()));
                                                 }
-                                                if ui.button("Keep it").clicked() {
+                                                if ui.button(t("Keep it")).clicked() {
                                                     action = Some(("keep", s.id.clone()));
                                                 }
                                             });
@@ -2390,17 +2436,17 @@ impl SwrcApp {
                                                 if ui.add(Self::big(label, brand::SAND).min_size(egui::vec2(150.0, 38.0))).clicked() {
                                                     action = Some(("play", s.id.clone()));
                                                 }
-                                                if ui.button("Rename").clicked() {
+                                                if ui.button(t("Rename")).clicked() {
                                                     action = Some(("rename", s.id.clone()));
                                                 }
                                                 if ui
-                                                    .button("Make a copy")
-                                                    .on_hover_text("A copy to try something without risking this save")
+                                                    .button(t("Make a copy"))
+                                                    .on_hover_text(t("A copy to try something without risking this save"))
                                                     .clicked()
                                                 {
                                                     action = Some(("copy", s.id.clone()));
                                                 }
-                                                if slots.slots.len() > 1 && ui.button("Remove").clicked() {
+                                                if slots.slots.len() > 1 && ui.button(t("Remove")).clicked() {
                                                     action = Some(("ask_remove", s.id.clone()));
                                                 }
                                             });
@@ -2415,18 +2461,18 @@ impl SwrcApp {
                 ui.horizontal(|ui| {
                     if ui
                         .add(Self::big("+  New save", brand::TEAL))
-                        .on_hover_text("Start the game from the beginning, keeping your other saves")
+                        .on_hover_text(t("Start the game from the beginning, keeping your other saves"))
                         .clicked()
                     {
                         action = Some(("new", String::new()));
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(t("Cancel")).clicked() {
                         action = Some(("cancel", String::new()));
                     }
                     if backups.is_none()
                         && ui
-                            .button("Restore a backup…")
-                            .on_hover_text("Homeport copies your saves before each session, before sync or an import replaces one, and when you remove one")
+                            .button(t("Restore a backup…"))
+                            .on_hover_text(t("Homeport copies your saves before each session, before sync or an import replaces one, and when you remove one"))
                             .clicked()
                     {
                         action = Some(("backups", String::new()));
@@ -2435,26 +2481,26 @@ impl SwrcApp {
                 if let Some(list) = &backups {
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new(if list.is_empty() {
+                        egui::RichText::new(tr(if list.is_empty() {
                             "No backups yet: Homeport makes one each time you play."
                         } else {
                             "A backup comes back as a new save beside the others: nothing you have now is replaced."
-                        })
+                        }))
                         .size(13.0)
                         .color(brand::MUTED),
                     );
                     egui::ScrollArea::vertical().id_salt("backups").max_height(180.0).show(ui, |ui| {
                         for b in list {
                             ui.horizontal(|ui| {
-                                if ui.button("Restore").clicked() {
+                                if ui.button(t("Restore")).clicked() {
                                     action = Some(("restore", b.dir.display().to_string()));
                                 }
-                                ui.label(egui::RichText::new(format!("{}, {}", b.save, ago_text(b.at))).color(brand::TEXT));
-                                ui.label(egui::RichText::new(format!("({})", b.why)).size(12.0).color(brand::MUTED));
+                                ui.label(egui::RichText::new(tr(format!("{}, {}", b.save, ago_text(b.at)))).color(brand::TEXT));
+                                ui.label(egui::RichText::new(tr(format!("({})", b.why))).size(12.0).color(brand::MUTED));
                             });
                         }
                     });
-                    if ui.button("Close backups").clicked() {
+                    if ui.button(t("Close backups")).clicked() {
                         action = Some(("backups_close", String::new()));
                     }
                 }
@@ -2464,7 +2510,7 @@ impl SwrcApp {
                     // Linked: whether all matches, when it last synced, and
                     // Sync now.
                     if let Some((words, good)) = &step {
-                        ui.label(egui::RichText::new(words).strong().color(if *good { brand::TEAL } else { brand::SAND }));
+                        ui.label(egui::RichText::new(tr(words)).strong().color(if *good { brand::TEAL } else { brand::SAND }));
                     }
                     ui.horizontal_wrapped(|ui| {
                         for p in &links {
@@ -2473,13 +2519,13 @@ impl SwrcApp {
                             } else {
                                 format!("last synced {}", ago_text(p.last_sync))
                             };
-                            ui.label(egui::RichText::new(format!("🔄  Linked with {}: {when}", p.name)).color(brand::TEAL));
+                            ui.label(egui::RichText::new(tr(format!("🔄  Linked with {}: {when}", p.name))).color(brand::TEAL));
                             if p.older_link() {
-                                ui.label(egui::RichText::new(net::LINK_AGAIN).size(12.0).color(brand::WARN)).on_hover_text(net::HOW_TO_LINK_AGAIN);
+                                ui.label(egui::RichText::new(tr(net::LINK_AGAIN)).size(12.0).color(brand::WARN)).on_hover_text(tr(net::HOW_TO_LINK_AGAIN));
                             }
                             if ui
-                                .small_button("Unlink")
-                                .on_hover_text("Stop syncing with this computer (your saves stay as they are)")
+                                .small_button(t("Unlink"))
+                                .on_hover_text(t("Stop syncing with this computer (your saves stay as they are)"))
                                 .clicked()
                             {
                                 action = Some(("unlink", p.id.clone()));
@@ -2489,20 +2535,20 @@ impl SwrcApp {
                     ui.horizontal(|ui| {
                         if syncing {
                             ui.spinner();
-                            ui.label("Syncing…");
+                            ui.label(t("Syncing…"));
                         } else if ui.add(Self::big("Sync now", brand::TEAL).min_size(egui::vec2(130.0, 34.0))).clicked() {
                             action = Some(("sync_now", String::new()));
                         }
                         ui.label(
-                            egui::RichText::new("It also syncs by itself whenever both are on the same Wi-Fi or VPN.")
+                            egui::RichText::new(t("It also syncs by itself whenever both are on the same Wi-Fi or VPN."))
                                 .size(12.0)
                                 .color(brand::MUTED),
                         );
                     });
-                    ui.collapsing(egui::RichText::new("Away from home").size(12.0).color(brand::MUTED), |ui| {
+                    ui.collapsing(egui::RichText::new(t("Away from home")).size(12.0).color(brand::MUTED), |ui| {
                         ui.label(
                             egui::RichText::new(
-                                "Before you leave, check that saves are up to date. To sync from elsewhere, use a VPN such as Tailscale on both computers: after one sync at home with it on, they find each other by themselves. With another VPN, type the other computer's address in it:",
+                                t("Before you leave, check that saves are up to date. To sync from elsewhere, use a VPN such as Tailscale on both computers: after one sync at home with it on, they find each other by themselves. With another VPN, type the other computer's address in it:"),
                             )
                             .size(12.0)
                             .color(brand::MUTED),
@@ -2510,34 +2556,34 @@ impl SwrcApp {
                         for p in &links {
                             let text = places.entry(p.id.clone()).or_insert_with(|| p.typed.join(", "));
                             ui.horizontal(|ui| {
-                                ui.label(&p.name);
-                                let r = ui.add(egui::TextEdit::singleline(text).hint_text("address").desired_width(220.0));
+                                ui.label(tr(&p.name));
+                                let r = ui.add(egui::TextEdit::singleline(text).hint_text(t("address")).desired_width(220.0));
                                 text_menu(&r, text);
-                                if *text != p.typed.join(", ") && ui.button("Keep").clicked() {
+                                if *text != p.typed.join(", ") && ui.button(t("Keep")).clicked() {
                                     action = Some(("places", p.id.clone()));
                                 }
                             });
                         }
                     });
                 } else if sync_on {
-                    ui.label(egui::RichText::new("🔄  Your saves sync through a shared folder.").color(brand::TEAL));
+                    ui.label(egui::RichText::new(t("🔄  Your saves sync through a shared folder.")).color(brand::TEAL));
                 } else if !sync_open && ui.add(Self::big("🔄  Use your saves on another computer too", brand::TEAL)).clicked() {
                     action = Some(("sync_open", String::new()));
                 }
                 if !sync_note.is_empty() {
-                    ui.label(egui::RichText::new(&sync_note).size(13.0).color(brand::SAND));
+                    ui.label(egui::RichText::new(tr(&sync_note)).size(13.0).color(brand::SAND));
                 }
                 if sync_open && links.is_empty() && !sync_on {
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new("Link your two computers once (a PC and a Steam Deck, say). Both need Homeport, on the same Wi-Fi.")
+                        egui::RichText::new(t("Link your two computers once (a PC and a Steam Deck, say). Both need Homeport, on the same Wi-Fi."))
                             .color(brand::TEXT),
                     );
                     match &link_code {
                         Some(code) => {
-                            ui.label(egui::RichText::new("On your other computer, open Choose a save, click \"Enter a code\" and type:").color(brand::MUTED));
+                            ui.label(egui::RichText::new(t("On your other computer, open Choose a save, click \"Enter a code\" and type:")).color(brand::MUTED));
                             ui.label(
-                                egui::RichText::new(net::code_words(code))
+                                egui::RichText::new(tr(net::code_words(code)))
                                     .size(44.0)
                                     .strong()
                                     .monospace()
@@ -2545,17 +2591,17 @@ impl SwrcApp {
                             );
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(egui::RichText::new("Waiting for your other computer… (the code works for 5 minutes)").color(brand::MUTED));
+                                ui.label(egui::RichText::new(t("Waiting for your other computer… (the code works for 5 minutes)")).color(brand::MUTED));
                             });
-                            ui.label(egui::RichText::new(OLDER_HOMEPORT).size(12.0).color(brand::MUTED));
+                            ui.label(egui::RichText::new(tr(OLDER_HOMEPORT)).size(12.0).color(brand::MUTED));
                             if cfg!(windows) {
                                 ui.label(
-                                    egui::RichText::new("If Windows asks whether Homeport may use the network, click Allow.")
+                                    egui::RichText::new(t("If Windows asks whether Homeport may use the network, click Allow."))
                                         .size(12.0)
                                         .color(brand::MUTED),
                                 );
                             }
-                            if ui.button("Cancel").clicked() {
+                            if ui.button(t("Cancel")).clicked() {
                                 action = Some(("code_cancel", String::new()));
                             }
                         }
@@ -2563,15 +2609,15 @@ impl SwrcApp {
                             ui.horizontal_wrapped(|ui| {
                                 if ui
                                     .add(Self::big("Show a code", brand::TEAL))
-                                    .on_hover_text("This computer shows 8 numbers; you type them on the other one")
+                                    .on_hover_text(t("This computer shows 8 numbers; you type them on the other one"))
                                     .clicked()
                                 {
                                     action = Some(("code_show", String::new()));
                                 }
-                                ui.label(egui::RichText::new("or").color(brand::MUTED));
+                                ui.label(egui::RichText::new(t("or")).color(brand::MUTED));
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut link_input)
-                                        .hint_text("8 numbers")
+                                        .hint_text(t("8 numbers"))
                                         .desired_width(110.0)
                                         .font(egui::TextStyle::Heading),
                                 );
@@ -2582,13 +2628,13 @@ impl SwrcApp {
                             });
                             ui.add_space(4.0);
                             ui.collapsing(
-                                egui::RichText::new("Other ways (Syncthing, OneDrive, Dropbox)").size(12.0).color(brand::MUTED),
+                                egui::RichText::new(t("Other ways (Syncthing, OneDrive, Dropbox)")).size(12.0).color(brand::MUTED),
                                 |ui| {
                                     ui.horizontal_wrapped(|ui| {
-                                        if has_syncthing && ui.button("Link with Syncthing").clicked() {
+                                        if has_syncthing && ui.button(t("Link with Syncthing")).clicked() {
                                             action = Some(("syncthing", String::new()));
                                         }
-                                        if ui.button("Choose a shared folder").clicked() {
+                                        if ui.button(t("Choose a shared folder")).clicked() {
                                             action = Some(("sync_folder", String::new()));
                                         }
                                     });
@@ -3778,7 +3824,7 @@ impl SwrcApp {
                 }
                 // Offline: nothing stops play, a small note says so.
                 UpdateState::Failed(_) => {
-                    ui.label(egui::RichText::new("Couldn't check for updates.").small().color(brand::MUTED));
+                    ui.label(egui::RichText::new(t("Couldn't check for updates.")).small().color(brand::MUTED));
                     return;
                 }
                 _ => return,
@@ -3793,18 +3839,18 @@ impl SwrcApp {
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new(text).color(brand::TEXT));
+                ui.label(egui::RichText::new(tr(text)).color(brand::TEXT));
                 if let Some(r) = install {
                     ui.horizontal(|ui| {
-                        if ui.button(if again { "Try again" } else { "Update now" }).clicked() {
+                        if ui.button(tr(if again { "Try again" } else { "Update now" })).clicked() {
                             self.install_update(r.clone());
                         }
-                        if recommended.is_none() && ui.button("Later").clicked() {
+                        if recommended.is_none() && ui.button(t("Later")).clicked() {
                             self.later(&r.version);
                         }
                     });
                 }
-                if restart && ui.button("Restart Homeport now").clicked() {
+                if restart && ui.button(t("Restart Homeport now")).clicked() {
                     self.restart(ui.ctx());
                 }
             });
@@ -3929,8 +3975,8 @@ impl SwrcApp {
             ui.add_space(6.0);
             let label = if self.queue.waiting.is_empty() { "Cancel" } else { "Cancel all" };
             if ui
-                .button(label)
-                .on_hover_text("Stops preparing. Your saves stay, and Prepare game carries on where it stopped.")
+                .button(tr(label))
+                .on_hover_text(t("Stops preparing. Your saves stay, and Prepare game carries on where it stopped."))
                 .clicked()
             {
                 self.cancel_prepare();
@@ -3944,18 +3990,21 @@ impl SwrcApp {
         ui.horizontal(|ui| {
             ui.spinner();
             if *count > 1 {
-                ui.label(egui::RichText::new(format!("Step {} of {count}: {title}", index + 1)).strong().color(brand::TEXT));
+                ui.label(egui::RichText::new(tr(format!("Step {} of {count}: {title}", index + 1))).strong().color(brand::TEXT));
             } else {
-                ui.label(egui::RichText::new(title.as_str()).strong().color(brand::TEXT));
+                ui.label(egui::RichText::new(tr(title.as_str())).strong().color(brand::TEXT));
             }
-            ui.label(format!("· {} elapsed", duration_text(elapsed)));
+            ui.label(tr(format!("· {} elapsed", duration_text(elapsed))));
         });
         let Some(p) = &self.phase else { return };
         let (name, remarks) = phase_text(&p.phase);
         let in_phase = p.started.elapsed();
-        let fraction = if p.total > 0 { (p.done as f32 / p.total as f32).clamp(0.0, 1.0) } else { 0.0 };
-        let mut text = if p.total > 0 {
+        let fraction = p.fraction();
+        let mut text = if p.total > 0 && !(p.uncounted() && in_phase >= Duration::from_secs(2)) {
             format!("{name}: {:.0}%", fraction * 100.0)
+        } else if p.total > 0 || in_phase >= Duration::from_secs(2) {
+            // At 100% and still at it, or without a count: its seconds.
+            format!("{name} · {}", duration_text(in_phase))
         } else {
             name.to_owned()
         };
@@ -3974,8 +4023,7 @@ impl SwrcApp {
             _ => None,
         };
         if let Some(left) = tail {
-            let files = if left == 1 { "file is".to_string() } else { format!("{left} files are") };
-            text.push_str(&format!(" · the last {files} large and can take several minutes"));
+            text.push_str(&if left == 1 { " · the last file is large and can take several minutes".to_owned() } else { format!(" · the last {left} files are large and can take several minutes") });
         } else if p.phase != "analyze" && p.done < p.total {
             let t = match self.files {
                 Some((done, _)) if p.phase == "compile" => compile_time_left(done, p.left(), fraction),
@@ -3985,36 +4033,36 @@ impl SwrcApp {
                 text.push_str(&t);
             }
         }
-        let bar = egui::ProgressBar::new(fraction).text(text);
-        ui.add(if p.total == 0 || p.phase == "analyze" { bar.animate(true) } else { bar });
+        let bar = egui::ProgressBar::new(fraction).text(tr(text));
+        ui.add(if p.uncounted() || p.phase == "analyze" { bar.animate(true) } else { bar });
         if p.phase == "compile"
             && let Some((level, gb)) = self.memory_limited
         {
             let color = if level >= 2 { brand::WARN } else { brand::TEXT };
-            ui.label(egui::RichText::new(memory_note(level, gb)).color(color));
+            ui.label(egui::RichText::new(tr(memory_note(level, gb))).color(color));
         }
         if p.phase == "compile"
             && let Some((at, waiting)) = self.pc_files
         {
-            ui.label(pc_note(at, waiting));
+            ui.label(tr(pc_note(at, waiting)));
         }
         if let Some(note) = self.compiling_note() {
-            ui.label(note);
+            ui.label(tr(note));
             // Counted up every second, not only when swrc says.
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
         let remark = remarks[(in_phase.as_secs() / 8) as usize % remarks.len()];
-        ui.weak(remark);
+        ui.weak(tr(remark));
     }
 
     /// Shared shader caches (warm-up lists): the switch, on unless the
     /// player turns it off.
     fn warmshare_ui(&mut self, ui: &mut egui::Ui) {
         let before = self.warmshare.clone();
-        ui.checkbox(&mut self.warmshare.on, "Share shader caches with other players");
+        ui.checkbox(&mut self.warmshare.on, t("Share shader caches with other players"));
         ui.label(
             egui::RichText::new(
-                "On unless you untick it. Shares only each game's build id and the list of shader pipelines it built, and gets other players' lists, so new areas stutter less the first time. No saves, no game files, no names. The server sees your internet address while it answers, as any website does, and doesn't keep it. Without internet, games start as usual.",
+                t("On unless you untick it. Shares only each game's build id and the list of shader pipelines it built, and gets other players' lists, so new areas stutter less the first time. No saves, no game files, no names. The server sees your internet address while it answers, as any website does, and doesn't keep it. Without internet, games start as usual."),
             )
             .size(12.0)
             .color(brand::MUTED),
@@ -4025,7 +4073,7 @@ impl SwrcApp {
             && let Some(url) = warmshare::server_of(&self.warmshare, std::env::var("SWRC_WARMSHARE_URL").ok().as_deref())
             && url != warmshare::DEFAULT_SERVER
         {
-            ui.label(egui::RichText::new(format!("Server: {url}")).size(12.0).color(brand::MUTED));
+            ui.label(egui::RichText::new(tr(format!("Server: {url}"))).size(12.0).color(brand::MUTED));
         }
         if self.warmshare != before
             && let Err(e) = warmshare::save(&self.warmshare)
@@ -4093,15 +4141,92 @@ impl SwrcApp {
         }
     }
 
+    /// Homeport's language setting: the system language of every game
+    /// (language.rs).
+    fn language_ui(&mut self, ui: &mut egui::Ui) {
+        let now = language::system();
+        let mut pick = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t("Language"));
+            egui::ComboBox::from_id_salt("system-language").selected_text(tr(language::name(now))).show_ui(ui, |ui| {
+                for (code, name) in language::choices() {
+                    if ui.selectable_label(code == now, tr(name)).clicked() {
+                        pick = Some(code);
+                    }
+                }
+            });
+        });
+        ui.label(
+            egui::RichText::new(t("Homeport's own words, and the language of Homeport's console: games that follow the console's language start in it, or in the closest one they have. Each game can have its own under Advanced on its page."))
+                .size(12.0)
+                .color(brand::MUTED),
+        );
+        if let Some(code) = pick.filter(|c| *c != now) {
+            let words = language::set_system(code).unwrap_or_else(|e| e);
+            self.say(words);
+        }
+        // Homeport's words in another language than the games' (cheap to
+        // have: language.json's "app").
+        let app = language::app();
+        let choices = language::app_choices();
+        let mut pick_app = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t("Homeport's words"));
+            let shown = choices.iter().find(|c| c.0 == app).map_or(String::new(), |c| c.1.clone());
+            egui::ComboBox::from_id_salt("app-language").selected_text(tr(shown)).show_ui(ui, |ui| {
+                for (code, name) in &choices {
+                    if ui.selectable_label(*code == app, tr(name)).clicked() {
+                        pick_app = Some(*code);
+                    }
+                }
+            });
+        });
+        if let Some(code) = pick_app.filter(|c| *c != app) {
+            let words = language::set_app(code).unwrap_or_else(|e| e);
+            self.say(words);
+        }
+    }
+
+    /// Advanced > Language: the game's own, or Homeport's setting.
+    fn game_language_ui(&mut self, ui: &mut egui::Ui, game: &Path) {
+        ui.label(egui::RichText::new(t("Language")).strong());
+        let own = language::for_game(game);
+        let homeport = format!("Use Homeport's setting ({})", language::name(language::system()));
+        let mut pick: Option<Option<&'static str>> = None;
+        egui::ComboBox::from_id_salt(("game-language", game))
+            .selected_text(tr(own.map_or(homeport.clone(), |c| language::name(c).to_owned())))
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(own.is_none(), tr(&homeport)).clicked() {
+                    pick = Some(None);
+                }
+                for (code, name) in language::choices() {
+                    if ui.selectable_label(own == Some(code), tr(name)).clicked() {
+                        pick = Some(Some(code));
+                    }
+                }
+            });
+        let has = language::game_has(game);
+        let mut about = format!("{}.", language::about(game));
+        if !has.is_empty() {
+            about += &format!(" Its languages: {}.", has.join(", "));
+        }
+        about += " Some games ask for their language at the start of a new game, or have it in their own options.";
+        ui.label(egui::RichText::new(tr(about)).size(12.0).color(brand::MUTED));
+        if let Some(code) = pick.filter(|c| *c != own) {
+            let words = language::set_game(game, code).unwrap_or_else(|e| e);
+            self.say(words);
+        }
+    }
+
     /// Game stats: the switch, off unless the player turns it on.
     fn stats_ui(&mut self, ui: &mut egui::Ui) {
         let mut on = self.stats_on;
-        if ui.checkbox(&mut on, gamestats::SWITCH).changed() {
+        if ui.checkbox(&mut on, tr(gamestats::SWITCH)).changed() {
             let words = self.set_stats(on);
             self.say(words);
         }
-        ui.label(egui::RichText::new(gamestats::SWITCH_MORE).size(12.0).color(brand::MUTED));
-        if ui.button(gamestats::SEE).clicked() {
+        ui.label(egui::RichText::new(tr(gamestats::SWITCH_MORE)).size(12.0).color(brand::MUTED));
+        if ui.button(tr(gamestats::SEE)).clicked() {
             self.stats_ask = Some(StatsAsk { example: true, asking: false });
         }
     }
@@ -4141,7 +4266,7 @@ impl SwrcApp {
                 // (Skip closes it, as its close button does: no answer.)
                 skip = !ask.example && flow::header(ui, place.filter(|_| ask.asking));
                 if ask.example {
-                    ui.label(egui::RichText::new(gamestats::EXAMPLE).color(brand::TEXT));
+                    ui.label(egui::RichText::new(tr(gamestats::EXAMPLE)).color(brand::TEXT));
                     ui.add_space(6.0);
                     // (Room left for the words under it, which consent 3 made longer.)
                     let most = (ctx.content_rect().height() - 340.0).max(120.0);
@@ -4150,20 +4275,20 @@ impl SwrcApp {
                         ui.label(egui::RichText::new(gamestats::example()).monospace().size(11.5).color(brand::SAND));
                     });
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(gamestats::EXAMPLE_MORE).size(12.0).color(brand::MUTED));
+                    ui.label(egui::RichText::new(tr(gamestats::EXAMPLE_MORE)).size(12.0).color(brand::MUTED));
                     ui.add_space(10.0);
                     back = ui.add(Self::big(if ask.asking { "Back" } else { "Close" }, brand::MUTED)).clicked();
                     return;
                 }
-                ui.label(egui::RichText::new(gamestats::QUESTION).size(15.0).color(brand::TEXT));
+                ui.label(egui::RichText::new(tr(gamestats::QUESTION)).size(15.0).color(brand::TEXT));
                 ui.add_space(6.0);
                 ui.label(look::strong(gamestats::NEVER, 15.0).color(brand::TEXT));
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(gamestats::LATER).size(12.0).color(brand::MUTED));
+                ui.label(egui::RichText::new(tr(gamestats::LATER)).size(12.0).color(brand::MUTED));
                 ui.add_space(10.0);
                 // First for a controller: a button still held down from
                 // before answers nothing.
-                if ui.button(gamestats::SEE).clicked() {
+                if ui.button(tr(gamestats::SEE)).clicked() {
                     ask.example = true;
                 }
                 ui.add_space(12.0);
@@ -4192,14 +4317,16 @@ impl SwrcApp {
     }
 
     fn path_row(ui: &mut egui::Ui, label: &str, value: &mut String, browse: impl FnOnce(&mut String)) {
-        ui.label(label);
+        ui.label(tr(label));
         // Leave room for the Browse button beside the text box.
         ui.horizontal(|ui| {
-            let button = 104.0;
+            // (Measured: "Browse…" is longer in some languages.)
+            let words = ui.painter().layout_no_wrap(t("Browse…").to_owned(), egui::TextStyle::Button.resolve(ui.style()), egui::Color32::WHITE).size().x;
+            let button = (words + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x + 24.0).max(104.0);
             let width = (ui.available_width() - button).max(120.0);
             let resp = ui.add(egui::TextEdit::singleline(value).desired_width(width));
             text_menu(&resp, value);
-            if ui.button("Browse…").clicked() {
+            if ui.button(t("Browse…")).clicked() {
                 browse(value);
             }
         });
@@ -4238,14 +4365,14 @@ impl SwrcApp {
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        number.to_string(),
+                        tr(number.to_string()),
                         look::bold(15.0),
                         brand::NAVY,
                     );
                     ui.add_space(4.0);
                     ui.label(look::strong(title, 18.0).color(brand::TEXT));
                 });
-                ui.label(egui::RichText::new(hint).color(brand::MUTED));
+                ui.label(egui::RichText::new(tr(hint)).color(brand::MUTED));
                 ui.add_space(6.0);
                 contents(ui);
             });
@@ -4266,10 +4393,10 @@ impl SwrcApp {
     /// Advanced > Mods: the game's mods, each on or off (most people never
     /// open it).
     fn mods_ui(&mut self, ui: &mut egui::Ui, game: &Path) {
-        crate::couch::header(ui, egui::CollapsingHeader::new(egui::RichText::new("Advanced").color(brand::MUTED)).id_salt("advanced-mods"), |ui| {
+        crate::couch::header(ui, egui::CollapsingHeader::new(egui::RichText::new(t("Advanced")).color(brand::MUTED)).id_salt("advanced-mods"), |ui| {
             // A title of several programs: what Play starts.
             if !start::choices(game).is_empty() {
-                ui.label(egui::RichText::new("Start with").strong());
+                ui.label(egui::RichText::new(t("Start with")).strong());
                 let mut chosen = None;
                 Self::start_choices(ui, game, &mut chosen);
                 if let Some(index) = chosen {
@@ -4282,47 +4409,49 @@ impl SwrcApp {
                 ui.add_space(6.0);
             }
             if sixty::offered(game) {
-                ui.label(egui::RichText::new("Frame rate").strong());
+                ui.label(egui::RichText::new(t("Frame rate")).strong());
                 let mut on = sixty::on(game);
-                if ui.checkbox(&mut on, "60 fps (experimental)").changed() {
+                if ui.checkbox(&mut on, t("60 fps (experimental)")).changed() {
                     let words = sixty::set(game, on).map_or_else(|e| e, str::to_owned);
                     self.say(words);
                 }
                 ui.label(
-                    egui::RichText::new(sixty::about(game))
+                    egui::RichText::new(tr(sixty::about(game)))
                         .size(12.0)
                         .color(brand::MUTED),
                 );
                 ui.add_space(6.0);
             }
-            ui.label(egui::RichText::new("Mods").strong());
+            self.game_language_ui(ui, game);
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(t("Mods")).strong());
             ui.label(
                 egui::RichText::new(
-                    "Mods replace the game's files (button pictures, textures, text) or patch its code (60 fps patches and the like). Add a mod's folder as you downloaded and unpacked it: one with a romfs folder in it, or .ips/.pchtxt code patches (in exefs or atmosphere\\exefs_patches). Mods lower in the list win when two change the same file. File changes apply the next time the game starts; code patches when the game is prepared again.",
+                    t("Mods replace the game's files (button pictures, textures, text) or patch its code (60 fps patches and the like). Add a mod's folder as you downloaded and unpacked it: one with a romfs folder in it, or .ips/.pchtxt code patches (in exefs or atmosphere\\exefs_patches). Mods lower in the list win when two change the same file. File changes apply the next time the game starts; code patches when the game is prepared again."),
                 )
                 .size(12.0)
                 .color(brand::MUTED),
             );
             ui.label(
-                egui::RichText::new("Code patches can do anything a program can do on this computer: read and change your files, or go online. Only use ones you trust, from people you trust.")
+                egui::RichText::new(t("Code patches can do anything a program can do on this computer: read and change your files, or go online. Only use ones you trust, from people you trust."))
                     .size(12.0)
                     .color(brand::WARN),
             );
             ui.add_space(4.0);
             if let Some(why) = mods::refused(game) {
-                ui.label(egui::RichText::new(why).color(brand::WARN));
+                ui.label(egui::RichText::new(tr(why)).color(brand::WARN));
             }
             let mut mods = mods::list(game);
             let mut changed = false;
             let mut remove = None;
             let n = mods.len();
             if n == 0 {
-                ui.label(egui::RichText::new("No mods.").color(brand::MUTED));
+                ui.label(egui::RichText::new(t("No mods.")).color(brand::MUTED));
             }
             for i in 0..n {
                 ui.horizontal(|ui| {
                     let m = &mut mods[i];
-                    if ui.checkbox(&mut m.on, &m.name).changed() {
+                    if ui.checkbox(&mut m.on, tr(&m.name)).changed() {
                         changed = true;
                     }
                     let mut what = Vec::new();
@@ -4334,22 +4463,22 @@ impl SwrcApp {
                     }
                     match &m.patches {
                         Err(e) => {
-                            ui.label(egui::RichText::new("(its code patches can't be read)").size(12.0).color(brand::WARN)).on_hover_text(e);
+                            ui.label(egui::RichText::new(t("(its code patches can't be read)")).size(12.0).color(brand::WARN)).on_hover_text(tr(e));
                         }
                         Ok(_) if what.is_empty() => {
-                            ui.label(egui::RichText::new("(no romfs folder or code patches: changes nothing)").size(12.0).color(brand::WARN));
+                            ui.label(egui::RichText::new(t("(no romfs folder or code patches: changes nothing)")).size(12.0).color(brand::WARN));
                         }
                         Ok(_) => {
-                            ui.label(egui::RichText::new(format!("({})", what.join(", "))).size(12.0).color(brand::MUTED));
+                            ui.label(egui::RichText::new(tr(format!("({})", what.join(", ")))).size(12.0).color(brand::MUTED));
                         }
                     }
-                    if ui.add_enabled(i > 0, egui::Button::new("Up").small()).on_hover_text("Earlier: other mods win over it").clicked() {
+                    if ui.add_enabled(i > 0, egui::Button::new(t("Up")).small()).on_hover_text(t("Earlier: other mods win over it")).clicked() {
                         mods.swap(i, i - 1);
                         changed = true;
-                    } else if ui.add_enabled(i + 1 < n, egui::Button::new("Down").small()).on_hover_text("Later: it wins over the mods above").clicked() {
+                    } else if ui.add_enabled(i + 1 < n, egui::Button::new(t("Down")).small()).on_hover_text(t("Later: it wins over the mods above")).clicked() {
                         mods.swap(i, i + 1);
                         changed = true;
-                    } else if ui.small_button("Remove").clicked() {
+                    } else if ui.small_button(t("Remove")).clicked() {
                         remove = Some(mods[i].name.clone());
                     }
                 });
@@ -4361,15 +4490,15 @@ impl SwrcApp {
             // ones on now aren't the ones it was prepared with.
             match mods::code_state(game, &mods) {
                 mods::CodeState::Changed => {
-                    ui.label(egui::RichText::new(format!("Code patches changed: Prepare again to apply them.{}", mods::quick_note(game))).color(brand::WARN));
+                    ui.label(egui::RichText::new(tr(format!("Code patches changed: Prepare again to apply them.{}", mods::quick_note(game)))).color(brand::WARN));
                 }
                 mods::CodeState::Current { unmatched, left_out } => {
                     for (f, why) in left_out {
-                        ui.label(egui::RichText::new(format!("{f} was left out: {why}.")).size(12.0).color(brand::WARN));
+                        ui.label(egui::RichText::new(tr(format!("{f} was left out: {why}."))).size(12.0).color(brand::WARN));
                     }
                     for f in unmatched {
                         ui.label(
-                            egui::RichText::new(format!("{f} matches none of this game's code (it's for another version or game), so it changes nothing."))
+                            egui::RichText::new(tr(format!("{f} matches none of this game's code (it's for another version or game), so it changes nothing.")))
                                 .size(12.0)
                                 .color(brand::WARN),
                         );
@@ -4386,8 +4515,8 @@ impl SwrcApp {
             if let Some((_, name)) = self.mods_remove.clone() {
                 self.mods_remove_drawn = true;
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new(format!("Delete the mod {name} and its files from the game's mods folder? This can't be undone.")).color(brand::WARN));
-                    if ui.button("Delete").clicked() {
+                    ui.label(egui::RichText::new(tr(format!("Delete the mod {name} and its files from the game's mods folder? This can't be undone."))).color(brand::WARN));
+                    if ui.button(t("Delete")).clicked() {
                         let said = match mods::remove(game, &name) {
                             Ok(()) => format!("Removed {name}."),
                             Err(e) => e,
@@ -4395,7 +4524,7 @@ impl SwrcApp {
                         self.mods_say(game, said);
                         self.mods_remove = None;
                     }
-                    if ui.button("Keep it").clicked() {
+                    if ui.button(t("Keep it")).clicked() {
                         self.mods_remove = None;
                     }
                 });
@@ -4422,8 +4551,8 @@ impl SwrcApp {
             }
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(self.mods_adding.is_none(), egui::Button::new("Add a mod folder…"))
-                    .on_hover_text("Copies the folder into the game's mods folder")
+                    .add_enabled(self.mods_adding.is_none(), egui::Button::new(t("Add a mod folder…")))
+                    .on_hover_text(t("Copies the folder into the game's mods folder"))
                     .clicked()
                 {
                     if pick::controller_only() {
@@ -4434,7 +4563,7 @@ impl SwrcApp {
                     }
                 }
                 // No file manager in Game Mode.
-                if !pick::controller_only() && ui.button("Open mods folder").on_hover_text("Mod folders put here by hand show up in the list, turned on").clicked() {
+                if !pick::controller_only() && ui.button(t("Open mods folder")).on_hover_text(t("Mod folders put here by hand show up in the list, turned on")).clicked() {
                     let dir = mods::dir(game);
                     let _ = std::fs::create_dir_all(&dir);
                     let _ = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(&dir).spawn();
@@ -4465,7 +4594,7 @@ impl SwrcApp {
 
     fn note(ui: &mut egui::Ui, text: &str) {
         if !text.is_empty() {
-            ui.label(egui::RichText::new(pick::words(text)).color(brand::SAND));
+            ui.label(egui::RichText::new(tr(pick::words(text))).color(brand::SAND));
         }
     }
 
@@ -4555,8 +4684,8 @@ impl SwrcApp {
                 ui.set_width(440.0_f32.min(ctx.content_rect().width() - 80.0));
                 ui.label(
                     egui::RichText::new(
-                        "Each profile is one player, as on a Switch: the same in every game and on your linked computers. \
-                         When a game starts you choose who's playing, then one of their saves.",
+                        t("Each profile is one player, as on a Switch: the same in every game and on your linked computers. \
+                         When a game starts you choose who's playing, then one of their saves."),
                     )
                     .size(12.0)
                     .color(brand::MUTED),
@@ -4571,44 +4700,44 @@ impl SwrcApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                let pic = profile_pic(ui, p.avatar, p.colour, p.look, 26.0).on_hover_text(format!(
+                                let pic = profile_pic(ui, p.avatar, p.colour, p.look, 26.0).on_hover_text(tr(format!(
                                     "{}: click for the next picture",
                                     swrc_profiles::avatar::NAMES[p.avatar as usize % swrc_profiles::avatar::NAMES.len()]
-                                ));
+                                )));
                                 if pic.clicked() {
                                     ops.push(Op::Avatar(p.id, (p.avatar + 1) % swrc_profiles::avatar::COUNT));
                                 }
-                                if profile_dot(ui, p.colour, 7.0).on_hover_text("Change the colour").clicked() {
+                                if profile_dot(ui, p.colour, 7.0).on_hover_text(t("Change the colour")).clicked() {
                                     let at = swrc_profiles::COLOURS.iter().position(|c| *c == p.colour).map(|i| i + 1).unwrap_or(0);
                                     ops.push(Op::Colour(p.id, swrc_profiles::COLOURS[at % swrc_profiles::COLOURS.len()]));
                                 }
                                 if editing == Some(p.id) {
                                     let r = ui.add(egui::TextEdit::singleline(&mut edit_text).desired_width(180.0).char_limit(32));
                                     text_menu(&r, &mut edit_text);
-                                    if ui.button("Save name").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                    if ui.button(t("Save name")).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                         ops.push(Op::Rename(p.id, edit_text.clone()));
                                         stop_edit = true;
                                     }
                                 } else {
                                     ui.vertical(|ui| {
-                                        ui.label(egui::RichText::new(&p.name).size(16.0).strong().color(brand::TEXT));
+                                        ui.label(egui::RichText::new(tr(&p.name)).size(16.0).strong().color(brand::TEXT));
                                         let when = if p.last_played == 0 || p.last_game.is_empty() {
                                             "Not played yet".to_owned()
                                         } else {
                                             format!("Last played {} {}", p.last_game, ago_text(p.last_played))
                                         };
-                                        ui.label(egui::RichText::new(when).size(12.0).color(brand::MUTED));
+                                        ui.label(egui::RichText::new(tr(when)).size(12.0).color(brand::MUTED));
                                     });
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if shown.len() > 1
                                             && ui
-                                                .small_button("Remove")
-                                                .on_hover_text("Removes it from this computer only; its saves stay")
+                                                .small_button(t("Remove"))
+                                                .on_hover_text(t("Removes it from this computer only; its saves stay"))
                                                 .clicked()
                                         {
                                             ops.push(Op::Hide(p.id));
                                         }
-                                        if ui.small_button("Rename").clicked() {
+                                        if ui.small_button(t("Rename")).clicked() {
                                             start_edit = Some((p.id, p.name.clone()));
                                         }
                                     });
@@ -4618,19 +4747,19 @@ impl SwrcApp {
                                 let look = p.look.unwrap_or(swrc_profiles::avatar::DEFAULT_LOOK);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.add_space(54.0);
-                                    ui.label(egui::RichText::new("Customise").size(11.0).color(brand::MUTED));
+                                    ui.label(egui::RichText::new(t("Customise")).size(11.0).color(brand::MUTED));
                                     let body = swrc_profiles::avatar::look_body(look);
                                     if ui
-                                        .small_button(egui::RichText::new(swrc_profiles::avatar::BODY_NAMES[body as usize]).color(brand::TEAL))
-                                        .on_hover_text("Switch between boy and girl")
+                                        .small_button(egui::RichText::new(tr(swrc_profiles::avatar::BODY_NAMES[body as usize])).color(brand::TEAL))
+                                        .on_hover_text(t("Switch between boy and girl"))
                                         .clicked()
                                     {
                                         ops.push(Op::Look(p.id, swrc_profiles::avatar::with_look_body(look, body + 1)));
                                     }
                                     let hair = swrc_profiles::avatar::look_hair(look);
                                     if ui
-                                        .small_button(egui::RichText::new(format!("Hair {}", hair + 1)).color(brand::TEAL))
-                                        .on_hover_text("Next hair style")
+                                        .small_button(egui::RichText::new(tr(format!("Hair {}", hair + 1))).color(brand::TEAL))
+                                        .on_hover_text(t("Next hair style"))
                                         .clicked()
                                     {
                                         ops.push(Op::Look(p.id, swrc_profiles::avatar::with_look_hair(look, hair + 1)));
@@ -4638,9 +4767,9 @@ impl SwrcApp {
                                     let hair_colour = swrc_profiles::avatar::look_hair_colour(look);
                                     if ui
                                         .small_button(
-                                            egui::RichText::new(swrc_profiles::avatar::HAIR_COLOUR_NAMES[hair_colour as usize]).color(brand::TEAL),
+                                            egui::RichText::new(tr(swrc_profiles::avatar::HAIR_COLOUR_NAMES[hair_colour as usize])).color(brand::TEAL),
                                         )
-                                        .on_hover_text("Next hair colour")
+                                        .on_hover_text(t("Next hair colour"))
                                         .clicked()
                                     {
                                         ops.push(Op::Look(
@@ -4651,9 +4780,9 @@ impl SwrcApp {
                                     let skin = swrc_profiles::avatar::look_skin(look);
                                     if ui
                                         .small_button(
-                                            egui::RichText::new(swrc_profiles::avatar::SKIN_NAMES[skin as usize]).color(brand::TEAL),
+                                            egui::RichText::new(tr(swrc_profiles::avatar::SKIN_NAMES[skin as usize])).color(brand::TEAL),
                                         )
-                                        .on_hover_text("Next skin tone")
+                                        .on_hover_text(t("Next skin tone"))
                                         .clicked()
                                     {
                                         ops.push(Op::Look(p.id, swrc_profiles::avatar::with_look_skin(look, skin + 1)));
@@ -4670,12 +4799,12 @@ impl SwrcApp {
                 let removed: Vec<&swrc_profiles::Profile> = store.profiles.iter().filter(|p| p.hidden).collect();
                 if !removed.is_empty() {
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new("Removed from this computer").size(12.0).color(brand::MUTED));
+                    ui.label(egui::RichText::new(t("Removed from this computer")).size(12.0).color(brand::MUTED));
                     for p in removed {
                         ui.horizontal(|ui| {
                             profile_pic(ui, p.avatar, p.colour, p.look, 9.0);
-                            ui.label(egui::RichText::new(&p.name).size(12.0).color(brand::MUTED));
-                            if shown.len() < swrc_profiles::MAX && ui.small_button("Bring back").clicked() {
+                            ui.label(egui::RichText::new(tr(&p.name)).size(12.0).color(brand::MUTED));
+                            if shown.len() < swrc_profiles::MAX && ui.small_button(t("Bring back")).clicked() {
                                 ops.push(Op::Show(p.id, p.name.clone()));
                             }
                         });
@@ -4786,7 +4915,7 @@ impl SwrcApp {
             .show(ctx, |ui| {
                 ui.set_width(480.0);
                 ui.label(
-                    egui::RichText::new("One computer hosts; everyone else joins it. Then just play: visit with a Dodo Code as usual.")
+                    egui::RichText::new(t("One computer hosts; everyone else joins it. Then just play: visit with a Dodo Code as usual."))
                         .color(brand::TEXT),
                 );
                 ui.add_space(10.0);
@@ -4794,25 +4923,25 @@ impl SwrcApp {
                     Self::hosting_part(ui, address, vpn.as_deref(), &mut host_at, &mut choice);
                     if !note.is_empty() {
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new(&note).color(brand::SAND));
+                        ui.label(egui::RichText::new(tr(&note)).color(brand::SAND));
                     }
                     return;
                 }
                 // Join: servers on this network, as big buttons.
-                ui.label(egui::RichText::new("JOIN A FRIEND").size(13.0).strong().color(brand::MUTED));
+                ui.label(egui::RichText::new(t("JOIN A FRIEND")).size(13.0).strong().color(brand::MUTED));
                 match &found {
                     None => {
                         ui.horizontal(|ui| {
                             // No spinner: it would draw all the time the window is open.
-                            ui.label("🔍");
-                            ui.label(egui::RichText::new("Looking on your Wi-Fi…").color(brand::MUTED));
+                            ui.label(t("🔍"));
+                            ui.label(egui::RichText::new(t("Looking on your Wi-Fi…")).color(brand::MUTED));
                         });
                     }
                     Some(list) => {
                         let others: Vec<_> = list.iter().filter(|f| me.is_none_or(|ip| !f.addr.starts_with(&format!("{ip}:")))).collect();
                         if others.is_empty() {
                             ui.label(
-                                egui::RichText::new("No one is hosting on your Wi-Fi yet. On the computer that hosts, pick Host for friends first.")
+                                egui::RichText::new(t("No one is hosting on your Wi-Fi yet. On the computer that hosts, pick Host for friends first."))
                                     .size(12.0)
                                     .color(brand::MUTED),
                             );
@@ -4826,17 +4955,17 @@ impl SwrcApp {
                                 choice = Some(online::Mode::Join { name: f.name.clone(), addr: f.addr.clone(), pin: f.pin.clone(), key: f.key.clone() });
                             }
                         }
-                        if ui.small_button("Look again").clicked() {
+                        if ui.small_button(t("Look again")).clicked() {
                             again = true;
                         }
                     }
                 }
                 ui.add_space(4.0);
-                ui.collapsing(egui::RichText::new("Friend not on your Wi-Fi? Paste the invite they sent").size(12.0).color(brand::MUTED), |ui| {
+                ui.collapsing(egui::RichText::new(t("Friend not on your Wi-Fi? Paste the invite they sent")).size(12.0).color(brand::MUTED), |ui| {
                     ui.horizontal(|ui| {
-                        let r = ui.add(egui::TextEdit::singleline(&mut addr).hint_text("invite or address").desired_width(330.0));
+                        let r = ui.add(egui::TextEdit::singleline(&mut addr).hint_text(t("invite or address")).desired_width(330.0));
                         text_menu(&r, &mut addr);
-                        if ui.add_enabled(!addr.trim().is_empty(), egui::Button::new("Join")).clicked() {
+                        if ui.add_enabled(!addr.trim().is_empty(), egui::Button::new(t("Join"))).clicked() {
                             typed = Some(addr.clone());
                         }
                     });
@@ -4845,9 +4974,9 @@ impl SwrcApp {
                 ui.separator();
                 ui.add_space(6.0);
                 // Host: one button.
-                ui.label(egui::RichText::new("OR HOST").size(13.0).strong().color(brand::MUTED));
+                ui.label(egui::RichText::new(t("OR HOST")).size(13.0).strong().color(brand::MUTED));
                 ui.label(
-                    egui::RichText::new("Pick this on one computer only. It runs the server while it's on, even with Homeport closed.")
+                    egui::RichText::new(t("Pick this on one computer only. It runs the server while it's on, even with Homeport closed."))
                         .size(12.0)
                         .color(brand::MUTED),
                 );
@@ -4856,14 +4985,14 @@ impl SwrcApp {
                 }
                 if cfg!(windows) {
                     ui.label(
-                        egui::RichText::new("If Windows asks whether Homeport may use the network, click Allow.")
+                        egui::RichText::new(t("If Windows asks whether Homeport may use the network, click Allow."))
                             .size(12.0)
                             .color(brand::MUTED),
                     );
                 }
                 if !note.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(&note).color(brand::SAND));
+                    ui.label(egui::RichText::new(tr(&note)).color(brand::SAND));
                 }
             });
         self.online_addr = addr;
@@ -4896,74 +5025,74 @@ impl SwrcApp {
     /// The online window while this computer hosts: the invite, and what
     /// friends in other homes need.
     fn hosting_part(ui: &mut egui::Ui, address: &str, vpn: Option<&str>, typed: &mut String, choice: &mut Option<online::Mode>) {
-        let small = |t: String| egui::RichText::new(t).size(12.0).color(brand::MUTED);
+        let small = |t: String| egui::RichText::new(tr(t)).size(12.0).color(brand::MUTED);
         let host = |a: &str| Some(online::Mode::Host { address: a.trim().to_owned() });
         let said = egui::Id::new("players-anew");
-        ui.label(egui::RichText::new("YOU ARE HOSTING").size(13.0).strong().color(brand::MUTED));
+        ui.label(egui::RichText::new(t("YOU ARE HOSTING")).size(13.0).strong().color(brand::MUTED));
         if online::is_vpn(address) {
-            ui.label("Everyone joins with the invite, over your VPN: friends on your Wi-Fi too.");
+            ui.label(t("Everyone joins with the invite, over your VPN: friends on your Wi-Fi too."));
         } else {
-            ui.label("Friends on your Wi-Fi find this computer by themselves.");
+            ui.label(t("Friends on your Wi-Fi find this computer by themselves."));
         }
         ui.add_space(6.0);
         if !address.is_empty() {
-            ui.label(format!("Friends in other homes join {address}."));
+            ui.label(tr(format!("Friends in other homes join {address}.")));
             if let Some(invite) = online::invite(address) {
                 ui.horizontal(|ui| {
                     if ui.add(Self::big("Copy invite", brand::TEAL).min_size(egui::vec2(140.0, 34.0))).clicked() {
                         ui.ctx().copy_text(invite.clone());
                     }
-                    ui.label(small("Send it to them; they paste it under Play online.".into()));
+                    ui.label(tr(small("Send it to them; they paste it under Play online.".into())));
                 });
-                ui.label(small("Only send it to people you want to play with: whoever has it can join. They need Homeport 0.4.4 or newer.".into()));
+                ui.label(tr(small("Only send it to people you want to play with: whoever has it can join. They need Homeport 0.4.4 or newer.".into())));
             }
-            if ui.small_button("Only my Wi-Fi again").clicked() {
+            if ui.small_button(t("Only my Wi-Fi again")).clicked() {
                 *choice = host("");
             }
             ui.add_space(6.0);
         }
-        crate::couch::header(ui, egui::CollapsingHeader::new("Friends in other homes").default_open(address.is_empty() && vpn.is_some()), |ui| {
-            ui.label(egui::RichText::new("With a VPN (easiest)").strong().color(brand::TEXT));
-            ui.label(small("Everyone who plays needs the same VPN, such as Tailscale, switched on. Nothing to change on your router.".into()));
+        crate::couch::header(ui, egui::CollapsingHeader::new(t("Friends in other homes")).default_open(address.is_empty() && vpn.is_some()), |ui| {
+            ui.label(egui::RichText::new(t("With a VPN (easiest)")).strong().color(brand::TEXT));
+            ui.label(tr(small("Everyone who plays needs the same VPN, such as Tailscale, switched on. Nothing to change on your router.".into())));
             match vpn {
-                Some(ip) if ip != address && ui.button(format!("Use this computer's VPN address ({ip})")).clicked() => {
+                Some(ip) if ip != address && ui.button(tr(format!("Use this computer's VPN address ({ip})"))).clicked() => {
                     *choice = host(ip);
                 }
                 _ => {}
             }
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("Without a VPN").strong().color(brand::TEXT));
+            ui.label(egui::RichText::new(t("Without a VPN")).strong().color(brand::TEXT));
             let udp = online::UDP_PORTS.map(|p| p.to_string()).join(", ");
             let here = online::lan_ip().map(|ip| ip.to_string()).unwrap_or_default();
-            ui.label(small(format!(
+            ui.label(tr(small(format!(
                 "In your router's settings, forward TCP port {} and UDP ports {udp} to this computer ({here}). Then anyone on the internet can reach this server (only the invite signs them in): remove them when you're done. Some providers don't allow this; use a VPN then.",
                 online::HTTPS_PORT
-            )));
-            ui.label(small("Then type your home's internet address (your router shows it), or the VPN address if it isn't above:".into()));
+            ))));
+            ui.label(tr(small("Then type your home's internet address (your router shows it), or the VPN address if it isn't above:".into())));
             ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(typed).hint_text("address").desired_width(220.0));
+                let r = ui.add(egui::TextEdit::singleline(typed).hint_text(t("address")).desired_width(220.0));
                 text_menu(&r, typed);
-                if ui.add_enabled(!typed.trim().is_empty() && typed.trim() != address, egui::Button::new("Use this address")).clicked() {
+                if ui.add_enabled(!typed.trim().is_empty() && typed.trim() != address, egui::Button::new(t("Use this address"))).clicked() {
                     *choice = host(typed);
                 }
             });
         });
-        crate::couch::header(ui, egui::CollapsingHeader::new("Who can join"), |ui| {
+        crate::couch::header(ui, egui::CollapsingHeader::new(t("Who can join")), |ui| {
             let mut on = online::old_invites();
-            if ui.checkbox(&mut on, "Let in friends who joined before Homeport 0.4.4").changed() {
+            if ui.checkbox(&mut on, t("Let in friends who joined before Homeport 0.4.4")).changed() {
                 online::set_old_invites(on);
             }
-            ui.label(small("Older Homeports and older invites have no key: with this on, whoever finds this server can sign in. Send everyone a new invite, then switch it off.".into()));
-            if ui.small_button("Let players sign in anew").on_hover_text("The server knows every player again, so that nobody can play as someone else. A friend with a new computer or lost settings can't sign in until you press this.").clicked() {
+            ui.label(tr(small("Older Homeports and older invites have no key: with this on, whoever finds this server can sign in. Send everyone a new invite, then switch it off.".into())));
+            if ui.small_button(t("Let players sign in anew")).on_hover_text(t("The server knows every player again, so that nobody can play as someone else. A friend with a new computer or lost settings can't sign in until you press this.")).clicked() {
                 let words = online::forget_players().err().unwrap_or_else(|| "Done: everyone can sign in again.".into());
                 ui.data_mut(|d| d.insert_temp(said, words));
             }
             if let Some(words) = ui.data(|d| d.get_temp::<String>(said)) {
-                ui.label(small(words));
+                ui.label(tr(small(words)));
             }
         });
         ui.add_space(6.0);
-        ui.label(small("To join someone else instead, turn online play off first.".into()));
+        ui.label(tr(small("To join someone else instead, turn online play off first.".into())));
     }
 
     /// Link another computer: show a code here, or type the other's code.
@@ -4987,16 +5116,16 @@ impl SwrcApp {
                 ui.set_width(460.0);
                 ui.label(
                     egui::RichText::new(
-                        "Your saves will follow you between this computer and another one (a Steam Deck, say). Both need Homeport and the same Wi-Fi.",
+                        t("Your saves will follow you between this computer and another one (a Steam Deck, say). Both need Homeport and the same Wi-Fi."),
                     )
                     .color(brand::TEXT),
                 );
                 ui.add_space(10.0);
                 match &code {
                     Some(c) => {
-                        ui.label(egui::RichText::new("On the other computer, click \"Link another computer\", then type these numbers:").color(brand::MUTED));
+                        ui.label(egui::RichText::new(t("On the other computer, click \"Link another computer\", then type these numbers:")).color(brand::MUTED));
                         ui.label(
-                            egui::RichText::new(net::code_words(c))
+                            egui::RichText::new(tr(net::code_words(c)))
                                 .size(48.0)
                                 .strong()
                                 .monospace()
@@ -5004,35 +5133,35 @@ impl SwrcApp {
                         );
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(egui::RichText::new("Waiting for the other computer… (5 minutes)").color(brand::MUTED));
+                            ui.label(egui::RichText::new(t("Waiting for the other computer… (5 minutes)")).color(brand::MUTED));
                         });
-                        ui.label(egui::RichText::new(OLDER_HOMEPORT).size(12.0).color(brand::MUTED));
+                        ui.label(egui::RichText::new(tr(OLDER_HOMEPORT)).size(12.0).color(brand::MUTED));
                         if cfg!(windows) {
                             ui.label(
-                                egui::RichText::new("If Windows asks whether Homeport may use the network, click Allow.")
+                                egui::RichText::new(t("If Windows asks whether Homeport may use the network, click Allow."))
                                     .size(12.0)
                                     .color(brand::MUTED),
                             );
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(t("Cancel")).clicked() {
                             action = Some("cancel");
                         }
                     }
                     None => {
-                        ui.label(egui::RichText::new("1. On ONE computer, click Show a code.").strong().color(brand::TEXT));
+                        ui.label(egui::RichText::new(t("1. On ONE computer, click Show a code.")).strong().color(brand::TEXT));
                         if ui.add(Self::big("Show a code", brand::TEAL)).clicked() {
                             action = Some("show");
                         }
                         ui.add_space(10.0);
                         ui.label(
-                            egui::RichText::new("2. On the OTHER computer, type that code here:")
+                            egui::RichText::new(t("2. On the OTHER computer, type that code here:"))
                                 .strong()
                                 .color(brand::TEXT),
                         );
                         ui.horizontal(|ui| {
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut input)
-                                    .hint_text("8 numbers")
+                                    .hint_text(t("8 numbers"))
                                     .desired_width(140.0)
                                     .font(egui::TextStyle::Heading),
                             );
@@ -5045,25 +5174,25 @@ impl SwrcApp {
                 }
                 if !note.is_empty() {
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new(&note).color(brand::SAND));
+                    ui.label(egui::RichText::new(tr(&note)).color(brand::SAND));
                 }
                 for p in net::peers().iter().filter(|p| p.older_link()) {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(format!("{}: {}", p.name, net::LINK_AGAIN)).color(brand::WARN)).on_hover_text(net::HOW_TO_LINK_AGAIN);
+                    ui.label(egui::RichText::new(tr(format!("{}: {}", p.name, net::LINK_AGAIN))).color(brand::WARN)).on_hover_text(tr(net::HOW_TO_LINK_AGAIN));
                 }
                 // (A Deck asks others to compile; nobody asks it.)
                 if !steam_deck() {
                     ui.add_space(10.0);
                     ui.separator();
                     let mut on = net::let_compile();
-                    if ui.checkbox(&mut on, "Let linked computers compile on this PC").changed()
+                    if ui.checkbox(&mut on, t("Let linked computers compile on this PC")).changed()
                         && let Err(e) = net::set_let_compile(on)
                     {
                         trouble = Some(e);
                     }
                     ui.label(
                         egui::RichText::new(
-                            "For a Steam Deck, say: it prepares games many times faster when this PC does the compiling. Leave it off if you don't need it: linked computers could then only sync saves. Code they send is compiled, never run here.",
+                            t("For a Steam Deck, say: it prepares games many times faster when this PC does the compiling. Leave it off if you don't need it: linked computers could then only sync saves. Code they send is compiled, never run here."),
                         )
                         .size(12.0)
                         .color(brand::MUTED),
@@ -5152,10 +5281,10 @@ impl SwrcApp {
             .show(ctx, |ui| {
                 ui.set_width(420.0);
                 ui.label(
-                    egui::RichText::new(format!(
+                    egui::RichText::new(tr(format!(
                         "Delete the converted {name}? This frees its space. Your saves stay, and Prepare game makes it again ({}).",
                         prepare_time()
-                    ))
+                    )))
                     .color(brand::TEXT),
                 );
                 ui.add_space(10.0);
@@ -5163,7 +5292,7 @@ impl SwrcApp {
                     if ui.add(Self::big("Delete build", brand::WARN)).clicked() {
                         answer = Some(true);
                     }
-                    if ui.button("Keep it").clicked() {
+                    if ui.button(t("Keep it")).clicked() {
                         answer = Some(false);
                     }
                 });
@@ -5201,12 +5330,12 @@ impl SwrcApp {
             .frame(egui::Frame::window(&ctx.style()).fill(brand::PANEL).inner_margin(egui::Margin::same(18)))
             .show(ctx, |ui| {
                 ui.set_width(560.0);
-                ui.label(egui::RichText::new("What happened, and what were you doing just before?").color(brand::TEXT));
+                ui.label(egui::RichText::new(t("What happened, and what were you doing just before?")).color(brand::TEXT));
                 ui.add(
                     egui::TextEdit::multiline(&mut self.report_text)
                         .desired_width(f32::INFINITY)
                         .desired_rows(5)
-                        .hint_text("For example: the screen went black when I walked into the museum, right after talking to Blathers."),
+                        .hint_text(t("For example: the screen went black when I walked into the museum, right after talking to Blathers.")),
                 );
                 ui.add_space(6.0);
                 let marks = report::marked(&folder).len();
@@ -5215,29 +5344,29 @@ impl SwrcApp {
                 } else {
                     "The moments you marked in the game are included."
                 };
-                ui.label(egui::RichText::new(tip).color(brand::MUTED));
+                ui.label(egui::RichText::new(tr(tip)).color(brand::MUTED));
                 ui.add_space(6.0);
                 ui.checkbox(
                     &mut self.report_save,
-                    "Include a copy of my save (lets us load the same spot; it shows your character's and island's names, and an issue page is public)",
+                    t("Include a copy of my save (lets us load the same spot; it shows your character's and island's names, and an issue page is public)"),
                 );
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("The report will hold:").color(brand::TEXT));
+                ui.label(egui::RichText::new(t("The report will hold:")).color(brand::TEXT));
                 for line in report::contents(&folder, self.report_save) {
-                    ui.label(egui::RichText::new(format!("  •  {line}")).color(brand::MUTED));
+                    ui.label(egui::RichText::new(tr(format!("  •  {line}"))).color(brand::MUTED));
                 }
                 ui.label(
-                    egui::RichText::new("Never your keys or the game's files. Your user name is taken out of file paths. Nothing is sent until you send the file yourself.")
+                    egui::RichText::new(t("Never your keys or the game's files. Your user name is taken out of file paths. Nothing is sent until you send the file yourself."))
                         .color(brand::MUTED),
                 );
                 ui.add_space(8.0);
-                if ui.button(egui::RichText::new("Make the report").strong().color(brand::TEXT)).clicked() {
+                if ui.button(egui::RichText::new(t("Make the report")).strong().color(brand::TEXT)).clicked() {
                     self.report_done = Some(report::build(&folder, &self.report_text, &self.log, self.report_save));
                 }
                 match &self.report_done {
                     Some(Ok(path)) => {
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new(format!("Made {}", path.display())).color(brand::TEAL));
+                        ui.label(egui::RichText::new(tr(format!("Made {}", path.display()))).color(brand::TEAL));
                         let how = match report::address() {
                             Some(_) if pick::controller_only() => {
                                 "On a phone or computer, open this page and attach the file (Desktop Mode's file manager finds it in the folder above):"
@@ -5245,22 +5374,22 @@ impl SwrcApp {
                             Some(_) => "Open the report page and attach this file.",
                             None => "Send this file to whoever you got Homeport from.",
                         };
-                        ui.label(egui::RichText::new(how).color(brand::TEXT));
+                        ui.label(egui::RichText::new(tr(how)).color(brand::TEXT));
                         // Game Mode: no file manager or browser to open; the
                         // address to type on a phone or computer instead.
                         if pick::controller_only() {
                             if let Some(url) = report::address() {
-                                ui.label(egui::RichText::new(url).size(17.0).strong().color(brand::SAND));
+                                ui.label(egui::RichText::new(tr(url)).size(17.0).strong().color(brand::SAND));
                             }
                         } else {
                             ui.horizontal(|ui| {
-                                if ui.button("Show the file").clicked()
+                                if ui.button(t("Show the file")).clicked()
                                     && let Some(dir) = path.parent()
                                 {
                                     let _ = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(dir).spawn();
                                 }
                                 if let Some(url) = report::address()
-                                    && ui.button("Open the report page").clicked()
+                                    && ui.button(t("Open the report page")).clicked()
                                 {
                                     ctx.open_url(egui::OpenUrl::new_tab(url));
                                 }
@@ -5268,14 +5397,14 @@ impl SwrcApp {
                         }
                     }
                     Some(Err(e)) => {
-                        ui.label(egui::RichText::new(format!("Could not make the report: {e}")).color(brand::WARN));
+                        ui.label(egui::RichText::new(tr(format!("Could not make the report: {e}"))).color(brand::WARN));
                     }
                     None => {}
                 }
                 if discord::address().is_some() && !matches!(self.report_done, Some(Ok(_))) {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Not sure it's a bug?").color(brand::MUTED));
+                        ui.label(egui::RichText::new(t("Not sure it's a bug?")).color(brand::MUTED));
                         self.discord_link(ui, "Ask on Discord", 14.0);
                     });
                 }
@@ -5290,17 +5419,17 @@ impl SwrcApp {
     /// button for when they are done (`clicked`: 5).
     fn again_steps(ui: &mut egui::Ui, a: &repeat::Again, clicked: &mut Option<u8>) {
         egui::Frame::new().fill(brand::CARD).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-            ui.label(egui::RichText::new(format!("It stopped the same way {} times with these files.", a.times)).strong().color(brand::WARN));
+            ui.label(egui::RichText::new(tr(format!("It stopped the same way {} times with these files.", a.times))).strong().color(brand::WARN));
             if !a.what.is_empty() {
-                ui.label(egui::RichText::new(&a.what).color(brand::TEXT));
+                ui.label(egui::RichText::new(tr(&a.what)).color(brand::TEXT));
             }
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("Preparing again won't change that. Do this first:").color(brand::TEXT));
+            ui.label(egui::RichText::new(t("Preparing again won't change that. Do this first:")).color(brand::TEXT));
             for (i, step) in a.steps.iter().enumerate() {
-                ui.label(egui::RichText::new(format!("{}. {step}", i + 1)).color(brand::TEXT));
+                ui.label(egui::RichText::new(tr(format!("{}. {step}", i + 1))).color(brand::TEXT));
             }
             ui.add_space(6.0);
-            if ui.small_button("I've done these steps").on_hover_text("Brings back Prepare game").clicked() {
+            if ui.small_button(t("I've done these steps")).on_hover_text(t("Brings back Prepare game")).clicked() {
                 *clicked = Some(5);
             }
         });
@@ -5355,30 +5484,30 @@ impl SwrcApp {
                 let a = &notice.advice;
                 ui.label(look::strong(&a.what, 17.0).color(brand::TEXT));
                 ui.add_space(7.0);
-                ui.label(egui::RichText::new(format!("{} {}", if a.known { "Why:" } else { "What Homeport knows:" }, a.cause)).color(brand::SAND));
+                ui.label(egui::RichText::new(format!("{} {}", if a.known { t("Why:") } else { t("What Homeport knows:") }, tr(&a.cause))).color(brand::SAND));
                 // The program's own words, when they add to the cause.
                 if let Some(cause) = notice.cause.as_ref().filter(|c| !a.cause.contains(c.as_str()) && c.len() < 600) {
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(format!("Homeport said: {cause}")).size(12.0).color(brand::MUTED));
+                    ui.label(egui::RichText::new(tr(format!("Homeport said: {cause}"))).size(12.0).color(brand::MUTED));
                 }
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new("What to do:").strong().color(brand::TEXT));
+                ui.label(egui::RichText::new(t("What to do:")).strong().color(brand::TEXT));
                 for (index, step) in a.steps.iter().enumerate() {
-                    ui.label(egui::RichText::new(format!("{}. {step}", index + 1)).color(brand::TEXT));
+                    ui.label(egui::RichText::new(tr(format!("{}. {step}", index + 1))).color(brand::TEXT));
                 }
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new(a.help()).color(brand::MUTED));
+                ui.label(egui::RichText::new(tr(a.help())).color(brand::MUTED));
                 // B15: says which sent log a post in #help is about.
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("Support code:").color(brand::MUTED));
+                    ui.label(egui::RichText::new(t("Support code:")).color(brand::MUTED));
                     ui.label(look::strong(&notice.support, 16.0).color(brand::SAND));
-                    ui.label(egui::RichText::new("Say it when you ask for help: it finds the log you send, and nothing else.").size(12.0).color(brand::MUTED));
+                    ui.label(egui::RichText::new(t("Say it when you ask for help: it finds the log you send, and nothing else.")).size(12.0).color(brand::MUTED));
                 });
                 ui.add_space(12.0);
-                ui.checkbox(&mut notice.include_details, "Include details that help us fix it");
+                ui.checkbox(&mut notice.include_details, t("Include details that help us fix it"));
                 ui.label(
-                    egui::RichText::new("Off by default. When on, this adds game and system details plus the last 40 log lines.")
+                    egui::RichText::new(t("Off by default. When on, this adds game and system details plus the last 40 log lines."))
                         .size(12.0)
                         .color(brand::MUTED),
                 );
@@ -5403,11 +5532,11 @@ impl SwrcApp {
                 link_offer = Self::discord_offer_row(ui, linked);
                 if let Some(note) = notice.note {
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new(note).color(brand::SAND));
+                    ui.label(egui::RichText::new(tr(note)).color(brand::SAND));
                     // Game Mode opens no browser: where to post it, to type
                     // on a phone or computer.
                     if pick::controller_only() && note.contains("#error-reports") {
-                        ui.label(egui::RichText::new(errors::DISCORD_ERROR_CHANNEL_URL).size(15.0).strong().color(brand::TEXT));
+                        ui.label(egui::RichText::new(tr(errors::DISCORD_ERROR_CHANNEL_URL)).size(15.0).strong().color(brand::TEXT));
                     }
                 }
             });
@@ -5450,13 +5579,13 @@ impl SwrcApp {
                 Some(Err(e)) => format!("The log wasn't sent: {e}"),
             };
             ui.add_space(8.0);
-            ui.label(egui::RichText::new(said).color(brand::SAND));
+            ui.label(egui::RichText::new(tr(said)).color(brand::SAND));
             return;
         }
         let Some(text) = &notice.log_preview else { return };
         ui.add_space(10.0);
-        ui.label(egui::RichText::new(format!("Sent with support code {}.", notice.support)).strong().color(brand::SAND));
-        ui.label(egui::RichText::new("This is exactly what will be sent, with this error's report (the same kind of numbers game stats send). Your name, your computer's name, folders and file names, and network addresses are replaced by <user>, <computer>, <path> and <ip>. It goes only to the Homeport team's private channel and is deleted after 30 days.").size(12.0).color(brand::MUTED));
+        ui.label(egui::RichText::new(tr(format!("Sent with support code {}.", notice.support))).strong().color(brand::SAND));
+        ui.label(egui::RichText::new(t("This is exactly what will be sent, with this error's report (the same kind of numbers game stats send). Your name, your computer's name, folders and file names, and network addresses are replaced by <user>, <computer>, <path> and <ip>. It goes only to the Homeport team's private channel and is deleted after 30 days.")).size(12.0).color(brand::MUTED));
         egui::ScrollArea::vertical().max_height(260.0).stick_to_bottom(true).show(ui, |ui| {
             let mut shown = text.as_str();
             ui.add(egui::TextEdit::multiline(&mut shown).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
@@ -5500,17 +5629,17 @@ impl SwrcApp {
             .show(ctx, |ui| {
                 ui.set_width(480.0);
                 let words = "If an update ever gives this game trouble, it can stay on a version that works. Homeport and your other games still update.";
-                ui.label(egui::RichText::new(words).color(brand::TEXT));
+                ui.label(egui::RichText::new(tr(words)).color(brand::TEXT));
                 ui.add_space(10.0);
                 for c in runtimes::choices(&folder) {
-                    if ui.radio(c.now, egui::RichText::new(&c.label).size(15.0).color(brand::TEXT)).clicked() && !c.now {
+                    if ui.radio(c.now, egui::RichText::new(tr(&c.label)).size(15.0).color(brand::TEXT)).clicked() && !c.now {
                         chosen = Some(c.version);
                     }
-                    ui.indent(&c.label, |ui| ui.label(egui::RichText::new(&c.hint).color(brand::MUTED)));
+                    ui.indent(&c.label, |ui| ui.label(egui::RichText::new(tr(&c.hint)).color(brand::MUTED)));
                     ui.add_space(6.0);
                 }
                 let words = "Before an older version opens your saves, Homeport copies them to save_backups.";
-                ui.label(egui::RichText::new(words).color(brand::MUTED));
+                ui.label(egui::RichText::new(tr(words)).color(brand::MUTED));
             });
         if let Some(v) = chosen {
             self.use_version(&folder, v);
@@ -5552,14 +5681,14 @@ impl SwrcApp {
     /// to the one clicked.
     fn start_choices(ui: &mut egui::Ui, folder: &Path, chosen: &mut Option<u32>) {
         let words = "This collection's games each start from its menu. Play can start one of them directly instead (the same saves).";
-        ui.label(egui::RichText::new(words).color(brand::TEXT));
+        ui.label(egui::RichText::new(tr(words)).color(brand::TEXT));
         ui.add_space(10.0);
         for c in start::choices(folder) {
-            let r = ui.add_enabled(c.ready, egui::RadioButton::new(c.now, egui::RichText::new(&c.label).size(15.0).color(brand::TEXT)));
+            let r = ui.add_enabled(c.ready, egui::RadioButton::new(c.now, egui::RichText::new(tr(&c.label)).size(15.0).color(brand::TEXT)));
             if r.clicked() && !c.now {
                 *chosen = Some(c.index);
             }
-            ui.indent(&c.label, |ui| ui.label(egui::RichText::new(&c.hint).color(brand::MUTED)));
+            ui.indent(&c.label, |ui| ui.label(egui::RichText::new(tr(&c.hint)).color(brand::MUTED)));
             ui.add_space(6.0);
         }
     }
@@ -5594,8 +5723,8 @@ impl SwrcApp {
                 ui.set_width(520.0);
                 let row = |ui: &mut egui::Ui, k: &str, v: String| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new(format!("{k}:")).strong().color(brand::TEXT));
-                        ui.label(egui::RichText::new(v).color(brand::MUTED));
+                        ui.label(egui::RichText::new(tr(format!("{k}:"))).strong().color(brand::TEXT));
+                        ui.label(egui::RichText::new(tr(v)).color(brand::MUTED));
                     });
                 };
                 row(ui, "Folder", folder.display().to_string());
@@ -5610,14 +5739,14 @@ impl SwrcApp {
                 row(ui, "Saves", games::Slots::load(&folder).slots.len().to_string());
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if !pick::controller_only() && ui.button("Open its folder").clicked() {
+                    if !pick::controller_only() && ui.button(t("Open its folder")).clicked() {
                         let _ = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(&folder).spawn();
                     }
                     let can = !self.running && self.moving.is_none();
                     let copying = self.not_copying(&folder).and_then(|_| library::free_to_move(&folder)).err();
                     if ui
-                        .add_enabled(can && copying.is_none(), egui::Button::new("Move to another drive…"))
-                        .on_disabled_hover_text(copying.unwrap_or_else(|| "Not while a game is running or being prepared.".into()))
+                        .add_enabled(can && copying.is_none(), egui::Button::new(t("Move to another drive…")))
+                        .on_disabled_hover_text(tr(copying.unwrap_or_else(|| "Not while a game is running or being prepared.".into())))
                         .clicked()
                     {
                         self.move_note.clear();
@@ -5625,12 +5754,12 @@ impl SwrcApp {
                     }
                     let can = can && self.portable.is_none() && games::is_prepared(&folder);
                     if ui
-                        .add_enabled(can, egui::Button::new("Make a portable copy…"))
+                        .add_enabled(can, egui::Button::new(t("Make a portable copy…")))
                         .on_hover_text(
-                            "A folder with this game, its saves and the program that plays it, to play without Homeport \
-                             (on a USB drive, or another computer): you choose where it goes.",
+                            t("A folder with this game, its saves and the program that plays it, to play without Homeport \
+                             (on a USB drive, or another computer): you choose where it goes."),
                         )
-                        .on_disabled_hover_text("For a prepared game, and not while a game is running or being prepared.")
+                        .on_disabled_hover_text(t("For a prepared game, and not while a game is running or being prepared."))
                         .clicked()
                     {
                         self.portable_note = (folder.clone(), String::new());
@@ -5643,9 +5772,9 @@ impl SwrcApp {
                     }
                 });
                 if !self.sgdb_key.trim().is_empty() && self.portable.is_none() && games::is_prepared(&folder) {
-                    ui.checkbox(&mut self.portable_bring_key, "Bring my SteamGridDB key along").on_hover_text(
-                        "The portable copy keeps your SteamGridDB key, so its --add-to-steam gets the game's pictures without asking. \
-                         Anyone with the copy can read the key.",
+                    ui.checkbox(&mut self.portable_bring_key, t("Bring my SteamGridDB key along")).on_hover_text(
+                        t("The portable copy keeps your SteamGridDB key, so its --add-to-steam gets the game's pictures without asking. \
+                         Anyone with the copy can read the key."),
                     );
                 }
                 self.portable_ui(ui, &folder);
@@ -5654,11 +5783,11 @@ impl SwrcApp {
                 {
                     ui.add_space(6.0);
                     let f = if m.total > 0 { m.done as f32 / m.total as f32 } else { 0.0 };
-                    ui.add(egui::ProgressBar::new(f).text(format!("Moving: {} of {}", library::size_text(m.done), library::size_text(m.total))));
+                    ui.add(egui::ProgressBar::new(f).text(tr(format!("Moving: {} of {}", library::size_text(m.done), library::size_text(m.total)))));
                 }
                 if !self.move_note.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(&self.move_note).color(brand::MUTED));
+                    ui.label(egui::RichText::new(tr(&self.move_note)).color(brand::MUTED));
                 }
             });
         if !open {
@@ -5729,14 +5858,14 @@ impl SwrcApp {
                 if flow::header(ui, place.filter(|_| pick.purpose == PickFor::Library)) {
                     cancel = true;
                 }
-                ui.label(egui::RichText::new(&hint).color(brand::MUTED));
+                ui.label(egui::RichText::new(tr(&hint)).color(brand::MUTED));
                 ui.add_space(10.0);
                 if pick.drives.is_empty() {
-                    ui.label("No other drive to use.");
+                    ui.label(t("No other drive to use."));
                 }
                 for (i, d) in pick.drives.iter().enumerate() {
                     let used = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
-                    if ui.radio(pick.chosen == i, egui::RichText::new(d.label()).size(15.0)).clicked() {
+                    if ui.radio(pick.chosen == i, egui::RichText::new(tr(d.label())).size(15.0)).clicked() {
                         pick.chosen = i;
                     }
                     ui.add(egui::ProgressBar::new(used).desired_height(6.0).desired_width(500.0));
@@ -5744,7 +5873,7 @@ impl SwrcApp {
                 }
                 if let Some(d) = pick.drives.get(pick.chosen) {
                     ui.label(
-                        egui::RichText::new(format!("Games will go in {}", d.library().display()))
+                        egui::RichText::new(tr(format!("Games will go in {}", d.library().display())))
                             .size(12.0)
                             .color(brand::MUTED),
                     );
@@ -5759,7 +5888,7 @@ impl SwrcApp {
                     if ui.add_enabled(!pick.drives.is_empty(), Self::big(label, brand::TEAL)).clicked() {
                         choose = pick.drives.get(pick.chosen).map(library::Drive::library);
                     }
-                    if ui.button("Choose a folder…").clicked() {
+                    if ui.button(t("Choose a folder…")).clicked() {
                         if pick::controller_only() {
                             pick::ask(pick::Target::Library);
                         } else if let Some(p) = rfd::FileDialog::new().set_title("Choose a folder for your games").pick_folder() {
@@ -5768,11 +5897,11 @@ impl SwrcApp {
                     }
                     if gone.is_none()
                         && ui
-                            .button(if matches!(pick.purpose, PickFor::Library) {
+                            .button(tr(if matches!(pick.purpose, PickFor::Library) {
                                 "Keep it as it is"
                             } else {
                                 "Cancel"
-                            })
+                            }))
                             .clicked()
                     {
                         cancel = true;
@@ -5781,10 +5910,10 @@ impl SwrcApp {
                 if let Some(old) = &gone {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Use the folder next to Homeport").clicked() {
+                        if ui.button(t("Use the folder next to Homeport")).clicked() {
                             cancel = true;
                         }
-                        if ui.button("Make the old folder again").on_hover_text(old.as_str()).clicked() {
+                        if ui.button(t("Make the old folder again")).on_hover_text(tr(old.as_str())).clicked() {
                             choose = Some(PathBuf::from(old));
                         }
                     });
@@ -5907,7 +6036,7 @@ impl SwrcApp {
         ui.label(look::strong("Bring a game home", 32.0).color(egui::Color32::WHITE));
         ui.label(
             egui::RichText::new(
-                "Homeport turns a game you dumped from your own Switch into a native PC program. Fill in the steps, press Prepare game once, then play: at home on PC, on the go on Steam Deck.",
+                t("Homeport turns a game you dumped from your own Switch into a native PC program. Fill in the steps, press Prepare game once, then play: at home on PC, on the go on Steam Deck."),
             )
             .size(15.0)
             .color(egui::Color32::WHITE.gamma_multiply(0.85)),
@@ -6171,8 +6300,8 @@ impl SwrcApp {
                 });
                 ui.add_space(6.0);
                 match self.fonts_status() {
-                    Ok(t) => ui.label(egui::RichText::new(format!("✔  {t}")).color(brand::TEAL)),
-                    Err(t) => ui.label(egui::RichText::new(format!("!  {t}")).color(brand::WARN)),
+                    Ok(t) => ui.label(egui::RichText::new(tr(format!("✔  {t}"))).color(brand::TEAL)),
+                    Err(t) => ui.label(egui::RichText::new(tr(format!("!  {t}"))).color(brand::WARN)),
                 };
             });
             Self::step_card(ui, 2, "Your game", "The .xci you dumped from your own cartridge, or the .nsp from your account. Let Homeport look for it, or pick it yourself.", |ui| {
@@ -6183,7 +6312,8 @@ impl SwrcApp {
                     self.found_dlc = all.iter().filter(|p| dump_kind(p) == DumpKind::Dlc).cloned().collect();
                     let extras = match (self.found_updates.len(), self.found_dlc.len()) {
                         (0, 0) => String::new(),
-                        (u, d) => format!(" (and {u} update{}, {d} DLC)", if u == 1 { "" } else { "s" }),
+                        (1, d) => format!(" (and 1 update, {d} DLC)"),
+                        (u, d) => format!(" (and {u} updates, {d} DLC)"),
                     };
                     self.game_note = match self.found_games.len() {
                         0 => "No .nsp or .xci files in your emulators' game folders, Downloads, Desktop, Documents or Games. Use Browse to pick it.".to_owned(),
@@ -6202,7 +6332,7 @@ impl SwrcApp {
                 for g in self.found_games.clone() {
                     let name = g.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let chosen = self.nsp == g.display().to_string();
-                    if ui.selectable_label(chosen, format!("{name}   ({})", g.parent().map(|d| d.display().to_string()).unwrap_or_default())).clicked() {
+                    if ui.selectable_label(chosen, tr(format!("{name}   ({})", g.parent().map(|d| d.display().to_string()).unwrap_or_default()))).clicked() {
                         self.nsp = g.display().to_string();
                         self.extras.clear();
                         self.match_extras();
@@ -6212,7 +6342,7 @@ impl SwrcApp {
                     Self::browse_file(value, "Game dump", &["nsp", "xci"], pick::Target::Game);
                 });
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Updates and DLC (optional)").color(brand::TEXT));
+                ui.label(egui::RichText::new(t("Updates and DLC (optional)")).color(brand::TEXT));
                 let mut remove = None;
                 for (i, extra) in self.extras.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -6223,8 +6353,8 @@ impl SwrcApp {
                             DumpKind::Dlc => "DLC",
                             DumpKind::Game => "Game",
                         };
-                        ui.label(egui::RichText::new(format!("{name}  —  {kind}")).color(brand::MUTED)).on_hover_text(extra);
-                        if ui.small_button("Remove").clicked() {
+                        ui.label(egui::RichText::new(tr(format!("{name}  —  {kind}"))).color(brand::MUTED)).on_hover_text(tr(extra));
+                        if ui.small_button(t("Remove")).clicked() {
                             remove = Some(i);
                         }
                     });
@@ -6232,7 +6362,7 @@ impl SwrcApp {
                 if let Some(i) = remove {
                     self.extras.remove(i);
                 }
-                if ui.button("Add…").clicked() {
+                if ui.button(t("Add…")).clicked() {
                     if pick::controller_only() {
                         pick::ask(pick::Target::Extras);
                     } else if let Some(paths) = rfd::FileDialog::new().set_title("Updates and DLC").add_filter("NSP", &["nsp"]).pick_files() {
@@ -6241,21 +6371,21 @@ impl SwrcApp {
                 }
                 if let Some((text, ok)) = self.tested_note() {
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(text).color(if ok { brand::MUTED } else { brand::WARN }));
+                    ui.label(egui::RichText::new(tr(text)).color(if ok { brand::MUTED } else { brand::WARN }));
                 }
             });
             Self::step_card(ui, 3, "Where to keep your games", "Your games library: each game gets a folder here, with its saves (15 to 25 GB a game). Change it any time; games already prepared can move from their Properties.", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let root = self.games_root.trim().to_owned();
                     let free = library::free_at(Path::new(&root)).map(|f| format!("   {} free", library::size_text(f))).unwrap_or_default();
-                    ui.label(egui::RichText::new(&root).strong().color(brand::TEXT));
-                    ui.label(egui::RichText::new(free).color(brand::MUTED));
-                    if ui.button("Change…").clicked() {
+                    ui.label(egui::RichText::new(tr(&root)).strong().color(brand::TEXT));
+                    ui.label(egui::RichText::new(tr(free)).color(brand::MUTED));
+                    if ui.button(t("Change…")).clicked() {
                         self.open_library_pick(PickFor::Library);
                     }
                     if ui
-                        .button("Add a prepared game…")
-                        .on_hover_text("A game prepared before, for example restored from a backup or moved: no need to prepare it again")
+                        .button(t("Add a prepared game…"))
+                        .on_hover_text(t("A game prepared before, for example restored from a backup or moved: no need to prepare it again"))
                         .clicked()
                     {
                         if pick::controller_only() {
@@ -6267,8 +6397,8 @@ impl SwrcApp {
                 });
                 let mut portable = swrc_profiles::portable_dir().is_some();
                 if ui
-                    .checkbox(&mut portable, "Keep Homeport's settings in its own folder")
-                    .on_hover_text("Settings, profiles and controls go in a settings folder beside Homeport, so backing up Homeport's folder backs up everything")
+                    .checkbox(&mut portable, t("Keep Homeport's settings in its own folder"))
+                    .on_hover_text(t("Settings, profiles and controls go in a settings folder beside Homeport, so backing up Homeport's folder backs up everything"))
                     .changed()
                     && let Err(e) = self.set_portable(portable)
                 {
@@ -6278,8 +6408,10 @@ impl SwrcApp {
                 self.warmshare_ui(ui);
                 ui.add_space(4.0);
                 self.stats_ui(ui);
+                ui.add_space(4.0);
+                self.language_ui(ui);
                 if !self.output.trim().is_empty() {
-                    ui.label(egui::RichText::new(format!("This game's folder: {}", self.output.trim())).size(12.0).color(brand::MUTED));
+                    ui.label(egui::RichText::new(tr(format!("This game's folder: {}", self.output.trim()))).size(12.0).color(brand::MUTED));
                 }
             });
 
@@ -6305,13 +6437,13 @@ impl SwrcApp {
                 Self::note(ui, &self.save_note);
                 for (label, f) in self.found_saves.clone() {
                     let chosen = self.save_source == f.display().to_string();
-                    if ui.selectable_label(chosen, label).clicked() {
+                    if ui.selectable_label(chosen, tr(label)).clicked() {
                         self.save_source = f.display().to_string();
                     }
                 }
                 Self::path_row(ui, "Save folder (the game's save files, as JKSV or Checkpoint exports them)", &mut self.save_source, |v| Self::browse_folder(v, pick::Target::Save));
                 ui.add_space(4.0);
-                if ui.button("Import this save").clicked() {
+                if ui.button(t("Import this save")).clicked() {
                     self.save_note = match import_save(&self.output, Path::new(self.save_source.trim())) {
                         Ok(msg) => msg,
                         Err(e) => e,
@@ -6355,19 +6487,19 @@ impl SwrcApp {
             let mut fix = None;
             Self::step_card(ui, 5, "Prepare, then play", hint, |ui| {
                 if !prepared {
-                    ui.label(egui::RichText::new("Before you prepare").strong().color(brand::TEXT));
+                    ui.label(egui::RichText::new(t("Before you prepare")).strong().color(brand::TEXT));
                     ui.add_space(2.0);
                     fix = self.checklist_ui(ui, None);
                     ui.add_space(8.0);
                 }
                 if !cfg!(windows) {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Compile on:");
+                        ui.label(t("Compile on:"));
                         let here = if deck { "This Deck" } else { "This computer" };
                         let known = helpers.iter().any(|(id, _)| *id == compile_on);
                         if ui
                             .add_enabled(!running, egui::RadioButton::new(!known, here))
-                            .on_hover_text("Everything happens here. On a Steam Deck a big game takes hours: keep it plugged in and awake (overnight is best).")
+                            .on_hover_text(t("Everything happens here. On a Steam Deck a big game takes hours: keep it plugged in and awake (overnight is best)."))
                             .clicked()
                         {
                             compile_on.clear();
@@ -6375,7 +6507,7 @@ impl SwrcApp {
                         for (id, name) in &helpers {
                             if ui
                                 .add_enabled(!running, egui::RadioButton::new(compile_on == *id, format!("My PC ({name})")))
-                                .on_hover_text("This machine converts the game and sends its code to that PC, which compiles it many times faster and sends it back. Homeport (or its save sync helper) must be running there, on the same network, with a game prepared there once (that sets up its compiler).")
+                                .on_hover_text(t("This machine converts the game and sends its code to that PC, which compiles it many times faster and sends it back. Homeport (or its save sync helper) must be running there, on the same network, with a game prepared there once (that sets up its compiler)."))
                                 .clicked()
                             {
                                 compile_on = id.clone();
@@ -6383,8 +6515,8 @@ impl SwrcApp {
                         }
                         if helpers.is_empty()
                             && ui
-                                .small_button("Use my PC…")
-                                .on_hover_text("Have a PC with Homeport? Link it once and it can compile games for this machine many times faster.")
+                                .small_button(t("Use my PC…"))
+                                .on_hover_text(t("Have a PC with Homeport? Link it once and it can compile games for this machine many times faster."))
                                 .clicked()
                         {
                             open_link = true;
@@ -6401,8 +6533,8 @@ impl SwrcApp {
                     if again.is_none()
                         && ui
                         .add_enabled(blockers.is_empty(), Self::big(prepare, brand::TEAL))
-                        .on_hover_text("Extract, convert and build (the first time takes a while)")
-                        .on_disabled_hover_text(blockers.join("\n"))
+                        .on_hover_text(t("Extract, convert and build (the first time takes a while)"))
+                        .on_disabled_hover_text(tr(blockers.join("\n")))
                         .clicked()
                     {
                         clicked = Some(0);
@@ -6410,19 +6542,19 @@ impl SwrcApp {
                     if several
                         && ui
                             .add(Self::big("Prepare several…", brand::MUTED))
-                            .on_hover_text("Choose a few games set up here and prepare them one after another (overnight, say)")
+                            .on_hover_text(t("Choose a few games set up here and prepare them one after another (overnight, say)"))
                             .clicked()
                     {
                         clicked = Some(4);
                     }
-                    if ui.add_enabled(prepared, Self::big("▶  Play", brand::SAND)).on_disabled_hover_text("Prepare the game first").clicked() {
+                    if ui.add_enabled(prepared, Self::big("▶  Play", brand::SAND)).on_disabled_hover_text(t("Prepare the game first")).clicked() {
                         clicked = Some(1);
                     }
                     if steam_found
                         && ui
                             .add_enabled(prepared, Self::big("Add to Steam", brand::STEAM))
-                            .on_hover_text("Adds the game to your Steam library as a non-Steam game, to play from Big Picture or a Steam Deck's Game Mode")
-                            .on_disabled_hover_text("Prepare the game first")
+                            .on_hover_text(t("Adds the game to your Steam library as a non-Steam game, to play from Big Picture or a Steam Deck's Game Mode"))
+                            .on_disabled_hover_text(t("Prepare the game first"))
                             .clicked()
                     {
                         clicked = Some(2);
@@ -6430,8 +6562,8 @@ impl SwrcApp {
                     if !pick::controller_only()
                         && ui
                         .add_enabled(prepared, Self::big("Desktop shortcut", brand::MUTED))
-                        .on_hover_text("A shortcut on your desktop that starts the game")
-                        .on_disabled_hover_text("Prepare the game first")
+                        .on_hover_text(t("A shortcut on your desktop that starts the game"))
+                        .on_disabled_hover_text(t("Prepare the game first"))
                         .clicked()
                     {
                         clicked = Some(3);
@@ -6439,7 +6571,7 @@ impl SwrcApp {
                 });
                 if !blockers.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(pick::words(&format!("Before you can prepare the game:\n{}", blockers.join("\n")))).color(brand::WARN));
+                    ui.label(egui::RichText::new(tr(pick::words(&format!("Before you can prepare the game:\n{}", blockers.join("\n"))))).color(brand::WARN));
                 }
             });
             self.compile_on = compile_on;
@@ -6452,16 +6584,16 @@ impl SwrcApp {
             if let Some(message) = self.prepare_refusal.clone() {
                 let mut close = false;
                 let mut discord = false;
-                egui::Window::new("Homeport can't prepare this game")
+                egui::Window::new(t("Homeport can't prepare this game"))
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                     .show(ui.ctx(), |ui| {
                         ui.set_max_width(460.0);
-                        ui.label(&message);
+                        ui.label(tr(&message));
                         ui.add_space(6.0);
                         // Players pressed Prepare again and again (0.4.4).
-                        ui.label(egui::RichText::new("Pressing Prepare game again with the same files gives the same answer.").size(12.0).color(brand::MUTED));
+                        ui.label(egui::RichText::new(t("Pressing Prepare game again with the same files gives the same answer.")).size(12.0).color(brand::MUTED));
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             if ui.add(Self::big("OK", brand::TEAL)).clicked() {
@@ -6508,7 +6640,7 @@ impl SwrcApp {
             if prepared {
                 self.mods_ui(ui, &output);
             }
-            crate::couch::header(ui, egui::CollapsingHeader::new(egui::RichText::new("Troubleshooting tools").color(brand::MUTED)), |ui| {
+            crate::couch::header(ui, egui::CollapsingHeader::new(egui::RichText::new(t("Troubleshooting tools")).color(brand::MUTED)), |ui| {
                 Self::path_row(ui, "Optional title keys (title.keys)", &mut self.title_keys, |value| {
                     Self::browse_file(value, "title.keys", &["keys"], pick::Target::TitleKeys)
                 });
@@ -6518,8 +6650,8 @@ impl SwrcApp {
                 Self::path_row(ui, "Console firmware folder, for the fonts (found by itself in Ryujinx and yuzu-family emulators)", &mut self.firmware, |v| Self::browse_folder(v, pick::Target::Firmware));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(format!("Homeport {} ({})", updater::VERSION, updater::GIT));
-                    if ui.button("Check for updates").clicked() {
+                    ui.label(tr(format!("Homeport {} ({})", updater::VERSION, updater::GIT)));
+                    if ui.button(t("Check for updates")).clicked() {
                         self.ask_for_updates();
                     }
                     let status = match &self.update_state {
@@ -6530,29 +6662,29 @@ impl SwrcApp {
                         UpdateState::Failed(e) => format!("Update check failed: {e}"),
                         _ => String::new(),
                     };
-                    ui.label(egui::RichText::new(status).color(brand::MUTED));
+                    ui.label(egui::RichText::new(tr(status)).color(brand::MUTED));
                 });
                 Self::path_row(ui, "Update feed (https address of Homeport's release feed)", &mut self.update_feed, |_| {});
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.label("SteamGridDB API key (optional)");
+                    ui.label(t("SteamGridDB API key (optional)"));
                     ui.add(egui::TextEdit::singleline(&mut self.sgdb_key).password(true).desired_width(280.0))
-                        .on_hover_text("Add to Steam then takes the game's pictures from SteamGridDB instead of making them from its icon");
+                        .on_hover_text(t("Add to Steam then takes the game's pictures from SteamGridDB instead of making them from its icon"));
                 });
                 ui.label(
-                    egui::RichText::new("For Add to Steam's pictures. A free key: sign in at steamgriddb.com, then Preferences > API.")
+                    egui::RichText::new(t("For Add to Steam's pictures. A free key: sign in at steamgriddb.com, then Preferences > API."))
                         .size(12.0)
                         .color(brand::MUTED),
                 );
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.keep_build_files, "Keep build files (for troubleshooting)").on_hover_text(
-                        "Prepare normally removes the game's code as C and the compiler's output when it's done (about 1 GB a game): \
-                         playing doesn't need them. Keep them to look into a build, or to make a second Prepare of the same game faster.",
+                    ui.checkbox(&mut self.keep_build_files, t("Keep build files (for troubleshooting)")).on_hover_text(
+                        t("Prepare normally removes the game's code as C and the compiler's output when it's done (about 1 GB a game): \
+                         playing doesn't need them. Keep them to look into a build, or to make a second Prepare of the same game faster."),
                     );
                     if ui
-                        .add_enabled(!self.keep_build_files, egui::Button::new("Remove build files now"))
-                        .on_hover_text("From every prepared game in the list that still has them (you're asked first)")
+                        .add_enabled(!self.keep_build_files, egui::Button::new(t("Remove build files now")))
+                        .on_hover_text(t("From every prepared game in the list that still has them (you're asked first)"))
                         .clicked()
                     {
                         self.ask_build_files_now();
@@ -6560,17 +6692,17 @@ impl SwrcApp {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.label("Single steps:");
-                    if ui.button("Inspect archive").clicked() {
+                    ui.label(t("Single steps:"));
+                    if ui.button(t("Inspect archive")).clicked() {
                         self.start(Action::Info);
                     }
-                    if ui.button("Extract").clicked() {
+                    if ui.button(t("Extract")).clicked() {
                         self.start(Action::Extract);
                     }
-                    if ui.button("Convert").clicked() {
+                    if ui.button(t("Convert")).clicked() {
                         self.start(Action::Recompile);
                     }
-                    if ui.button("Build").clicked() {
+                    if ui.button(t("Build")).clicked() {
                         self.start(Action::Build);
                     }
                 });
@@ -6595,13 +6727,13 @@ impl SwrcApp {
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(format!(
+                    ui.label(tr(format!(
                         "Homeport is preparing {} now. {} can be prepared right after it, by itself.",
                         games::name(&self.job_folder),
                         games::name(&chosen)
-                    ));
+                    )));
                     ui.add_space(6.0);
-                    add = ui.add(Self::big("Add to queue", brand::TEAL)).on_hover_text("Prepares it when the game before it is done").clicked();
+                    add = ui.add(Self::big("Add to queue", brand::TEAL)).on_hover_text(t("Prepares it when the game before it is done")).clicked();
                 });
             if add {
                 match self.queue_add(&chosen) {
@@ -6623,7 +6755,7 @@ impl SwrcApp {
         }
 
         ui.add_space(10.0);
-        crate::couch::header(ui, egui::CollapsingHeader::new(egui::RichText::new("Show log").color(brand::MUTED)).default_open(false), |ui| {
+        crate::couch::header(ui, egui::CollapsingHeader::new(egui::RichText::new(t("Show log")).color(brand::MUTED)).default_open(false), |ui| {
             // Its height from the window's, not from the room left below it
             // on the page: inside the page's own scrolling that is often
             // none, which left two or three lines. About a third of the
@@ -6676,17 +6808,17 @@ fn text_menu(resp: &egui::Response, value: &mut String) {
         // No selection: the whole box (Copy), or replace it (Paste).
         let (a, b) = selection(&ctx, id).filter(|(a, b)| a != b).unwrap_or((0, n));
         let (ba, bb) = (byte_at(value, a), byte_at(value, b));
-        if ui.add_enabled(bb > ba, egui::Button::new("Cut")).clicked() {
+        if ui.add_enabled(bb > ba, egui::Button::new(t("Cut"))).clicked() {
             ctx.copy_text(value[ba..bb].to_owned());
             value.replace_range(ba..bb, "");
             select(&ctx, id, a, a);
             ui.close();
         }
-        if ui.add_enabled(bb > ba, egui::Button::new("Copy")).clicked() {
+        if ui.add_enabled(bb > ba, egui::Button::new(t("Copy"))).clicked() {
             ctx.copy_text(value[ba..bb].to_owned());
             ui.close();
         }
-        if ui.button("Paste").clicked() {
+        if ui.button(t("Paste")).clicked() {
             if let Some(t) = clipboard_text() {
                 // One line; Explorer's "Copy as path" adds quotes.
                 let t = t.lines().next().unwrap_or("").trim().trim_matches('"').to_owned();
@@ -6696,7 +6828,7 @@ fn text_menu(resp: &egui::Response, value: &mut String) {
             }
             ui.close();
         }
-        if ui.button("Select all").clicked() {
+        if ui.button(t("Select all")).clicked() {
             select(&ctx, id, 0, n);
             ui.close();
         }
@@ -6709,11 +6841,11 @@ fn read_only_menu(resp: &egui::Response, text: &str) {
     resp.context_menu(|ui| {
         let n = text.chars().count();
         let (a, b) = selection(&ctx, id).filter(|(a, b)| a != b).unwrap_or((0, n));
-        if ui.button(if (a, b) == (0, n) { "Copy all" } else { "Copy" }).clicked() {
+        if ui.button(tr(if (a, b) == (0, n) { "Copy all" } else { "Copy" })).clicked() {
             ctx.copy_text(text[byte_at(text, a)..byte_at(text, b)].to_owned());
             ui.close();
         }
-        if ui.button("Select all").clicked() {
+        if ui.button(t("Select all")).clicked() {
             select(&ctx, id, 0, n);
             ui.close();
         }
@@ -7750,6 +7882,8 @@ fn main() -> eframe::Result {
     thread::spawn(net::replace_old_helper);
     // The graphics cards and compiler for prepare.log, looked up now.
     sysblock::warm();
+    // Homeport's words in the player's language (language.rs, i18n.rs).
+    language::apply();
     let result = eframe::run_native(
         "Homeport",
         options,
@@ -7900,6 +8034,45 @@ fn directx() -> eframe::egui_wgpu::WgpuConfiguration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shader step's parts: counted ones in percent, one without a
+    /// count or done counting and still at it with its seconds (it sat at
+    /// 0% and 100% for minutes, Steam Deck, 0.4.13); a count arriving for a
+    /// part that had none starts its time there; out-of-order counts from
+    /// several threads don't go back.
+    #[test]
+    fn progress_lines_with_words_for_a_phase() {
+        assert_eq!(progress_line("shaders 1 2"), Some(("shaders".into(), 1, 2)));
+        assert_eq!(progress_line("shader archives 415 1313"), Some(("shader archives".into(), 415, 1313)));
+        assert_eq!(progress_line("pipeline cache 0 0"), Some(("pipeline cache".into(), 0, 0)));
+        assert_eq!(progress_line("compile.files 3 9"), Some(("compile.files".into(), 3, 9)));
+        assert_eq!(progress_line("shaders 1"), None);
+        assert_eq!(progress_line("1 2"), None);
+        assert_eq!(progress_line("shaders x 2"), None);
+    }
+
+    #[test]
+    fn shader_step_parts_never_look_stuck() {
+        let mut p = PhaseState::new("pipelines".into(), 0, 200);
+        p.report(84, 200);
+        assert_eq!(p.status(), "Building the graphics pipelines: 42%");
+        assert!(!p.uncounted());
+        p.report(80, 200);
+        assert_eq!(p.done, 84, "a smaller count from another thread");
+        p.report(200, 200);
+        assert!(p.uncounted());
+        p.started -= Duration::from_secs(12);
+        assert_eq!(p.status(), "Building the graphics pipelines… 12s");
+        let mut c = PhaseState::new("pipeline cache".into(), 0, 0);
+        assert_eq!(c.status(), "Saving the graphics driver's cache…");
+        c.started -= Duration::from_secs(75);
+        assert_eq!(c.status(), "Saving the graphics driver's cache… 1m 15s");
+        let mut v = PhaseState::new("shader variants".into(), 0, 0);
+        v.started -= Duration::from_secs(30);
+        v.report(10, 100);
+        assert!(v.started.elapsed() < Duration::from_secs(5) && v.total == 100 && v.phase == "shader variants");
+        assert_eq!(v.status(), "Preparing the game's shader variants: 10%");
+    }
 
     /// The update feed is saved only when the player chose one (0.4.9): a
     /// default Homeport's settings hold none, and a chosen one is kept.
@@ -8604,6 +8777,29 @@ mod tests {
         app.carry_out(&ctx, Do::UseVersion(game.clone(), None));
         shot(&mut app, "full_newest");
         assert_eq!(runtimes::stays_on(&game), None);
+    }
+
+    /// Run by hand (HOMEPORT_PICTURES=folder): full screen while the shader
+    /// step runs before a play, at a counted part and at one without a count.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn pictures_of_the_shader_step_in_full_screen() {
+        let mut d = Drive::new((1280, 800));
+        let mut app = SwrcApp::default();
+        app.couch.on = true;
+        app.running = true;
+        app.action = Some(Action::Play);
+        app.play_target = d.out.join("Mario Tennis Aces");
+        app.step = (0, 2, REFRESHING_SHADERS.to_owned());
+        let mut p = PhaseState::new("pipelines".into(), 0, 1000);
+        p.report(440, 1000);
+        app.phase = Some(p);
+        d.shot(&mut app, "couch_shader_step_counted");
+        let mut c = PhaseState::new("pipeline cache".into(), 0, 0);
+        c.started -= Duration::from_secs(12);
+        app.phase = Some(c);
+        d.shot(&mut app, "couch_shader_step_saving");
     }
 
     /// Run by hand, with APPDATA on a test folder: the 0.4.9 diagnostics

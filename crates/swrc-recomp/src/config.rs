@@ -21,6 +21,7 @@
 //! noreturn = [0x8007000]       # calls to these never come back (no fall-through)
 //! small = [0x8006000]          # compile these functions for size
 //! unused_modules = ["subsdk4"] # translate none of these modules' code (see Config)
+//! plain = [0x8006100]          # compile these functions without optimisation
 //!
 //! [[jump_tables]]
 //! branch = 0x8002000           # address of the `br` instruction
@@ -108,6 +109,12 @@ pub struct Config {
     /// Functions (by start address) clang compiles for size: long vector
     /// maths it doesn't get through at full optimisation.
     pub small: Vec<u64>,
+    /// Functions (by start address) compiled without optimisation: giant
+    /// straight-line code that runs once (Kirby's Return to Dream Land
+    /// Deluxe's 415,000-instruction registration function: 37 MB of C that
+    /// clang didn't get through in 15 minutes at -O2 nor at -O1, which held
+    /// up the whole build for half an hour).
+    pub plain: Vec<u64>,
     /// Modules (as in the ExeFS: "subsdk0") whose code is compiled with
     /// lighter optimisation: it runs only while the game starts, and its
     /// size would make Prepare long (FireRed and LeafGreen: Nintendo's shader

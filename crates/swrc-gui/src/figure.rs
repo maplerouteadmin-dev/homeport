@@ -7,6 +7,8 @@
 //! stand in the base as a card). That last one is all code: no Nintendo
 //! artwork.
 
+#[allow(unused_imports)]
+use crate::i18n::{t, tr};
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2};
 use std::path::{Path, PathBuf};
 
@@ -224,8 +226,8 @@ pub fn draw(p: &egui::Painter, rect: Rect, look: &Look, sway: f32) {
 /// The initials, white with a soft drop shadow.
 fn letters(p: &egui::Painter, at: Pos2, text: &str, size: f32) {
     let font = crate::look::bold(size);
-    p.text(at + vec2(1.0, 1.5), egui::Align2::CENTER_CENTER, text, font.clone(), alpha(Color32::BLACK, 0.45));
-    p.text(at, egui::Align2::CENTER_CENTER, text, font, Color32::WHITE);
+    p.text(at + vec2(1.0, 1.5), egui::Align2::CENTER_CENTER, tr(text), font.clone(), alpha(Color32::BLACK, 0.45));
+    p.text(at, egui::Align2::CENTER_CENTER, tr(text), font, Color32::WHITE);
 }
 
 /// The player's own picture for a dump: the same name with .png, .jpg,

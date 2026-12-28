@@ -21,6 +21,8 @@
 //! the player's own: problem reports, marked moments, save backups and
 //! where the dump is. The original is only read.
 
+#[allow(unused_imports)]
+use crate::i18n::{t, tr};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -678,7 +680,7 @@ pub fn add_to_steam_with(copy: &Path, given: Option<&str>, term: Option<&mut dyn
     };
     let mut out = vec![format!("Added \"{}\" to Steam.", added.name), pictures];
     if added.kept > 0 {
-        out.push(format!("{} picture{} you set yourself stayed.", added.kept, if added.kept == 1 { "" } else { "s" }));
+        out.push(if added.kept == 1 { "1 picture you set yourself stayed.".to_owned() } else { format!("{} pictures you set yourself stayed.", added.kept) });
     }
     out.extend(notes);
     let deck = if cfg!(windows) { "" } else { " (on the Deck: switch to Game Mode or restart)" };
@@ -771,11 +773,11 @@ impl crate::SwrcApp {
         {
             ui.add_space(6.0);
             let f = if m.total > 0 { m.done as f32 / m.total as f32 } else { 0.0 };
-            ui.add(egui::ProgressBar::new(f).text(format!("Copying: {} of {}", library::size_text(m.done), library::size_text(m.total))));
+            ui.add(egui::ProgressBar::new(f).text(tr(format!("Copying: {} of {}", library::size_text(m.done), library::size_text(m.total)))));
         }
         if self.portable_note.0 == folder && !self.portable_note.1.is_empty() {
             ui.add_space(6.0);
-            ui.label(egui::RichText::new(&self.portable_note.1).color(crate::brand::MUTED));
+            ui.label(egui::RichText::new(tr(&self.portable_note.1)).color(crate::brand::MUTED));
         }
     }
 }

@@ -686,6 +686,10 @@ pub struct Image {
     pub bytes: u64,
     /// The submission that last used it (`Backend::make_room`).
     pub used: u64,
+    /// Counts what changed its texels (passes into it, copies, uploads,
+    /// storage writes): a depth twin made at another count is stale
+    /// (`Backend::compare_view`).
+    pub writes: u64,
 }
 
 /// Whether a render target of this shape may be rendered at the resolution
@@ -968,6 +972,12 @@ impl Image {
             bc7: bc7.is_some(),
             bytes: req.size,
             used: 0,
+            // (Apart for every image made: a twin of an image gone can't
+            // match one made later with a recycled handle.)
+            writes: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                NEXT.fetch_add(1 << 32, std::sync::atomic::Ordering::Relaxed)
+            },
         })
     }
 
@@ -1442,18 +1452,22 @@ pub fn copy_blocks(d: &ash::Device, cb: vk::CommandBuffer, src: &Image, dst: &Im
 pub fn blit_all(d: &ash::Device, cb: vk::CommandBuffer, src: &Image, dst: &Image) {
     let layers = src.surface.layer_count().min(dst.surface.layer_count());
     let levels = src.levels.min(dst.levels);
+    // A 3D image's slices are its depth, not layers: one layer, and the
+    // depth in the offsets (32 layers of one were blitted, past the image).
+    let three_d = src.kind == Kind::Tex3D || dst.kind == Kind::Tex3D;
     let int = matches!(format!("{:?}", src.format).as_str(), f if f.contains("INT"));
     let filter = if src.depth || int { vk::Filter::NEAREST } else { vk::Filter::LINEAR };
     let regions: Vec<vk::ImageBlit> = (0..levels)
         .map(|l| {
             let (sw, sh) = src.dims(l);
             let (dw, dh) = dst.dims(l);
+            let z = if three_d { (layers >> l).max(1) as i32 } else { 1 };
             let sub = |img: &Image| {
                 vk::ImageSubresourceLayers::default()
                     .aspect_mask(img.aspect())
                     .mip_level(l)
                     .base_array_layer(0)
-                    .layer_count(layers)
+                    .layer_count(if three_d { 1 } else { layers })
             };
             vk::ImageBlit::default()
                 .src_subresource(sub(src))
@@ -1462,7 +1476,7 @@ pub fn blit_all(d: &ash::Device, cb: vk::CommandBuffer, src: &Image, dst: &Image
                     vk::Offset3D {
                         x: sw as i32,
                         y: sh as i32,
-                        z: 1,
+                        z,
                     },
                 ])
                 .dst_subresource(sub(dst))
@@ -1471,7 +1485,7 @@ pub fn blit_all(d: &ash::Device, cb: vk::CommandBuffer, src: &Image, dst: &Image
                     vk::Offset3D {
                         x: dw as i32,
                         y: dh as i32,
-                        z: 1,
+                        z,
                     },
                 ])
         })

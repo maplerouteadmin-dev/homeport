@@ -1,0 +1,28 @@
+# Kirby's Return to Dream Land Deluxe: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 27 December 2026:
+# plays from the opening into Stage 1-1 on Windows at 60 fps; Steam Deck untested.
+
+title_id = "01006B601380E000"
+name = "Kirby's Return to Dream Land Deluxe"
+versions = ["1.0.0"]
+tested_version = "1.0.0"
+
+[[checkpoint]]
+name = "New game: the opening movie, Don't Connect, a file, the story's opening movie"
+status = "pass"
+
+[[checkpoint]]
+name = "The Cookie Country map, Stage 1-1 (walk, jump, inhale), Lor Starcutter"
+status = "pass"
+
+[[checkpoint]]
+name = "The save (written on reaching the map) continued after a restart"
+status = "pass"
+
+[[checkpoint]]
+name = "Stage 1-1 to its end; later levels; a boss; Merry Magoland; two players"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"
