@@ -3887,3 +3887,128 @@ the dark hall and a save (one run of 20 minutes), then from that save the
 same positions and pictures as with the older game.dll; no fatal error.
 The first battle was left out on purpose (the user's call: community
 testers will report on it).
+
+## Super Mario Galaxy (Nintendo Switch, 2025): bring-up (27 December, branch galaxy-0411)
+
+Title 010099C022B96000 with update 1.3.1 (v327680), no DLC. It is Nintendo's
+Wii emulator ("hagi") with the game's code compiled ahead of time
+(hagi.config: Statifier true, Jit false): main is 6.3 MB of code with 3 GB
+of zero-filled memory for the emulated console. It draws through Vulkan,
+like Kingdom Hearts: 99 vk* imports from subsdk4, the console's Vulkan
+driver. subsdk3 is the OpenGL driver, subsdk1 the shader compiler; together
+the three are 76 of the 92 MB of code and nothing else reaches them.
+
+- **Recompile:** without settings 306,121 functions, 2.8 GB of C in 712
+  files with a 78 MB one (driver code). The new setting `unused_modules`
+  (games/010099c022b96000.recomp.toml: subsdk1, subsdk3, subsdk4) leaves all
+  code of such a module out: only its `hle` functions stay, and its start-up
+  and shut-down functions (DT_INIT, DT_FINI and the two arrays, which rtld
+  calls) return at once. 97,983 functions, 487 MB of C in 144 files; the
+  recompile takes 40 s and the game build 7 minutes with 4 jobs.
+- **Image file:** swrc_image.bin was 3.2 GB, read and copied whole at every
+  start. emit.rs now writes an image with 64 MiB or more of zero pages in
+  runs of 1 MiB or more packed ("SWRCIMG" header, a list of pieces):
+  132 MB. swrc-runtime/src/image.rs reads both forms; the loader copies
+  piece by piece. No other game's image has that much zero memory, so
+  theirs are written as before.
+- **First start:** the game opens its save folder's cache directory as a
+  file; Windows refuses that with "access denied", which went back as an
+  unknown fs error and the game stopped (result 0x7d002). OpenFile on a
+  folder now answers "path not found", as the console does.
+- **Vulkan (vkhle.rs):** vkGetInstanceProcAddr and vkGetDeviceProcAddr
+  (they answer the replaced functions' addresses), vkGetImageMemory-
+  Requirements2, vkGetPipelineCacheData (empty: the game then stores
+  nothing), vkMergePipelineCaches. The surface now lists the INHERIT
+  transform: the game asks for it and gave up (an undefined instruction in
+  its error function) when it wasn't supported.
+- **Device lost:** after its pipelines were built the first frames lost the
+  device. The emulator uploads a texture when it is ready, also between two
+  draws of a render pass: barriers and vkCmdCopyImage inside the pass (found
+  with ana/vktrace.py over a SWRC_VK_TRACE log: 2 of 469 copies). The
+  console's driver takes that. For this title (quirks.rs) vkhle now ends
+  the pass before such a command and begins it again before the next draw,
+  with a twin of the render pass that loads and stores every attachment
+  (`passes` in vkhle.rs).
+- **Pointer:** the file select needs the star pointer, which the game aims
+  with the controller's motion sensor. The right stick turns the controller
+  (input.rs stick_gyro, as for Origami King) at 0.07 turns a second: the
+  picture is about 0.075 turns wide for the pointer, so the usual 0.35
+  crossed it in a quarter of a second. The game snaps the pointer to a
+  button near it and hides it after a second without movement.
+- **Shaders:** `swrc shaders` finds none. The game builds about 3,300 shader
+  modules and 2,240 pipelines itself at every start, from its own list
+  (romfs data/database/pip/pipelineDB.pip), behind "Initializing
+  system...": nothing is built during play. The PC's driver keeps them in
+  its own cache, so later starts show the title after 400 to 500 frames.
+- **Result:** title, file select, new file, the storybook opening and the
+  Star Festival at a steady 60 fps on the PC; sound from the title on with
+  no gaps (SWRC_SOUND_DUMP). Animal Crossing and Shield boot as before.
+- **Open:** the pointer shares the right stick with the camera (a mouse or
+  a touch pointer would be better: the game also takes taps in handheld
+  mode, and the runtime reports no touches yet); the castle attack and
+  Gateway Galaxy; the movies (.webm through nn::movie in subsdk0, and
+  .thp); the second player; the Steam Deck; passing the host's pipeline
+  cache through vkGetPipelineCacheData so the game keeps it in its save;
+  the recompiler holds several copies of the 3.2 GB image in memory.
+
+## Super Mario Galaxy 2 (Nintendo Switch, 2025): bring-up (27 December, branch galaxy2-0411)
+
+Title 0100FD8022DAA000 with update 1.3.1 (v327680), no DLC; main's build ID
+7FF9F6FE... The same program as Super Mario Galaxy: the same eight modules
+(subsdk1, 3 and 4 are the unused graphics software), hagi.config, a
+pipeline list in the RomFS. Extract 5 minutes, recompile 30 s (100,408
+functions, 508 MB of C in 157 files, a 134 MB packed image), game build
+6.5 to 7 minutes with 4 jobs. `swrc shaders` finds none.
+
+- **Settings:** Galaxy's recompile settings are built in for this title id
+  too (swrc-cli BUILTIN_CONFIGS), and quirks.rs gives it the same two
+  settings (render passes split around the texture uploads inside them, the
+  right stick as the star pointer at 0.07 turns a second). With those it
+  booted first try: "Initializing system..." for 47 s on the first start
+  (10 s later), title and file select at 60 fps.
+- **Small picture in the corner:** after "Start" the storybook level was
+  drawn 1200x960 in the top left of the 1920x1080 picture, with the file
+  select's last pixels around it. The emulator draws some scenes into a
+  part of the swapchain image (1104x816 for a moment in the file select,
+  1200x960 for the whole storybook level) and calls nn::vi::SetLayerCrop:
+  the console's display stretches that part over the screen. The SDK
+  function passes the crop to the layer's buffer queue, which belongs to
+  the Vulkan driver that isn't there. Now `_ZN2nn2vi12SetLayerCropEPNS0_5LayerEiiii`
+  is in the recompile settings' hle list and vkhle.rs keeps the crop; a
+  present with a crop blits that part (linear) over an image of the
+  swapchain's size and reads the picture back from there. Super Mario
+  Galaxy imports the same call, so it needs this too once a scene uses it:
+  prepare it again (not rerun here).
+- **Result:** from a new file: icon, mode, the storybook level with its
+  2D walk, the star bit and spin lessons, Bowser's attack, then free 3D
+  play in front of the castle with the Luma: a steady 60 fps on the PC
+  (median 60.0, 90 % of the two-second windows at 59.9 or more). Sound
+  from the title on (SWRC_SOUND_DUMP: no silent second outside loading).
+  Continuing the file after a restart works.
+- **Shared code:** vkhle's present is unchanged for titles that don't list
+  the call. Kingdom Hearts 1 (title, New Game menus, opening movie), Animal
+  Crossing and Shield were booted with the final build. Before the change,
+  Kingdom Hearts 1 was also checked with galaxy-0411 54fa9efc: its
+  recompiled C is byte-identical to 0.4.10's, and it plays the same.
+- **Open:** Sky Station Galaxy and the first star; Starship Mario; movies;
+  the pointer shares the right stick with the camera; the second player;
+  the Steam Deck; Prepare through the app (only the CLI steps were run).
+
+## Super Mario Galaxy 1 and 2 for 0.4.13 (27 December, branch galaxy-0413)
+
+Both games rebased onto 0.4.11 and moved from UNRELEASED to supported
+(base v0 + update 1.3.1, the build IDs as before). Lighter checks, as agreed:
+
+- **Prepare as a player gets it:** Homeport's own Prepare steps (the list in
+  swrc-gui's commands for Prepare), with no developer overrides, for Super
+  Mario Galaxy: version check passed, fonts, extract 268 s, shaders (none),
+  recompile 28 s (SetLayerCrop in the hle list), build 225 s (144 C files,
+  123 MB game.dll). About 9 minutes of work.
+- **Super Mario Galaxy** from that folder: a new file from an empty save
+  (create, icon, Regular Mode), the storybook (+ skips it), the Star
+  Festival at 60.0 fps; after a restart the file is there and loads.
+- **Super Mario Galaxy 2:** its file continues into the storybook level at
+  60.0 fps with the final build, the crop stretched right.
+- **Steam Deck:** Super Mario Galaxy 2 (Linux build from WSL): the title and
+  the file select at 60 fps, 1.2 GB of graphics memory at most.
+- Animal Crossing and Shield boot at 30 fps with the final build.

@@ -716,7 +716,17 @@ impl FileSystem {
                         save: self.save.then(|| (self.root.clone(), p.clone())),
                     })),
                     Ok(_) => Reply::err(PATH_NOT_FOUND),
-                    Err(e) => Reply::err(io_err(&e)),
+                    // Windows refuses to open a folder as a file ("Access is
+                    // denied"); Linux opens it, which the line above answers.
+                    // The console says the path isn't there (Super Mario
+                    // Galaxy tries one before it makes its files).
+                    Err(_) if p.is_dir() => Reply::err(PATH_NOT_FOUND),
+                    Err(e) => {
+                        if !matches!(e.kind(), std::io::ErrorKind::NotFound) {
+                            ctx.log.push(format!("[swrc] fs: opening {} failed: {e}", p.strip_prefix(&self.root).unwrap_or(&p).display()));
+                        }
+                        Reply::err(io_err(&e))
+                    }
                 }
             }),
             // OpenDirectory(mode, path)

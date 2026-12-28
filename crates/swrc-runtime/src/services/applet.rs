@@ -271,7 +271,7 @@ impl Service for Simple {
             ("ISelfController", 90) => Reply::ok().u64(0),
             ("ISelfController", _) => Reply::ok(),
             // IApplicationFunctions::GetDesiredLanguage -> LanguageCode
-            ("IApplicationFunctions", 21) => Reply::ok().u64(u64::from_le_bytes(*b"en-US\0\0\0")),
+            ("IApplicationFunctions", 21) => Reply::ok().u64(u64::from_le_bytes(crate::quirks::desired_language(ctx.program_id))),
             // IApplicationFunctions::GetDisplayVersion -> char[0x10], the
             // version the game shows (Mario Kart 8 Deluxe on its title
             // screen; it read the reply's header there before).

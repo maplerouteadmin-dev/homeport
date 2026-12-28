@@ -54,6 +54,12 @@ const VERSIONS: &[(u64, u32)] = &[
     // and its executable: Prepare found none before) and the pipelines of
     // its first course built ahead.
     (0x0100_1510_0b51_4000, 1), // Super Mario Bros. Wonder
+    // 0.4.13: Metroid Dread's, Civilization VII's and Unicorn Overlord's
+    // shaders (kept bare with long control sections, in .bshdat files, one
+    // .bs file and the executable: Prepare found none before).
+    (0x0100_9380_1237_c000, 1), // Metroid Dread
+    (0x0100_c360_1518_c000, 1), // Sid Meier's Civilization VII
+    (0x0100_6940_1adb_8000, 1), // Unicorn Overlord
 ];
 
 const TOMODACHI_LIFE: u64 = 0x0100_51f0_207b_2000;

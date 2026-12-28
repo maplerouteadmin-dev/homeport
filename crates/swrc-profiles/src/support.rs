@@ -66,6 +66,9 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("0100f1e0233fa000", "Pokémon LeafGreen (Japanese)"),
     ("01002b5023434000", "Pokémon LeafGreen (Spanish)"),
     ("0100a9400c9c2000", "Tokyo Mirage Sessions #FE Encore"),
+    ("010099c022b96000", "Super Mario Galaxy"),
+    ("0100fd8022daa000", "Super Mario Galaxy 2"),
+    ("010074f013262000", "Xenoblade Chronicles 3"),
 ];
 
 /// Pokémon FireRed and LeafGreen (2026): each version and language is a title
@@ -654,6 +657,53 @@ pub const TESTED: &[Tested] = &[
         also: &[],
         dlc: &[],
         builds: &[(0, "33463E11899166BB7AE62BF8574B571D37F90593")],
+    },
+    Tested {
+        title_id: 0x010099c022b96000,
+        // Super Mario Galaxy, the 2025 Nintendo Switch release (not Super
+        // Mario 3D All-Stars), with its 1.3.1 update (the game alone wasn't
+        // tried). Nintendo's Wii emulator with the game compiled ahead of
+        // time; it draws through Vulkan (vkhle). Played on Windows at 60 fps
+        // (Dec 27): a new file into the Star Festival, saving and continuing.
+        base: false,
+        update: Some((327680, "1.3.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(327680, "9D08CADCBCC1CEA428381745291F8BC2B0B13F4E")],
+    },
+    Tested {
+        title_id: 0x0100fd8022daa000,
+        // Super Mario Galaxy 2, the 2025 Nintendo Switch release, with its
+        // 1.3.1 update (the game alone wasn't tried): the same program as
+        // Super Mario Galaxy. Played on Windows at 60 fps (Dec 27): a new
+        // file, the storybook opening level, saving and continuing.
+        base: false,
+        update: Some((327680, "1.3.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(327680, "7FF9F6FE1D509C76153E927E2A6CF8CCC9C4F6C2")],
+    },
+    Tested {
+        title_id: 0x010074f013262000,
+        // Update 3.0.0 with the Expansion Pass (waves 1 to 4, Future
+        // Redeemed included). On Windows (Dec 27) at 30 fps: a new game, the
+        // opening movie, the first events and the first battle tutorial with
+        // sound; a 100% save made on the Switch (game version 1.3.0, DLC)
+        // loads from the load menu (pictures shown) into the City at 30 fps,
+        // saving and continuing work. Steam Deck (a short check): the title
+        // at 30 fps, and a save loads into the world at 21-30 fps with at
+        // most 2.13 GB of graphics memory (quirks: set_import_written; it
+        // was 7.48 GB before). Longer Deck play untested.
+        base: false,
+        update: Some((786432, "3.0.0")),
+        also: &[],
+        dlc: &[
+            (0x010074f013263001, "Expansion Pass Wave 1"),
+            (0x010074f013263002, "Expansion Pass Wave 2"),
+            (0x010074f013263003, "Expansion Pass Wave 3"),
+            (0x010074f013263004, "Expansion Pass Wave 4: Future Redeemed"),
+        ],
+        builds: &[(786432, "53C172986A67666338092FDE550DC058633EF211")],
     },
 ];
 
@@ -1398,12 +1448,33 @@ mod tests {
     }
 
     #[test]
+    fn xenoblade_3_takes_3_0_0_with_its_expansion_pass() {
+        let xc3 = 0x010074f013262000;
+        let build = Some("53C172986A67666338092FDE550DC058633EF211");
+        assert!(is_supported(xc3));
+        assert_eq!(name(xc3), Some("Xenoblade Chronicles 3"));
+        assert_eq!(check(xc3, 786432, build, None), Ok(()));
+        assert!(matches!(check(xc3, 0, None, None), Err(Refusal::WrongVersion { .. })));
+    }
+
+    #[test]
     fn tokyo_mirage_sessions_is_32_bit_base_only() {
         let tms = 0x0100a9400c9c2000;
         let build = Some("33463E11899166BB7AE62BF8574B571D37F90593");
         assert_eq!(name(tms), Some("Tokyo Mirage Sessions #FE Encore"));
         assert_eq!(check(tms, 0, build, None), Ok(()));
         assert!(matches!(check(tms, 65536, build, None), Err(Refusal::WrongVersion { .. })));
+    }
+
+    #[test]
+    fn super_mario_galaxy_1_and_2_need_1_3_1() {
+        for (id, build) in [(0x010099c022b96000, "9D08CADCBCC1CEA428381745291F8BC2B0B13F4E"), (0x0100fd8022daa000, "7FF9F6FE1D509C76153E927E2A6CF8CCC9C4F6C2")] {
+            assert!(is_supported(id));
+            assert_eq!(check(id, 327680, Some(build), Some("1.3.1")), Ok(()));
+            assert!(matches!(check(id, 0, None, None), Err(Refusal::WrongVersion { .. })));
+        }
+        assert_eq!(name(0x010099c022b96000), Some("Super Mario Galaxy"));
+        assert_eq!(name(0x0100fd8022daa000), Some("Super Mario Galaxy 2"));
     }
 
     #[test]

@@ -22,6 +22,7 @@ mod hang;
 mod say;
 mod cri;
 mod narc;
+mod xeno;
 mod nros;
 mod resume;
 mod setup;
@@ -1510,6 +1511,96 @@ fn compiler_output_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> 
     out
 }
 
+/// The NVN programs a game keeps bare, each with a control section longer
+/// than the 0x880 bytes other games' have (its own size is the word at
+/// 0x20: the fixed part, then the shader's reflection data), in no shader
+/// file we know: Metroid Dread's system/shd/*.bshdat (1,342 in 478 files),
+/// Civilization VII's one ShaderAutoGen file (801) and Unicorn Overlord's
+/// executable (2,188). Prepare found none of them, so a first play
+/// translated every shader it drew with.
+/// A control section starts with 0x98761234, at any offset (Civilization
+/// VII's file is packed without alignment); its stage is the word at
+/// 0x714 (0 vertex, 1 pixel, 2 geometry, 3 and 4 tessellation, 5 compute)
+/// and its code's length the word at 0x704. The code lies
+/// - after the control section (Dread, Unicorn Overlord): at its end, or
+///   a little later (Dread's pixel programs have a record of compiler
+///   options between), starting with the code's own magic, 0x12345678; or
+/// - right before it (Civilization VII), ending where the control
+///   section starts. Its compute programs' code starts with 0x12345679.
+/// Which of the two a file does is told from its graphics programs (in a
+/// file of the first kind the next program's code follows too, and in one
+/// of the second a neighbour's code can end where a section starts): the
+/// code is before when it is for most of them. A graphics program counts
+/// only when the code's header says the stage the control section does.
+/// The game hands NVN the first 0x880 bytes of the control section, so
+/// the keys are those of play.
+fn long_control_programs(b: &[u8]) -> Vec<swrc_runtime::vk::shader::Program> {
+    use swrc_runtime::vk::shader::{CONTROL_SIZE, Program, Stage};
+    const CONTROL_MAGIC: [u8; 4] = [0x34, 0x12, 0x76, 0x98];
+    const CODE_MAGIC: [u8; 4] = [0x78, 0x56, 0x34, 0x12];
+    const COMPUTE_MAGIC: [u8; 4] = [0x79, 0x56, 0x34, 0x12];
+    /// How far behind a control section's end its code may start.
+    const GAP: usize = 0x1000;
+    let u32at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
+    let find = |from: usize, to: usize, what: &[u8; 4]| -> Option<usize> {
+        let to = to.min(b.len());
+        (from < to).then(|| b[from..to].windows(4).position(|w| w == what).map(|i| from + i)).flatten()
+    };
+    // Each control section: where it is, its end, its code's length, its stage.
+    let mut sections = Vec::new();
+    let mut at = 0;
+    while let Some(ctl) = find(at, b.len(), &CONTROL_MAGIC) {
+        at = ctl + 4;
+        if ctl + CONTROL_SIZE > b.len() {
+            break;
+        }
+        let (Some(own), Some(length), Some(number)) = (u32at(ctl + 0x20), u32at(ctl + 0x704), u32at(ctl + 0x714)) else {
+            continue;
+        };
+        let stage = match number {
+            0 => Stage::Vertex,
+            1 => Stage::Fragment,
+            2 => Stage::Geometry,
+            3 => Stage::TessControl,
+            4 => Stage::TessEval,
+            5 => Stage::Compute,
+            _ => continue,
+        };
+        if own < CONTROL_SIZE || own > 16 << 20 || length < 0x40 || length > 16 << 20 {
+            continue;
+        }
+        sections.push((ctl, ctl + own, length, stage));
+    }
+    let read = |&(ctl, _, length, stage): &(usize, usize, usize, Stage), code: usize| -> Option<Program> {
+        let control = &b[ctl..ctl + CONTROL_SIZE];
+        let code = b.get(code..code.checked_add(length)?)?;
+        if stage == Stage::Compute {
+            return (code[..4] == COMPUTE_MAGIC).then(|| Program::parse_as(control, code, Some(Stage::Compute)).ok()).flatten();
+        }
+        if code[..4] != CODE_MAGIC {
+            return None;
+        }
+        Program::parse(control, code).ok().filter(|p| p.stage == stage)
+    };
+    let before = |s: &(usize, usize, usize, Stage)| s.0.checked_sub(s.2).and_then(|code| read(s, code));
+    let graphics = sections.iter().filter(|s| s.3 != Stage::Compute).count();
+    let code_first = sections.iter().filter(|s| s.3 != Stage::Compute && before(s).is_some()).count() * 2 > graphics;
+    let mut out = Vec::new();
+    for (i, s) in sections.iter().enumerate() {
+        let found = if code_first {
+            before(s)
+        } else if s.3 == Stage::Compute {
+            None
+        } else {
+            // (Not past the next control section's start.)
+            let next = sections.get(i + 1).map_or(b.len(), |n| n.0);
+            find(s.1, (s.1 + GAP + 4).min(next), &CODE_MAGIC).and_then(|code| read(s, code))
+        };
+        out.extend(found);
+    }
+    out
+}
+
 /// What gzip packed (up to 512 MB).
 fn gunzip(b: &[u8]) -> Option<Vec<u8>> {
     use std::io::Read;
@@ -1673,6 +1764,8 @@ fn shaders(s: &Shaders) -> Result<()> {
             6
         } else if ext == "cpk" {
             7
+        } else if ext == "arh" {
+            8
         } else {
             0
         }
@@ -1830,8 +1923,31 @@ fn shaders(s: &Shaders) -> Result<()> {
     // executable holds the rest (15 of a first play's 435 programs).
     let wonder = title == Some(swrc_runtime::quirks::MARIO_WONDER);
     let mut streams = Vec::new();
+    // Xenoblade Chronicles 3's archive: each index (.arh) with its data
+    // file (.ard) beside it.
+    let mut xeno_archives = Vec::new();
+    for item in all.iter().filter(|i| kind(&i.0) == 8) {
+        if let Some(data) = all.iter().find(|d| d.0 == item.0.with_extension("ard")) {
+            xeno_archives.push((item.clone(), data.clone()));
+        }
+    }
+    // Metroid Dread, Civilization VII and Unicorn Overlord keep their
+    // programs bare, with long control sections (`long_control_programs`):
+    // Dread in system/shd/*.bshdat, Civilization VII in its ShaderAutoGen
+    // .bs file, Unicorn Overlord in its executable (below).
+    let long_controls = match title {
+        Some(swrc_runtime::quirks::METROID_DREAD) => Some("bshdat"),
+        Some(swrc_runtime::quirks::CIVILIZATION_7) => Some("bs"),
+        Some(swrc_runtime::quirks::UNICORN_OVERLORD) => Some("elf"),
+        _ => None,
+    };
+    let mut bare = Vec::new();
     for item in all {
         let ext = item.0.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if long_controls == Some(ext.as_str()) && item.1.is_none_or(|(_, size)| size <= 512 << 20) {
+            bare.push(item);
+            continue;
+        }
         if wonder && wonder_shader_stream(&item.0) && item.1.is_none_or(|(_, size)| size <= 512 << 20) {
             streams.push(item);
             continue;
@@ -1880,6 +1996,11 @@ fn shaders(s: &Shaders) -> Result<()> {
         && let Some(main) = s.romfs.parent().map(|d| d.join("exefs").join("main.elf")).filter(|f| f.is_file())
     {
         nested.push((main, None));
+    }
+    if long_controls == Some("elf")
+        && let Some(main) = s.romfs.parent().map(|d| d.join("exefs").join("main.elf")).filter(|f| f.is_file())
+    {
+        bare.push((main, None));
     }
     let mut programs = Vec::new();
     let mut keys = std::collections::HashSet::new();
@@ -1978,6 +2099,18 @@ fn shaders(s: &Shaders) -> Result<()> {
             files.push(f.clone());
         }
     }
+    for (i, f) in bare.iter().enumerate() {
+        report("shader archives", i as u64, bare.len() as u64);
+        let before = programs.len();
+        for p in long_control_programs(&read(f)?) {
+            if keys.insert(p.key()) {
+                programs.push(p);
+            }
+        }
+        if programs.len() > before {
+            files.push(f.clone());
+        }
+    }
     for (i, f) in compiled.iter().enumerate() {
         report("shader archives", i as u64, compiled.len() as u64);
         let b = read(f)?;
@@ -2060,6 +2193,95 @@ fn shaders(s: &Shaders) -> Result<()> {
         });
         if programs.len() > before {
             files.push(f.clone());
+        }
+    }
+    // Monolith Soft's archives (Xenoblade Chronicles 3: bf3.ard, 9.7 GB,
+    // 76,445 files, and one in each DLC's RomFS, dlc/<id>.bin beside the
+    // game's): the programs in their shader files, models, effects, map
+    // parts and the first stream of each model's stream file, and those
+    // loose in the executable. 29,000 programs with all four DLC, 94% of
+    // what a first play to the battle tutorial drew with (1,572 of 1,677).
+    // SWRC_NO_XENO_SHADERS=1 leaves them out.
+    if !xeno_archives.is_empty() && !swrc_runtime::envs::flag("SWRC_NO_XENO_SHADERS") {
+        // Each archive: the file its index and data are in (the RomFS image
+        // or the files themselves), where they are in it, and its item.
+        type Source = (PathBuf, (u64, u64), (u64, u64), Item);
+        let mut sources: Vec<Source> = Vec::new();
+        let whole = |p: &Path| (0, fs::metadata(p).map(|m| m.len()).unwrap_or(0));
+        for (index, data) in &xeno_archives {
+            match (index.1, data.1) {
+                (Some(i), Some(d)) => sources.push((s.romfs.clone(), i, d, index.clone())),
+                // (An unpacked folder: two files.)
+                _ => {
+                    sources.push((index.0.clone(), whole(&index.0), (0, 0), index.clone()));
+                    sources.push((data.0.clone(), (0, 0), whole(&data.0), index.clone()));
+                }
+            }
+        }
+        for image in s.romfs.parent().map(|d| d.join("dlc")).and_then(|d| fs::read_dir(d).ok()).into_iter().flatten().flatten() {
+            let path = image.path();
+            let Ok(mut f) = File::open(&path) else { continue };
+            let Ok(list) = RomFs::parse(&mut f).and_then(|rom| rom.files(&mut f)) else {
+                continue;
+            };
+            for (name, at, size) in list.iter().filter(|(n, _, _)| n.extension().is_some_and(|e| e == "arh")) {
+                if let Some((_, data_at, data_size)) = list.iter().find(|(n, _, _)| *n == name.with_extension("ard")) {
+                    sources.push((path.clone(), (*at, *size), (*data_at, *data_size), (path.clone(), None)));
+                }
+            }
+        }
+        let mut index = Vec::new();
+        let mut found = Vec::new();
+        for (path, (index_at, index_size), (base, limit), item) in &sources {
+            let mut file = File::open(path)?;
+            if *index_size != 0 {
+                index = vec![0u8; *index_size as usize];
+                file.seek(SeekFrom::Start(*index_at))?;
+                file.read_exact(&mut index)?;
+            }
+            if *limit == 0 {
+                continue;
+            }
+            let list = xeno::entries(&index);
+            let before = programs.len();
+            for (i, e) in list.iter().enumerate() {
+                if i % 256 == 0 {
+                    report("shader archives", i as u64, list.len() as u64);
+                }
+                if e.stored < 0x30 || e.stored > 1536 << 20 || e.offset.checked_add(e.stored).is_none_or(|end| end > *limit) {
+                    continue;
+                }
+                // By its first bytes: most files (text, textures) aren't read.
+                let mut b = vec![0u8; 0x30];
+                if file.seek(SeekFrom::Start(*base + e.offset)).is_err() || file.read_exact(&mut b).is_err() || !xeno::wanted(&b, e.stored) {
+                    continue;
+                }
+                b.resize(e.stored as usize, 0);
+                if file.read_exact(&mut b[0x30..]).is_err() {
+                    continue;
+                }
+                xeno::file_programs(&b, &mut found);
+                for p in found.drain(..) {
+                    if keys.insert(p.key()) {
+                        programs.push(p);
+                    }
+                }
+            }
+            if programs.len() > before {
+                files.push(item.clone());
+            }
+        }
+        if let Some(main) = s.romfs.parent().map(|d| d.join("exefs").join("main.elf")).filter(|f| f.is_file()) {
+            let before = programs.len();
+            xeno::programs(&fs::read(&main)?, &mut found);
+            for p in found.drain(..) {
+                if keys.insert(p.key()) {
+                    programs.push(p);
+                }
+            }
+            if programs.len() > before {
+                files.push((main, None));
+            }
         }
     }
     // What the files every game is read for hold (those above) is kept
@@ -2495,6 +2717,13 @@ const PREBUILD_TITLES: &[u64] = &[
     swrc_runtime::quirks::TENNIS_ACES, // Mario Tennis Aces: all of two first matches' (542 took 21 s)
     swrc_runtime::quirks::SKYWARD_SWORD_HD, // 315 of 315
     swrc_runtime::quirks::MARIO_WONDER,
+    // Xenoblade Chronicles 3: 29,461 prepared shaders. Their libraries
+    // built in the background of a first play held it at 11-13 fps for
+    // five and a half minutes on a PC; built before, 30 fps from the start.
+    swrc_runtime::quirks::XENOBLADE_3,
+    swrc_runtime::quirks::METROID_DREAD, // 196 of 196 (20 s)
+    swrc_runtime::quirks::CIVILIZATION_7, // 124 of 124 (5 s)
+    swrc_runtime::quirks::UNICORN_OVERLORD, // 340 of 340 (23 s)
 ];
 
 /// Of PREBUILD_TITLES, those whose compute shaders Prepare builds too
@@ -4776,6 +5005,7 @@ const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     ("010025b0100d0000", include_str!("../../../games/010025b0100d0000.recomp.toml")),
     ("010068f00aa78000", include_str!("../../../games/010068f00aa78000.recomp.toml")),
     ("0100bc0018138000", include_str!("../../../games/0100bc0018138000.recomp.toml")),
+    ("010074f013262000", include_str!("../../../games/010074f013262000.recomp.toml")),
     // Pokémon: Let's Go, Pikachu! (addresses of update 1.0.2's code).
     ("010003f003a34000", include_str!("../../../games/010003f003a34000.recomp.toml")),
     // Let's Go, Eevee! (the same code, its own build's addresses).
@@ -4804,6 +5034,12 @@ const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     // Scarlet 4.0.0's code is Violet 4.0.0's at the same addresses (one
     // version flag and the build ID differ): Violet's settings.
     ("0100a3d008c5c000", include_str!("../../../games/01008f6008c5e000.recomp.toml")),
+    // Super Mario Galaxy (draws through Vulkan; its three driver modules
+    // aren't translated).
+    ("010099c022b96000", include_str!("../../../games/010099c022b96000.recomp.toml")),
+    // Super Mario Galaxy 2 (the same emulator and module layout): Galaxy's
+    // settings.
+    ("0100fd8022daa000", include_str!("../../../games/010099c022b96000.recomp.toml")),
 ];
 
 /// The built-in settings for the game whose ExeFS is `input` (its title id
@@ -5215,6 +5451,65 @@ mod tests {
             o.extend(c);
         }
         o
+    }
+
+    /// A program with a long control section, as `long_control_programs`
+    /// reads them: (control section, code).
+    fn long_control_program(stage: u32, own: usize, length: usize, fill: u8) -> (Vec<u8>, Vec<u8>) {
+        let mut ctl = vec![0u8; own];
+        ctl[0..4].copy_from_slice(&[0x34, 0x12, 0x76, 0x98]);
+        ctl[0x20..0x24].copy_from_slice(&(own as u32).to_le_bytes());
+        ctl[0x700..0x704].copy_from_slice(&(length as u32 - 0x10).to_le_bytes());
+        ctl[0x704..0x708].copy_from_slice(&(length as u32).to_le_bytes());
+        ctl[0x714..0x718].copy_from_slice(&stage.to_le_bytes());
+        ctl[0x900..].fill(b'n');
+        let mut code = vec![fill; length];
+        code[..0x30].fill(0);
+        code[0..4].copy_from_slice(&[if stage == 5 { 0x79 } else { 0x78 }, 0x56, 0x34, 0x12]);
+        if stage != 5 {
+            // The Maxwell header: a vertex (1, 1) or a pixel (2) program.
+            let sph: u32 = if stage == 0 { 1 | 1 << 10 } else { 2 };
+            code[0x30..0x34].copy_from_slice(&sph.to_le_bytes());
+        }
+        (ctl, code)
+    }
+
+    #[test]
+    fn long_control_programs_are_found_with_their_code_after_or_before() {
+        use swrc_runtime::vk::shader::Stage;
+        let (v, vc) = long_control_program(0, 0x9a8, 0x100, 0x11);
+        let (p, pc) = long_control_program(1, 0xb90, 0x300, 0x22);
+        let (c, cc) = long_control_program(5, 0xa30, 0x200, 0x33);
+        // Code after (Dread, Unicorn Overlord): at the section's end, or
+        // after a record of options; a section with no code isn't one.
+        let mut after = vec![0u8; 0x18];
+        after.extend(&v);
+        after.extend(&vc);
+        after.extend([0u8; 0x28]);
+        after.extend(&p);
+        after.extend(b"\x28\0\0\0\x01\0\0\0fastmath\0\0\0\0true\0\0\0\0");
+        after.extend(&pc);
+        after.extend(&p);
+        let found = long_control_programs(&after);
+        assert_eq!(found.iter().map(|x| x.stage).collect::<Vec<_>>(), [Stage::Vertex, Stage::Fragment]);
+        assert_eq!(found[0].code.len(), 0x100 - 0x30);
+        assert_eq!(found[0].control.len(), 0x880);
+        assert_eq!(found[1].code[4], 0x22);
+        // Code before, at any offset (Civilization VII), compute programs too.
+        let mut first = vec![0u8; 0x1d];
+        for (ctl, code) in [(&v, &vc), (&v, &vc), (&p, &pc), (&c, &cc)] {
+            first.extend(code);
+            first.extend(ctl);
+            first.extend(b"\x40\x0c\0\0\0\0\0\0VS_ScreenTri\0");
+        }
+        let found = long_control_programs(&first);
+        assert_eq!(found.iter().map(|x| x.stage).collect::<Vec<_>>(), [Stage::Vertex, Stage::Vertex, Stage::Fragment, Stage::Compute]);
+        assert_eq!(found[2].code[4], 0x22);
+        assert_eq!((found[3].code.len(), found[3].code[0], found[3].code[0x30]), (0x200, 0x79, 0x33));
+        // The same bytes of a control section and its code give the same key
+        // wherever they lie.
+        assert_eq!(found[0].key(), long_control_programs(&after)[0].key());
+        assert!(long_control_programs(&[0u8; 0x2000]).is_empty());
     }
 
     /// A shader compiler's output file (Skyward Sword HD's Shaders folder):

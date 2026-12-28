@@ -4,6 +4,64 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.13 (unreleased)
+
+New games, and fewer first-play hitches in three more. (The Windows
+compiler fixes and Bowser's Fury's handheld speed came in 0.4.12,
+which is already out.)
+
+What is new:
+
+- **New: Super Mario Galaxy and Super Mario Galaxy 2** (the 2025 Nintendo
+  Switch releases), each with its 1.3.1 update (needed). Both play at 60 fps
+  on a PC with sound. Tested: the title, the file select, a new file, the
+  storybook opening and the first level (the Star Festival in Super Mario
+  Galaxy, the walk to the castle in Super Mario Galaxy 2), saving and
+  continuing. On a Steam Deck, Super Mario Galaxy 2 starts and reaches
+  its file select at 60 fps (a short check). Later levels haven't been
+  played by us yet: please tell us how far you get. Good to know:
+  - The star pointer is on the right stick (R puts it back in the middle).
+    The right stick also turns the camera, so in play the pointer moves
+    with it for now.
+  - Every start shows "Initializing system..." for a few seconds while the
+    game sets up its graphics (up to a minute the very first time).
+  - The game's movies haven't been tested and may not play.
+  - Scenes the game draws at a lower resolution (the storybook level) fill
+    the screen.
+
+- **New: Xenoblade Chronicles 3 on a PC** (update 3.0.0; tested with the
+  Expansion Pass). On Windows it plays at 30 fps with sound from a new game
+  through the opening movie and the first events into the first battle
+  tutorial, with the lighting right and every character whole. Saves made
+  on the Switch (game version 1.3.0, with DLC) load: the load menu lists
+  them with their pictures, a save loads into the world at 30 fps, and
+  saving and continuing work. Prepare makes its shaders from the game's and
+  each DLC's archives: 29,461 ahead of play (on a PC with an empty cache
+  about 9 minutes and 1.4 GB). Known: the picture of a save made in
+  Homeport is black.
+  - **Steam Deck: a short check only.** A save loads into the world there
+    (21 to 30 fps, about 2 GB of graphics memory). Longer play on a Deck
+    hasn't been tested yet: please tell us how it goes. (Before a fix in
+    this version, the world's first frames filled the Deck's graphics
+    memory, over 7 GB, and the game was stopped.)
+
+What is fixed:
+
+- **Metroid Dread, Civilization VII and Unicorn Overlord: shaders are
+  made ahead instead of while you play.** Prepare found none of these
+  games' shaders (each keeps them in files of its own, in a form Prepare
+  didn't read), so every one was built the first time the game drew with
+  it: a short freeze, or things appearing late, on a first play. Prepare
+  now reads them (Dread 1,010, Civilization VII 481, Unicorn Overlord
+  1,725; about half a minute each on a PC) and builds the graphics
+  pipelines of our own play ahead (196, 124 and 340). In our tests on a
+  fresh setup, the first two minutes of Dread built 85 shaders in play
+  before and none now, Unicorn Overlord's opening and first battle 84
+  before and none now, and Civilization VII's start up to the main menu
+  31 before and none now. The shader caches are small (34 to 85 MB).
+  Homeport runs the shader step of these games once more before your
+  next play.
+
 ## 0.4.12 (2026-12-27)
 
 A required update, for preparing games on Windows.

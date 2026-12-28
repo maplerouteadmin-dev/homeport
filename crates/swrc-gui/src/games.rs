@@ -2102,6 +2102,11 @@ mod tests {
         assert_eq!(prepare_check(acnh, Some(0), &[upd(1835008, "2.0.6")], false), Ok(()));
         assert_eq!(prepare_check(acnh, Some(0), &[upd(2228224, "3.0.3")], false), Ok(()));
         assert!(prepare_check(acnh, Some(0), &[upd(2097152, "3.0.1")], false).is_err());
+        // Super Mario Galaxy 1 and 2 (2025): with the 1.3.1 update only.
+        for g in [Some(0x010099c022b96000), Some(0x0100fd8022daa000)] {
+            assert_eq!(prepare_check(g, Some(0), &[upd(327680, "1.3.1")], false), Ok(()));
+            assert!(prepare_check(g, Some(0), &[], false).is_err());
+        }
     }
 
     #[test]

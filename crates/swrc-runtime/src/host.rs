@@ -76,7 +76,7 @@ pub struct Inner {
     /// Host address of guest address 0; fixed for the reservation's lifetime.
     mem_base: usize,
     kernel: Mutex<Kernel>,
-    image: Vec<u8>,
+    image: crate::image::Image,
     /// `swrc_modules.json` and `main.npdm` beside the image, when present.
     pub layout: Option<loader::Layout>,
     pub npdm: Option<loader::Npdm>,
@@ -349,8 +349,10 @@ impl Runtime {
         let image_path = image;
         // Missing (an unfinished Prepare, a copy that left it out): named,
         // for the player and for Homeport's error window.
-        let image = read_game_file(image_path)?;
-        crate::sv_plants::install(table_of(&lib, &name), info.image_base, &image);
+        let image = crate::image::Image::parse(read_game_file(image_path)?).map_err(Error::Setup)?;
+        if let Some(whole) = image.whole() {
+            crate::sv_plants::install(table_of(&lib, &name), info.image_base, whole);
+        }
         let beside = |f: &str| image_path.parent().map(|d| d.join(f)).filter(|p| p.is_file());
         let layout = match beside("swrc_modules.json") {
             Some(p) => Some(loader::Layout::parse(&std::fs::read(p)?).map_err(Error::Setup)?),
@@ -721,6 +723,13 @@ unsafe fn host_unimpl_body(ctx: *mut c_void, cpu: *mut Cpu, pc: u64, word: u32) 
     } else {
         "unimplemented instruction"
     };
+    // Where it was called from: such an instruction is often a function of
+    // its own that the title calls to stop (Super Mario Galaxy's 0xe7ffdefe).
+    {
+        let mut k = inner.kernel.lock();
+        let trace: Vec<String> = std::iter::once(cpu.x[30]).chain(crate::svc::backtrace(&k, cpu)).map(|a| format!("0x{a:x}")).collect();
+        k.log_line(format!("[swrc] guest backtrace: {}", trace.join(" <- ")));
+    }
     set_fatal(inner, cpu, format!("{what} 0x{word:08x} at 0x{pc:x}"));
 }
 

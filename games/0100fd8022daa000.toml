@@ -1,0 +1,53 @@
+# Super Mario Galaxy 2 (Nintendo Switch, 2025): the game profile
+# (docs/process.md). Not read by the tools yet (see the roadmap). Status as
+# of 27 December 2026: plays on Windows at 60 fps from the title through a
+# new file and the whole storybook opening level (the walk to the castle,
+# Bowser's attack) to free play in front of the castle. It is the same
+# program as Super Mario Galaxy (games/010099c022b96000.toml): Nintendo's
+# Wii emulator with the game's code compiled ahead of time, drawing through
+# Vulkan. It uses Galaxy's recompile settings
+# (games/010099c022b96000.recomp.toml) and its two runtime settings
+# (quirks.rs: render passes split around texture uploads, the right stick as
+# the star pointer). What it added, for both games: the layer crop. The
+# storybook level is drawn 1200x960 into a corner of the 1920x1080 picture
+# and the display is told (nn::vi::SetLayerCrop) to stretch that part over
+# the screen; vkhle.rs now does that. Prepare has no shaders to build: the
+# game builds its pipelines itself at every start ("Initializing
+# system...", about 45 seconds the very first time, 10 seconds later).
+
+title_id = "0100FD8022DAA000"
+name = "Super Mario Galaxy 2"
+versions = ["1.3.1"]
+tested_version = "1.3.1"
+
+[[checkpoint]]
+name = "Title screen, file select, a new file (icon and mode)"
+status = "pass"
+
+[[checkpoint]]
+name = "The storybook opening level to the castle, Bowser's attack"
+status = "pass"
+
+[[checkpoint]]
+name = "Continuing a file after a restart"
+status = "pass"
+
+[[checkpoint]]
+name = "Sound from the title through the opening (measured, not heard)"
+status = "pass"
+
+[[checkpoint]]
+name = "Sky Station Galaxy and the first star, Starship Mario"
+status = "open"
+
+[[checkpoint]]
+name = "Movies (the game's .webm and .thp files)"
+status = "open"
+
+[[checkpoint]]
+name = "The star pointer in play: it shares the right stick with the camera"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck: the title and the file select at 60 fps (a short check)"
+status = "pass"

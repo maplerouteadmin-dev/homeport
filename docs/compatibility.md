@@ -75,6 +75,9 @@ Played a game further than this page says? Tell us in #test-reports on
 | Pokémon FireRed and LeafGreen (Nintendo Switch) | 1.0.0 (no update), every language | 🟡 60 fps | 🟡 60 fps |
 | Pokémon: Let's Go, Pikachu! / Let's Go, Eevee! | 1.0.2 (update needed) | 🟡 30 fps | 🟡 30 fps |
 | Tokyo Mirage Sessions #FE Encore | 1.0.0 (no update) | 🟡 30 fps; tested through meeting Tsubasa and the audition into the first Idolasphere; first battle not yet tested, please report | 🟡 30 fps (a short check) |
+| Super Mario Galaxy (Nintendo Switch, 2025) | 1.3.1 (update needed) | 🟡 60 fps; tested into the Star Festival | Not tested yet (Galaxy 2, the same program, starts at 60 fps) |
+| Super Mario Galaxy 2 (Nintendo Switch, 2025) | 1.3.1 (update needed) | 🟡 60 fps; tested through the opening level | 🟡 60 fps to the file select (a short check) |
+| Xenoblade Chronicles 3 | 3.0.0 (update needed), Expansion Pass | 🟡 30 fps | 🟡 A save loads into the world at 21-30 fps (a short check); longer play not tested yet, please report |
 
 Below, each game in more detail.
 
@@ -752,6 +755,71 @@ Below, each game in more detail.
   Discord how it went (the battle screen, the controls, winning, saving
   afterwards), whether it worked or not.
 - **Also not tested:** sound hasn't been checked by ear.
+
+## Super Mario Galaxy (Nintendo Switch, 2025)
+
+- **Title ID:** `010099C022B96000`
+- **Version:** the 1.3.1 update (needed: the game alone isn't played yet).
+  Super Mario Galaxy 2 is a different game with its own entry below.
+- **PC:** 🟡 In progress. 60 fps, with sound. Tested: the title, the file
+  select, a new file (icon and mode), the storybook opening (+ skips it),
+  walking around the Star Festival, and continuing the file after a
+  restart. Until the game reaches its first save point, continuing a new
+  file starts the opening again, as on the Switch.
+- **Steam Deck:** not tested yet. Super Mario Galaxy 2, the same program,
+  reaches its file select there at 60 fps.
+- **Starting:** every start shows "Initializing system..." while the game
+  builds its graphics pipelines: a few seconds, longer the very first
+  time. Nothing is left to build during play.
+- **Star pointer:** the right stick moves it (it turns the controller, as
+  the game expects from a motion sensor); R puts it back in the middle. In
+  menus it snaps to the button it is near. The right stick turns the camera
+  too, so in play the pointer moves with the camera for now.
+- **Movies:** not tested yet; they may not play.
+- **Not tested yet:** everything after the Star Festival, the second
+  player, sound by ear. Tell us how far you get.
+
+## Super Mario Galaxy 2 (Nintendo Switch, 2025)
+
+- **Title ID:** `0100FD8022DAA000`
+- **Version:** the 1.3.1 update (needed: the game alone isn't played yet).
+- **PC:** 🟡 In progress. 60 fps, with sound. Tested: the title, the file
+  select, a new file (icon and mode), continuing it after a restart, the
+  storybook opening level (the walk to the castle, Bowser's attack) and the
+  first steps in front of the castle.
+- **Steam Deck:** 🟡 a short check: the title and the file select at 60 fps,
+  about 1.2 GB of graphics memory.
+- **Starting:** every start shows "Initializing system..." while the game
+  builds its graphics pipelines: about 10 seconds, about 45 the very first
+  time. Nothing is left to build during play.
+- **Star pointer:** as in Super Mario Galaxy: the right stick moves it, R
+  puts it back in the middle, and in play it moves with the camera for now.
+- **Movies:** not tested yet; they may not play.
+- **Not tested yet:** Sky Station Galaxy and everything after it, the
+  second player, sound by ear. Tell us how far you get.
+
+## Xenoblade Chronicles 3
+
+- **Title ID:** `010074F013262000`
+- **Version:** 3.0.0 (update needed). Tested with the Expansion Pass
+  (waves 1 to 4, Future Redeemed included); without it untested.
+- **PC:** 🟡 In progress. 30 fps, with sound. Tested: a new game through
+  the opening movie and the first events into the first battle tutorial,
+  and a 100% save made on the Switch (game version 1.3.0, with DLC): the
+  load menu shows the saves with their pictures, the save loads into the
+  City, walking, the main menu, saving and continuing.
+- **Steam Deck:** 🟡 a short check: the title at 30 fps, and a save loads
+  into the world at 21-30 fps with about 2 GB of graphics memory (before
+  0.4.13's fix it went past 7 GB there and the game was stopped). Longer
+  play on a Deck isn't tested yet: please report how it goes.
+- **Good to know:** saves from a Switch can be copied in and loaded. The
+  opening movie can't be skipped (as on the Switch). Preparing it makes
+  about 29,000 shaders ahead of play (on a PC with an empty cache about 9
+  minutes and 1.4 GB).
+- **Known problem:** the picture of a save made in Homeport is black (the
+  save itself is fine).
+- **Not tested yet:** the rest of the story, Future Redeemed, longer play
+  on a Steam Deck.
 
 ---
 

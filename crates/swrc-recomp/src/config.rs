@@ -20,6 +20,7 @@
 //! end_at_prologues = true      # nor one followed (past nop padding) by a frame push
 //! noreturn = [0x8007000]       # calls to these never come back (no fall-through)
 //! small = [0x8006000]          # compile these functions for size
+//! unused_modules = ["subsdk4"] # translate none of these modules' code (see Config)
 //!
 //! [[jump_tables]]
 //! branch = 0x8002000           # address of the `br` instruction
@@ -112,6 +113,15 @@ pub struct Config {
     /// size would make Prepare long (FireRed and LeafGreen: Nintendo's shader
     /// compiler is 18 MB of code beside the emulator's 1.4 MB).
     pub light_modules: Vec<String>,
+    /// Modules (as in the ExeFS: "subsdk4") the program never runs once the
+    /// runtime has taken over their entry points (`hle`): the console's
+    /// graphics drivers and shader compiler of a title that draws through
+    /// Vulkan (Super Mario Galaxy: 76 MB of its 92 MB of code). None of their
+    /// code is translated. Their `hle` functions stay, and the functions the
+    /// loader calls when a module starts and ends (DT_INIT, DT_FINI, the init
+    /// and fini arrays) return at once; a call to anything else in them stops
+    /// the game with the address, as a missing function does.
+    pub unused_modules: Vec<String>,
     /// A V8 JavaScript engine linked into the program (see [`V8`]).
     pub v8: Option<V8>,
     /// Approximate number of instructions per generated .c file.

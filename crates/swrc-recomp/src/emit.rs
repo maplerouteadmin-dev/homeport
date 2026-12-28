@@ -208,6 +208,10 @@ fn emit_function(out: &mut String, prog: &Program, f: &Function) {
     if f.hle_try && !f.skipped {
         let _ = writeln!(out, "    if (swrc_hle_try(c, m, 0x{:x}ull)) return;", f.start);
     }
+    if f.empty {
+        out.push_str("    (void)c; (void)m;\n}\n\n");
+        return;
+    }
     if f.skipped {
         let _ = writeln!(out, "    swrc_stub(c, m, 0x{:x}ull);\n}}\n", f.start);
         return;
@@ -495,9 +499,72 @@ pub fn generate_streamed(
     });
     files.push(OutFile {
         path: "swrc_image.bin".into(),
-        contents: img.raw.clone(),
+        contents: pack_image(&img.raw).unwrap_or_else(|| img.raw.clone()),
     });
     Ok((files, streamed))
+}
+
+/// What a packed image file starts with (the runtime's image.rs reads it).
+pub const PACKED_MAGIC: &[u8; 8] = b"SWRCIMG\x01";
+
+/// The image file of a program with a great deal of zero-filled memory
+/// inside it, packed: only the pieces that hold something, each with its
+/// place. Super Mario Galaxy's main program has 3 GB of zero-filled memory
+/// (the emulated console's) before its libraries: written whole, the file
+/// was 3.2 GB, read and copied whole each time the game started. `None`
+/// (the image is written whole, as always) unless at least 64 MB of it is
+/// in zero runs of a megabyte or more.
+///
+/// Format: the magic, the image's size, the number of pieces, each piece's
+/// offset and length (u64s, little endian), then the pieces' bytes.
+pub fn pack_image(raw: &[u8]) -> Option<Vec<u8>> {
+    const PAGE: usize = 0x1000;
+    const HOLE: usize = 1 << 20;
+    const WORTH: usize = 64 << 20;
+    // Runs of zero pages of at least HOLE bytes.
+    let mut holes: Vec<(usize, usize)> = Vec::new();
+    let mut run: Option<usize> = None;
+    let mut close = |run: &mut Option<usize>, end: usize| {
+        if let Some(start) = run.take()
+            && end - start >= HOLE
+        {
+            holes.push((start, end));
+        }
+    };
+    for (i, page) in raw.chunks(PAGE).enumerate() {
+        if page.iter().all(|b| *b == 0) {
+            run.get_or_insert(i * PAGE);
+        } else {
+            close(&mut run, i * PAGE);
+        }
+    }
+    close(&mut run, raw.len());
+    if holes.iter().map(|(a, b)| b - a).sum::<usize>() < WORTH {
+        return None;
+    }
+    let mut pieces: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    for (a, b) in holes {
+        if a > at {
+            pieces.push((at, a));
+        }
+        at = b;
+    }
+    if raw.len() > at {
+        pieces.push((at, raw.len()));
+    }
+    let mut out = Vec::with_capacity(24 + pieces.len() * 16 + pieces.iter().map(|(a, b)| b - a).sum::<usize>());
+    out.extend_from_slice(PACKED_MAGIC);
+    out.extend((raw.len() as u64).to_le_bytes());
+    out.extend((pieces.len() as u64).to_le_bytes());
+    for (a, b) in &pieces {
+        out.extend((*a as u64).to_le_bytes());
+        out.extend(((b - a) as u64).to_le_bytes());
+    }
+    for (a, b) in &pieces {
+        out.extend_from_slice(&raw[*a..*b]);
+    }
+    Some(out)
 }
 
 /// A generated C file: the runtime header, a declaration of each function
@@ -626,6 +693,29 @@ void swrc_icall(SwrcCpu *c, uint8_t *m, uint64_t addr) {
 #[cfg(test)]
 mod tests {
     use super::{PIECE, SPLIT_OVER, function_names, pieces, with_declarations};
+
+    /// An ordinary image is written whole; one with a great hole of zeros is
+    /// packed into its pieces, each at its place.
+    #[test]
+    fn an_image_with_much_zero_memory_is_packed() {
+        use super::{PACKED_MAGIC, pack_image};
+        let mut raw = vec![0u8; 80 << 20];
+        raw[..4].copy_from_slice(&[1, 2, 3, 4]);
+        // Small gaps of zeros don't split the image (63 MB of them here).
+        assert_eq!(pack_image(&raw[..63 << 20]), None);
+        assert_eq!(pack_image(&vec![7u8; 1 << 20]), None);
+        let last = raw.len() - 0x1000;
+        raw[last] = 9;
+        let packed = pack_image(&raw).unwrap();
+        let u = |at: usize| u64::from_le_bytes(packed[at..at + 8].try_into().unwrap());
+        assert_eq!(&packed[..8], PACKED_MAGIC);
+        assert_eq!((u(8), u(16)), (80 << 20, 2));
+        assert_eq!((u(24), u(32)), (0, 0x1000));
+        assert_eq!((u(40), u(48)), (last as u64, 0x1000));
+        assert_eq!(packed.len(), 56 + 0x2000);
+        assert_eq!(&packed[56..60], &[1, 2, 3, 4]);
+        assert_eq!(packed[56 + 0x1000], 9);
+    }
 
     #[test]
     fn huge_granules_are_cut_between_functions() {

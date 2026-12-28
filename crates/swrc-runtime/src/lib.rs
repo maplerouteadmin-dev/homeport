@@ -16,6 +16,7 @@ pub mod display;
 pub mod envs;
 pub mod fasthash;
 pub mod fiber;
+pub mod image;
 pub mod fontpatch;
 pub mod gpu;
 pub mod graphics;

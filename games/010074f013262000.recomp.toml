@@ -1,0 +1,8 @@
+# Xenoblade Chronicles 3 3.0.0: recompile settings, used by `swrc recomp` for
+# this title id.
+#
+# Rows of small functions that each end in a call that never returns ran on
+# into the functions after them (main 0x8b52b64 onwards, 0x1e8 bytes apart:
+# one 70 MB .c file). With this: 8.2 million instructions lifted instead of
+# 10.1 million, 718 MB of C instead of 880 MB, largest file 8.7 MB.
+end_at_starts = true

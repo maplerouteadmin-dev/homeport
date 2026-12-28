@@ -579,8 +579,68 @@ struct Swapchain {
     /// command buffer and fence (signalled once the copy is done and read).
     readback: Vec<(vk::Buffer, vk::DeviceMemory, *mut u8, vk::CommandBuffer, vk::Fence)>,
     pool: vk::CommandPool,
+    /// An image of the swapchain's size that a cropped picture is scaled
+    /// into before it is read back ([`CROP`]); made at the first one.
+    scaled: Option<(vk::Image, vk::DeviceMemory)>,
 }
 unsafe impl Send for Swapchain {}
+
+/// nn::vi::SetLayerCrop: the part of each presented image that is the
+/// picture (x, y, width, height); the console's display stretches it over
+/// the screen. Super Mario Galaxy 1 and 2 draw into a smaller corner of the
+/// image when frames take too long (dynamic resolution) and say so with
+/// this call. None: the whole image.
+static CROP: Mutex<Option<[i32; 4]>> = Mutex::new(None);
+
+/// The crop inside an image of `extent`, when it is a proper part of it.
+fn crop_in(extent: vk::Extent2D) -> Option<[i32; 4]> {
+    let [x, y, w, h] = (*CROP.lock().unwrap())?;
+    let (ew, eh) = (extent.width as i32, extent.height as i32);
+    let ok = x >= 0 && y >= 0 && w > 0 && h > 0 && x.checked_add(w).is_some_and(|r| r <= ew) && y.checked_add(h).is_some_and(|b| b <= eh);
+    (ok && (w, h) != (ew, eh)).then_some([x, y, w, h])
+}
+
+/// The image a cropped picture of `s` is scaled into.
+fn scaled_image(s: &mut Swapchain) -> Option<vk::Image> {
+    if let Some((image, _)) = s.scaled {
+        return Some(image);
+    }
+    let dv = d();
+    let made = (|| unsafe {
+        let image = dv
+            .create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(s.format)
+                    .extent(vk::Extent3D { width: s.extent.width, height: s.extent.height, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST),
+                None,
+            )
+            .ok()?;
+        let req = dv.get_image_memory_requirements(image);
+        let mem = memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .and_then(|mt| dv.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None).ok());
+        let Some(mem) = mem else {
+            dv.destroy_image(image, None);
+            return None;
+        };
+        if dv.bind_image_memory(image, mem, 0).is_err() {
+            dv.destroy_image(image, None);
+            dv.free_memory(mem, None);
+            return None;
+        }
+        Some((image, mem))
+    })();
+    if made.is_none() {
+        report("no image to scale a cropped picture into: it is shown unscaled");
+    }
+    s.scaled = made;
+    made.map(|(image, _)| image)
+}
 
 static SWAPCHAINS: Mutex<Option<HashMap<u64, Swapchain>>> = Mutex::new(None);
 static NEXT_SURFACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x5f00_0001);
@@ -637,7 +697,7 @@ fn make_swapchain(ci: &vk::SwapchainCreateInfoKHR) -> Result<Swapchain, String> 
     .map_err(|e| format!("command pool: {e}"))?;
     let cmds = unsafe { dv.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(n)) }
         .map_err(|e| format!("command buffers: {e}"))?;
-    let mut sc = Swapchain { images: vec![], memory: vec![], format: ci.image_format, extent, next: 0, readback: vec![], pool };
+    let mut sc = Swapchain { images: vec![], memory: vec![], format: ci.image_format, extent, next: 0, readback: vec![], pool, scaled: None };
     for k in 0..n as usize {
         let image = unsafe {
             dv.create_image(
@@ -740,10 +800,40 @@ fn present(g: &mut G) {
                     .image(image)
                     .subresource_range(range);
                 dv.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to]);
-                let region = vk::BufferImageCopy::default()
-                    .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-                    .image_extent(vk::Extent3D { width: s.extent.width, height: s.extent.height, depth: 1 });
-                dv.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
+                let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+                let region = vk::BufferImageCopy::default().image_subresource(layers).image_extent(vk::Extent3D { width: s.extent.width, height: s.extent.height, depth: 1 });
+                // A cropped picture (nn::vi::SetLayerCrop) is stretched over
+                // an image of the full size first, as the console's display
+                // does, and read back from there.
+                match crop_in(s.extent).and_then(|c| scaled_image(s).map(|i| (c, i))) {
+                    Some(([x, y, w, h], scaled)) => {
+                        let fresh = vk::ImageMemoryBarrier::default()
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .old_layout(vk::ImageLayout::UNDEFINED)
+                            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(scaled)
+                            .subresource_range(range);
+                        dv.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[fresh]);
+                        let blit = vk::ImageBlit::default()
+                            .src_subresource(layers)
+                            .src_offsets([vk::Offset3D { x, y, z: 0 }, vk::Offset3D { x: x + w, y: y + h, z: 1 }])
+                            .dst_subresource(layers)
+                            .dst_offsets([vk::Offset3D::default(), vk::Offset3D { x: s.extent.width as i32, y: s.extent.height as i32, z: 1 }]);
+                        dv.cmd_blit_image(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, scaled, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::LINEAR);
+                        let filled = vk::ImageMemoryBarrier {
+                            src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                            dst_access_mask: vk::AccessFlags::TRANSFER_READ,
+                            old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            ..fresh
+                        };
+                        dv.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[filled]);
+                        dv.cmd_copy_image_to_buffer(cmd, scaled, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
+                    }
+                    None => dv.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]),
+                }
                 let back = vk::ImageMemoryBarrier { old_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL, new_layout: vk::ImageLayout::PRESENT_SRC_KHR, src_access_mask: vk::AccessFlags::TRANSFER_READ, dst_access_mask: vk::AccessFlags::empty(), ..to };
                 let host = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
                 dv.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[host], &[], &[back]);
@@ -810,12 +900,19 @@ fn presenter() -> std::sync::mpsc::Sender<PresentJob> {
 
 macro_rules! h {
     ($h:ident, $name:literal, |$g:ident| $body:expr) => {
-        $h.register_guest($name, |c: &mut GuestCall| {
+        let kind = passes::kind($name);
+        $h.register_guest($name, move |c: &mut GuestCall| {
             let m = c.m;
             #[allow(unused_mut)]
             let mut $g = G { c, m, s: Scratch::default() };
             if trace() {
                 eprintln!("[vk] {} {:x} {:x} {:x} {:x}", $name, $g.a(0), $g.a(1), $g.a(2), $g.a(3));
+            }
+            if kind != passes::Kind::Other {
+                #[allow(unused_unsafe)]
+                unsafe {
+                    passes::before(kind, $g.a(0))
+                };
             }
             #[allow(unused_unsafe)]
             unsafe {
@@ -854,6 +951,184 @@ macro_rules! destroy {
     };
 }
 
+/// Render passes a title interrupts with commands Vulkan doesn't allow
+/// inside one.
+///
+/// Super Mario Galaxy's emulator uploads a texture whenever it is ready,
+/// also between two draws of a render pass: barriers and vkCmdCopyImage
+/// inside the pass. The console's driver takes that; the PC's lost the
+/// device on the next submission. For titles that ask for it (quirks.rs,
+/// [`set_split`]) such a command ends the pass first, and the next draw
+/// starts it again where it was: with a twin of the title's render pass
+/// that loads every attachment instead of clearing it. So that nothing is
+/// lost in between, the title's passes are begun with a twin that stores
+/// every attachment. (Twins are compatible with the title's framebuffers and
+/// pipelines: load and store operations and layouts don't count for that.)
+/// Only passes of one subpass are split.
+mod passes {
+    use super::{d, report};
+    use ash::vk;
+    use ash::vk::Handle;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static SPLIT: AtomicBool = AtomicBool::new(false);
+
+    pub fn set_split(on: bool) {
+        SPLIT.store(on, Ordering::Relaxed);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Kind {
+        Other,
+        /// Draws: allowed only inside a pass.
+        Draw,
+        /// Copies, clears of images, barriers: allowed only outside.
+        Transfer,
+    }
+
+    pub fn kind(name: &str) -> Kind {
+        match name {
+            "vkCmdDraw" | "vkCmdDrawIndexed" | "vkCmdDrawIndirect" | "vkCmdDrawIndexedIndirect" | "vkCmdClearAttachments" => Kind::Draw,
+            "vkCmdCopyImage" | "vkCmdBlitImage" | "vkCmdCopyBuffer" | "vkCmdCopyBufferToImage" | "vkCmdCopyImageToBuffer" | "vkCmdClearColorImage"
+            | "vkCmdClearDepthStencilImage" | "vkCmdResolveImage" | "vkCmdFillBuffer" | "vkCmdUpdateBuffer" | "vkCmdPipelineBarrier" => Kind::Transfer,
+            _ => Kind::Other,
+        }
+    }
+
+    /// The title's pass and its twins.
+    struct Twins {
+        /// As the title's, every attachment stored.
+        stored: vk::RenderPass,
+        /// Every attachment loaded and stored, from its final layout.
+        resumed: vk::RenderPass,
+    }
+
+    /// A pass begun on a command buffer.
+    struct Open {
+        resumed: vk::RenderPass,
+        framebuffer: vk::Framebuffer,
+        area: vk::Rect2D,
+        /// Ended for a transfer command, not yet begun again.
+        suspended: bool,
+    }
+
+    static TWINS: Mutex<Option<HashMap<u64, Twins>>> = Mutex::new(None);
+    static OPEN: Mutex<Option<HashMap<u64, Open>>> = Mutex::new(None);
+
+    /// The title made render pass `pass` from `ci` (its pointers are host
+    /// pointers by now): its twins are made with it.
+    pub unsafe fn created(pass: u64, ci: &vk::RenderPassCreateInfo) {
+        if !SPLIT.load(Ordering::Relaxed) || ci.subpass_count != 1 || ci.attachment_count == 0 {
+            return;
+        }
+        let at = unsafe { std::slice::from_raw_parts(ci.p_attachments, ci.attachment_count as usize) };
+        let twin = |resumed: bool| {
+            let at: Vec<vk::AttachmentDescription> = at
+                .iter()
+                .map(|a| {
+                    let mut a = *a;
+                    (a.store_op, a.stencil_store_op) = (vk::AttachmentStoreOp::STORE, vk::AttachmentStoreOp::STORE);
+                    if resumed {
+                        (a.load_op, a.stencil_load_op) = (vk::AttachmentLoadOp::LOAD, vk::AttachmentLoadOp::LOAD);
+                        a.initial_layout = a.final_layout;
+                    }
+                    a
+                })
+                .collect();
+            let mut ci = *ci;
+            ci.p_attachments = at.as_ptr();
+            let mut out = vk::RenderPass::null();
+            let r = unsafe { (d().fp_v1_0().create_render_pass)(d().handle(), &ci, std::ptr::null(), &mut out) };
+            (r == vk::Result::SUCCESS).then_some(out)
+        };
+        match (twin(false), twin(true)) {
+            (Some(stored), Some(resumed)) => {
+                TWINS.lock().unwrap().get_or_insert_with(HashMap::new).insert(pass, Twins { stored, resumed });
+            }
+            _ => report("a render pass got no twins: it won't be split"),
+        }
+    }
+
+    pub unsafe fn destroyed(pass: u64) {
+        if let Some(t) = TWINS.lock().unwrap().as_mut().and_then(|m| m.remove(&pass)) {
+            unsafe {
+                (d().fp_v1_0().destroy_render_pass)(d().handle(), t.stored, std::ptr::null());
+                (d().fp_v1_0().destroy_render_pass)(d().handle(), t.resumed, std::ptr::null());
+            }
+        }
+    }
+
+    /// vkCmdBeginRenderPass on `cb`: begun with the storing twin.
+    pub fn begin(cb: u64, bi: &mut vk::RenderPassBeginInfo) {
+        if !SPLIT.load(Ordering::Relaxed) {
+            return;
+        }
+        let twins = TWINS.lock().unwrap();
+        let mut open = OPEN.lock().unwrap();
+        let open = open.get_or_insert_with(HashMap::new);
+        match twins.as_ref().and_then(|m| m.get(&bi.render_pass.as_raw())) {
+            Some(t) => {
+                bi.render_pass = t.stored;
+                open.insert(cb, Open { resumed: t.resumed, framebuffer: bi.framebuffer, area: bi.render_area, suspended: false });
+            }
+            None => {
+                open.remove(&cb);
+            }
+        }
+    }
+
+    /// vkCmdEndRenderPass on `cb`: whether a pass is there to end.
+    pub fn end(cb: u64) -> bool {
+        if !SPLIT.load(Ordering::Relaxed) {
+            return true;
+        }
+        !OPEN.lock().unwrap().as_mut().and_then(|m| m.remove(&cb)).is_some_and(|o| o.suspended)
+    }
+
+    /// Before a draw or a transfer command on `cb`.
+    pub unsafe fn before(kind: Kind, cb: u64) {
+        if !SPLIT.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut open = OPEN.lock().unwrap();
+        let Some(o) = open.as_mut().and_then(|m| m.get_mut(&cb)) else { return };
+        let c = vk::CommandBuffer::from_raw(cb);
+        match kind {
+            Kind::Transfer if !o.suspended => {
+                unsafe { (d().fp_v1_0().cmd_end_render_pass)(c) };
+                o.suspended = true;
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    eprintln!("[vkhle] a render pass is interrupted by a copy or a barrier: split around it (said once)");
+                }
+            }
+            Kind::Draw if o.suspended => {
+                let bi = vk::RenderPassBeginInfo { render_pass: o.resumed, framebuffer: o.framebuffer, render_area: o.area, ..Default::default() };
+                unsafe { (d().fp_v1_0().cmd_begin_render_pass)(c, &bi, vk::SubpassContents::INLINE) };
+                o.suspended = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// The command buffer starts over (begun or reset) or is freed.
+    pub fn forget(cb: u64) {
+        if SPLIT.load(Ordering::Relaxed)
+            && let Some(m) = OPEN.lock().unwrap().as_mut()
+        {
+            m.remove(&cb);
+        }
+    }
+}
+
+/// Titles whose render passes are interrupted by copies and barriers
+/// (quirks.rs): see [`passes`].
+pub fn set_split_passes(on: bool) {
+    passes::set_split(on);
+}
+
 pub fn install(h: &mut Hle) {
     h!(h, "vkCreateInstance", |g| create_instance(&mut g));
     h!(h, "vkDestroyInstance", |g| ());
@@ -862,6 +1137,19 @@ pub fn install(h: &mut Hle) {
         enumerate(&mut g, 1, 2, &list)
     });
     h!(h, "vkEnumerateInstanceLayerProperties", |g| enumerate::<vk::LayerProperties>(&mut g, 0, 1, &[]));
+    // A function by name: the address of the console driver's entry point,
+    // which the runtime has replaced (the game calls it like any other).
+    for name in ["vkGetInstanceProcAddr", "vkGetDeviceProcAddr"] {
+        h.register_guest(name, move |c: &mut GuestCall| {
+            let wanted = CStr::from_bytes_until_nul(&c.read(c.arg(1), 96)).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let mut at = 0;
+            c.env.with_kernel(&mut |k| at = k.hle.hle_address(&wanted).unwrap_or(0));
+            if at == 0 {
+                report(&format!("{name}: {wanted} isn't one of the replaced functions"));
+            }
+            c.ret(at);
+        });
+    }
     h!(h, "vkEnumerateInstanceVersion", |g| {
         g.w32(g.a(0), vk::API_VERSION_1_3);
         g.ret(vk::Result::SUCCESS)
@@ -970,6 +1258,7 @@ pub fn install(h: &mut Hle) {
         // leaves it uninitialised).
         let secondary = SECONDARY.lock().unwrap().get_or_insert_with(Default::default).contains(&g.a(0));
         info.p_inheritance_info = if secondary { g.plain::<vk::CommandBufferInheritanceInfo>(info.p_inheritance_info as u64) } else { std::ptr::null() };
+        passes::forget(g.a(0));
         let r = (d().fp_v1_0().begin_command_buffer)(vk::CommandBuffer::from_raw(g.a(0)), &info);
         g.ret(r)
     });
@@ -978,6 +1267,7 @@ pub fn install(h: &mut Hle) {
         g.ret(r)
     });
     h!(h, "vkResetCommandBuffer", |g| {
+        passes::forget(g.a(0));
         let r = (d().fp_v1_0().reset_command_buffer)(vk::CommandBuffer::from_raw(g.a(0)), vk::CommandBufferResetFlags::from_raw(g.a(1) as u32));
         g.ret(r)
     });
@@ -1052,6 +1342,16 @@ pub fn install(h: &mut Hle) {
         if trace() {
             eprintln!("[vkhle] image {:#x} needs {:#x} bytes, alignment {:#x}, types {:#x} (as the game sees them)", g.a(1), r.size, r.alignment, r.memory_type_bits);
         }
+    });
+    // The same through the newer call (Super Mario Galaxy): the plain
+    // requirements at +16 of VkMemoryRequirements2; what follows it in the
+    // chain (dedicated allocation hints) is left as the game set it.
+    h!(h, "vkGetImageMemoryRequirements2", |g| {
+        let image = vk::Image::from_raw(g.r64(g.a(1) + 16));
+        let mut r = vk::MemoryRequirements::default();
+        (d().fp_v1_0().get_image_memory_requirements)(d().handle(), image, &mut r);
+        r.memory_type_bits = guest_type_bits(r.memory_type_bits);
+        std::ptr::write_unaligned(g.p::<vk::MemoryRequirements>(g.a(2) + 16), r);
     });
     h!(h, "vkGetImageSubresourceLayout", |g| {
         (d().fp_v1_0().get_image_subresource_layout)(d().handle(), vk::Image::from_raw(g.a(1)), g.p(g.a(2)), g.p(g.a(3)))
@@ -1165,6 +1465,19 @@ pub fn install(h: &mut Hle) {
         g.ret(r)
     });
     destroy!(h, "vkDestroyPipelineCache", vk::PipelineCache, destroy_pipeline_cache);
+    // A game that saves its pipeline cache (Super Mario Galaxy) gets an empty
+    // one: what the PC's driver would hand out is of no use to the game, and
+    // what it loads back is left out anyway (vkCreatePipelineCache).
+    h!(h, "vkGetPipelineCacheData", |g| {
+        if g.a(2) != 0 {
+            g.w64(g.a(2), 0);
+        }
+        g.ret(vk::Result::SUCCESS)
+    });
+    h!(h, "vkMergePipelineCaches", |g| {
+        let r = (d().fp_v1_0().merge_pipeline_caches)(d().handle(), vk::PipelineCache::from_raw(g.a(1)), g.a(2) as u32, g.p(g.a(3)));
+        g.ret(r)
+    });
     h!(h, "vkCreateGraphicsPipelines", |g| create_graphics_pipelines(&mut g));
     h!(h, "vkCreateComputePipelines", |g| {
         let (cache, n, pi, out) = (g.a(1), g.a(2) as u32 as usize, g.a(3), g.a(5));
@@ -1191,10 +1504,22 @@ pub fn install(h: &mut Hle) {
         }
         ci.p_subpasses = g.s.keep(sub);
         ci.p_dependencies = g.pp(ci.p_dependencies);
+        if trace() {
+            let at: Vec<vk::AttachmentDescription> = g.rda(g.r64(g.a(1) + 24), ci.attachment_count as usize);
+            eprintln!("[vkhle] render pass attachments {:?}", at.iter().map(|a| a.format).collect::<Vec<_>>());
+        }
         let r = (d().fp_v1_0().create_render_pass)(d().handle(), &ci, std::ptr::null(), g.p(g.a(3)));
+        if r == vk::Result::SUCCESS {
+            passes::created(g.r64(g.a(3)), &ci);
+        }
         g.ret(r)
     });
-    destroy!(h, "vkDestroyRenderPass", vk::RenderPass, destroy_render_pass);
+    h!(h, "vkDestroyRenderPass", |g| {
+        if g.a(1) != 0 {
+            passes::destroyed(g.a(1));
+            (d().fp_v1_0().destroy_render_pass)(d().handle(), vk::RenderPass::from_raw(g.a(1)), std::ptr::null())
+        }
+    });
     h!(h, "vkCreateFramebuffer", |g| {
         let mut ci: vk::FramebufferCreateInfo = g.rd(g.a(1));
         ci.p_next = g.chain(ci.p_next);
@@ -1209,10 +1534,15 @@ pub fn install(h: &mut Hle) {
         let mut bi: vk::RenderPassBeginInfo = g.rd(g.a(1));
         bi.p_next = g.chain(bi.p_next);
         bi.p_clear_values = g.pp(bi.p_clear_values);
+        passes::begin(g.a(0), &mut bi);
         (d().fp_v1_0().cmd_begin_render_pass)(vk::CommandBuffer::from_raw(g.a(0)), &bi, vk::SubpassContents::from_raw(g.a(2) as i32))
     });
     h!(h, "vkCmdNextSubpass", |g| (d().fp_v1_0().cmd_next_subpass)(vk::CommandBuffer::from_raw(g.a(0)), vk::SubpassContents::from_raw(g.a(1) as i32)));
-    h!(h, "vkCmdEndRenderPass", |g| (d().fp_v1_0().cmd_end_render_pass)(vk::CommandBuffer::from_raw(g.a(0))));
+    h!(h, "vkCmdEndRenderPass", |g| {
+        if passes::end(g.a(0)) {
+            (d().fp_v1_0().cmd_end_render_pass)(vk::CommandBuffer::from_raw(g.a(0)))
+        }
+    });
     h!(h, "vkCmdBindPipeline", |g| {
         (d().fp_v1_0().cmd_bind_pipeline)(vk::CommandBuffer::from_raw(g.a(0)), vk::PipelineBindPoint::from_raw(g.a(1) as i32), vk::Pipeline::from_raw(g.a(2)))
     });
@@ -1387,7 +1717,9 @@ pub fn install(h: &mut Hle) {
             min_image_extent: vk::Extent2D { width: 1, height: 1 },
             max_image_extent: vk::Extent2D { width: 3840, height: 2160 },
             max_image_array_layers: 1,
-            supported_transforms: vk::SurfaceTransformFlagsKHR::IDENTITY,
+            // (INHERIT: Super Mario Galaxy asks for it and gives up on a
+            // surface that doesn't list it. The images are ours either way.)
+            supported_transforms: vk::SurfaceTransformFlagsKHR::IDENTITY | vk::SurfaceTransformFlagsKHR::INHERIT,
             current_transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
             supported_composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
             supported_usage_flags: vk::ImageUsageFlags::COLOR_ATTACHMENT
@@ -1419,6 +1751,10 @@ pub fn install(h: &mut Hle) {
                 dv.free_memory(m, None);
                 dv.destroy_fence(f, None);
             }
+            if let Some((image, mem)) = sc.scaled {
+                dv.destroy_image(image, None);
+                dv.free_memory(mem, None);
+            }
             dv.destroy_command_pool(sc.pool, None);
         }
     });
@@ -1427,6 +1763,19 @@ pub fn install(h: &mut Hle) {
         enumerate(&mut g, 2, 3, &imgs)
     });
     h!(h, "vkAcquireNextImageKHR", |g| acquire(&mut g));
+    // Not Vulkan, but about its pictures: the title's layer has no buffer
+    // queue here that the SDK's own function could tell (see CROP). Only
+    // replaced for titles that list it (the two Galaxy games).
+    h!(h, "_ZN2nn2vi12SetLayerCropEPNS0_5LayerEiiii", |g| {
+        let crop = [g.a(1) as i32, g.a(2) as i32, g.a(3) as i32, g.a(4) as i32];
+        if CROP.lock().unwrap().replace(crop) != Some(crop) {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                eprintln!("[vkhle] layer crop {}x{} at {},{} (the picture is stretched from it; the first 8 changes are said)", crop[2], crop[3], crop[0], crop[1]);
+            }
+        }
+        g.ret(vk::Result::SUCCESS)
+    });
     h!(h, "vkQueuePresentKHR", |g| present(&mut g));
 
     // The rest: named when first called (and answered with an error).
@@ -1507,8 +1856,6 @@ fn create_graphics_pipelines(g: &mut G) {
 /// Entry points of the console's driver the game doesn't call (as far as
 /// seen): a call names itself in the log.
 const UNIMPLEMENTED: &[&str] = &[
-    "vkGetInstanceProcAddr",
-    "vkGetDeviceProcAddr",
     "vkEnumerateDeviceLayerProperties",
     "vkGetPhysicalDeviceImageFormatProperties",
     "vkGetPhysicalDeviceSparseImageFormatProperties",
@@ -1520,8 +1867,6 @@ const UNIMPLEMENTED: &[&str] = &[
     "vkGetEventStatus",
     "vkSetEvent",
     "vkResetEvent",
-    "vkGetPipelineCacheData",
-    "vkMergePipelineCaches",
     "vkGetRenderAreaGranularity",
     "vkCmdSetDepthBounds",
     "vkCmdDispatchIndirect",

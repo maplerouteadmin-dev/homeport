@@ -835,8 +835,20 @@ impl Default for Motion {
     }
 }
 
-/// Turns per second at full deflection (SWRC_STICK_GYRO_SPEED overrides).
+/// Turns per second at full deflection (SWRC_STICK_GYRO_SPEED overrides;
+/// a title's own speed from quirks.rs comes before this one).
 const STICK_GYRO_SPEED: f32 = 0.35;
+
+/// A title's own speed (f32 bits; 0: none).
+static STICK_GYRO_TITLE_SPEED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// [`stick_gyro`] at `speed` turns per second at full deflection: for a
+/// title that aims a pointer on the screen with it, where the usual speed
+/// crosses the picture in a quarter of a second.
+pub fn stick_gyro_at(speed: f32) {
+    STICK_GYRO_TITLE_SPEED.store(speed.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    stick_gyro();
+}
 
 impl Motion {
     /// Turns the controller by the stick's deflection over the time since
@@ -845,7 +857,12 @@ impl Motion {
         let now = Instant::now();
         let dt = self.last.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
         self.last = Some(now);
-        let speed = crate::envs::var("SWRC_STICK_GYRO_SPEED").and_then(|v| v.parse::<f32>().ok()).unwrap_or(STICK_GYRO_SPEED);
+        let speed = crate::envs::var("SWRC_STICK_GYRO_SPEED").and_then(|v| v.parse::<f32>().ok()).unwrap_or_else(|| {
+            match f32::from_bits(STICK_GYRO_TITLE_SPEED.load(std::sync::atomic::Ordering::Relaxed)) {
+                s if s > 0.0 => s,
+                _ => STICK_GYRO_SPEED,
+            }
+        });
         let (sx, sy) = (stick[0] as f32 / STICK_MAX as f32, stick[1] as f32 / STICK_MAX as f32);
         // Right turns the front to the right (about z, clockwise seen from
         // above), up tips it up (about x).

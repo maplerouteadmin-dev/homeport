@@ -1,0 +1,61 @@
+# Xenoblade Chronicles 3: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 27 December 2026:
+# supported (support.rs). Prepare works and the game plays on Windows from
+# a new game through the opening movie and the first events into the first
+# battle tutorial at 30 fps, with sound. A 100% save made on the Switch
+# (game version 1.3.0, with DLC) loads into the City at 30 fps; saving and
+# continuing work (the picture of a save made in Homeport is black). Steam
+# Deck: boots to the title at 30 fps; a save loads into the world at 21-30
+# fps with GTT at most 2.13 GB (quirk set_import_written, 9a8305f1; before
+# it 7.48 GB and the test guard stopped it). Longer Deck play untested.
+# What it needed: recompile settings (end_at_starts: rows of small functions
+# that end in a call that never returns), a 64 GB alias region for its own
+# allocator, British English as its desired language (it has no American
+# English), transform feedback captured, depth EQUAL kept exact and stencil
+# sampled through stencil views (its deferred lighting), and updates kept
+# back so each character's bone matrices are written before that character
+# is drawn. Prepare's shader step reads its archives (bf3.arh/bf3.ard and
+# each DLC's, xbc1 streams) and its executable: 29,461 programs, 1,565 of
+# the 1,677 a first play to the battle tutorial drew with (its 540 variants
+# of them are still made in play).
+
+title_id = "010074F013262000"
+name = "Xenoblade Chronicles 3"
+versions = ["3.0.0"]
+tested_version = "3.0.0"
+
+[[checkpoint]]
+name = "Prepare: update 3.0.0 with the Expansion Pass (waves 1 to 4)"
+status = "pass"
+
+[[checkpoint]]
+name = "Title screen, a new game and the opening movie with sound and subtitles"
+status = "pass"
+
+[[checkpoint]]
+name = "First events: lighting right, every character whole"
+status = "pass"
+
+[[checkpoint]]
+name = "First battle tutorial at 30 fps"
+status = "pass"
+
+[[checkpoint]]
+name = "A save made on the Switch (1.3.0, DLC) loads from the load menu, with pictures"
+status = "pass"
+
+[[checkpoint]]
+name = "Saving and continuing (the new save's picture is black)"
+status = "pass"
+
+[[checkpoint]]
+name = "Steam Deck: boots to the title"
+status = "pass"
+
+[[checkpoint]]
+name = "Steam Deck: a save loads into the world (GTT 2.13 GB at most; was 7.48 GB)"
+status = "pass"
+
+[[checkpoint]]
+name = "Steam Deck: longer play (walking, menus, battles)"
+status = "open"

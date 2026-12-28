@@ -16,6 +16,9 @@ pub struct Function {
     /// In-function branch targets for `br` instructions, keyed by the `br` address.
     pub jump_tables: BTreeMap<u64, Vec<u64>>,
     pub skipped: bool,
+    /// Returns at once: a start-up or shut-down function of a module the
+    /// program doesn't use (config `unused_modules`).
+    pub empty: bool,
     /// The runtime is asked first (`hle_try`): it handles the call, or the
     /// body runs as usual.
     pub hle_try: bool,
@@ -304,6 +307,21 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
     let tables: BTreeMap<u64, Vec<u64>> = cfg.jump_tables.iter().map(|t| (t.branch, t.targets.clone())).collect();
     let mut skip: BTreeSet<u64> = cfg.skip.iter().copied().collect();
     skip.extend(hle_addresses(img, cfg).into_iter().map(|(a, _)| a));
+    // Modules the program doesn't use (config `unused_modules`): only their
+    // replaced functions and the ones the loader calls are kept, the latter
+    // as functions that return at once.
+    let unused: Vec<(u64, u64)> = img.modules.iter().filter(|m| cfg.unused_modules.contains(&m.name)).map(|m| (m.base, m.base + m.size)).collect();
+    let in_unused = |a: u64| unused.iter().any(|&(lo, hi)| a >= lo && a < hi);
+    let mut empty: BTreeSet<u64> = BTreeSet::new();
+    if !unused.is_empty() {
+        let before = seeds.len();
+        seeds.retain(|a| !in_unused(*a) || skip.contains(a));
+        let kept = seeds.len();
+        empty.extend(img.init_entries.iter().copied().filter(|a| in_unused(*a) && img.in_text(*a) && !skip.contains(a)));
+        seeds.extend(empty.iter().copied());
+        skip.extend(empty.iter().copied());
+        eprintln!("unused_modules: {} function starts left out, {} start-up and shut-down functions return at once", before - kept, empty.len());
+    }
 
     let mut prog = Program::default();
     // Function starts right after a call and its nop padding
@@ -354,7 +372,8 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
             }
             let block = stops.contains(&start);
             let from = origin.get(&start).copied().unwrap_or(start);
-            let (func, new_funcs, new_blocks) = walk(img, &strong, end_starts, &padded, &stops, &tables, start, from, skip.contains(&start), block, cfg);
+            let (mut func, new_funcs, new_blocks) = walk(img, &strong, end_starts, &padded, &stops, &tables, start, from, skip.contains(&start), block, cfg);
+            func.empty = empty.contains(&start);
             for t in new_blocks {
                 // (A block split off from a much earlier one is another
                 // function's, or too far for its registers to matter.)
@@ -367,7 +386,7 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
                 // A block of a V8 builtin before the handler that jumps back
                 // to it: a function too (`walk` made it a tail call).
                 let block = || func.insns.values().any(|l| matches!(l.flow, Goes::Branch(b) | Goes::CondBranch(b) if b == t));
-                if img.in_text(t) && (!inline(t) || block()) && queued.insert(t) {
+                if img.in_text(t) && !in_unused(t) && (!inline(t) || block()) && queued.insert(t) {
                     queue.push(t);
                 }
             }
@@ -492,6 +511,7 @@ fn walk(
         labels: BTreeSet::new(),
         jump_tables: BTreeMap::new(),
         skipped,
+        empty: false,
         hle_try: false,
         resume: BTreeSet::new(),
         v8: false,
@@ -897,6 +917,7 @@ mod setjmp_tests {
             entry: base,
             symbols: BTreeMap::new(),
             entry_points: Vec::new(),
+            init_entries: Vec::new(),
             landing_pads: Vec::new(),
             imports: Vec::new(),
             relocs_applied: 0,
@@ -1028,6 +1049,35 @@ mod setjmp_tests {
         assert_eq!(marks(&[name]), (true, false));
         assert_eq!(marks(&["another".into()]), (false, false));
         assert_eq!(marks(&[]), (false, false));
+    }
+
+    /// A module the program doesn't use (`unused_modules`): its replaced
+    /// functions stay, the ones the loader calls return at once, and nothing
+    /// else of it is translated. Without the setting nothing changes.
+    #[test]
+    fn unused_modules_keep_only_replaced_and_start_up_functions() {
+        let ret = 0xd65f_03c0u32;
+        let mut img = image_at(0x1000, &[ret; 8]);
+        let mut driver = img.modules[0].clone();
+        (img.modules[0].size, img.modules[0].text) = (0x10, (0x1000, 0x1010));
+        (driver.name, driver.base, driver.size, driver.text) = ("driver".into(), 0x1010, 0x10, (0x1010, 0x1020));
+        img.modules.push(driver);
+        img.symbols = [(0x1004, "game"), (0x1010, "vkFoo"), (0x1018, "inside")].into_iter().map(|(a, n)| (a, n.to_string())).collect();
+        img.init_entries = vec![0x1014];
+        let starts = |cfg: &str| analyze(&img, &Config::parse(cfg).unwrap()).functions.keys().copied().collect::<Vec<_>>();
+        assert_eq!(starts("pointer_scan = false\nhle = [\"vkFoo\"]\n"), [0x1000, 0x1004, 0x1010, 0x1018]);
+        let cfg = Config::parse("pointer_scan = false\nhle = [\"vkFoo\"]\nunused_modules = [\"driver\"]\n").unwrap();
+        let prog = analyze(&img, &cfg);
+        assert_eq!(prog.functions.keys().copied().collect::<Vec<_>>(), [0x1000, 0x1004, 0x1010, 0x1014]);
+        let f = |a: u64| &prog.functions[&a];
+        assert!(f(0x1010).skipped && !f(0x1010).empty, "the replaced function calls the runtime");
+        assert!(f(0x1014).empty, "the start-up function returns at once");
+        assert!(!f(0x1004).skipped && !f(0x1004).empty);
+        let (files, _) = crate::emit::generate_streamed(&prog, &img, 20_000, &mut |_, _, _| {}, None, &[]).unwrap();
+        let c: String = files.iter().filter(|f| f.path.starts_with("swrc_funcs_")).map(|f| String::from_utf8_lossy(&f.contents).into_owned()).collect();
+        assert!(c.contains("swrc_stub(c, m, 0x1010ull)"));
+        assert!(!c.contains("swrc_stub(c, m, 0x1014ull)") && c.contains("void swrc_f_1014(SwrcCpu *c, uint8_t *m) {"));
+        assert!(!c.contains("swrc_f_1018"));
     }
 
     #[test]

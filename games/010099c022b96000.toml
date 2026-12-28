@@ -1,0 +1,52 @@
+# Super Mario Galaxy (Nintendo Switch, 2025): the game profile
+# (docs/process.md). Not read by the tools yet (see the roadmap). Status as
+# of 27 December 2026: plays on Windows at 60 fps from the title through a
+# new file into the first level (the Star Festival). The game is Nintendo's
+# Wii emulator with the game's code compiled ahead of time: one 6 MB program
+# with 3 GB of zero-filled memory for the emulated console, drawing through
+# Vulkan (subsdk4 is the console's Vulkan driver, replaced by vkhle.rs;
+# subsdk3 is its OpenGL driver and subsdk1 its shader compiler, both
+# unused). What it needed: recompile settings that leave those three modules
+# out (unused_modules), a packed image file (the zero memory isn't stored),
+# a few more Vulkan entry points, render passes split around the texture
+# uploads the emulator puts inside them, and the right stick as the star
+# pointer. At every start the game builds all its pipelines itself
+# ("Initializing system..."), so nothing draws late in play and Prepare has
+# no shaders to build.
+
+title_id = "010099C022B96000"
+name = "Super Mario Galaxy"
+versions = ["1.3.1"]
+tested_version = "1.3.1"
+
+[[checkpoint]]
+name = "Title screen, file select, a new file (icon and mode)"
+status = "pass"
+
+[[checkpoint]]
+name = "The storybook opening and walking through the Star Festival"
+status = "pass"
+
+[[checkpoint]]
+name = "Continuing a file after a restart; Prepare with the built-in settings (0.4.13)"
+status = "pass"
+
+[[checkpoint]]
+name = "Sound at the title and the file select (measured, not heard)"
+status = "pass"
+
+[[checkpoint]]
+name = "The castle attack, Gateway Galaxy and the first star"
+status = "open"
+
+[[checkpoint]]
+name = "Movies (the game's .webm and .thp files)"
+status = "open"
+
+[[checkpoint]]
+name = "The star pointer in play: it shares the right stick with the camera"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

@@ -671,8 +671,34 @@ fn guest_objects(mem_base: usize) {
     }
     let x = unsafe { std::ptr::addr_of!((*cpu).x).read() };
     let list = std::env::var("SWRC_CRASH_REGS").unwrap_or_else(|_| "24".into());
-    for r in list.split(',').filter_map(|r| r.trim().parse::<usize>().ok()).filter(|r| *r < 31) {
-        let a = x[r];
+    // SWRC_CRASH_DUMP=<hex>,<hex>: guest addresses dumped the same way
+    // (objects found in an earlier run's dump; r is then 31 and up).
+    let extra: Vec<u64> = std::env::var("SWRC_CRASH_DUMP")
+        .map(|v| v.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect())
+        .unwrap_or_default();
+    // SWRC_CRASH_WALK=reg,off,count,stride,ptroff (decimal reg, hex rest):
+    // the array at [x<reg>+off], and the object each element points to at
+    // ptroff, dumped too (arrays move between runs).
+    let mut extra = extra;
+    if let Ok(w) = std::env::var("SWRC_CRASH_WALK") {
+        let f: Vec<u64> = w.split(',').enumerate().filter_map(|(i, a)| if i == 0 { a.trim().parse().ok() } else { u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok() }).collect();
+        let ok = |a: u64| a >= 0x1000 && a < 1 << 39;
+        let rd = |a: u64| unsafe { std::ptr::read_unaligned((mem_base + a as usize) as *const u64) };
+        if f.len() == 5 && f[0] < 31 && ok(x[f[0] as usize]) {
+            let base = rd(x[f[0] as usize] + f[1]);
+            if ok(base) {
+                extra.push(base);
+                for i in 0..f[2].min(32) {
+                    let p = rd(base + i * f[3] + f[4]);
+                    if ok(p) {
+                        extra.push(p);
+                    }
+                }
+            }
+        }
+    }
+    let regs = list.split(',').filter_map(|r| r.trim().parse::<usize>().ok()).filter(|r| *r < 31).map(|r| (r, x[r]));
+    for (r, a) in regs.chain(extra.into_iter().enumerate().map(|(i, a)| (31 + i, a))) {
         if a < 0x1000 || a >= 1 << 39 {
             continue;
         }

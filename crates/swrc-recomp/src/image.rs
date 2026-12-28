@@ -61,6 +61,9 @@ pub struct Image {
     pub symbols: BTreeMap<u64, String>,
     /// Extra code entry points from the dynamic section (DT_INIT, DT_FINI).
     pub entry_points: Vec<u64>,
+    /// The functions the loader calls when a module starts and ends: DT_INIT,
+    /// DT_FINI and the entries of DT_INIT_ARRAY and DT_FINI_ARRAY.
+    pub init_entries: Vec<u64>,
     /// C++ exception landing pads (from .eh_frame / LSDAs), in text.
     pub landing_pads: Vec<u64>,
     pub imports: Vec<Import>,
@@ -173,6 +176,7 @@ pub fn load_set_patched(inputs: &[(String, &[u8])], base: u64, patches: &[patch:
         entry: first.entry,
         symbols: BTreeMap::new(),
         entry_points: Vec::new(),
+        init_entries: Vec::new(),
         landing_pads: Vec::new(),
         imports: Vec::new(),
         relocs_applied: 0,
@@ -187,6 +191,7 @@ pub fn load_set_patched(inputs: &[(String, &[u8])], base: u64, patches: &[patch:
         out.symbols.extend(p.symbols.iter().map(|(a, n)| (*a, n.clone())));
         out.entry_points.extend(&p.entry_points);
         out.entry_points.push(p.entry);
+        out.init_entries.extend(&p.init_entries);
         out.landing_pads.extend(&p.landing_pads);
         out.relocs_applied += p.relocs_applied;
         for (k, v) in &p.relocs_unhandled {
@@ -284,6 +289,7 @@ pub fn from_module(n: &Nso, base: u64) -> Result<Image> {
         entry: base + n.text.memory_offset as u64,
         symbols: BTreeMap::new(),
         entry_points: Vec::new(),
+        init_entries: Vec::new(),
         landing_pads: Vec::new(),
         imports: Vec::new(),
         relocs_applied: 0,
@@ -448,6 +454,21 @@ impl Image {
                 && v != 0
             {
                 self.entry_points.push(self.base + v);
+                self.init_entries.push(self.base + v);
+            }
+        }
+        // DT_INIT_ARRAY / DT_FINI_ARRAY (sizes DT_INIT_ARRAYSZ / DT_FINI_ARRAYSZ):
+        // relocated by now, so the entries are guest addresses.
+        for (tag, size) in [(0x19, 0x1b), (0x1a, 0x1c)] {
+            if let (Some(&off), Some(&n)) = (tags.get(&tag), tags.get(&size)) {
+                for i in 0..n / 8 {
+                    if let Some(v) = rd64(&self.mem, (off + i * 8) as usize)
+                        && v != 0
+                        && v != u64::MAX
+                    {
+                        self.init_entries.push(v);
+                    }
+                }
             }
         }
         self.find_landing_pads(mod0);

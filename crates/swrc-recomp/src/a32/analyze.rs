@@ -635,6 +635,7 @@ pub(crate) mod tests {
             entry: base,
             symbols: BTreeMap::new(),
             entry_points: Vec::new(),
+            init_entries: Vec::new(),
             landing_pads: Vec::new(),
             imports: Vec::new(),
             relocs_applied: 0,

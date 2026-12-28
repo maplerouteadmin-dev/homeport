@@ -30,7 +30,8 @@ const BAYONETTA: u64 = 0x0100_76F0_049A_2000;
 // Bayonetta 2 (PlatinumGames, 1.2).
 const BAYONETTA_2: u64 = 0x0100_7960_049A_0000;
 pub const SMASH: u64 = 0x0100_6A80_0016_E000;
-const UNICORN_OVERLORD: u64 = 0x0100_6940_1ADB_8000;
+pub const UNICORN_OVERLORD: u64 = 0x0100_6940_1ADB_8000;
+pub const METROID_DREAD: u64 = 0x0100_9380_1237_C000;
 pub const KIRBY_FORGOTTEN_LAND: u64 = 0x0100_4d30_0c5a_e000;
 /// Pokémon Scarlet and Violet.
 pub const SCARLET: u64 = 0x0100_A3D0_08C5_C000;
@@ -44,6 +45,8 @@ pub const ARCEUS: u64 = 0x0100_1F50_10DF_A000;
 const LETS_GO_PIKACHU: u64 = 0x0100_03F0_03A3_4000;
 const LETS_GO_EEVEE: u64 = 0x0100_1870_03A3_6000;
 pub const TOKYO_MIRAGE: u64 = 0x0100_A940_0C9C_2000;
+/// Xenoblade Chronicles 3 (update 3.0.0).
+pub const XENOBLADE_3: u64 = 0x0100_74F0_1326_2000;
 
 /// Sid Meier's Civilization VII.
 pub const CIVILIZATION_7: u64 = 0x0100_c360_1518_c000;
@@ -54,6 +57,13 @@ const GROOVE_COASTER: u64 = 0x0100_EB50_0D92_E000;
 /// Sports Story (Unity).
 const SPORTS_STORY: u64 = 0x0100_25B0_100D_0000;
 const SUPER_MARIO_RPG: u64 = 0x0100_BC00_1813_8000;
+/// Super Mario Galaxy (Nintendo Switch, 2025; update 1.3.1): Nintendo's Wii
+/// emulator with the game's code compiled ahead of time, drawing through
+/// Vulkan (vkhle.rs).
+const SUPER_MARIO_GALAXY: u64 = 0x0100_99C0_22B9_6000;
+/// Super Mario Galaxy 2 (Nintendo Switch, 2025; update 1.3.1): the same
+/// emulator as Super Mario Galaxy.
+const SUPER_MARIO_GALAXY_2: u64 = 0x0100_FD80_22DA_A000;
 /// Groove Coaster Future Performers (Unity; update 1.0.15).
 const GROOVE_COASTER_FP: u64 = 0x0100_3F80_212D_8000;
 const LUIGIS_MANSION_3: u64 = 0x0100_DCA0_064A_6000;
@@ -143,7 +153,7 @@ pub fn set_shader_keys(title: u64) {
         // NVIDIA PC) they stay folded, as they were measured fine there.
         crate::vk::shader::set_unfolded_compute(cfg!(target_os = "linux"));
     }
-    if matches!(title, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
+    if matches!(title, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA | XENOBLADE_3) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
         crate::vk::shader::set_feedback(true);
     }
 }
@@ -373,6 +383,13 @@ pub fn vamm_alias_size(program_id: u64) -> u64 {
     if program_id == PAPER_MARIO_ORIGAMI_KING || program_id == LEGENDS_ZA {
         return 0x10_0000_0000;
     }
+    // Xenoblade Chronicles 3: its own allocator (set up before nnMain)
+    // reserves its address space with nn::os::AllocateAddressRegion and
+    // doesn't check the result: in 8 GB the first block it committed was at
+    // address 0, and the game stopped in memset before any picture.
+    if program_id == XENOBLADE_3 {
+        return 0x10_0000_0000;
+    }
     // Mario Golf: Super Rush: nninitStartup sets up such an allocator too.
     // Civilization VII: its JavaScript engine (V8) reserves 4 GB aligned to
     // 4 GB for its heap, and stops if it can't. Mario Strikers: Battle
@@ -382,6 +399,16 @@ pub fn vamm_alias_size(program_id: u64) -> u64 {
     } else {
         crate::kernel::layout::VAMM_ALIAS_SIZE
     }
+}
+
+/// The language nn::oe::GetDesiredLanguage answers with: the console's
+/// language if the game has it, else the closest one it has. Xenoblade
+/// Chronicles 3 has British English only (its control data lists no
+/// American English), and a console set to American English answers "en-GB"
+/// for it; with "en-US" the game asked for menu/font/bf3_us.wisty, which
+/// isn't in its archive, and stopped on the missing style before the title.
+pub fn desired_language(program_id: u64) -> [u8; 8] {
+    if program_id == XENOBLADE_3 { *b"en-GB\0\0\0" } else { *b"en-US\0\0\0" }
 }
 
 /// The memory the process may use. Scarlet and Violet's start-up maps
@@ -623,6 +650,18 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // first A press.
         crate::input::single_style();
     }
+    if k.program_id == SUPER_MARIO_GALAXY || k.program_id == SUPER_MARIO_GALAXY_2 {
+        // Its emulator uploads textures as they get ready, also in the
+        // middle of a render pass (barriers and vkCmdCopyImage between two
+        // draws). The console's driver takes that; a PC's loses the device.
+        crate::vkhle::set_split_passes(true);
+        // The star pointer is aimed by turning the controller: the right
+        // stick turns it (input.rs stick_gyro), slowly enough to stop on a
+        // button: the picture is about 27 degrees wide for it. The game's R
+        // centres it.
+        crate::input::stick_gyro_at(0.07);
+        k.log_line("[quirks] Super Mario Galaxy 1 and 2: render passes are split around the texture uploads inside them".to_string());
+    }
     if k.program_id == SUPER_MARIO_RPG {
         // Unity again: it asks for each npad's vibration devices with its
         // style set, which nn::hid asserts holds one style. With both it
@@ -796,14 +835,45 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::vk::set_warp32(true);
         k.log_line("[quirks] Civilization VII: shaders run in subgroups of 32 (SWRC_NO_WARP32=1: off)".to_string());
     }
-    if matches!(k.program_id, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
+    if matches!(k.program_id, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA | XENOBLADE_3) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
         // They skin characters on the GPU with transform feedback: a
         // vertex-only draw under rasterizer discard captures the skinned
         // vertices into buffers the character draws then read. Captures are
         // emulated: the vertex shader stores its outputs (vk/shader.rs).
         // SWRC_SV_NO_FEEDBACK=1: not captured.
         crate::vk::shader::set_feedback(true);
-        k.log_line("[quirks] Pokémon Scarlet/Violet/Arceus/Z-A: transform feedback captured (SWRC_SV_NO_FEEDBACK=1: off)".to_string());
+        k.log_line("[quirks] transform feedback captured (SWRC_SV_NO_FEEDBACK=1: off)".to_string());
+    }
+    if k.program_id == XENOBLADE_3 {
+        // Its deferred lighting is one full-screen triangle per material
+        // type, drawn with depth EQUAL against a 16-bit buffer that holds
+        // each pixel's material id. Loosened, every material's lighting ran
+        // over every pixel: black and white stripes on all lit surfaces.
+        crate::nvn::exact_depth_equal();
+        // The draw that fills that buffer reads a stencil bit per pixel
+        // through a stencil-mode texture: read from the depth instead, the
+        // material ids (so the lighting) came out in moiré bands.
+        crate::vk::set_stencil_views(true);
+        // A vertex-only draw writes each character's blended bone matrices
+        // to the start of one storage buffer, the character's draws read
+        // them, and the next character's writer overwrites them, all in one
+        // render pass. Unordered, every character but the last was drawn
+        // with another's bones: bodies burst into shards wherever more than
+        // one was in view. With updates kept back, the pass ends around
+        // each writer (`Backend::order_storage`). SWRC_KEEP_UPDATES=0: off.
+        crate::vk::updates::set_kept_updates(true);
+        // Where guest memory is copied to the GPU (AMD on Linux: a Steam
+        // Deck), those bone matrix buffers (~7 MB blocks, bound by each draw
+        // from its own start to the same end) were copied per draw, twice:
+        // ~300 MB a submission, and the 16 submission slots kept ~6 GB of
+        // copies. Graphics memory went from 1 to 7.5 GB in the first world
+        // frames of a save load and the Deck's guard closed the game (the
+        // same on a PC with SWRC_NO_HOST_IMPORT=1: 13.6 GB of driver memory,
+        // 12 fps). The writes to the copies were lost too. With the pools the
+        // GPU writes imported (~65 MB here), the copies kept are 512 MB in
+        // all and the world plays at 30 fps that way on a PC.
+        crate::vk::set_import_written(true);
+        k.log_line("[quirks] Xenoblade Chronicles 3: depth EQUAL kept exact, stencil sampled through stencil views, updates kept back (bone matrix writers ordered), pools the GPU writes imported where memory is copied".to_string());
     }
     if matches!(k.program_id, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA) {
         // Their characters (the player, Mom) were invisible on the Deck:

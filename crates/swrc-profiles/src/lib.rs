@@ -938,7 +938,20 @@ mod tests {
                 let p = p.clone();
                 std::thread::spawn(move || {
                     for _ in 0..25 {
-                        let _g = FileLock::acquire(&p, LOCK_WAIT).expect("the lock");
+                        // Patient for slow test machines only (GitHub's Windows
+                        // runners, run 52175077914): there a holder's lock file
+                        // can stay "being removed" long enough that one
+                        // acquire gives up after its first half second of
+                        // waiting. Ask again for up to two minutes; what
+                        // acquire itself does is unchanged.
+                        let start = std::time::Instant::now();
+                        let _g = loop {
+                            if let Some(g) = FileLock::acquire(&p, LOCK_WAIT) {
+                                break g;
+                            }
+                            assert!(start.elapsed() < std::time::Duration::from_secs(120), "the lock");
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        };
                         // Nested: the same thread takes it again.
                         let _again = FileLock::acquire(&p, std::time::Duration::ZERO).expect("nested");
                         let n: u32 = std::fs::read_to_string(&p).unwrap().parse().unwrap();

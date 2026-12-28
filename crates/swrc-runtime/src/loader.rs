@@ -9,6 +9,7 @@
 //! the address space with svcQueryMemory and links them itself.
 
 use crate::cpu::{Cpu, LR, ModuleInfo, SP};
+use crate::image::Image;
 use crate::kernel::{GuestThread, Kernel, Object, layout};
 use crate::memory::{PAGE, perm, state};
 use crate::svc::{MAIN_THREAD_ID, set_heap_size};
@@ -139,7 +140,7 @@ impl Npdm {
 
 /// Maps each module's segments with Horizon's states and permissions and
 /// copies the image into them.
-fn map_modules(k: &mut Kernel, layout: &Layout, image_base: u64, image: &[u8]) -> Result<(), String> {
+fn map_modules(k: &mut Kernel, layout: &Layout, image_base: u64, image: &Image) -> Result<(), String> {
     crate::services::ro::set_late_modules(layout.modules.iter().filter(|m| m.late).cloned().collect());
     for m in layout.modules.iter().filter(|m| !m.late) {
         let mut mapped_to = m.base;
@@ -157,11 +158,10 @@ fn map_modules(k: &mut Kernel, layout: &Layout, image_base: u64, image: &[u8]) -
             k.mem
                 .map(start, end - start, st, pm)
                 .map_err(|e| format!("mapping module `{}` at 0x{start:x} failed (result 0x{e:x})", m.name))?;
-            let from = (start - image_base) as usize;
-            let to = ((end - image_base) as usize).min(image.len());
-            if from < to {
+            // (A packed image holds no zero pages: fresh memory is zero.)
+            for (at, bytes) in image.runs(start - image_base, end - image_base) {
                 k.mem
-                    .write(start, &image[from..to])
+                    .write(image_base + at, bytes)
                     .map_err(|e| format!("writing module `{}` (0x{e:x})", m.name))?;
             }
             mapped_to = end;
@@ -171,7 +171,7 @@ fn map_modules(k: &mut Kernel, layout: &Layout, image_base: u64, image: &[u8]) -
 }
 
 /// Starts a program made of NSO modules the way Horizon starts a process.
-fn setup_process(k: &mut Kernel, info: &ModuleInfo, image: &[u8], layout: &Layout, npdm: Option<&Npdm>) -> Result<Box<Cpu>, String> {
+fn setup_process(k: &mut Kernel, info: &ModuleInfo, image: &Image, layout: &Layout, npdm: Option<&Npdm>) -> Result<Box<Cpu>, String> {
     let err = |what: &str, e: u32| format!("mapping {what} failed (result 0x{e:x})");
     let aarch32 = layout.is_aarch32();
     if aarch32 {
@@ -238,8 +238,8 @@ fn setup_process(k: &mut Kernel, info: &ModuleInfo, image: &[u8], layout: &Layou
     Ok(cpu)
 }
 
-pub fn setup(k: &mut Kernel, info: &ModuleInfo, image: &[u8], modules: Option<&Layout>, npdm: Option<&Npdm>, opts: &LaunchOptions) -> Result<Box<Cpu>, String> {
-    if image.len() as u64 != info.image_size {
+pub fn setup(k: &mut Kernel, info: &ModuleInfo, image: &Image, modules: Option<&Layout>, npdm: Option<&Npdm>, opts: &LaunchOptions) -> Result<Box<Cpu>, String> {
+    if image.len() != info.image_size {
         return Err(format!(
             "image is {} bytes but the module expects {} (rebuild with matching swrc recomp output)",
             image.len(),
@@ -254,7 +254,9 @@ pub fn setup(k: &mut Kernel, info: &ModuleInfo, image: &[u8], modules: Option<&L
     k.mem
         .map(info.image_base, image_pages, state::CODE_STATIC, 7)
         .map_err(|e| err("module image", e))?;
-    k.mem.write(info.image_base, image).map_err(|e| err("module image", e))?;
+    for (at, bytes) in image.runs(0, image.len()) {
+        k.mem.write(info.image_base + at, bytes).map_err(|e| err("module image", e))?;
+    }
     set_heap_size(k, opts.heap_size).map_err(|e| err("heap", e))?;
     k.mem
         .map(layout::MAIN_STACK, MAIN_STACK_SIZE, state::STACK, perm::RW)
