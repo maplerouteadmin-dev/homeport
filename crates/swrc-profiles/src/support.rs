@@ -75,6 +75,7 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("01007330027ee000", "Ultra Street Fighter II: The Final Challengers"),
     ("01009b90006dc000", "Super Mario Maker 2"),
     ("0100c2500fc20000", "Splatoon 3"),
+    ("010049900f546000", "Super Mario 3D All-Stars"),
 ];
 
 /// Pokémon FireRed and LeafGreen (2026): each version and language is a title
@@ -781,6 +782,25 @@ pub const TESTED: &[Tested] = &[
         also: &[],
         dlc: &[(0x0100c2500fc21065, "Expansion Pass: Inkopolis"), (0x0100c2500fc21066, "Expansion Pass: Side Order")],
         builds: &[(2883584, "90550D9101B015325E1A1C2D4195ADB462422D52")],
+    },
+    Tested {
+        title_id: 0x010049900f546000,
+        // Super Mario 3D All-Stars with update 1.1.4, the only version tested
+        // (the game alone wasn't tried): the launcher and three programs,
+        // each converted at Prepare (...001 Super Mario 64, ...002 Sunshine,
+        // ...003 Galaxy). On Windows (Dec 28, from a fresh Prepare as the app
+        // does it): Super Mario 64 started from the launcher, title, a new
+        // file, the castle grounds and the castle's hall at 30 fps (its code
+        // generator, nn::jit, runs in the runtime and its code is
+        // interpreted); Sunshine the opening onto Delfino Airstrip at 30 fps;
+        // Galaxy (32-bit) a file into the Star Festival at 60 fps, the file
+        // kept after a restart. Untested: Super Mario 64's courses and its
+        // saving (no star collected), sound, the Steam Deck. Players test.
+        base: false,
+        update: Some((393216, "1.1.4")),
+        also: &[],
+        dlc: &[],
+        builds: &[(393216, "7F54BCFB4062DCD911EEBC66BD07832492042D81")],
     },
 ];
 
@@ -1600,6 +1620,15 @@ mod tests {
         assert_eq!(check(USF2, 131072, Some("8726F5E816B001B2AF588DF35996C4C000000000000000000000000000000000"), None), Ok(()));
         assert!(matches!(check(USF2, 131072, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
         assert!(check(USF2, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn super_mario_3d_all_stars_needs_1_1_4() {
+        const ALL_STARS: u64 = 0x010049900f546000;
+        assert!(is_supported(ALL_STARS));
+        assert_eq!(name(ALL_STARS), Some("Super Mario 3D All-Stars"));
+        assert_eq!(check(ALL_STARS, 393216, Some("7F54BCFB4062DCD911EEBC66BD07832492042D81"), Some("1.1.4")), Ok(()));
+        assert!(matches!(check(ALL_STARS, 0, None, None), Err(Refusal::WrongVersion { .. })));
     }
 
     #[test]

@@ -4,7 +4,81 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
-## 0.4.16 (unreleased)
+## 0.4.17 (2026-12-28)
+
+One new game and fixes. As always with new games: we played the start,
+and players find the rest. Please tell us how far you get in
+#test-reports.
+
+New game (it needs the update named here; Homeport checks it at
+Prepare):
+
+- **Super Mario 3D All-Stars** (1.1.4). Prepare converts the menu and
+  all three games, so it takes longer than most (about 35 minutes and
+  6.6 GB on our PC). Tested on Windows: Super Mario 64 from the menu
+  through a new file into the castle at 30 fps; Super Mario Sunshine
+  through the opening onto Delfino Airstrip at 30 fps (its own speed);
+  Super Mario Galaxy from a file into the Star Festival at 60 fps, the
+  file kept after a restart. In Sunshine's file select, walk Mario under
+  a block, then press A. Not tested yet: Super Mario 64's courses and
+  saving, everything past the first areas, the Steam Deck.
+
+Fixes:
+
+- **Super Mario Galaxy and Super Mario Galaxy 2 on the Steam Deck:** Mario,
+  the Toads and other moving characters were torn into huge stretched
+  shapes across the screen in play, and long lines ran from them. The
+  game picks each vertex's matrices from one of four buffers; AMD's
+  graphics chips (the Deck's) used the first vertex's buffer for a whole
+  group of vertices unless the shader says the choice varies, which the
+  console's NVIDIA chip doesn't need. Homeport now marks those choices
+  in the game's shaders. Checked on our Deck in the Star Festival
+  (walking, turning the camera) at 60 fps, and on Windows.
+- **Importing a save is one step:** in step 4 "Your save", picking a save
+  (one Homeport found, a folder or .zip you choose, a path you paste, or
+  a folder dropped on the window) imports it at once; there is no second
+  button. During a Prepare it waits and imports when the Prepare is done.
+  Homeport finds saves in more places: yuzu, Eden and Citron save
+  folders, Ryujinx (including Animal Crossing's, which Homeport missed
+  before), Checkpoint and JKSV folders, and .zip files. A save of another
+  game is still refused, the save you had is backed up first, and save
+  folders that were changed by hand are put in order instead of failing.
+- **Importing an Animal Crossing save from an emulator now creates a
+  profile for your islander, so the island loads instead of a new one.**
+  The islanders are tied to the emulator's user, so Homeport adds a
+  profile for each one (with their name) and tells you which name to
+  choose at "Who's playing?".
+- **Prepare no longer runs a 16 GB Linux PC or handheld out of memory
+  on one big file** (a ROG Ally with gcc, Animal Crossing): Homeport was
+  closed by the system halfway through the build. A file too big for the
+  machine's memory at full optimisation is now stopped in time and built
+  with lighter optimisation instead, and later Prepares of the game start
+  it that way. Only those few files change; machines with enough memory
+  build as before.
+- **Prepare's console fonts step with keys and firmware from different
+  places:** when your keys were older than the firmware Homeport found
+  (for example keys from one emulator, firmware from another), or a keys
+  file was updated by hand, the fonts step failed with "firmware needs
+  newer keys". Homeport now also uses the keys that sit beside the
+  firmware, works out missing keys from the ones you have, and names the
+  firmware folder it used if it still fails.
+- **Starting a newer Homeport while an older one is still open** used to
+  bring the old window to the front, which looked as if the update had
+  failed. Homeport now says an older version is open and offers to close
+  it and open the new one (not while a game is being played from it).
+- **Mario Tennis Aces on the Steam Deck:** a little smoother between
+  menus and matches. Homeport took one picture format the game asks for
+  in every match as "out of graphics memory" and kept throwing textures
+  away, which then had to be loaded again. The long pause when a court
+  loads is the game unpacking its files and is still there.
+- **A little more headroom in busy scenes on Windows** (seen in Animal
+  Crossing with the 60 fps mod): Homeport hands the graphics card its
+  work in bigger pieces, as it already did on Linux, and records the
+  game's drawing commands with less copying. On our PC the graphics
+  thread does 5 to 8% less work; frame rates on a fast PC hardly change,
+  slower PCs gain more.
+
+## 0.4.16 (2026-12-28)
 
 Four new games, and a few fixes. As always with new games: we played
 the start of each one, and players find the rest. Please tell us how far

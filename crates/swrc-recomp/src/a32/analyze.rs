@@ -21,6 +21,8 @@ pub struct Function {
     /// Switch targets of computed jumps, by the jump's address.
     pub jump_tables: BTreeMap<u64, Vec<u64>>,
     pub skipped: bool,
+    /// A start-up or shut-down function of an unused module: returns at once.
+    pub empty: bool,
     pub hle_try: bool,
     /// Return addresses of this function's calls to setjmp: a longjmp comes
     /// back there down another of its calls (see `setjmp_resumes`).
@@ -131,8 +133,24 @@ pub fn analyze(img: &Image, cfg: &Config) -> Program {
     // Landing pads are entered by the unwinder: functions of their own,
     // left weak so the function holding them is still lifted whole.
     seeds.extend(img.landing_pads.iter().copied().filter(|a| img.in_text(*a)));
-    let skip: BTreeSet<u64> = cfg.skip.iter().copied().chain(hle.iter().map(|(a, _)| *a)).collect();
+    let mut skip: BTreeSet<u64> = cfg.skip.iter().copied().chain(hle.iter().map(|(a, _)| *a)).collect();
     let tables: BTreeMap<u64, Vec<u64>> = cfg.jump_tables.iter().map(|t| (t.branch, t.targets.clone())).collect();
+    // Modules the program doesn't use (config `unused_modules`), as for a
+    // 64-bit program (crate::analyze): only their replaced functions, and the
+    // ones the loader calls as functions that return at once.
+    let unused: Vec<(u64, u64)> = img.modules.iter().filter(|m| cfg.unused_modules.contains(&m.name)).map(|m| (m.base, m.base + m.size)).collect();
+    let in_unused = |a: u64| unused.iter().any(|&(lo, hi)| a >= lo && a < hi);
+    let mut empty: BTreeSet<u64> = BTreeSet::new();
+    if !unused.is_empty() {
+        let before = seeds.len();
+        seeds.retain(|a| !in_unused(*a) || skip.contains(a));
+        let kept = seeds.len();
+        empty = img.init_entries.iter().copied().filter(|a| in_unused(*a) && img.in_text(*a) && !skip.contains(a)).collect();
+        seeds.extend(empty.iter().copied());
+        skip.extend(empty.iter().copied());
+        strong.retain(|a| !in_unused(*a) || skip.contains(a));
+        eprintln!("unused_modules: {} function starts left out, {} start-up and shut-down functions return at once", before - kept, empty.len());
+    }
 
     let mut prog = Program::default();
     let mut queue: Vec<u64> = seeds.into_iter().rev().collect();
@@ -165,10 +183,11 @@ pub fn analyze(img: &Image, cfg: &Config) -> Program {
             (func, new_funcs) = walk(img, &strong, t, start, skip.contains(&start), &data);
         }
         for t in new_funcs {
-            if img.in_text(t) && queued.insert(t) {
+            if img.in_text(t) && !in_unused(t) && queued.insert(t) {
                 queue.push(t);
             }
         }
+        func.empty = empty.contains(&start);
         prog.functions.insert(start, func);
     }
     setjmp_resumes(img, &mut prog);
@@ -267,6 +286,7 @@ fn walk(
         labels: BTreeSet::new(),
         jump_tables: BTreeMap::new(),
         skipped,
+        empty: false,
         hle_try: false,
         resume: BTreeSet::new(),
     };

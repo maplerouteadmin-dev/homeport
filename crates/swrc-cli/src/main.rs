@@ -572,7 +572,10 @@ fn load(common: &Common) -> Result<Loaded> {
     };
     let mut loaded = load_base(common, &keys)?;
     let base_id = loaded.meta.title_id.clone();
-    let same_game = |id: u64| format!("{:016x}", id & !0xFFF) == base_id;
+    // Program n of a multi-program title (Super Mario 3D All-Stars: ...001
+    // to ...003) takes its patch from the title's one update file.
+    let base_group = u64::from_str_radix(&base_id, 16).unwrap_or(0) & !0xFFF;
+    let same_game = |id: u64| id & !0xFFF == base_group;
     // Updates: the newest (by its CNMT version) wins, including one on the
     // game card itself.
     for up in &common.update {
@@ -3495,8 +3498,52 @@ fn fonts_partial(f: &Fonts) -> PathBuf {
     f.out.join(format!(".fonts-partial-{}", std::process::id()))
 }
 
+/// The keys for opening the firmware: the chosen prod.keys, with what it
+/// lacks taken from the prod.keys an emulator keeps beside that firmware
+/// (Ryujinx's system/prod.keys next to bis/, a yuzu-family emulator's
+/// keys/prod.keys next to nand/). The emulator's own keys open its
+/// firmware; the chosen file may be older (game stats, 0.4.14: Linux PCs
+/// whose game opened with their keys, but the fonts step said "keys").
+fn firmware_keys(keys: &Path, firmware: &Path) -> Result<KeySet> {
+    let mut set = KeySet::from_prod_file(keys).with_context(|| format!("can't read the keys file {}", keys.display()))?;
+    // And hactool's own place for them (~/.switch), where dumping tools put them too.
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| PathBuf::from(h).join(".switch").join("prod.keys"));
+    for other in keys_beside(firmware).into_iter().chain(home.filter(|p| p.is_file())) {
+        if same_file(&other, keys) {
+            continue;
+        }
+        if let Ok(more) = KeySet::from_prod_file(&other) {
+            println!("Also using the keys beside the firmware: {}", other.display());
+            set.fill_missing(&more);
+        }
+    }
+    Ok(set)
+}
+
+/// prod.keys files in the folders an emulator keeps them in, beside
+/// `firmware` or up to five folders above it.
+fn keys_beside(firmware: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for dir in firmware.ancestors().take(6) {
+        for sub in ["keys", "system", ""] {
+            let p = dir.join(sub).join("prod.keys");
+            if p.is_file() && !found.iter().any(|f| same_file(f, &p)) {
+                found.push(p);
+            }
+        }
+    }
+    found
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 fn fonts_from_firmware(f: &Fonts) -> Result<()> {
-    let keys = KeySet::from_prod_file(&f.keys).with_context(|| format!("can't read the keys file {}", f.keys.display()))?;
+    let keys = firmware_keys(&f.keys, &f.firmware)?;
     let write = |what: &Path| format!("couldn't write the fonts: {}", what.display());
     let no_firmware = || format!("no console firmware: can't read the folder {}", f.firmware.display());
     fs::create_dir_all(&f.out).with_context(|| write(&f.out))?;
@@ -3625,7 +3672,7 @@ fn fonts_from_firmware(f: &Fonts) -> Result<()> {
 /// `swrc check-fonts`: the firmware's font archive opens with the keys
 /// (headers only). Its error says what `fonts` would, in the same words.
 fn check_fonts(f: &CheckFonts) -> Result<()> {
-    let keys = KeySet::from_prod_file(&f.keys).with_context(|| format!("can't read the keys file {}", f.keys.display()))?;
+    let keys = firmware_keys(&f.keys, &f.firmware)?;
     let files = firmware_files(&f.firmware).with_context(|| format!("no console firmware: can't read the folder {}", f.firmware.display()))?;
     if files.is_empty() {
         bail!("no console firmware in {}: it has no firmware files (.nca)", f.firmware.display());
@@ -5177,6 +5224,12 @@ const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     ("010090c022978003", include_str!("../../../games/010090c022978000.recomp.toml")),
     ("010090c022978004", include_str!("../../../games/010090c022978000.recomp.toml")),
     ("010090c022978005", include_str!("../../../games/010090c022978000.recomp.toml")),
+    // Super Mario 3D All-Stars: Super Mario 64 (program 1).
+    ("010049900f546001", include_str!("../../../games/010049900f546001.recomp.toml")),
+    // Super Mario Sunshine (program 2).
+    ("010049900f546002", include_str!("../../../games/010049900f546002.recomp.toml")),
+    // Super Mario Galaxy (program 3, 32-bit).
+    ("010049900f546003", include_str!("../../../games/010049900f546003.recomp.toml")),
     // Scarlet 4.0.0's code is Violet 4.0.0's at the same addresses (one
     // version flag and the build ID differ): Violet's settings.
     ("0100a3d008c5c000", include_str!("../../../games/01008f6008c5e000.recomp.toml")),
@@ -5792,6 +5845,52 @@ mod tests {
         let read = |p: &Path| fs::read(p.join("01006f8002326000").join("device").join("main.dat")).unwrap();
         assert_eq!(read(&autos[autos.len() - 1]), b"isLanD");
         assert_eq!(read(&autos[autos.len() - 2]), b"islanD");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A font archive's header that needs a key area key of generation
+    /// 0x13 (system kind), encrypted with `header_key`.
+    fn font_nca_header(header_key: &[u8; 32]) -> Vec<u8> {
+        use aes::Aes128;
+        use cipher::{KeyInit, generic_array::GenericArray};
+        let mut h = [0u8; 0xc00];
+        h[0x200..0x204].copy_from_slice(b"NCA3");
+        h[0x205] = 4; // data
+        h[0x207] = 2; // system key area
+        h[0x208..0x210].copy_from_slice(&0xc00u64.to_le_bytes());
+        h[0x210..0x218].copy_from_slice(&0x0100_0000_0000_0810u64.to_le_bytes());
+        h[0x220] = 0x14;
+        let xts = xts_mode::Xts128::new(Aes128::new(GenericArray::from_slice(&header_key[..16])), Aes128::new(GenericArray::from_slice(&header_key[16..])));
+        for (i, s) in h.as_chunks_mut::<0x200>().0.iter_mut().enumerate() {
+            xts.encrypt_sector(s, (i as u128).to_be_bytes());
+        }
+        h.to_vec()
+    }
+
+    /// The chosen prod.keys is older than the emulator's firmware, but the
+    /// emulator's own keys sit beside it (yuzu-family: <emu>/keys next to
+    /// <emu>/nand): the fonts check takes the missing keys from there.
+    /// Game stats, 0.4.14: Linux PCs failed the fonts step with "keys".
+    #[test]
+    fn fonts_take_missing_keys_from_beside_the_firmware() {
+        let dir = std::env::temp_dir().join(format!("swrc-fwkeys-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let emu = dir.join("eden");
+        let reg = emu.join("nand").join("system").join("Contents").join("registered");
+        fs::create_dir_all(&reg).unwrap();
+        let hk = [0x11u8; 32];
+        fs::write(reg.join("aa.nca"), font_nca_header(&hk)).unwrap();
+        let old = dir.join("old.keys");
+        fs::write(&old, format!("header_key = {}\nkey_area_key_system_00 = {}\n", hex::encode(hk), hex::encode([1u8; 16]))).unwrap();
+        let check = |keys: &Path| check_fonts(&CheckFonts { keys: keys.to_path_buf(), firmware: reg.clone() });
+        let e = check(&old).unwrap_err().to_string();
+        assert!(e.starts_with("the firmware needs newer keys"), "{e}");
+        fs::create_dir_all(emu.join("keys")).unwrap();
+        fs::write(emu.join("keys").join("prod.keys"), format!("header_key = {}\nkey_area_key_system_13 = {}\n", hex::encode(hk), hex::encode([2u8; 16]))).unwrap();
+        check(&old).unwrap();
+        // The emulator's keys chosen themselves: no difference.
+        check(&emu.join("keys").join("prod.keys")).unwrap();
+        assert_eq!(keys_beside(&reg), [emu.join("keys").join("prod.keys")]);
         let _ = fs::remove_dir_all(&dir);
     }
 

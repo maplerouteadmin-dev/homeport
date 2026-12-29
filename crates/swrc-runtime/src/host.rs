@@ -897,6 +897,11 @@ unsafe fn host_missing_body(ctx: *mut c_void, cpu: *mut Cpu, m: *mut u8, addr: u
     if crate::abi32::is_32bit() && crate::abi32::is_top_return(addr) {
         return;
     }
+    // Code the program generated (nn::jit): interpreted.
+    if crate::jit::contains(addr) {
+        unsafe { run_generated(ctx, cpu, m, addr) };
+        return;
+    }
     // A function of the other module (main program <-> game_late).
     if let Some(t) = BOTH.get()
         && let Ok(i) = t.binary_search_by_key(&addr, |e| e.0)
@@ -951,6 +956,17 @@ unsafe fn host_missing_body(ctx: *mut c_void, cpu: *mut Cpu, m: *mut u8, addr: u
             }
             cpu.halt = halt::EXIT_PROCESS;
         } else {
+            // A call through a null function pointer lands here too (its
+            // link register is a return address, where an entry point's
+            // return has 0): say so, or the thread is gone without a word.
+            if cpu.x[30] != 0 && !crate::aarch32::active() {
+                let mut k = inner.kernel.lock();
+                k.log_line(format!(
+                    "[swrc] thread {:x} called a null function pointer (lr 0x{:x}): the thread ends",
+                    threads::current_id(cpu),
+                    cpu.x[30]
+                ));
+            }
             cpu.halt = halt::EXIT_THREAD;
         }
         return;
@@ -991,6 +1007,23 @@ unsafe fn host_missing_body(ctx: *mut c_void, cpu: *mut Cpu, m: *mut u8, addr: u
             cpu.x[30], cpu.x[31], cpu.x[0], cpu.x[16], cpu.x[17]
         ),
     );
+}
+
+/// Runs generated code (jit.rs) at `addr` in the interpreter; its calls out
+/// run as recompiled code.
+unsafe fn run_generated(ctx: *mut c_void, cpu: *mut Cpu, m: *mut u8, addr: u64) {
+    let (inner, cpu) = unsafe { (inner(ctx), &mut *cpu) };
+    let run_fn = inner.run_fn;
+    let mut call = |c: &mut Cpu, at: u64| -> u32 { unsafe { c.run(run_fn, m, at) } };
+    match crate::jit::a64::run(cpu, m, addr, &mut call, &crate::jit::contains) {
+        Ok(crate::jit::a64::Exit::Returned) | Ok(crate::jit::a64::Exit::Halted) => {}
+        Ok(crate::jit::a64::Exit::Unwind(to)) => cpu.unwind = to,
+        Err(e) => {
+            leave_guest();
+            let _back = GuestAgain;
+            set_fatal(inner, cpu, format!("generated code: {e} (lr 0x{:x}, sp 0x{:x})", cpu.x[30], cpu.x[31]));
+        }
+    }
 }
 
 /// Guest handlers' access to the kernel and to guest code.

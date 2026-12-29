@@ -69,13 +69,18 @@ pub fn pair_of(title_id: &str) -> Option<&'static Pair> {
 
 /// Games that load code modules (NROs) of their own as they play:
 /// Prepare extracts them (`swrc nros`) and converts them with the game.
-pub const LOADS_NROS: &[u64] = &[0x01006a800016e000, 0x0100c9c00e25c000, 0x0100c3601518c000];
+/// A later program of a title (see PROGRAMS) is listed by its own program
+/// ID: Super Mario 3D All-Stars' Super Mario 64 (...001) and Super Mario
+/// Sunshine (...002), whose game code is in NROs in their RomFS.
+pub const LOADS_NROS: &[u64] = &[0x01006a800016e000, 0x0100c9c00e25c000, 0x0100c3601518c000, 0x010049900f546001, 0x010049900f546002];
 
 /// Titles of several programs, each a game of its own that the first (a
 /// launcher) starts: (title id, programs). Prepare converts each, the later
 /// ones into programs/<index>/ in the game's folder, where `swrc run` finds
 /// them when the launcher starts one.
-pub const PROGRAMS: &[(u64, u32)] = &[(0x010090c022978000, 6)];
+/// Super Mario 3D All-Stars: the launcher, then Super Mario 64, Super Mario
+/// Sunshine and Super Mario Galaxy.
+pub const PROGRAMS: &[(u64, u32)] = &[(0x010090c022978000, 6), (0x010049900f546000, 4)];
 
 /// How many programs a title has (1 for most games).
 pub fn programs(title_id: u64) -> u32 {
@@ -1038,6 +1043,8 @@ pub fn backups(folder: &Path) -> Vec<Backup> {
                 (by_name(n), "before sync replaced it".to_owned())
             } else if let Some(n) = what.strip_prefix("import_") {
                 (by_name(n), "before an import".to_owned())
+            } else if let Some(n) = what.strip_prefix("repair_") {
+                (by_name(n), "set aside when Homeport repaired its save folders".to_owned())
             } else if let Some(n) = what.strip_prefix("removed_") {
                 (by_name(n), "removed".to_owned())
             } else if let Some((version, d)) = what.strip_prefix("before_").and_then(|r| r.split_once('_')) {

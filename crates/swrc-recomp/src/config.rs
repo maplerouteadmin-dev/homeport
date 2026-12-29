@@ -20,8 +20,13 @@
 //! end_at_prologues = true      # nor one followed (past nop padding) by a frame push
 //! noreturn = [0x8007000]       # calls to these never come back (no fall-through)
 //! small = [0x8006000]          # compile these functions for size
+//! setjmp = [0x8008000]         # setjmp without a symbol: its call sites can be resumed
+//! setjmp_slots = [0x8f0]       # ... also `blr xN` after `ldr xN, [xM, #0x8f0]` (called through a pointer)
 //! unused_modules = ["subsdk4"] # translate none of these modules' code (see Config)
 //! plain = [0x8006100]          # compile these functions without optimisation
+//!
+//! [hle_at]                     # functions without a symbol replaced by the
+//! my_switch = 0x8009000        # runtime, under a name of their own
 //!
 //! [[jump_tables]]
 //! branch = 0x8002000           # address of the `br` instruction
@@ -115,6 +120,18 @@ pub struct Config {
     /// clang didn't get through in 15 minutes at -O2 nor at -O1, which held
     /// up the whole build for half an hour).
     pub plain: Vec<u64>,
+    /// Functions that work as setjmp (save the registers and return twice)
+    /// but have no symbol: the return address of each call to one is a place
+    /// a later longjmp resumes its function (Super Mario 3D All-Stars'
+    /// Sunshine: its emulator's own pair).
+    pub setjmp: Vec<u64>,
+    /// Offsets of a structure field holding a pointer to such a function:
+    /// an indirect call through a register just loaded from one
+    /// (`ldr xN, [xM, #off]; ...; blr xN`) can be resumed too.
+    pub setjmp_slots: Vec<u64>,
+    /// Functions without a symbol replaced by the runtime, by the name its
+    /// handler is registered under (as `hle`, for an address).
+    pub hle_at: std::collections::BTreeMap<String, u64>,
     /// Modules (as in the ExeFS: "subsdk0") whose code is compiled with
     /// lighter optimisation: it runs only while the game starts, and its
     /// size would make Prepare long (FireRed and LeafGreen: Nintendo's shader

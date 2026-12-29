@@ -1881,8 +1881,14 @@ impl Backend {
             Ok(i) => i,
             Err(e) => {
                 // (Out of device memory: room is made at the next submission,
-                // and the next draw to use it finds some.)
-                self.starved = true;
+                // and the next draw to use it finds some.) Not for a format
+                // with no Vulkan one, which no room helps: Mario Tennis Aces
+                // asks for one (NVN 0x97) every frame of a match, and each
+                // time textures unused for some frames were let go, to be
+                // loaded again at the next menu or scene (hitches on a Deck).
+                if super::target::vk_format(s.format).is_some() {
+                    self.starved = true;
+                }
                 return Err(e);
             }
         };

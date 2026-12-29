@@ -1,6 +1,6 @@
 [package]
 name = "swrc-gui"
-version = "0.4.16"
+version = "0.4.17"
 edition = "2024"
 
 [dependencies]
@@ -12,6 +12,9 @@ swrc-profiles = { path = "../swrc-profiles" }
 swrc-formats = { path = "../swrc-formats" }
 # Compiling for a linked Steam Deck (swrc_recomp::remote).
 swrc-recomp = { path = "../swrc-recomp" }
+# Unpacking a save backup chosen as a .zip (saveimport.rs); already used by
+# swrc-recomp.
+flate2 = "1"
 sha2.workspace = true
 # Save sync's encryption, and checking a friend's online server before
 # joining it (both already in the server and the runtime).

@@ -4042,3 +4042,108 @@ back to "press a button".
   requests in the whole run (the two the player asked for), join screen
   "Xbox controller 3/4", split-screen match, each virtual pad re-created
   mid-match without a request.
+
+## Super Mario Galaxy on the Steam Deck: torn characters (28 December, branch galaxydeck-0417)
+
+A player's Deck (0.4.15) showed Mario as a huge stretched blue shape in the
+Star Festival, a long line from a Toad, the sky bending as she moved;
+cutscenes and the same game on her PC were fine. Reproduced on our Deck
+(RADV, Mesa 26.x) with a Linux build of Galaxy 1 (recompile + game.so
+built on the Deck in distrobox, 13 minutes).
+
+- **Ruled out:** buffer limits (SWRC_VKHLE_AMD_LIMITS=1 tells the game
+  RADV's 4 GB / 4-byte values on the PC: fine); robust buffer access (the
+  game enables it; SWRC_VKHLE_NO_ROBUST=1 on the Deck: still torn); vertex
+  formats against shader input types (SWRC_VKHLE_INPUTS_LOG=1: all 51
+  combinations match; positions are R16G16B16_SSCALED with stride 6,
+  matrix indices R32G32B32_UINT); RADV_DEBUG=nongg,nonggc +
+  ACO_DEBUG=noopt,novn,nosched: still torn.
+- **Cause:** the emulator's vertex shaders (SWRC_VKHLE_DUMP_SPV=dir) keep
+  the console's matrix memory in an array of four uniform buffers of 16
+  rows and read `ubo[idx / 16].row[idx % 16]` with the vertex's matrix
+  index: a descriptor array indexed per vertex, without NonUniform.
+  NVIDIA takes that; AMD makes the index uniform (first active lane), so
+  in a skinned draw most vertices got another buffer's rows.
+- **Fix (vkhle `nonuniform`, quirks.rs for Galaxy 1 and 2):
+  vkCreateShaderModule adds the NonUniform decoration to access chains
+  into a Block/BufferBlock descriptor array whose index isn't a constant,
+  plus ShaderNonUniform, UniformBufferArrayNonUniformIndexing (and the
+  storage buffer one when needed) and SPV_EXT_descriptor_indexing (the
+  game's SPIR-V is 1.0); vkCreateDevice enables VK_EXT_descriptor_indexing
+  with shaderUniformBufferArrayNonUniformIndexing (only when the game's
+  chain has no 1.2 or descriptor indexing features itself). 199 of 1,484
+  vertex shaders have such a read. SWRC_VKHLE_NONUNIFORM=0/1 turns it
+  off, or on for any vkhle title.
+- **Result:** Deck: Mario, the Toads and the sky right in the Star Festival
+  (walking, camera turned), 60 fps as before. PC: the Star Festival as
+  before, 60 fps. Other games don't use vkhle's new paths (all off unless
+  the quirk or an environment variable turns them on).
+
+## Super Mario 3D All-Stars: bring-up (27 December, branch sm3das-0413)
+
+- **The title:** a launcher (program 0, NVN) that starts the games with
+  ExecuteProgram 1-3 and hands each 16 bytes (language and two floats).
+  Prepare converts all four (about 32 minutes of work on the PC; 6.6 GB).
+  The update patches every program (extract takes program n's patch from
+  the title's one update).
+- **Sunshine (...002):** Nintendo's GameCube emulator ("Hagi") with the game
+  compiled ahead of time into romfs MarioSunshine.nrolz (LZ4), taken out at
+  Prepare and converted with the rest. The emulator has its own
+  setjmp/longjmp (no symbols) and switches between task contexts by
+  jumping through saved buffers; hagi.rs runs each context on a host fiber
+  (recompile settings `setjmp`, `setjmp_slots` for the game code's calls
+  through the emulator object's field 0x8f0, and `hle_at` to replace
+  functions by address). A buffer refilled for a new task starts a new
+  context. 30 fps, as on the console. On the file select Mario must stand
+  under a block (stick) before A jumps into it.
+- **Galaxy (...003):** the Wii emulator as a 32-bit program. vk32.rs converts
+  Vulkan's 32-bit structures (tables generated from ash by
+  tools/gen_vk32.py). Device memory comes from an arena over every free
+  range of 64 MB or more below the heap, mapped at start (one range was
+  too small and lost the device). Unused modules' start-up functions
+  return at once. 60 fps; the file is kept across restarts.
+- **Super Mario 64 (...001):** an N64 emulator that generates code as it
+  runs (jit:u + EmuSystemJITPlugin.nro). It creates its Vulkan device and
+  then waits for good, before reading any file. Not started yet.
+- **Super Mario 64, Dec 28:** the wait was not the JIT. Its render thread
+  asks vkGetInstanceProcAddr for vkCreateDebugReportCallbackEXT and calls
+  it without a null check; vkhle gave 0, the thread jumped to 0 (the
+  runtime's thread-exit address) and ended silently, and the main thread
+  waited for its job forever. vkhle now hands out stubs for the three
+  VK_EXT_debug_report functions, and a call through a null pointer is
+  logged. Then nn::jit: the SDK's nn::jit functions are replaced (the
+  title's recompile settings list them) by jit.rs, which maps and links
+  the plugin NRO (recompiled as a late module) and calls its exports as
+  jit:u would, with the game's work memory as code memory (same address
+  on both sides). The plugin compiles MIPS to AArch64 (14 MB at start,
+  then small blocks); calls into that range end in host_missing, which
+  runs them in jit/a64.rs, an AArch64 interpreter (calls out of it run
+  recompiled code). The code is mostly constants, loads/stores on the
+  emulated CPU struct and calls to recompiled helpers, so the interpreter
+  costs little: 29.4 fps. One more: SM64 ends its setup command buffer,
+  submits it, and keeps recording barriers into it; the PC's NVIDIA
+  driver crashed. vkhle begins such a buffer again (its last flags).
+- **Other projects:** yuzu found the games need the pause-menu web page kept
+  open (we hold it open, hidden); Ryujinx's tracker has SM64 crashes on
+  launch from the menu.
+
+### Super Mario 3D All-Stars for 0.4.17 (28 December, branch sm3das-0417)
+
+sm3das-0413 merged onto rel-0416 (ce2290f6); conflicts were only lists both
+sides added to. Checks with the merged build:
+- **Fresh Prepare as the app does it** (the command list in swrc-gui, no
+  developer overrides, programs 0-3): every step exited 0; extract about
+  100-180 s per program, builds 2 min (launcher) to 17 min (Sunshine);
+  6.6 GB after remove-build-files. (The script was stopped once between
+  the Galaxy build and remove-build-files to free the build lock; the last
+  step was run by hand.)
+- **Launcher → Super Mario 64:** A on the menu, ExecuteProgram 1, the SM64
+  title at 30 fps, a new file onto the castle bridge.
+- **Sunshine** (program 2 run directly): the opening onto Delfino Airstrip,
+  Mario swimming, 29-30 fps.
+- **Galaxy** (program 3, the earlier save): file 1 with the stick pointer,
+  the storybook, the Star Festival at 60.0 fps.
+- **Super Mario 64 course:** not reached. About 30 minutes in the hall found
+  the "1" star door (needs a star) and the entrance hall, not Bob-omb
+  Battlefield's door. Mario64.sav was byte-identical after every run (the
+  game saves on a star), so saving and continuing are untested.

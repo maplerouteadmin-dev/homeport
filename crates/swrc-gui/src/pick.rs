@@ -66,12 +66,15 @@ impl Target {
             Target::Extras => &["nsp"],
             Target::Amiibo => &["bin", "nfc"],
             Target::AmiiboKeys => &["bin"],
+            // A save: its folder, or a .zip of it.
+            Target::Save => &["zip"],
             _ => &[],
         }
     }
 
+    /// A folder can be chosen (a save: a folder or a .zip).
     pub fn folder(self) -> bool {
-        self.extensions().is_empty()
+        self.extensions().is_empty() || self == Target::Save
     }
 
     /// Several files are ticked, then added together.
@@ -252,7 +255,7 @@ impl Picker {
                 }
                 let folder = path.is_dir();
                 let wanted = folder
-                    || (!self.target.folder()
+                    || (!exts.is_empty()
                         && path.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).is_some_and(|x| exts.contains(&x.as_str())));
                 wanted.then_some(Entry { path, name, folder })
             })
@@ -280,7 +283,7 @@ impl Picker {
                 ui.set_width(640.0_f32.min(ctx.content_rect().width() - 80.0));
                 let here = self.dir.as_ref().map_or("Places".to_owned(), |d| d.display().to_string());
                 ui.label(egui::RichText::new(tr(here)).strong().color(brand::TEXT));
-                if !self.target.folder() {
+                if !self.target.extensions().is_empty() {
                     let exts: Vec<String> = self.target.extensions().iter().map(|e| format!(".{e}")).collect();
                     ui.label(egui::RichText::new(tr(format!("Showing folders and {} files", exts.join(" and ")))).color(brand::MUTED));
                 }

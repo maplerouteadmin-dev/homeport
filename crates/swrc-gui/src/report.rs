@@ -358,14 +358,17 @@ fn scrub_home(text: &str, home: &str) -> String {
 /// A zip written whole in memory, files stored as they are (logs and a
 /// save are small; no compression library needed).
 #[derive(Default)]
-struct Zip {
+pub(crate) struct Zip {
     data: Vec<u8>,
     /// (name, crc, size, offset of the local header)
     entries: Vec<(String, u32, u32, u32)>,
+    /// Tests: files added deflated (name, packed size).
+    #[cfg(test)]
+    raw: Vec<(String, u32)>,
 }
 
 impl Zip {
-    fn add(&mut self, name: &str, bytes: &[u8]) {
+    pub(crate) fn add(&mut self, name: &str, bytes: &[u8]) {
         let (Ok(size), Ok(offset)) = (u32::try_from(bytes.len()), u32::try_from(self.data.len())) else {
             return;
         };
@@ -382,6 +385,24 @@ impl Zip {
         d.extend_from_slice(name.as_bytes());
         d.extend_from_slice(bytes);
         self.entries.push((name.to_owned(), crc, size, offset));
+    }
+
+    /// Tests: a file already deflated (`size` bytes unpacked, their `crc`).
+    #[cfg(test)]
+    pub(crate) fn add_raw(&mut self, name: &str, packed: &[u8], size: u32, crc: u32) {
+        let offset = self.data.len() as u32;
+        let d = &mut self.data;
+        d.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        d.extend_from_slice(&[20, 0, 0, 8, 8, 0, 0, 0, 0x21, 0]);
+        d.extend_from_slice(&crc.to_le_bytes());
+        d.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+        d.extend_from_slice(&size.to_le_bytes());
+        d.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        d.extend_from_slice(&0u16.to_le_bytes());
+        d.extend_from_slice(name.as_bytes());
+        d.extend_from_slice(packed);
+        self.entries.push((name.to_owned(), crc, size, offset));
+        self.raw.push((name.to_owned(), packed.len() as u32));
     }
 
     /// Every file under `dir`, as `at/...` (at most `limit` bytes in all).
@@ -404,14 +425,18 @@ impl Zip {
         }
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    pub(crate) fn finish(mut self) -> Vec<u8> {
         let start = self.data.len() as u32;
         for (name, crc, size, offset) in &self.entries {
+            #[cfg(not(test))]
+            let (method, packed) = (0u8, *size);
+            #[cfg(test)]
+            let (method, packed) = self.raw.iter().find(|r| r.0 == *name).map_or((0u8, *size), |r| (8, r.1));
             let d = &mut self.data;
             d.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-            d.extend_from_slice(&[20, 0, 20, 0, 0, 8, 0, 0, 0, 0, 0x21, 0]);
+            d.extend_from_slice(&[20, 0, 20, 0, 0, 8, method, 0, 0, 0, 0x21, 0]);
             d.extend_from_slice(&crc.to_le_bytes());
-            d.extend_from_slice(&size.to_le_bytes());
+            d.extend_from_slice(&packed.to_le_bytes());
             d.extend_from_slice(&size.to_le_bytes());
             d.extend_from_slice(&(name.len() as u16).to_le_bytes());
             d.extend_from_slice(&[0; 12]);
@@ -433,7 +458,7 @@ impl Zip {
     }
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for b in bytes {
         crc ^= *b as u32;

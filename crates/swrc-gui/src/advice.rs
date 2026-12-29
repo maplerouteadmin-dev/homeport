@@ -865,7 +865,24 @@ fn fonts_advice(case: FontsCase, last: &str, m: &Measured, p: Platform) -> Advic
             (
                 "Your keys are older than your console firmware.",
                 format!("The firmware's font files need newer keys than your prod.keys has{counted}.{have} Installing the firmware again won't help."),
-                vec!["Dump the keys again from the same Switch (Lockpick_RCM), after its last system update, so they match the firmware.".into(), "Choose the new prod.keys in Homeport's Keys step.".into(), again],
+                {
+                    // Where the firmware was (an emulator's, found by
+                    // Homeport, may be another one than the keys came from).
+                    let at = between(last, " files in ", " need keys").or_else(|| between(last, "open with these keys (", ")").and_then(|s| s.split_once(" in ").map(|(_, at)| at)));
+                    // The home folder as "~" (the steps are shown and copied).
+                    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok().filter(|h| h.len() > 1);
+                    let short = |a: &str| match home.as_deref().and_then(|h| a.strip_prefix(h)) {
+                        Some(rest) if rest.starts_with(['/', '\\']) => format!("~{rest}"),
+                        _ => a.to_owned(),
+                    };
+                    let used = at.filter(|a| !a.is_empty()).map(|a| format!(" Homeport used the firmware in {}.", short(a))).unwrap_or_default();
+                    vec![
+                        "Dump the keys again from the same Switch (Lockpick_RCM), after its last system update, so they match the firmware.".into(),
+                        "Choose the new prod.keys in Homeport's Keys step.".into(),
+                        format!("Or choose the firmware folder that matches your keys in Troubleshooting tools (an older firmware has the same fonts).{used}"),
+                        again,
+                    ]
+                },
                 false,
             )
         }
@@ -1131,6 +1148,10 @@ mod tests {
         assert_eq!(a.what, "Your keys are older than your console firmware.");
         assert!(a.cause.contains("104 of its 238 files") && a.cause.contains("0x13") && a.cause.contains("won't help"), "{}", a.cause);
         assert!(!a.steps.iter().any(|s| s.contains("Install the whole firmware again")));
+        // Which firmware it was: the player can choose one that matches.
+        assert!(a.steps.iter().any(|s| s.contains("matches your keys") && s.ends_with("firmware in X.")), "{:?}", a.steps);
+        let none = advise("Console fonts", Some(1), "── Console fonts ──\nerror: none of the firmware's files open with these keys (40 in /home/a/fw): the firmware is perhaps newer than prod.keys", &m, LINUX);
+        assert!(none.steps.iter().any(|s| s.ends_with("firmware in /home/a/fw.")), "{:?}", none.steps);
         let z = advise("Console fonts", Some(1), "── Console fonts ──\nerror: no console firmware in X: it has no firmware files (.nca); it has a .zip: unzip the firmware first", &m, WIN);
         assert!(z.steps[0].starts_with("Unzip"), "{:?}", z.steps);
         let denied = advise("Console fonts", Some(1), "── Console fonts ──\nerror: can't open the firmware's files (238 in X): X/a.nca/00: Permission denied (os error 13)", &m, LINUX);

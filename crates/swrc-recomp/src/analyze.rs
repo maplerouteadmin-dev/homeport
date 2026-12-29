@@ -195,6 +195,7 @@ pub fn hle_addresses(img: &Image, cfg: &Config) -> Vec<(u64, String)> {
         .iter()
         .filter(|(_, n)| wanted.contains(n.as_str()))
         .map(|(a, n)| (*a, n.clone()))
+        .chain(cfg.hle_at.iter().map(|(n, a)| (*a, n.clone())))
         .collect()
 }
 
@@ -438,7 +439,7 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
         }
     }
     progress("analyze", prog.functions.len() as u64, prog.functions.len() as u64);
-    setjmp_resumes(img, &mut prog);
+    setjmp_resumes(img, cfg, &mut prog);
     if let Some(v) = &cfg.v8 {
         for (_, f) in prog.functions.range_mut(v.code..v.code + v.code_size) {
             f.v8 = true;
@@ -676,9 +677,11 @@ const SETJMP: &[&str] = &["setjmp", "_setjmp", "__setjmp", "sigsetjmp", "__sigse
 /// Marks the return address of every call to setjmp (by symbol, or through a
 /// PLT stub whose slot holds it) as a place its function can be resumed: a
 /// later longjmp restores the registers setjmp saved and returns there.
-fn setjmp_resumes(img: &Image, prog: &mut Program) {
+fn setjmp_resumes(img: &Image, cfg: &Config, prog: &mut Program) {
     let mut targets: BTreeSet<u64> = img.symbols.iter().filter(|(_, n)| SETJMP.contains(&n.as_str())).map(|(a, _)| *a).collect();
-    if targets.is_empty() {
+    // A program's own setjmp without a symbol (config `setjmp`).
+    targets.extend(cfg.setjmp.iter().copied());
+    if targets.is_empty() && cfg.setjmp_slots.is_empty() {
         return;
     }
     // PLT stubs: adrp x16, page; ldr x17, [x16, #off]; add x16, x16, #off; br x17.
@@ -693,7 +696,7 @@ fn setjmp_resumes(img: &Image, prog: &mut Program) {
         let sites: Vec<u64> = f
             .insns
             .iter()
-            .filter(|(_, l)| matches!(l.flow, Goes::Call(t) if targets.contains(&t)))
+            .filter(|(a, l)| matches!(l.flow, Goes::Call(t) if targets.contains(&t)) || through_slot(&f.insns, **a, l.word, &cfg.setjmp_slots))
             .map(|(a, _)| a + 4)
             .filter(|r| f.insns.contains_key(r))
             .collect();
@@ -702,6 +705,34 @@ fn setjmp_resumes(img: &Image, prog: &mut Program) {
             f.resume.insert(r);
         }
     }
+}
+
+/// Whether the `blr xN` at `a` (word `w`) calls through a register loaded,
+/// a few instructions before in the same function, from one of the `slots`
+/// offsets (`ldr xN, [xM, #off]`, nothing writing xN in between).
+fn through_slot(insns: &Insns, a: u64, w: u32, slots: &[u64]) -> bool {
+    if slots.is_empty() || w & 0xFFFF_FC1F != 0xD63F_0000 {
+        return false;
+    }
+    let rn = (w >> 5) & 31;
+    for k in 1..=12u64 {
+        let Some(i) = a.checked_sub(4 * k).and_then(|p| insns.get(&p)) else { return false };
+        let v = i.word;
+        // ldr xT, [xN, #imm] (64-bit, unsigned offset)
+        if v & 0xFFC0_0000 == 0xF940_0000 && v & 31 == rn {
+            return slots.contains(&(((v >> 10) & 0xFFF) as u64 * 8));
+        }
+        // Anything else writing xN (most data-processing and load forms
+        // put Rd/Rt in bits 0-4): give up.
+        let store = v & 0x3B40_0000 == 0x3900_0000 || v & 0x3A40_0000 == 0x2800_0000;
+        if v & 31 == rn && !store && v & 0x1C00_0000 != 0x1400_0000 {
+            return false;
+        }
+        if !matches!(i.flow, Goes::Next) {
+            return false;
+        }
+    }
+    false
 }
 
 /// Whether the `adr` at `a` sets up a switch: within a few instructions, and

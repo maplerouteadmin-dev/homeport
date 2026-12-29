@@ -103,7 +103,8 @@ repeatable runs, and `--saves <copy>` so a test never touches a real save.
 | `SWRC_WAITLOG=1`, `SWRC_THREADLOG=1` | Per wait site: count and time blocked; how long started threads take. |
 | `SWRC_FNGAPS=1`, `SWRC_FPCR_LOG=1` | Largest gaps between recompiled functions (host code the profiler can't name); every distinct FPCR value threads run with. |
 | `SWRC_UNPACED=1` | Run as fast as possible (no 30 fps pacing): the headroom figure. |
-| `SWRC_UNPACED_FROM=<frame>` | At the game's pace until that frame, then as fast as possible (a script that reaches its scene by waiting). |
+| `SWRC_UNPACED_FROM=<frame>` | At the game's pace until that frame, then as fast as possible (a script that reaches its scene by waiting).  SWRC_FRAMETIMES keeps counting after it. |
+| `SWRC_AB=<from>:<frames>` | Measures a change inside one run (the PC's load moves fps between runs): from that presented frame on, changes that ask `envs::ab()` are on for `<frames>` frames, off for as many, in turns. Now: recorded commands' data kept inline and copied without zeroing first. |
 | `SWRC_FAST_UNTIL=<frame>` | Run unpaced until that frame, then at the game's pace: scripted runs through a long intro (Project Dodo's NX_FAST_UNTIL). Frame numbers in SWRC_PRESS stay the same. |
 | `SWRC_NODRAW=1`, `SWRC_NOTEXELS=1`, `SWRC_NOCOMPUTE=1`, `SWRC_NODEPTH=1`, `SWRC_NOCULL=1`, `SWRC_SKIP=key,key` | Leave out draws, texel uploads, compute, the depth test, culling, or the draws using these shader keys: bisecting a rendering problem or a cost. |
 | `SWRC_GPU=cpu` | The software rasteriser instead of Vulkan (homebrew tests). |

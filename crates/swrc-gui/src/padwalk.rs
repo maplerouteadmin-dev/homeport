@@ -622,7 +622,7 @@ fn pad_goes_past_text_fields() {
         d.press(&mut app, Nav::Down);
         seen.push(d.focused().unwrap_or_default());
     }
-    for want in ["Got it", "Import this save", "Show log"] {
+    for want in ["Got it", "Choose a save (folder or .zip)…", "Show log"] {
         assert!(seen.iter().any(|s| s == want), "{want} not reached going down: {seen:?}");
     }
     // Right from a field: its Browse… button.
@@ -1053,12 +1053,8 @@ fn pad_picker_rows_and_focus() {
     app.guide = None;
     app.save_source = files.join("x").display().to_string();
     d.frames(&mut app, 5);
-    next_to(&mut d, &mut app, "Browse…");
-    // The save folder's Browse… (the third).
-    for _ in 0..2 {
-        d.press(&mut app, Nav::Next);
-        next_to(&mut d, &mut app, "Browse…");
-    }
+    // Step 4's button for a save (a folder or .zip).
+    next_to(&mut d, &mut app, "Choose a save (folder or .zip)…");
     let browse = ctx.memory(|m| m.focused());
     d.press(&mut app, Nav::Ok);
     assert_eq!(app.file_pick.as_ref().map(|p| p.target), Some(pick::Target::Save));
@@ -1074,7 +1070,7 @@ fn pad_picker_rows_and_focus() {
     d.press(&mut app, Nav::Back);
     d.frames(&mut app, 3);
     assert!(app.file_pick.is_none());
-    assert_eq!(ctx.memory(|m| m.focused()), browse, "not back on Browse…");
+    assert_eq!(ctx.memory(|m| m.focused()), browse, "not back on Choose a save");
     pick::force(false);
     let _ = std::fs::remove_dir_all(&root);
 }

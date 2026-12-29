@@ -1952,7 +1952,11 @@ impl Backend {
         let (first, later) = *CHUNK.get_or_init(|| {
             let var = |k: &str| crate::envs::var(k).and_then(|v| v.parse::<u32>().ok());
             let first = var("SWRC_CHUNK").unwrap_or(300);
-            let default = if cfg!(target_os = "linux") && var("SWRC_CHUNK").is_none() { 1000 } else { first };
+            // Windows too since 0.4.17: Animal Crossing (60 fps mod, ~5,000
+            // draws a frame) had 5-8% less work on that thread, which is the
+            // slower one on weaker PCs (frames 1-2% faster here).
+            // SWRC_CHUNK_LATER overrides it.
+            let default = if var("SWRC_CHUNK").is_none() { 1000 } else { first };
             (first, var("SWRC_CHUNK_LATER").unwrap_or(default))
         });
         self.chunk_draws += 1;

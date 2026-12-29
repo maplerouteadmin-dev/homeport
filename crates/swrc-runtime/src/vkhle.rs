@@ -86,10 +86,15 @@ static ARENA: Mutex<Option<Arena>> = Mutex::new(None);
 
 fn arena_alloc(c: &mut GuestCall, size: u64) -> Option<u64> {
     let mut g = ARENA.lock().unwrap();
-    let a = g.get_or_insert_with(|| Arena {
-        free: std::iter::once((ARENA_BASE, ARENA_SIZE)).collect(),
-        mapped_to: ARENA_BASE,
-    });
+    if g.is_none() {
+        *g = Some(if crate::abi32::is_32bit() {
+            // Mapped already: nothing more to map.
+            Arena { free: arena_32(c).into_iter().collect(), mapped_to: u64::MAX }
+        } else {
+            Arena { free: std::iter::once((ARENA_BASE, ARENA_SIZE)).collect(), mapped_to: ARENA_BASE }
+        });
+    }
+    let a = g.as_mut().unwrap();
     let (&at, &len) = a.free.iter().find(|(_, l)| **l >= size)?;
     a.free.remove(&at);
     if len > size {
@@ -103,11 +108,53 @@ fn arena_alloc(c: &mut GuestCall, size: u64) -> Option<u64> {
             ok = k.mem.map(from, to - from, crate::memory::state::HEAP, crate::memory::perm::RW).is_ok();
         });
         if !ok {
+            report(&format!("guest arena: mapping {from:#x}..{to:#x} failed"));
             return None;
         }
         a.mapped_to = to;
     }
     Some(at)
+}
+
+/// A 32-bit program's arena (its pointers can't reach ARENA_BASE): every
+/// unmapped range of 64 MB or more in its code region (below the heap; the
+/// modules take a fraction of its 1 GB), mapped at once so nothing else is
+/// placed there later. Smaller gaps stay for the kernel. The alias region
+/// is no use: Super Mario 3D All-Stars' Galaxy sets a heap of nearly 2 GB
+/// that runs through it (and may grow), and the stack region's gaps are
+/// for thread stacks. Its Vulkan driver asks for device memory 32 MB at a time, over
+/// 300 MB in all.
+fn arena_32(c: &mut GuestCall) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    c.env.with_kernel(&mut |k| {
+        let trace = crate::env_flag!("SWRC_VK_TRACE");
+        let mut at = crate::aarch32::layout::ASLR_BASE;
+        let top = crate::aarch32::layout::HEAP_BASE;
+        while at < top {
+            let q = k.mem.query(at);
+            if q.size == 0 {
+                break;
+            }
+            let end = (q.addr + q.size).min(top);
+            if trace {
+                eprintln!("[vkhle] 32-bit map: {:#x}..{:#x} state {:#x}", q.addr, end, q.state);
+            }
+            if q.state == crate::memory::state::UNMAPPED {
+                let lo = at.next_multiple_of(0x1_0000);
+                let hi = end & !0xFFFF;
+                if hi > lo
+                    && hi - lo >= 0x400_0000
+                    && k.mem.map(lo, hi - lo, crate::memory::state::HEAP, crate::memory::perm::RW).is_ok()
+                {
+                    out.push((lo, hi - lo));
+                }
+            }
+            at = end;
+        }
+    });
+    let total: u64 = out.iter().map(|r| r.1).sum();
+    eprintln!("[vkhle] 32-bit guest arena for device memory: {} MB in {:x?}", total >> 20, out);
+    out
 }
 
 fn arena_free(at: u64, size: u64) {
@@ -257,7 +304,12 @@ fn plain_size(st: vk::StructureType) -> Option<usize> {
     })
 }
 
-fn report(what: &str) {
+/// A pNext structure a 32-bit program chained that isn't converted (vk32.rs).
+pub fn report32(st: i32) {
+    report(&format!("pNext {:?} left out (32-bit)", vk::StructureType::from_raw(st)));
+}
+
+pub fn report(what: &str) {
     static SEEN: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
     if SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(what.to_string()) {
         eprintln!("[vkhle] {what}");
@@ -437,10 +489,49 @@ fn create_device(g: &mut G) {
         names.push(unsafe { CStr::from_ptr(g.p::<c_char>(p)) }.to_string_lossy().into_owned());
     }
     report(&format!("game's device extensions: {names:?}; pNext {:x}", ci.p_next as u64));
+    if crate::env_flag!("SWRC_VKHLE_NO_ROBUST") {
+        features.robust_buffer_access = 0;
+        report("SWRC_VKHLE_NO_ROBUST: robust buffer access off");
+    }
+    if trace() || std::env::var_os("SWRC_VKHLE_INPUTS_LOG").is_some() {
+        report(&format!("game's device features: {features:?}"));
+    }
     let next = g.chain(ci.p_next);
     let prio = [1.0f32];
     let q = [vk::DeviceQueueCreateInfo::default().queue_family_index(i.family).queue_priorities(&prio)];
-    let exts = [ash::ext::external_memory_host::NAME.as_ptr(), ash::khr::swapchain::NAME.as_ptr()];
+    let mut exts = vec![ash::ext::external_memory_host::NAME.as_ptr(), ash::khr::swapchain::NAME.as_ptr()];
+    // Descriptor indexing for the NonUniform marks (see `nonuniform`), when
+    // the game's own chain doesn't already set Vulkan 1.2's features.
+    let mut di = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
+    let mut next = next;
+    if nonuniform::wanted() {
+        let host_exts = unsafe { i.instance.enumerate_device_extension_properties(i.physical) }.unwrap_or_default();
+        let has_ext = host_exts.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::descriptor_indexing::NAME));
+        let mut q12 = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q12);
+        unsafe { i.instance.get_physical_device_features2(i.physical, &mut f2) };
+        let mut clash = false;
+        let mut a = next as *const vk::BaseInStructure;
+        while !a.is_null() {
+            unsafe {
+                clash |= matches!(
+                    (*a).s_type,
+                    vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES | vk::StructureType::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES
+                );
+                a = (*a).p_next;
+            }
+        }
+        if has_ext && !clash && q12.shader_uniform_buffer_array_non_uniform_indexing != 0 {
+            exts.push(ash::ext::descriptor_indexing::NAME.as_ptr());
+            di.shader_uniform_buffer_array_non_uniform_indexing = vk::TRUE;
+            di.shader_storage_buffer_array_non_uniform_indexing = q12.shader_storage_buffer_array_non_uniform_indexing;
+            di.p_next = next as *mut c_void;
+            next = &mut di as *mut _ as *mut c_void;
+            nonuniform::DEVICE.store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            report("descriptor indexing isn't available: buffer arrays stay unmarked");
+        }
+    }
     let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&q).enabled_extension_names(&exts);
     info.p_next = next;
     // Features asked for in a VkPhysicalDeviceFeatures2 can't come with
@@ -508,7 +599,7 @@ fn allocate_memory(g: &mut G) {
     }
     let size = ai.allocation_size.max(1).next_multiple_of(i.align);
     let Some(at) = arena_alloc(&mut *g.c, size) else {
-        report("guest arena for device memory is full");
+        report(&format!("guest arena for device memory is full ({size:#x} bytes asked)"));
         return g.ret(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
     };
     // Freshly mapped or reused: the game expects nothing in particular, but
@@ -903,10 +994,30 @@ macro_rules! h {
         let kind = passes::kind($name);
         $h.register_guest($name, move |c: &mut GuestCall| {
             let m = c.m;
+            // A 32-bit program's structures in the 64-bit layout (vk32.rs).
+            let mut x32 = crate::abi32::is_32bit().then(|| {
+                let env = c.env;
+                crate::vk32::X::new(m, &mut |at, size| {
+                    let mut ok = false;
+                    env.with_kernel(&mut |k| ok = k.mem.map(at, size, crate::memory::state::HEAP, crate::memory::perm::RW).is_ok());
+                    ok
+                })
+            });
+            let x32_args = x32.as_mut().map(|x| {
+                let orig: Vec<u64> = (0..16).map(|i| x.arg(c.cpu, i)).collect();
+                let outs = crate::vk32::tables::pre($name, x, c.cpu);
+                (orig, outs)
+            });
             #[allow(unused_mut)]
             let mut $g = G { c, m, s: Scratch::default() };
             if trace() {
-                eprintln!("[vk] {} {:x} {:x} {:x} {:x}", $name, $g.a(0), $g.a(1), $g.a(2), $g.a(3));
+                eprintln!("[vk] {:?} {} {:x} {:x} {:x} {:x}", std::thread::current().name().unwrap_or(""), $name, $g.a(0), $g.a(1), $g.a(2), $g.a(3));
+            }
+            if $name.starts_with("vkCmd") && recording::ON.load(std::sync::atomic::Ordering::Relaxed) {
+                #[allow(unused_unsafe)]
+                unsafe {
+                    recording::ensure($g.a(0))
+                };
             }
             if kind != passes::Kind::Other {
                 #[allow(unused_unsafe)]
@@ -918,6 +1029,9 @@ macro_rules! h {
             unsafe {
                 $body
             };
+            if let (Some(x), Some((orig, outs))) = (x32.as_mut(), x32_args) {
+                crate::vk32::tables::post($name, x, &orig, &outs);
+            }
         });
     };
 }
@@ -949,6 +1063,57 @@ macro_rules! destroy {
             }
         });
     };
+}
+
+/// Commands recorded into a command buffer that isn't recording.
+///
+/// Super Mario 64 in Super Mario 3D All-Stars ends its setup command buffer,
+/// submits it, waits for the queue, and goes on recording into it (texture
+/// barriers) without beginning it again; the console's driver takes that,
+/// the PC's crashed in the barrier. Such a command begins the buffer again
+/// first (as it was begun last time), which is what the title relies on.
+/// Only for titles that ask for it (quirks.rs, [`set_rebegin`]).
+mod recording {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    pub static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Primary command buffers: whether recording, and the flags they were
+    /// last begun with.
+    static STATE: Mutex<Option<HashMap<u64, (bool, vk::CommandBufferUsageFlags)>>> = Mutex::new(None);
+
+    pub fn begun(cb: u64, flags: vk::CommandBufferUsageFlags) {
+        if !ON.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        STATE.lock().unwrap().get_or_insert_with(HashMap::new).insert(cb, (true, flags));
+    }
+
+    pub fn ended(cb: u64) {
+        if !ON.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if let Some(e) = STATE.lock().unwrap().get_or_insert_with(HashMap::new).get_mut(&cb) {
+            e.0 = false;
+        }
+    }
+
+    pub unsafe fn ensure(cb: u64) {
+        let mut st = STATE.lock().unwrap();
+        let Some(e) = st.get_or_insert_with(HashMap::new).get_mut(&cb) else { return };
+        if e.0 {
+            return;
+        }
+        e.0 = true;
+        let info = vk::CommandBufferBeginInfo::default().flags(e.1);
+        let r = unsafe { (d().fp_v1_0().begin_command_buffer)(vk::CommandBuffer::from_raw(cb), &info) };
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("[vkhle] the game records into command buffer {cb:#x} after ending it: begun again ({r:?})");
+        }
+    }
 }
 
 /// Render passes a title interrupts with commands Vulkan doesn't allow
@@ -1123,13 +1288,379 @@ mod passes {
     }
 }
 
+/// Titles that record into command buffers they ended (quirks.rs): see
+/// [`recording`].
+pub fn set_rebegin(on: bool) {
+    recording::ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Titles whose render passes are interrupted by copies and barriers
 /// (quirks.rs): see [`passes`].
 pub fn set_split_passes(on: bool) {
     passes::set_split(on);
 }
 
+/// Buffer descriptor arrays indexed per vertex or per pixel.
+///
+/// Super Mario Galaxy's emulator keeps the console's matrix memory in four
+/// uniform buffers (an array of descriptors, 16 matrix rows each) and picks
+/// the buffer with each vertex's matrix index: a skinned model's vertices
+/// use different ones in one draw. Vulkan wants such an index marked
+/// NonUniform (descriptor indexing); NVIDIA's GPUs (the console's too) take
+/// it unmarked, AMD's use the first lane's buffer for the whole wave, so
+/// Mario and the Toads were torn across the screen on the Steam Deck. With
+/// this on (quirks.rs), access chains into a buffer descriptor array with
+/// an index that isn't a constant get the NonUniform decoration (plus
+/// SPV_EXT_descriptor_indexing and its capabilities), and the device gets
+/// the matching descriptor indexing features. SWRC_VKHLE_NONUNIFORM=0 turns
+/// it off, =1 on for any vkhle title.
+pub(crate) mod nonuniform {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ON: AtomicBool = AtomicBool::new(false);
+    /// Set once the device has the features (the patch is only made then).
+    pub static DEVICE: AtomicBool = AtomicBool::new(false);
+
+    pub fn set(on: bool) {
+        ON.store(on, Ordering::Relaxed);
+    }
+
+    pub fn wanted() -> bool {
+        match std::env::var("SWRC_VKHLE_NONUNIFORM").ok().as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => ON.load(Ordering::Relaxed),
+        }
+    }
+
+    const EXT: &str = "SPV_EXT_descriptor_indexing";
+
+    fn string_words(s: &str) -> Vec<u32> {
+        let mut b = s.as_bytes().to_vec();
+        b.push(0);
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+        b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    }
+
+    /// The module with NonUniform marks, or None when nothing needs one.
+    pub fn patch(words: &[u32]) -> Option<Vec<u32>> {
+        if words.len() < 5 || words[0] != 0x0723_0203 {
+            return None;
+        }
+        let mut block = HashSet::new(); // structs decorated Block or BufferBlock
+        let mut buffer_block = HashSet::new();
+        let mut arrays: HashMap<u32, u32> = HashMap::new(); // (runtime) array -> element
+        let mut ptrs: HashMap<u32, (u32, u32)> = HashMap::new(); // pointer type -> (storage, pointee)
+        let mut vars: HashMap<u32, u32> = HashMap::new(); // variable -> pointer type
+        let mut consts = HashSet::new();
+        let mut chains: Vec<(u32, u32, u32)> = Vec::new(); // (result, base, first index)
+        let mut nonuniform = HashSet::new();
+        let mut caps = HashSet::new();
+        let mut has_ext = false;
+        let mut i = 5;
+        while i < words.len() {
+            let n = (words[i] >> 16) as usize;
+            let op = words[i] & 0xffff;
+            if n == 0 || i + n > words.len() {
+                return None;
+            }
+            let w = &words[i..i + n];
+            match op {
+                17 if n >= 2 => {
+                    caps.insert(w[1]);
+                }
+                10 => has_ext |= w[1..].iter().flat_map(|x| x.to_le_bytes()).take_while(|b| *b != 0).eq(EXT.bytes()),
+                71 if n >= 3 && (w[2] == 2 || w[2] == 3) => {
+                    block.insert(w[1]);
+                    if w[2] == 3 {
+                        buffer_block.insert(w[1]);
+                    }
+                }
+                71 if n >= 3 && w[2] == 5300 => {
+                    nonuniform.insert(w[1]);
+                }
+                28 | 29 if n >= 3 => {
+                    arrays.insert(w[1], w[2]);
+                }
+                32 if n >= 4 => {
+                    ptrs.insert(w[1], (w[2], w[3]));
+                }
+                43 | 44 | 41 | 42 | 46 | 48 | 49 | 50 if n >= 3 => {
+                    consts.insert(w[2]);
+                }
+                59 if n >= 4 => {
+                    vars.insert(w[2], w[1]);
+                }
+                65 | 66 if n >= 5 => chains.push((w[2], w[3], w[4])),
+                _ => {}
+            }
+            i += n;
+        }
+        let mut marks = Vec::new();
+        let mut storage_arrays = false;
+        for (result, base, index) in chains {
+            let Some(&(storage, pointee)) = vars.get(&base).and_then(|p| ptrs.get(p)) else { continue };
+            if storage != 2 && storage != 12 {
+                continue;
+            }
+            let Some(&elem) = arrays.get(&pointee) else { continue };
+            if !block.contains(&elem) || consts.contains(&index) || nonuniform.contains(&result) {
+                continue;
+            }
+            storage_arrays |= storage == 12 || buffer_block.contains(&elem);
+            marks.push(result);
+        }
+        if marks.is_empty() {
+            return None;
+        }
+        // Capabilities first, then the extension, then the decorations
+        // (with the other annotations, before the first type).
+        let mut out = Vec::with_capacity(words.len() + 8 + 3 * marks.len());
+        out.extend_from_slice(&words[..5]);
+        let mut added_head = false;
+        let mut added_marks = false;
+        let mut i = 5;
+        while i < words.len() {
+            let n = (words[i] >> 16) as usize;
+            let op = words[i] & 0xffff;
+            if !added_head && op != 17 {
+                let mut want = vec![5301u32, 5306];
+                if storage_arrays {
+                    want.push(5307);
+                }
+                for c in want {
+                    if !caps.contains(&c) {
+                        out.extend_from_slice(&[(2 << 16) | 17, c]);
+                    }
+                }
+                if !has_ext {
+                    let s = string_words(EXT);
+                    out.push(((1 + s.len() as u32) << 16) | 10);
+                    out.extend_from_slice(&s);
+                }
+                added_head = true;
+            }
+            // Annotations end at the first type or constant declaration.
+            if !added_marks && (19..=39).contains(&op) {
+                for m in &marks {
+                    out.extend_from_slice(&[(3 << 16) | 71, *m, 5300]);
+                }
+                added_marks = true;
+            }
+            out.extend_from_slice(&words[i..i + n]);
+            i += n;
+        }
+        added_marks.then_some(out)
+    }
+}
+
+/// Vertex attributes whose format doesn't match the shader's input type.
+///
+/// Vulkan leaves it undefined when a vertex attribute's format and the
+/// shader's input differ in numeric type (an integer format read into a
+/// float input, or the other way). NVIDIA's GPUs (the console's included)
+/// convert the value; AMD's hand over the raw bits, so an index read as a
+/// float, or a float read as an index, becomes a huge number. This was
+/// suspected first for Super Mario Galaxy's torn models on the Steam Deck,
+/// but its attributes all match (see `nonuniform` for the cause). With
+/// SWRC_VKHLE_INPUTS=1 such an attribute
+/// is named in the log and gets the same-sized format of the shader's type
+/// that gives the same value: USCALED <-> UINT, SSCALED <-> SINT (8- and
+/// 16-bit formats). SWRC_VKHLE_INPUTS_LOG=1 lists every pipeline's inputs.
+pub(crate) mod inputs {
+    use super::*;
+
+    /// Per shader module: the type class of each input location
+    /// (b'f' float, b'u' unsigned, b's' signed integer).
+    static MODULES: Mutex<Option<HashMap<u64, HashMap<u32, u8>>>> = Mutex::new(None);
+
+    pub fn wanted() -> bool {
+        crate::env_flag!("SWRC_VKHLE_INPUTS") || std::env::var_os("SWRC_VKHLE_INPUTS_LOG").is_some()
+    }
+
+    /// The input types of a vertex shader's entry point, by location.
+    pub fn parse(words: &[u32]) -> HashMap<u32, u8> {
+        let mut out = HashMap::new();
+        if words.len() < 5 || words[0] != 0x0723_0203 {
+            return out;
+        }
+        let mut loc: HashMap<u32, u32> = HashMap::new();
+        let mut builtin = std::collections::HashSet::new();
+        let mut vars: Vec<(u32, u32)> = Vec::new(); // (id, pointer type)
+        let mut ptr: HashMap<u32, (u32, u32)> = HashMap::new(); // id -> (storage, pointee)
+        let mut ty: HashMap<u32, u8> = HashMap::new(); // scalar/vector -> class
+        let mut arr: HashMap<u32, u32> = HashMap::new(); // array -> element
+        let mut vertex_entry = false;
+        let mut i = 5;
+        while i < words.len() {
+            let n = (words[i] >> 16) as usize;
+            let op = words[i] & 0xffff;
+            if n == 0 || i + n > words.len() {
+                break;
+            }
+            let w = &words[i..i + n];
+            match op {
+                15 if n >= 3 => vertex_entry |= w[1] == 0, // OpEntryPoint Vertex
+                71 if n >= 4 && w[2] == 30 => {
+                    loc.insert(w[1], w[3]); // OpDecorate Location
+                }
+                71 if n >= 3 && w[2] == 11 => {
+                    builtin.insert(w[1]); // OpDecorate BuiltIn
+                }
+                21 if n >= 4 => {
+                    ty.insert(w[1], if w[3] != 0 { b's' } else { b'u' }); // OpTypeInt
+                }
+                22 if n >= 3 => {
+                    ty.insert(w[1], b'f'); // OpTypeFloat
+                }
+                23 if n >= 4 => {
+                    if let Some(&c) = ty.get(&w[2]) {
+                        ty.insert(w[1], c); // OpTypeVector
+                    }
+                }
+                28 if n >= 3 => {
+                    arr.insert(w[1], w[2]); // OpTypeArray
+                }
+                32 if n >= 4 => {
+                    ptr.insert(w[1], (w[2], w[3])); // OpTypePointer
+                }
+                59 if n >= 4 && w[3] == 1 => vars.push((w[2], w[1])), // OpVariable Input
+                _ => {}
+            }
+            i += n;
+        }
+        if !vertex_entry {
+            return out;
+        }
+        for (id, pt) in vars {
+            let (Some(&l), Some(&(_, mut t))) = (loc.get(&id), ptr.get(&pt)) else { continue };
+            if builtin.contains(&id) {
+                continue;
+            }
+            if let Some(&e) = arr.get(&t) {
+                t = e;
+            }
+            if let Some(&c) = ty.get(&t) {
+                out.insert(l, c);
+            }
+        }
+        out
+    }
+
+    pub fn module(handle: u64, words: &[u32]) {
+        let types = parse(words);
+        if !types.is_empty() {
+            MODULES.lock().unwrap().get_or_insert_with(HashMap::new).insert(handle, types);
+        }
+    }
+
+    /// The numeric class of a vertex format, and its twin of the other
+    /// class with the same value (8- and 16-bit USCALED/SSCALED/UINT/SINT).
+    pub fn class(f: vk::Format) -> (u8, Option<vk::Format>) {
+        let r = f.as_raw();
+        let group = if (9..=50).contains(&r) {
+            Some((r - 9) % 7)
+        } else if (70..=97).contains(&r) {
+            Some((r - 70) % 7)
+        } else {
+            None
+        };
+        match group {
+            Some(2) => (b'f', Some(vk::Format::from_raw(r + 2))), // USCALED -> UINT
+            Some(3) => (b'f', Some(vk::Format::from_raw(r + 2))), // SSCALED -> SINT
+            Some(4) => (b'u', Some(vk::Format::from_raw(r - 2))), // UINT -> USCALED
+            Some(5) => (b's', Some(vk::Format::from_raw(r - 2))), // SINT -> SSCALED
+            _ => {
+                let name = format!("{f:?}");
+                let c = if name.ends_with("_UINT") || name.contains("_UINT_") {
+                    b'u'
+                } else if name.ends_with("_SINT") || name.contains("_SINT_") {
+                    b's'
+                } else {
+                    b'f'
+                };
+                (c, None)
+            }
+        }
+    }
+
+    /// The attributes with mismatched formats replaced, if any were.
+    pub fn matched(module: u64, attrs: &[vk::VertexInputAttributeDescription]) -> Option<Vec<vk::VertexInputAttributeDescription>> {
+        let guard = MODULES.lock().unwrap();
+        let types = guard.as_ref()?.get(&module);
+        if super::trace() || std::env::var_os("SWRC_VKHLE_INPUTS_LOG").is_some() {
+            let a: Vec<_> = attrs.iter().map(|a| (a.location, a.format)).collect();
+            let t: Option<Vec<_>> = types.map(|t| {
+                let mut v: Vec<_> = t.iter().map(|(l, c)| (*l, *c as char)).collect();
+                v.sort();
+                v
+            });
+            report(&format!("vertex inputs {t:?} attributes {a:?}"));
+        }
+        let types = types?;
+        let mut out = attrs.to_vec();
+        let mut changed = false;
+        for a in out.iter_mut() {
+            let Some(&want) = types.get(&a.location) else { continue };
+            let (have, twin) = class(a.format);
+            let int = |c: u8| c != b'f';
+            if int(have) == int(want) {
+                continue;
+            }
+            match twin {
+                Some(t) => {
+                    report(&format!("vertex input {} is {:?} for a {} input: read as {:?}", a.location, a.format, want as char, t));
+                    a.format = t;
+                    changed = true;
+                }
+                None => report(&format!("vertex input {} is {:?} for a {} input (left as it is)", a.location, a.format, want as char)),
+            }
+        }
+        changed.then_some(out)
+    }
+}
+
+/// The limits the game is told: the host's. SWRC_VKHLE_AMD_LIMITS=1
+/// reports AMD's (RADV's) buffer limits on any GPU instead, to follow a
+/// Steam Deck's path on a PC (4 GB buffers, 4-byte offset alignment).
+fn game_limits(l: &mut vk::PhysicalDeviceLimits) {
+    if crate::env_flag!("SWRC_VKHLE_AMD_LIMITS") {
+        l.max_uniform_buffer_range = u32::MAX;
+        l.max_storage_buffer_range = u32::MAX;
+        l.min_uniform_buffer_offset_alignment = 4;
+        l.min_storage_buffer_offset_alignment = 4;
+        l.min_texel_buffer_offset_alignment = 4;
+        l.max_vertex_input_attribute_offset = u32::MAX;
+        report("SWRC_VKHLE_AMD_LIMITS: the game is told AMD's buffer limits");
+    }
+}
+
+/// VK_EXT_debug_report, which the console's driver has and the runtime
+/// doesn't pass on: callbacks that are never called. Super Mario 64 in Super
+/// Mario 3D All-Stars asks for the extension without checking for it and
+/// calls vkCreateDebugReportCallbackEXT through the pointer it gets, so a
+/// null pointer ended its render thread before anything was drawn.
+fn debug_report_stub(h: &mut Hle, name: &str) -> Option<u64> {
+    match name {
+        // (instance, pCreateInfo, pAllocator, pCallback)
+        "vkCreateDebugReportCallbackEXT" => Some(h.guest_fn(name, |c: &mut GuestCall| {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0xDEB0_0001);
+            let out = c.arg(3);
+            if out != 0 {
+                c.w64(out, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            }
+            c.ret(vk::Result::SUCCESS.as_raw() as u32 as u64);
+        })),
+        "vkDestroyDebugReportCallbackEXT" | "vkDebugReportMessageEXT" => Some(h.guest_fn(name, |c: &mut GuestCall| c.ret(0))),
+        _ => None,
+    }
+}
+
 pub fn install(h: &mut Hle) {
+    crate::vk32::install_signatures();
     h!(h, "vkCreateInstance", |g| create_instance(&mut g));
     h!(h, "vkDestroyInstance", |g| ());
     h!(h, "vkEnumerateInstanceExtensionProperties", |g| {
@@ -1143,7 +1674,7 @@ pub fn install(h: &mut Hle) {
         h.register_guest(name, move |c: &mut GuestCall| {
             let wanted = CStr::from_bytes_until_nul(&c.read(c.arg(1), 96)).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let mut at = 0;
-            c.env.with_kernel(&mut |k| at = k.hle.hle_address(&wanted).unwrap_or(0));
+            c.env.with_kernel(&mut |k| at = k.hle.hle_address(&wanted).or_else(|| debug_report_stub(&mut k.hle, &wanted)).unwrap_or(0));
             if at == 0 {
                 report(&format!("{name}: {wanted} isn't one of the replaced functions"));
             }
@@ -1159,7 +1690,8 @@ pub fn install(h: &mut Hle) {
         enumerate(&mut g, 1, 2, &[p])
     });
     h!(h, "vkGetPhysicalDeviceProperties", |g| {
-        let p = inst().instance.get_physical_device_properties(inst().physical);
+        let mut p = inst().instance.get_physical_device_properties(inst().physical);
+        game_limits(&mut p.limits);
         std::ptr::write_unaligned(g.p::<vk::PhysicalDeviceProperties>(g.a(1)), p);
     });
     h!(h, "vkGetPhysicalDeviceFeatures", |g| std::ptr::write_unaligned(g.p::<vk::PhysicalDeviceFeatures>(g.a(1)), inst().features));
@@ -1260,13 +1792,18 @@ pub fn install(h: &mut Hle) {
         info.p_inheritance_info = if secondary { g.plain::<vk::CommandBufferInheritanceInfo>(info.p_inheritance_info as u64) } else { std::ptr::null() };
         passes::forget(g.a(0));
         let r = (d().fp_v1_0().begin_command_buffer)(vk::CommandBuffer::from_raw(g.a(0)), &info);
+        if !secondary {
+            recording::begun(g.a(0), info.flags);
+        }
         g.ret(r)
     });
     h!(h, "vkEndCommandBuffer", |g| {
         let r = (d().fp_v1_0().end_command_buffer)(vk::CommandBuffer::from_raw(g.a(0)));
+        recording::ended(g.a(0));
         g.ret(r)
     });
     h!(h, "vkResetCommandBuffer", |g| {
+        recording::ended(g.a(0));
         passes::forget(g.a(0));
         let r = (d().fp_v1_0().reset_command_buffer)(vk::CommandBuffer::from_raw(g.a(0)), vk::CommandBufferResetFlags::from_raw(g.a(1) as u32));
         g.ret(r)
@@ -1439,9 +1976,31 @@ pub fn install(h: &mut Hle) {
         let mut ci: vk::ShaderModuleCreateInfo = g.rd(g.a(1));
         ci.p_next = g.chain(ci.p_next);
         ci.p_code = g.pp(ci.p_code);
+        if nonuniform::DEVICE.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(p) = nonuniform::patch(std::slice::from_raw_parts(ci.p_code, ci.code_size / 4))
+        {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| report("buffer descriptor arrays indexed per vertex or pixel: marked NonUniform"));
+            ci.code_size = p.len() * 4;
+            ci.p_code = g.s.keep(p);
+        }
         let r = (d().fp_v1_0().create_shader_module)(d().handle(), &ci, std::ptr::null(), g.p(g.a(3)));
         if r != vk::Result::SUCCESS {
             report(&format!("vkCreateShaderModule ({} bytes): {r}", ci.code_size));
+        } else if inputs::wanted() {
+            let words = std::slice::from_raw_parts(ci.p_code, ci.code_size / 4);
+            inputs::module(g.r64(g.a(3)), words);
+        }
+        if r == vk::Result::SUCCESS
+            && let Some(dir) = std::env::var_os("SWRC_VKHLE_DUMP_SPV")
+        {
+            let bytes = std::slice::from_raw_parts(ci.p_code as *const u8, ci.code_size);
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in bytes {
+                h = (h ^ *b as u64).wrapping_mul(0x100000001b3);
+            }
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{h:016x}.spv")), bytes);
         }
         g.ret(r)
     });
@@ -1674,6 +2233,17 @@ pub fn install(h: &mut Hle) {
         let m = g.plains::<vk::MemoryBarrier>(pm, nm);
         let b = g.plains::<vk::BufferMemoryBarrier>(pb, nb);
         let i = g.plains::<vk::ImageMemoryBarrier>(pi, ni);
+        if trace() {
+            for k in 0..ni {
+                let b = &*i.add(k);
+                eprintln!(
+                    "[vkhle]   image barrier {:#x}: {:?} -> {:?}, access {:?} -> {:?}, {:?} mips {}+{} layers {}+{}, queues {} {}, next {:?}",
+                    b.image.as_raw(), b.old_layout, b.new_layout, b.src_access_mask, b.dst_access_mask, b.subresource_range.aspect_mask,
+                    b.subresource_range.base_mip_level, b.subresource_range.level_count, b.subresource_range.base_array_layer, b.subresource_range.layer_count,
+                    b.src_queue_family_index, b.dst_queue_family_index, b.p_next
+                );
+            }
+        }
         (d().fp_v1_0().cmd_pipeline_barrier)(
             vk::CommandBuffer::from_raw(g.a(0)),
             vk::PipelineStageFlags::from_raw(g.a(1) as u32),
@@ -1813,6 +2383,22 @@ fn create_graphics_pipelines(g: &mut G) {
             vi.p_next = g.chain(vi.p_next);
             vi.p_vertex_binding_descriptions = g.pp(vi.p_vertex_binding_descriptions);
             vi.p_vertex_attribute_descriptions = g.pp(vi.p_vertex_attribute_descriptions);
+            if inputs::wanted() && vi.vertex_attribute_description_count > 0 {
+                let vs = unsafe { std::slice::from_raw_parts(x.p_stages, x.stage_count as usize) }
+                    .iter()
+                    .find(|s| s.stage == vk::ShaderStageFlags::VERTEX)
+                    .map(|s| s.module.as_raw());
+                let attrs = unsafe { std::slice::from_raw_parts(vi.p_vertex_attribute_descriptions, vi.vertex_attribute_description_count as usize) };
+                if std::env::var_os("SWRC_VKHLE_INPUTS_LOG").is_some() && vi.vertex_binding_description_count > 0 {
+                    let b = unsafe { std::slice::from_raw_parts(vi.p_vertex_binding_descriptions, vi.vertex_binding_description_count as usize) };
+                    let b: Vec<_> = b.iter().map(|b| (b.binding, b.stride, b.input_rate.as_raw())).collect();
+                    let a: Vec<_> = attrs.iter().map(|a| (a.location, a.binding, a.offset, a.format)).collect();
+                    report(&format!("vertex bindings {b:?} attributes {a:?}"));
+                }
+                if let Some(fixed) = vs.and_then(|m| inputs::matched(m, attrs)) {
+                    vi.p_vertex_attribute_descriptions = g.s.keep(fixed);
+                }
+            }
             x.p_vertex_input_state = g.s.one(vi);
         }
         x.p_input_assembly_state = g.plain(x.p_input_assembly_state as u64);
@@ -1878,3 +2464,62 @@ const UNIMPLEMENTED: &[&str] = &[
     "vkCmdCopyQueryPoolResults",
     "vkCreateSharedSwapchainsKHR",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn op(code: u32, args: &[u32]) -> Vec<u32> {
+        let mut v = vec![((args.len() as u32 + 1) << 16) | code];
+        v.extend_from_slice(args);
+        v
+    }
+
+    /// A uniform buffer array (four blocks) read with a per-vertex index
+    /// (%30) and with a constant one: only the first access chain is marked.
+    #[test]
+    fn buffer_arrays_indexed_per_vertex_are_marked_nonuniform() {
+        let mut w = vec![0x0723_0203, 0x0001_0000, 0, 100, 0];
+        for o in [
+            op(17, &[1]),
+            op(14, &[0, 1]),
+            op(71, &[10, 2]),
+            op(21, &[2, 32, 0]),
+            op(22, &[3, 32]),
+            op(23, &[4, 3, 4]),
+            op(30, &[10, 4]),
+            op(43, &[2, 5, 4]),
+            op(28, &[11, 10, 5]),
+            op(32, &[12, 2, 11]),
+            op(32, &[13, 2, 4]),
+            op(59, &[12, 20, 2]),
+            op(43, &[2, 6, 0]),
+            op(1, &[2, 30]),
+            op(65, &[13, 31, 20, 30, 6]),
+            op(65, &[13, 32, 20, 6, 6]),
+        ] {
+            w.extend(o);
+        }
+        let p = nonuniform::patch(&w).expect("patched");
+        let has = |x: &[u32]| p.windows(x.len()).position(|win| win == x);
+        let mark = has(&op(71, &[31, 5300])).expect("NonUniform on the per-vertex access chain");
+        assert!(has(&op(71, &[32, 5300])).is_none(), "constant index left alone");
+        assert!(mark < has(&op(21, &[2, 32, 0])).unwrap(), "decoration before the types");
+        assert!(has(&op(17, &[5301])).is_some() && has(&op(17, &[5306])).is_some());
+        assert!(has(&op(17, &[5307])).is_none(), "no storage buffer arrays");
+        let ext = p.iter().position(|x| x & 0xffff == 10 && x >> 16 > 1).expect("OpExtension");
+        let name: Vec<u8> = p[ext + 1..ext + (p[ext] >> 16) as usize].iter().flat_map(|x| x.to_le_bytes()).take_while(|b| *b != 0).collect();
+        assert_eq!(name, b"SPV_EXT_descriptor_indexing");
+        // Nothing to mark: no new module.
+        let plain: Vec<u32> = w.iter().take(w.len() - 12).copied().collect();
+        assert!(nonuniform::patch(&plain).is_none());
+    }
+
+    #[test]
+    fn vertex_format_twins_keep_the_value() {
+        assert_eq!(inputs::class(vk::Format::R16G16B16_SSCALED), (b'f', Some(vk::Format::R16G16B16_SINT)));
+        assert_eq!(inputs::class(vk::Format::R8G8B8A8_UINT), (b'u', Some(vk::Format::R8G8B8A8_USCALED)));
+        assert_eq!(inputs::class(vk::Format::R32G32B32_UINT), (b'u', None));
+        assert_eq!(inputs::class(vk::Format::R32G32_SFLOAT), (b'f', None));
+    }
+}

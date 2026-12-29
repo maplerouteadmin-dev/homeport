@@ -1,0 +1,51 @@
+# Super Mario 3D All-Stars: the game profile (docs/process.md). Not read by
+# the tools yet (see the roadmap). Status as of 27 December 2026: a launcher
+# (program 0, NVN) that starts three programs with ExecuteProgram:
+# ...001 Super Mario 64 (an N64 emulator with a JIT: doesn't start yet),
+# ...002 Super Mario Sunshine (Nintendo's GameCube emulator "Hagi", the game
+# compiled ahead of time into romfs MarioSunshine.nrolz, loaded with ldr:ro)
+# and ...003 Super Mario Galaxy (the Wii emulator, a 32-bit program). All
+# three draw through Vulkan (vkhle; vk32.rs converts the 32-bit structures
+# for Galaxy). Sunshine needed its emulator's own setjmp/longjmp and context
+# switches handled on host fibers (hagi.rs, recompile settings setjmp,
+# setjmp_slots and hle_at); Galaxy needed a device-memory arena in the
+# 32-bit address space and its unused modules' start-up functions emptied.
+# The launcher's pause-menu web page is held open, hidden, for all three
+# (what yuzu found: the games stop if it closes).
+
+title_id = "010049900F546000"
+name = "Super Mario 3D All-Stars"
+versions = ["1.1.4"]
+tested_version = "1.1.4"
+
+[[checkpoint]]
+name = "Prepare converts the launcher and the three programs"
+status = "pass"
+
+[[checkpoint]]
+name = "Launcher title and menu (60 fps)"
+status = "pass"
+
+[[checkpoint]]
+name = "Sunshine: intro, title, a new file, Delfino Airstrip (30 fps)"
+status = "pass"
+
+[[checkpoint]]
+name = "Galaxy: a new file, the storybook, the Star Festival (60 fps); the file reloads"
+status = "pass"
+
+[[checkpoint]]
+name = "Super Mario 64 starts (needs jit:u and a code generator)"
+status = "fail"
+
+[[checkpoint]]
+name = "Sunshine saving (a Shine Sprite) and continuing"
+status = "open"
+
+[[checkpoint]]
+name = "Sound by ear"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

@@ -55,6 +55,10 @@ fn emit_function(out: &mut String, prog: &Program, img: &Image, f: &Function) {
     if f.hle_try && !f.skipped {
         let _ = writeln!(out, "    if (swrc_hle_try(c, m, 0x{:x}ull)) return;", f.start);
     }
+    if f.empty {
+        out.push_str("    (void)c; (void)m;\n}\n\n");
+        return;
+    }
     if f.skipped {
         let _ = writeln!(out, "    swrc_stub(c, m, 0x{:x}ull);\n}}\n", f.start);
         return;

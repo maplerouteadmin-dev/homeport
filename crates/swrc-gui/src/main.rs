@@ -225,6 +225,7 @@ mod refresh;
 mod ready;
 mod repeat;
 mod report;
+mod saveimport;
 mod runtimes;
 mod seal;
 mod setup;
@@ -739,11 +740,19 @@ struct SwrcApp {
     found_games: Vec<PathBuf>,
     found_updates: Vec<PathBuf>,
     found_dlc: Vec<PathBuf>,
-    /// Save import: what was found (label, folder), the chosen folder, and
-    /// what the last search or import said.
-    found_saves: Vec<(String, PathBuf)>,
+    /// Save import (saveimport.rs): the saves to pick from (with why one
+    /// isn't for this game), the chosen folder or .zip, and what the last
+    /// search or import said. Picking one imports it.
+    found_saves: Vec<(saveimport::Found, Option<String>)>,
     save_source: String,
     save_note: String,
+    /// The last save chosen (a typed path is taken once).
+    save_picked: String,
+    /// .zip files unpacked for `found_saves` (removed with the list).
+    save_scans: Vec<saveimport::Scan>,
+    /// A save chosen while Prepare runs (or before it): the game's folder
+    /// and the save, imported when Prepare finishes there.
+    save_waiting: Option<(PathBuf, PathBuf)>,
     /// The Saves window's list of backups, while it's open (for this game).
     backups: Option<(PathBuf, Vec<games::Backup>)>,
     /// Advanced > Mods: what the last action said, and a removal waiting
@@ -1005,6 +1014,9 @@ impl Default for SwrcApp {
             found_saves: Vec::new(),
             save_source: String::new(),
             save_note: String::new(),
+            save_picked: String::new(),
+            save_scans: Vec::new(),
+            save_waiting: None,
             backups: None,
             mods_note: String::new(),
             mods_note_for: PathBuf::new(),
@@ -1279,6 +1291,11 @@ impl SwrcApp {
                     space[0] = "check-space".into();
                     c.push(space);
                     c.push(program("extract")?);
+                    // A program with code modules of its own (3D All-Stars'
+                    // Sunshine): taken out of its RomFS before it's converted.
+                    if title.is_some_and(|t| games::LOADS_NROS.contains(&(t + index as u64))) {
+                        c.push(vec!["nros".into(), "--romfs".into(), dir.join("romfs.bin").into(), "--out".into(), dir.join("nro").into()]);
+                    }
                     let r = dir.join("recomp");
                     let mut rc: Vec<OsString> = vec!["recomp".into(), "--input".into(), dir.join("exefs").into(), "--out".into(), r.clone().into()];
                     rc.extend(patches.iter().cloned());
@@ -3320,9 +3337,13 @@ impl SwrcApp {
                         self.guide = None;
                         self.prepared(folder.clone());
                         self.log.push_str("\nThe game is ready: press Play.\n");
+                        self.import_waiting_save(&folder);
                         repeat::clear(&folder);
                         self.again = None;
                         self.queue.finished(&folder, queue::Outcome::Ready);
+                    }
+                    if !success && self.action == Some(Action::Prepare) && self.save_waiting.as_ref().is_some_and(|(g, _)| *g == folder) {
+                        self.save_note = "Prepare didn't finish, so your save isn't imported yet: it will be as soon as Prepare succeeds.".into();
                     }
                     if success && self.action == Some(Action::Prepare) {
                         gamestats::after_prepare(&self.job_folder, self.job_started.elapsed().as_secs(), None, "");
@@ -3926,7 +3947,7 @@ impl SwrcApp {
                 self.match_extras();
             }
             T::Extras => self.add_extras(paths),
-            T::Save => self.save_source = text,
+            T::Save => self.pick_save(&first),
             T::Fonts => self.shared_fonts = text,
             T::Firmware => self.firmware = text,
             T::Prepared => self.add_prepared_games(first),
@@ -4382,6 +4403,193 @@ impl SwrcApp {
                 contents(ui);
             });
         ui.add_space(10.0);
+    }
+
+    /// Step 4: a save from anywhere. Picking one (found, chosen, typed or
+    /// dropped) imports it at once; the save that was there goes to
+    /// save_backups first.
+    fn save_step(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if Self::find_button(ui) {
+                self.find_saves_here();
+            }
+            let choose = egui::Button::new(look::strong("Choose a save (folder or .zip)…", 14.0).color(brand::TEXT)).corner_radius(egui::CornerRadius::same(16));
+            if pick::controller_only() {
+                if ui.add(choose).clicked() {
+                    pick::ask(pick::Target::Save);
+                }
+            } else {
+                let mut chosen = None;
+                ui.menu_button(look::strong("Choose a save (folder or .zip)…", 14.0).color(brand::TEXT), |ui| {
+                    ui.set_min_width(200.0);
+                    if ui.button(t("A folder…")).clicked() {
+                        ui.close();
+                        chosen = rfd::FileDialog::new().set_title("Choose the save folder").pick_folder();
+                    }
+                    if ui.button(t("A .zip file…")).clicked() {
+                        ui.close();
+                        chosen = rfd::FileDialog::new().set_title("Choose the save's .zip").add_filter("ZIP", &["zip"]).pick_file();
+                    }
+                });
+                if let Some(p) = chosen {
+                    self.pick_save(&p);
+                }
+            }
+        });
+        ui.label(egui::RichText::new(t("From an emulator, a Switch backup (JKSV/Checkpoint) or a copied folder. You can also drop it on this window.")).color(brand::MUTED));
+        // A folder or .zip dropped on the window.
+        let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if let Some(p) = dropped.into_iter().find(|p| p.is_dir() || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))) {
+            self.pick_save(&p);
+        }
+        if let Some(save) = self.save_waiting.as_ref().map(|(_, s)| s.display().to_string()) {
+            let words = tr(format!("Will import when Prepare finishes: {}", save));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(words).color(brand::SAND));
+                if ui.small_button(t("Cancel")).clicked() {
+                    self.save_waiting = None;
+                    self.save_note = "The save won't be imported.".into();
+                }
+            });
+        }
+        Self::note(ui, &self.save_note);
+        let mut import = None;
+        for (i, (f, why)) in self.found_saves.iter().enumerate() {
+            let text = match why {
+                None => saveimport::label(f),
+                Some(w) => format!("⚠ {} — {w}", saveimport::label(f)),
+            };
+            let r = ui.selectable_label(false, tr(text)).on_hover_text(tr(f.dir.display().to_string()));
+            if r.clicked() {
+                import = Some(i);
+            }
+        }
+        if let Some(i) = import {
+            let f = self.found_saves[i].0.clone();
+            self.import_found_here(&f);
+        }
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(t("Or paste where it is, then press Enter:")).color(brand::MUTED));
+        let mut browsed = None;
+        let r = ui
+            .horizontal(|ui| {
+                let words = ui.painter().layout_no_wrap(t("Browse…").to_owned(), egui::TextStyle::Button.resolve(ui.style()), egui::Color32::WHITE).size().x;
+                let button = (words + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x + 24.0).max(104.0);
+                let r = ui.add(egui::TextEdit::singleline(&mut self.save_source).desired_width((ui.available_width() - button).max(120.0)));
+                text_menu(&r, &mut self.save_source);
+                if ui.button(t("Browse…")).clicked() {
+                    if pick::controller_only() {
+                        pick::ask(pick::Target::Save);
+                    } else {
+                        browsed = rfd::FileDialog::new().set_title("Choose the save folder").pick_folder();
+                    }
+                }
+                r
+            })
+            .inner;
+        if let Some(p) = browsed {
+            self.pick_save(&p);
+            return;
+        }
+        let typed = self.save_source.trim().trim_matches('"').to_owned();
+        if r.lost_focus() && !typed.is_empty() && typed != self.save_picked {
+            self.pick_save(Path::new(&typed));
+        }
+    }
+
+    /// Removes what was unpacked for the list of saves, and the list.
+    fn forget_found_saves(&mut self) {
+        for mut s in self.save_scans.drain(..) {
+            s.forget();
+        }
+        self.found_saves.clear();
+    }
+
+    /// Find automatically: this game's saves on this computer.
+    fn find_saves_here(&mut self) {
+        self.forget_found_saves();
+        let Some(tid) = game_title_id(&self.output) else {
+            self.save_note = "Prepare the game first, so Homeport knows which game's save to look for. Or choose your save now: it is imported when Prepare finishes.".to_owned();
+            return;
+        };
+        let found = find_saves(&tid, Path::new(self.output.trim()));
+        self.save_note = match found.len() {
+            0 => "No save for this game in Ryujinx or yuzu-family emulators (Eden, Citron ...). If your save is somewhere else (copied from another computer, or a JKSV or Checkpoint backup from your Switch), use Choose a save.".to_owned(),
+            1 => "Found 1 save. Click it to import it:".to_owned(),
+            n => format!("Found {n} saves (newest first). Click the one to import:"),
+        };
+        self.found_saves = found.into_iter().map(|f| (f, None)).collect();
+    }
+
+    /// A save was chosen (a folder or .zip): imported now, or when Prepare
+    /// finishes; several in it: listed to pick from.
+    fn pick_save(&mut self, source: &Path) {
+        self.save_source = source.display().to_string();
+        self.save_picked = self.save_source.trim().to_owned();
+        let game = PathBuf::from(self.output.trim());
+        if self.output.trim().is_empty() {
+            self.save_note = "Choose the game first (step 2): the save is for it.".into();
+            return;
+        }
+        let preparing = self.running && self.action == Some(Action::Prepare) && self.job_folder == game;
+        if preparing || game_title_id(&self.output).is_none() {
+            if !source.exists() {
+                self.save_note = format!("Nothing is at {}: choose the folder (or .zip) that holds the save.", source.display());
+                return;
+            }
+            self.save_waiting = Some((game, source.to_path_buf()));
+            self.save_note = if preparing {
+                "Will import when Prepare finishes.".into()
+            } else {
+                "Will import when the game is prepared: press Prepare game.".into()
+            };
+            return;
+        }
+        self.save_waiting = None;
+        self.import_now(&self.output.clone(), source);
+    }
+
+    /// Imports the save in `source` into the game in `output` now.
+    fn import_now(&mut self, output: &str, source: &Path) {
+        self.forget_found_saves();
+        self.save_note = match choose_save(output, source, &mut self.save_scans) {
+            Ok(SaveChoice::Done(msg)) => msg,
+            Ok(SaveChoice::Several(list, note)) => {
+                self.found_saves = list;
+                note
+            }
+            Err(e) => e,
+        };
+        // An island's residents may have become profiles (saveimport).
+        self.profiles = swrc_profiles::Store::load_default();
+    }
+
+    /// Prepare finished in `folder`: a save chosen meanwhile is imported now.
+    fn import_waiting_save(&mut self, folder: &Path) {
+        if let Some((game, save)) = self.save_waiting.take_if(|(g, _)| *g == *folder) {
+            self.import_now(&game.display().to_string(), &save);
+            let said = self.save_note.clone();
+            self.log.push_str(&format!("\nYour save: {said}\n"));
+            self.say(said);
+        }
+    }
+
+    /// One save from the list, picked.
+    fn import_found_here(&mut self, f: &saveimport::Found) {
+        if self.running && self.action == Some(Action::Prepare) && self.job_folder == Path::new(self.output.trim()) {
+            self.save_waiting = Some((PathBuf::from(self.output.trim()), f.dir.clone()));
+            self.save_note = "Will import when Prepare finishes.".into();
+            return;
+        }
+        let output = self.output.clone();
+        self.save_note = match import_found(&output, f) {
+            Ok(msg) => {
+                self.forget_found_saves();
+                msg
+            }
+            Err(e) => e,
+        };
+        self.profiles = swrc_profiles::Store::load_default();
     }
 
     /// The "Find automatically" button of a step.
@@ -6215,6 +6423,10 @@ impl SwrcApp {
             self.mods_remove = None;
         }
         // Homeport was started again: this window comes to the front.
+        // A newer Homeport was started and the player chose it.
+        if instance::take_close() {
+            context.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if instance::take_show() {
             context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -6421,39 +6633,7 @@ impl SwrcApp {
             });
 
             Self::step_card(ui, 4, "Your save (optional)", "Carry on from your Switch or an emulator. Your current Homeport save is backed up first.", |ui| {
-                if Self::find_button(ui) {
-                    match game_title_id(&self.output) {
-                        None => {
-                            self.found_saves.clear();
-                            self.save_note = "Prepare the game first, so Homeport knows which game's save to look for.".to_owned();
-                        }
-                        Some(tid) => {
-                            self.found_saves = find_saves(&tid);
-                            self.save_note = match self.found_saves.len() {
-                                0 => "No save for this game in Ryujinx or yuzu-family emulators. To use your Switch's save, export it with JKSV or Checkpoint and Browse to that folder.".to_owned(),
-                                n => format!("Found {n}; click the one to import:"),
-                            };
-                            if let Some((_, f)) = self.found_saves.first() {
-                                self.save_source = f.display().to_string();
-                            }
-                        }
-                    }
-                }
-                Self::note(ui, &self.save_note);
-                for (label, f) in self.found_saves.clone() {
-                    let chosen = self.save_source == f.display().to_string();
-                    if ui.selectable_label(chosen, tr(label)).clicked() {
-                        self.save_source = f.display().to_string();
-                    }
-                }
-                Self::path_row(ui, "Save folder (the game's save files, as JKSV or Checkpoint exports them)", &mut self.save_source, |v| Self::browse_folder(v, pick::Target::Save));
-                ui.add_space(4.0);
-                if ui.button(t("Import this save")).clicked() {
-                    self.save_note = match import_save(&self.output, Path::new(self.save_source.trim())) {
-                        Ok(msg) => msg,
-                        Err(e) => e,
-                    };
-                }
+                self.save_step(ui);
             });
 
             let output = PathBuf::from(self.output.trim());
@@ -6924,6 +7104,65 @@ fn message_box(title: &str, text: &str) {
     eprintln!("{title}: {text}");
 }
 
+/// A newer Homeport was started while an older one is open (the update
+/// was downloaded by hand, or the old window was left open): the old window
+/// came to the front, which looked as if the update had failed. Offers to
+/// close the older one; whether this window may open now.
+fn replace_older_window(other: &instance::Other) -> bool {
+    if !other.is_older() {
+        return false;
+    }
+    let ours = env!("CARGO_PKG_VERSION");
+    let older = other.version.as_deref().map_or("An older version of Homeport".to_owned(), |v| format!("An older Homeport ({v})"));
+    // A game played from it would end with it: not offered then.
+    let playing = settings_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("games").and_then(|g| g.as_array()).cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|g| g.as_str())
+        .any(|g| net::being_played(Path::new(g)));
+    if playing {
+        message_box(
+            "Homeport",
+            &format!(
+                "{older} is still open, and a game is being played from it. \
+                 Close the game and the older Homeport, then start Homeport {ours} again."
+            ),
+        );
+        return false;
+    }
+    let question = format!(
+        "{older} is still open, so Homeport {ours} can't open yet.\n\n\
+         Close the older one and open {ours}? If the older one is preparing a game, that Prepare stops \
+         (you can start it again)."
+    );
+    if ask_anywhere("Homeport", &question) != Some(true) {
+        return false;
+    }
+    if instance::replace(other) {
+        return true;
+    }
+    message_box("Homeport", &format!("The older Homeport could not be closed. Close it yourself, then start Homeport {ours} again."));
+    false
+}
+
+/// `ask_box`, and on Linux the desktop's own question box (KDE's kdialog,
+/// as on the Steam Deck's desktop, or zenity) when there is one.
+fn ask_anywhere(title: &str, text: &str) -> Option<bool> {
+    #[cfg(unix)]
+    for (tool, args) in [("kdialog", vec!["--title", title, "--yesno", text]), ("zenity", vec!["--question", "--title", title, "--text", text])] {
+        if let Ok(s) = Command::new(tool).args(&args).stdin(std::process::Stdio::null()).status()
+            && let Some(code) = s.code()
+            && code <= 1
+        {
+            return Some(code == 0);
+        }
+    }
+    ask_box(title, text)
+}
+
 /// A yes or no question, where Homeport has no window open. None: not
 /// asked (only Windows always has a box for it).
 fn ask_box(title: &str, text: &str) -> Option<bool> {
@@ -7391,126 +7630,104 @@ fn ago_text(secs: u64) -> String {
     }
 }
 
-/// "today", "3 days ago".
-fn age_text(path: &Path) -> String {
-    let Ok(m) = std::fs::metadata(path).and_then(|m| m.modified()) else {
-        return String::new();
-    };
-    let days = m.elapsed().map(|d| d.as_secs() / 86_400).unwrap_or(0);
-    match days {
-        0 => "changed today".to_owned(),
-        1 => "changed yesterday".to_owned(),
-        d => format!("changed {d} days ago"),
-    }
-}
-
-/// The newest file time in a folder (its save's age).
-fn newest_file(dir: &Path) -> PathBuf {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file())
-        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
-        .unwrap_or_else(|| dir.to_path_buf())
-}
-
-/// Saves of game `tid` in Ryujinx (bis/user/save/*/0, named by ExtraData0:
-/// program ID, then the save type, 1 for a user save) and yuzu-family
-/// emulators (nand/user/save/0000000000000000/<user>/<TITLE ID>).
-fn find_saves(tid: &str) -> Vec<(String, PathBuf)> {
-    let mut found = Vec::new();
+/// Saves of game `tid` (lowercase) on this computer: in Ryujinx and the
+/// yuzu family's folders (saveimport::scan reads their layouts), and save
+/// files that were put into the game's own save folders by hand (moved to
+/// save_backups/repair_... by saveimport::repair). Newest first.
+fn find_saves(tid: &str, game: &Path) -> Vec<saveimport::Found> {
+    let mut places = Vec::new();
     for roaming in emu_roots() {
-        find_saves_in(&roaming, tid, &mut found);
+        places.push(roaming.join("Ryujinx"));
+        for emu in ["yuzu", "eden", "suyu", "sudachi", "citron", "fritchii", "torzu"] {
+            places.push(roaming.join(emu).join("nand").join("user").join("save"));
+        }
     }
+    // The game's save folders, repaired first (the game isn't running).
+    if game.is_dir() && net::not_running(game).is_ok() && net::not_copying(game).is_ok() {
+        let _lock = games::lock_saves(game);
+        let _ = saveimport::repair(game);
+    }
+    for e in std::fs::read_dir(game.join("save_backups")).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with("repair_") {
+            places.push(e.path());
+        }
+    }
+    let mut found: Vec<saveimport::Found> = Vec::new();
+    for p in places.into_iter().filter(|p| p.is_dir()) {
+        // (No .zip in these: nothing is unpacked.)
+        let Ok(mut s) = saveimport::scan(&p, &std::env::temp_dir()) else { continue };
+        s.forget();
+        for mut f in s.found {
+            if p.starts_with(game) {
+                f.from = "files put into Homeport's save folder by hand".into();
+            }
+            if saveimport::other_game(&f, tid).is_none() && !found.iter().any(|g| g.dir == f.dir) {
+                found.push(f);
+            }
+        }
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.newest));
     found
 }
 
-fn find_saves_in(roaming: &Path, tid: &str, found: &mut Vec<(String, PathBuf)>) {
-    let want = u64::from_str_radix(tid, 16).unwrap_or(0);
-    for entry in std::fs::read_dir(roaming.join("Ryujinx").join("bis").join("user").join("save"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let Ok(extra) = std::fs::read(entry.path().join("ExtraData0")) else {
-            continue;
-        };
-        if extra.len() >= 33 && u64::from_le_bytes(extra[..8].try_into().unwrap()) == want && extra[32] == 1 {
-            let dir = entry.path().join("0");
-            if dir.is_dir() {
-                found.push((format!("Ryujinx save ({})", age_text(&newest_file(&dir))), dir));
-            }
-        }
-    }
-    for emu in ["yuzu", "eden", "suyu", "sudachi", "citron", "fritchii"] {
-        let users = roaming.join(emu).join("nand").join("user").join("save").join("0000000000000000");
-        for user in std::fs::read_dir(&users).into_iter().flatten().flatten() {
-            let dir = user.path().join(tid.to_ascii_uppercase());
-            if dir.is_dir() {
-                found.push((format!("{emu} save ({})", age_text(&newest_file(&dir))), dir));
-            }
-        }
-    }
+/// What choosing a save led to.
+#[derive(Debug)]
+enum SaveChoice {
+    /// Imported: what to tell the player.
+    Done(String),
+    /// Several saves there, or one of another game: the player picks one
+    /// (those of other games last, with why), told by the note.
+    Several(Vec<(saveimport::Found, Option<String>)>, String),
 }
 
-/// Copies the save files in `source` into the working folder's save for
-/// the prepared game (for the profile that plays it), copying the current
-/// save to save_backups/ first.
-fn import_save(output: &str, source: &Path) -> Result<String, String> {
+/// The save chosen (a folder or .zip) for the prepared game in `output`:
+/// imported at once when it holds one save for this game; else the saves
+/// it holds, to pick from. Err: why nothing could be imported.
+fn choose_save(output: &str, source: &Path, scans: &mut Vec<saveimport::Scan>) -> Result<SaveChoice, String> {
     let tid = game_title_id(output).ok_or("Prepare the game first, so Homeport knows which game the save is for.")?;
-    if !source.is_dir() {
-        return Err("Choose the folder that holds the save files.".to_owned());
-    }
-    let has_files = std::fs::read_dir(source)
-        .map_err(|e| format!("Could not read that folder: {e}"))?
-        .flatten()
-        .next()
-        .is_some();
-    if !has_files {
-        return Err("That folder is empty: choose the folder that holds the save files.".to_owned());
-    }
     let out = Path::new(output.trim());
-    net::not_copying(out)?;
-    net::not_running(out)?;
-    let _lock = games::lock_saves(out);
-    let mut slots = games::Slots::load(out);
-    slots.known()?;
-    let slot = slots.get(&slots.current).cloned().ok_or("no save to import into")?;
-    let user = import_user(&slot, &swrc_profiles::Store::load_default());
-    let base = out.join(&slot.dir);
-    let target = base.join(&tid).join(games::save_kind(&tid, &user));
-    if games::has_files(&base) {
-        let backup = games::backup_path(out, "import", &slot.name);
-        std::fs::create_dir_all(backup.parent().unwrap()).map_err(|e| format!("Could not back up the current save: {e}"))?;
-        sync::copy_dir(&base, &backup).map_err(|e| {
-            let _ = std::fs::remove_dir_all(&backup);
-            format!("Could not back up the current save: {e}")
-        })?;
+    let mut scan = saveimport::scan(source, out)?;
+    let mut all: Vec<(saveimport::Found, Option<String>)> = scan.found.iter().map(|f| (f.clone(), saveimport::other_game(f, &tid))).collect();
+    // This game's first (newest first), then the others.
+    all.sort_by_key(|(_, why)| why.is_some());
+    let good = all.iter().filter(|(_, why)| why.is_none()).count();
+    if good == 1 {
+        let f = all[0].0.clone();
+        let done = import_found(output, &f);
+        scan.forget();
+        return done.map(SaveChoice::Done);
     }
-    fn count(p: &Path) -> u64 {
-        std::fs::read_dir(p)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| if e.path().is_dir() { count(&e.path()) } else { 1 })
-            .sum()
+    let note = if good == 0 {
+        let why = all.first().and_then(|(_, w)| w.clone()).unwrap_or_default();
+        if all.len() == 1 {
+            format!("{why} Nothing was imported. If it is the right save after all, click it below.")
+        } else {
+            format!("None of the {} saves there is for this game. Nothing was imported; click one below to import it anyway.", all.len())
+        }
+    } else {
+        format!("Found {good} saves for this game there. Click the one to import (newest first):")
+    };
+    scans.push(scan);
+    Ok(SaveChoice::Several(all, note))
+}
+
+/// Imports save `f` into the prepared game in `output`; what to tell the player.
+fn import_found(output: &str, f: &saveimport::Found) -> Result<String, String> {
+    let tid = game_title_id(output).ok_or("Prepare the game first, so Homeport knows which game the save is for.")?;
+    let out = Path::new(output.trim());
+    let profiles = swrc_profiles::Store::load_default();
+    let done = saveimport::import(out, &tid, f, |slot| import_user(slot, &profiles))?;
+    Ok(done.summary(out))
+}
+
+/// Imports the save in `source` (a folder or .zip holding one save for
+/// the game) into the working folder's game, backing up the current save.
+#[cfg(test)]
+fn import_save(output: &str, source: &Path) -> Result<String, String> {
+    match choose_save(output, source, &mut Vec::new())? {
+        SaveChoice::Done(msg) => Ok(msg),
+        SaveChoice::Several(_, note) => Err(note),
     }
-    let n = count(source);
-    // Copied beside the current save, then swapped in: a copy that fails
-    // (a full disk) leaves the current save as it was.
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Could not copy the save: {e}"))?;
-    }
-    sync::replace_dir(source, &target, None).map_err(|e| format!("Could not copy the save: {e}. Your current save is unchanged."))?;
-    // Something new, as playing makes: sync sends it, and doesn't replace it
-    // with a copy played elsewhere.
-    slots.changed(&slot.id);
-    slots.store(out);
-    Ok(format!(
-        "Imported {n} save file(s). Your previous save (if any) is in save_backups. Press Play to continue from it."
-    ))
 }
 
 /// Whose save an imported one becomes: the only profile that plays `slot`,
@@ -7854,7 +8071,10 @@ fn main() -> eframe::Result {
     // One window: a second one brings the first to the front and closes.
     // (A --launch waiting for an update has claimed it already.)
     let launching = mandatory::LAUNCH.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    if !launching && instance::claim() == instance::Start::Second {
+    if !launching
+        && let instance::Start::Second(other) = instance::claim()
+        && !replace_older_window(&other)
+    {
         return Ok(());
     }
     // `swrc-gui --full-screen`: opens for a controller (couch.rs).
@@ -8403,6 +8623,44 @@ mod tests {
             }
             done(app)
         }
+    }
+
+    /// Run by hand (HOMEPORT_PICTURES=folder): step 4 with a folder of two
+    /// saves chosen, then one clicked, as a player does.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn pictures_of_the_save_step() {
+        let root = std::env::temp_dir().join(format!("homeport_save_step_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let out = root.join("Animal Crossing");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("meta.json"), r#"{"title_id": "01006F8002326000"}"#).unwrap();
+        for (who, what) in [("Player - 2026.11.01 @ 10.00.00", "one"), ("Player - 2026.12.01 @ 10.00.00", "two")] {
+            let d = root.join("JKSV").join("Animal Crossing_ New Horizons").join(who);
+            std::fs::create_dir_all(d.join("Villager0")).unwrap();
+            std::fs::write(d.join("main.dat"), what).unwrap();
+            std::fs::write(d.join("mainHeader.dat"), b"h").unwrap();
+            std::fs::write(d.join("Villager0").join("personal.dat"), b"me").unwrap();
+        }
+        let mut d = Drive::new((1280, 900));
+        let mut app = SwrcApp::default();
+        app.library_chosen = true;
+        app.page = Page::SetUp;
+        app.guide = None;
+        app.output = out.display().to_string();
+        d.frames(&mut app, 5);
+        d.reveal(&mut app, "Choose a save (folder or .zip)…", None);
+        d.shot(&mut app, "save_step_empty");
+        app.pick_save(&root.join("JKSV"));
+        d.reveal(&mut app, "Choose a save (folder or .zip)…", None);
+        d.shot(&mut app, "save_step_two_found");
+        let first = saveimport::label(&app.found_saves[0].0);
+        d.click(&mut app, &first, None);
+        assert!(app.save_note.starts_with("Imported 3 save file(s)"), "{}", app.save_note);
+        d.reveal(&mut app, "Choose a save (folder or .zip)…", None);
+        d.shot(&mut app, "save_step_imported");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(windows)]
@@ -9091,6 +9349,61 @@ mod tests {
         let device = out.join("save").join("01006f8002326000").join("device");
         assert_eq!(std::fs::read(device.join("main.dat")).unwrap(), b"island");
         assert_eq!(std::fs::read(device.join("villager0").join("personal.dat")).unwrap(), b"me");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Step 4: a choice imports at once (nothing more to press); during
+    /// Prepare it waits and says so, then goes in when Prepare finishes;
+    /// a folder of several saves lists them, and a click imports one.
+    #[test]
+    fn choosing_a_save_imports_it_at_once_or_after_prepare() {
+        let root = std::env::temp_dir().join(format!("homeport_pick_save_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let out = root.join("game");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("meta.json"), r#"{"title_id": "01006F8002326000"}"#).unwrap();
+        let island = |d: &Path, what: &[u8]| {
+            std::fs::create_dir_all(d.join("Villager0")).unwrap();
+            std::fs::write(d.join("main.dat"), what).unwrap();
+            std::fs::write(d.join("mainHeader.dat"), b"h").unwrap();
+            std::fs::write(d.join("landname.dat"), b"n").unwrap();
+            std::fs::write(d.join("Villager0").join("personal.dat"), b"me").unwrap();
+        };
+        let src = root.join("Downloads").join("Compressed").join("01006F8002326000");
+        island(&src, b"eden");
+        let device = out.join("save").join("01006f8002326000").join("device");
+        let mut app = SwrcApp::default();
+        app.output = out.display().to_string();
+        (app.running, app.action, app.job_folder) = (true, Some(Action::Prepare), out.clone());
+        app.pick_save(&src);
+        assert_eq!(app.save_note, "Will import when Prepare finishes.");
+        assert!(!device.exists());
+        (app.running, app.action) = (false, None);
+        app.import_waiting_save(&out);
+        assert!(app.save_note.starts_with("Imported 4 save file(s)") && app.save_note.ends_with("Press Play to continue."), "{}", app.save_note);
+        assert_eq!(std::fs::read(device.join("main.dat")).unwrap(), b"eden");
+        assert!(app.save_waiting.is_none());
+        // Chosen when Homeport is idle: in at once, the last one backed up.
+        island(&src, b"again");
+        app.pick_save(&src);
+        assert!(app.save_note.contains("save_backups"), "{}", app.save_note);
+        assert_eq!(std::fs::read(device.join("main.dat")).unwrap(), b"again");
+        // Two saves in a folder: listed, nothing imported until one is clicked.
+        island(&root.join("JKSV").join("ACNH").join("Player - 1"), b"one");
+        island(&root.join("JKSV").join("ACNH").join("Player - 2"), b"two");
+        app.pick_save(&root.join("JKSV"));
+        assert_eq!(app.found_saves.len(), 2, "{}", app.save_note);
+        assert_eq!(std::fs::read(device.join("main.dat")).unwrap(), b"again");
+        let two = app.found_saves.iter().find(|(f, _)| f.dir.ends_with("Player - 2")).unwrap().0.clone();
+        app.import_found_here(&two);
+        assert_eq!(std::fs::read(device.join("main.dat")).unwrap(), b"two");
+        assert!(app.found_saves.is_empty());
+        // Another game's save: not imported, said why.
+        std::fs::create_dir_all(root.join("0100A3D008C5C000")).unwrap();
+        std::fs::write(root.join("0100A3D008C5C000").join("main"), b"other").unwrap();
+        app.pick_save(&root.join("0100A3D008C5C000"));
+        assert!(app.save_note.contains("not this game") && app.found_saves.len() == 1, "{}", app.save_note);
+        assert_eq!(std::fs::read(device.join("main.dat")).unwrap(), b"two");
         let _ = std::fs::remove_dir_all(&root);
     }
 

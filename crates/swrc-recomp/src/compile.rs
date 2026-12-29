@@ -2168,9 +2168,9 @@ fn run_parallel(
     let done = AtomicU64::new(0);
     let files_done = AtomicUsize::new(0);
     let errors = Mutex::new(String::new());
-    // (file, whether to try its own flags first: the compiler said it ran
-    // out of memory itself, rather than being stopped from outside).
-    let retry_alone: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+    // (file, the optimisation its tries start from: its own flags when the
+    // compiler may have run out of memory only beside the others).
+    let retry_alone: Mutex<Vec<(String, AloneFrom)>> = Mutex::new(Vec::new());
     // Files MSVC ran out of heap on beside others: back in the queue once,
     // with what they had reached (and half again) as their estimate.
     let raised: Mutex<HashMap<String, u64>> = Mutex::new(HashMap::new());
@@ -2196,6 +2196,29 @@ fn run_parallel(
     // this build's to say.)
     if let Some(n) = read_low_memory_jobs(dir) {
         write_low_memory_jobs(dir, n, false);
+    }
+    // Linux: the most memory one compiler may take (see compiler_cap), and
+    // the files that were too big for this machine's memory at their
+    // optimisation in an earlier build here (MEMORY_LIGHT_LIST): those
+    // start lighter, rather than taking all of it again first.
+    let cap = compiler_cap(tool, gate);
+    if let Some(c) = cap {
+        eprintln!("Each compiler may use up to {:.1} GB of memory here", c as f64 / GB as f64);
+    }
+    let memory_light = read_memory_light(dir, gate.total);
+    let memory_light: HashMap<String, LightLevel> = memory_light
+        .into_iter()
+        .filter(|(src, (_, size))| jobs.iter().any(|(s, z)| s == src && z == size))
+        .map(|(src, (level, _))| (src, level))
+        .collect();
+    if !memory_light.is_empty() {
+        eprintln!(
+            "{} file{} start{} with lighter optimisation: an earlier build here ran out of memory on {} at full optimisation",
+            memory_light.len(),
+            if memory_light.len() == 1 { "" } else { "s" },
+            if memory_light.len() == 1 { "s" } else { "" },
+            if memory_light.len() == 1 { "it" } else { "them" }
+        );
     }
     // Free memory while this build runs, the compilers running here (one
     // is stopped when memory runs out) and how many may run at once.
@@ -2311,6 +2334,7 @@ fn run_parallel(
             let (flow, at_pc, pc_waiting, local_max) = (&flow, &at_pc, &pc_waiting, &local_max);
             let (pressure, running, stopped, memory_retried, scale, slots) = (&pressure, &running, &stopped, &memory_retried, &scale, &slots);
             let (put_back, revived) = (&put_back, &revived);
+            let memory_light = &memory_light;
             let done_ok = &done_ok;
             sc.spawn(move || {
                 // Whether this worker is counted in flow.remotes.
@@ -2377,6 +2401,9 @@ fn run_parallel(
                     // The PC's compiler failed on this file once: its later
                     // tries (lighter optimisation, -O0) are made here too.
                     let pc_failed = std::cell::Cell::new(false);
+                    // Whether another compiler ran here beside its last try
+                    // (see RunningCompiler::beside).
+                    let had_company = std::cell::Cell::new(true);
                     let mut run = |flags: &[&str], limit: Option<Limit>| {
                         // The PC's compiler failed on this file: it is
                         // compiled here, and the PC keeps the next files.
@@ -2469,14 +2496,38 @@ fn run_parallel(
                         let room = gate.acquire(src, est);
                         let mut c = tool_cmd(tool);
                         c.current_dir(dir).args(flags).arg(src);
-                        let me = std::sync::Arc::new(RunningCompiler { src: src.to_string(), started: std::time::Instant::now(), stop: Default::default() });
-                        running.lock().unwrap().push(me.clone());
+                        let me = std::sync::Arc::new(RunningCompiler {
+                            src: src.to_string(),
+                            started: std::time::Instant::now(),
+                            stop: Default::default(),
+                            lightest: is_lightest(flags),
+                            too_big: Default::default(),
+                            beside: Default::default(),
+                        });
+                        {
+                            let mut r = running.lock().unwrap();
+                            if r.iter().any(|o| !o.stop.load(Ordering::SeqCst)) {
+                                me.beside.store(true, Ordering::SeqCst);
+                                r.iter().for_each(|o| o.beside.store(true, Ordering::SeqCst));
+                            }
+                            r.push(me.clone());
+                        }
                         // With a linked PC, a compiler here that isn't
                         // using the processor is stopped and the PC takes
                         // the file; alone, it is left to finish.
                         IDLE_TO_PC.with(|p| p.set(flow.0.lock().unwrap().remotes > 0));
+                        COMPILE_CAP.with(|k| k.set(cap));
                         let result = run_watched(c, limit, Some(&me.stop));
+                        COMPILE_CAP.with(|k| k.set(None));
                         running.lock().unwrap().retain(|r| !std::sync::Arc::ptr_eq(r, &me));
+                        had_company.set(me.beside.load(Ordering::SeqCst));
+                        // Stopped by the valve while it was the only compiler
+                        // here: too big for this machine's memory this way.
+                        let result = if stopped_for_memory(&result) && me.too_big.load(Ordering::SeqCst) {
+                            Ok(Some((false, TOO_BIG_ALONE.to_string())))
+                        } else {
+                            result
+                        };
                         // What it took (or had when it ran out of heap: at
                         // least that much) teaches the next estimates.
                         if matches!(&result, Ok(Some((ok, out))) if *ok || heap_exhausted(out))
@@ -2521,9 +2572,15 @@ fn run_parallel(
                     // ran into the limit and was built again lighter; on a
                     // Steam Deck that was most of a five-hour build.
                     let split = starts_with_mark(&dir.join(src), SPLIT_MARK);
+                    // Too big for this machine's memory at full optimisation
+                    // (an earlier build here, or by its functions' size on a
+                    // machine of 16 GB or less: see MEMORY_LIGHT_LIST,
+                    // memory_hungry): lighter straight away, or none.
+                    let remembered = memory_light.get(src.as_str()).copied();
+                    let remembered_light = remembered == Some(LightLevel::Light) && light.is_some();
                     let marked: Option<Vec<&str>> = light
                         .as_ref()
-                        .filter(|_| is_marked_light(&dir.join(src)) || split)
+                        .filter(|_| is_marked_light(&dir.join(src)) || split || remembered_light)
                         .map(|l| l.iter().map(String::as_str).collect());
                     // clang-cl on a file that starts light (a split piece,
                     // a marked giant): its register coalescer took two
@@ -2537,14 +2594,14 @@ fn run_parallel(
                         m
                     });
                     // Asked for at -O0 (set_at_o0): straight away, no limit.
-                    let forced: Option<Vec<&str>> =
-                        at_o0(src).then(|| flags.iter().copied().chain([if flags.contains(&"/c") { "/Od" } else { "-O0" }]).collect());
+                    let forced: Option<Vec<&str>> = (at_o0(src) || remembered == Some(LightLevel::None))
+                        .then(|| flags.iter().copied().chain([if flags.contains(&"/c") { "/Od" } else { "-O0" }]).collect());
                     let flags: &[&str] = forced.as_deref().or(marked.as_deref()).unwrap_or(flags);
                     // A piece that starts light on Linux gets the time the
                     // lighter try had there before (three times the limit):
                     // on a Steam Deck the compiler's own time can't be seen,
                     // the clock counts, and past it comes no optimisation.
-                    let patient = split && !msvc_style && marked.is_some();
+                    let patient = ((split && !msvc_style) || remembered_light) && marked.is_some();
                     let limit = if forced.is_some() { None } else { light.as_ref().map(|_| Limit::cpu(if patient { slow * 3 } else { slow })) };
                     let mut result = run(flags, limit);
                     // Too slow on this machine (a Steam Deck) while the PC
@@ -2567,7 +2624,11 @@ fn run_parallel(
                             continue;
                         }
                     }
-                    let mut level = forced.is_some().then_some(LightLevel::None);
+                    let mut level = if forced.is_some() {
+                        Some(LightLevel::None)
+                    } else {
+                        remembered_light.then_some(LightLevel::Light)
+                    };
                     if matches!(result, Ok(None))
                         && let Some(light) = &light
                     {
@@ -2611,6 +2672,35 @@ fn run_parallel(
                         matches!(r, Ok(Some((false, out))) if out.contains("PLEASE submit a bug report") || out.contains("internal compiler error") || out.contains("fatal error C1001") || out.contains("probably out of memory"))
                     };
                     let msvc_style = flags.contains(&"/c");
+                    // Too big for this machine's memory this way, whatever
+                    // else runs: stopped while it was the only compiler here
+                    // (see Valve), killed from outside with no other compiler
+                    // beside it, or past the memory one compiler may take
+                    // (compiler_cap). Its own flags again would only take it
+                    // all once more (0.4.16, a ROG Ally of 16 GB with gcc 16:
+                    // one Animal Crossing file at -O2 took the machine to
+                    // 0.0 GB free with nothing else compiling, and the Prepare
+                    // ended there). Lighter optimisation on its own after the
+                    // others, then none; the next builds here start it
+                    // lighter (MEMORY_LIGHT_LIST).
+                    let next = match level {
+                        Some(LightLevel::None) => None,
+                        Some(LightLevel::Light) => Some(AloneFrom::Nothing),
+                        None if marked.is_some() || light.is_none() => Some(AloneFrom::Nothing),
+                        None => Some(AloneFrom::Lighter),
+                    };
+                    if let Ok(Some((false, out))) = &result
+                        && let Some(next) = next.filter(|_| !is_lightest(flags))
+                        && let Some(why) = too_big_for_memory(out, cap.is_some() && ran_here.get(), ran_here.get() && !had_company.get())
+                    {
+                        let lighter = if next == AloneFrom::Lighter { "lighter optimisation" } else { "no optimisation" };
+                        eprintln!("{src}: too big for this machine's memory this way ({why}): building it again with {lighter} on its own after the others");
+                        remember_memory_light(dir, src, *size, if next == AloneFrom::Lighter { LightLevel::Light } else { LightLevel::None }, gate.total);
+                        retry_alone.lock().unwrap().push((src.clone(), next));
+                        done.fetch_add(*size, Ordering::Relaxed);
+                        files_done.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     // Stopped to free memory (see Valve): back in the queue,
                     // to start when there is room for twice what it was
                     // expected to take. After three stops, on its own after
@@ -2624,7 +2714,7 @@ fn run_parallel(
                         };
                         if times >= 3 {
                             eprintln!("{src}: stopped {times} times to free memory: building it on its own after the others");
-                            retry_alone.lock().unwrap().push((src.clone(), true));
+                            retry_alone.lock().unwrap().push((src.clone(), AloneFrom::Own));
                             done.fetch_add(*size, Ordering::Relaxed);
                             files_done.fetch_add(1, Ordering::Relaxed);
                             continue;
@@ -2657,7 +2747,7 @@ fn run_parallel(
                             "{src}: the compiler stopped while memory was short ({}): building it again on its own after the others",
                             pressure.lowest_words()
                         );
-                        retry_alone.lock().unwrap().push((src.clone(), true));
+                        retry_alone.lock().unwrap().push((src.clone(), AloneFrom::Own));
                         done.fetch_add(*size, Ordering::Relaxed);
                         files_done.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -2688,7 +2778,7 @@ fn run_parallel(
                         }
                         if memory_retried.lock().unwrap().insert(src.clone()) {
                             eprintln!("{src}: the compiler didn't get to the code again ({said}): building it on its own after the others");
-                            retry_alone.lock().unwrap().push((src.clone(), true));
+                            retry_alone.lock().unwrap().push((src.clone(), AloneFrom::Own));
                             done.fetch_add(*size, Ordering::Relaxed);
                             files_done.fetch_add(1, Ordering::Relaxed);
                             continue;
@@ -2710,7 +2800,7 @@ fn run_parallel(
                         #[cfg(windows)]
                         if compiler_job::each().is_some_and(|l| reached >= l / 10 * 8) {
                             eprintln!("{src}: the compiler ran out of memory: building it again with lighter optimisation after the others");
-                            retry_alone.lock().unwrap().push((src.clone(), false));
+                            retry_alone.lock().unwrap().push((src.clone(), AloneFrom::Lighter));
                             done.fetch_add(*size, Ordering::Relaxed);
                             files_done.fetch_add(1, Ordering::Relaxed);
                             continue;
@@ -2727,7 +2817,7 @@ fn run_parallel(
                             continue;
                         }
                         eprintln!("{src}: the compiler ran out of memory: building it again on its own after the others");
-                        retry_alone.lock().unwrap().push((src.clone(), true));
+                        retry_alone.lock().unwrap().push((src.clone(), AloneFrom::Own));
                         done.fetch_add(*size, Ordering::Relaxed);
                         files_done.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -2748,7 +2838,7 @@ fn run_parallel(
                     // first, so this is near the end).
                     if matches!(&result, Ok(Some((false, out))) if out.contains("probably out of memory")) {
                         eprintln!("{src}: ran out of memory: building it again on its own after the others");
-                        retry_alone.lock().unwrap().push((src.clone(), false));
+                        retry_alone.lock().unwrap().push((src.clone(), AloneFrom::Lighter));
                         done.fetch_add(*size, Ordering::Relaxed);
                         files_done.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -2766,7 +2856,7 @@ fn run_parallel(
                     {
                         let said = out.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("nothing").chars().take(160).collect::<String>();
                         eprintln!("{src}: the compiler failed without an error in the code ({said}): building it again on its own after the others");
-                        retry_alone.lock().unwrap().push((src.clone(), false));
+                        retry_alone.lock().unwrap().push((src.clone(), AloneFrom::Lighter));
                         done.fetch_add(*size, Ordering::Relaxed);
                         files_done.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -2822,7 +2912,27 @@ fn run_parallel(
                 pressure.sample(free);
                 let r = running.lock().unwrap();
                 let live = r.iter().filter(|c| !c.stop.load(Ordering::SeqCst)).count();
-                if valve.step(std::time::Instant::now(), free, pressure.critical, live)
+                if live >= 2 {
+                    r.iter().for_each(|c| c.beside.store(true, Ordering::SeqCst));
+                }
+                // The only compiler running may be stopped too (Linux, where
+                // the system ends programs when memory runs out), unless it
+                // is already at no optimisation: built again lighter.
+                let lone = r.iter().find(|c| !c.stop.load(Ordering::SeqCst)).is_some_and(|c| !c.lightest) && LONE_STOP;
+                let step = valve.step(std::time::Instant::now(), free, pressure.critical, live, lone);
+                if step
+                    && live == 1
+                    && let Some(only) = r.iter().find(|c| !c.stop.load(Ordering::SeqCst))
+                {
+                    only.too_big.store(true, Ordering::SeqCst);
+                    only.stop.store(true, Ordering::SeqCst);
+                    eprintln!(
+                        "Memory is full ({:.1} GB free) with only {} compiling: stopping it before the system has to; it is built again with lighter optimisation",
+                        free.unwrap_or(0) as f64 / GB as f64,
+                        only.src
+                    );
+                    write_low_memory_jobs(dir, 1, false);
+                } else if step
                     && let Some(last) = r.iter().filter(|c| !c.stop.load(Ordering::SeqCst)).max_by_key(|c| c.started)
                 {
                     last.stop.store(true, Ordering::SeqCst);
@@ -2921,9 +3031,10 @@ fn run_parallel(
     if went_alone {
         compiler_job::alone();
     }
-    for (src, own_flags_first) in retry_alone {
+    for (src, from) in retry_alone {
         let mut result = Ok(None);
-        let tries = alone_tries(flags, light.as_deref(), own_flags_first, slow);
+        let tries = alone_tries(flags, light.as_deref(), from, slow);
+        let size = jobs.iter().find(|j| j.0 == src).map_or(0, |j| j.1);
         let mut level = None;
         // On its own, and not before memory is back (another program may
         // hold it for a while): up to two minutes.
@@ -2943,10 +3054,26 @@ fn run_parallel(
             let mut c = tool_cmd(tool);
             c.current_dir(dir).args(&f).arg(&src);
             let began = std::time::Instant::now();
+            // Under the memory one compiler may take (compiler_cap), and
+            // stopped when memory runs out all the same (see Valve's
+            // `lone`), unless it is the try without optimisation: then the
+            // next, lighter try comes, rather than the system's guard.
+            let fs: Vec<&str> = f.iter().map(String::as_str).collect();
+            let lightest = is_lightest(&fs);
+            let this_cap = cap.filter(|_| !lightest);
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let stoppable = LONE_STOP && !lightest;
             // Said while it runs ("@progress compile.alone <seconds>"): it
             // can take many minutes with nothing else moving.
             result = std::thread::scope(|s| {
-                let job = s.spawn(|| pressure.watching(gate, || run_limited(c, limit)));
+                let job = s.spawn(|| {
+                    pressure.watching_stop(gate, stoppable.then_some(&stop), || {
+                        COMPILE_CAP.with(|k| k.set(this_cap));
+                        let r = run_watched(c, limit, Some(&stop));
+                        COMPILE_CAP.with(|k| k.set(None));
+                        r
+                    })
+                });
                 let mut noted = std::time::Instant::now();
                 while !job.is_finished() {
                     progress("compile.alone", began.elapsed().as_secs(), 0);
@@ -2963,6 +3090,23 @@ fn run_parallel(
             if matches!(result, Ok(Some((true, _)))) {
                 break;
             }
+            // Too big for this machine's memory this way, on its own too:
+            // the next try is lighter, and so is the first one of the
+            // next build here (MEMORY_LIGHT_LIST).
+            if let Ok(Some((false, out))) = &result
+                && i < last
+            {
+                let out = if stopped_for_memory(&result) { TOO_BIG_ALONE } else { out.as_str() };
+                if let Some(why) = too_big_for_memory(out, this_cap.is_some(), true) {
+                    let next = if i + 1 < last { LightLevel::Light } else { LightLevel::None };
+                    eprintln!(
+                        "{src}: too big for this machine's memory this way ({why}): building it with {} optimisation",
+                        if next == LightLevel::Light { "lighter" } else { "no" }
+                    );
+                    remember_memory_light(dir, &src, size, next, gate.total);
+                    result = Ok(Some((false, out.to_string())));
+                }
+            }
             // Past the time limit on its own too: the same as beside the
             // others, lighter optimisation and then none, so one file
             // can't hold a Prepare for long (Luigi's Mansion 3's
@@ -2970,7 +3114,7 @@ fn run_parallel(
             if let (Ok(None), Some(limit)) = (&result, limit) {
                 eprintln!("{}", alone_slow_note(&src, limit, i + 1 < last));
             }
-            short = matches!(&result, Ok(Some((false, out))) if pressure.short_since(began) || out.contains("probably out of memory") || heap_exhausted(out));
+            short = matches!(&result, Ok(Some((false, out))) if pressure.short_since(began) || out.contains("probably out of memory") || heap_exhausted(out) || out == TOO_BIG_ALONE || out_of_cap_words(out));
         }
         // Failed for memory even alone: the build's error says so.
         if short && !matches!(result, Ok(Some((true, _)))) {
@@ -3063,11 +3207,126 @@ fn write_low_memory_jobs(dir: &Path, jobs: usize, failed: bool) {
     let _ = std::fs::write(dir.join(LOW_MEMORY_FILE), format!("{}{}\n", jobs.max(1), if failed { format!(" {LOW_MEMORY_FAILED}") } else { String::new() }));
 }
 
+/// Beside the C files: the files that were too big for this machine's
+/// memory at their optimisation (too_big_for_memory), and how light the
+/// next builds here start them, `<file>\t<O1|O0>\t<bytes of C>\t<MB of
+/// memory>` a line. Written at once, so a build that doesn't reach its end
+/// (Homeport closed, the machine restarted) still keeps it. A line counts
+/// for the same file (its size) on a machine with no more memory than then.
+pub const MEMORY_LIGHT_LIST: &str = "swrc_memory_light.txt";
+
+/// MEMORY_LIGHT_LIST's lines that count on a machine of `total` bytes:
+/// file -> (level, bytes of C).
+fn read_memory_light(dir: &Path, total: Option<u64>) -> HashMap<String, (LightLevel, u64)> {
+    let text = std::fs::read_to_string(dir.join(MEMORY_LIGHT_LIST)).unwrap_or_default();
+    parse_memory_light(&text, total)
+}
+
+fn parse_memory_light(text: &str, total: Option<u64>) -> HashMap<String, (LightLevel, u64)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.trim_end().split('\t');
+            let (src, level, size, mb) = (f.next()?, f.next()?, f.next()?.parse::<u64>().ok()?, f.next()?.parse::<u64>().ok()?);
+            let level = match level {
+                "O1" => LightLevel::Light,
+                "O0" => LightLevel::None,
+                _ => return None,
+            };
+            total.is_none_or(|t| t / MB <= mb).then(|| (src.to_string(), (level, size)))
+        })
+        .collect()
+}
+
+/// Notes in MEMORY_LIGHT_LIST that `src` (`size` bytes of C) starts at
+/// `level` from now on here.
+fn remember_memory_light(dir: &Path, src: &str, size: u64, level: LightLevel, total: Option<u64>) {
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _w = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let path = dir.join(MEMORY_LIGHT_LIST);
+    let mut text: String = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.split('\t').next() != Some(src))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    text += &format!("{src}\t{}\t{size}\t{}\n", level.name(), total.map_or(u64::MAX, |t| t / MB));
+    let _ = std::fs::write(&path, text);
+}
+
 /// A compiler running here, for the valve: `stop` set ends it (run_watched).
 struct RunningCompiler {
     src: String,
     started: std::time::Instant,
     stop: std::sync::atomic::AtomicBool,
+    /// At no optimisation (-O0, /Od): nothing lighter to try, so the valve
+    /// never stops it when it runs alone.
+    lightest: bool,
+    /// Stopped by the valve while it was the only compiler running: too
+    /// big for this machine's memory with these flags.
+    too_big: std::sync::atomic::AtomicBool,
+    /// Another compiler ran here at some moment beside it: memory it ran
+    /// out of may have been theirs.
+    beside: std::sync::atomic::AtomicBool,
+}
+
+/// What the worker makes of a compiler that RunningCompiler::too_big stopped.
+const TOO_BIG_ALONE: &str = "stopped to free memory, the only compiler running";
+
+/// Whether the only compiler running is stopped too when memory runs out
+/// (see Valve): on Linux, where the system's out-of-memory guard (the
+/// kernel's, or systemd-oomd's on Fedora, Bazzite and the like, which ends
+/// Homeport with it) acts within seconds. Windows commits memory against
+/// its page file and slows down instead; a compiler there has its job's
+/// limit (compiler_job).
+const LONE_STOP: bool = cfg!(target_os = "linux");
+
+/// Whether these flags compile without optimisation (the last -O / /O flag
+/// is -O0 or /Od).
+fn is_lightest(flags: &[&str]) -> bool {
+    flags
+        .iter()
+        .rev()
+        .find(|f| (f.starts_with("-O") || f.starts_with("/O")) && f.len() == 3)
+        .is_some_and(|f| *f == "-O0" || *f == "/Od")
+}
+
+/// What a compiler says that reached the memory one compiler may take here
+/// (compiler_cap, an address-space limit): gcc's "out of memory allocating
+/// N bytes after a total of M bytes" (or "virtual memory exhausted"),
+/// clang's "LLVM ERROR: out of memory" or a std::bad_alloc.
+fn out_of_cap_words(out: &str) -> bool {
+    ["out of memory allocating", "virtual memory exhausted", "Cannot allocate memory", "LLVM ERROR: out of memory", "std::bad_alloc"]
+        .iter()
+        .any(|w| out.contains(w))
+}
+
+/// Why a compile that failed this way was too big for this machine's
+/// memory with its flags, whatever else ran: None when it may not have
+/// been (it failed beside other compilers, or for something else).
+/// `capped`: it ran under compiler_cap; `alone`: no other compiler ran
+/// here while it did.
+fn too_big_for_memory(out: &str, capped: bool, alone: bool) -> Option<&'static str> {
+    if out == TOO_BIG_ALONE {
+        return Some("memory ran out with only this file compiling");
+    }
+    if capped && out_of_cap_words(out) {
+        return Some("it reached the memory one compiler may take here");
+    }
+    if alone && (killed_words(out) || out.contains("probably out of memory")) {
+        return Some("the system stopped it with no other compiler running");
+    }
+    None
+}
+
+/// Where the tries of a file built on its own after the others start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AloneFrom {
+    /// Its own flags, then lighter optimisation, then none.
+    Own,
+    /// Lighter optimisation, then none.
+    Lighter,
+    /// No optimisation.
+    Nothing,
 }
 
 fn stopped_for_memory(r: &std::io::Result<Option<(bool, String)>>) -> bool {
@@ -3081,23 +3340,35 @@ const STOP_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Decides when a running compiler is stopped to free memory: free memory
 /// under `critical` for CRITICAL_FOR without a break, more than one
-/// compiler running (the last one is never stopped: a build always goes
-/// on), and STOP_EVERY since the last stop (its memory takes a moment to
-/// come back).
+/// compiler running (the one started last is stopped and waits for room),
+/// and STOP_EVERY since the last stop (its memory takes a moment to come
+/// back). The only compiler running is stopped only when `lone` says it
+/// may be (see LONE_STOP), after LONE_CRITICAL_FOR: it is then built again
+/// with lighter optimisation rather than waited for, so the build still
+/// goes on.
 #[derive(Default)]
 struct Valve {
     critical_since: Option<std::time::Instant>,
     last_stop: Option<std::time::Instant>,
 }
 
+/// How long free memory must stay under the critical mark before the only
+/// compiler running is stopped (systemd-oomd acts after 20 s of pressure).
+const LONE_CRITICAL_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl Valve {
-    fn step(&mut self, now: std::time::Instant, free: Option<u64>, critical: u64, running: usize) -> bool {
+    fn step(&mut self, now: std::time::Instant, free: Option<u64>, critical: u64, running: usize, lone: bool) -> bool {
         if !free.is_some_and(|f| f < critical) {
             self.critical_since = None;
             return false;
         }
         let since = *self.critical_since.get_or_insert(now);
-        if now.duration_since(since) < CRITICAL_FOR || running < 2 || self.last_stop.is_some_and(|t| now.duration_since(t) < STOP_EVERY) {
+        let enough = match running {
+            0 => false,
+            1 => lone && now.duration_since(since) >= LONE_CRITICAL_FOR,
+            _ => now.duration_since(since) >= CRITICAL_FOR,
+        };
+        if !enough || self.last_stop.is_some_and(|t| now.duration_since(t) < STOP_EVERY) {
             return false;
         }
         self.last_stop = Some(now);
@@ -3167,11 +3438,29 @@ impl Pressure {
     /// Runs `f` with free memory sampled twice a second meanwhile (where
     /// no progress loop does it: the files built alone, the link).
     fn watching<T>(&self, gate: &MemGate, f: impl FnOnce() -> T) -> T {
+        self.watching_stop(gate, None, f)
+    }
+
+    /// watching, and `stop` set when free memory has stayed under the
+    /// critical mark for LONE_CRITICAL_FOR (the compiler `f` runs, alone,
+    /// is then stopped: see Valve).
+    fn watching_stop<T>(&self, gate: &MemGate, stop: Option<&std::sync::atomic::AtomicBool>, f: impl FnOnce() -> T) -> T {
         let on = std::sync::atomic::AtomicBool::new(true);
         std::thread::scope(|s| {
             s.spawn(|| {
+                let mut valve = Valve::default();
                 while on.load(std::sync::atomic::Ordering::SeqCst) {
-                    self.sample(gate.available());
+                    let free = gate.available();
+                    self.sample(free);
+                    if let Some(stop) = stop
+                        && valve.step(std::time::Instant::now(), free, self.critical, 1, true)
+                    {
+                        eprintln!(
+                            "Memory is full ({:.1} GB free) with only one file compiling: stopping it before the system has to",
+                            free.unwrap_or(0) as f64 / GB as f64
+                        );
+                        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(500));
                 }
             });
@@ -3374,14 +3663,15 @@ pub fn compiling_now_text(files: u64, longest: std::time::Duration, alone: bool)
 }
 
 /// The tries of a file built on its own after the others, with the time
-/// limit of each: its own flags first when asked (the normal limit), then
-/// lighter optimisation (three times it, as beside the others), then none
-/// (no limit: it finishes in a second or two). Without a lighter set
-/// (`light` None) nothing is limited, as beside the others.
+/// limit of each: its own flags first when asked (`from` Own; the normal
+/// limit), then lighter optimisation (three times it, as beside the
+/// others; not with `from` Nothing), then none (no limit: it finishes in a
+/// second or two). Without a lighter set (`light` None) nothing is
+/// limited, as beside the others.
 fn alone_tries(
     flags: &[&str],
     light: Option<&[String]>,
-    own_flags_first: bool,
+    from: AloneFrom,
     slow: std::time::Duration,
 ) -> Vec<(Vec<String>, Option<LightLevel>, Option<Limit>)> {
     let asked: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
@@ -3393,14 +3683,16 @@ fn alone_tries(
         .collect();
     let limited = light.is_some();
     let mut tries = Vec::new();
-    if own_flags_first {
+    if from == AloneFrom::Own {
         tries.push((asked, None, limited.then(|| Limit::cpu(slow))));
     }
-    tries.push((
-        lighter,
-        Some(if limited { LightLevel::Light } else { LightLevel::None }),
-        limited.then(|| Limit::cpu(slow * 3)),
-    ));
+    if from != AloneFrom::Nothing {
+        tries.push((
+            lighter,
+            Some(if limited { LightLevel::Light } else { LightLevel::None }),
+            limited.then(|| Limit::cpu(slow * 3)),
+        ));
+    }
     tries.push((none, Some(LightLevel::None), None));
     tries
 }
@@ -3585,6 +3877,56 @@ thread_local! {
     /// past its limit by the clock with hardly any time seen is stopped as
     /// before, and the PC compiles the file. Otherwise it is left to finish.
     static IDLE_TO_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by run_parallel: the memory the compiler run_watched starts next
+    /// on this thread may take (compiler_cap).
+    static COMPILE_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Linux: the most memory one compiler of this build may take (its address
+/// space, RLIMIT_AS): what is free as the build begins, less the margin
+/// (as Windows' job limit, MemGate::job_limit), at least 2 GB. A file that
+/// needs more fails at once with gcc's or clang's own out-of-memory message
+/// and is built again lighter (too_big_for_memory), instead of taking the
+/// machine's last memory until the system's guard ends a program: 0.4.16,
+/// a ROG Ally (16 GB, Bazzite, gcc 16) went to 0.0 GB free on one Animal
+/// Crossing file at -O2 and the Prepare ended there. SWRC_BUILD_JOB_LIMIT_MB
+/// sets it (0: none). None with the memory check off, where free memory
+/// can't be read, and through the Steam Deck's build box (cc-box.sh), whose
+/// compiler podman starts with the container's own limits.
+fn compiler_cap(tool: &cc::Tool, gate: &MemGate) -> Option<u64> {
+    if !cfg!(target_os = "linux") || tool.path().file_name().is_some_and(|n| n == "cc-box.sh") {
+        return None;
+    }
+    match std::env::var("SWRC_BUILD_JOB_LIMIT_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(mb) => Some(mb * MB),
+        None if gate.check => Some(cap_for(gate.available()?, gate.margin)),
+        None => None,
+    }
+}
+
+/// compiler_cap from what is free (`free`) and the margin.
+fn cap_for(free: u64, margin: u64) -> u64 {
+    free.saturating_sub(margin).max(2 * GB)
+}
+
+/// The compiler `cmd` starts may take at most `cap` bytes of address space
+/// (its soft limit; never above the hard one).
+#[cfg(target_os = "linux")]
+fn limit_memory(cmd: &mut Command, cap: u64) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: getrlimit and setrlimit are async-signal-safe system calls.
+    unsafe {
+        cmd.pre_exec(move || {
+            let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            if libc::getrlimit(libc::RLIMIT_AS, &mut r) == 0 {
+                let cap = cap as libc::rlim_t;
+                r.rlim_cur = if r.rlim_max == libc::RLIM_INFINITY { cap } else { cap.min(r.rlim_max) };
+                libc::setrlimit(libc::RLIMIT_AS, &r);
+            }
+            Ok(())
+        });
+    }
 }
 
 /// How long a compile's processes may all be stopped by the system before
@@ -3679,7 +4021,13 @@ pub(crate) fn run_watched(mut cmd: Command, limit: Option<Limit>, stop: Option<&
     // the file, which stays the last argument.
     #[cfg(target_os = "linux")]
     if cc_run::takes_mark(&cmd) {
-        cmd = cc_run::with_mark_arg(&cmd, &cc_run::mark_arg(&seen.mark));
+        // (A new command: quiet's stop-with-us again.)
+        cmd = quiet(cc_run::with_mark_arg(&cmd, &cc_run::mark_arg(&seen.mark)));
+    }
+    // The memory it may take (compiler_cap), set by run_parallel.
+    #[cfg(target_os = "linux")]
+    if let Some(cap) = COMPILE_CAP.with(|k| k.get()) {
+        limit_memory(&mut cmd, cap);
     }
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     // Nothing to read: a compiler needs no input, and the Steam Deck's
@@ -5398,23 +5746,95 @@ mod slow_tests {
         let critical = GB / 2;
         let mut v = Valve::default();
         // Plenty free, or unknown: nothing.
-        assert!(!v.step(at(0), Some(8 * GB), critical, 7));
-        assert!(!v.step(at(500), None, critical, 7));
+        assert!(!v.step(at(0), Some(8 * GB), critical, 7, false));
+        assert!(!v.step(at(500), None, critical, 7, false));
         // Full, but only for a moment (a compiler ended and gave it back).
-        assert!(!v.step(at(1000), Some(100 * MB), critical, 7));
-        assert!(!v.step(at(2000), Some(100 * MB), critical, 7));
-        assert!(!v.step(at(2500), Some(3 * GB), critical, 7));
-        assert!(!v.step(at(5000), Some(100 * MB), critical, 7));
+        assert!(!v.step(at(1000), Some(100 * MB), critical, 7, false));
+        assert!(!v.step(at(2000), Some(100 * MB), critical, 7, false));
+        assert!(!v.step(at(2500), Some(3 * GB), critical, 7, false));
+        assert!(!v.step(at(5000), Some(100 * MB), critical, 7, false));
         // Full for three seconds: the one started last is stopped...
-        assert!(!v.step(at(7500), Some(100 * MB), critical, 7));
-        assert!(v.step(at(8000), Some(100 * MB), critical, 7));
+        assert!(!v.step(at(7500), Some(100 * MB), critical, 7, false));
+        assert!(v.step(at(8000), Some(100 * MB), critical, 7, false));
         // ...and the next only 15 s later, should it still be full.
-        assert!(!v.step(at(9000), Some(100 * MB), critical, 6));
-        assert!(!v.step(at(22_000), Some(0), critical, 6));
-        assert!(v.step(at(23_000), Some(0), critical, 6));
-        // The last compiler is never stopped: the build goes on.
-        assert!(!v.step(at(60_000), Some(0), critical, 1));
-        assert!(!v.step(at(90_000), Some(0), critical, 0));
+        assert!(!v.step(at(9000), Some(100 * MB), critical, 6, false));
+        assert!(!v.step(at(22_000), Some(0), critical, 6, false));
+        assert!(v.step(at(23_000), Some(0), critical, 6, false));
+        // The last compiler is not stopped where `lone` doesn't let it (on
+        // Windows, or at no optimisation): the build goes on.
+        assert!(!v.step(at(60_000), Some(0), critical, 1, false));
+        assert!(!v.step(at(90_000), Some(0), critical, 0, false));
+        assert!(!v.step(at(95_000), Some(0), critical, 0, true));
+        // Where it does (Linux): after five seconds of full memory, so it
+        // is built again lighter before the system's guard acts.
+        let mut v = Valve::default();
+        assert!(!v.step(at(0), Some(100 * MB), critical, 1, true));
+        assert!(!v.step(at(3000), Some(100 * MB), critical, 1, true));
+        assert!(!v.step(at(4500), Some(100 * MB), critical, 1, true));
+        assert!(v.step(at(5000), Some(100 * MB), critical, 1, true));
+        // A moment of room starts the count again.
+        let mut v = Valve::default();
+        assert!(!v.step(at(0), Some(100 * MB), critical, 1, true));
+        assert!(!v.step(at(4000), Some(GB), critical, 1, true));
+        assert!(!v.step(at(8000), Some(100 * MB), critical, 1, true));
+        assert!(v.step(at(13_000), Some(100 * MB), critical, 1, true));
+    }
+
+    /// A compile too big for this machine's memory whatever else runs is
+    /// told from one that may only have lacked room beside the others.
+    #[test]
+    fn a_file_too_big_for_memory_is_told_from_one_short_of_room() {
+        assert!(is_lightest(&["-std=c11", "-O2", "-c", "-O0"]));
+        assert!(is_lightest(&["/nologo", "/O2", "/c", "/Od"]));
+        assert!(!is_lightest(&["-std=c11", "-w", "-O2", "-c"]));
+        assert!(!is_lightest(&["-std=c11", "-O1", "-DSWRC_NO_FORCE_INLINE"]));
+        assert!(!is_lightest(&["/nologo", "/O1", "/c"]));
+        let gcc = "cc1: out of memory allocating 65536 bytes after a total of 9212534784 bytes";
+        // Stopped by the valve alone: whatever the rest.
+        assert!(too_big_for_memory(TOO_BIG_ALONE, false, false).is_some());
+        // Out of the memory one compiler may take: only when there is such a limit.
+        assert!(too_big_for_memory(gcc, true, false).is_some());
+        assert!(too_big_for_memory("LLVM ERROR: out of memory\nAllocation failed", true, false).is_some());
+        assert!(too_big_for_memory("terminate called after throwing an instance of 'std::bad_alloc'", true, true).is_some());
+        assert!(too_big_for_memory(gcc, false, false).is_none());
+        // Killed from outside: only with no other compiler beside it.
+        let killed = "the compiler stopped without a message (signal: 9 (SIGKILL)): probably out of memory";
+        assert!(too_big_for_memory(killed, false, true).is_some());
+        assert!(too_big_for_memory("gcc: fatal error: Killed signal terminated program cc1", false, true).is_some());
+        assert!(too_big_for_memory(killed, true, false).is_none());
+        // Errors in the code, the valve's ordinary stop: not this.
+        assert!(too_big_for_memory("a.c:1:1: error: nope", true, true).is_none());
+        assert!(too_big_for_memory(STOPPED_FOR_MEMORY, true, true).is_none());
+        // The memory one compiler may take: what is free less the margin, at least 2 GB.
+        assert_eq!(cap_for(11 * GB, 2 * GB), 9 * GB);
+        assert_eq!(cap_for(3 * GB, 2 * GB), 2 * GB);
+        assert_eq!(cap_for(0, 2 * GB), 2 * GB);
+    }
+
+    /// The files that were too big for memory here start lighter in the
+    /// next builds of the same files on a machine no bigger.
+    #[test]
+    fn files_too_big_for_memory_are_remembered() {
+        let dir = std::env::temp_dir().join(format!("swrc-memlight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let t16 = Some(15 * GB + 800 * MB);
+        assert!(read_memory_light(&dir, t16).is_empty());
+        remember_memory_light(&dir, "swrc_funcs_41.c", 17_000_000, LightLevel::Light, t16);
+        remember_memory_light(&dir, "swrc_funcs_502.c", 80_000_000, LightLevel::Light, t16);
+        // Lighter again: the line is replaced, not added.
+        remember_memory_light(&dir, "swrc_funcs_502.c", 80_000_000, LightLevel::None, t16);
+        let m = read_memory_light(&dir, t16);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["swrc_funcs_41.c"], (LightLevel::Light, 17_000_000));
+        assert_eq!(m["swrc_funcs_502.c"], (LightLevel::None, 80_000_000));
+        // A smaller machine too; a bigger one (more memory put in) starts over.
+        assert_eq!(read_memory_light(&dir, Some(8 * GB)).len(), 2);
+        assert!(read_memory_light(&dir, Some(32 * GB)).is_empty());
+        // Unknown memory, or lines it can't read.
+        assert_eq!(read_memory_light(&dir, None).len(), 2);
+        assert!(parse_memory_light("a.c\tO3\t1\t2\nb.c\tO1\nc.c\tO1\tx\t5\n", None).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5629,7 +6049,7 @@ mod slow_tests {
         std::fs::write(
             &cc,
             format!(
-                "#!/bin/sh\ncase \" $* \" in *\" -c \"*) ;; *) exec {c} \"$@\";; esac\nfor a; do f=$a; done\necho \"$f\" >> calls.log\nn=$(grep -c \"^$f\\$\" calls.log)\nwhile read name times how; do\n  if [ \"$name\" = \"$f\" ] && [ \"$n\" -le \"$times\" ]; then\n    if [ \"$how\" = ice ]; then echo \"$f: internal compiler error: in something\" >&2; exit 1; fi\n    if [ \"$how\" = mute ]; then echo \"$f\"; exit 1; fi\n    if [ \"$how\" = kill ]; then echo 'Error: something the container said' >&2; kill -9 $$; fi\n    sleep 2; echo 'Error: crun: the container could not start it' >&2; exit 1\n  fi\ndone < plan.txt\nsleep {sleep}\nexec {c} \"$@\"\n",
+                "#!/bin/sh\ncase \" $* \" in *\" -c \"*) ;; *) exec {c} \"$@\";; esac\nfor a; do f=$a; done\necho \"$f\" >> calls.log\necho \"$f $*\" >> args.log\nn=$(grep -c \"^$f\\$\" calls.log)\nwhile read name times how; do\n  if [ \"$name\" = \"$f\" ] && [ \"$n\" -le \"$times\" ]; then\n    if [ \"$how\" = oom ]; then echo 'cc1: out of memory allocating 65536 bytes after a total of 9212534784 bytes' >&2; exit 1; fi\n    if [ \"$how\" = slow ]; then sleep 30; exec {c} \"$@\"; fi\n    if [ \"$how\" = ice ]; then echo \"$f: internal compiler error: in something\" >&2; exit 1; fi\n    if [ \"$how\" = mute ]; then echo \"$f\"; exit 1; fi\n    if [ \"$how\" = kill ]; then echo 'Error: something the container said' >&2; kill -9 $$; fi\n    sleep 2; echo 'Error: crun: the container could not start it' >&2; exit 1\n  fi\ndone < plan.txt\nsleep {sleep}\nexec {c} \"$@\"\n",
                 c = clang.display()
             ),
         )
@@ -5719,10 +6139,91 @@ mod slow_tests {
         // memory was seen short at its first try).
         assert_eq!((calls(&dir, "kill.c"), calls(&dir, "box.c"), calls(&dir, "a.c")), (2, 2, 1));
         assert!((1..=2).contains(&calls(&dir, "wrong.c")));
-        assert!(!dir.join(LIGHT_LIST).exists() && !dir.join(LOW_MEMORY_FILE).exists());
+        // Killed beside the others: built again with the optimisation asked
+        // for. (Killed with no other compiler running, it would have been
+        // too big for memory that way: lighter, and remembered.)
+        let lighter = read_light_list(&dir);
+        assert!(lighter.iter().all(|f| f.src == "kill.c" && f.level == LightLevel::Light), "{lighter:?}");
+        assert!(!dir.join(LOW_MEMORY_FILE).exists());
         std::fs::write(dir.join("wrong.c"), "int w(int a) { return a; }\n").unwrap();
         run_parallel(&tool, &dir, &["wrong.c".to_string()], &flags, None, &|_| {}, &mut |_, _, _| {}).unwrap();
         FREE_FOR_TEST.with(|f| f.set(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file too big for this machine's memory at full optimisation, with
+    /// nothing else compiling (0.4.16: a ROG Ally of 16 GB, gcc 16, Animal
+    /// Crossing; one file at -O2 took memory to 0.0 GB free and the Prepare
+    /// ended), doesn't end the build: past the memory one compiler may take
+    /// (gcc's own message under the limit), it is built lighter on its own
+    /// after the others, and the next build here starts it lighter at once.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_file_past_the_memory_one_compiler_may_take_is_built_lighter() {
+        let Some(clang) = crate::remote::helper_clang() else {
+            eprintln!("no clang here: skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("swrc-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = memory_test_compiler(&dir, &clang, 0, "big.c 1 oom\n");
+        let sources: Vec<String> = ["a.c", "big.c", "b.c"].iter().map(|s| s.to_string()).collect();
+        for (i, s) in sources.iter().enumerate() {
+            std::fs::write(dir.join(s), format!("int f{i}(int a) {{ return a * {i}; }}\n")).unwrap();
+        }
+        let flags = ["-std=c11", "-w", "-O2", "-c", "-fPIC"];
+        assert!(compiler_cap(&tool, mem_gate()).is_some(), "no memory limit for the compilers here");
+        run_parallel(&tool, &dir, &sources, &flags, None, &|_| {}, &mut |_, _, _| {}).unwrap();
+        for s in &sources {
+            assert_eq!(&std::fs::read(dir.join(s).with_extension("o")).unwrap()[..4], b"\x7fELF", "{s}");
+        }
+        // Once as asked, once lighter; the others once as asked.
+        assert_eq!((calls(&dir, "big.c"), calls(&dir, "a.c"), calls(&dir, "b.c")), (2, 1, 1));
+        let args = std::fs::read_to_string(dir.join("args.log")).unwrap();
+        let big: Vec<&str> = args.lines().filter(|l| l.starts_with("big.c ")).collect();
+        assert!(big[1].contains(" -O1 ") && big[1].contains("-DSWRC_NO_FORCE_INLINE"), "{args}");
+        assert_eq!(read_light_list(&dir), vec![LightFile { src: "big.c".into(), level: LightLevel::Light }]);
+        assert_eq!(read_memory_light(&dir, mem_gate().total).get("big.c").map(|m| m.0), Some(LightLevel::Light));
+        // The next build of it here: lighter from the start, nothing lost first.
+        std::fs::remove_file(dir.join("big.o")).unwrap();
+        run_parallel(&tool, &dir, &["big.c".to_string()], &flags, None, &|_| {}, &mut |_, _, _| {}).unwrap();
+        let args = std::fs::read_to_string(dir.join("args.log")).unwrap();
+        let big: Vec<&str> = args.lines().filter(|l| l.starts_with("big.c ")).collect();
+        assert_eq!(big.len(), 3, "{args}");
+        assert!(big[2].contains(" -O1 "), "{args}");
+        assert_eq!(read_light_list(&dir), vec![LightFile { src: "big.c".into(), level: LightLevel::Light }]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The only compiler running is stopped when memory stays full (where
+    /// it would otherwise run until the system's guard ends something,
+    /// maybe Homeport), and its file is built lighter after the others.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_only_compiler_is_stopped_when_memory_stays_full() {
+        let Some(clang) = crate::remote::helper_clang() else {
+            eprintln!("no clang here: skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("swrc-lone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Its first try takes 30 s; memory is full for the first 9 s.
+        let tool = memory_test_compiler(&dir, &clang, 0, "huge.c 1 slow\n");
+        std::fs::write(dir.join("huge.c"), "int h(int a) { return a * 3; }\n").unwrap();
+        static T0: OnceLock<std::time::Instant> = OnceLock::new();
+        T0.get_or_init(std::time::Instant::now);
+        FREE_FOR_TEST.with(|f| f.set(Some(|| if T0.get().unwrap().elapsed() < std::time::Duration::from_secs(9) { 100 * MB } else { 12 * GB })));
+        let t = std::time::Instant::now();
+        let r = run_parallel(&tool, &dir, &["huge.c".to_string()], &["-std=c11", "-w", "-O2", "-c", "-fPIC"], None, &|_| {}, &mut |_, _, _| {});
+        FREE_FOR_TEST.with(|f| f.set(None));
+        r.unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_secs(25), "{:?}", t.elapsed());
+        assert_eq!(&std::fs::read(dir.join("huge.o")).unwrap()[..4], b"\x7fELF");
+        assert_eq!(calls(&dir, "huge.c"), 2);
+        assert_eq!(read_light_list(&dir), vec![LightFile { src: "huge.c".into(), level: LightLevel::Light }]);
+        assert_eq!(read_memory_light(&dir, mem_gate().total).get("huge.c").map(|m| m.0), Some(LightLevel::Light));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6162,7 +6663,7 @@ mod slow_tests {
     fn a_file_built_on_its_own_keeps_the_time_limit_until_the_last_try() {
         let slow = std::time::Duration::from_secs(300);
         let light: Vec<String> = ["/c", "/O1"].iter().map(|f| f.to_string()).collect();
-        let tries = alone_tries(&["/c", "/O2"], Some(&light), true, slow);
+        let tries = alone_tries(&["/c", "/O2"], Some(&light), AloneFrom::Own, slow);
         assert_eq!(tries.len(), 3);
         assert_eq!(tries[0].0, ["/c", "/O2"]);
         assert_eq!(tries[0].1, None);
@@ -6175,14 +6676,18 @@ mod slow_tests {
         // No optimisation finishes in seconds: never stopped.
         assert_eq!(tries[2].2, None);
         // Lighter first (out of memory twice): limited, then none.
-        let tries = alone_tries(&["-c", "-O2"], Some(&light), false, slow);
+        let tries = alone_tries(&["-c", "-O2"], Some(&light), AloneFrom::Lighter, slow);
         assert_eq!(tries.len(), 2);
         assert_eq!(tries[0].2, Some(Limit::cpu(slow * 3)));
         assert_eq!(tries[1].0, ["-c", "-O2", "-O0"]);
         assert_eq!(tries[1].2, None);
         // No lighter set (asked for -O0 and the like): nothing limited.
-        let tries = alone_tries(&["-c", "-O0"], None, true, slow);
+        let tries = alone_tries(&["-c", "-O0"], None, AloneFrom::Own, slow);
         assert!(tries.iter().all(|t| t.2.is_none()));
+        // Too big for memory at the lighter flags too: none straight away.
+        let tries = alone_tries(&["-c", "-O2"], Some(&light), AloneFrom::Nothing, slow);
+        assert_eq!(tries.len(), 1);
+        assert_eq!((tries[0].0.clone(), tries[0].1, tries[0].2), (vec!["-c".to_string(), "-O2".into(), "-O0".into()], Some(LightLevel::None), None));
         // The notes say which way it goes next.
         assert!(alone_slow_note("swrc_funcs_99.c", Limit::cpu(slow), true).contains("past 5 min of compiler time, or 20 min on the clock"));
         assert!(alone_slow_note("swrc_funcs_99.c", Limit::cpu(slow * 3), false).contains("15 min more of compiler time"));

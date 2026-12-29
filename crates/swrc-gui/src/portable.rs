@@ -194,7 +194,7 @@ fn readme(title: &str, script: &str, has_key: bool) -> String {
         String::new(),
         "Saves: in game/save (and game/saves/<n> for more saves). They started as a copy of the saves Homeport had".into(),
         "when this copy was made; playing here changes only these. To take one back to Homeport, choose its folder".into(),
-        "under \"Import this save\" on the game's set-up page.".into(),
+        "with \"Choose a save\" on the game's set-up page.".into(),
         String::new(),
         "Profiles and controller settings: in homeport/settings.".into(),
         "If the game doesn't start, what it said is in game/last_run.log.".into(),

@@ -104,6 +104,7 @@ pub fn load_set(inputs: &[(String, &[u8])], base: u32) -> Result<Image> {
         out.symbols.extend(p.symbols.iter().map(|(a, n)| (*a, n.clone())));
         out.entry_points.extend(&p.entry_points);
         out.entry_points.push(p.entry);
+        out.init_entries.extend(&p.init_entries);
         out.landing_pads.extend(&p.landing_pads);
         out.relocs_applied += p.relocs_applied;
         for (k, v) in &p.relocs_unhandled {
@@ -300,6 +301,20 @@ fn process_dynamic(img: &mut Image) {
             && v != 0
         {
             img.entry_points.push(img.base + v as u64);
+            img.init_entries.push(img.base + v as u64);
+        }
+    }
+    // What the loader calls when the module starts and ends: DT_INIT_ARRAY
+    // and DT_FINI_ARRAY (relocated pointers), for `unused_modules`.
+    for (at, size) in [(25u32, 27u32), (26, 28)] {
+        if let (Some(&o), Some(&n)) = (tags.get(&at), tags.get(&size)) {
+            for k in 0..n / 4 {
+                if let Some(v) = rd32(&img.mem, o as usize + 4 * k as usize)
+                    && v != 0
+                {
+                    img.init_entries.push(v as u64);
+                }
+            }
         }
     }
     let rel = |o: usize| rd32(&img.mem, mod0 + o).map(|v| (mod0 as i64 + v as i32 as i64) as u64);

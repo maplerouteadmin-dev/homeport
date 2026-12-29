@@ -332,6 +332,17 @@ pub mod guest {
     }
     /// `n` bytes at `a`, zeros where unmapped (as the kernel's reads give).
     pub fn read_vec(m: *mut u8, a: u64, n: usize) -> Vec<u8> {
+        // Copied without zeroing first: every recorded command that points
+        // somewhere comes here, on the title's own thread (35,000 a frame in
+        // Animal Crossing), and zeroed allocations showed in its profile.
+        if n > 0 && crate::memory::mapped_now(a, n as u64) && crate::envs::ab() {
+            let mut v = Vec::with_capacity(n);
+            unsafe {
+                std::ptr::copy_nonoverlapping(m.add(a as usize), v.as_mut_ptr(), n);
+                v.set_len(n);
+            }
+            return v;
+        }
         let mut v = vec![0u8; n];
         if n > 0 && crate::memory::mapped_now(a, n as u64) {
             unsafe { std::ptr::copy_nonoverlapping(m.add(a as usize), v.as_mut_ptr(), n) };
@@ -351,6 +362,10 @@ pub trait CallArgs {
     fn farg(&self, i: usize) -> f32;
     fn r64(&self, addr: u64) -> u64;
     fn read_vec(&self, addr: u64, n: usize) -> Vec<u8>;
+    /// As `read_vec`, small reads kept inline (recorded commands' data).
+    fn read_small(&self, addr: u64, n: usize) -> crate::nvn::OpData {
+        crate::nvn::OpData::from_vec(self.read_vec(addr, n))
+    }
 }
 
 impl CallArgs for Call<'_> {
@@ -387,6 +402,13 @@ impl CallArgs for Args<'_> {
     fn read_vec(&self, addr: u64, n: usize) -> Vec<u8> {
         guest::read_vec(self.m, addr, n)
     }
+    fn read_small(&self, addr: u64, n: usize) -> crate::nvn::OpData {
+        if n > 0 && crate::memory::mapped_now(addr, n as u64) && crate::envs::ab() {
+            crate::nvn::OpData::from_slice(unsafe { std::slice::from_raw_parts(self.m.add(addr as usize), n) })
+        } else {
+            crate::nvn::OpData::from_vec(guest::read_vec(self.m, addr, n))
+        }
+    }
 }
 
 #[derive(Default)]
@@ -422,8 +444,10 @@ impl Hle {
         crate::totk_pick::install(&mut h);
         crate::smo::install(&mut h);
         crate::fiber::install(&mut h);
+        crate::hagi::install(&mut h);
         crate::quirks::install_hooks(&mut h);
         crate::vkhle::install(&mut h);
+        crate::jit::install(&mut h);
         h
     }
 

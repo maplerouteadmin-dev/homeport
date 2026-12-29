@@ -98,6 +98,30 @@ static DEAD: std::sync::LazyLock<Mutex<std::collections::HashSet<usize>>> = std:
 /// The entry (the SDK's fiber trampoline) of each running fiber, by its Cpu.
 static ENTRIES: std::sync::LazyLock<Mutex<HashMap<usize, u64>>> = std::sync::LazyLock::new(Default::default);
 
+/// The body of a host fiber made by `spawn_host`.
+pub type HostBody = Box<dyn FnOnce()>;
+
+/// A new host fiber that runs `body` once switched to (`switch_host`). The
+/// body must never return: it ends by switching away for good.
+pub fn spawn_host(body: HostBody) -> usize {
+    os::create_fn(Box::new(body))
+}
+
+/// This thread's host fiber now.
+pub fn current_host() -> usize {
+    os::current()
+}
+
+/// Frees a host fiber made by `spawn_host` that will never run again.
+pub fn delete_host(f: usize) {
+    os::delete(f)
+}
+
+/// Switches this thread to host fiber `to`; returns when switched back.
+pub fn switch_host(to: usize) {
+    os::switch(to)
+}
+
 /// What a new host fiber starts with.
 struct Start {
     cpu: Box<Cpu>,
@@ -411,6 +435,18 @@ mod os {
         assert!(!f.is_null(), "CreateFiber failed");
         f as usize
     }
+
+    unsafe extern "system" fn entry_fn(p: *mut c_void) {
+        let f = unsafe { Box::from_raw(p as *mut super::HostBody) };
+        (*f)();
+        unreachable!("a host fiber's body returned");
+    }
+
+    pub fn create_fn(f: Box<super::HostBody>) -> usize {
+        let f = unsafe { CreateFiber(HOST_STACK, Some(entry_fn), Box::into_raw(f) as *const c_void) };
+        assert!(!f.is_null(), "CreateFiber failed");
+        f as usize
+    }
 }
 
 #[cfg(unix)]
@@ -477,6 +513,27 @@ mod os {
             ctx.uc.uc_stack.ss_size = HOST_STACK;
             ctx.uc.uc_link = std::ptr::null_mut();
             let f: extern "C" fn(u32, u32) = entry;
+            libc::makecontext(&mut ctx.uc, std::mem::transmute::<extern "C" fn(u32, u32), extern "C" fn()>(f), 2, p as u32, (p >> 32) as u32);
+        }
+        Box::into_raw(ctx) as usize
+    }
+
+    extern "C" fn entry_fn(lo: u32, hi: u32) {
+        let p = ((hi as usize) << 32) | lo as usize;
+        let f = unsafe { Box::from_raw(p as *mut super::HostBody) };
+        (*f)();
+        unreachable!("a host fiber's body returned");
+    }
+
+    pub fn create_fn(body: Box<super::HostBody>) -> usize {
+        let mut ctx = Box::new(Ctx { uc: unsafe { std::mem::zeroed() }, _stack: vec![0u8; HOST_STACK] });
+        let p = Box::into_raw(body) as usize;
+        unsafe {
+            libc::getcontext(&mut ctx.uc);
+            ctx.uc.uc_stack.ss_sp = ctx._stack.as_mut_ptr() as *mut libc::c_void;
+            ctx.uc.uc_stack.ss_size = HOST_STACK;
+            ctx.uc.uc_link = std::ptr::null_mut();
+            let f: extern "C" fn(u32, u32) = entry_fn;
             libc::makecontext(&mut ctx.uc, std::mem::transmute::<extern "C" fn(u32, u32), extern "C" fn()>(f), 2, p as u32, (p >> 32) as u32);
         }
         Box::into_raw(ctx) as usize

@@ -1,9 +1,11 @@
 [package]
 name = "swrc-runtime"
-version = "0.4.16"
+version = "0.4.17"
 edition = "2024"
 
 [dependencies]
+# Small inline buffers (a recorded command's data without a heap allocation).
+smallvec = { version = "1", features = ["union", "const_generics"] }
 # Pure-Rust Opus decoder (hwopus).
 opus1 = "0.3"
 # nn::movie: VP8/VP9 (vendored libvpx) and Vorbis (pure Rust).

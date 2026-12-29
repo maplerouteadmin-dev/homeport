@@ -496,8 +496,8 @@ fn sampler_now(c: &impl crate::hle::CallArgs, handle: u64) -> [u8; 32] {
 }
 
 /// What to copy when a draw-state command is recorded (None: not one).
-pub fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Option<Vec<u8>> {
-    let read = |a: u64, n: usize| if a == 0 { vec![0u8; n] } else { c.read_vec(a, n) };
+pub fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Option<super::cmd::OpData> {
+    let read = |a: u64, n: usize| if a == 0 { smallvec::smallvec![0u8; n] } else { c.read_small(a, n) };
     let n = |i: usize| (c.arg(i) as usize).min(64);
     Some(match name {
         "nvnCommandBufferBindProgram" => read(c.arg(1), PROGRAM_CAPTURE),
@@ -506,11 +506,12 @@ pub fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Option<Vec<u8>> {
         "nvnCommandBufferBindVertexBuffers" => read(c.arg(3), 16 * n(2)),
         "nvnCommandBufferBindTransformFeedbackBuffers" => read(c.arg(3), 16 * n(2)),
         "nvnCommandBufferBindUniformBuffers" | "nvnCommandBufferBindStorageBuffers" => read(c.arg(4), 16 * n(3)),
-        "nvnCommandBufferBindTexture" if sampler_snapshot() => sampler_now(c, c.arg(3)).to_vec(),
+        "nvnCommandBufferBindTexture" if sampler_snapshot() => super::cmd::OpData::from_slice(&sampler_now(c, c.arg(3))),
         "nvnCommandBufferBindTextures" if sampler_snapshot() => {
             let mut d = read(c.arg(4), 8 * n(3));
             for i in 0..n(3) {
-                d.extend(sampler_now(c, u64_at(&d, 8 * i)));
+                let s = sampler_now(c, u64_at(&d, 8 * i));
+                d.extend_from_slice(&s);
             }
             d
         }
@@ -527,13 +528,13 @@ pub fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Option<Vec<u8>> {
         "nvnCommandBufferSetTexturePool" | "nvnCommandBufferSetSamplerPool" => {
             let p = c.arg(1);
             if p == 0 {
-                vec![0; 16]
+                smallvec::smallvec![0; 16]
             } else {
                 let base = c.r64(c.r64(p) + mp::MEM) + c.r64(p + 8);
                 if name == "nvnCommandBufferSetSamplerPool" {
                     RECORD_SAMPLER_POOL.store(base, Ordering::Relaxed);
                 }
-                [base.to_le_bytes(), c.r64(p + 0x10).to_le_bytes()].concat()
+                super::cmd::OpData::from_slice(&[base.to_le_bytes(), c.r64(p + 0x10).to_le_bytes()].concat())
             }
         }
         _ => return None,
@@ -3196,7 +3197,7 @@ mod capture_tests {
         };
         s.vertex_buffers[2] = (0x1000, 0x100);
         s.tfb_buffers[0] = (0x8000, 0x1000);
-        let op = Op { kind: K::DrawArrays, name: "DrawArrays".into(), x: [0; 8], f: [0.0; 8], data: Vec::new() };
+        let op = Op { kind: K::DrawArrays, name: "DrawArrays".into(), x: [0; 8], f: [0.0; 8], data: crate::nvn::OpData::new() };
         // The same buffer's start, written before; memory nobody uses.
         assert!(!touches(&s, &op, &[(0x8000, 0x40), (0x5000, 0x100)]));
         // Where it writes next, and what it reads.

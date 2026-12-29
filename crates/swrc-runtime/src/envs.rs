@@ -51,3 +51,20 @@ macro_rules! env_flag {
         *F.get_or_init(|| $crate::envs::flag($name))
     }};
 }
+
+/// SWRC_AB=<from>:<frames>: for measuring a change inside ONE run (the PC's
+/// load moves fps between runs): from presented frame <from> on, the change
+/// is on for <frames> frames, off for <frames>, and so on. Without it, or
+/// before <from>, `ab()` says on. (Debugging only.)
+pub fn ab() -> bool {
+    static V: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    let Some((from, n)) = *V.get_or_init(|| {
+        let v = var("SWRC_AB")?;
+        let (a, b) = v.split_once(':')?;
+        Some((a.trim().parse().ok()?, b.trim().parse::<u64>().ok()?.max(1)))
+    }) else {
+        return true;
+    };
+    let f = crate::nvn::presents();
+    f < from || ((f - from) / n).is_multiple_of(2)
+}

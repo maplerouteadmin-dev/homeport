@@ -149,6 +149,13 @@ fn extract(args: &Nros) -> Result<()> {
     Ok(())
 }
 
+/// An .nrolz file's NRO: a big-endian size, then one LZ4 block of that size.
+fn unpack_nrolz(data: &[u8]) -> Option<Vec<u8>> {
+    let size = u32::from_be_bytes(data.get(..4)?.try_into().ok()?) as usize;
+    let out = lz4_flex::block::decompress(data.get(4..)?, size).ok()?;
+    (out.len() == size && out.get(0x10..0x14) == Some(b"NRO0")).then_some(out)
+}
+
 /// A game without a data.arc: Civilization VII has its NRO as a file of its
 /// RomFS, Mario Golf: Super Rush packed in `main`. Nothing to do for a game that registers no NROs.
 fn run_packed(args: &Nros) -> Result<()> {
@@ -158,7 +165,16 @@ fn run_packed(args: &Nros) -> Result<()> {
         println!("No data.arc or .nrr files in {}: no NROs to extract.", args.romfs.display());
         return Ok(());
     }
-    let loose = registered_files(read_romfs_files(&args.romfs, "nro")?, &registered);
+    let mut files = read_romfs_files(&args.romfs, "nro")?;
+    // Super Mario Sunshine (Super Mario 3D All-Stars) keeps its translated
+    // game code as an LZ4-compressed NRO (.nrolz: the size big-endian, then
+    // one LZ4 block), which its emulator unpacks before loading it.
+    for f in read_romfs_files(&args.romfs, "nrolz")? {
+        if let Some(data) = unpack_nrolz(&f.data) {
+            files.push(NrrFile { name: f.name, data });
+        }
+    }
+    let loose = registered_files(files, &registered);
     if !loose.is_empty() {
         write_nrrs(&args.out, &nrrs)?;
         let mut metadata = Vec::new();

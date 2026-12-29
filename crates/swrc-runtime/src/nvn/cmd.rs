@@ -30,8 +30,13 @@ pub struct Op {
     pub kind: K,
     pub x: [u64; 8],
     pub f: [f32; 8],
-    pub data: Vec<u8>,
+    pub data: OpData,
 }
+
+/// A recorded command's data: most are a few dozen bytes (bindings,
+/// states), kept inline instead of one heap allocation per command (the
+/// title's own thread records ~35,000 a frame in Animal Crossing).
+pub type OpData = smallvec::SmallVec<[u8; 48]>;
 
 #[cfg(test)]
 mod crop_tests {
@@ -1049,6 +1054,10 @@ fn pace(interval: u32) {
     let from = *UNPACED_FROM.get_or_init(|| crate::envs::var("SWRC_UNPACED_FROM").and_then(|v| v.parse().ok()).unwrap_or(u64::MAX));
     let shown = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
     if shown < until || shown >= from {
+        // Unpaced from a frame (headroom runs): frame times still counted.
+        if shown >= from {
+            frame_time_histogram();
+        }
         return;
     }
     crate::headroom::interval(interval);
@@ -1225,26 +1234,26 @@ fn h(f: impl Fn(&mut Call) + Send + Sync + 'static) -> Handler {
 }
 
 /// Copies what a recorded command points to.
-fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Vec<u8> {
+fn capture(c: &impl crate::hle::CallArgs, name: &str) -> OpData {
     if let Some(d) = super::draw::capture(c, name) {
         return d;
     }
-    let read = |a: u64, n: usize| if a == 0 { vec![0u8; n] } else { c.read_vec(a, n) };
+    let read = |a: u64, n: usize| if a == 0 { smallvec::smallvec![0u8; n] } else { c.read_small(a, n) };
     match name {
         // SetRenderTargets(cmd, n, const NVNtexture *const *colors, views, depth, depth view):
         // the colour textures, then the depth texture.
         "nvnCommandBufferSetRenderTargets" => {
             let n = (c.arg(1) as usize).min(8);
             let (list, views) = (c.arg(2), c.arg(3));
-            let mut out = Vec::new();
+            let mut out = OpData::new();
             for i in 0..n as u64 {
                 let t = if list == 0 { 0 } else { super::ptr_at(c, list, i) };
                 let v = if views == 0 { 0 } else { super::ptr_at(c, views, i) };
-                out.extend(read(t, TEXTURE_CAPTURE));
-                out.extend(read(v, VIEW_CAPTURE));
+                out.extend_from_slice(&read(t, TEXTURE_CAPTURE));
+                out.extend_from_slice(&read(v, VIEW_CAPTURE));
             }
-            out.extend(read(c.arg(4), TEXTURE_CAPTURE));
-            out.extend(read(c.arg(5), VIEW_CAPTURE));
+            out.extend_from_slice(&read(c.arg(4), TEXTURE_CAPTURE));
+            out.extend_from_slice(&read(c.arg(5), VIEW_CAPTURE));
             out
         }
         // ClearColor{,i,ui}(cmd, index, const T *rgba, mask)
@@ -1260,31 +1269,31 @@ fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Vec<u8> {
         // copies from each level into the next).
         "nvnCommandBufferCopyTextureToTexture" => {
             let mut out = read(c.arg(1), TEXTURE_CAPTURE);
-            out.extend(read(c.arg(3), REGION));
-            out.extend(read(c.arg(4), TEXTURE_CAPTURE));
-            out.extend(read(c.arg(6), REGION));
-            out.extend(read(c.arg(2), VIEW_CAPTURE));
-            out.extend(read(c.arg(5), VIEW_CAPTURE));
+            out.extend_from_slice(&read(c.arg(3), REGION));
+            out.extend_from_slice(&read(c.arg(4), TEXTURE_CAPTURE));
+            out.extend_from_slice(&read(c.arg(6), REGION));
+            out.extend_from_slice(&read(c.arg(2), VIEW_CAPTURE));
+            out.extend_from_slice(&read(c.arg(5), VIEW_CAPTURE));
             out
         }
         // Downsample(cmd, const NVNtexture *src, const NVNtexture *dst)
         "nvnCommandBufferDownsample" => {
             let mut out = read(c.arg(1), TEXTURE_CAPTURE);
-            out.extend(read(c.arg(2), TEXTURE_CAPTURE));
+            out.extend_from_slice(&read(c.arg(2), TEXTURE_CAPTURE));
             out
         }
         // CopyTextureToBuffer(cmd, src, src view, src region, dst, flags)
         "nvnCommandBufferCopyTextureToBuffer" => {
             let mut out = read(c.arg(1), TEXTURE_CAPTURE);
-            out.extend(read(c.arg(3), REGION));
-            out.extend(read(c.arg(2), VIEW_CAPTURE));
+            out.extend_from_slice(&read(c.arg(3), REGION));
+            out.extend_from_slice(&read(c.arg(2), VIEW_CAPTURE));
             out
         }
         // CopyBufferToTexture(cmd, src, dst, dst view, dst region, flags)
         "nvnCommandBufferCopyBufferToTexture" => {
             let mut out = read(c.arg(2), TEXTURE_CAPTURE);
-            out.extend(read(c.arg(4), REGION));
-            out.extend(read(c.arg(3), VIEW_CAPTURE));
+            out.extend_from_slice(&read(c.arg(4), REGION));
+            out.extend_from_slice(&read(c.arg(3), VIEW_CAPTURE));
             out
         }
         // CallCommands / CopyCommands(cmd, count, const NVNcommandHandle *handles)
@@ -1292,12 +1301,12 @@ fn capture(c: &impl crate::hle::CallArgs, name: &str) -> Vec<u8> {
         // ClearTexture{,i,ui}(cmd, texture, view, region, const T *color, mask)
         "nvnCommandBufferClearTexture" | "nvnCommandBufferClearTexturei" | "nvnCommandBufferClearTextureui" => {
             let mut out = read(c.arg(1), TEXTURE_CAPTURE);
-            out.extend(read(c.arg(3), REGION));
-            out.extend(read(c.arg(4), 16));
-            out.extend(read(c.arg(2), VIEW_CAPTURE));
+            out.extend_from_slice(&read(c.arg(3), REGION));
+            out.extend_from_slice(&read(c.arg(4), 16));
+            out.extend_from_slice(&read(c.arg(2), VIEW_CAPTURE));
             out
         }
-        _ => Vec::new(),
+        _ => OpData::new(),
     }
 }
 
@@ -1594,7 +1603,7 @@ fn bound_now(c: &Exec, op: &Op) -> Op {
         kind: K::of(name),
         x: op.x,
         f: op.f,
-        data,
+        data: OpData::from_vec(data),
     }
 }
 
@@ -2374,7 +2383,7 @@ mod deferred_tests {
             k: ExecK { mem: mem.view(), hle: Reports, system: k.registry.system.clone() },
         };
         let name = "nvnCommandBufferBindTexturesDeferred";
-        let op = Op { name: name.into(), kind: K::of(name), x: [0, 1, 2, 3, LIST, 0, 0, 0], f: [0.0; 8], data: Vec::new() };
+        let op = Op { name: name.into(), kind: K::of(name), x: [0, 1, 2, 3, LIST, 0, 0, 0], f: [0.0; 8], data: crate::nvn::OpData::new() };
         assert_eq!(op.kind, K::BindDeferred);
         // Filled in after the bind was recorded.
         for i in 0..3u64 {
@@ -2384,7 +2393,7 @@ mod deferred_tests {
         assert_eq!(now.kind, K::BindTextures);
         assert_eq!(now.x, op.x);
         let want: Vec<u8> = (0..3u64).flat_map(|i| (0x100 + i).to_le_bytes()).collect();
-        assert_eq!(now.data, want);
+        assert_eq!(now.data.as_slice(), want.as_slice());
         let name = "nvnCommandBufferBindUniformBuffersDeferred";
         let now = bound_now(&c, &Op { name: name.into(), kind: K::of(name), ..op });
         assert_eq!((now.kind, now.data.len()), (K::BindUniformBuffers, 48));

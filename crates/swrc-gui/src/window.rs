@@ -725,8 +725,10 @@ impl SwrcApp {
         self.seen_nsp.clear();
         self.seen_extras.clear();
         self.save_note.clear();
-        self.found_saves.clear();
+        self.forget_found_saves();
         self.save_source.clear();
+        self.save_picked.clear();
+        self.save_waiting = None;
     }
 
     /// The game in `folder` was just prepared: on to its page.

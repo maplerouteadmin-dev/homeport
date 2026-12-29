@@ -68,6 +68,13 @@ const SUPER_MARIO_GALAXY: u64 = 0x0100_99C0_22B9_6000;
 /// Super Mario Galaxy 2 (Nintendo Switch, 2025; update 1.3.1): the same
 /// emulator as Super Mario Galaxy.
 const SUPER_MARIO_GALAXY_2: u64 = 0x0100_FD80_22DA_A000;
+/// Super Mario 3D All-Stars (update 1.1.4): a launcher (...000) and three
+/// programs, each an emulator drawing through Vulkan (vkhle.rs): Super Mario
+/// 64 (...001), Super Mario Sunshine (...002, the Wii emulator's GameCube
+/// side) and Super Mario Galaxy (...003, 32-bit).
+const SM3DAS_64: u64 = 0x0100_4990_0F54_6001;
+const SM3DAS_SUNSHINE: u64 = 0x0100_4990_0F54_6002;
+const SM3DAS_GALAXY: u64 = 0x0100_4990_0F54_6003;
 /// Groove Coaster Future Performers (Unity; update 1.0.15).
 const GROOVE_COASTER_FP: u64 = 0x0100_3F80_212D_8000;
 /// Golf Story (Unity; update 1.0.1).
@@ -690,12 +697,17 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // middle of a render pass (barriers and vkCmdCopyImage between two
         // draws). The console's driver takes that; a PC's loses the device.
         crate::vkhle::set_split_passes(true);
+        // Its vertex shaders pick one of four matrix buffers per vertex
+        // (skinned models): marked NonUniform, or AMD's GPUs (the Steam
+        // Deck) take the first vertex's buffer for 32 or 64 of them and
+        // tear Mario and the Toads across the screen.
+        crate::vkhle::nonuniform::set(true);
         // The star pointer is aimed by turning the controller: the right
         // stick turns it (input.rs stick_gyro), slowly enough to stop on a
         // button: the picture is about 27 degrees wide for it. The game's R
         // centres it.
         crate::input::stick_gyro_at(0.07);
-        k.log_line("[quirks] Super Mario Galaxy 1 and 2: render passes are split around the texture uploads inside them".to_string());
+        k.log_line("[quirks] Super Mario Galaxy 1 and 2: render passes are split around the texture uploads inside them; matrix buffer arrays marked NonUniform".to_string());
     }
     if k.program_id == GOLF_STORY {
         // Unity again: with a controller shown as Pro Controller and Joy-Con
@@ -703,6 +715,30 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // handheld mode it played. One style per controller, as Sports Story.
         crate::input::single_style();
         k.log_line("[quirks] Golf Story: one npad style per controller".to_string());
+    }
+    if matches!(k.program_id, SM3DAS_64 | SM3DAS_SUNSHINE | SM3DAS_GALAXY) {
+        // Each game starts its pause menu (a page of HTML, shown with -)
+        // hidden when it starts and keeps it open; closed at once, it was
+        // started again and again.
+        if !crate::env_flag!("SWRC_SM3DAS_NO_HOLD") {
+            crate::services::applet::set_held_page("launcher_pause_menu.htdocs/");
+            k.log_line("[quirks] Super Mario 3D All-Stars: the pause menu page stays open, hidden (SWRC_SM3DAS_NO_HOLD=1: off)".to_string());
+        }
+    }
+    if k.program_id == SM3DAS_64 {
+        // Super Mario 64 records texture barriers into its setup command
+        // buffer after ending and submitting it (vkhle.rs `recording`).
+        crate::vkhle::set_rebegin(true);
+    }
+    if matches!(k.program_id, SM3DAS_SUNSHINE | SM3DAS_GALAXY) {
+        // The Wii emulator of Super Mario Galaxy (2025), in its older form:
+        // texture uploads inside render passes, as there.
+        crate::vkhle::set_split_passes(true);
+        k.log_line("[quirks] Super Mario 3D All-Stars (Sunshine, Galaxy): render passes are split around the texture uploads inside them".to_string());
+    }
+    if k.program_id == SM3DAS_GALAXY {
+        // The star pointer, as in Super Mario Galaxy (2025).
+        crate::input::stick_gyro_at(0.07);
     }
     if k.program_id == SUPER_MARIO_RPG {
         // Unity again: it asks for each npad's vibration devices with its

@@ -49,13 +49,20 @@ fn hex(b: &[u8]) -> String {
 /// MapManualLoadModuleMemory(pid, nro_address, nro_size, bss_address, bss_size).
 fn map_nro(ctx: &mut Ctx, req: &Request) -> Reply {
     let (nro_addr, nro_size, bss_size) = (req.arg_u64(8), req.arg_u64(16), req.arg_u64(32));
-    let head = match ctx.mem.read_vec(nro_addr, 0x60) {
-        Ok(h) => h,
-        Err(e) => return Reply::err(e),
-    };
+    match map_late_nro(ctx.mem, ctx.log, nro_addr, nro_size, bss_size) {
+        Ok(base) => Reply::ok().u64(base),
+        Err(e) => Reply::err(e),
+    }
+}
+
+/// Maps the NRO the program read to `nro_addr` where it was recompiled
+/// (found by its module ID) and copies it there: its base, or the error.
+/// Also for jit.rs (a JIT plugin, which jit:u loads on the console).
+pub fn map_late_nro(mem: &mut crate::memory::GuestMemory, log: &mut Vec<String>, nro_addr: u64, nro_size: u64, bss_size: u64) -> Result<u64, u32> {
+    let head = mem.read_vec(nro_addr, 0x60)?;
     if head.get(0x10..0x14) != Some(b"NRO0") {
-        ctx.log.push(format!("[ro] LoadModule: no NRO at 0x{nro_addr:x}"));
-        return Reply::err(INVALID_NRO);
+        log.push(format!("[ro] LoadModule: no NRO at 0x{nro_addr:x}"));
+        return Err(INVALID_NRO);
     }
     let id = hex(&head[0x40..0x60]);
     let Some(m) = LATE.get().and_then(|l| l.iter().find(|m| m.module_id.as_deref() == Some(id.as_str()))) else {
@@ -63,30 +70,27 @@ fn map_nro(ctx: &mut Ctx, req: &Request) -> Reply {
         // SWRC_SAVE_NRO=<folder>: saved there as the title read it, for
         // `swrc recomp` (a title whose NRO `swrc nros` can't find).
         if let Some(dir) = crate::envs::var("SWRC_SAVE_NRO")
-            && let Ok(bytes) = ctx.mem.read_vec(nro_addr, nro_size as usize)
+            && let Ok(bytes) = mem.read_vec(nro_addr, nro_size as usize)
         {
             let file = std::path::Path::new(&dir).join(format!("{}.nro", &id[..16]));
             let saved = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, bytes));
-            ctx.log.push(format!("[ro] NRO saved to {}: {saved:?}", file.display()));
+            log.push(format!("[ro] NRO saved to {}: {saved:?}", file.display()));
         }
-        ctx.log.push(format!(
+        log.push(format!(
             "[ro] LoadModule: NRO {id} (0x{nro_size:x} bytes + 0x{bss_size:x} bss) was not recompiled with the game: \
              give it to `swrc recomp` (game/nro)"
         ));
-        return Reply::err(INVALID_NRO);
+        return Err(INVALID_NRO);
     };
     let end = (m.base + nro_size + bss_size).next_multiple_of(PAGE).max(m.data.1.next_multiple_of(PAGE));
     {
         let mapped = MAPPED.lock().unwrap();
         if mapped.iter().any(|(b, _)| *b == m.base) {
-            ctx.log.push(format!("[ro] LoadModule: {} is already mapped", m.name));
-            return Reply::err(INVALID_NRO);
+            log.push(format!("[ro] LoadModule: {} is already mapped", m.name));
+            return Err(INVALID_NRO);
         }
     }
-    let bytes = match ctx.mem.read_vec(nro_addr, nro_size as usize) {
-        Ok(b) => b,
-        Err(e) => return Reply::err(e),
-    };
+    let bytes = mem.read_vec(nro_addr, nro_size as usize)?;
     let segments = [
         (m.text, state::CODE_STATIC, perm::RX),
         (m.rodata, state::CODE_STATIC, perm::R),
@@ -99,22 +103,20 @@ fn map_nro(ctx: &mut Ctx, req: &Request) -> Reply {
         if stop == start {
             continue;
         }
-        if let Err(e) = ctx.mem.map(start, stop - start, st, pm) {
-            ctx.log.push(format!("[ro] LoadModule: mapping {} at 0x{start:x} failed (0x{e:x})", m.name));
-            let _ = ctx.mem.unmap(m.base, start - m.base);
-            return Reply::err(e);
+        if let Err(e) = mem.map(start, stop - start, st, pm) {
+            log.push(format!("[ro] LoadModule: mapping {} at 0x{start:x} failed (0x{e:x})", m.name));
+            let _ = mem.unmap(m.base, start - m.base);
+            return Err(e);
         }
         at = stop;
     }
-    if let Err(e) = ctx.mem.write(m.base, &bytes) {
-        return Reply::err(e);
-    }
+    mem.write(m.base, &bytes)?;
     MAPPED.lock().unwrap().push((m.base, at));
-    ctx.log.push(format!(
+    log.push(format!(
         "[ro] LoadModule: {} at 0x{:x} (0x{nro_size:x} bytes + 0x{bss_size:x} bss)",
         m.name, m.base
     ));
-    Reply::ok().u64(m.base)
+    Ok(m.base)
 }
 
 /// UnmapManualLoadModuleMemory(pid, address).

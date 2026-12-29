@@ -437,6 +437,21 @@ pub fn set_page_notice(path: &'static str, text: &'static str) {
     PAGE_NOTICES.lock().unwrap_or_else(|e| e.into_inner()).push((path, text));
 }
 
+/// Pages a title starts hidden when it starts and keeps open, to show at
+/// once later (Super Mario 3D All-Stars' pause menu): such a page stays open
+/// here until the game ends it or brings it forward (the player paused),
+/// which closes it as if the player had resumed. Closed at once, the game
+/// started it again and again.
+static HELD_PAGES: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+
+pub fn set_held_page(path: &'static str) {
+    HELD_PAGES.lock().unwrap_or_else(|e| e.into_inner()).push(path);
+}
+
+fn held_page(path: &str) -> bool {
+    HELD_PAGES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| path.starts_with(p))
+}
+
 fn page_notice(path: &str) -> Option<&'static str> {
     let notices = PAGE_NOTICES.lock().unwrap_or_else(|e| e.into_inner());
     notices.iter().find(|a| path.starts_with(a.0)).map(|a| a.1)
@@ -699,6 +714,8 @@ struct LibraryApplet {
     started: bool,
     /// The keyboard in its inline form, which runs beside the game.
     inline: Option<inline_keyboard::Session>,
+    /// A held page (`set_held_page`) that is open.
+    held: bool,
 }
 
 impl LibraryApplet {
@@ -710,6 +727,7 @@ impl LibraryApplet {
             output: Arc::new(Mutex::new(VecDeque::new())),
             started: false,
             inline: None,
+            held: false,
         }
     }
 
@@ -838,6 +856,11 @@ impl Service for LibraryApplet {
                     let args = recent.back().map(|d| d.lock().unwrap_or_else(|e| e.into_inner()).clone());
                     drop(recent);
                     if let Some(page) = args.filter(|a| a.len() == 0x2000).and_then(|a| page_path(&a)) {
+                        if held_page(&page) {
+                            ctx.log.push(format!("[swrc] applet: the page \"{page}\" is held open, hidden"));
+                            self.held = true;
+                            return Reply::ok();
+                        }
                         ctx.log.push(format!("[swrc] applet: the page \"{page}\" can't be shown: closed"));
                         // A page listed in quirks.rs: the player is told, in
                         // a box over the game, and the page closes when they
@@ -917,6 +940,16 @@ impl Service for LibraryApplet {
                         if super::mii::profile_mii() { "the player's Mii" } else { "cancelled (no Mii)" }
                     ));
                 }
+                self.out.signal();
+                self.finished.signal();
+                Reply::ok()
+            }
+            // RequestExit / Terminate, and RequestForAppletToGetForeground:
+            // a held page closes (as if the player had left it).
+            20 | 25 | 150 if self.held => {
+                self.held = false;
+                ctx.log.push(format!("[swrc] applet: held page closed (command {})", req.cmd));
+                self.output.lock().unwrap_or_else(|e| e.into_inner()).push_back(vec![0u8; 0x1010]);
                 self.out.signal();
                 self.finished.signal();
                 Reply::ok()

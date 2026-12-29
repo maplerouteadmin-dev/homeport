@@ -1214,6 +1214,21 @@ unsafe extern "system" fn handler(ep: *mut windows_sys::Win32::System::Diagnosti
         _ => "integer division fault".to_string(),
     };
     let func = function_at(&info.map, rva as u64).unwrap_or_else(|| format!("game module +0x{rva:x}"));
+    // The module the address is in, when it isn't the game's (a driver
+    // loaded right after it can be within reach of the check above).
+    let func = {
+        use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
+        let mut module = std::ptr::null_mut();
+        let mut name = [0u16; 260];
+        let ok = unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, rip as *const u16, &mut module) };
+        if ok != 0 && module as usize != info.module_base {
+            let n = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), 260) } as usize;
+            let file = String::from_utf16_lossy(&name[..n]);
+            format!("{}+0x{:x}", file.rsplit('\\').next().unwrap_or("?"), rip - module as usize)
+        } else {
+            func
+        }
+    };
     let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
     eprintln!("swrc: host crash in recompiled code: {what}, in {func}, on thread {thread}");
     let kind = match code {

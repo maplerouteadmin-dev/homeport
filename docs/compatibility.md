@@ -75,15 +75,16 @@ Played a game further than this page says? Tell us in #test-reports on
 | Pokémon FireRed and LeafGreen (Nintendo Switch) | 1.0.0 (no update), every language | 🟡 60 fps | 🟡 60 fps |
 | Pokémon: Let's Go, Pikachu! / Let's Go, Eevee! | 1.0.2 (update needed) | 🟡 30 fps | 🟡 30 fps |
 | Tokyo Mirage Sessions #FE Encore | 1.0.0 (no update) | 🟡 30 fps; tested through meeting Tsubasa and the audition into the first Idolasphere; first battle not yet tested, please report | 🟡 30 fps (a short check) |
-| Super Mario Galaxy (Nintendo Switch, 2025) | 1.3.1 (update needed) | 🟡 60 fps; tested into the Star Festival | Not tested yet (Galaxy 2, the same program, starts at 60 fps) |
+| Super Mario Galaxy (Nintendo Switch, 2025) | 1.3.1 (update needed) | 🟡 60 fps; tested into the Star Festival | 🟡 60 fps in the Star Festival (from 0.4.17; torn characters before) |
 | Super Mario Galaxy 2 (Nintendo Switch, 2025) | 1.3.1 (update needed) | 🟡 60 fps; tested through the opening level | 🟡 60 fps to the file select (a short check) |
 | Xenoblade Chronicles 3 | 3.0.0 (update needed), Expansion Pass | 🟡 30 fps | 🟡 A save loads into the world at 21-30 fps (a short check); longer play not tested yet, please report |
 | Golf Story | 1.0.1 (update needed) | 🟡 60 fps | Not tested yet |
 | Kirby's Return to Dream Land Deluxe | 1.0.0 (no update) | 🟡 60 fps; tested from the opening into Stage 1-1 | Not tested |
 | The Legend of Zelda: Tears of the Kingdom | 1.5.0 (update needed) | 🟡 30 fps; tested from the opening and on Great Sky Island | Not tested |
 | Ultra Street Fighter II: The Final Challengers | 1.1.1 (update needed) | 🟡 60 fps; tested: an Arcade fight, Versus with two players, options kept | Not tested yet |
-| Super Mario Maker 2 | 3.0.3 (update needed) | 🟡 60 fps; tested Course Maker and Story Mode's first job | Not tested |
+| Super Mario Maker 2 | 3.0.3 (update needed) | 🟡 60 fps; tested Course Maker and Story Mode's first job | 🟡 Works very well (a player's report on 0.4.16) |
 | Splatoon 3 | 12.0.1 (update needed) | 🟡 about 60 fps; tested into the opening tutorial; offline only | Not tested |
+| Super Mario 3D All-Stars | 1.1.4 (update needed) | 🟡 Sunshine 30 fps, Galaxy 60 fps; Super Mario 64 30 fps from the menu to the castle's hall (lightly tested) | Not tested yet |
 
 Below, each game in more detail.
 
@@ -772,8 +773,9 @@ Below, each game in more detail.
   walking around the Star Festival, and continuing the file after a
   restart. Until the game reaches its first save point, continuing a new
   file starts the opening again, as on the Switch.
-- **Steam Deck:** not tested yet. Super Mario Galaxy 2, the same program,
-  reaches its file select there at 60 fps.
+- **Steam Deck:** 🟡 60 fps in the Star Festival (a short check). Up to
+  0.4.16 Mario, the Toads and other moving characters were torn across
+  the screen there; fixed in 0.4.17.
 - **Starting:** every start shows "Initializing system..." while the game
   builds its graphics pipelines: a few seconds, longer the very first
   time. Nothing is left to build during play.
@@ -794,7 +796,8 @@ Below, each game in more detail.
   storybook opening level (the walk to the castle, Bowser's attack) and the
   first steps in front of the castle.
 - **Steam Deck:** 🟡 a short check: the title and the file select at 60 fps,
-  about 1.2 GB of graphics memory.
+  about 1.2 GB of graphics memory. It has the same torn-characters fix as
+  Super Mario Galaxy in 0.4.17 (not checked in play on the Deck yet).
 - **Starting:** every start shows "Initializing system..." while the game
   builds its graphics pipelines: about 10 seconds, about 45 the very first
   time. Nothing is left to build during play.
@@ -926,7 +929,8 @@ Below, each game in more detail.
   playing the course), the main menu, Story Mode's opening, talking to
   the Chief and the Taskmaster, the first job ("A Downhill Battle"),
   saving (the game saves by itself) and continuing after a restart.
-- **Steam Deck:** not tested yet.
+- **Steam Deck:** works very well, as a player reported on 0.4.16 (not
+  tested on our Deck).
 - **Known issues:** Course World, uploading and downloading courses need
   Nintendo's servers and don't work; the Coursebot says it couldn't
   retrieve uploaded courses, and Course World asks for a Maker avatar,
@@ -954,6 +958,30 @@ Below, each game in more detail.
 - **Not tested yet:** the end of the tutorial (the game writes its first
   save only then), saving and continuing, Splatsville, Hero Mode, Side
   Order. Please report how far you get.
+
+## Super Mario 3D All-Stars
+
+- **Title ID:** `010049900F546000`
+- **Version:** the 1.1.4 update (needed: the game alone isn't played yet).
+  The collection is a launcher and three programs; Prepare converts all
+  four, so it takes longer than most games.
+- **PC:** 🟡 In progress. The launcher menu runs at 60 fps.
+  - **Super Mario Sunshine:** 30 fps (the game's own speed). Tested: the
+    intro movie, the title, a new file and the start of Delfino Airstrip
+    (walking, jumping, swimming). On the file select, walk Mario under a
+    block with the stick, then press A to jump into it.
+  - **Super Mario Galaxy:** 60 fps. Tested: the file select, a new file
+    (icon), the storybook, walking through the Star Festival, and the file
+    still there after a restart. The star pointer is on the right stick
+    (R puts it back in the middle), as in the separate Super Mario Galaxy.
+  - **Super Mario 64 (new, lightly tested):** 30 fps (as made). Tested:
+    starting it from the menu, the title, a new file, Peach's letter, the
+    castle grounds and the castle's hall. Not tested yet: a course, saving
+    (the game saves when you collect a star).
+- **Steam Deck:** not tested yet.
+- **Not tested yet:** sound by ear, saving in Sunshine (it saves when you
+  collect a Shine Sprite), the pause menu's settings, everything after the
+  first area of each game.
 
 ---
 
