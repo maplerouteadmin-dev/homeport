@@ -14,6 +14,7 @@ pub mod headroom;
 pub mod hints;
 pub mod language;
 pub mod online_id;
+pub mod onebar;
 pub mod gamestats;
 pub mod scrub;
 pub mod shaderprep;

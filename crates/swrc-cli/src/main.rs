@@ -1816,6 +1816,12 @@ fn shaders(s: &Shaders) -> Result<()> {
     if let Some(t) = title {
         swrc_runtime::quirks::set_shader_keys(t);
     }
+    // The parts this step will do, for the one bar Homeport shows (about,
+    // until the counts are known: shader_plan).
+    let prebuilds = title.is_some_and(prebuild_wanted);
+    let computes = prebuilds && title.is_some_and(|t| PREBUILD_COMPUTE_TITLES.contains(&t));
+    let romfs_gb = fs::metadata(&s.romfs).map_or(1.0, |m| m.len() as f64 / 1e9);
+    plan(&shader_plan(romfs_gb, None, prebuilds, computes, None));
     // SWRC_ALIKE_OF=<folder of programs kept in play (SWRC_KEEP_SHADER_CODE:
     // <key>.bin, .ctl, .c1)>: prints "<key>\t<alike key>" for each (for a
     // game's list), and stops.
@@ -2591,6 +2597,8 @@ fn shaders(s: &Shaders) -> Result<()> {
     fs::create_dir_all(&s.out)?;
     let mut t = swrc_runtime::vk::shader::Translator::new(&s.out);
     let todo: Vec<_> = programs.iter().filter(|p| !cached(&p.key())).collect();
+    let listed = fs::read_to_string(s.out.join("pipelines.list")).map_or(0, |l| l.lines().count());
+    plan(&shader_plan(romfs_gb, Some(todo.len()), prebuilds, computes, Some(listed)));
     let (mut ok, mut failed) = (0, 0);
     let mut worked = false;
     // Programs alike (the same code, a word of the control section the
@@ -2699,6 +2707,8 @@ fn shaders(s: &Shaders) -> Result<()> {
             (!cached(&key) && seen.insert(key.clone())).then_some((p, extra, key))
         })
         .collect();
+    // The variants' count is known now, and the pack's.
+    plan(&[("shader variants", variants.len() as f64 * SECS_PER_TRANSLATION), ("shader pack", (programs.len() + variants.len()) as f64 * SECS_PER_PACKED)]);
     if !variants.is_empty() {
         let (mut ok, mut failed) = (0, 0);
         for (i, (p, extra, key)) in variants.iter().enumerate() {
@@ -2732,12 +2742,7 @@ fn shaders(s: &Shaders) -> Result<()> {
         }
         // Built here, a separate process: a driver that fails on one
         // fails this step's helper, not Prepare.
-        let wanted = match std::env::var("SWRC_PREBUILD").ok().as_deref() {
-            Some("0") => false,
-            Some(_) => true,
-            None => PREBUILD_TITLES.contains(&t),
-        };
-        if wanted && let Ok(exe) = std::env::current_exe() {
+        if prebuilds && let Ok(exe) = std::env::current_exe() {
             prebuild_guarded(&exe, &s.out, PREBUILD_COMPUTE_TITLES.contains(&t));
         }
         // This step's version for the game: Homeport runs it again when a
@@ -2853,6 +2858,64 @@ const PREBUILD_TITLES: &[u64] = &[
     swrc_runtime::quirks::UNICORN_OVERLORD, // 340 of 340 (23 s)
 ];
 
+/// Whether the shader step builds `title`'s pipelines ahead (`swrc
+/// prebuild`): PREBUILD_TITLES, or as SWRC_PREBUILD says (0: none).
+fn prebuild_wanted(title: u64) -> bool {
+    match std::env::var("SWRC_PREBUILD").ok().as_deref() {
+        Some("0") => false,
+        Some(_) => true,
+        None => PREBUILD_TITLES.contains(&title),
+    }
+}
+
+/// About how long the shader step's parts take, for one bar: Mario Tennis
+/// Aces on a PC (0.4.17, a 16-thread processor): 9,220 translations in
+/// 30 s and 6,619 variants in 23 s (3.3 ms each), 16,286 packed in 1.6 s,
+/// 12,960 pipelines and 16,275 libraries (counted six each: nvn::prebuild)
+/// in 104 s on 15 threads, about 14 ms of one thread each; the 2.4 GB RomFS
+/// looked through in 9 s.
+const SECS_PER_TRANSLATION: f64 = 0.0033;
+const SECS_PER_PACKED: f64 = 0.0001;
+const SECS_PER_GB_SCANNED: f64 = 4.0;
+/// A pipeline or a sixth of a library, on one thread.
+const SECS_PER_PIPELINE_UNIT: f64 = 0.014;
+
+/// The shader step's plan (swrc_profiles::onebar::SHADER_STEP's parts and
+/// seconds) from what is known: the RomFS's size, the translations to do
+/// (None: not yet known), whether pipelines are built ahead, and how many
+/// the game's list holds (None: not yet known).
+fn shader_plan(romfs_gb: f64, translations: Option<usize>, prebuilds: bool, computes: bool, listed: Option<usize>) -> Vec<(&'static str, f64)> {
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(1).max(1) as f64;
+    // Before the scan: as for Tennis's.
+    let (translations, variants) = match translations {
+        Some(n) => (n as f64 * SECS_PER_TRANSLATION, n as f64 * SECS_PER_TRANSLATION / 4.0),
+        None => (30.0, 8.0),
+    };
+    // A pipeline of the list and, with pipeline libraries, about one and a
+    // quarter libraries (Tennis: 16,275 for 12,960), six units each.
+    let pipelines = listed.map_or(100.0, |n| (n as f64 * 8.5 * SECS_PER_PIPELINE_UNIT / threads).max(2.0));
+    let ahead = |w: f64| if prebuilds { w } else { 0.0 };
+    vec![
+        ("shader archives", (romfs_gb * SECS_PER_GB_SCANNED).max(1.0)),
+        ("shaders", translations),
+        ("shader variants", variants),
+        ("shader pack", 2.0),
+        ("graphics driver", ahead(2.0)),
+        ("compute shaders", if computes { ahead(5.0) } else { 0.0 }),
+        ("pipelines", ahead(pipelines)),
+        ("pipeline cache", ahead(1.0)),
+    ]
+}
+
+/// The parts a step will do and about how long each takes, for the GUI's
+/// one bar (`SWRC_PROGRESS=1`): `@plan <part>=<seconds>;...` on stderr
+/// (swrc_profiles::onebar). A later plan changes the parts it names.
+fn plan(parts: &[(&str, f64)]) {
+    if std::env::var_os("SWRC_PROGRESS").is_some() {
+        eprintln!("@plan {}", swrc_profiles::onebar::plan_text(parts));
+    }
+}
+
 /// Of PREBUILD_TITLES, those whose compute shaders Prepare builds too
 /// (`swrc prebuild --computes`): Tomodachi Life's face paint editor makes
 /// 38 compute pipelines in the frame it opens (13 s on a Steam Deck the
@@ -2904,7 +2967,13 @@ fn prebuild(p: &Prebuild) -> Result<()> {
     // Before the first count: the graphics driver starts and reads its
     // cache (a few seconds on a Steam Deck).
     (report.lock().unwrap())("graphics driver", 0, 0);
-    let Some((built, total)) = swrc_runtime::nvn::prebuild(threads, p.computes, &|phase, done, total| (report.lock().unwrap())(phase, done as u64, total as u64)) else {
+    let Some((built, total)) = swrc_runtime::nvn::prebuild(threads, p.computes, &|phase, done, total| {
+        // The pipelines' count: how long they take, for the one bar.
+        if phase == "pipelines" && done == 0 {
+            plan(&[("pipelines", (total as f64 * SECS_PER_PIPELINE_UNIT / threads as f64).max(1.0))]);
+        }
+        (report.lock().unwrap())(phase, done as u64, total as u64)
+    }) else {
         println!("No Vulkan device: the game builds its graphics pipelines while it plays.");
         return Ok(());
     };
@@ -5587,6 +5656,9 @@ mod tests {
         use std::io::Read;
         let (mut all, mut found) = (0, 0);
         for (title, gz) in KNOWN_PIPELINES {
+            // (Keys as the game's own settings make them: Mario Tennis Aces'
+            // unsigned float variants, quirks::set_shader_keys.)
+            swrc_runtime::vk::shader::set_uflt_max_keys(*title == "0100bde00862a000");
             let mut text = String::new();
             flate2::read::GzDecoder::new(*gz).read_to_string(&mut text).unwrap();
             let (mut n, mut f) = (std::collections::HashSet::new(), std::collections::HashSet::new());

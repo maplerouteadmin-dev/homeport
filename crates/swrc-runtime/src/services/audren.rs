@@ -228,6 +228,7 @@ pub fn update(p: &Params, input: &[u8], frames: u64, eng: &mut Engine) -> Result
         if each >= 0xC0
             && let Some(section) = input.get(effects_in..effects_in + effects_size)
         {
+            eng.revision = revision_number(revision);
             eng.update_effects(section, each);
         }
         let at = HEADER + sizes[0] + sizes[1];

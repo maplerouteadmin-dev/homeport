@@ -1268,9 +1268,14 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     // sent while the saves come in, for players who only start games from
     // a shortcut and never open Homeport's window.
     let (early_tx, early) = std::sync::mpsc::channel::<()>();
+    let this_game = folder.clone();
     std::thread::spawn(move || {
         crate::gamestats::send_waiting();
         let _ = early_tx.send(());
+        // The work after a game whose Homeport was ended with it (Steam's
+        // Exit game) and no watcher finished: done now (this game's own
+        // goes after this session).
+        crate::afterplay::finish_left(Some(&this_game), false);
     });
     crate::net::not_copying(&folder)?;
     crate::net::settle(&folder);
@@ -1319,6 +1324,9 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
     let _ = early.recv_timeout(std::time::Duration::from_secs(2));
     let started = std::time::Instant::now();
     let before = Before::look(&folder);
+    // Its work after it, done however it ends (afterplay.rs): Steam's Exit
+    // game ends this process with the game, often before that work runs.
+    let pending = crate::afterplay::begin(&folder);
     let mut cmd = Command::new(&picked.exe);
     cmd.args(&picked.args)
         .current_dir(&folder)
@@ -1387,23 +1395,36 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
         Slots::finish_session(&folder, &played, secs, &before);
     }
     crate::net::set_playing(&folder, false);
-    let status = status.map_err(|e| format!("Could not start the game: {e}"))?;
+    let status = match status {
+        Ok(s) => s,
+        Err(e) => {
+            pending.map(crate::afterplay::Pending::done);
+            return Err(format!("Could not start the game: {e}"));
+        }
+    };
     crate::gamestats::after_play(&folder, status.into(), status.code(), &picked.version, secs);
-    crate::net::sync_now();
-    if let Some(root) = &sync {
-        let _ = crate::sync::push(&folder, root, &played);
-    }
-    // The pipelines it built, shared (when that's on), beside the rest: an
-    // unreachable server holds this up 3 seconds at most (below).
+    // The sends and syncs go to the watcher (afterplay.rs), outside Steam's
+    // reach: Steam's Exit game ends this process a moment after the game.
+    let handed = pending.as_ref().is_some_and(crate::afterplay::Pending::hand_over);
     let (sent_tx, sent) = std::sync::mpsc::channel::<()>();
-    let share = folder.clone();
-    std::thread::spawn(move || {
-        // The stats first: a few hundred bytes, and this process ends 3
-        // seconds after the game (the pipelines can take longer).
-        crate::gamestats::send_waiting();
-        crate::warmshare::after_play(&share);
-        let _ = sent_tx.send(());
-    });
+    if !handed {
+        crate::net::sync_now();
+        if let Some(root) = &sync {
+            let _ = crate::sync::push(&folder, root, &played);
+        }
+        // The pipelines it built, shared (when that's on), beside the rest:
+        // an unreachable server holds this up 3 seconds at most (below).
+        let share = folder.clone();
+        std::thread::spawn(move || {
+            // The stats first: a few hundred bytes, and this process ends 3
+            // seconds after the game (the pipelines can take longer).
+            crate::gamestats::send_waiting();
+            crate::warmshare::after_play(&share);
+            let _ = sent_tx.send(());
+        });
+    } else {
+        drop(sent_tx);
+    }
     // After a crash, perhaps a question. Where there is no box to ask it
     // in, Homeport asks the next time it opens.
     let said = std::fs::read(&log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
@@ -1414,7 +1435,11 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
             None => {}
         }
     }
-    let _ = sent.recv_timeout(std::time::Duration::from_secs(3));
+    // All went: nothing left for the next Homeport. (Cut off by the 3
+    // seconds, the marker stays: the next one to start finishes it.)
+    if !handed && sent.recv_timeout(std::time::Duration::from_secs(3)).is_ok() {
+        pending.map(crate::afterplay::Pending::done);
+    }
     Ok(status.code().unwrap_or(1))
 }
 

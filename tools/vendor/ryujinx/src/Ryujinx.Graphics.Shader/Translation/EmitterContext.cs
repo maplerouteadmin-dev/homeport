@@ -497,10 +497,13 @@ namespace Ryujinx.Graphics.Shader.Translation
 
                         Operand src = Register(regIndexBase + component, RegisterType.Gpr);
 
-                        // Unsigned float targets: NaN and negative values are stored as 0, as on Maxwell.
+                        // Unsigned float targets: NaN and negative values are stored as 0, as on Maxwell,
+                        // and values too big as the largest finite one (64512, the most a 10-bit float
+                        // holds): an AMD GPU stored infinity, which the game's blurs spread as NaN (black
+                        // boxes in Mario Tennis Aces' glare on a Steam Deck); NVIDIA's keep it finite.
                         if (TranslatorContext.GpuAccessor.QueryFlushUnsignedFloatOutput(rtIndex))
                         {
-                            Operand positive = this.FPMaximum(src, ConstF(0f));
+                            Operand positive = this.FPMinimum(this.FPMaximum(src, ConstF(0f)), ConstF(64512f));
                             src = this.ConditionalSelect(this.IsNan(src), ConstF(0f), positive);
                         }
 

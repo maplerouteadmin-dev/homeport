@@ -2186,6 +2186,11 @@ pub fn helper() -> ! {
             if !answering() {
                 serve();
             }
+            // A game's after-play work its Homeport didn't get to (Steam's
+            // Exit game ends it with the game): done here, a sync after.
+            if crate::afterplay::finish_left(None, false) > 0 {
+                let _ = sync_now();
+            }
             std::thread::sleep(Duration::from_secs(5));
         }
     }

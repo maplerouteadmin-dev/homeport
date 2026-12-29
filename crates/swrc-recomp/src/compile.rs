@@ -2176,11 +2176,16 @@ fn run_parallel(
     let raised: Mutex<HashMap<String, u64>> = Mutex::new(HashMap::new());
     // The files built with less optimisation than asked for (see LIGHT_LIST).
     let lighter_files: Mutex<Vec<LightFile>> = Mutex::new(Vec::new());
+    // MSVC itself (not clang-cl): its own memory estimate.
+    let msvc_cl = flags.contains(&"/c") && !tool.path().to_string_lossy().to_ascii_lowercase().contains("clang");
+    let gate = mem_gate();
+    // clang or clang-cl (not MSVC's cl, not gcc): the compilers the 1 GB
+    // a compiler of memory_per_job was measured with.
+    let clang_family = if flags.contains(&"/c") { !msvc_cl } else { tool.is_like_clang() };
     let mut threads = std::env::var("SWRC_BUILD_JOBS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| default_jobs(std::thread::available_parallelism().map_or(4, |n| n.get()), mem_gate().total));
-    let gate = mem_gate();
+        .unwrap_or_else(|| default_jobs(std::thread::available_parallelism().map_or(4, |n| n.get()), gate.total, memory_per_job(!clang_family, gate.check, gate.total)));
     // The last build of these files ran out of memory (see LOW_MEMORY_FILE):
     // fewer compilers at once from the start.
     if let Some(n) = read_low_memory_jobs(dir)
@@ -2236,8 +2241,6 @@ fn run_parallel(
     // hundredths; at most four times): this compiler takes more than the
     // measurements the estimates come from.
     let scale = AtomicU64::new(100);
-    // MSVC itself (not clang-cl): its own memory estimate.
-    let msvc_cl = flags.contains(&"/c") && !tool.path().to_string_lossy().to_ascii_lowercase().contains("clang");
     // MSVC's cl or clang-cl (Windows): split pieces start light (SPLIT_MARK).
     let msvc_style = flags.contains(&"/c");
     // Whether the compilers run under a memory limit of ours (compiler_job).
@@ -5139,12 +5142,30 @@ fn memory_margin(total: Option<u64>) -> u64 {
 }
 
 /// How many compilers by default: one per thread, but no more than one
-/// per 2 GB of memory (a 8 GB machine with 16 threads runs four).
-fn default_jobs(threads: usize, total: Option<u64>) -> usize {
+/// per `per_job` bytes of memory (memory_per_job: with 2 GB a 8 GB machine
+/// with 16 threads runs four).
+fn default_jobs(threads: usize, total: Option<u64>, per_job: u64) -> usize {
     match total {
-        Some(t) => threads.min((t / (2 * GB)) as usize).max(1),
+        Some(t) => threads.min((t / per_job.max(1)) as usize).max(1),
         None => threads.max(1),
     }
+}
+
+/// The memory counted per compiler for default_jobs. 2 GB for MSVC (its
+/// files take 1 to 5 GB, see msvc_estimate), for gcc (`heavy` both) and
+/// whenever the memory check is off: gcc takes far more than clang on the
+/// same files and the estimates are clang's (0.4.16, a ROG Ally of 16 GB
+/// with gcc 16 ran out of memory on Animal Crossing even with one file at
+/// a time; 1 GB would have started 14 compilers there, not 7). clang and
+/// clang-cl take far less for most files (1 MB of C 142 MB,
+/// 8 MB 417 MB, see compile_estimate), and every start still passes the
+/// memory check (MemGate) with the file's own estimate: 1 GB, on machines
+/// of 12 GB or more (smaller ones keep 2 GB: little room beside the
+/// desktop). With 2 GB a 16 GB PC with 12 threads ran 8 compilers, two
+/// thirds of its CPU, with memory left over (a player's Animal Crossing
+/// build at ~70% CPU).
+fn memory_per_job(heavy: bool, memory_checked: bool, total: Option<u64>) -> u64 {
+    if heavy || !memory_checked || total.is_none_or(|t| t < 12 * GB) { 2 * GB } else { GB }
 }
 
 /// Whether a compiler expected to take `est` bytes may start now.
@@ -6754,10 +6775,32 @@ mod slow_tests {
 
     #[test]
     fn fewer_default_compilers_on_small_machines() {
-        assert_eq!(default_jobs(16, Some(32 * GB)), 16);
-        assert_eq!(default_jobs(16, Some(8 * GB)), 4);
-        assert_eq!(default_jobs(8, Some(GB)), 1);
-        assert_eq!(default_jobs(12, None), 12);
+        assert_eq!(default_jobs(16, Some(32 * GB), 2 * GB), 16);
+        assert_eq!(default_jobs(16, Some(8 * GB), 2 * GB), 4);
+        assert_eq!(default_jobs(8, Some(GB), 2 * GB), 1);
+        assert_eq!(default_jobs(12, None, 2 * GB), 12);
+        assert_eq!(default_jobs(12, None, 0), 12);
+    }
+
+    #[test]
+    fn clang_uses_every_thread_of_a_16_gb_pc() {
+        let t16 = Some(16 * GB);
+        let clang = memory_per_job(false, true, t16);
+        // A 16 GB PC with 12 threads (a player's Ryzen 5): 8 before, all 12 now.
+        assert_eq!(default_jobs(12, t16, clang), 12);
+        // MSVC and gcc keep 2 GB a compiler: 8 (a ROG Ally, 16 threads, 14.8 GB, gcc: 7, not 14).
+        assert_eq!(default_jobs(12, t16, memory_per_job(true, true, t16)), 8);
+        assert_eq!(default_jobs(16, Some(14 * GB + 800 * MB), memory_per_job(true, true, Some(14 * GB + 800 * MB))), 7);
+        // A Steam Deck (16 GB, 8 threads) and a 32 GB PC: as before.
+        assert_eq!(default_jobs(8, t16, clang), 8);
+        assert_eq!(default_jobs(12, Some(32 * GB), memory_per_job(false, true, Some(32 * GB))), 12);
+        // A 16 GB PC with 24 threads: 16 (was 8).
+        assert_eq!(default_jobs(24, t16, clang), 16);
+        // Under 12 GB, or with the memory check off (SWRC_BUILD_MEM_CHECK=0),
+        // or the memory unknown: 2 GB as before.
+        assert_eq!(default_jobs(16, Some(8 * GB), memory_per_job(false, true, Some(8 * GB))), 4);
+        assert_eq!(default_jobs(12, t16, memory_per_job(false, false, t16)), 8);
+        assert_eq!(memory_per_job(false, true, None), 2 * GB);
     }
 
     #[test]

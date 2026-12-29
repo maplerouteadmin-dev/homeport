@@ -349,6 +349,8 @@ static WATCHED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 static LATE: std::sync::Mutex<(Vec<LateCopy>, Vec<(u64, Staging)>)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
 /// The backend's timeline (when a copy is done).
 static LATE_TIMELINE: OnceLock<Arc<Timeline>> = OnceLock::new();
+/// Copies of one image kept in flight (`copy_watched`).
+const LATE_PER_IMAGE: usize = 6;
 
 struct LateCopy {
     addr: u64,
@@ -3054,12 +3056,19 @@ impl Backend {
             let size = s.packed_size(bpp);
             let reuse = {
                 let mut g = LATE.lock().unwrap();
-                // A reader that stopped reading: its old copies go.
-                if g.0.len() > 16 {
-                    let old: Vec<LateCopy> = g.0.drain(..8).collect();
-                    g.1.extend(old.into_iter().map(|c| (c.size, c.staging)));
+                // A reader that stopped reading: its old copies go. Counted
+                // per image: Breath of the Wild reads some twenty linear
+                // targets back, and dropping the oldest copies of all of
+                // them lost its 1x1 water colour reads after a load (the
+                // copy of one never landed: white water everywhere).
+                let (copies, free) = &mut *g;
+                let mine = || copies.iter().enumerate().filter(|(_, c)| c.addr == addr);
+                if mine().count() >= LATE_PER_IMAGE
+                    && let Some(i) = mine().min_by_key(|(_, c)| c.value).map(|(i, _)| i)
+                {
+                    let c = copies.swap_remove(i);
+                    free.push((c.size, c.staging));
                 }
-                let free = &mut g.1;
                 free.iter().position(|(n, _)| *n == size).map(|i| free.swap_remove(i).1)
             };
             let staging = match reuse {

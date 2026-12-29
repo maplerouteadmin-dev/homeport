@@ -419,6 +419,19 @@ pub fn dialogs() -> Vec<(&'static str, Opener)> {
     vec![
         ("properties", Box::new(|a: &mut SwrcApp| a.properties = Some(a.games.first().map(PathBuf::from).unwrap()))),
         ("report", Box::new(|a: &mut SwrcApp| a.open_report(a.games.first().map(PathBuf::from).unwrap()))),
+        ("report_send_ask", Box::new(|a: &mut SwrcApp| {
+            a.open_report(a.games.first().map(PathBuf::from).unwrap());
+            a.report_send = Some(ReportSend::Ask {
+                zip: PathBuf::from("r.zip"),
+                files: vec![("report.txt".into(), 900), ("last_run.log".into(), 420_000), ("marked/1/save/0/main.sav".into(), 4096)],
+                with_save: false,
+                fresh: 4,
+            });
+        })),
+        ("report_sent", Box::new(|a: &mut SwrcApp| {
+            a.open_report(a.games.first().map(PathBuf::from).unwrap());
+            a.report_send = Some(ReportSend::Sent("HP-7K3Q".into(), 4));
+        })),
         ("delete_build", Box::new(|a: &mut SwrcApp| a.confirm_delete = Some(a.games.first().map(PathBuf::from).unwrap()))),
         ("versions", Box::new(|a: &mut SwrcApp| a.versions = Some(a.games.first().map(PathBuf::from).unwrap()))),
         ("profiles", Box::new(|a: &mut SwrcApp| a.profiles_open = true)),
@@ -2109,5 +2122,61 @@ fn pictures_in_languages() {
             println!("NOT LOOKED UP: {t:?}");
         }
     });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Report a problem > Send to the Homeport team with a controller: the
+/// report is made and shown first (nothing sent yet), Send it has the
+/// controller, Cancel goes back; once sent, the code and Copy.
+#[test]
+fn pad_sends_a_report_to_the_team() {
+    let (root, games) = library("sendreport");
+    let mut d = Pad::new();
+    let mut app = couch_app(&mut d, &games);
+    app.open_report(games[0].clone());
+    d.frames(&mut app, 5);
+    next_to(&mut d, &mut app, "Send to the Homeport team");
+    d.press(&mut app, Nav::Ok);
+    d.frames(&mut app, 5);
+    assert!(matches!(app.report_send, Some(ReportSend::Ask { with_save: false, .. })), "asked first");
+    assert!(says(&d, "Send this report to the Homeport team?") && says(&d, "report.txt"));
+    assert_eq!(d.focused().as_deref(), Some("Send it"), "focus; focusable {:?}", d.stage.focusable);
+    // A report with a save: the save stays out unless ticked.
+    if let Some(ReportSend::Ask { files, .. }) = &mut app.report_send {
+        files.push(("save/0/main.sav".into(), 10));
+    }
+    d.frames(&mut app, 3);
+    assert!(says(&d, "Also send the copy of my save"));
+    next_to(&mut d, &mut app, "Cancel");
+    d.press(&mut app, Nav::Ok);
+    assert!(app.report_send.is_none() && app.reporting.is_some());
+    app.report_send = Some(ReportSend::Sent("HP-7K3Q".into(), 4));
+    d.frames(&mut app, 5);
+    assert!(says(&d, "HP-7K3Q") && says(&d, "Discord post"));
+    assert_eq!(d.focused().as_deref(), Some("Copy"));
+    // Back closes the window and forgets the code.
+    d.press(&mut app, Nav::Back);
+    assert!(app.reporting.is_none());
+    app.open_report(games[0].clone());
+    assert!(app.report_send.is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Run by hand (a GPU, HOMEPORT_PICTURES): the send steps at 1280x800.
+#[test]
+#[ignore]
+fn pictures_of_sending_a_report() {
+    let (root, games) = library("sendpics");
+    let mut d = Pad::drawn();
+    let mut app = couch_app(&mut d, &games);
+    for (name, open) in dialogs().into_iter().filter(|(n, _)| n.starts_with("report")) {
+        home(&mut app);
+        open(&mut app);
+        d.shot(&mut app, &format!("send_{name}"));
+    }
+    home(&mut app);
+    app.open_report(games[0].clone());
+    app.report_send = Some(ReportSend::Failed("No connection to Homeport's server. Check your internet connection and try again.".into()));
+    d.shot(&mut app, "send_report_failed");
     let _ = std::fs::remove_dir_all(&root);
 }

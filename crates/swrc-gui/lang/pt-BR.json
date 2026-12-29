@@ -813,7 +813,7 @@
  "Needs your keys": "Precisa das suas chaves",
  "Never mind": "Deixa pra lá",
  "Never mind the problem": "Ignorar o problema",
- "Never your keys or the game's files. Your user name is taken out of file paths. Nothing is sent until you send the file yourself.": "Nunca suas chaves nem os arquivos do jogo. Seu nome de usuário é tirado dos caminhos de arquivo. Nada é enviado até você mesmo mandar o arquivo.",
+ "Never your keys or the game's files. Your user name is taken out of file paths. Nothing is sent unless you choose to send it.": "Nunca suas chaves nem os arquivos do jogo. Seu nome de usuário é tirado dos caminhos de arquivo. Nada é enviado a menos que você escolha enviá-lo.",
  "New save": "Novo save",
  "Next": "Próximo",
  "Next hair colour": "Próxima cor de cabelo",

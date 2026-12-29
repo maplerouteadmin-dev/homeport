@@ -6,6 +6,7 @@ pub mod applet;
 pub mod audout;
 pub mod audren;
 pub mod audren_engine;
+pub mod audren_effects;
 pub mod bsd;
 pub mod fs;
 pub mod hid;

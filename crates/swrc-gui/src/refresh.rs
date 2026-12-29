@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use eframe::egui;
 
-use crate::{JobEvent, PhaseState, REFRESHING_SHADERS, brand, games, look, runtimes};
+use crate::{JobEvent, PhaseState, REFRESHING_SHADERS, StepBar, brand, games, look, runtimes};
 
 /// How the step's window process ends when the player skipped it.
 const SKIPPED: i32 = 3;
@@ -66,7 +66,7 @@ struct Step {
 impl Step {
     fn start(folder: &Path) -> Step {
         let log = std::fs::File::create(folder.join("shader_refresh.log")).ok();
-        let progress = Arc::new(Mutex::new(Progress { phase: None, log }));
+        let progress = Arc::new(Mutex::new(Progress { phase: None, bar: StepBar::new(), log }));
         let (child, skipped): (Arc<Mutex<Option<u32>>>, Arc<AtomicBool>) = Default::default();
         let (tx, rx) = mpsc::channel();
         // Read whether or not there's a window: the step's output has to go
@@ -102,6 +102,8 @@ impl Step {
 /// How far it is; what the step says goes to shader_refresh.log.
 struct Progress {
     phase: Option<PhaseState>,
+    /// All of its parts as one bar.
+    bar: StepBar,
     log: Option<std::fs::File>,
 }
 
@@ -117,6 +119,7 @@ impl Progress {
                 Some(p) if p.phase == phase => p.report(done, total),
                 _ => self.phase = Some(PhaseState::new(phase, done, total)),
             },
+            JobEvent::Plan(parts) => self.bar.plan(&parts),
             _ => {}
         }
     }
@@ -184,7 +187,10 @@ impl eframe::App for Window {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         ctx.request_repaint_after(Duration::from_millis(200));
-        if draw(ctx, &self.name, self.step.progress.lock().unwrap().phase.as_ref(), self.since.elapsed()) {
+        let mut p = self.step.progress.lock().unwrap();
+        let p = &mut *p;
+        p.bar.tick(p.phase.as_ref());
+        if draw(ctx, &self.name, p.phase.as_ref(), &p.bar, self.since.elapsed()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -192,7 +198,7 @@ impl eframe::App for Window {
 
 /// The window's contents (`took`: since the step began). True: Skip was
 /// pressed.
-fn draw(ctx: &egui::Context, name: &str, phase: Option<&PhaseState>, took: Duration) -> bool {
+fn draw(ctx: &egui::Context, name: &str, phase: Option<&PhaseState>, bar: &StepBar, took: Duration) -> bool {
     let mut skip = false;
     egui::CentralPanel::default().frame(egui::Frame::new().fill(brand::PANEL).inner_margin(egui::Margin::same(22))).show(ctx, |ui| {
         ui.vertical_centered(|ui| {
@@ -205,19 +211,15 @@ fn draw(ctx: &egui::Context, name: &str, phase: Option<&PhaseState>, took: Durat
             let so_far = if took.as_secs() >= 5 { format!(" ({} so far)", crate::duration_text(took)) } else { String::new() };
             ui.label(egui::RichText::new(format!("{}{so_far}", t("This can take a few minutes. The game starts by itself."))).color(brand::MUTED));
             ui.add_space(12.0);
-            // Each part by name; one without a count (or done counting and
-            // still at it) moves and counts its seconds instead of sitting
-            // at 0% or 100%.
-            let (what, part, moving) = phase.map_or_else(
-                || {
-                    let s = if took.as_secs() >= 2 { format!(" {}", crate::duration_text(took)) } else { String::new() };
-                    (format!("Reading the game's files…{s}"), 0.0, true)
-                },
-                |p| (p.status(), p.fraction(), p.uncounted()),
-            );
-            let bar = egui::ProgressBar::new(part).text(if moving { String::new() } else { format!("{:.0}%", part * 100.0) });
-            ui.add(if moving { bar.animate(true) } else { bar });
-            ui.label(egui::RichText::new(tr(what)).color(brand::MUTED));
+            // One bar for all of the step's parts (each part's own count
+            // filled it to 100% in turn before 0.4.18), the part at hand
+            // by name under it. One without a count moves the bar on its
+            // expected time, and the bar shows it's busy.
+            let what = phase.map_or("Reading the game's files", |p| crate::phase_text(&p.phase).0);
+            let moving = phase.is_none_or(|p| p.uncounted());
+            let shown = egui::ProgressBar::new(bar.fraction()).text(format!("{}%", bar.percent()));
+            ui.add(if moving { shown.animate(true) } else { shown });
+            ui.label(egui::RichText::new(tr(format!("{what}…{}", bar.left_text()))).color(brand::MUTED));
             ui.add_space(10.0);
             skip = ui.button(t("Skip for now")).on_hover_text(t("The game starts now. This goes on the next time you start it.")).clicked();
         });
@@ -240,18 +242,34 @@ mod tests {
         counted.report(420, 1000);
         let mut saving = PhaseState::new("pipeline cache".into(), 0, 0);
         saving.started -= Duration::from_secs(12);
+        let mut pipelines = PhaseState::new("pipelines".into(), 0, 1000);
+        pipelines.report(500, 1000);
+        // The bar where each would be after the parts before it.
+        let at = |p: Option<&PhaseState>| {
+            let mut b = StepBar::new();
+            for part in ["shader archives", "shaders", "shader variants", "shader pack", "graphics driver", "pipelines", "pipeline cache"] {
+                if p.is_some_and(|p| p.phase == part) {
+                    break;
+                }
+                b.tick(Some(&PhaseState::new(part.into(), 1, 1)));
+            }
+            b.tick(p);
+            b
+        };
         for (file, size, p) in [
             ("refresh.png", (560, 230), Some(&counted)),
             ("refresh_deck.png", (1280, 800), Some(&counted)),
+            ("refresh_pipelines.png", (560, 230), Some(&pipelines)),
             ("refresh_saving.png", (560, 230), Some(&saving)),
             ("refresh_start.png", (560, 230), None),
         ] {
+            let bar = at(p);
             let mut stage = crate::pictures::Stage::new(size, 1.0);
             look::install(&stage.ctx);
             for _ in 0..5 {
-                stage.frame(vec![], false, &mut |ctx| _ = draw(ctx, "Kirby and the Forgotten Land", p, took));
+                stage.frame(vec![], false, &mut |ctx| _ = draw(ctx, "Kirby and the Forgotten Land", p, &bar, took));
             }
-            stage.frame(vec![], true, &mut |ctx| _ = draw(ctx, "Kirby and the Forgotten Land", p, took)).1.unwrap().save(out.join(file)).unwrap();
+            stage.frame(vec![], true, &mut |ctx| _ = draw(ctx, "Kirby and the Forgotten Land", p, &bar, took)).1.unwrap().save(out.join(file)).unwrap();
         }
     }
 }

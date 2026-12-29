@@ -441,6 +441,11 @@ pub struct Aux {
 impl Aux {
     /// From an Aux EffectInParameter (version 1; parameters from +0x20).
     pub fn parse(e: &[u8]) -> Aux {
+        Aux::parse_layout(e, old_aux_layout())
+    }
+
+    /// As `parse`, `old`: the older renderers' layout.
+    fn parse_layout(e: &[u8], old: bool) -> Aux {
         let a = Aux {
             enabled: r8(e, 0x02) != 0,
             channels: r32(e, 0x50).min(6),
@@ -457,7 +462,7 @@ impl Aux {
         // Older renderers (REV4: Mario Kart 8 Deluxe) leave +0x80..+0x8C
         // empty: the capacity is the buffer storage size at +0x58, and a
         // frame is the renderer's sample count (filled in when mixing).
-        if a.total == 0 && old_aux_layout() {
+        if a.total == 0 && old {
             return Aux { total: r32(e, 0x58), ..a };
         }
         a
@@ -587,6 +592,13 @@ pub struct Engine {
     /// Voice channel resources: id -> volume into each of 24 mix buffers.
     pub resources: std::collections::HashMap<u32, [f32; 24]>,
     pub aux: Vec<Aux>,
+    /// Each Aux effect's (processing order, effect slot), as `aux`.
+    pub aux_order: Vec<(u32, usize)>,
+    /// The other effects the renderer runs itself (audren_effects.rs:
+    /// BufferMixer, Delay, Reverb, I3dl2Reverb), with their delay lines.
+    pub effects: Vec<super::audren_effects::Effect>,
+    /// The renderer revision (REVn), for the effects' channel order.
+    pub revision: u32,
     /// The Aux effects (by their return buffer) that had a frame of return
     /// data at the last tick: the ones `aux_behind` is worth waiting for.
     pub aux_answered: std::collections::HashSet<u64>,
@@ -991,17 +1003,50 @@ impl Engine {
     }
 
     /// Takes the effects section (`each` bytes per effect): Aux effects
-    /// (type 2) are kept for the frame clock.
+    /// (type 2) are kept for the frame clock; BufferMixer, Delay, Reverb
+    /// and I3dl2Reverb (audren_effects.rs) keep their delay lines from
+    /// update to update, slot by slot. SWRC_AUDIO_EFFECTS=0: only Aux, as
+    /// before (testing).
     pub fn update_effects(&mut self, section: &[u8], each: usize) {
-        let aux: Vec<Aux> = section.chunks_exact(each).filter(|e| r8(e, 0) == 2).map(Aux::parse).collect();
-        if aux != self.aux {
+        use super::audren_effects as fx;
+        let aux_slots: Vec<(usize, &[u8])> = section.chunks_exact(each).enumerate().filter(|(_, e)| r8(e, 0) == 2).collect();
+        let aux: Vec<Aux> = aux_slots.iter().map(|(_, e)| Aux::parse(e)).collect();
+        self.aux_order = aux_slots.iter().map(|(i, e)| (r32(e, 0x18), *i)).collect();
+        let shown = |v: &[fx::Effect]| v.iter().map(|e| (e.slot, e.enabled, e.mix_id, e.order, e.params)).collect::<Vec<_>>();
+        let before = shown(&self.effects);
+        let mut old: Vec<Option<fx::Effect>> = std::mem::take(&mut self.effects).into_iter().map(Some).collect();
+        let mut effects = Vec::new();
+        if crate::envs::var("SWRC_AUDIO_EFFECTS") != Some("0") {
+            for (i, e) in section.chunks_exact(each).enumerate() {
+                if !fx::handles(r8(e, 0)) {
+                    continue;
+                }
+                let Some(next) = fx::Effect::parse(i, e, self.revision) else { continue };
+                let kept = old.iter_mut().find(|o| o.as_ref().is_some_and(|o| o.slot == i)).and_then(Option::take);
+                effects.push(match kept {
+                    Some(mut k) => {
+                        k.take(next, r8(e, 1) != 0);
+                        k
+                    }
+                    None => next,
+                });
+            }
+        }
+        let changed = shown(&effects) != before;
+        if aux != self.aux || changed {
             for a in &aux {
                 eprintln!("[audren] aux effect: {a:x?}");
             }
             let types: Vec<u8> = section.chunks_exact(each).map(|e| r8(e, 0)).filter(|t| *t != 0).collect();
             eprintln!("[audren] effect types in use: {types:?}");
+            if crate::env_flag!("SWRC_AUDIO_LEVELS") || crate::env_flag!("SWRC_VOICELOG") {
+                for e in &effects {
+                    eprintln!("[audren] effect {e:?}");
+                }
+            }
         }
         self.aux = aux;
+        self.effects = effects;
     }
 
     /// Takes the voices section of an update (`count` VoiceInParameters).
@@ -1330,12 +1375,46 @@ impl Engine {
             if levels {
                 let n = self.buffer_count(m);
                 levels::note(format!("mix {m} in"), peak(&buf[base * samples..(base + n) * samples]));
+                levels::note(format!("mix {m} buffers"), n as f32);
+                if crate::envs::var("SWRC_AUDIO_LEVELS") == Some("2") {
+                    for b in 0..n {
+                        levels::note(format!("mix {m} buffer {b:02}"), peak(&buf[(base + b) * samples..(base + b + 1) * samples]));
+                    }
+                }
                 levels::note(format!("mix {m} volume"), self.mixes.get(&m).map_or(-1.0, |x| x.volume));
             }
-            for a in self.aux.iter().filter(|a| a.mix_id == m) {
+            // The mix's effects in their processing order (the console
+            // orders them by it: Ryujinx MixState.UpdateFrom).
+            let mut steps: Vec<(u32, usize, Option<usize>, Option<usize>)> = Vec::new();
+            for (i, a) in self.aux.iter().enumerate() {
+                if a.mix_id == m {
+                    let (order, slot) = self.aux_order.get(i).copied().unwrap_or((0, i));
+                    steps.push((order, slot, Some(i), None));
+                }
+            }
+            for (i, e) in self.effects.iter().enumerate() {
+                if e.mix_id == m {
+                    steps.push((e.order, e.slot, None, Some(i)));
+                }
+            }
+            steps.sort_by_key(|s| (s.0, s.1));
+            for (_, _, aux_at, fx_at) in steps {
+                if let Some(i) = fx_at {
+                    let (ins, outs) = if levels { self.effects[i].buffers(base) } else { Default::default() };
+                    let at = |buf: &[f32], bs: &[usize]| bs.iter().filter(|&&b| b < total).fold(0f32, |m, &b| m.max(peak(&buf[b * samples..(b + 1) * samples])));
+                    let before = at(&buf, &ins);
+                    self.effects[i].process(&mut buf, base, samples, total);
+                    if levels {
+                        let slot = self.effects[i].slot;
+                        levels::note(format!("mix {m} effect #{slot} in"), before);
+                        levels::note(format!("mix {m} effect #{slot} out"), at(&buf, &outs));
+                    }
+                    continue;
+                }
+                let Some(a) = aux_at.map(|i| self.aux[i]) else { continue };
                 // An older layout's frame: the renderer's sample count.
                 let old = a.frame == 0 && a.total != 0 && old_aux_layout();
-                let a = &Aux { frame: if old { samples as u32 } else { a.frame }, ..*a };
+                let a = &Aux { frame: if old { samples as u32 } else { a.frame }, ..a };
                 let c = a.channels as usize;
                 if !a.enabled || bypass {
                     for k in 0..c {
@@ -1910,6 +1989,36 @@ mod tests {
         assert_eq!(got, [1, 2, 1, 1]);
         // Going back restarts from the buffer's start.
         assert_eq!((v.sample(&m, 0, 0, 0) * 32768.0).round() as i32, 2);
+    }
+
+    /// An Aux EffectInParameter of an older renderer (Ultra Street Fighter
+    /// II's REV2, Mario Kart 8 Deluxe's REV4): six channels in place on the
+    /// final mix, nothing at +0x84/+0x88, the storage size at +0x58. Read as
+    /// the newer layout it has no buffer (the game's whole mix silenced).
+    #[test]
+    fn aux_in_the_older_layout_takes_its_storage_size() {
+        let mut e = vec![0u8; 0xC0];
+        e[0] = 2;
+        e[2] = 1;
+        for i in 0..6 {
+            e[0x20 + i] = i as u8;
+            e[0x38 + i] = i as u8;
+        }
+        e[0x50..0x54].copy_from_slice(&6u32.to_le_bytes());
+        e[0x58..0x5C].copy_from_slice(&5760u32.to_le_bytes());
+        for (o, v) in [(0x60, 0x1_18ee_1000u64), (0x68, 0x1_18ee_1080), (0x70, 0x1_1874_5000), (0x78, 0x1_1874_5080)] {
+            e[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let new = Aux::parse_layout(&e, false);
+        assert_eq!((new.total, new.frame), (0, 0), "the newer layout finds no buffer");
+        let old = Aux::parse_layout(&e, true);
+        assert_eq!((old.total, old.frame, old.channels), (5760, 0, 6));
+        assert_eq!((old.input, old.output), ([0, 1, 2, 3, 4, 5], [0, 1, 2, 3, 4, 5]));
+        assert_eq!(old.send_info, 0x1_18ee_1000);
+        // A newer title's parameter keeps its own sizes either way.
+        e[0x84..0x88].copy_from_slice(&960u32.to_le_bytes());
+        e[0x88..0x8C].copy_from_slice(&240u32.to_le_bytes());
+        assert_eq!((Aux::parse_layout(&e, true).total, Aux::parse_layout(&e, true).frame), (960, 240));
     }
 
     #[test]

@@ -458,6 +458,17 @@ fn may_wait_in_background(p: &Program) -> bool {
 
 static BINDLESS_PREDICATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static UFLT_MAX_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game (quirks::set_shader_keys): its unsigned float target variants
+/// ("uflt") get new keys, for the translator's newer store of them (values
+/// too big kept finite, 0.4.18): older translations are made again, at
+/// Prepare from its lists. Other games keep theirs until their caches are
+/// made again. SWRC_UFLT_MAX_KEYS=1: in any game (testing).
+pub fn set_uflt_max_keys(on: bool) {
+    UFLT_MAX_KEYS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Keys as before 0.4.9 for programs indexing a texture table (`key_with`).
 pub static OLD_TABLE_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -949,6 +960,9 @@ impl Translator {
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         serde_json::Value::Object(extra.clone()).to_string().hash(&mut h);
+        if extra.contains_key("uflt") && (UFLT_MAX_KEYS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_UFLT_MAX_KEYS")) {
+            "uflt: too big as the largest finite".hash(&mut h);
+        }
         format!("{key}_v{:08x}", h.finish() as u32)
     }
 

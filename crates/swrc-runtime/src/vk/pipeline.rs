@@ -1424,6 +1424,22 @@ impl Cache {
         r
     }
 
+    /// The pipeline for `key` if it can be had now without a compile: one
+    /// made before, or linked from shader libraries that are ready. For a
+    /// draw that stands in for one whose own pipeline is still being made
+    /// (nvn::draw stand-ins), so no optimised pipeline is built for it nor
+    /// put in the warm-up list.
+    pub fn standin(&mut self, dev: &Device, key: &Key, stages: &[StageInput]) -> Option<Arc<Pipeline>> {
+        self.collect(dev);
+        if let Some(p) = self.pipelines.get(key) {
+            return Some(p.clone());
+        }
+        if self.failed.contains_key(key) || crate::env_flag!("SWRC_SYNC_PIPELINES") {
+            return None;
+        }
+        self.link(dev, key, stages, false)
+    }
+
     fn get_inner(&mut self, dev: &Device, key: &Key, stages: &[StageInput]) -> Result<Arc<Pipeline>, String> {
         if let Some(p) = self.pipelines.get(key)
             && !p.linked

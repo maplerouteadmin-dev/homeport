@@ -1,0 +1,44 @@
+# Paper Mario: The Thousand-Year Door: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 28 December 2026:
+# with the 1.0.1 update, the title, a new file, the opening, Peach in
+# Rogueport, Mario's arrival, a save, Continue and the first battle won,
+# 30 fps on a PC (rechecked on 0.4.17's code with a player's Prepare). Runtime quirks (quirks.rs): a 64 GB alias region (its allocator
+# reserves 62 GB at start-up) and storage images (its lighting is a compute
+# pass; without them Rogueport was black). Steam Deck untested.
+
+title_id = "0100ECD018EBE000"
+name = "Paper Mario: The Thousand-Year Door"
+versions = ["1.0.0", "1.0.1"]
+tested_version = "1.0.1"
+
+[[checkpoint]]
+name = "Boot to the title screen"
+status = "pass"
+
+[[checkpoint]]
+name = "A new file through the opening and Peach in Rogueport"
+status = "pass"
+
+[[checkpoint]]
+name = "Mario's arrival in Rogueport harbor, meeting Goombella"
+status = "pass"
+
+[[checkpoint]]
+name = "The first battle (Lord Crump), won"
+status = "pass"
+
+[[checkpoint]]
+name = "Action command timing"
+status = "open"
+
+[[checkpoint]]
+name = "Saving at a Save Block and Continue"
+status = "pass"
+
+[[checkpoint]]
+name = "1.0.0 (no update)"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

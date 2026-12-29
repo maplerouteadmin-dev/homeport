@@ -58,9 +58,60 @@ struct Progress {
     /// of the warm-up was done then: the rate is measured from there).
     moved: Option<Instant>,
     warm_from: Option<(Instant, u32)>,
+    /// The reading and the warm-up as one bar (each filled it to its end
+    /// in turn before 0.4.18), from when it began; the total it was last
+    /// worked out of, and the time left it says (seconds).
+    bar: Option<(swrc_profiles::onebar::OneBar, Instant)>,
+    of: (u64, u64),
+    left: Option<f64>,
 }
 
-static PROGRESS: Mutex<Progress> = Mutex::new(Progress { disk: None, work: Work { read: 0, to_read: 0, warmed: 0, to_warm: 0, translated: 0, built: 0 }, moved: None, warm_from: None });
+static PROGRESS: Mutex<Progress> = Mutex::new(Progress {
+    disk: None,
+    work: Work { read: 0, to_read: 0, warmed: 0, to_warm: 0, translated: 0, built: 0 },
+    moved: None,
+    warm_from: None,
+    bar: None,
+    of: (0, 0),
+    left: None,
+});
+
+/// About how many translations are read in the time a pipeline of the
+/// warm-up is built (each one's share of the bar).
+const WARM_WEIGHT: u64 = 8;
+
+/// The one bar up to date with the counts: the reading, then the warm-up
+/// (once it has begun, what is left of the reading counts as done). Until
+/// the warm-up's list is known it is taken to be as long as the reading.
+/// A total that changes (the single files after the pack, the warm-up's
+/// list once it starts) shares out what is left of the bar again from
+/// where it stands: it never goes back, and the pack read all at once
+/// doesn't take it to its end.
+fn advance(p: &mut Progress, now: Instant) {
+    use swrc_profiles::onebar::OneBar;
+    let w = p.work;
+    if w.to_read == 0 && w.to_warm == 0 {
+        return;
+    }
+    let read = if w.to_read > 0 { w.read.min(w.to_read) as f64 / w.to_read as f64 } else { 1.0 };
+    let warm = if w.to_warm > 0 { w.warmed.min(w.to_warm) as f64 / w.to_warm as f64 } else { 0.0 };
+    let wr = w.to_read as u64;
+    let ww = if w.to_warm > 0 { WARM_WEIGHT * w.to_warm as u64 } else { wr.max(1) };
+    let plan = [("read".to_string(), wr as f64), ("warm".to_string(), ww as f64)];
+    let (bar, since) = p.bar.get_or_insert_with(|| (OneBar::new(&[("read", wr as f64), ("warm", ww as f64)]), now));
+    if p.of != (wr, ww) {
+        bar.plan(&plan);
+        bar.rebase(if bar.at() == Some("warm") { warm } else { read });
+        p.of = (wr, ww);
+    }
+    // (The reading first, also when the warm-up's list was known by the
+    // first look: what was read counts, from 0.)
+    bar.part("read", read);
+    if w.to_warm > 0 {
+        bar.part("warm", warm);
+    }
+    p.left = bar.left(now.saturating_duration_since(*since).as_secs_f64());
+}
 
 fn t0() -> Instant {
     *T0.get_or_init(Instant::now)
@@ -215,17 +266,22 @@ fn thousands(n: u32) -> String {
 /// How long `left` more take at the rate of `done` in `took`: "about 2
 /// min", "about 40 s", "less than a minute"... None while too little is
 /// known to say.
+#[cfg(test)]
 fn time_left(done: u32, took: Duration, left: u32) -> Option<String> {
     if done < 20 || took < Duration::from_secs(3) {
         return None;
     }
-    let secs = took.as_secs_f64() / done as f64 * left as f64;
-    Some(match secs {
+    Some(secs_in_words(took.as_secs_f64() / done as f64 * left as f64))
+}
+
+/// Seconds left in words: "about 2 min", "about 40 s", "a few seconds".
+fn secs_in_words(secs: f64) -> String {
+    match secs {
         s if s < 10.0 => "a few seconds".to_string(),
         s if s < 50.0 => format!("about {} s", ((s / 10.0).round() as u32 * 10).max(10)),
         s if s < 90.0 => "about a minute".to_string(),
         s => format!("about {} min", (s / 60.0).round() as u32),
-    })
+    }
 }
 
 /// Bytes this program has read from files so far (served from the system's
@@ -275,17 +331,16 @@ pub fn screen(since: Instant) -> (String, Option<f32>, bool) {
     // A start that takes a while counts its seconds where nothing else
     // counts: a number that moves, so the window never looks stuck.
     let waited = Some(now.saturating_duration_since(since).as_secs() as u32).filter(|s| *s >= 15);
+    advance(&mut p, now);
     let line = line_at(r, &p, now, long, waited);
     let busy = p.moved.is_some_and(|m| now.saturating_duration_since(m) < Duration::from_secs(4));
     let w = p.work;
+    let shown = p.bar.as_ref().map(|(b, _)| b.fraction() as f32);
     drop(p);
     let stepping = r == Some(StartStage::ShaderStep) && busy;
-    let fraction = match () {
-        _ if !stepping => None,
-        _ if w.to_warm > 0 && w.warmed < w.to_warm => Some(w.warmed as f32 / w.to_warm as f32),
-        _ if w.to_read > 0 && w.read < w.to_read => Some(w.read as f32 / w.to_read as f32),
-        _ => None,
-    };
+    // One bar for the reading and the warm-up, while either goes on.
+    let counting = (w.to_warm > 0 && w.warmed < w.to_warm) || (w.to_read > 0 && w.read < w.to_read);
+    let fraction = shown.filter(|_| stepping && counting);
     (line, fraction, stepping && shader_step_secs().is_some_and(|s| s >= 5))
 }
 
@@ -305,19 +360,19 @@ fn line_at(reached: Option<StartStage>, p: &Progress, now: Instant, long: bool, 
     let what = if long { "Getting the game ready for its first play" } else { "Getting the graphics ready" };
     // Work that moved in the last few seconds is what the game waits for.
     let busy = p.moved.is_some_and(|m| now.saturating_duration_since(m) < Duration::from_secs(4));
+    // The one bar's percent (reading and warm-up together), and the time
+    // left of all of it.
+    let percent = p.bar.as_ref().map_or(0, |(b, _)| b.percent());
     match reached {
         Some(StartStage::ShaderStep) if busy => {
             if w.to_warm > 0 && w.warmed < w.to_warm {
-                let left = w.to_warm - w.warmed;
-                let eta = p.warm_from.and_then(|(t, from)| time_left(w.warmed - from, now.saturating_duration_since(t), left));
-                let n = format!("{} of {}", thousands(w.warmed), thousands(w.to_warm));
-                return match eta {
-                    Some(e) => format!("{what}: {n} ({e})…"),
-                    None => format!("{what}: {n}…"),
+                return match p.left.filter(|_| p.warm_from.is_some()) {
+                    Some(s) => format!("{what}: {percent}% ({})…", secs_in_words(s)),
+                    None => format!("{what}: {percent}%…"),
                 };
             }
             if w.to_read > 0 && w.read < w.to_read {
-                return format!("Reading the game's graphics: {} of {}…", thousands(w.read), thousands(w.to_read));
+                return format!("Reading the game's graphics: {percent}%…");
             }
             let n = w.translated + w.built;
             if n > 0 {
@@ -361,12 +416,19 @@ mod tests {
     use super::*;
 
     fn progress(work: Work, moved_ago: Option<u64>, warm_from: Option<(u64, u32)>, now: Instant) -> Progress {
-        Progress {
+        let mut p = Progress {
             work,
             disk: None,
             moved: moved_ago.map(|s| now - Duration::from_secs(s)),
             warm_from: warm_from.map(|(s, n)| (now - Duration::from_secs(s), n)),
-        }
+            bar: None,
+            of: (0, 0),
+            left: None,
+        };
+        // The bar began when the warm-up did.
+        advance(&mut p, warm_from.map_or(now, |(s, _)| now - Duration::from_secs(s)));
+        advance(&mut p, now);
+        p
     }
 
     #[test]
@@ -376,14 +438,13 @@ mod tests {
         assert_eq!(line_at(Some(StartStage::Loading), &none, now, false, None), "Starting…");
         assert_eq!(line_at(Some(StartStage::Window), &none, now, false, None), "Starting…");
         assert_eq!(line_at(Some(StartStage::Graphics), &none, now, false, None), "Setting up the graphics…");
-        // The warm-up: 1,234 of 5,000 done, 1,000 of them in 60 s: 3,766
-        // more take about 4 min.
+        // The warm-up: 1,234 of 5,000 done (24%) in 60 s: about 3 min more.
         let w = Work { warmed: 1234, to_warm: 5000, ..Work::default() };
         let p = progress(w, Some(1), Some((60, 234)), now);
-        assert_eq!(line_at(Some(StartStage::ShaderStep), &p, now, true, None), "Getting the game ready for its first play: 1,234 of 5,000 (about 4 min)…");
+        assert_eq!(line_at(Some(StartStage::ShaderStep), &p, now, true, None), "Getting the game ready for its first play: 24% (about 3 min)…");
         // Just begun: no time yet.
         let p = progress(w, Some(1), Some((1, 1230)), now);
-        assert_eq!(line_at(Some(StartStage::ShaderStep), &p, now, false, None), "Getting the graphics ready: 1,234 of 5,000…");
+        assert_eq!(line_at(Some(StartStage::ShaderStep), &p, now, false, None), "Getting the graphics ready: 24%…");
         // Nothing moved for a while: the game waits for something else.
         let p = progress(w, Some(10), Some((60, 234)), now);
         assert_eq!(line_at(Some(StartStage::ShaderStep), &p, now, false, None), "Starting…");
@@ -395,9 +456,51 @@ mod tests {
         let w = Work { translated: 40, built: 2, ..Work::default() };
         let p = progress(w, Some(0), None, now);
         assert_eq!(line_at(Some(StartStage::ShaderStep), &p, now, true, None), "Getting the game ready for its first play: 42…");
-        let w = Work { read: 120, to_read: 5956, ..Work::default() };
+        let w = Work { read: 1191, to_read: 5956, ..Work::default() };
         let p = progress(w, Some(0), None, now);
-        assert_eq!(line_at(Some(StartStage::ShaderStep), &p, now, false, None), "Reading the game's graphics: 120 of 5,956…");
+        assert_eq!(line_at(Some(StartStage::ShaderStep), &p, now, false, None), "Reading the game's graphics: 9%…", "a fifth of the reading, before a warm-up as long");
+    }
+
+    /// Reading then the warm-up, their totals known one after the other:
+    /// one bar that only goes up and never shows its end while either goes
+    /// on (each count went to its end in turn before 0.4.18).
+    #[test]
+    fn reading_and_warm_up_are_one_bar() {
+        let t = Instant::now();
+        let mut p = progress(Work::default(), Some(0), None, t);
+        let mut last = 0.0;
+        let mut step = |p: &mut Progress, f: &dyn Fn(&mut Work)| -> f64 {
+            f(&mut p.work);
+            advance(p, t);
+            let (b, _) = p.bar.as_ref().unwrap();
+            assert!(b.fraction() >= last, "{} < {last} at {:?}", b.fraction(), p.work);
+            assert!(b.percent() < 100);
+            last = b.fraction();
+            last
+        };
+        // The pack: all read at once, then the single files.
+        step(&mut p, &|w| w.to_read = 3000);
+        step(&mut p, &|w| w.read = 3000);
+        step(&mut p, &|w| w.to_read = 3600);
+        let mut read = 0.0;
+        for _ in 0..600 {
+            read = step(&mut p, &|w| w.read += 1);
+        }
+        assert!(read > 0.5 && read < 0.6, "all read: {read}");
+        // Then the warm-up's list: on from there to the end.
+        step(&mut p, &|w| w.to_warm = 2000);
+        for i in 0..2000 {
+            let at = step(&mut p, &|w| w.warmed += 1);
+            if i == 999 {
+                assert!(at > read && at < 0.99, "{at}");
+            }
+        }
+        assert_eq!(p.bar.as_ref().unwrap().0.percent(), 99);
+        // Both totals known at the first look, the pack read: its share of
+        // the bar counts (Mario Tennis Aces: 16,286 read, 12,960 to warm).
+        let w = Work { read: 16286, to_read: 16286, warmed: 11, to_warm: 12960, ..Work::default() };
+        let p = progress(w, Some(0), None, t);
+        assert_eq!(p.bar.as_ref().unwrap().0.percent(), 13);
     }
 
     #[test]

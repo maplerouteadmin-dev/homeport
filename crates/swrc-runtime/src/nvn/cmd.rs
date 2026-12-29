@@ -401,6 +401,67 @@ fn fence_syncs(st: &mut State, ops: &[Op], out: &mut Vec<u64>, depth: u32) {
     }
 }
 
+/// The tiny linear colour targets (16 pixels at most) bound in `ops` and
+/// the lists they call (to `depth` 8): values the title reads on the CPU a
+/// fixed number of frames after drawing them (`tiny_read_back_wait`).
+fn tiny_linear_targets(st: &mut State, ops: &[Op], out: &mut Vec<u64>, depth: u32) {
+    for op in ops {
+        match op.kind {
+            K::SetRenderTargets => {
+                const ENTRY: usize = TEXTURE_CAPTURE + VIEW_CAPTURE;
+                for i in 0..(op.x[1] as usize).min(8) {
+                    if let Some(t) = op.data.get(i * ENTRY..i * ENTRY + TEXTURE_CAPTURE).and_then(Target::from_bytes)
+                        && t.addr != 0
+                        && t.linear_stride != 0
+                        && t.width * t.height <= 16
+                        && !out.contains(&t.addr)
+                    {
+                        out.push(t.addr);
+                    }
+                }
+            }
+            K::CallCommands | K::CopyCommands if depth < 8 => {
+                for h in op.data.as_chunks::<8>().0 {
+                    let h = st.current(u64::from_le_bytes(*h));
+                    if let Some(called) = st.lists.get(&h).map(|e| e.0.clone()) {
+                        tiny_linear_targets(st, &called, out, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether the title waits for a submission that draws into the tiny linear
+/// target `addr`: for its first 64 draws after 60 frames without one
+/// (after a start, a load or a cutscene). Breath of the Wild draws each
+/// water material's colours into a 1x1 target, one value every other frame
+/// after a load, and reads each two frames later; read before the copy
+/// landed, a lake kept the value before it (white) until the next load.
+/// Savage Wind Recomp waits for the first 30 of them (its #362, #332).
+/// SWRC_TINY_READ_BACK_WAITS=<n> sets the count (0: never).
+fn tiny_read_back_wait(addr: u64) -> bool {
+    static SEEN: Mutex<Vec<(u64, u64, u32)>> = Mutex::new(Vec::new());
+    static WAITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let waits = *WAITS.get_or_init(|| crate::envs::var("SWRC_TINY_READ_BACK_WAITS").and_then(|v| v.parse().ok()).unwrap_or(64));
+    let frame = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+    let mut seen = SEEN.lock().unwrap();
+    let e = match seen.iter().position(|e| e.0 == addr) {
+        Some(i) => &mut seen[i],
+        None => {
+            seen.push((addr, frame, 0));
+            seen.last_mut().unwrap()
+        }
+    };
+    if frame > e.1 + 60 {
+        e.2 = 0;
+    }
+    e.1 = frame;
+    e.2 = e.2.saturating_add(1);
+    e.2 <= waits
+}
+
 static ZERO_LAYER_VIEWS_WHOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// With layered targets on: a render-target view that sets layers 0 and a
@@ -1469,6 +1530,13 @@ pub fn handler(name: &str) -> Option<Handler> {
                     })
                     .collect()
             };
+            let mut tiny = Vec::new();
+            if LINEAR_READ_BACK.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                let mut st = state().lock().unwrap();
+                for l in &lists {
+                    tiny_linear_targets(&mut st, l, &mut tiny, 0);
+                }
+            }
             let mut syncs = Vec::new();
             if command_fences() {
                 let mut st = state().lock().unwrap();
@@ -1484,6 +1552,11 @@ pub fn handler(name: &str) -> Option<Handler> {
             }
             if oplog_now() {
                 eprintln!("[op] submit of {count} lists: job {n} (done {}) from {:x}", done_job(), c.cpu.x[30]);
+            }
+            // A tiny value the title reads back soon (tiny_read_back_wait):
+            // there before it reads.
+            if tiny.into_iter().fold(false, |w, a| tiny_read_back_wait(a) | w) {
+                wait_after_unlock_for(n, "read-back");
             }
             // SWRC_SYNC_GPU: the title waits for each submission (debugging).
             if crate::env_flag!("SWRC_SYNC_GPU") {
@@ -2897,11 +2970,12 @@ pub fn prebuild(threads: usize, computes: bool, progress: &(dyn Fn(&str, usize, 
     let keys: Vec<(bool, crate::vk::pipeline::Key)> = own.into_iter().map(|k| (false, k)).chain(shared.into_iter().map(|k| (true, k))).collect();
     let total = keys.len();
     let libraries = if gpl { library_keys() } else { Vec::new() };
-    // A shader library counts three: about how much longer one takes than
+    // A shader library counts six: about how much longer one takes than
     // a pipeline linked from them (Mario Tennis Aces on a PC: 12,960
-    // pipelines in 10 s, then 31,781 libraries in 85 s), so the bar moves
-    // at about one speed.
-    const LIB: usize = 3;
+    // pipelines in 10 s, then 31,781 libraries in 85 s; 0.4.17: 12,960 in
+    // 9 s, 16,275 libraries in 95 s, the bar at 23% after the first 9 s
+    // when they counted three), so the bar moves at about one speed.
+    const LIB: usize = 6;
     let all = total + LIB * libraries.len();
     let done = AtomicUsize::new(0);
     let built = AtomicUsize::new(0);
@@ -3370,7 +3444,7 @@ fn begin_recording(cmdbuf: u64) {
     let room = last.and_then(|h| s.lists.get(h)).map_or(0, |(ops, _)| ops.len().min(1 << 16));
     let m = {
         let mut r = rec().lock().unwrap();
-        r.recording.insert(cmdbuf, Vec::with_capacity(room));
+        r.recording.insert(cmdbuf, ops_with_room(room));
         r.memory.get(&cmdbuf).copied().unwrap_or_default()
     };
     s.began.insert(cmdbuf, (m.region, m.command_used));
@@ -3624,13 +3698,57 @@ fn drop_list(s: &mut State, h: u64, now: u64) {
 fn free_later(lists: Vec<Arc<Vec<Op>>>) {
     static TX: std::sync::LazyLock<Option<std::sync::mpsc::SyncSender<Vec<Arc<Vec<Op>>>>>> = std::sync::LazyLock::new(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Arc<Vec<Op>>>>(256);
-        std::thread::Builder::new().name("nvn-free".into()).spawn(move || rx.into_iter().for_each(drop)).ok().map(|_| tx)
+        std::thread::Builder::new()
+            .name("nvn-free".into())
+            .spawn(move || {
+                for lists in rx {
+                    for l in lists {
+                        // A list nobody else holds: its commands are freed
+                        // here, its memory kept for a later recording.
+                        if let Ok(mut v) = Arc::try_unwrap(l) {
+                            v.clear();
+                            recycle_ops(v);
+                        }
+                    }
+                }
+            })
+            .ok()
+            .map(|_| tx)
     });
     if !lists.is_empty()
         && let Some(tx) = TX.as_ref()
     {
         let _ = tx.try_send(lists);
     }
+}
+
+/// Emptied op lists with their memory, for the next recordings: a fresh
+/// list of a few thousand commands each time (megabytes a frame, faulted in
+/// page by page) cost the title's own thread in Animal Crossing. At most
+/// OPS_POOL_BYTES are kept.
+static OPS_POOL: Mutex<Vec<Vec<Op>>> = Mutex::new(Vec::new());
+const OPS_POOL_BYTES: usize = 64 << 20;
+
+fn recycle_ops(v: Vec<Op>) {
+    let bytes = |v: &Vec<Op>| v.capacity() * std::mem::size_of::<Op>();
+    if v.capacity() < 64 || bytes(&v) > OPS_POOL_BYTES / 4 {
+        return;
+    }
+    let mut p = OPS_POOL.lock().unwrap();
+    if p.iter().map(bytes).sum::<usize>() + bytes(&v) <= OPS_POOL_BYTES {
+        p.push(v);
+    }
+}
+
+/// An empty op list with room for at least `room` commands.
+fn ops_with_room(room: usize) -> Vec<Op> {
+    if room >= 64 && crate::envs::ab() {
+        let mut p = OPS_POOL.lock().unwrap();
+        if let Some(i) = p.iter().rposition(|v| v.capacity() >= room) {
+            return p.swap_remove(i);
+        }
+    }
+    Vec::with_capacity(room)
 }
 
 /// AddCommandMemory(cmd, pool, offset, size): the lists recorded into that

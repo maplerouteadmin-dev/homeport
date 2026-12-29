@@ -246,12 +246,16 @@ pub fn after_play(folder: &Path) {
 /// Whether a send is due for this shader cache (none in the last
 /// `UPLOAD_EVERY`); if so, notes the time now, whether the send works or
 /// not, so an unreachable server isn't asked after every session either.
+/// A send cut off part way (its Homeport killed: Steam's Exit game) left
+/// its body behind: that one is due again at once.
 pub fn due(cache: &Path, now: std::time::SystemTime) -> bool {
     let stamp = cache.join("pipelines.sent-at");
     let now = now.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let last = std::fs::read_to_string(&stamp).ok().and_then(|t| t.trim().parse::<u64>().ok());
+    let cut_off = cache.join(UPLOAD_BODY).is_file();
     // A time ahead of now (a clock put back) doesn't block sending for long.
-    if let Some(last) = last
+    if !cut_off
+        && let Some(last) = last
         && last <= now
         && now - last < UPLOAD_EVERY.as_secs()
     {
@@ -279,11 +283,13 @@ pub fn upload_as(url: &str, cache: &Path, title: &str, build: &str, who: impl Fn
     let mut keys = fmt::new_keys(&list, &known);
     keys.truncate(MAX_KEYS_PER_UPLOAD);
     if keys.is_empty() {
+        // (One cut off earlier whose keys went since.)
+        let _ = std::fs::remove_file(cache.join(UPLOAD_BODY));
         return Ok(0);
     }
     let uploader = who().ok_or("no uploader id")?;
     let u = Upload { title: title.into(), build: build.into(), uploader, keys };
-    let body = cache.join("pipelines.upload.json");
+    let body = cache.join(UPLOAD_BODY);
     std::fs::write(&body, u.to_json()).map_err(|e| e.to_string())?;
     let sent = post(&fmt::address(url, title, build), &body);
     let _ = std::fs::remove_file(&body);
@@ -298,6 +304,9 @@ pub fn upload_as(url: &str, cache: &Path, title: &str, build: &str, who: impl Fn
     f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(u.keys.len())
 }
+
+/// What is being sent, in the shader cache while it goes.
+const UPLOAD_BODY: &str = "pipelines.upload.json";
 
 fn post(url: &str, body: &Path) -> Result<(), String> {
     let mut c = Command::new("curl");
@@ -531,6 +540,10 @@ mod tests {
         assert!(due(&dir, t));
         std::fs::write(dir.join("pipelines.sent-at"), "junk").unwrap();
         assert!(due(&dir, t + std::time::Duration::from_secs(5)));
+        // One cut off while it went: again at once.
+        assert!(!due(&dir, t + std::time::Duration::from_secs(10)));
+        std::fs::write(dir.join(UPLOAD_BODY), "{}").unwrap();
+        assert!(due(&dir, t + std::time::Duration::from_secs(15)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

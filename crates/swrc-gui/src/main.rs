@@ -30,6 +30,9 @@ enum JobEvent {
         done: u64,
         total: u64,
     },
+    /// The parts a step will do and how long each takes, about (an
+    /// `@plan` line: swrc_profiles::onebar), for its one bar.
+    Plan(Vec<(String, f64)>),
     Finished {
         success: bool,
         end: runtimes::End,
@@ -125,6 +128,74 @@ impl PhaseState {
     }
 }
 
+/// The shader step's one bar (swrc_profiles::onebar): its parts' counts
+/// made one 0 to 100%, where each part's own count used to fill the bar to
+/// 100% five times or so. The part at hand is named beside it.
+pub(crate) struct StepBar {
+    bar: swrc_profiles::onebar::OneBar,
+    started: Instant,
+    /// The part last shown, and whether its value was a guess (no count).
+    last: Option<(String, bool)>,
+    left: Option<f64>,
+}
+
+impl StepBar {
+    pub(crate) fn new() -> Self {
+        StepBar { bar: swrc_profiles::onebar::OneBar::shader_step(), started: Instant::now(), last: None, left: None }
+    }
+
+    pub(crate) fn plan(&mut self, parts: &[(String, f64)]) {
+        self.bar.plan(parts);
+    }
+
+    /// Up to date with the part at hand (called a few times a second: a
+    /// part without a count moves on its expected time).
+    pub(crate) fn tick(&mut self, p: Option<&PhaseState>) {
+        if let Some(p) = p.filter(|p| swrc_profiles::onebar::in_shader_step(&p.phase)) {
+            let guessed = p.total == 0;
+            let f = if guessed {
+                let expected = self.bar.expected(&p.phase).unwrap_or(5.0).max(1.0);
+                swrc_profiles::onebar::guess(p.started.elapsed().as_secs_f64(), expected)
+            } else {
+                p.fraction() as f64
+            };
+            // A part that had no count and has one now: on from where the
+            // guess got to.
+            if self.last.as_ref().is_some_and(|(at, g)| *at == p.phase && *g && !guessed) {
+                self.bar.rebase(f);
+            }
+            self.bar.part(&p.phase, f);
+            self.last = Some((p.phase.clone(), guessed));
+        }
+        self.left = self.bar.left(self.started.elapsed().as_secs_f64());
+    }
+
+    pub(crate) fn finish(&mut self) {
+        self.bar.finish();
+        self.left = None;
+    }
+
+    pub(crate) fn fraction(&self) -> f32 {
+        self.bar.fraction() as f32
+    }
+
+    pub(crate) fn percent(&self) -> u32 {
+        self.bar.percent()
+    }
+
+    /// " · about 1m 20s left" (or nothing while too little is known).
+    pub(crate) fn left_text(&self) -> String {
+        time_left_text(self.left, self.fraction()).unwrap_or_default()
+    }
+
+    /// The part at hand by name, with the step's one percent: "Building
+    /// the graphics pipelines — 63%".
+    pub(crate) fn status(&self, p: Option<&PhaseState>) -> String {
+        let name = p.map_or("Reading the game's files", |p| phase_text(&p.phase).0);
+        format!("{name} — {}%", self.percent())
+    }
+}
+
 /// What the progress bar adds about the time left (`left`: the guess in
 /// seconds, counted down since the last progress; `fraction`: how far).
 fn time_left_text(left: Option<f64>, fraction: f32) -> Option<String> {
@@ -188,6 +259,7 @@ fn pc_note(at: u64, waiting: u64) -> String {
 #[allow(unused_imports)]
 use i18n::{t, tr};
 mod advice;
+mod afterplay;
 mod amiibo;
 mod amiibopics;
 mod figure;
@@ -514,12 +586,13 @@ fn run_step(cli: &Path, args: &[OsString], play: Option<&Path>, env: &[(String, 
             // pipe, the program).
             for line in std::io::BufReader::new(stream).split(b'\n').map_while(Result::ok) {
                 let line = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned();
-                let event = match line.strip_prefix("@progress ") {
-                    Some(rest) => match progress_line(rest) {
+                let event = match (line.strip_prefix("@progress "), line.strip_prefix("@plan ")) {
+                    (Some(rest), _) => match progress_line(rest) {
                         Some((phase, done, total)) => JobEvent::Progress { phase, done, total },
                         None => continue,
                     },
-                    None => JobEvent::Line(line),
+                    (_, Some(plan)) => JobEvent::Plan(swrc_profiles::onebar::parse_plan(plan)),
+                    _ => JobEvent::Line(line),
                 };
                 if sender.send(event).is_err() {
                     break;
@@ -629,6 +702,17 @@ pub struct StatsAsk {
     pub asking: bool,
 }
 
+/// "Send to the Homeport team" in Report a problem.
+enum ReportSend {
+    /// What goes, for the player to read first (`fresh`: frames the Send
+    /// button still takes the focus in, for a controller).
+    Ask { zip: PathBuf, files: Vec<(String, u64)>, with_save: bool, fresh: u8 },
+    Sending(std::sync::mpsc::Receiver<Result<String, String>>),
+    /// The code (`fresh`: Copy takes the focus once).
+    Sent(String, u8),
+    Failed(String),
+}
+
 struct SwrcApp {
     /// Until when full screen keeps taking the keyboard focus (focus.rs), and the last try.
     focus_until: Option<Instant>,
@@ -719,6 +803,8 @@ struct SwrcApp {
     awake: bool,
     step: (usize, usize, String),
     phase: Option<PhaseState>,
+    /// The shader step's one bar, while it runs.
+    shader_bar: Option<StepBar>,
     /// Files compiled and to compile, while compiling.
     files: Option<(u64, u64)>,
     /// The build compiles fewer files at once to fit in memory (level 1)
@@ -833,6 +919,8 @@ struct SwrcApp {
     report_text: String,
     report_save: bool,
     report_done: Option<Result<PathBuf, String>>,
+    /// "Send to the Homeport team": where that is (asking, sending, sent).
+    report_send: Option<ReportSend>,
     /// The games library was chosen (first run asks once, as Steam does).
     library_chosen: bool,
     library_pick: Option<LibraryPick>,
@@ -1001,6 +1089,7 @@ impl Default for SwrcApp {
             awake: false,
             step: (0, 0, String::new()),
             phase: None,
+            shader_bar: None,
             files: None,
             memory_limited: None,
             pc_files: None,
@@ -1090,6 +1179,7 @@ impl Default for SwrcApp {
             report_text: String::new(),
             report_save: false,
             report_done: None,
+            report_send: None,
             library_chosen: false,
             library_pick: None,
             library_gone: None,
@@ -3101,6 +3191,9 @@ impl SwrcApp {
                 let env = if game { env } else { resume_env(env, preparing.is_some(), carry_on) };
                 let began = Instant::now();
                 let before = if game { games::Before::look(&play_folder) } else { Default::default() };
+                // Its work after it, done also if this window is ended with
+                // the game or before it (afterplay.rs).
+                let pending = if game { afterplay::begin(&play_folder) } else { None };
                 // Game stats: the least free memory while a Prepare step runs.
                 let watch = (!game).then(|| gamestats::StepWatch::start(child_id.clone()));
                 let mut result = run_step(&cli, args, game.then_some(play_folder.as_path()), &env, &sender, &child_id);
@@ -3155,6 +3248,13 @@ impl SwrcApp {
                     if let Ok(s) = &result {
                         gamestats::after_play(&play_folder, (*s).into(), errors::exit_code(s), &played_with, began.elapsed().as_secs());
                     }
+                    // Steam's Exit game, or signing out, asked Homeport to
+                    // close as well, and the watcher runs: the rest is its
+                    // (it outlives this process, which Steam ends next).
+                    #[cfg(unix)]
+                    if games::stop_signals::asked() && !WINDOW_CLOSED.load(Ordering::SeqCst) && pending.as_ref().is_some_and(afterplay::Pending::hand_over) {
+                        std::process::exit(0);
+                    }
                     let folder = play_folder.clone();
                     let (sent_tx, sent) = std::sync::mpsc::channel::<()>();
                     let share = thread::spawn(move || {
@@ -3163,6 +3263,9 @@ impl SwrcApp {
                         gamestats::send_waiting();
                         let _ = sent_tx.send(());
                         warmshare::after_play(&folder);
+                        // (The save into the sync folder is the window's, when
+                        // it hears the game ended.)
+                        pending.map(afterplay::Pending::done);
                     });
                     *SHARING.lock().unwrap_or_else(|e| e.into_inner()) = Some(share);
                     #[cfg(not(unix))]
@@ -3260,6 +3363,7 @@ impl SwrcApp {
                     };
                     self.step = (index, count, title.to_owned());
                     self.phase = None;
+                    self.shader_bar = (name == "shaders").then(StepBar::new);
                     self.memory_limited = None;
                     self.pc_files = None;
                     self.compiling_now = None;
@@ -3302,7 +3406,15 @@ impl SwrcApp {
                         self.phase = Some(PhaseState::new(phase, done, total))
                     }
                 },
+                JobEvent::Plan(parts) => {
+                    if let Some(b) = &mut self.shader_bar {
+                        b.plan(&parts);
+                    }
+                }
                 JobEvent::Finished { success, end, code } => {
+                    if let Some(b) = &mut self.shader_bar {
+                        b.finish();
+                    }
                     let success = success && !(self.step.2 == "Play" && errors::game_log_failed(&self.log));
                     self.running = false;
                     self.phase = None;
@@ -3398,6 +3510,9 @@ impl SwrcApp {
                     }
                 }
             }
+        }
+        if let Some(b) = &mut self.shader_bar {
+            b.tick(self.phase.as_ref());
         }
         if let Some((f, saved)) = &mut self.job_log {
             use std::io::Write;
@@ -4022,6 +4137,17 @@ impl SwrcApp {
             }
             ui.label(tr(format!("· {} elapsed", duration_text(elapsed))));
         });
+        // The shader step: one bar for all of its parts, the part at hand
+        // by name beside it.
+        if let Some(b) = &self.shader_bar {
+            let p = self.phase.as_ref();
+            let bar = egui::ProgressBar::new(b.fraction()).text(tr(format!("{}{}", b.status(p), b.left_text())));
+            ui.add(if p.is_none_or(|p| p.uncounted()) { bar.animate(true) } else { bar });
+            let (_, remarks) = phase_text(p.map_or("", |p| p.phase.as_str()));
+            let in_phase = p.map_or(elapsed, |p| p.started.elapsed());
+            ui.weak(tr(remarks[(in_phase.as_secs() / 8) as usize % remarks.len()]));
+            return;
+        }
         let Some(p) = &self.phase else { return };
         let (name, remarks) = phase_text(&p.phase);
         let in_phase = p.started.elapsed();
@@ -5528,6 +5654,107 @@ impl SwrcApp {
     fn open_report(&mut self, folder: PathBuf) {
         self.reporting = Some(folder);
         self.report_done = None;
+        self.report_send = None;
+    }
+
+    /// "Send to the Homeport team": what goes, asked first; the upload; the
+    /// code to paste in a Discord post.
+    fn report_send_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(step) = &mut self.report_send else { return };
+        let mut next = None;
+        egui::Frame::new().fill(brand::CARD).corner_radius(egui::CornerRadius::same(12)).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            match step {
+                ReportSend::Ask { zip, files, with_save, fresh } => {
+                    ui.label(egui::RichText::new(t("Send this report to the Homeport team?")).strong().size(17.0).color(brand::TEXT));
+                    ui.label(
+                        egui::RichText::new(t("Only the team sees it, and it is deleted after 7 days. The server sees your internet address while it answers, as any website does, and doesn't keep it."))
+                            .color(brand::MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(t("What it holds:")).color(brand::TEXT));
+                    let (saves, others): (Vec<&(String, u64)>, Vec<&(String, u64)>) = files.iter().partition(|f| report::is_save(&f.0));
+                    let kb = |n: u64| if n >= 1 << 20 { format!("{:.1} MB", n as f64 / (1u64 << 20) as f64) } else { format!("{} KB", n.div_ceil(1024).max(1)) };
+                    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                        for (name, size) in others.iter().take(30) {
+                            ui.label(egui::RichText::new(format!("  •  {name}  ({})", kb(*size))).color(brand::MUTED));
+                        }
+                        if others.len() > 30 {
+                            ui.label(egui::RichText::new(tr(format!("  •  and {} more files", others.len() - 30))).color(brand::MUTED));
+                        }
+                    });
+                    if !saves.is_empty() {
+                        let total: u64 = saves.iter().map(|f| f.1).sum();
+                        let what = if saves.len() == 1 { "1 file".to_owned() } else { format!("{} files", saves.len()) };
+                        ui.checkbox(with_save, tr(format!("Also send the copy of my save ({what}, {}; it shows your character's names)", kb(total))));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let send = ui.button(egui::RichText::new(t("Send it")).strong().color(brand::TEXT));
+                        // A few frames: the window settles to its new size first.
+                        if *fresh > 0 {
+                            send.request_focus();
+                            *fresh -= 1;
+                        }
+                        if send.clicked() {
+                            let zip = zip.clone();
+                            let lean = !saves.is_empty() && !*with_save;
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            std::thread::spawn(move || {
+                                let sent = if lean { report::without_saves(&zip).and_then(|z| report::send(&z)) } else { report::send(&zip) };
+                                let _ = tx.send(sent);
+                            });
+                            next = Some(Some(ReportSend::Sending(rx)));
+                        }
+                        if ui.button(t("Cancel")).clicked() {
+                            next = Some(None);
+                        }
+                    });
+                }
+                ReportSend::Sending(rx) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(egui::RichText::new(t("Sending the report to the Homeport team…")).color(brand::TEXT));
+                    });
+                    match rx.try_recv() {
+                        Ok(Ok(code)) => next = Some(Some(ReportSend::Sent(code, 4))),
+                        Ok(Err(e)) => next = Some(Some(ReportSend::Failed(e))),
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => next = Some(Some(ReportSend::Failed(t("Sending stopped. Try again.").to_owned()))),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(200)),
+                    }
+                }
+                ReportSend::Sent(code, fresh) => {
+                    ui.label(egui::RichText::new(t("Sent! Your report code:")).strong().color(brand::TEAL));
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(code.as_str()).size(28.0).strong().monospace().color(brand::SAND));
+                        ui.add_space(10.0);
+                        let copy = ui.button(t("Copy"));
+                        if *fresh > 0 {
+                            copy.request_focus();
+                            *fresh -= 1;
+                        }
+                        if copy.clicked() {
+                            ui.ctx().copy_text(code.clone());
+                        }
+                    });
+                    let how = if pick::controller_only() {
+                        "Write this code in your Discord post (in #help or your thread) so the team can find your report."
+                    } else {
+                        "Paste this code in your Discord post (in #help or your thread) so the team can find your report."
+                    };
+                    ui.label(egui::RichText::new(t(how)).color(brand::TEXT));
+                }
+                ReportSend::Failed(e) => {
+                    ui.label(egui::RichText::new(tr(format!("{} {e}", t("Couldn't send the report.")))).color(brand::WARN));
+                    if ui.button(t("Try again")).clicked() {
+                        next = Some(None);
+                    }
+                }
+            }
+        });
+        if let Some(n) = next {
+            self.report_send = n;
+        }
     }
 
     /// Report a problem: what the player saw, and one zip with what is
@@ -5557,26 +5784,49 @@ impl SwrcApp {
                 } else {
                     "The moments you marked in the game are included."
                 };
-                ui.label(egui::RichText::new(tr(tip)).color(brand::MUTED));
-                ui.add_space(6.0);
+                let sending = self.report_send.is_some();
+                if !sending {
+                    ui.label(egui::RichText::new(tr(tip)).color(brand::MUTED));
+                    ui.add_space(6.0);
+                }
                 ui.checkbox(
                     &mut self.report_save,
                     t("Include a copy of my save (lets us load the same spot; it shows your character's and island's names, and an issue page is public)"),
                 );
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(t("The report will hold:")).color(brand::TEXT));
-                for line in report::contents(&folder, self.report_save) {
-                    ui.label(egui::RichText::new(tr(format!("  •  {line}"))).color(brand::MUTED));
+                if !sending {
+                    ui.label(egui::RichText::new(t("The report will hold:")).color(brand::TEXT));
+                    for line in report::contents(&folder, self.report_save) {
+                        ui.label(egui::RichText::new(tr(format!("  •  {line}"))).color(brand::MUTED));
+                    }
                 }
                 ui.label(
-                    egui::RichText::new(t("Never your keys or the game's files. Your user name is taken out of file paths. Nothing is sent until you send the file yourself."))
+                    egui::RichText::new(t("Never your keys or the game's files. Your user name is taken out of file paths. Nothing is sent unless you choose to send it."))
                         .color(brand::MUTED),
                 );
                 ui.add_space(8.0);
-                if ui.button(egui::RichText::new(t("Make the report")).strong().color(brand::TEXT)).clicked() {
-                    self.report_done = Some(report::build(&folder, &self.report_text, &self.log, self.report_save));
+                let busy = matches!(self.report_send, Some(ReportSend::Sending(_)));
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!busy, egui::Button::new(egui::RichText::new(t("Send to the Homeport team")).strong().color(brand::TEXT))).clicked() {
+                        let built = report::build(&folder, &self.report_text, &self.log, self.report_save);
+                        self.report_send = Some(match built.as_ref().map_err(String::clone).and_then(|p| report::entries(p).map(|f| (p.clone(), f))) {
+                            Ok((zip, files)) => ReportSend::Ask { zip, files, with_save: false, fresh: 4 },
+                            Err(e) => ReportSend::Failed(e),
+                        });
+                        self.report_done = Some(built);
+                    }
+                    if ui.button(t("Make the report")).clicked() {
+                        self.report_done = Some(report::build(&folder, &self.report_text, &self.log, self.report_save));
+                        self.report_send = None;
+                    }
+                });
+                if self.report_send.is_some() {
+                    ui.add_space(6.0);
+                    // Its own id: the controls above it change as it opens,
+                    // and the controller must stay on Send it / Copy.
+                    ui.push_id("report-send", |ui| self.report_send_panel(ui));
                 }
-                match &self.report_done {
+                match self.report_done.as_ref().filter(|_| self.report_send.is_none()) {
                     Some(Ok(path)) => {
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new(tr(format!("Made {}", path.display()))).color(brand::TEAL));
@@ -5624,6 +5874,7 @@ impl SwrcApp {
             });
         if !open {
             self.reporting = None;
+            self.report_send = None;
         }
     }
 
@@ -7826,6 +8077,15 @@ fn main() -> eframe::Result {
     // settings, no window (for scripts, or over SSH on a Steam Deck). NAME
     // is for a game prepared without its name (no control data).
     let args: Vec<String> = std::env::args().collect();
+    // `swrc-gui --after-play MARKER`: a game's after-play work, done
+    // however the game and its Homeport ended (afterplay.rs); started by
+    // Homeport itself, through `--after-play-start` where systemd can't.
+    if args.get(1).map(String::as_str) == Some("--after-play") {
+        std::process::exit(args.get(2).map_or(2, |m| afterplay::watch(Path::new(m))));
+    }
+    if args.get(1).map(String::as_str) == Some("--after-play-start") {
+        std::process::exit(args.get(2).map_or(2, |m| afterplay::start_middle(Path::new(m))));
+    }
     // `swrc-gui --launch FOLDER`: plays a prepared game with no window of
     // Homeport's own (desktop shortcuts and Steam on Windows use this).
     if args.get(1).map(String::as_str) == Some("--launch") {
@@ -8000,12 +8260,12 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    // `swrc-gui --report FOLDER [--text WORDS] [--no-save]`: makes the
+    // `swrc-gui --report FOLDER [--text WORDS] [--no-save] [--send | --send-save]`: makes the
     // problem report for the game in FOLDER with no window (over SSH on a
     // Steam Deck) and prints where the zip is.
     if args.get(1).map(String::as_str) == Some("--report") {
         let Some(folder) = args.get(2) else {
-            eprintln!("usage: swrc-gui --report FOLDER [--text WORDS] [--no-save]");
+            eprintln!("usage: swrc-gui --report FOLDER [--text WORDS] [--no-save] [--send | --send-save]");
             std::process::exit(2);
         };
         let text = args
@@ -8017,6 +8277,21 @@ fn main() -> eframe::Result {
         let save = !args.iter().any(|a| a == "--no-save");
         let folder = std::path::absolute(folder).unwrap_or_else(|_| PathBuf::from(folder));
         match report::build(&folder, &text, "", save) {
+            // --send: to the Homeport team too, as the window's button does
+            // (the saves only with --send-save); prints the code.
+            Ok(path) if args.iter().any(|a| a == "--send" || a == "--send-save") => {
+                println!("{}", path.display());
+                let with_save = args.iter().any(|a| a == "--send-save");
+                let has_save = report::entries(&path).is_ok_and(|f| f.iter().any(|f| report::is_save(&f.0)));
+                let sent = if has_save && !with_save { report::without_saves(&path).and_then(|z| report::send(&z)) } else { report::send(&path) };
+                match sent {
+                    Ok(code) => println!("Sent to the Homeport team. Your report code: {code}"),
+                    Err(e) => {
+                        eprintln!("Couldn't send the report. {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             Ok(path) => println!("{}", path.display()),
             Err(e) => {
                 eprintln!("Could not make the report: {e}");
@@ -8172,6 +8447,9 @@ fn main() -> eframe::Result {
             if !app.games.iter().any(|g| net::being_played(Path::new(g))) {
                 thread::spawn(gamestats::send_waiting);
             }
+            // A game's after-play work cut off (Steam's Exit game, a crash,
+            // the power): done now (afterplay.rs).
+            thread::spawn(|| afterplay::finish_left(None, false));
             Ok(Box::new(app))
         }),
     );
@@ -8297,6 +8575,45 @@ mod tests {
         v.report(10, 100);
         assert!(v.started.elapsed() < Duration::from_secs(5) && v.total == 100 && v.phase == "shader variants");
         assert_eq!(v.status(), "Preparing the game's shader variants: 10%");
+    }
+
+    /// The shader step's parts, each counted to its own end, and parts
+    /// without a count: one bar that only goes up, 100% once at the end.
+    #[test]
+    fn the_shader_step_is_one_bar() {
+        let mut b = StepBar::new();
+        let mut last = 0;
+        let mut seen = |b: &StepBar| {
+            assert!(b.percent() >= last, "{} after {last}", b.percent());
+            assert!(b.percent() < 100);
+            last = b.percent();
+        };
+        for (part, total) in [("shader archives", 1000), ("shaders", 9220), ("shader variants", 0), ("shader variants", 6619), ("shader pack", 100), ("graphics driver", 0), ("pipelines", 61785), ("pipeline cache", 0)] {
+            let mut p = PhaseState::new(part.into(), 0, total);
+            if total == 0 {
+                p.started -= Duration::from_secs(30);
+                b.tick(Some(&p));
+                seen(&b);
+                continue;
+            }
+            for i in 0..=10 {
+                p.report(total * i / 10, total);
+                b.tick(Some(&p));
+                seen(&b);
+            }
+            assert!(b.status(Some(&p)).starts_with(&format!("{} — ", phase_text(part).0)), "{}", b.status(Some(&p)));
+        }
+        assert_eq!(last, 99);
+        // A plan without the pipelines (a game that doesn't build them
+        // ahead): the bar is near its end once the pack is done.
+        let mut b = StepBar::new();
+        b.plan(&[("graphics driver".into(), 0.0), ("pipelines".into(), 0.0), ("pipeline cache".into(), 0.0)]);
+        for part in ["shader archives", "shaders", "shader variants", "shader pack"] {
+            b.tick(Some(&PhaseState::new(part.into(), 1, 1)));
+        }
+        assert_eq!(b.percent(), 99);
+        b.finish();
+        assert_eq!((b.percent(), b.status(None)), (100, "Reading the game's files — 100%".to_string()));
     }
 
     /// The update feed is saved only when the player chose one (0.4.9): a
@@ -9055,14 +9372,60 @@ mod tests {
         app.action = Some(Action::Play);
         app.play_target = d.out.join("Mario Tennis Aces");
         app.step = (0, 2, REFRESHING_SHADERS.to_owned());
+        // The step's one bar, with the parts before the one at hand done.
+        let bar = |p: &PhaseState| {
+            let mut b = StepBar::new();
+            for part in ["shader archives", "shaders", "shader variants", "shader pack", "graphics driver", "pipelines", "pipeline cache"] {
+                if part == p.phase {
+                    break;
+                }
+                b.tick(Some(&PhaseState::new(part.into(), 1, 1)));
+            }
+            b.tick(Some(p));
+            b
+        };
         let mut p = PhaseState::new("pipelines".into(), 0, 1000);
         p.report(440, 1000);
+        app.shader_bar = Some(bar(&p));
         app.phase = Some(p);
         d.shot(&mut app, "couch_shader_step_counted");
         let mut c = PhaseState::new("pipeline cache".into(), 0, 0);
         c.started -= Duration::from_secs(12);
+        app.shader_bar = Some(bar(&c));
         app.phase = Some(c);
         d.shot(&mut app, "couch_shader_step_saving");
+    }
+
+    /// Run by hand: Prepare's Shaders step as its progress panel shows it
+    /// (HOMEPORT_PICTURES=folder), one bar for all of the step's parts.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn picture_of_prepares_shader_step() {
+        let out = PathBuf::from(std::env::var_os("HOMEPORT_PICTURES").expect("HOMEPORT_PICTURES=folder"));
+        let mut app = SwrcApp::default();
+        app.running = true;
+        app.action = Some(Action::Prepare);
+        app.step = (4, 6, "Shaders".to_owned());
+        app.job_started -= Duration::from_secs(95);
+        let mut b = StepBar::new();
+        for part in ["shader archives", "shaders"] {
+            b.tick(Some(&PhaseState::new(part.into(), 1, 1)));
+        }
+        let mut v = PhaseState::new("shader variants".into(), 0, 1000);
+        v.report(600, 1000);
+        b.tick(Some(&v));
+        app.shader_bar = Some(b);
+        app.phase = Some(v);
+        let mut stage = crate::pictures::Stage::new((720, 140), 1.0);
+        look::install(&stage.ctx);
+        let mut draw = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| app.progress_bar(ui));
+        };
+        for _ in 0..5 {
+            stage.frame(vec![], false, &mut draw);
+        }
+        stage.frame(vec![], true, &mut draw).1.unwrap().save(out.join("prepare_shader_step.png")).unwrap();
     }
 
     /// Run by hand, with APPDATA on a test folder: the 0.4.9 diagnostics

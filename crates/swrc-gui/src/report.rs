@@ -458,6 +458,116 @@ impl Zip {
     }
 }
 
+/// What a report zip holds: (name, size) per file, from its directory.
+pub fn entries(zip: &Path) -> Result<Vec<(String, u64)>, String> {
+    let bytes = std::fs::read(zip).map_err(|e| format!("could not read {}: {e}", zip.display()))?;
+    Ok(read_entries(&bytes)?.into_iter().map(|e| (e.0, e.2 as u64)).collect())
+}
+
+/// (name, offset of the local header, size) of each stored file.
+fn read_entries(d: &[u8]) -> Result<Vec<(String, usize, usize)>, String> {
+    let bad = || "not a report zip".to_string();
+    let u16_at = |i: usize| d.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or_else(bad);
+    let u32_at = |i: usize| d.get(i..i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or_else(bad);
+    let end = (0..d.len().saturating_sub(21)).rev().find(|&i| d[i..i + 4] == [0x50, 0x4b, 5, 6]).ok_or_else(bad)?;
+    let (n, mut at) = (u16_at(end + 10)?, u32_at(end + 16)?);
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        if d.get(at..at + 4) != Some(&[0x50, 0x4b, 1, 2][..]) {
+            return Err(bad());
+        }
+        let (method, size, len, extra, comment, offset) = (u16_at(at + 10)?, u32_at(at + 24)?, u16_at(at + 28)?, u16_at(at + 30)?, u16_at(at + 32)?, u32_at(at + 42)?);
+        let name = d.get(at + 46..at + 46 + len).ok_or_else(bad)?;
+        if method != 0 {
+            return Err(bad());
+        }
+        v.push((String::from_utf8_lossy(name).into_owned(), offset, size));
+        at += 46 + len + extra + comment;
+    }
+    Ok(v)
+}
+
+/// A file of the player's save in a report (`save/...`, `marked/*/save/...`).
+pub fn is_save(name: &str) -> bool {
+    name.starts_with("save/") || (name.starts_with("marked/") && name.split('/').nth(2) == Some("save"))
+}
+
+/// The report again without the copies of the save, beside it ("... -
+/// without save.zip"): what is sent when the player leaves the save out.
+pub fn without_saves(zip: &Path) -> Result<PathBuf, String> {
+    let d = std::fs::read(zip).map_err(|e| format!("could not read {}: {e}", zip.display()))?;
+    let mut out = Zip::default();
+    for (name, offset, size) in read_entries(&d)? {
+        if is_save(&name) {
+            continue;
+        }
+        let bad = || "not a report zip".to_string();
+        let len = d.get(offset + 26..offset + 28).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or_else(bad)?;
+        let extra = d.get(offset + 28..offset + 30).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or_else(bad)?;
+        let start = offset + 30 + len + extra;
+        out.add(&name, d.get(start..start + size).ok_or_else(bad)?);
+    }
+    let stem = zip.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let path = zip.with_file_name(format!("{stem} - without save.zip"));
+    std::fs::write(&path, out.finish()).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Where "Send to the Homeport team" goes: Homeport's server, or for tests
+/// HOMEPORT_STATS_URL (only one on this computer).
+pub fn send_address() -> String {
+    let test = std::env::var("HOMEPORT_STATS_URL").ok().filter(|u| u.starts_with("http://127.0.0.1:"));
+    format!("{}/report", test.as_deref().unwrap_or(crate::warmshare::DEFAULT_SERVER))
+}
+
+/// The largest report the team's server takes.
+pub const SEND_LIMIT: u64 = 50 << 20;
+
+/// Sends a report zip to the Homeport team (curl, as the rest of Homeport
+/// does). Ok: the code to paste in a Discord post (`HP-7K3Q`). Err: why
+/// not, in plain words.
+pub fn send(zip: &Path) -> Result<String, String> {
+    let size = std::fs::metadata(zip).map_err(|_| "The report file is gone. Make it again.".to_string())?.len();
+    if size > SEND_LIMIT {
+        return Err("The report is bigger than 50 MB. Leave the save out, or ask on Discord for an upload link.".into());
+    }
+    let mut c = std::process::Command::new("curl");
+    c.args(["-q", "-s", "-w", "\n%{http_code}", "-A", "Homeport", "--max-filesize", "8192"])
+        .args(["--connect-timeout", "10", "--max-time", "900", "-H", "Content-Type: application/zip", "--data-binary"])
+        .arg(format!("@{}", zip.display()))
+        .arg(send_address())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = c.output().map_err(|_| "Couldn't start curl, which Homeport sends with.".to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (body, status) = text.rsplit_once('\n').unwrap_or(("", text.as_str()));
+    answer(status.trim(), body)
+}
+
+/// What the server's answer means for the player.
+fn answer(status: &str, body: &str) -> Result<String, String> {
+    match status {
+        "200" => serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v["code"].as_str().map(str::to_owned))
+            .filter(|c| c.len() == 7 && c.starts_with("HP-") && c[3..].bytes().all(|b| b.is_ascii_alphanumeric()))
+            .ok_or_else(|| "The server answered strangely. Try again later.".to_string()),
+        "413" => Err("The report is bigger than the server takes (50 MB). Leave the save out, or ask on Discord for an upload link.".into()),
+        "415" => Err("The server didn't take this file as a Homeport report.".into()),
+        "429" => Err("You've sent several reports just now. Try again in an hour.".into()),
+        "503" => Err("The server is busy. Try again in a few minutes.".into()),
+        "507" => Err("The team's upload space is full right now. Try again tomorrow, or post the file on Discord.".into()),
+        "000" | "" => Err("No connection to Homeport's server. Check your internet connection and try again.".into()),
+        s => Err(format!("The server refused the report ({s}). Try again later.")),
+    }
+}
+
 pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for b in bytes {
@@ -472,6 +582,38 @@ pub(crate) fn crc32(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_report_is_read_back_and_sent_without_its_save() {
+        let dir = std::env::temp_dir().join(format!("swrc-report-send-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut z = Zip::default();
+        z.add("report.txt", b"summary");
+        z.add("marked/1/save/0/main.sav", b"save bytes");
+        z.add("marked/1/screenshot.png", b"png");
+        z.add("save/0/main.sav", b"current save");
+        let path = dir.join("r.zip");
+        std::fs::write(&path, z.finish()).unwrap();
+        let all = entries(&path).unwrap();
+        assert_eq!(all.len(), 4);
+        assert_eq!(all.iter().filter(|e| is_save(&e.0)).count(), 2);
+        let lean = without_saves(&path).unwrap();
+        let left = entries(&lean).unwrap();
+        assert_eq!(left, vec![("report.txt".to_string(), 7), ("marked/1/screenshot.png".to_string(), 3)]);
+        assert!(!is_save("marked/1/diagnostics.txt") && !is_save("saves.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_servers_answers_in_plain_words() {
+        assert_eq!(answer("200", r#"{"code":"HP-7K3Q"}"#), Ok("HP-7K3Q".to_string()));
+        assert!(answer("200", r#"{"code":"<script>"}"#).is_err());
+        assert!(answer("000", "").unwrap_err().contains("No connection"));
+        assert!(answer("429", "").unwrap_err().contains("hour"));
+        assert!(answer("413", "").unwrap_err().contains("50 MB"));
+        assert!(send_address().ends_with("/report"));
+    }
 
     #[test]
     fn crc_and_zip_layout() {

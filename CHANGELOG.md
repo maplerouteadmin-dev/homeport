@@ -4,6 +4,114 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.18 (unreleased)
+
+One new game, sound for Ultra Street Fighter II, and fixes. As always
+with new games: we played the start, and players find the rest. Please
+tell us how far you get in #test-reports.
+
+New game (it needs the update named here; Homeport checks it at
+Prepare):
+
+- **Paper Mario: The Thousand-Year Door** (1.0.1). Tested on Windows at
+  30 fps: the title, a new file through the opening story, Peach in
+  Rogueport and Mario's arrival in the harbor, the first Save Block,
+  Continue from that save, and the first battle against Lord Crump, won.
+  Not tested yet: the game without its update (1.0.0, so Prepare asks
+  for 1.0.1 for now), action command timing, the rest of the game, the
+  Steam Deck (players of emulators saw the sewers drawn black on AMD
+  graphics, which the Deck has).
+
+Fixes:
+
+- **Ultra Street Fighter II: The Final Challengers has sound.** It had
+  none at all: the game sends everything it plays through one sound
+  effect, and Homeport read that effect's settings in the newer layout,
+  so it silenced the whole mix. Its opening movie is still black (with
+  sound) for about 30 seconds before the title.
+- **Sound effects that games add to their mix (reverb, echo, mixing
+  buffers) are now played.** Before, only the Aux effect ran and the
+  others were left out (the sound was dry). In what we tested (Ultra
+  Street Fighter II, Animal Crossing, Pokémon Shield, Smash, Kirby) the
+  games send nothing through them in those scenes, so they sound the
+  same; caves and halls in other games may now echo as on a Switch.
+- **Mario Tennis Aces on the Steam Deck:** black and dark red boxes
+  covered the top of the screen during and after a Special Shot (Peach's,
+  Mario's and the others'). The glow of a Special Shot was so bright that
+  the Deck's graphics chip stored it as "infinity", and the game's glare
+  blur spread that into boxes. Values that big are now stored as the
+  largest normal one, as the Switch does. After the update, Homeport
+  prepares Tennis's shaders again before the next play (a minute or two).
+- **Zelda: Breath of the Wild, white water:** ponds, lakes and rivers
+  were flat bright white all over Hyrule, on the Steam Deck and on PCs.
+  After a load the game draws each water type's colours into a tiny
+  picture and reads them back a moment later; with the twenty other
+  pictures it reads back, Homeport dropped some of those reads, and the
+  ordinary water type kept white as its colour. Each read now lands, and
+  the game waits for these tiny reads after a load, as it would on a
+  Switch.
+- **Offline network checks no longer stop a game.** Without a network,
+  Homeport answered a game's "which network screen should I show?" with
+  nothing, and the game opened a screen with a junk number instead. Mario
+  Tennis Aces did that on every Online Play press and stopped at the
+  ninth; Super Mario Maker 2, Smash and Civilization VII did it too. Now
+  every game is told the network isn't available, as Groove Coaster and
+  Kingdom Hearts already were.
+- **Things seen for the first time no longer pop in (Animal Crossing and
+  other games that draw into a high-range picture):** the first time
+  something new came on screen, such as Animal Crossing's message bottle
+  on the beach, it could be missing or only partly drawn for a moment
+  (on the Steam Deck up to about a third of a second) while its shader
+  was made for the game's picture format. It is now drawn at once with
+  the shader it already has, and switched over when the made one is
+  ready; the two look the same.
+- **Steam Deck (Game Mode): ZR or ZL could stay held by the mouse.** A
+  mouse button the game window still thought was down could hold ZR or
+  ZL for good once the mouse was captured, so the controller's trigger
+  never gave the game a new press. This is the likely cause of Pokémon
+  Legends: Arceus ignoring "hold ZR to aim" until the Steam menu was
+  opened and closed (that releases the mouse). The click that captures
+  the mouse no longer shoots, and a controller press drops a mouse
+  button that is still down. The log notes when the mouse is captured
+  and released.
+- **Game stats and shared shaders are sent however a game is closed.**
+  Closing a game with the Steam button → Exit game (the usual way on a
+  Steam Deck) ended Homeport together with the game, before it could
+  send the session's stats (for players who said yes) and the shader
+  keys it built (when sharing is on), or put the save into the sync
+  folder. A small helper now starts beside each game, outside Steam's
+  reach, and does that work once the game has closed; if it can't (the
+  power went off), the next start of Homeport, a game or the background
+  sync helper does it. A session nobody saw end is still recorded from
+  the save files, as before. The usual limits stay: stats only with your
+  yes, shader keys at most once every 30 minutes per game.
+- **One progress bar for getting the graphics ready.** The shader step
+  (Prepare's Shaders step, and the "Getting the graphics ready for a
+  smooth first play" window before a game started from Steam) showed
+  each of its parts with a bar of its own, so the bar filled to 100%
+  five times (looking through the game's files, translating, the
+  variants, packing, building the pipelines). Now there is one bar
+  from 0 to 100% for the whole step, each part weighted by how long it
+  takes, with the part at hand named beside it ("Building the graphics
+  pipelines — 63%") and the time left for all of it. It never goes
+  back, and shows 100% only when everything is done. The game's own
+  start-up picture does the same for reading its shaders and the
+  warm-up ("Getting the graphics ready: 63%").
+- **Report a problem: Send to the Homeport team.** Next to Make the
+  report there is now a button that sends the report straight to the
+  team and shows a short code (like HP-7K3Q) to paste in your Discord
+  post. Before anything goes out it lists every file in the report;
+  the copy of your save is left out unless you tick the box. Game files
+  and keys are never in a report. Reports are kept for 7 days.
+- **Faster builds on 16 GB Windows PCs:** Prepare's build step now runs
+  one compiler per processor thread there with clang-cl (it counted 2 GB
+  of memory per compiler, so a 12-thread PC used only two thirds of its
+  processor). gcc on Linux keeps the safer count; the Steam Deck and
+  32 GB PCs are unchanged.
+- **A little more headroom in busy scenes:** the game's lists of graphics
+  commands are reused instead of made new each time (Animal Crossing
+  with the 60 fps mod, walking: about 2% faster frames on our PC).
+
 ## 0.4.17 (2026-12-28)
 
 One new game and fixes. As always with new games: we played the start,

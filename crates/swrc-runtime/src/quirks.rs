@@ -88,6 +88,8 @@ const FIRE_EMBLEM_THREE_HOUSES: u64 = 0x0100_55D0_09F7_8000;
 const PAPER_MARIO_ORIGAMI_KING: u64 = 0x0100_A390_0C3E_2000;
 /// Super Mario Bros. Wonder (update 1.2.1).
 pub const MARIO_WONDER: u64 = 0x0100_1510_0B51_4000;
+/// Paper Mario: The Thousand-Year Door (2024; update 1.0.1).
+const PAPER_MARIO_TTYD: u64 = 0x0100_ECD0_18EB_E000;
 /// The Legend of Zelda: Skyward Sword HD (update 1.0.1).
 pub const SKYWARD_SWORD_HD: u64 = 0x0100_2DA0_1348_4000;
 /// KINGDOM HEARTS HD 1.5+2.5 ReMIX: a launcher (index 0) and its games
@@ -118,6 +120,8 @@ const BAYONETTA_3: u64 = 0x0100_4A40_10FE_A000;
 const UE5_0100606026F12000: u64 = 0x0100_6060_26F1_2000;
 /// Mario & Luigi: Brothership (Unreal Engine 4, NintendoSDK 12.3).
 const MARIO_LUIGI_BROTHERSHIP: u64 = 0x0100_6D00_17F7_A000;
+/// Ultra Street Fighter II: The Final Challengers (update 1.1.1, NintendoSDK 1.3.1).
+const ULTRA_STREET_FIGHTER_2: u64 = 0x0100_7330_027E_E000;
 
 /// Tomodachi Life: Living the Dream (update 1.0.4).
 pub const TOMODACHI_LIFE: u64 = 0x0100_51F0_207B_2000;
@@ -151,6 +155,12 @@ pub fn set_shader_keys(title: u64) {
     // (0x850, 0x860 or 0x868, 0x870): a different key in every run.
     if matches!(title, ODYSSEY | BREATH_OF_THE_WILD | TOKYO_MIRAGE | TENNIS_ACES | GOLF_SUPER_RUSH) {
         crate::vk::shader::set_trim_control(true);
+    }
+    // Mario Tennis Aces: its glare's source pixels stored as infinity on a
+    // Steam Deck (black boxes after Special Shots); translated again with
+    // values too big kept finite (vk::shader::set_uflt_max_keys).
+    if title == TENNIS_ACES {
+        crate::vk::shader::set_uflt_max_keys(true);
     }
     if unreal_engine(title) {
         crate::vk::shader::set_tex_from_images(true);
@@ -366,20 +376,6 @@ pub fn tells_unsignaled_resets(program_id: u64) -> bool {
     matches!(program_id, CIVILIZATION_7 | MARIO_KART_8_DELUXE | GROOVE_COASTER | WORLD_3D)
 }
 
-/// Whether an offline network request has no applet to show (nifm
-/// IRequest GetAppletInfo fails with "network not available"). The old
-/// answer (success with no values) left the reply buffer's leftover words as
-/// the applet ID, so nn::nifm created a library applet with a junk ID each
-/// time; Groove Coaster's Records screen asks the network on every visit and
-/// never closes those applets, so the SDK's table of eight library applet
-/// handles filled up and the ninth visit aborted (nn::applet assertion).
-/// Other games keep the old answer.
-pub fn nifm_has_no_applet(program_id: u64) -> bool {
-    // Kingdom Hearts' launcher asks offline to convert Cloud Version saves
-    // and creates the network applet for every "connect and select OK".
-    matches!(program_id, GROOVE_COASTER) || kingdom_hearts_1525(program_id)
-}
-
 /// Whether continuing a save presses A past the title by itself (input.rs,
 /// AUTO_CONTINUE_AT: frames measured on Shield's opening). Other games'
 /// openings differ, so it is off for them.
@@ -422,7 +418,9 @@ pub fn vamm_alias_size(program_id: u64) -> u64 {
     // the game before any service was used (StandardAllocator::Initialize).
     // Pokémon Legends: Z-A: nninitStartup's StandardAllocator has no
     // address and 12 GB (StandardAllocator::Initialize aborted in 8 GB).
-    if program_id == PAPER_MARIO_ORIGAMI_KING || program_id == LEGENDS_ZA {
+    // Paper Mario: The Thousand-Year Door does as Origami King (its
+    // aligned_alloc's first call starts the allocator; abort in 8 GB).
+    if matches!(program_id, PAPER_MARIO_ORIGAMI_KING | PAPER_MARIO_TTYD | LEGENDS_ZA) {
         return 0x10_0000_0000;
     }
     // Xenoblade Chronicles 3: its own allocator (set up before nnMain)
@@ -1307,6 +1305,15 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // battle hung the GPU (device lost) on the garbage.
         crate::vk::set_buffer_textures(true);
     }
+    if k.program_id == ULTRA_STREET_FIGHTER_2 {
+        // Its renderer (REV2) gives Aux effects in the older parameter
+        // layout too, and it has one on the final mix, all six buffers in
+        // place: the whole game's sound goes through it. Read as the newer
+        // layout the effect had no buffer, never answered, and the final
+        // mix was silenced every frame (no sound at all, 0.4.15-0.4.16).
+        crate::services::audren_engine::set_old_aux_layout(true);
+        k.log_line("[quirks] Ultra Street Fighter II: Aux effects in the older layout".to_string());
+    }
     if k.program_id == MARIO_KART_8_DELUXE {
         // Its renderer (REV4) gives Aux effects in the older parameter
         // layout: read as the newer one they had no buffer, and the six
@@ -1445,6 +1452,14 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::nvn::set_exact_conditions(true);
         k.log_line("[quirks] Splatoon 3: conditions are tested as written (SWRC_NO_EXACT_CONDITIONS=1: off)".to_string());
     }
+    if k.program_id == PAPER_MARIO_TTYD {
+        // Its lighting is a compute pass storing into an image, as in
+        // Origami King: skipped, every 3D scene but its sky and characters
+        // was black (Rogueport in the opening).
+        crate::vk::set_storage_images(true);
+        crate::vk::set_storage_on_demand(true);
+        k.log_line("[quirks] Paper Mario: The Thousand-Year Door: storage images".to_string());
+    }
     if matches!(k.program_id, TENNIS_ACES | GOLF_SUPER_RUSH) {
         // (One engine: what goes for Tennis goes for Golf.)
         // The finished 3D picture is rendered as sRGB and read back as plain
@@ -1475,6 +1490,9 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // reported as 8 ms of GPU time at most, so it keeps 1280x720.
         crate::vk::counters::set_frame_cap_us(8_000);
         k.log_line("[quirks] Mario Tennis: counters are the GPU's, at most 8 ms a frame (SWRC_NO_GPU_COUNTERS=1: off, SWRC_GPU_FRAME_CAP_US=0: no limit)".to_string());
+        // Its unsigned float target variants under their newer keys (as
+        // set_shader_keys): the glare's source kept finite on a Steam Deck.
+        crate::vk::shader::set_uflt_max_keys(true);
         // Handheld (the Steam Deck) with a second controller, it saw the
         // console's own controls and another controller connected at once
         // and asked for controllers every few seconds (one player: the

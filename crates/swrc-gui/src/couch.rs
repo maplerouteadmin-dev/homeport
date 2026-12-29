@@ -1720,7 +1720,11 @@ impl SwrcApp {
         let (i, n, title) = &self.step;
         let mut words = if *n > 1 { format!("Step {} of {n}: {title}", i + 1) } else { title.clone() };
         let mut done = 0.0;
-        if let Some(p) = self.phase.as_ref().filter(|p| p.total > 0) {
+        // The shader step: its one percent for all of its parts.
+        if let Some(b) = &self.shader_bar {
+            done = b.fraction();
+            words.push_str(&format!("   ·   {}%", b.percent()));
+        } else if let Some(p) = self.phase.as_ref().filter(|p| p.total > 0) {
             done = (p.done as f32 / p.total as f32).clamp(0.0, 1.0);
             words.push_str(&format!("   ·   {:.0}%", done * 100.0));
         }
@@ -1843,9 +1847,12 @@ impl SwrcApp {
         p.galley(pos2(rect.center().x - g.size().x / 2.0, r.bottom() + 40.0), g, WHITE);
         // The shader step again first (games::shader_refresh): how far.
         let words = if self.step.2 == crate::REFRESHING_SHADERS {
-            // Each part by name with how far (or its seconds, without a
-            // count): it sat at 0% and 100% for minutes otherwise.
-            let at = self.phase.as_ref().map_or_else(|| "Reading the game's files…".to_owned(), |p| p.status());
+            // The part at hand by name, with the step's one percent (each
+            // part's own went to 100% in turn before 0.4.18).
+            let at = match &self.shader_bar {
+                Some(b) => format!("{}{}", b.status(self.phase.as_ref()), b.left_text()),
+                None => self.phase.as_ref().map_or_else(|| "Reading the game's files…".to_owned(), |p| p.status()),
+            };
             p.text(pos2(rect.center().x, r.bottom() + 144.0), Align2::CENTER_CENTER, at, plain(17.0), WHITE.gamma_multiply(0.7));
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
             format!("{}…", crate::REFRESHING_SHADERS)

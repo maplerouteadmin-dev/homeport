@@ -292,6 +292,33 @@ fn variant(c: &mut Exec, s: &Stage, extra: serde_json::Map<String, serde_json::V
     v
 }
 
+/// A stage translated with `extra` if that translation can be had now
+/// (`s` itself for none): None while it is translated in the background.
+fn ready_variant(c: &mut Exec, s: &Stage, extra: serde_json::Map<String, serde_json::Value>) -> Option<Stage> {
+    if extra.is_empty() {
+        return Some(s.clone());
+    }
+    let v = variant(c, s, extra);
+    VARIANT_PENDING.with(|p| p.set(false));
+    v
+}
+
+/// Draws drawn with stand-ins (`standins_on`), for SWRC_SLOWFRAMES.
+pub static STANDINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a pixel shader's translation for an unsigned float target (its
+/// "uflt" variant: negative and NaN results stored as 0, as on Maxwell)
+/// that is not ready yet, or whose pipeline is still compiling, is stood
+/// in for by its translation without that field: the same picture but for
+/// those values, drawn now instead of skipped until the variant is ready.
+/// Skipped, a thing seen for the first time was missing, or only part of
+/// it drawn, for a few frames (100-300 ms on a Steam Deck: Animal
+/// Crossing's message bottle on the beach showed something else first).
+/// SWRC_NO_STANDINS=1: skipped as before.
+fn standins_on() -> bool {
+    !crate::env_flag!("SWRC_NO_STANDINS")
+}
+
 /// The variant, and whether it is still being translated (not cached then).
 fn variant_slow(c: &mut Exec, s: &Stage, extra: serde_json::Map<String, serde_json::Value>) -> (Option<Stage>, bool) {
     let key = Translator::variant_key(&s.program, &extra);
@@ -1743,6 +1770,8 @@ pub struct Prepared {
     skip: bool,
     /// An effect's depth pass (writes_depth_pass_yellow): no colour, no depth.
     depth_pass: bool,
+    /// Drawn with stand-ins (`standins_on`): asked for again at every draw.
+    standin: bool,
 }
 
 /// FNV-1a over u64 words: the state signatures are short and hashed per draw.
@@ -1854,7 +1883,7 @@ fn prepared(
             let p = prepare(c, g, st, class, colors, color_formats.to_vec(), depth_format, stencil_format)?;
             // A pipeline linked from libraries is kept only until its
             // optimised one is built: asked for again at every draw.
-            if p.pipeline.as_ref().is_some_and(|p| p.linked) {
+            if p.standin || p.pipeline.as_ref().is_some_and(|p| p.linked) {
                 SIG.set(sig);
                 return Ok(p);
             }
@@ -2014,7 +2043,12 @@ fn prepare(
         .collect();
     let alpha_func = bits(st.color as u64, 12, 4);
     let alpha_test = (1..=7).contains(&alpha_func).then(|| serde_json::json!([alpha_func, st.alpha_ref]));
-    for s in order.iter_mut() {
+    // Stand-ins (`standins_on`): for each stage translated for an unsigned
+    // float target, itself as translated without that field, and whether
+    // it stands in now (its "uflt" variant still being translated).
+    let mut alts: Vec<(usize, Stage, serde_json::Map<String, serde_json::Value>)> = Vec::new();
+    let mut standin = false;
+    for (i, s) in order.iter_mut().enumerate() {
         let mut extra = serde_json::Map::new();
         match s.program.stage {
             ShaderStage::Vertex if !attr_types.is_empty() => {
@@ -2036,9 +2070,26 @@ fn prepare(
         if extra.is_empty() {
             continue;
         }
+        let alt = (extra.contains_key("uflt") && standins_on()).then(|| {
+            let mut e = extra.clone();
+            e.remove("uflt");
+            (i, s.clone(), e)
+        });
         match variant(c, s, extra) {
-            Some(v) => *s = v,
-            None if VARIANT_PENDING.with(|p| p.replace(false)) => return Err(crate::vk::shader::PENDING.into()),
+            Some(v) => {
+                *s = v;
+                alts.extend(alt);
+            }
+            None if VARIANT_PENDING.with(|p| p.replace(false)) => {
+                // Drawn with its stand-in meanwhile, if that one is ready.
+                match alt.and_then(|(_, base, e)| ready_variant(c, &base, e)) {
+                    Some(a) => {
+                        *s = a;
+                        standin = true;
+                    }
+                    None => return Err(crate::vk::shader::PENDING.into()),
+                }
+            }
             None => return Err(format!("{} could not be translated for its bound state", s.key)),
         }
     }
@@ -2079,6 +2130,7 @@ fn prepare(
             key,
             skip: true,
             depth_pass: false,
+            standin: false,
         }));
     }
     let inputs: Vec<StageInput> = order
@@ -2089,11 +2141,51 @@ fn prepare(
             t: &s.spirv,
         })
         .collect();
-    let pipeline = {
+    let got = {
         let dev = &g.dev;
         let cache = &mut g.res.pipelines;
-        cache.get(dev, &key, &inputs)?
+        if standin {
+            // (A stand-in's pipeline is only had without a compile.)
+            cache.standin(dev, &key, &inputs).ok_or_else(|| pipeline::PENDING.to_string())
+        } else {
+            cache.get(dev, &key, &inputs)
+        }
     };
+    drop(inputs);
+    let (pipeline, order, key) = match got {
+        // A new variant's pipeline (its shader library still compiling):
+        // the stand-ins' pipeline meanwhile, if that one can be had now.
+        Err(e) if e == pipeline::PENDING && !alts.is_empty() => {
+            let mut alt_order = order.clone();
+            for (i, base, extra) in std::mem::take(&mut alts) {
+                match ready_variant(c, &base, extra) {
+                    Some(a) => alt_order[i] = a,
+                    None => return Err(e),
+                }
+            }
+            let alt_key = Key {
+                stages: alt_order.iter().map(|s| s.key.to_string()).collect(),
+                ..key.clone()
+            };
+            let alt_inputs: Vec<StageInput> = alt_order.iter().map(|s| StageInput { stage: s.program.stage, key: &s.key, t: &s.spirv }).collect();
+            let r = g.res.pipelines.standin(&g.dev, &alt_key, &alt_inputs);
+            drop(alt_inputs);
+            match r {
+                Some(p) => {
+                    standin = true;
+                    (p, alt_order, alt_key)
+                }
+                None => return Err(e),
+            }
+        }
+        r => (r?, order, key),
+    };
+    if standin {
+        STANDINS.fetch_add(1, Ordering::Relaxed);
+        if crate::env_flag!("SWRC_SKIPLOG") {
+            eprintln!("[standin] frame {} draw: {}", super::cmd::PRESENTS.load(Ordering::Relaxed), key.stages.join(" + "));
+        }
+    }
     let stage_of = pipeline
         .bindings
         .iter()
@@ -2107,6 +2199,7 @@ fn prepare(
         key,
         skip: false,
         depth_pass,
+        standin,
     }))
 }
 

@@ -43,7 +43,9 @@ const VERSIONS: &[(u64, u32)] = &[
     (0x0100_51f0_207b_2000, 2), // Tomodachi Life: Living the Dream
     // 0.4.11: Mario Tennis Aces' model and effect archives (NARC), and the
     // variant each program is drawn with.
-    (0x0100_bde0_0862_a000, 1), // Mario Tennis Aces
+    // 0.4.18 (2): its unsigned float target variants translated again (new
+    // keys: values too big kept finite, the black boxes on a Steam Deck).
+    (0x0100_bde0_0862_a000, 2), // Mario Tennis Aces
     // 0.4.11: Mario Golf: Super Rush's 0x850-byte control sections trimmed
     // (new keys for a few programs), its pipelines list carried over.
     (0x0100_c9c0_0e25_c000, 1), // Mario Golf: Super Rush

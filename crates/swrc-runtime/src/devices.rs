@@ -662,9 +662,37 @@ pub fn merge(devices: &[(u8, PadSample)]) -> [Option<PadSample>; MAX_PLAYERS] {
 pub struct MouseLook {
     pub captured: bool,
     stick: (f32, f32),
+    /// Per mouse button (left, right, middle): it was seen up since the
+    /// capture or since the last controller press, so holding it counts.
+    ready: [bool; 3],
 }
 
 impl MouseLook {
+    /// The mouse buttons that count as held this frame (left = ZR, right =
+    /// ZL, middle = right stick click) while captured. A button counts only
+    /// once it was let go after the capture (the click that captured isn't
+    /// a shot) and after the last controller press: a button the window
+    /// still thinks is down (a touchscreen tap in Steam's Game Mode can
+    /// leave it so) can't hold ZR forever and hide the controller's
+    /// trigger, which then never gives the game a new press.
+    pub fn buttons(&mut self, down: [bool; 3], pad_pressed: bool) -> [bool; 3] {
+        let mut out = [false; 3];
+        for i in 0..3 {
+            if !down[i] {
+                self.ready[i] = true;
+            } else if pad_pressed {
+                self.ready[i] = false;
+            }
+            out[i] = down[i] && self.ready[i];
+        }
+        out
+    }
+
+    /// Starts a capture: no button counts until it's let go.
+    pub fn capture(&mut self) {
+        self.captured = true;
+        self.ready = [false; 3];
+    }
     /// `delta` is the cursor movement in pixels this frame.
     pub fn feed(&mut self, delta: (f32, f32), sensitivity: f32) -> (i32, i32) {
         const GAIN: f32 = 0.04;
@@ -1590,6 +1618,14 @@ impl Devices {
         // Mouse capture: click to capture, Esc or losing focus releases.
         let (kb_player, pad_players) = self.live_players();
         if self.mouse.captured && (pressed.contains(&Key::Escape) || !win.is_active() || self.keyboard_open) {
+            let why = if pressed.contains(&Key::Escape) {
+                "Esc"
+            } else if self.keyboard_open {
+                "software keyboard"
+            } else {
+                "window lost focus"
+            };
+            eprintln!("[input] mouse released ({why})");
             self.release_mouse(win);
         } else if !self.mouse.captured
             && self.panel.is_none()
@@ -1599,7 +1635,8 @@ impl Devices {
             && win.is_active()
             && win.get_mouse_down(MouseButton::Left)
         {
-            self.mouse.captured = true;
+            self.mouse.capture();
+            eprintln!("[input] mouse captured by a click: it moves the right stick, left/right button = ZR/ZL (Esc releases)");
             win.set_cursor_visibility(false);
             let _ = cursor::take_delta(win.get_window_handle());
         }
@@ -1622,14 +1659,16 @@ impl Devices {
                 if kb.2 == (0, 0) {
                     kb.2 = stick;
                 }
-                if win.get_mouse_down(MouseButton::Left) {
-                    kb.0 |= b::ZR;
-                }
-                if win.get_mouse_down(MouseButton::Right) {
-                    kb.0 |= b::ZL;
-                }
-                if win.get_mouse_down(MouseButton::Middle) {
-                    kb.0 |= b::STICK_R;
+                let down = [
+                    win.get_mouse_down(MouseButton::Left),
+                    win.get_mouse_down(MouseButton::Right),
+                    win.get_mouse_down(MouseButton::Middle),
+                ];
+                let held = self.mouse.buttons(down, !pad_presses.is_empty());
+                for (on, bit) in held.into_iter().zip([b::ZR, b::ZL, b::STICK_R]) {
+                    if on {
+                        kb.0 |= bit;
+                    }
                 }
             }
             samples.push((kb_player, kb));
@@ -2566,6 +2605,24 @@ mod tests {
             last = v;
         }
         assert_eq!(last, 0);
+    }
+
+    #[test]
+    fn mouse_buttons_need_a_fresh_press() {
+        let mut m = MouseLook::default();
+        // The click that captured doesn't shoot.
+        m.capture();
+        assert_eq!(m.buttons([true, false, false], false), [false; 3]);
+        assert_eq!(m.buttons([false, false, false], false), [false; 3]);
+        // A real press counts while held.
+        assert_eq!(m.buttons([true, false, false], false), [true, false, false]);
+        assert_eq!(m.buttons([true, false, false], false), [true, false, false]);
+        // A controller press drops a button that stays down (stuck).
+        assert_eq!(m.buttons([true, false, false], true), [false; 3]);
+        assert_eq!(m.buttons([true, false, false], false), [false; 3]);
+        // Let go and press again: it counts again.
+        m.buttons([false, false, false], false);
+        assert_eq!(m.buttons([true, true, false], false), [true, true, false]);
     }
 
     #[test]

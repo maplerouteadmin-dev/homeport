@@ -53,6 +53,7 @@ Played a game further than this page says? Tell us in #test-reports on
 | Final Fantasy Resonance | 1.0.1 (update needed) | 🟡 30 fps | Not tested yet |
 | Fire Emblem: Three Houses | 1.2.0 (update needed) | 🟡 30 fps | Not tested yet |
 | Paper Mario: The Origami King | 1.0.0 or 1.0.1 | 🟡 30 fps | Not tested yet |
+| Paper Mario: The Thousand-Year Door | 1.0.1 (update needed) | 🟡 30 fps, through the first battle; saves | Not tested yet |
 | Groove Coaster: Wai Wai Party!!!! | 1.0.22 or 1.0.21 (update needed) | 🟡 60 fps | One song tested, 60 fps |
 | Luigi's Mansion 3 | 1.4.0 (update needed) | 🟡 30 fps | Not tested yet |
 | The Legend of Zelda: Skyward Sword HD | 1.0.1 (update needed) | 🟡 60 fps | The opening tested, 56–60 |
@@ -328,6 +329,21 @@ Below, each game in more detail.
 - **Good to know:** aim the 1,000-Fold Arms with the right stick instead of
   tilting the controller.
 - **Not tested yet:** the rest of the game.
+
+## Paper Mario: The Thousand-Year Door
+
+- **Title ID:** `0100ECD018EBE000`
+- **Version:** the 1.0.1 update (needed for now: 1.0.0, the game alone,
+  isn't played yet).
+- **PC:** 🟡 In progress. 30 fps. Tested with 1.0.1: the title, a new
+  file, the opening story book, Peach in Rogueport, Mario's arrival in the
+  harbor, meeting Goombella, the first Save Block ("Saved!"), Continue
+  from that save, and the first battle against Lord Crump, won.
+- **Steam Deck:** not tested yet.
+- **Not tested yet:** action command timing, the rest of the prologue
+  and the game. Players of emulators
+  saw the sewers drawn black on AMD graphics (the Steam Deck is AMD):
+  not checked yet.
 
 ## Groove Coaster: Wai Wai Party!!!!
 
@@ -908,14 +924,17 @@ Below, each game in more detail.
   and the fight starts), the pause menu and Exit to the main menu,
   Options: Style Settings (Classic graphics), and continuing after a
   restart: the game finds its save and keeps the options.
+- **Sound:** plays since 0.4.18 (measured on the title, the menus and an
+  Arcade fight). The opening movie is black for about 30 seconds, with
+  its sound, before the title.
 - **Steam Deck:** not tested yet.
 - **Preparing:** the game needs the console's system data (the bad-word
   list), which Homeport copies from the firmware with the fonts at
   Prepare. Its shaders are made while playing (the game has none in its
   files to make ahead), so a first effect can hitch briefly.
 - **Not tested yet:** the rest of Arcade, Buddy Battle, Training, Way of
-  the Hado (motion controls), Gallery, Color Editor, sound by ear. Online
-  play isn't available.
+  the Hado (motion controls), Gallery, Color Editor. Online play isn't
+  available.
 
 ---
 

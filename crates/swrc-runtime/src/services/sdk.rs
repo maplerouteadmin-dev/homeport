@@ -685,7 +685,7 @@ impl Service for NifmRequest {
     fn name(&self) -> &str {
         "nifm IRequest"
     }
-    fn call(&mut self, ctx: &mut Ctx, req: &Request) -> Reply {
+    fn call(&mut self, _ctx: &mut Ctx, req: &Request) -> Reply {
         match req.cmd {
             // GetRequestState: Accepted when online, else Free.
             0 => Reply::ok().u32(if online() { 3 } else { 1 }),
@@ -708,12 +708,28 @@ impl Service for NifmRequest {
                 Reply::ok()
             }
             // GetAppletInfo(theme colour, buffer) -> (applet ID, mode,
-            // size): offline there is no applet to show (quirks).
-            21 if !online() && crate::quirks::nifm_has_no_applet(ctx.program_id) => Reply::err(NOT_CONNECTED),
+            // size): offline there is no applet to show.
+            21 if !online() => applet_info_offline(),
             // Cancel and the requirement setters.
             _ => Reply::ok(),
         }
     }
+}
+
+/// nifm IRequest GetAppletInfo with no network: fails with "network not
+/// available", so nn::nifm makes no applet. Success with no values (the old
+/// answer) left the reply buffer's leftover word 0x49434653 ("SFCI") as the
+/// applet ID, and a library applet was created with it on every check;
+/// games never close those, so the SDK's table of eight library applet
+/// handles filled up and the ninth check stopped the game (nn::applet
+/// assertion, svcBreak): Groove Coaster's Records screen, Kingdom Hearts'
+/// Cloud Version question, Mario Tennis Aces' Online Play. Answering like
+/// Ryujinx (success, the error viewer 0xE, mode 0, size 0) is no better:
+/// Tennis creates the applet without starting or closing it, and stopped
+/// at the ninth just the same. Online (`online()`, OpenCourse World
+/// included) keeps the success answer.
+fn applet_info_offline() -> Reply {
+    Reply::err(NOT_CONNECTED)
 }
 
 // ---------------------------------------------------------------- pctl
@@ -1491,6 +1507,13 @@ mod tests {
         p.extend_from_slice(&payload);
         assert_eq!(log_packet_text(&p).as_deref(), Some("hello"));
         assert_eq!(log_packet_text(&[0u8; 0x18]), None);
+    }
+
+    #[test]
+    fn offline_requests_have_no_applet() {
+        let r = applet_info_offline();
+        assert_eq!(r.result, NOT_CONNECTED);
+        assert!(r.data.is_empty() && r.moves.is_empty());
     }
 
     #[test]

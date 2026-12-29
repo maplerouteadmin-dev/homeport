@@ -32,6 +32,7 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("0100dca0064a6000", "Luigi's Mansion 3"),
     ("010055d009f78000", "Fire Emblem: Three Houses"),
     ("0100a3900c3e2000", "Paper Mario: The Origami King"),
+    ("0100ecd018ebe000", "Paper Mario: The Thousand-Year Door"),
     ("0100eb500d92e000", "Groove Coaster: Wai Wai Party!!!!"),
     ("01003f80212d8000", "Groove Coaster Future Performers"),
     ("01002da013484000", "The Legend of Zelda: Skyward Sword HD"),
@@ -323,6 +324,17 @@ pub const TESTED: &[Tested] = &[
         also: &[],
         dlc: &[],
         builds: &[(0, "BDD6DC7DA7A69290B443DB41243319D6547C3D24"), (65536, "E74395F066FD8CCB51EC17B39B3DA2C8CF520089")],
+    },
+    Tested {
+        title_id: 0x0100ecd018ebe000,
+        // Played with its 1.0.1 update. 1.0.0 (main build ID
+        // 78F37BB55D015BE3B368EC22AF595455F1544DC1) prepares and is to
+        // follow once played: then base: true and its build here.
+        base: false,
+        update: Some((65536, "1.0.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(65536, "0EFFE4AF1DEC3A7966B934D4A7C3D2BF566A9C62")],
     },
     Tested {
         title_id: 0x0100eb500d92e000,
@@ -1243,6 +1255,21 @@ mod tests {
         assert_eq!(tested(PMOK).unwrap().shown(0), Some("1.0.0"));
         assert_eq!(tested(PMOK).unwrap().shown(65536), Some("1.0.1"));
         assert_eq!(version_in_name("Paper Mario™꞉ The Origami King [0100A3900C3E2800][v65536][1.0.1].nsp").as_deref(), Some("1.0.1"));
+    }
+
+    #[test]
+    fn paper_mario_ttyd_takes_its_1_0_1_update() {
+        const TTYD: u64 = 0x0100ecd018ebe000;
+        assert_eq!(name(TTYD), Some("Paper Mario: The Thousand-Year Door"));
+        assert_eq!(check(TTYD, 65536, None, Some("1.0.1")), Ok(()));
+        // The main module's build ID as the 1.0.1 NSO header has it.
+        assert_eq!(check(TTYD, 65536, Some("0effe4af1dec3a7966b934d4a7c3d2bf566a9c62000000000000000000000000"), None), Ok(()));
+        // 1.0.0's code isn't 1.0.1's; the game alone isn't played yet.
+        assert!(matches!(check(TTYD, 65536, Some("78F37BB55D015BE3B368EC22AF595455F1544DC1"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(TTYD, 0, None, None).is_err());
+        assert!(matches!(check(TTYD, 131072, None, Some("1.0.2")), Err(Refusal::WrongVersion { .. })));
+        assert_eq!(tested(TTYD).unwrap().shown(65536), Some("1.0.1"));
+        assert_eq!(version_in_name("Paper Mario™꞉ The Thousand-Year Door [0100ECD018EBE800][v65536][1.0.1].nsp").as_deref(), Some("1.0.1"));
     }
 
     #[test]

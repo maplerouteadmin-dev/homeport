@@ -418,8 +418,10 @@ const NUMBER_REUSED: u64 = 12 * 3600;
 /// Reports of sessions whose Homeport ended before its game did, or with
 /// it (`alive`: whether a process still runs), from what they left in
 /// `dir`. One whose Homeport still runs, or whose game still writes, is
-/// left for later.
-fn recover(dir: &Path, now: u64, alive: &dyn Fn(u32) -> bool) -> Vec<Report> {
+/// left for later; `ended`: sessions whose Homeport and game are known to
+/// have ended (afterplay.rs looked), which don't wait for the figures to go
+/// quiet.
+fn recover(dir: &Path, now: u64, alive: &dyn Fn(u32) -> bool, ended: &dyn Fn(u32) -> bool) -> Vec<Report> {
     let mut found = Vec::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let start = e.path();
@@ -449,7 +451,7 @@ fn recover(dir: &Path, now: u64, alive: &dyn Fn(u32) -> bool) -> Vec<Report> {
         // another program (Windows hands out numbers again soon): the
         // session would wait a week and be deleted unsent.
         let quiet = now.saturating_sub(last);
-        if pid == std::process::id() || (alive(pid) && quiet < NUMBER_REUSED) || quiet < STILL_WRITING {
+        if pid == std::process::id() || (alive(pid) && quiet < NUMBER_REUSED) || (quiet < STILL_WRITING && !ended(pid)) {
             continue;
         }
         // Claimed by its new name: another Homeport can't report it too.
@@ -481,7 +483,7 @@ fn recover(dir: &Path, now: u64, alive: &dyn Fn(u32) -> bool) -> Vec<Report> {
 }
 
 /// Whether the process `pid` still runs.
-fn process_alive(pid: u32) -> bool {
+pub fn process_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
@@ -781,10 +783,16 @@ pub fn game_over() {
 /// Sends what waits (at Homeport's start, also from a shortcut before its
 /// game starts, and after a game). Once a game starts the rest waits.
 pub fn send_waiting() {
+    send_waiting_ended(&[]);
+}
+
+/// `send_waiting`, knowing that the sessions of the Homeports numbered
+/// `ended` are over, game and all (afterplay.rs): reported at once.
+pub fn send_waiting_ended(ended: &[u32]) {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(d) = folder().filter(|_| sending()) {
-        for r in recover(&d, unix_now(), &process_alive) {
+        for r in recover(&d, unix_now(), &process_alive, &|pid| ended.contains(&pid)) {
             wait_in(&d, &r.to_json(), day());
         }
         send_from(&d, day(), &mut |json| on().then(|| unless_playing(json, &|j| post(&address(), j))));
@@ -1229,7 +1237,7 @@ mod tests {
         let crash = Crash::new(CrashKind::BadMemory, Place::Game, Some(0x8000000));
         std::fs::write(d.join("playing-4005.crash"), serde_json::to_vec(&crash).unwrap()).unwrap();
         touch(&d.join("playing-4005.crash"), 9 * 60);
-        let got = recover(&d, now, &|pid| pid == 4002);
+        let got = recover(&d, now, &|pid| pid == 4002, &|_| false);
         assert_eq!(got.len(), 3, "{got:?}");
         let killed = got.iter().find_map(|r| r.session.filter(|s| s.end == fmt::End::Killed && s.minutes > 1)).unwrap();
         assert_eq!((killed.minutes, killed.run, killed.crash), (25, figures, None));
@@ -1243,13 +1251,18 @@ mod tests {
         let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, ["playing-4002.json", "playing-4002.start", "playing-4003.json", "playing-4003.start"]);
-        assert!(recover(&d, now, &|pid| pid == 4002).is_empty(), "not twice");
+        assert!(recover(&d, now, &|pid| pid == 4002, &|_| false).is_empty(), "not twice");
+        // Known to be over (its Homeport killed with the game, the game no
+        // longer running): no wait for its figures to go quiet.
+        let ended = recover(&d, now, &|pid| pid == 4002, &|pid| pid == 4003);
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        session(4003, 30 * 60, 10);
         // Its Homeport's number taken by another program half a day on:
         // reported after all.
-        let later = recover(&d, now + NUMBER_REUSED + 60, &|pid| pid == 4002);
+        let later = recover(&d, now + NUMBER_REUSED + 60, &|pid| pid == 4002, &|_| false);
         assert_eq!(later.len(), 2, "{later:?}");
         // A week on, its Homeport still there or not: gone, unsent.
-        assert!(recover(&d, now + (KEEP_DAYS + 1) * 86400, &|_| true).is_empty());
+        assert!(recover(&d, now + (KEEP_DAYS + 1) * 86400, &|_| true, &|_| false).is_empty());
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(d);
     }
