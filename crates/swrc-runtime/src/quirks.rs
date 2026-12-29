@@ -1599,6 +1599,14 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // with emulated cores 14 loads in a row ran clean.
         k.log_line("[quirks] Super Mario Odyssey: emulated core scheduling (SWRC_NO_CORES=1: off)".to_string());
     }
+    if k.program_id == MARIO_WONDER {
+        // About nine draws a frame sample the colour target they render
+        // into. Read in place without a feedback loop, the Steam Deck
+        // (compressed targets) drew coloured 4x4/8x8 tiles over the courses
+        // and red blocks in the pillars; NVIDIA happened to show the picture.
+        crate::vk::set_self_reads(true);
+        k.log_line("[quirks] Super Mario Bros. Wonder: draws read their own targets in feedback loops or copies (SWRC_NO_SELF_READS=1: off)".to_string());
+    }
     if k.program_id == UNICORN_OVERLORD {
         // It offers to load the demo's save when it can open one: given an
         // empty one, every start without a save stopped at that question.

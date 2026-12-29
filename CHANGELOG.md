@@ -4,7 +4,16 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
-## 0.4.18 (unreleased)
+## 0.4.19 (2026-12-29)
+
+A hotfix with one fix; nothing to Prepare again.
+
+- **Super Mario Bros. Wonder** on the Steam Deck: courses were covered in
+  coloured block garbage and the pillars filled with red blocks. Some of
+  its draws read the picture they draw into; they now do it the safe way
+  (as Kirby and the Forgotten Land does). Needs no new Prepare.
+
+## 0.4.18 (2026-12-29)
 
 One new game, sound for Ultra Street Fighter II, and fixes. As always
 with new games: we played the start, and players find the rest. Please
