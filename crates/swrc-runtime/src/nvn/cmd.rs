@@ -24,7 +24,9 @@ pub use super::opkind::K;
 #[derive(Clone, Debug)]
 #[allow(dead_code)] // float arguments are kept for the commands that take them
 pub struct Op {
-    pub name: Arc<str>,
+    /// (A static name: an `Arc` was a reference count every recording
+    /// thread wrote, for each command, on the one cache line.)
+    pub name: &'static str,
     /// The command, decoded once when its handler is made (executing
     /// matched the name against every command's).
     pub kind: K,
@@ -153,6 +155,20 @@ struct Rec {
     recording: crate::fasthash::FastMap<u64, Vec<Op>>,
     /// Command and control memory each command buffer was given and "used".
     memory: crate::fasthash::FastMap<u64, MemUse>,
+    /// The memory and use of command buffers when their recording began.
+    began: crate::fasthash::FastMap<u64, ((u64, u64), u64)>,
+    /// The commands of each command buffer's last list (room for the next).
+    last_len: crate::fasthash::FastMap<u64, usize>,
+}
+
+impl Rec {
+    /// Command buffer `cb` is finalized.
+    fn forget(&mut self, cb: u64) {
+        self.recording.remove(&cb);
+        self.memory.remove(&cb);
+        self.began.remove(&cb);
+        self.last_len.remove(&cb);
+    }
 }
 
 /// The condition's occlusion test passed no samples: draws skipped. (Not in
@@ -183,9 +199,27 @@ fn exact_conditions() -> bool {
     (EXACT_CONDITIONS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_EXACT_CONDITIONS")) && !crate::env_flag!("SWRC_NO_EXACT_CONDITIONS")
 }
 
-fn rec() -> &'static Mutex<Rec> {
-    static R: OnceLock<Mutex<Rec>> = OnceLock::new();
-    R.get_or_init(Default::default)
+/// `Rec` comes in shards by command buffer: the title's recording threads
+/// each record into buffers of their own, and with one lock for all they
+/// waited for each other at every command (Mario Tennis Aces: three threads
+/// recording at a camera cut, a tenth of its main thread's frame spent
+/// waiting for the lock). A buffer's entries all live in its own shard.
+const REC_SHARDS: usize = 64;
+
+/// (A cache line or two each, so shards don't share one.)
+#[repr(align(128))]
+#[derive(Default)]
+struct RecShard(Mutex<Rec>);
+
+fn rec_shards() -> &'static [RecShard; REC_SHARDS] {
+    static R: OnceLock<[RecShard; REC_SHARDS]> = OnceLock::new();
+    R.get_or_init(|| std::array::from_fn(|_| RecShard::default()))
+}
+
+/// The shard holding command buffer `cb`'s recording and memory use.
+fn rec(cb: u64) -> &'static Mutex<Rec> {
+    let i = (cb.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize % REC_SHARDS;
+    &rec_shards()[i].0
 }
 
 /// Where a handle's list was, for `State::current`.
@@ -244,8 +278,6 @@ struct State {
     rewritten: crate::fasthash::FastMap<u64, Rewritten>,
     /// Where lists lie in command memory.
     spans: Spans,
-    /// The memory and use of command buffers when their recording began.
-    began: crate::fasthash::FastMap<u64, ((u64, u64), u64)>,
     /// With `set_called_lists_stay`: list -> the frame it was recorded in,
     /// and whether it was submitted, called or copied since.
     life: crate::fasthash::FastMap<u64, (u64, bool)>,
@@ -506,6 +538,19 @@ impl MemUse {
     }
 }
 
+/// The name ops of proc `n` carry, made once per proc (a handler is made
+/// once for each).
+fn op_name(n: &str) -> &'static str {
+    static NAMES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut v = NAMES.lock().unwrap();
+    if let Some(s) = v.iter().find(|s| **s == n) {
+        return s;
+    }
+    let s: &'static str = Box::leak(n.to_string().into_boxed_str());
+    v.push(s);
+    s
+}
+
 /// Records `op` into command buffer `cb`, counting its memory use.
 fn record_op(cb: u64, op: Op) {
     // CopyCommands takes the commands as they are now: Mario Tennis Aces
@@ -525,10 +570,16 @@ fn record_op(cb: u64, op: Op) {
             handles.iter().map(|h| s.lists.get(h).map(|e| e.0.clone())).collect::<Option<Vec<_>>>()
         };
         if let Some(lists) = lists {
-            let mut s = rec().lock().unwrap();
-            for o in lists.iter().flat_map(|l| l.iter()) {
-                s.recording.entry(cb).or_default().push(o.clone());
-                s.memory.entry(cb).or_default().record();
+            let n: usize = lists.iter().map(|l| l.len()).sum();
+            let mut s = rec(cb).lock().unwrap();
+            let Rec { recording, memory, .. } = &mut *s;
+            let ops = recording.entry(cb).or_default();
+            // (Room for all at once: one copy of the recording at most.)
+            ops.reserve(n);
+            ops.extend(lists.iter().flat_map(|l| l.iter().cloned()));
+            let m = memory.entry(cb).or_default();
+            for _ in 0..n {
+                m.record();
             }
             return;
         }
@@ -539,7 +590,7 @@ fn record_op(cb: u64, op: Op) {
     if matches!(op.kind, K::BindUniformBuffer | K::BindUniformBuffers) {
         bind_origin(&op);
     }
-    let mut s = rec().lock().unwrap();
+    let mut s = rec(cb).lock().unwrap();
     s.recording.entry(cb).or_default().push(op);
     s.memory.entry(cb).or_default().record();
 }
@@ -589,7 +640,7 @@ fn bind_origin(op: &Op) {
 /// The memory queries: (size, used, free) of command (false) or control
 /// (true) memory.
 fn memory_query(cb: u64, control: bool) -> (u64, u64, u64) {
-    let s = rec().lock().unwrap();
+    let s = rec(cb).lock().unwrap();
     let m = s.memory.get(&cb).copied().unwrap_or_default();
     let (size, used) = (m.size(control), m.used(control));
     (size, used, size.saturating_sub(used))
@@ -989,6 +1040,7 @@ fn queue() -> &'static Queue {
                             None => completed(executed),
                         },
                         Job::Present(mut x, window, index) => {
+                            crate::latency::mark("qpresent", PRESENTS.load(std::sync::atomic::Ordering::Relaxed) + 1, format_args!(""));
                             crate::vk::fault::lose_at(PRESENTS.load(std::sync::atomic::Ordering::Relaxed) + 1);
                             present(&mut x, window, index);
                             // A frame read back from the GPU is shown once
@@ -1270,6 +1322,7 @@ pub fn after_unlock() {
             if t > now {
                 std::thread::sleep(t - now);
             }
+            crate::latency::paced();
             crate::headroom::paced(now, std::time::Instant::now());
             frame_time_histogram();
         }
@@ -1278,6 +1331,7 @@ pub fn after_unlock() {
             crate::vk::subtrace::event(|| format!("title paced: waits for refresh {v} (now {})", crate::vsync::count()));
             crate::vsync::wait_until(v);
             crate::vk::subtrace::event(|| "title paced: refresh came".to_string());
+            crate::latency::paced();
             crate::headroom::paced(now, std::time::Instant::now());
             frame_time_histogram();
         }
@@ -1384,22 +1438,20 @@ pub fn fast_handler(name: &str) -> Option<crate::hle::FastFn> {
     let f: FastFn = match name {
         "nvnCommandBufferInitialize" => Box::new(|c, m| {
             let cb = c.x[0];
-            rec().lock().unwrap().memory.remove(&cb);
+            rec(cb).lock().unwrap().memory.remove(&cb);
             write_zero(m, cb, 0xA0);
             w64(m, cb + 0x20, u64::MAX);
             w64(m, cb + 0x28, 0);
             c.x[0] = 1;
         }),
         "nvnCommandBufferFinalize" => Box::new(|c, _| {
-            let mut s = rec().lock().unwrap();
-            s.recording.remove(&c.x[0]);
-            s.memory.remove(&c.x[0]);
+            rec(c.x[0]).lock().unwrap().forget(c.x[0]);
         }),
         "nvnCommandBufferSetMemoryCallback" | "nvnCommandBufferSetMemoryCallbackData" | "nvnCommandBufferSetDebugLabel" => Box::new(|_, _| {}),
         // AddCommandMemory(cmd, pool, offset, size) / AddControlMemory(cmd, memory, size)
         "nvnCommandBufferAddCommandMemory" => Box::new(|c, _| add_command_memory(c.x[0], (c.x[1], c.x[2]), c.x[3])),
         "nvnCommandBufferAddControlMemory" => Box::new(|c, _| {
-            let mut s = rec().lock().unwrap();
+            let mut s = rec(c.x[0]).lock().unwrap();
             let e = s.memory.entry(c.x[0]).or_default();
             e.control_size = c.x[2];
             e.control_used = 0;
@@ -1418,16 +1470,16 @@ pub fn fast_handler(name: &str) -> Option<crate::hle::FastFn> {
             c.x[0] = end_recording(&mut s, c.x[0]);
         }),
         n => {
-            let name: Arc<str> = Arc::from(n);
+            let name = op_name(n);
             let kind = K::of(n);
             Box::new(move |c, m| {
                 let a = Args { cpu: c, m };
                 let op = Op {
-                    name: name.clone(),
+                    name,
                     kind,
                     x: std::array::from_fn(|i| c.x[i]),
                     f: std::array::from_fn(|i| crate::hle::CallArgs::farg(&a, i)),
-                    data: capture(&a, &name),
+                    data: capture(&a, name),
                 };
                 record_op(c.x[0], op);
             })
@@ -1444,16 +1496,14 @@ pub fn handler(name: &str) -> Option<Handler> {
         // every command comes through the API.
         "nvnCommandBufferInitialize" => h(|c| {
             let cb = c.arg(0);
-            rec().lock().unwrap().memory.remove(&cb);
+            rec(cb).lock().unwrap().memory.remove(&cb);
             c.zero(cb, 0xA0);
             c.w64(cb + 0x20, u64::MAX);
             c.w64(cb + 0x28, 0);
             c.ret(1)
         }),
         "nvnCommandBufferFinalize" => h(|c| {
-            let mut s = rec().lock().unwrap();
-            s.recording.remove(&c.arg(0));
-            s.memory.remove(&c.arg(0));
+            rec(c.arg(0)).lock().unwrap().forget(c.arg(0));
         }),
         // Command memory is the title's; ours is unbounded. Its usage is
         // reported as real memory would be (MemUse).
@@ -1461,7 +1511,7 @@ pub fn handler(name: &str) -> Option<Handler> {
         // AddCommandMemory(cmd, pool, offset, size) / AddControlMemory(cmd, memory, size)
         "nvnCommandBufferAddCommandMemory" => h(|c| add_command_memory(c.arg(0), (c.arg(1), c.arg(2)), c.arg(3))),
         "nvnCommandBufferAddControlMemory" => h(|c| {
-            let m = &mut rec().lock().unwrap().memory;
+            let m = &mut rec(c.arg(0)).lock().unwrap().memory;
             let e = m.entry(c.arg(0)).or_default();
             e.control_size = c.arg(2);
             e.control_used = 0;
@@ -1481,15 +1531,15 @@ pub fn handler(name: &str) -> Option<Handler> {
             c.ret(handle);
         }),
         n if n.starts_with("nvnCommandBuffer") => {
-            let name: Arc<str> = Arc::from(n);
+            let name = op_name(n);
             let kind = K::of(n);
             h(move |c| {
                 let op = Op {
-                    name: name.clone(),
+                    name,
                     kind,
                     x: std::array::from_fn(|i| c.arg(i)),
                     f: std::array::from_fn(|i| c.farg(i)),
-                    data: capture(c, &name),
+                    data: capture(c, name),
                 };
                 record_op(c.arg(0), op);
             })
@@ -1545,6 +1595,7 @@ pub fn handler(name: &str) -> Option<Handler> {
                 }
             }
             let count = lists.len();
+            crate::latency::submitted();
             let n = enqueue(Job::Submit(Exec::from_call(c), lists));
             for sync in syncs {
                 c.w32(sync + 4, 1);
@@ -1572,6 +1623,7 @@ pub fn handler(name: &str) -> Option<Handler> {
             if crate::input::step_held(crate::input::presented()) {
                 crate::input::wait_live_change();
             }
+            crate::latency::game_present();
             pace(c.r32(c.arg(1) + win::INTERVAL));
             let n = enqueue(Job::Present(Exec::from_call(c), c.arg(1), c.arg(2) as u32));
             let mut p = queue().presents.lock().unwrap();
@@ -1621,7 +1673,7 @@ pub fn occlusion_on() -> bool {
 type OpTimes = HashMap<Arc<str>, (u64, u64)>;
 pub static OP_TIMES: Mutex<Option<OpTimes>> = Mutex::new(None);
 
-struct OpTimer(Arc<str>, std::time::Instant);
+struct OpTimer(&'static str, std::time::Instant);
 
 impl Drop for OpTimer {
     fn drop(&mut self) {
@@ -1630,7 +1682,7 @@ impl Drop for OpTimer {
             eprintln!("[slowop] f{} {} {} ms", PRESENTS.load(std::sync::atomic::Ordering::Relaxed), self.0, us / 1_000_000);
         }
         let mut t = OP_TIMES.lock().unwrap();
-        let e = t.get_or_insert_with(HashMap::new).entry(self.0.clone()).or_default();
+        let e = t.get_or_insert_with(HashMap::new).entry(Arc::from(self.0)).or_default();
         e.0 += us;
         e.1 += 1;
     }
@@ -1667,12 +1719,12 @@ fn report_clock() -> u64 {
 /// it in after recording. (NVN's own procs, run on the SDK of a title that
 /// has both: the plain one loads the handles, the deferred one none.)
 fn bound_now(c: &Exec, op: &Op) -> Op {
-    let name = op.name.strip_suffix("Deferred").unwrap_or(&op.name);
+    let name = op.name.strip_suffix("Deferred").unwrap_or(op.name);
     let entry = if name.ends_with("Buffers") { 16 } else { 8 };
     let len = entry * (op.x[3] as usize).min(64);
     let data = c.k.mem.read_vec(op.x[4], len).unwrap_or_else(|_| vec![0; len]);
     Op {
-        name: Arc::from(name),
+        name,
         kind: K::of(name),
         x: op.x,
         f: op.f,
@@ -1762,7 +1814,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
             eprintln!("[op] f{} {} {:x?}", PRESENTS.load(std::sync::atomic::Ordering::Relaxed), op.name, &op.x[1..6]);
         }
         // Calls are left out: their time is the ops inside, counted already.
-        let _prof = (prof && !matches!(op.kind, K::CallCommands | K::CopyCommands)).then(|| OpTimer(op.name.clone(), std::time::Instant::now()));
+        let _prof = (prof && !matches!(op.kind, K::CallCommands | K::CopyCommands)).then(|| OpTimer(op.name, std::time::Instant::now()));
         if is_draw(op.kind) {
             crate::vk::counters::draw_asked();
         }
@@ -3438,16 +3490,15 @@ fn is_draw(k: K) -> bool {
 /// Starts a recording into command buffer `cmdbuf`, with room for as many
 /// commands as its last one had: growing the list step by step took a tenth
 /// of a game's render thread (Unicorn Overlord, 5,000 draws a frame).
+/// (Rec only: the state lock is the GPU thread's and the other recording
+/// threads' too.)
 fn begin_recording(cmdbuf: u64) {
-    let mut s = state().lock().unwrap();
-    let last = s.recent.get(&cmdbuf).and_then(|r| r.back());
-    let room = last.and_then(|h| s.lists.get(h)).map_or(0, |(ops, _)| ops.len().min(1 << 16));
-    let m = {
-        let mut r = rec().lock().unwrap();
-        r.recording.insert(cmdbuf, ops_with_room(room));
-        r.memory.get(&cmdbuf).copied().unwrap_or_default()
-    };
-    s.began.insert(cmdbuf, (m.region, m.command_used));
+    let mut r = rec(cmdbuf).lock().unwrap();
+    let room = r.last_len.get(&cmdbuf).map_or(0, |n| (*n).min(1 << 16));
+    let ops = ops_with_room(room);
+    r.recording.insert(cmdbuf, ops);
+    let m = r.memory.get(&cmdbuf).copied().unwrap_or_default();
+    r.began.insert(cmdbuf, (m.region, m.command_used));
 }
 
 /// Where the lists lie in command memory, as the memory use told to the title
@@ -3554,9 +3605,16 @@ fn end_recording(s: &mut State, cmdbuf: u64) -> u64 {
     const KEEP_RECENT: usize = 256;
     const MAX_LISTS: usize = 60_000;
     const MOST_LISTS: usize = 1_000_000;
-    let (ops, memory) = {
-        let mut r = rec().lock().unwrap();
-        (r.recording.remove(&cmdbuf).unwrap_or_default(), r.memory.get(&cmdbuf).copied().unwrap_or_default())
+    let (ops, memory, began) = {
+        let mut r = rec(cmdbuf).lock().unwrap();
+        let ops = r.recording.remove(&cmdbuf).unwrap_or_default();
+        // (A hint only: a title that records into ever new buffers
+        // doesn't make it grow for ever.)
+        if r.last_len.len() >= 4096 {
+            r.last_len.clear();
+        }
+        r.last_len.insert(cmdbuf, ops.len());
+        (ops, r.memory.get(&cmdbuf).copied().unwrap_or_default(), r.began.remove(&cmdbuf))
     };
     if crate::env_flag!("SWRC_CMDSTATS") {
         use std::sync::atomic::Ordering::Relaxed;
@@ -3587,7 +3645,6 @@ fn end_recording(s: &mut State, cmdbuf: u64) -> u64 {
         s.life.insert(handle, (now, false));
     }
     let region = memory.region;
-    let began = s.began.remove(&cmdbuf);
     if region != (0, 0) {
         s.by_region.entry(region).or_default().push(handle);
         // (Memory added while recording: the part in it.)
@@ -3720,10 +3777,33 @@ fn free_later(lists: Vec<Arc<Vec<Op>>>) {
             .ok()
             .map(|_| tx)
     });
-    if !lists.is_empty()
+    // Sent in batches: a title that reuses command memory for each object
+    // (Mario Tennis Aces) frees thousands of lists a frame, and each send
+    // wakes the freeing thread, which costs the title's own thread more than
+    // the freeing saves. At most FREE_BATCH lists, or FREE_BATCH_OPS
+    // commands, wait per thread: big lists go at once (Unicorn Overlord kept
+    // 450 MB more on a Steam Deck while 64 of them waited).
+    const FREE_BATCH: usize = 64;
+    const FREE_BATCH_OPS: usize = 4096;
+    thread_local! {
+        static PENDING: std::cell::RefCell<(Vec<Arc<Vec<Op>>>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
+    }
+    if lists.is_empty() {
+        return;
+    }
+    let full = PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        p.1 += lists.iter().map(|l| l.capacity()).sum::<usize>();
+        p.0.extend(lists);
+        (p.0.len() >= FREE_BATCH || p.1 >= FREE_BATCH_OPS).then(|| {
+            p.1 = 0;
+            std::mem::take(&mut p.0)
+        })
+    });
+    if let Some(batch) = full
         && let Some(tx) = TX.as_ref()
     {
-        let _ = tx.try_send(lists);
+        let _ = tx.try_send(batch);
     }
 }
 
@@ -3782,7 +3862,7 @@ fn add_command_memory(cb: u64, region: (u64, u64), size: u64) {
     }
     drop(s);
     free_later(gone);
-    let mut r = rec().lock().unwrap();
+    let mut r = rec(cb).lock().unwrap();
     let e = r.memory.entry(cb).or_default();
     e.region = region;
     e.command_size = size;
@@ -3817,7 +3897,7 @@ fn present(c: &mut Exec, window: u64, index: u32) {
             if stale_lists() > 0 {
                 eprintln!("[cmdstats] frame {n}: {} command buffers with recent lists", s.recent.len());
             }
-            (rec().lock().unwrap().recording.len(), s.lists.len(), places, s.rewritten.len())
+            (rec_shards().iter().map(|r| r.0.lock().unwrap().recording.len()).sum::<usize>(), s.lists.len(), places, s.rewritten.len())
         };
         eprintln!(
             "[cmdstats] frames to {n}: recorded {} lists ({} draws), submitted {} lists ({} draws); {} buffers recording now, {} lists kept, at most {} in one memory, {} old handles",
@@ -4291,7 +4371,9 @@ fn finish_presents(g: &mut Backend) -> bool {
                 _ => break,
             }
         };
+        let t0 = std::time::Instant::now();
         let (read, rows) = g.take_rows(f.readback);
+        crate::latency::mark("gpu", f.n, format_args!("copy {} us {}x{}", t0.elapsed().as_micros(), read.width, read.height));
         // Flipping and converting the frame (8 MB at 1080p) happens on the
         // present thread, off the GPU queue thread. Its size is the one it
         // was rendered at (resolution scaling).
@@ -4324,8 +4406,14 @@ fn present_thread() -> &'static std::sync::mpsc::SyncSender<Presented> {
                 let memlog = crate::env_flag!("SWRC_MEMLOG");
                 for (n, target, system, rows, flip, crop) in rx {
                     let t0 = std::time::Instant::now();
-                    let frame = crop_frame(frame_from_rows(&target, &rows, flip), crop, flip);
-                    crate::vk::backend::Backend::recycle_rows(rows);
+                    let whole = rows.len() >= target.width as usize * target.height as usize * 4;
+                    let frame = if flip || crop.is_some() || !whole || copy_rows() {
+                        let frame = crop_frame(frame_from_rows(&target, &rows, flip), crop, flip);
+                        crate::vk::backend::Backend::recycle_rows(rows);
+                        frame
+                    } else {
+                        frame_in_rows(&target, rows)
+                    };
                     let t1 = std::time::Instant::now();
                     show_on(&system, n, frame);
                     // SWRC_MEMLOG: a present thread that falls behind (the
@@ -4362,6 +4450,36 @@ fn crop_frame(frame: crate::display::Frame, crop: Option<[f32; 4]>, lower_left: 
         rgba.extend_from_slice(&frame.rgba[start..start + cw as usize * 4]);
     }
     crate::display::Frame { width: cw, height: ch, rgba }
+}
+
+/// Read-back rows become the frame themselves where they need no flip or
+/// crop (made opaque RGBA in place); the window hands the buffer back for
+/// the next readback once it has shown the frame (display.rs). Copying
+/// them into a new frame took 2.6 ms of every 1440p frame's way to the
+/// screen. SWRC_PRESENT_COPY=1: copied, as before.
+fn copy_rows() -> bool {
+    crate::env_flag!("SWRC_PRESENT_COPY")
+}
+
+/// `rows` (a read-back window texture, top row first) as an opaque RGBA
+/// frame, converted in place.
+fn frame_in_rows(t: &Target, mut rows: Vec<u8>) -> crate::display::Frame {
+    let bgra = (0x99..=0x9C).contains(&t.format);
+    rows.truncate(t.width as usize * t.height as usize * 4);
+    if bgra {
+        for px in rows.as_chunks_mut::<4>().0 {
+            *px = [px[2], px[1], px[0], 255];
+        }
+    } else {
+        for px in rows.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+    crate::display::Frame {
+        width: t.width,
+        height: t.height,
+        rgba: rows,
+    }
 }
 
 /// A read-back window texture as an opaque RGBA frame, top row first.
@@ -4437,6 +4555,10 @@ pub fn show_foreign_frame(system: &crate::services::System, frame: crate::displa
 
 fn show_on(system: &crate::services::System, n: u64, frame: crate::display::Frame) {
     crate::calltrace::frame(n);
+    if crate::latency::on() {
+        let (d, m) = crate::latency::diff(&frame.rgba, frame.width as usize, frame.height as usize);
+        crate::latency::mark("conv", n, format_args!("diff {d} {m}"));
+    }
     crate::input::note_presented(n);
     if let Some(held) = crate::input::scripted(n) {
         // Directions also push the left stick (games move with the stick);

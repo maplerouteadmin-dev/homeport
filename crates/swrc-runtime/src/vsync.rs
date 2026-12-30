@@ -204,6 +204,23 @@ pub fn wait_until(n: u64) {
     }
 }
 
+/// Waits until refresh `n` has happened, at most `limit`; true when it has
+/// (or the clock stopped).
+pub fn wait_until_for(n: u64, limit: std::time::Duration) -> bool {
+    let end = std::time::Instant::now() + limit;
+    let mut g = LOCK.lock().unwrap();
+    loop {
+        if COUNT.load(Ordering::SeqCst) >= n || !RUNNING.load(Ordering::SeqCst) {
+            return true;
+        }
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        g = TICK.wait_timeout(g, left).unwrap().0;
+    }
+}
+
 /// Waits for the next refresh (or `fallback` if there is no clock).
 pub fn wait_next(fallback: std::time::Duration) {
     if RUNNING.load(Ordering::SeqCst) {

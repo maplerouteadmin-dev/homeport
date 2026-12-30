@@ -1,3 +1,5 @@
+// 0.7071 is the value the Switch and Ryujinx use, not exactly 1/sqrt(2): keep it.
+#![allow(clippy::approx_constant)]
 //! The audio renderer's own effects besides Aux, run on the mix buffers as
 //! the console's DSP runs them: BufferMixer (effect type 1), Delay (3),
 //! Reverb (4) and I3dl2Reverb (5). Ultra Street Fighter II puts I3dl2

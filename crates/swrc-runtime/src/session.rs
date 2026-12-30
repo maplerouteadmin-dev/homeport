@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use swrc_profiles::gamestats::{Crash, CrashKind, Gpu, Mode, Place, Run};
+use swrc_profiles::gamestats::{Crash, CrashKind, Gpu, Mode, Part, Place, Run};
 
 /// Longer without a frame than this is not a freeze: the computer slept.
 const PAUSE: Duration = Duration::from_secs(30);
@@ -325,10 +325,20 @@ fn write(memory_mb: u32) {
 /// when the game did end by one). An address in the game's code, or from
 /// the start of Homeport's own program.
 pub fn crash(kind: CrashKind, place: Place, address: Option<u64>) {
+    crash_in(kind, place, address, None)
+}
+
+/// `crash`, naming the part of Homeport that failed (not the game's crash).
+/// Before the first picture, a failure in no part named is "startup".
+pub fn crash_in(kind: CrashKind, place: Place, address: Option<u64>, part: Option<Part>) {
     let Some(file) = FILE.get().filter(|_| on()) else { return };
     // In the game's code: the guest return addresses that led there.
     let trace = if place == Place::Game { crate::crash::guest_return_addresses() } else { Vec::new() };
-    if let Ok(t) = serde_json::to_vec(&Crash::new(kind, place, address).with_trace(&trace)) {
+    let part = match part {
+        Some(Part::Other) | None if crate::startup::reached() != Some(swrc_profiles::gamestats::StartStage::FirstPicture) => Some(Part::Startup),
+        p => p.or(Some(Part::Other)),
+    };
+    if let Ok(t) = serde_json::to_vec(&Crash::new(kind, place, address).with_trace(&trace).with_part(part)) {
         let _ = std::fs::write(file.with_extension("crash"), t);
     }
 }

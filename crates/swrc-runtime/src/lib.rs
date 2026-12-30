@@ -34,6 +34,7 @@ pub mod abi32;
 pub mod acnh_miles;
 pub mod amiibo;
 pub mod la_jobs;
+pub mod latency;
 pub mod totk_pick;
 pub mod dread;
 pub mod options;

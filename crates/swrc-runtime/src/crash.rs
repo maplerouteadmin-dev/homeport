@@ -183,7 +183,22 @@ pub fn start_profiler() {
                         None if leaf.checked_sub(exe).is_some_and(|r| r < image_size) => ('H', leaf - exe),
                         None => ('W', frames.iter().find_map(|pc| guest_fn_at(*pc)).unwrap_or(0)),
                     };
-                    let _ = writeln!(w, "{} {} {t} {st} {f:x}", crate::services::audren_engine::clock_us(), crate::nvn::presents());
+                    // Then the runtime functions on the stack (innermost
+                    // first, up to 8) as offsets: what the thread waits or
+                    // works in.
+                    let mut chain = [0u64; 8];
+                    let mut k = 0;
+                    for pc in frames {
+                        if k < chain.len() && let Some(r) = pc.checked_sub(exe).filter(|r| *r < image_size) {
+                            chain[k] = r;
+                            k += 1;
+                        }
+                    }
+                    let _ = write!(w, "{} {} {t} {st} {f:x} ", crate::services::audren_engine::clock_us(), crate::nvn::presents());
+                    for r in &chain[..k.max(1)] {
+                        let _ = write!(w, "{r:x},");
+                    }
+                    let _ = writeln!(w);
                 }
                 let guest: Vec<u64> = frames.iter().filter_map(|pc| guest_fn_at(*pc)).collect();
                 // With SWRC_PROFILE_PHASE: per frame phase (n % 30), keyed

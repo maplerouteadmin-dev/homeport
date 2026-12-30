@@ -288,18 +288,49 @@ pub fn draw(
 
 /// The performance figures in a box at the top left (Stats: On screen).
 pub fn draw_stats(buf: &mut [u32], w: usize, h: usize, text: &str) {
-    let mut c = Canvas { buf, w, h };
     let s = (h as f32 / 720.0).clamp(0.75, 2.2);
-    let f = font();
-    let size = 15.0 * s;
-    let parts: Vec<&str> = text.split("  |  ").map(str::trim).filter(|p| !p.is_empty()).collect();
-    let lines: Vec<&str> = if parts.is_empty() { vec![text] } else { parts };
-    let width = lines.iter().map(|l| text_width(f, size, l)).fold(0.0_f32, f32::max) + 24.0 * s;
-    let height = lines.len() as f32 * 21.0 * s + 14.0 * s;
+    let mut c = Canvas { buf, w, h };
+    let (lines, width, height) = stats_box(s, text);
     rect(&mut c, 12.0 * s, 12.0 * s, width, height, 0x111111, 0.72, 8.0 * s);
     for (i, l) in lines.iter().enumerate() {
-        text_at(&mut c, f, 24.0 * s, 19.0 * s + i as f32 * 21.0 * s, size, l, TEXT);
+        text_at(&mut c, font(), 24.0 * s, 19.0 * s + i as f32 * 21.0 * s, 15.0 * s, l, TEXT);
     }
+}
+
+/// The figures' lines and their box's size at scale `s`.
+fn stats_box(s: f32, text: &str) -> (Vec<&str>, f32, f32) {
+    let parts: Vec<&str> = text.split("  |  ").map(str::trim).filter(|p| !p.is_empty()).collect();
+    let lines: Vec<&str> = if parts.is_empty() { vec![text] } else { parts };
+    let width = lines.iter().map(|l| text_width(font(), 15.0 * s, l)).fold(0.0_f32, f32::max) + 24.0 * s;
+    let height = lines.len() as f32 * 21.0 * s + 14.0 * s;
+    (lines, width, height)
+}
+
+/// The figures drawn over a `w` x `h` RGBA frame as only the pixels they
+/// cover (x, y, width, height, 0x00RRGGBB), as [`draw_stats`] draws them:
+/// the frame can then go to the screen as it came, without converting the
+/// whole of it (three passes over 15 MB a frame at 1440p, on the window's
+/// thread, which delayed every frame shown with the figures on).
+pub fn stats_patch(rgba: &[u8], w: usize, h: usize, text: &str) -> Option<(usize, usize, usize, usize, Vec<u32>)> {
+    let s = (h as f32 / 720.0).clamp(0.75, 2.2);
+    let (_, width, height) = stats_box(s, text);
+    let pw = ((12.0 * s + width).ceil() as usize + 2).min(w);
+    let ph = ((12.0 * s + height).ceil() as usize + 2).min(h);
+    if pw == 0 || ph == 0 || rgba.len() < w * h * 4 {
+        return None;
+    }
+    let mut px = Vec::with_capacity(pw * ph);
+    for row in 0..ph {
+        px.extend(rgba[row * w * 4..(row * w + pw) * 4].as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes([0, p[0], p[1], p[2]])));
+    }
+    // Drawn at the frame's scale onto the corner it covers.
+    let mut c = Canvas { buf: &mut px, w: pw, h: ph };
+    let (lines, width, height) = stats_box(s, text);
+    rect(&mut c, 12.0 * s, 12.0 * s, width, height, 0x111111, 0.72, 8.0 * s);
+    for (i, l) in lines.iter().enumerate() {
+        text_at(&mut c, font(), 24.0 * s, 19.0 * s + i as f32 * 21.0 * s, 15.0 * s, l, TEXT);
+    }
+    Some((0, 0, pw, ph, px))
 }
 
 /// The start-up hint: how to open the menu, at the bottom of the screen,
@@ -530,6 +561,26 @@ pub fn draw_join(buf: &mut [u32], w: usize, h: usize, min: u8, max: u8, names: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The figures as a patch are the pixels the whole-frame drawing makes.
+    #[test]
+    fn stats_patch_matches_drawing_the_whole_frame() {
+        let (w, h) = (1280usize, 720usize);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(i % 251) as u8, (i % 13) as u8 * 9, (i / w) as u8, 255]).collect();
+        let text = "61.3 fps  |  frametime 16.3 ms (worst 39.2 ms)  |  CPU 27%";
+        let mut whole: Vec<u32> = rgba.as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes([0, p[0], p[1], p[2]])).collect();
+        draw_stats(&mut whole, w, h, text);
+        let (x, y, pw, ph, px) = stats_patch(&rgba, w, h, text).unwrap();
+        assert_eq!((x, y), (0, 0));
+        assert!(pw > 100 && ph > 40 && pw < w && ph < h);
+        for row in 0..ph {
+            assert_eq!(&px[row * pw..(row + 1) * pw], &whole[row * w..row * w + pw], "row {row}");
+        }
+        // Nothing drawn outside the patch.
+        let untouched = |i: usize| u32::from_be_bytes([0, rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2]]);
+        assert!((0..h).all(|r| (pw..w).all(|c| whole[r * w + c] == untouched(r * w + c))));
+        assert!((ph..h).all(|r| (0..w).all(|c| whole[r * w + c] == untouched(r * w + c))));
+    }
 
     /// SWRC_JOIN_PREVIEW=out.bmp cargo test -p swrc-runtime --lib menu_ui::tests::join_preview -- --ignored
     #[test]

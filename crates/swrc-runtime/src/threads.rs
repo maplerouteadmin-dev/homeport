@@ -182,6 +182,21 @@ pub static SLEEP_RELOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// total held by IPC and host functions.
 pub static LOCKED: std::sync::Mutex<(u64, String, u64)> = std::sync::Mutex::new((0, String::new(), 0));
 
+/// As `note_locked`, naming the holder only when the name is wanted: made
+/// for every host call (SWRC_SLOWFRAMES), it lengthened each hold of the
+/// kernel lock by a formatted string, and the title's recording threads
+/// waited for each other the longer.
+pub fn note_locked_by(us: u64, what: impl FnOnce() -> String) {
+    if us >= 50_000 && crate::env_flag!("SWRC_SLOW_READS") {
+        return note_locked(us, what());
+    }
+    let mut l = LOCKED.lock().unwrap();
+    l.2 += us;
+    if us > l.0 {
+        (l.0, l.1) = (us, what());
+    }
+}
+
 pub fn note_locked(us: u64, what: String) {
     if us >= 50_000 && crate::env_flag!("SWRC_SLOW_READS") {
         eprintln!("[kernel] held {} ms by {what}", us / 1000);

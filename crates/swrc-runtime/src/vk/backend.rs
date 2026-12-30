@@ -1436,6 +1436,12 @@ impl Backend {
             return;
         }
         let mut want = if starved { taken.saturating_sub(goal).max(256 << 20) } else { taken.saturating_sub(goal).min(128 << 20) };
+        // Spare images first (`target::retire`).
+        let spared = super::target::spare_bytes();
+        if spared > 0 {
+            super::target::drop_spares(&self.dev.device);
+            want = want.saturating_sub(spared);
+        }
         // Staging buffers kept for the next uploads first: made again in no
         // time.
         if super::room::levels().is_some() {
@@ -1542,8 +1548,15 @@ impl Backend {
                 d.free_memory(st.memory, None);
             }
         }
+        // (Kept for images of their shape to come; not while memory is
+        // wanted.)
+        let spare = !self.making_room;
         for img in self.retired[s].drain(..) {
-            img.destroy(d);
+            if spare {
+                img.retire(d);
+            } else {
+                img.destroy(d);
+            }
         }
         self.res.reset_slot(d, s, self.slot);
     }
@@ -2161,6 +2174,22 @@ impl Backend {
         }
         let dev = &self.dev.device;
         self.depth_twins.get_mut(&key)?.0.view_as(dev, want, swizzle)
+    }
+
+    /// Whether shadow samplers stay off colour formats here: depth twins on
+    /// for this game (`super::depth_twins`) and made on this GPU.
+    pub(crate) fn twins_active(&self) -> bool {
+        super::depth_twins() && twins_here(&self.dev)
+    }
+
+    /// Whether image `key` may be sampled with depth comparison as it is.
+    pub(crate) fn key_compares(&self, key: u64) -> bool {
+        self.images.get(&key).is_some_and(|i| compares(&self.dev, i.format))
+    }
+
+    /// For the log: image `key`'s format, guest address and size.
+    pub(crate) fn image_brief(&self, key: u64) -> Option<(vk::Format, u64, u32, u32)> {
+        self.images.get(&key).map(|i| (i.format, i.surface.addr, i.surface.width, i.surface.height))
     }
 
     /// `sample_view` of the copy `self_copy` made.
@@ -4858,10 +4887,7 @@ impl Backend {
                     ]
                 })];
             let filter = if linear && !s.depth { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
-            unsafe {
-                self.d()
-                    .cmd_blit_image(cb, s.image, vk::ImageLayout::GENERAL, d.image, vk::ImageLayout::GENERAL, &region, filter)
-            };
+            super::target::blit(self.d(), cb, s.image, d.image, &region, filter);
         }
         let d = self.images.get_mut(&dst).unwrap();
         d.dirty = true;
@@ -4922,6 +4948,7 @@ impl Drop for Backend {
             for img in self.images.values().chain(self.parked.iter()).chain(self.depth_twins.values().map(|t| &t.0)) {
                 img.destroy(d);
             }
+            super::target::drop_spares(d);
             self.res.destroy(d);
             for f in self.fences {
                 d.destroy_fence(f, None);

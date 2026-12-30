@@ -459,7 +459,8 @@ fn crash_words(c: Crash) -> String {
     };
     let trace: Vec<String> = c.trace.iter().flatten().map(|a| format!("{:x}", a.0)).collect();
     let trace = if trace.is_empty() { String::new() } else { format!(" (from {})", trace.join(" < ")) };
-    format!("{} in {place}{at}{trace}", c.kind.text())
+    let part = c.part.map(|p| format!(", part: {}", p.text())).unwrap_or_default();
+    format!("{} in {place}{at}{trace}{part}", c.kind.text())
 }
 
 /// The technical details of consent 3's failures, readable.

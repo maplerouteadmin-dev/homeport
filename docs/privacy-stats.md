@@ -46,9 +46,14 @@ starts is what we most need to know about):
   shaders were made while you played, the most graphics memory used, and
   the seconds until the first picture. All rounded.
 - How it ended: closed, crashed, or stopped from outside. For a crash, its
-  kind (from a fixed list) and the place in the game's or Homeport's own
-  code, as a number; for a crash in the game's code, also up to six places
-  in the game's code that led there, as numbers.
+  kind (from a fixed list: bad memory access, illegal instruction, division
+  fault, stack overflow, game stopped itself, code not prepared, homeport
+  stopped, out of memory, graphics memory full, graphics card lost, aborted,
+  unknown) and the place in the game's or Homeport's own code, as a number;
+  for a crash in the game's code, also up to six places in the game's code
+  that led there, as numbers; for a crash outside the game's own code, also
+  which part of Homeport was at work, from a fixed list (graphics, sound,
+  start-up, files, input, other).
 
 After preparing a game (or trying to prepare one Homeport doesn't support):
 the version, system, processor, memory and game as above, how many minutes
@@ -167,7 +172,8 @@ beside an error. Say no and those offers don't come back.
 - The server keeps the reports themselves for **30 days** too, with the
   date only, sorted so that the order they came in is lost. Then it deletes
   them. Longer than that it keeps only a list of the kinds of crash seen
-  before (the game, the versions, the kind and the place in the code), so
+  before (the game, the versions, the kind, the place in the code and the part
+  of Homeport), so
   that a new kind can be marked as new.
 
 Because nothing says which reports are yours, we can't find or delete them

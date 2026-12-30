@@ -266,18 +266,33 @@ pub fn fast(addr: u64) -> Option<&'static FastFn> {
     (f != 0).then(|| unsafe { &*(f as *const FastFn) })
 }
 
+thread_local! {
+    static FAST_DECLINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A fast function's way to leave this call to its locked handler (for a
+/// case only that one handles; nothing may have been changed yet).
+pub fn decline_fast() {
+    FAST_DECLINED.set(true);
+}
+
 /// Runs fast function `f` (host function `addr`) on `cpu`. A 32-bit
 /// program's arguments are moved to where the handler reads them first
-/// (abi32.rs).
-pub fn run_fast(f: &FastFn, cpu: &mut Cpu, m: *mut u8, addr: u64) {
+/// (abi32.rs). False: `f` declined (`decline_fast`), the locked handler is
+/// to run.
+pub fn run_fast(f: &FastFn, cpu: &mut Cpu, m: *mut u8, addr: u64) -> bool {
     if !crate::abi32::is_32bit() {
-        return f(cpu, m);
+        f(cpu, m);
+        return !FAST_DECLINED.replace(false);
     }
     let i = ((addr - host_fn_base()) / HOST_FN_STRIDE) as usize;
+    let mut declined = false;
     crate::abi32::wrap(cpu, &mut crate::abi32::Raw(m), crate::abi32::slot_layout(i), |cpu| {
         f(cpu, m);
-        false
+        declined = FAST_DECLINED.replace(false);
+        declined
     });
+    !declined
 }
 
 /// Host function slots that have a guest handler (`Hle::guest_fn`): the

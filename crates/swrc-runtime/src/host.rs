@@ -911,8 +911,9 @@ unsafe fn host_missing_body(ctx: *mut c_void, cpu: *mut Cpu, m: *mut u8, addr: u
         return;
     }
     // Trivial host functions run without the kernel lock.
-    if let Some(f) = crate::hle::fast(addr) {
-        crate::hle::run_fast(f, unsafe { &mut *cpu }, m, addr);
+    if let Some(f) = crate::hle::fast(addr)
+        && crate::hle::run_fast(f, unsafe { &mut *cpu }, m, addr)
+    {
         return;
     }
     leave_guest();
@@ -927,8 +928,9 @@ unsafe fn host_missing_body(ctx: *mut c_void, cpu: *mut Cpu, m: *mut u8, addr: u
         let t = std::time::Instant::now();
         if crate::hle::dispatch(&mut k, cpu, addr) {
             if crate::env_flag!("SWRC_SLOWFRAMES") {
-                let name = k.hle.host(addr).map(|(n, _)| n.to_string()).unwrap_or_default();
-                crate::threads::note_locked(t.elapsed().as_micros() as u64, format!("host fn 0x{addr:x} {name}"));
+                crate::threads::note_locked_by(t.elapsed().as_micros() as u64, || {
+                    format!("host fn 0x{addr:x} {}", k.hle.host(addr).map(|(n, _)| n).unwrap_or_default())
+                });
             }
             if k.exiting {
                 wake_all();

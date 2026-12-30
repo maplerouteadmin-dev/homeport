@@ -125,6 +125,31 @@ const DEVICE_INFO: [i32; 0x60] = [
 
 const DEVICE_MAGIC: u32 = u32::from_le_bytes(*b"NVdv");
 
+/// nvnDeviceGetInteger's answer for property `what` (None: unknown).
+fn device_integer(what: usize) -> Option<i32> {
+    if what <= 1 {
+        let (major, minor) = *API_VERSION.lock().unwrap();
+        return Some(if what == 0 { major } else { minor });
+    }
+    // Three more properties follow the table in API 55 (values as
+    // Project Dodo read them from the SDK 16.2 driver).
+    if let Some(v) = info_override(what) {
+        return Some(v);
+    }
+    match what {
+        0x60 => Some(0xFFFF),
+        0x61 => Some(1),
+        0x62 => Some(0),
+        // Six more by SDK 20.5, whose driver answers so (FireRed and
+        // LeafGreen's emulator reads every property at its start).
+        0x63 | 0x67 => Some(256),
+        0x64 => Some(16),
+        0x65 | 0x66 => Some(65535),
+        0x68 => Some(16383),
+        _ => DEVICE_INFO.get(what).copied(),
+    }
+}
+
 fn wr32(c: &mut Call, addr: u64, v: u32) {
     let _ = c.k.mem.write(addr, &v.to_le_bytes());
 }
@@ -243,28 +268,7 @@ fn implemented(name: &str) -> Option<Handler> {
         // nvnDeviceGetInteger(device, info, int *out)
         "nvnDeviceGetInteger" => Arc::new(|c: &mut Call| {
             let what = c.arg(1) as usize;
-            if what <= 1 {
-                let (major, minor) = *API_VERSION.lock().unwrap();
-                return wr32(c, c.arg(2), if what == 0 { major } else { minor } as u32);
-            }
-            // Three more properties follow the table in API 55 (values as
-            // Project Dodo read them from the SDK 16.2 driver).
-            if let Some(v) = info_override(what) {
-                return wr32(c, c.arg(2), v as u32);
-            }
-            let v = match what {
-                0x60 => Some(0xFFFF),
-                0x61 => Some(1),
-                0x62 => Some(0),
-                // Six more by SDK 20.5, whose driver answers so (FireRed and
-                // LeafGreen's emulator reads every property at its start).
-                0x63 | 0x67 => Some(256),
-                0x64 => Some(16),
-                0x65 | 0x66 => Some(65535),
-                0x68 => Some(16383),
-                _ => DEVICE_INFO.get(what).copied(),
-            };
-            match v {
+            match device_integer(what) {
                 Some(v) => wr32(c, c.arg(2), v as u32),
                 None => c.fatal(format!("NVN device property 0x{what:x} is unknown")),
             }
@@ -311,6 +315,12 @@ pub fn fast_handler(name: &str) -> Option<crate::hle::FastFn> {
         "nvnVertexStreamStateSetDivisor" => |c, m| w32(m, c.x[0] + 4, c.x[1] as u32),
         "nvnVertexStreamStateGetDivisor" => |c, m| c.x[0] = r32(m, c.x[0] + 4) as u64,
         "nvnVertexAttribStateSetDefaults" => |c, m| w32(m, c.x[0], 0),
+        "nvnDeviceFinalizeCommandHandle" => |_, _| {},
+        // (An unknown property stops the game: the locked handler's.)
+        "nvnDeviceGetInteger" if !crate::abi32::is_32bit() => |c, m| match device_integer(c.x[1] as usize) {
+            Some(v) => w32(m, c.x[2], v as u32),
+            None => crate::hle::decline_fast(),
+        },
         _ => return state::fast_handler(name).or_else(|| objects::fast_handler(name)).or_else(|| cmd::fast_handler(name)),
     };
     Some(Box::new(f))

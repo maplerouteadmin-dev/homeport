@@ -4,6 +4,89 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.21 (2026-12-30)
+
+Fixes only, no new games: Pokémon Legends: Z-A on the Steam Deck, less
+input delay with a controller, Super Mario Bros. Wonder on AMD graphics,
+and faster drawing in Mario Tennis Aces.
+
+- **Pokémon Legends: Z-A on the Steam Deck**, thanks to Horft for the
+  analysis (GitHub issues #3, #4, #5):
+  - Trees and placed props (pots, cones, lamps) no longer blink or go
+    missing in Lumiose City. The shader translator moved a ballot (which
+    lanes of a subgroup are running) into a branch only one lane takes, so
+    the culling shaders counted one object for a whole subgroup. Ballot,
+    vote and shuffle results now stay where they are (all games, for shaders
+    translated from now on); Z-A's affected shaders are translated again by
+    themselves. Z-A also runs those shaders in subgroups of 32 (the Deck's
+    own size is 64): they count 32 lanes of each ballot.
+  - Move effects such as Fire Punch are drawn as on the console instead of
+    as a solid orange cone: a fragment shader read a value its vertex shader
+    never writes, which the console reads as (0, 0, 0, 1) and Vulkan leaves
+    undefined. Vertex shaders now get such outputs as (0, 0, 0, 1) (all
+    games; SWRC_NO_DEFAULT_OUTPUTS=1 turns it off).
+  - Any resolution other than the game's own no longer turns the picture
+    black: a depth-stencil copy to another size wrote nothing on AMD's Linux
+    driver. Such copies now copy depth and stencil one after the other (all
+    games).
+  - The package has a new shader translator (Windows and Linux) for this.
+
+- **Super Mario Bros. Wonder on AMD graphics (Windows)** should no longer
+  stop within a minute of the title. A compute pass from the world map on
+  read a colour image (R32_SFLOAT, and later an RGBA8 one) with a shadow
+  sampler, which Vulkan allows on depth formats only; on an RX 9070 XT
+  this most likely lost the GPU, as Breath of the Wild's shadow map did on
+  the same card. Wonder now reads those through depth copies (as Breath of
+  the Wild does), and where no depth copy can be made (RGBA8) or no
+  texture is bound, through a depth stand-in. AMD on Windows only
+  (SWRC_DEPTH_TWINS=1 forces it elsewhere, SWRC_NO_DEPTH_TWINS=1 turns it
+  off); nothing changes on NVIDIA or the Steam Deck. Not tested on an AMD
+  card (we have none on Windows): AMD players, please tell us if it works.
+
+- **Less input delay with a controller.** Controllers are read every 2 ms
+  instead of once per screen refresh (once per frame on the Steam Deck and
+  Linux), the on-screen stats no longer make the whole picture go through
+  the processor, and each frame skips one full-size copy on its way to the
+  screen. Animal Crossing with the 60 fps mod on a PC: a press reaches the
+  game in about 7 ms instead of 12-14 ms (60 Hz, more on a 30 Hz screen,
+  about 2-3 ms less on a 180 Hz screen), and a frame reaches the screen
+  about 6 ms sooner with stats on screen (about 2 ms without).
+
+- **Mario Tennis Aces** and other games that draw from several threads:
+  - Recording GPU commands on several threads at once no longer queues up
+    behind one lock: each command buffer's recording has its own, texture
+    and device queries take none, and small images let go of are kept by
+    shape for the next image made like them. The camera cuts in a match
+    (five slow frames) add up to about 350 ms instead of 410 ms on a PC,
+    425 instead of 480 on a PC held to 2 cores, and 745 instead of 860 on a
+    Steam Deck.
+  - Old command lists are freed in batches (the game's thread wakes the
+    freeing thread once per 64 lists instead of once per list). A batch
+    also goes once its lists hold room for 4096 commands, so the waiting
+    lists don't keep memory busy: without that, Unicorn Overlord on a Steam
+    Deck used about 450 MB more (3.3 GB instead of 2.8 GB) in our test
+    builds.
+
+- **All games** (Prepare again to get it): recompiled code does vector maths
+  faster. Reciprocal square root estimates come from a table instead of a
+  search loop (about 40 times faster each), fused multiply-adds no longer
+  call the C library for each lane, and a function keeps the guest's
+  registers in host registers across its memory stores. Mario Tennis Aces'
+  stadium zoom: slow frames add up to 0.9-1.4 s instead of 1.4-1.9 s on a
+  PC held to 2 cores; Steam Deck 3.3-3.6 s instead of 3.4-4.2 s. The 0.1 s
+  pauses at its camera cuts stay: most of that time is spent outside the
+  game's own code.
+
+- **Game stats tell a lost graphics card apart.** When the graphics driver
+  lost the GPU, the report said "homeport stopped" (as if Homeport's own
+  program had failed); it now says "graphics card lost". A crash outside
+  the game's own code also names which part of Homeport was at work, from a
+  fixed list (graphics, sound, start-up, files, input, other), so we know
+  where to look. docs/privacy-stats.md says so; nothing else sent changes.
+
+- Developers: the code passes the public build's lint check (cargo clippy)
+  again; it had failed there since 0.4.18.
+
 ## 0.4.20 (2026-12-29)
 
 Two new games, OpenCourse World for Super Mario Maker 2, a new way to aim

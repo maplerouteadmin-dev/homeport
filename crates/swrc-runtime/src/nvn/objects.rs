@@ -426,6 +426,128 @@ pub fn fast_handler(name: &str) -> Option<crate::hle::FastFn> {
                     });
             c.x[0] = same as u64;
         },
+        _ => return texture_fast_handler(name),
+    };
+    Some(Box::new(f))
+}
+
+/// The texture builder's setters, the texture and builder getters and the
+/// texture view's procs without the kernel lock, each as its locked
+/// handler: Mario Tennis Aces makes views and builders for each object it
+/// draws (some 2,000 such calls a frame, 3 threads taking turns at the
+/// kernel lock at a camera cut).
+fn texture_fast_handler(name: &str) -> Option<crate::hle::FastFn> {
+    use crate::hle::guest::{r32, r64, w32, w64, write_zero};
+    // (64-bit programs: their arguments need no moving.)
+    if crate::abi32::is_32bit() {
+        return None;
+    }
+    let f: fn(&mut crate::cpu::Cpu, *mut u8) = match name {
+        "nvnTextureBuilderSetDefaults" => |c, m| {
+            let b = c.x[0];
+            write_zero(m, b, tb::LEN);
+            w32(m, b + tb::TARGET, 1);
+            w32(m, b + tb::DEPTH, 1);
+            w32(m, b + tb::LEVELS, 1);
+            w32(m, b + tb::SWIZZLE, 0x0504_0302);
+        },
+        "nvnTextureBuilderSetDevice" => |c, m| w64(m, c.x[0], c.x[1]),
+        "nvnTextureBuilderSetFlags" => |c, m| w32(m, c.x[0] + tb::FLAGS, c.x[1] as u32),
+        "nvnTextureBuilderSetTarget" => |c, m| w32(m, c.x[0] + tb::TARGET, c.x[1] as u32),
+        "nvnTextureBuilderSetWidth" | "nvnTextureBuilderSetSize1D" => |c, m| w32(m, c.x[0] + tb::WIDTH, c.x[1] as u32),
+        "nvnTextureBuilderSetHeight" => |c, m| w32(m, c.x[0] + tb::HEIGHT, c.x[1] as u32),
+        "nvnTextureBuilderSetDepth" => |c, m| w32(m, c.x[0] + tb::DEPTH, c.x[1] as u32),
+        "nvnTextureBuilderSetLevels" => |c, m| w32(m, c.x[0] + tb::LEVELS, c.x[1] as u32),
+        "nvnTextureBuilderSetFormat" => |c, m| w32(m, c.x[0] + tb::FORMAT, c.x[1] as u32),
+        "nvnTextureBuilderSetSamples" => |c, m| w32(m, c.x[0] + tb::SAMPLES, c.x[1] as u32),
+        "nvnTextureBuilderSetDepthStencilMode" => |c, m| w32(m, c.x[0] + tb::DS_MODE, c.x[1] as u32),
+        "nvnTextureBuilderSetStride" => |c, m| w32(m, c.x[0] + tb::STRIDE, c.x[1] as u32),
+        "nvnTextureBuilderSetStorage" => |c, m| {
+            w64(m, c.x[0] + tb::POOL, c.x[1]);
+            w64(m, c.x[0] + tb::OFF, c.x[2]);
+        },
+        "nvnTextureBuilderGetFlags" | "nvnTextureGetFlags" => |c, m| c.x[0] = r32(m, c.x[0] + tb::FLAGS) as u64,
+        "nvnTextureBuilderGetTarget" | "nvnTextureGetTarget" => |c, m| c.x[0] = r32(m, c.x[0] + tb::TARGET) as u64,
+        "nvnTextureBuilderGetWidth" | "nvnTextureGetWidth" => |c, m| c.x[0] = r32(m, c.x[0] + tb::WIDTH) as u64,
+        "nvnTextureBuilderGetHeight" | "nvnTextureGetHeight" => |c, m| c.x[0] = r32(m, c.x[0] + tb::HEIGHT) as u64,
+        "nvnTextureBuilderGetDepth" | "nvnTextureGetDepth" => |c, m| c.x[0] = r32(m, c.x[0] + tb::DEPTH) as u64,
+        "nvnTextureBuilderGetLevels" | "nvnTextureGetLevels" => |c, m| c.x[0] = r32(m, c.x[0] + tb::LEVELS) as u64,
+        "nvnTextureBuilderGetFormat" | "nvnTextureGetFormat" => |c, m| c.x[0] = r32(m, c.x[0] + tb::FORMAT) as u64,
+        "nvnTextureBuilderGetSamples" | "nvnTextureGetSamples" => |c, m| c.x[0] = r32(m, c.x[0] + tb::SAMPLES) as u64,
+        "nvnTextureBuilderGetStride" | "nvnTextureGetStride" => |c, m| c.x[0] = r32(m, c.x[0] + tb::STRIDE) as u64,
+        "nvnTextureBuilderGetMemoryPool" | "nvnTextureGetMemoryPool" => |c, m| c.x[0] = r64(m, c.x[0] + tb::POOL),
+        "nvnTextureBuilderGetMemoryOffset" | "nvnTextureGetMemoryOffset" => |c, m| c.x[0] = r64(m, c.x[0] + tb::OFF),
+        "nvnTextureBuilderGetDepthStencilMode" | "nvnTextureGetDepthStencilMode" => |c, m| c.x[0] = r32(m, c.x[0] + tb::DS_MODE) as u64,
+        // ---- Texture views (16 bytes)
+        "nvnTextureViewSetDefaults" => |c, m| write_zero(m, c.x[0], 16),
+        "nvnTextureViewSetLevels" => |c, m| {
+            let v = c.x[0];
+            let set = r32(m, v) & 0xFFFF | 1;
+            w32(m, v, set | ((c.x[1] as u32 & 0xFF) << 16) | ((c.x[2] as u32 & 0xFF) << 24));
+        },
+        "nvnTextureViewSetLayers" => |c, m| {
+            let v = c.x[0];
+            w32(m, v, r32(m, v) | 2);
+            w32(m, v + view::MIN_LAYER, (c.x[1] as u32 & 0xFFFF) | ((c.x[2] as u32 & 0xFFFF) << 16));
+        },
+        "nvnTextureViewSetFormat" => |c, m| {
+            let v = c.x[0];
+            w32(m, v, r32(m, v) | 4);
+            let rest = r32(m, v + view::FORMAT) & 0xFFFF_0000;
+            w32(m, v + view::FORMAT, rest | (c.x[1] as u32 & 0xFFFF));
+        },
+        "nvnTextureViewSetTarget" => |c, m| {
+            let v = c.x[0];
+            w32(m, v, r32(m, v) | 8);
+            let rest = r32(m, v + view::FORMAT) & 0xFF00_FFFF;
+            w32(m, v + view::FORMAT, rest | ((c.x[1] as u32 & 0xFF) << 16));
+        },
+        "nvnTextureViewSetDepthStencilMode" => |c, m| {
+            let v = c.x[0];
+            w32(m, v, r32(m, v) | 32);
+            let rest = r32(m, v + view::FORMAT) & 0x00FF_FFFF;
+            w32(m, v + view::FORMAT, rest | ((c.x[1] as u32 & 0xFF) << 24));
+        },
+        "nvnTextureViewSetSwizzle" => |c, m| {
+            let v = c.x[0];
+            w32(m, v, r32(m, v) | 16);
+            let s = (0..4).fold(0u32, |acc, i| acc | ((c.x[1 + i] as u32 & 0xFF) << (8 * i)));
+            w32(m, v + view::SWIZZLE, s);
+        },
+        "nvnTextureViewGetLevels" => |c, m| {
+            let w = r32(m, c.x[0]);
+            w32(m, c.x[1], (w >> 16) & 0xFF);
+            w32(m, c.x[2], w >> 24);
+            c.x[0] = (w & 1 != 0) as u64;
+        },
+        "nvnTextureViewGetLayers" => |c, m| {
+            let (w, l) = (r32(m, c.x[0]), r32(m, c.x[0] + view::MIN_LAYER));
+            w32(m, c.x[1], l & 0xFFFF);
+            w32(m, c.x[2], l >> 16);
+            c.x[0] = (w & 2 != 0) as u64;
+        },
+        "nvnTextureViewGetFormat" => |c, m| {
+            let (w, f) = (r32(m, c.x[0]), r32(m, c.x[0] + view::FORMAT));
+            w32(m, c.x[1], f & 0xFFFF);
+            c.x[0] = (w & 4 != 0) as u64;
+        },
+        "nvnTextureViewGetTarget" => |c, m| {
+            let (w, f) = (r32(m, c.x[0]), r32(m, c.x[0] + view::FORMAT));
+            w32(m, c.x[1], (f >> 16) & 0xFF);
+            c.x[0] = (w & 8 != 0) as u64;
+        },
+        "nvnTextureViewGetDepthStencilMode" => |c, m| {
+            let (w, f) = (r32(m, c.x[0]), r32(m, c.x[0] + view::FORMAT));
+            w32(m, c.x[1], f >> 24);
+            c.x[0] = (w & 32 != 0) as u64;
+        },
+        "nvnTextureViewGetSwizzle" => |c, m| {
+            let (w, s) = (r32(m, c.x[0]), r32(m, c.x[0] + view::SWIZZLE));
+            for i in 0..4 {
+                w32(m, c.x[1 + i], (s >> (8 * i)) & 0xFF);
+            }
+            c.x[0] = (w & 16 != 0) as u64;
+        },
         _ => return None,
     };
     Some(Box::new(f))
@@ -1164,6 +1286,7 @@ pub fn handler(name: &str) -> Option<Handler> {
             if sync != 0 {
                 c.w32(sync + 4, 1);
             }
+            crate::latency::acquired();
             super::cmd::acquire_waits();
             c.ret(0);
         }),

@@ -178,6 +178,39 @@ fn serialized(f: &Function) -> bool {
     f.name.as_deref().is_some_and(|n| SERIALIZED.iter().any(|p| n.starts_with(p)))
 }
 
+/// Backward branches closing a loop that reads guest memory: they get a
+/// compiler barrier. With SWRC_RESTRICT the compiler could otherwise read a
+/// value that doesn't change inside the loop only once, and a loop waiting
+/// for another thread to write it (a plain load, as a volatile read
+/// compiles to) would never see the write. Before, every write of a guest
+/// register (`c`) might have changed guest memory, which forced the reads.
+fn polling_back_edges(f: &Function) -> std::collections::BTreeSet<u64> {
+    let mut out = std::collections::BTreeSet::new();
+    // Guest loads up to each instruction (prefix counts), lifted once.
+    let mut loads = std::collections::BTreeMap::new();
+    let mut edges = Vec::new();
+    let mut n = 0u32;
+    for (&a, l) in &f.insns {
+        let lifted = crate::lift::lift(l.word, a);
+        n += lifted.code.contains("swrc_ld") as u32;
+        loads.insert(a, n);
+        if let Flow::Branch(t) | Flow::CondBranch { target: t, .. } = lifted.flow
+            && t <= a
+            && f.labels.contains(&t)
+            && f.insns.contains_key(&t)
+        {
+            edges.push((t, a));
+        }
+    }
+    for (t, a) in edges {
+        let before = loads.range(..t).next_back().map_or(0, |(_, k)| *k);
+        if loads[&a] > before {
+            out.insert(a);
+        }
+    }
+    out
+}
+
 fn emit_function(out: &mut String, prog: &Program, f: &Function) {
     if let Some(n) = &f.name {
         let _ = writeln!(out, "/* {} */", n.replace("*/", "* /"));
@@ -197,9 +230,12 @@ fn emit_function(out: &mut String, prog: &Program, f: &Function) {
             out,
             "void {name}(SwrcCpu *c, uint8_t *m) {{ swrc_serial_enter(); {name}_body(c, m); swrc_serial_leave(); }}"
         );
-        let _ = writeln!(out, "static void {name}_body(SwrcCpu *c, uint8_t *m) {{");
+        let _ = writeln!(out, "static void {name}_body(SwrcCpu *SWRC_RESTRICT c, uint8_t *SWRC_RESTRICT m) {{");
     } else {
-        let _ = writeln!(out, "void {}(SwrcCpu *c, uint8_t *m) {{", fn_name(f.start));
+        // SWRC_RESTRICT: guest memory never holds the CPU state, so the
+        // compiler may keep guest registers in host registers across guest
+        // stores (see swrc_runtime.h).
+        let _ = writeln!(out, "void {}(SwrcCpu *SWRC_RESTRICT c, uint8_t *SWRC_RESTRICT m) {{", fn_name(f.start));
     }
     // Return address on entry: a `ret` to anywhere else continues there.
     out.push_str("    const uint64_t ra = c->x[30]; (void)ra;\n");
@@ -228,6 +264,7 @@ fn emit_function(out: &mut String, prog: &Program, f: &Function) {
     if entry_after_code {
         let _ = writeln!(body, "    goto L_{:x};", f.start);
     }
+    let polls = polling_back_edges(f);
     for (&a, l) in &f.insns {
         if f.labels.contains(&a) || (entry_after_code && a == f.start) {
             let _ = writeln!(body, "L_{a:x}:;");
@@ -252,7 +289,9 @@ fn emit_function(out: &mut String, prog: &Program, f: &Function) {
         let falls = match &lifted.flow {
             Flow::Next => true,
             Flow::Branch(t) => {
-                if local(*t) {
+                if local(*t) && polls.contains(&a) {
+                    let _ = write!(s, " SWRC_CBARRIER(); goto L_{t:x};");
+                } else if local(*t) {
                     let _ = write!(s, " goto L_{t:x};");
                 } else {
                     let _ = write!(s, " {}", tail(prog, f, *t));
@@ -260,7 +299,9 @@ fn emit_function(out: &mut String, prog: &Program, f: &Function) {
                 false
             }
             Flow::CondBranch { cond, target } => {
-                if local(*target) {
+                if local(*target) && polls.contains(&a) {
+                    let _ = write!(s, " if ({cond}) {{ SWRC_CBARRIER(); goto L_{target:x}; }}");
+                } else if local(*target) {
                     let _ = write!(s, " if ({cond}) goto L_{target:x};");
                 } else {
                     let _ = write!(s, " if ({cond}) {{ {} }}", tail(prog, f, *target));

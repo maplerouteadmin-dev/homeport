@@ -17,6 +17,14 @@ pub fn init(d: Option<ash::ext::device_fault::Device>) {
 pub fn lost(call: &str, e: vk::Result) -> ! {
     if e == vk::Result::ERROR_DEVICE_LOST {
         report();
+        // For game stats: without it, the stop's exit code (101) read as
+        // "homeport stopped" (a Rust panic).
+        crate::session::crash_in(
+            swrc_profiles::gamestats::CrashKind::GpuLost,
+            swrc_profiles::gamestats::Place::Other,
+            None,
+            Some(swrc_profiles::gamestats::Part::Graphics),
+        );
         stop(&format!("the graphics card stopped working and the game can't go on ({call}: GPU lost). If it happens again, update the graphics driver"));
     }
     panic!("{call}: {e:?}");

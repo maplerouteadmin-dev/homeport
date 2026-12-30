@@ -708,6 +708,82 @@ pub struct Image {
     /// storage writes): a depth twin made at another count is stale
     /// (`Backend::compare_view`).
     pub writes: u64,
+    /// How it was made, for a later image of the same shape (`retire`).
+    spare_key: SpareKey,
+}
+
+/// Everything an image's Vulkan image and its three views are made from.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct SpareKey {
+    nvn_format: u32,
+    format: vk::Format,
+    extent: (u32, u32, u32),
+    levels: u32,
+    layers: u32,
+    usage: vk::ImageUsageFlags,
+    flags: vk::ImageCreateFlags,
+    kind: Kind,
+    storage: bool,
+    depth: bool,
+}
+
+/// The Vulkan objects of an image gone, kept for the next one of its shape.
+struct Spare {
+    key: SpareKey,
+    device: vk::Device,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    heap: HeapSlot,
+    views: [vk::ImageView; 3],
+    bytes: u64,
+}
+
+/// Small images given up are kept (in shared blocks only, up to SPARES_MOST
+/// of them and SPARE_BYTES) for new images of the same shape, the oldest going
+/// first: making one (vkCreateImage, binding its memory, three views) cost
+/// Mario Tennis Aces' GPU thread 10-16 ms at each camera cut, where its
+/// players' small targets (shadows, portraits) come back in other memory
+/// at the sizes of the cut before (the title waits for that thread there).
+/// SWRC_NO_SPARE_IMAGES=1: off.
+static SPARES: std::sync::Mutex<std::collections::VecDeque<Spare>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+const SPARES_MOST: usize = 1024;
+const SPARE_BYTES: u64 = 64 << 20;
+/// Only small images are kept (screen-sized targets come back at their own
+/// addresses: `Backend::parked`).
+const SPARE_MOST_BYTES: u64 = 1 << 20;
+
+fn spare_images() -> bool {
+    !crate::env_flag!("SWRC_NO_SPARE_IMAGES")
+}
+
+/// A spare of shape `key` made on device `device`, if there is one.
+fn take_spare(device: vk::Device, key: &SpareKey) -> Option<Spare> {
+    let mut s = SPARES.lock().unwrap();
+    let i = s.iter().position(|p| p.device == device && p.key == *key)?;
+    s.remove(i)
+}
+
+fn destroy_spare(d: &ash::Device, p: Spare) {
+    unsafe {
+        for v in p.views {
+            d.destroy_image_view(v, None);
+        }
+        d.destroy_image(p.image, None);
+    }
+    heap_free(p.heap);
+}
+
+/// Destroys every spare image (device memory wanted, or the end).
+pub fn drop_spares(d: &ash::Device) {
+    let all: Vec<Spare> = SPARES.lock().unwrap().drain(..).collect();
+    for p in all {
+        destroy_spare(d, p);
+    }
+}
+
+/// Bytes the spare images take.
+pub fn spare_bytes() -> u64 {
+    SPARES.lock().unwrap().iter().map(|p| p.bytes).sum()
 }
 
 /// Whether a render target of this shape may be rendered at the resolution
@@ -903,39 +979,6 @@ impl Image {
             .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let d = &dev.device;
-        let image = unsafe { d.create_image(&info, None) }.map_err(|e| format!("vkCreateImage: {e}"))?;
-        let req = unsafe { d.get_image_memory_requirements(image) };
-        let mt = dev
-            .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            .ok_or("no device memory type")?;
-        let (memory, offset, heap) = match heap_alloc(d, mt, req.size, req.alignment, !is_compressed(surface.format) && surface.level_count() == 1) {
-            Ok(r) => r,
-            Err(e) => {
-                unsafe { d.destroy_image(image, None) };
-                return Err(e);
-            }
-        };
-        unsafe { d.bind_image_memory(image, memory, offset) }.map_err(|e| format!("vkBindImageMemory: {e}"))?;
-        let aspect = aspect_of(format, depth);
-        // Sampling a depth-stencil image reads depth.
-        let sample_aspect = if depth && aspect.contains(vk::ImageAspectFlags::DEPTH) {
-            vk::ImageAspectFlags::DEPTH
-        } else {
-            aspect
-        };
-        let make = |ty: vk::ImageViewType, aspect: vk::ImageAspectFlags, levels: u32, layers: u32| {
-            let mut usage = Self::view_usage(storage, format);
-            let mut info = vk::ImageViewCreateInfo::default()
-                .image(image)
-                .view_type(ty)
-                .format(format)
-                .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(levels).layer_count(layers));
-            if let Some(u) = &mut usage {
-                info = info.push_next(u);
-            }
-            unsafe { d.create_image_view(&info, None) }.map_err(|e| format!("vkCreateImageView: {e}"))
-        };
-        let view = make(vk::ImageViewType::TYPE_2D, aspect, 1, 1)?;
         let kind = if three_d {
             Kind::Tex3D
         } else if cube {
@@ -945,13 +988,67 @@ impl Image {
         } else {
             Kind::Tex2D
         };
-        let sample_view = match kind {
-            Kind::Tex3D => make(vk::ImageViewType::TYPE_3D, sample_aspect, levels, 1)?,
-            Kind::Cube => make(kind.view_type(), sample_aspect, levels, 6)?,
-            _ => make(kind.view_type(), sample_aspect, levels, layers)?,
+        let spare_key = SpareKey {
+            nvn_format: surface.format,
+            format,
+            extent: (info.extent.width, info.extent.height, info.extent.depth),
+            levels,
+            layers: info.array_layers,
+            usage: info.usage,
+            flags: info.flags,
+            kind,
+            storage,
+            depth,
         };
-        // 2D views of a 3D image's slices take one level.
-        let array_view = make(vk::ImageViewType::TYPE_2D_ARRAY, sample_aspect, if three_d { 1 } else { levels }, layers)?;
+        let got = spare_images().then(|| take_spare(d.handle(), &spare_key)).flatten();
+        let (image, memory, heap, [view, sample_view, array_view], bytes) = match got {
+            // (Its contents are undefined, as a new image's: it is loaded or
+            // drawn into as one.)
+            Some(p) => (p.image, p.memory, Some(p.heap), p.views, p.bytes),
+            None => {
+                let image = unsafe { d.create_image(&info, None) }.map_err(|e| format!("vkCreateImage: {e}"))?;
+                let req = unsafe { d.get_image_memory_requirements(image) };
+                let mt = dev
+                    .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    .ok_or("no device memory type")?;
+                let (memory, offset, heap) = match heap_alloc(d, mt, req.size, req.alignment, !is_compressed(surface.format) && surface.level_count() == 1) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        unsafe { d.destroy_image(image, None) };
+                        return Err(e);
+                    }
+                };
+                unsafe { d.bind_image_memory(image, memory, offset) }.map_err(|e| format!("vkBindImageMemory: {e}"))?;
+                let aspect = aspect_of(format, depth);
+                // Sampling a depth-stencil image reads depth.
+                let sample_aspect = if depth && aspect.contains(vk::ImageAspectFlags::DEPTH) {
+                    vk::ImageAspectFlags::DEPTH
+                } else {
+                    aspect
+                };
+                let make = |ty: vk::ImageViewType, aspect: vk::ImageAspectFlags, levels: u32, layers: u32| {
+                    let mut usage = Self::view_usage(storage, format);
+                    let mut info = vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(ty)
+                        .format(format)
+                        .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(levels).layer_count(layers));
+                    if let Some(u) = &mut usage {
+                        info = info.push_next(u);
+                    }
+                    unsafe { d.create_image_view(&info, None) }.map_err(|e| format!("vkCreateImageView: {e}"))
+                };
+                let view = make(vk::ImageViewType::TYPE_2D, aspect, 1, 1)?;
+                let sample_view = match kind {
+                    Kind::Tex3D => make(vk::ImageViewType::TYPE_3D, sample_aspect, levels, 1)?,
+                    Kind::Cube => make(kind.view_type(), sample_aspect, levels, 6)?,
+                    _ => make(kind.view_type(), sample_aspect, levels, layers)?,
+                };
+                // 2D views of a 3D image's slices take one level.
+                let array_view = make(vk::ImageViewType::TYPE_2D_ARRAY, sample_aspect, if three_d { 1 } else { levels }, layers)?;
+                (image, memory, heap, [view, sample_view, array_view], req.size)
+            }
+        };
         Ok(Image {
             surface,
             image,
@@ -988,7 +1085,7 @@ impl Image {
             loop_refused: false,
             sampled_only,
             bc7: bc7.is_some(),
-            bytes: req.size,
+            bytes,
             used: 0,
             // (Apart for every image made: a twin of an image gone can't
             // match one made later with a recycled handle.)
@@ -996,6 +1093,7 @@ impl Image {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 NEXT.fetch_add(1 << 32, std::sync::atomic::Ordering::Relaxed)
             },
+            spare_key,
         })
     }
 
@@ -1258,6 +1356,45 @@ impl Image {
         self.layout = to;
     }
 
+    /// Destroys the image once the GPU is done with it, or keeps its
+    /// Vulkan image and views for a later image of its shape (`SPARES`).
+    pub fn retire(self, d: &ash::Device) {
+        let Some(heap) = self.heap.filter(|_| self.bytes <= SPARE_MOST_BYTES && spare_images()) else { return self.destroy(d) };
+        unsafe {
+            for (_, v) in &self.attach_views {
+                d.destroy_image_view(*v, None);
+            }
+            for (_, _, v) in &self.extra_views {
+                d.destroy_image_view(*v, None);
+            }
+        }
+        if let Some(sh) = &self.shadow {
+            sh.destroy(d);
+        }
+        let mut gone = Vec::new();
+        {
+            let mut s = SPARES.lock().unwrap();
+            s.push_back(Spare {
+                key: self.spare_key,
+                device: d.handle(),
+                image: self.image,
+                memory: self.memory,
+                heap,
+                views: [self.view, self.sample_view, self.array_view],
+                bytes: self.bytes,
+            });
+            let mut bytes: u64 = s.iter().map(|p| p.bytes).sum();
+            while s.len() > SPARES_MOST || bytes > SPARE_BYTES {
+                let Some(p) = s.pop_front() else { break };
+                bytes -= p.bytes;
+                gone.push(p);
+            }
+        }
+        for p in gone {
+            destroy_spare(d, p);
+        }
+    }
+
     pub fn destroy(&self, d: &ash::Device) {
         unsafe {
             d.destroy_image_view(self.view, None);
@@ -1508,7 +1645,36 @@ pub fn blit_all(d: &ash::Device, cb: vk::CommandBuffer, src: &Image, dst: &Image
                 ])
         })
         .collect();
-    unsafe { d.cmd_blit_image(cb, src.image, vk::ImageLayout::GENERAL, dst.image, vk::ImageLayout::GENERAL, &regions, filter) };
+    blit(d, cb, src.image, dst.image, &regions, filter);
+}
+
+/// Each region of a depth-stencil blit as two, one per aspect: AMD's Linux
+/// driver (RADV) writes nothing for one region with both aspects and reports
+/// no error (Legends Z-A black at any resolution but its own, a player's
+/// analysis: GitHub issue #5). Other regions are kept as they are.
+pub fn split_aspects(regions: &[vk::ImageBlit]) -> Vec<vk::ImageBlit> {
+    let both = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+    let mut out = Vec::with_capacity(regions.len() * 2);
+    for r in regions {
+        if r.src_subresource.aspect_mask.contains(both) && r.dst_subresource.aspect_mask.contains(both) {
+            for a in [vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL] {
+                let mut one = *r;
+                one.src_subresource.aspect_mask = a;
+                one.dst_subresource.aspect_mask = a;
+                out.push(one);
+            }
+        } else {
+            out.push(*r);
+        }
+    }
+    out
+}
+
+/// vkCmdBlitImage between two images in GENERAL layout, depth-stencil
+/// regions split per aspect (`split_aspects`).
+pub fn blit(d: &ash::Device, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, regions: &[vk::ImageBlit], filter: vk::Filter) {
+    let regions = split_aspects(regions);
+    unsafe { d.cmd_blit_image(cb, src, vk::ImageLayout::GENERAL, dst, vk::ImageLayout::GENERAL, &regions, filter) };
 }
 
 /// Image heap blocks and their free bytes, for SWRC_MEMLOG.
@@ -1521,6 +1687,22 @@ pub fn heap_report() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_stencil_blits_go_one_aspect_at_a_time() {
+        let both = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+        let region = |a: vk::ImageAspectFlags, level: u32| {
+            let sub = vk::ImageSubresourceLayers::default().aspect_mask(a).mip_level(level).layer_count(1);
+            vk::ImageBlit::default().src_subresource(sub).dst_subresource(sub)
+        };
+        let out = split_aspects(&[region(both, 0), region(vk::ImageAspectFlags::COLOR, 1), region(both, 2)]);
+        let got: Vec<(vk::ImageAspectFlags, vk::ImageAspectFlags, u32)> =
+            out.iter().map(|r| (r.src_subresource.aspect_mask, r.dst_subresource.aspect_mask, r.src_subresource.mip_level)).collect();
+        let (d, s, c) = (vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL, vk::ImageAspectFlags::COLOR);
+        assert_eq!(got, vec![(d, d, 0), (s, s, 0), (c, c, 1), (d, d, 2), (s, s, 2)]);
+        // Depth only stays one region.
+        assert_eq!(split_aspects(&[region(d, 0)]).len(), 1);
+    }
 
     #[test]
     fn image_heap_fits_aligns_and_merges() {

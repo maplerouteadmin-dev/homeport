@@ -57,6 +57,19 @@ typedef struct SwrcCpu {
     uint64_t unwind; /* return address being unwound to (see SWRC_RETURN), or 0 */
 } SwrcCpu;
 
+/* Recompiled functions take `c` and `m` as restrict pointers: the CPU state
+ * is never inside guest memory, so a guest store cannot change a guest
+ * register and the compiler may keep registers and flags in host registers
+ * across stores instead of reloading them after each one. Loops that
+ * read guest memory end in a compiler barrier (emit.rs polling_back_edges),
+ * as do YIELD and WFE, so a loop waiting on another thread rereads memory.
+ * -DSWRC_NO_RESTRICT builds without it (for comparisons). */
+#if defined(SWRC_NO_RESTRICT)
+#define SWRC_RESTRICT
+#else
+#define SWRC_RESTRICT __restrict
+#endif
+
 typedef void (*SwrcFn)(SwrcCpu *c, uint8_t *m);
 typedef struct SwrcFnEntry {
     uint64_t addr;
@@ -399,6 +412,25 @@ SWRC_INLINE double swrc_dn1_d(double r, double a) {
     if (a != a) return swrc_u2d(swrc_d2u(a) | 0x8000000000000ull);
     return swrc_u2d(SWRC_DEFAULT_NAN_D);
 }
+/* Single-precision fused multiply-add x * y + z, rounded once, without the C
+ * library's fmaf (a call on every lane; without FMA hardware a slow software
+ * routine). The product of two floats is exact in a double and the double sum
+ * is rounded once; rounding that to float gives the fused result unless the
+ * double landed exactly halfway between two floats (round to nearest: then
+ * the first rounding may have decided the second) or the result is a float
+ * subnormal (rounded at a coarser bit). Those rare cases use fmaf. In the
+ * directed rounding modes rounding twice the same way equals rounding once.
+ * A zero sum is exact (a non-zero one is at least 2^-298). With FPCR.FZ the
+ * host's DAZ flushes subnormal inputs in the conversion to double. */
+SWRC_INLINE int swrc_fma_rare(double s) {
+    uint64_t u = swrc_d2u(s);
+    return ((u & 0x1FFFFFFFull) == 0x10000000ull) | ((uint32_t)(((u >> 52) & 0x7FF) - 1) < 896u);
+}
+SWRC_INLINE float swrc_fmaf(float x, float y, float z) {
+    double s = (double)x * (double)y + (double)z;
+    if (swrc_fma_rare(s)) return fmaf(x, y, z);
+    return (float)s;
+}
 /* Fused multiply-add r = t + a * b: ARM checks the addend first; a quiet NaN
  * addend with 0 * inf gives the default NaN. */
 SWRC_INLINE float swrc_dn3_s(float r, float t, float a, float b) {
@@ -478,7 +510,7 @@ SWRC_INLINE float swrc_frecps_s(float a, float b) {
     /* ARM negates op1 before the NaN checks. */
     if (a != a || b != b) return swrc_nan2_s(-a, b);
     if ((isinf(a) && b == 0) || (a == 0 && isinf(b))) return 2.0f;
-    return fmaf(-a, b, 2.0f);
+    return swrc_fmaf(-a, b, 2.0f);
 }
 SWRC_INLINE double swrc_frecps_d(double a, double b) {
     /* ARM negates op1 before the NaN checks. */
@@ -493,8 +525,8 @@ SWRC_INLINE float swrc_frsqrts_s(float a, float b) {
     /* Put the halving inside the FMA for the architecture's single rounding.
      * Scale an operand only when the result stays normal (and exact); if both
      * are smaller, their product cannot affect 1.5. */
-    if (fabsf(a) >= swrc_u2f(0x01000000u)) return fmaf(-a * 0.5f, b, 1.5f);
-    if (fabsf(b) >= swrc_u2f(0x01000000u)) return fmaf(-b * 0.5f, a, 1.5f);
+    if (fabsf(a) >= swrc_u2f(0x01000000u)) return swrc_fmaf(-a * 0.5f, b, 1.5f);
+    if (fabsf(b) >= swrc_u2f(0x01000000u)) return swrc_fmaf(-b * 0.5f, a, 1.5f);
     return 1.5f;
 }
 SWRC_INLINE double swrc_frsqrts_d(double a, double b) {
@@ -544,13 +576,39 @@ SWRC_INLINE double swrc_frecpe_d(double x) {
     uint64_t f = swrc_recip_frac(&exp, 2045, u & 0xFFFFFFFFFFFFFull);
     return swrc_u2d(sign | ((uint64_t)exp & 0x7FF) << 52 | (f & 0xFFFFFFFFFFFFFull));
 }
-SWRC_INLINE int swrc_rsqrt_est(int a) {
-    if (a < 256) a = a * 2 + 1;
-    else { a = (a >> 1) << 1; a = (a + 1) * 2; }
-    int b = 512;
-    while (a * (b + 1) * (b + 1) < (1 << 28)) b++;
-    return (b + 1) / 2;
-}
+/* FRSQRTE's estimate table: entry s - 128 is the low 8 bits of the
+ * reference RecipSqrtEstimate(s) for s in 128..511 (512 + the smallest b with
+ * a * (b + 1)^2 >= 2^28, a = 2s + 1 or (s & ~1) * 2 + 2, halved). The search
+ * loop it replaces ran up to ~510 steps a lane (normalising vectors with
+ * FRSQRTE + FRSQRTS was the hottest guest code in Mario Tennis Aces).
+ * Checked against the loop for every s by the recompiler's tests. */
+static const uint8_t swrc_rsqrt_tab[384] = {
+    255, 253, 251, 249, 247, 245, 243, 242, 240, 238, 236, 234, 233, 231, 229, 228,
+    226, 224, 223, 221, 219, 218, 216, 215, 213, 212, 210, 209, 207, 206, 204, 203,
+    201, 200, 198, 197, 196, 194, 193, 192, 190, 189, 188, 186, 185, 184, 183, 181,
+    180, 179, 178, 176, 175, 174, 173, 172, 170, 169, 168, 167, 166, 165, 164, 163,
+    162, 160, 159, 158, 157, 156, 155, 154, 153, 152, 151, 150, 149, 148, 147, 146,
+    145, 144, 143, 142, 141, 140, 140, 139, 138, 137, 136, 135, 134, 133, 132, 131,
+    131, 130, 129, 128, 127, 126, 126, 125, 124, 123, 122, 121, 121, 120, 119, 118,
+    118, 117, 116, 115, 114, 114, 113, 112, 111, 111, 110, 109, 109, 108, 107, 106,
+    105, 105, 104, 104, 103, 103, 101, 101, 100, 100, 99, 99, 97, 97, 96, 96,
+    95, 95, 93, 93, 92, 92, 91, 91, 90, 90, 88, 88, 87, 87, 86, 86,
+    85, 85, 84, 84, 82, 82, 81, 81, 80, 80, 79, 79, 78, 78, 77, 77,
+    76, 76, 75, 75, 74, 74, 72, 72, 71, 71, 70, 70, 69, 69, 68, 68,
+    67, 67, 66, 66, 65, 65, 64, 64, 63, 63, 62, 62, 61, 61, 60, 60,
+    60, 60, 59, 59, 58, 58, 57, 57, 56, 56, 55, 55, 54, 54, 53, 53,
+    52, 52, 51, 51, 51, 51, 50, 50, 49, 49, 48, 48, 47, 47, 46, 46,
+    46, 46, 45, 45, 44, 44, 43, 43, 42, 42, 42, 42, 41, 41, 40, 40,
+    39, 39, 38, 38, 38, 38, 37, 37, 36, 36, 35, 35, 35, 35, 34, 34,
+    33, 33, 33, 33, 32, 32, 31, 31, 30, 30, 30, 30, 29, 29, 28, 28,
+    28, 28, 27, 27, 26, 26, 26, 26, 25, 25, 24, 24, 24, 24, 23, 23,
+    22, 22, 22, 22, 21, 21, 20, 20, 20, 20, 19, 19, 19, 19, 18, 18,
+    17, 17, 17, 17, 16, 16, 16, 16, 15, 15, 14, 14, 14, 14, 13, 13,
+    13, 13, 12, 12, 11, 11, 11, 11, 10, 10, 10, 10, 9, 9, 9, 9,
+    8, 8, 8, 8, 7, 7, 6, 6, 6, 6, 5, 5, 5, 5, 4, 4,
+    4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0,
+};
+SWRC_INLINE int swrc_rsqrt_est(int s) { return 256 + swrc_rsqrt_tab[s - 128]; }
 SWRC_INLINE uint64_t swrc_rsqrt_frac(int *exp, int off, uint64_t frac) {
     if (*exp == 0) {
         while (((frac >> 51) & 1) == 0) { frac <<= 1; *exp -= 1; }
@@ -1050,6 +1108,32 @@ SWRC_INLINE void swrc_vfp3(SwrcCpu *c, int d, int n, int mm, int op, int sz, int
     SwrcVReg r, a = c->q[n], b = c->q[mm], acc = c->q[d];
     int lanes = sz ? 2 : (q ? 4 : 2);
     memset(&r, 0, sizeof r);
+    /* FADD FSUB FMUL FDIV FMLA FMLS: every lane at once, without a branch per
+     * lane (the compiler makes vector code of it); only when a lane comes out
+     * NaN does the exact per-lane path below give ARM's NaN. */
+    if (op <= 5) {
+        int nan = 0, rare = 0;
+        for (int i = 0; i < lanes; i++) {
+            if (sz) {
+                double x = a.df[i], y = b.df[i], v;
+                if (op == 4 || op == 5) { nan = 1; break; } /* double FMA: fma() below */
+                v = op == 0 ? x + y : op == 1 ? x - y : op == 2 ? x * y : x / y;
+                r.df[i] = v;
+                nan |= v != v;
+            } else {
+                float x = a.f[i], y = b.f[i], v;
+                if (op >= 4) {
+                    double w = (op == 5 ? -(double)x : (double)x) * (double)y + (double)acc.f[i];
+                    rare |= swrc_fma_rare(w);
+                    v = (float)w;
+                } else v = op == 0 ? x + y : op == 1 ? x - y : op == 2 ? x * y : x / y;
+                r.f[i] = v;
+                nan |= v != v;
+            }
+        }
+        if (!(nan | rare)) { c->q[d] = r; return; }
+        memset(&r, 0, sizeof r);
+    }
     for (int i = 0; i < lanes; i++) {
         if (sz) {
             double x, y, t = acc.df[i], v;
@@ -1093,8 +1177,8 @@ SWRC_INLINE void swrc_vfp3(SwrcCpu *c, int d, int n, int mm, int op, int sz, int
             case 1: v = swrc_dn2_s(x - y, x, y); break;
             case 2: v = swrc_dn2_s(x * y, x, y); break;
             case 3: v = swrc_dn2_s(x / y, x, y); break;
-            case 4: v = swrc_dn3_s(fmaf(x, y, t), t, x, y); break;
-            case 5: v = swrc_dn3_s(fmaf(-x, y, t), t, -x, y); break;
+            case 4: v = swrc_dn3_s(swrc_fmaf(x, y, t), t, x, y); break;
+            case 5: v = swrc_dn3_s(swrc_fmaf(-x, y, t), t, -x, y); break;
             case 6: v = swrc_fmax_s(x, y); break;
             case 7: v = swrc_fmin_s(x, y); break;
             case 12: v = swrc_frecps_s(x, y); break;
@@ -1125,6 +1209,24 @@ SWRC_INLINE void swrc_velem(SwrcCpu *c, int d, int n, int m, int idx, int op, in
     int bits = 8 << size, lanes = scalar ? 1 : (q ? 128 : 64) / bits;
     uint64_t eb = swrc_vget(c, m, size, idx);
     memset(&r, 0, sizeof r);
+    /* Single-precision FMUL/FMLA/FMLS/FMULX by element: all lanes at once (as
+     * in swrc_vfp3); NaN results and rare FMA roundings take the path below. */
+    if (op < 4 && size == 2) {
+        float y; uint32_t e32 = (uint32_t)eb; int bad = 0;
+        memcpy(&y, &e32, 4);
+        for (int i = 0; i < lanes; i++) {
+            float x = a.f[i], v;
+            if (op == 1 || op == 2) {
+                double w = (op == 2 ? -(double)x : (double)x) * (double)y + (double)acc.f[i];
+                bad |= swrc_fma_rare(w);
+                v = (float)w;
+            } else v = x * y;
+            r.f[i] = v;
+            bad |= v != v;
+        }
+        if (!bad) { c->q[d] = r; return; }
+        memset(&r, 0, sizeof r);
+    }
     for (int i = 0; i < lanes; i++) {
         if (op < 4 && size == 3) {
             double x = a.df[i], y, t = acc.df[i];
@@ -1134,7 +1236,7 @@ SWRC_INLINE void swrc_velem(SwrcCpu *c, int d, int n, int m, int idx, int op, in
             float x = a.f[i], y, t = acc.f[i];
             uint32_t e32 = (uint32_t)eb;
             memcpy(&y, &e32, 4);
-            r.f[i] = op == 1 ? swrc_dn3_s(fmaf(x, y, t), t, x, y) : op == 2 ? swrc_dn3_s(fmaf(-x, y, t), t, -x, y) : swrc_dn2_s(x * y, x, y);
+            r.f[i] = op == 1 ? swrc_dn3_s(swrc_fmaf(x, y, t), t, x, y) : op == 2 ? swrc_dn3_s(swrc_fmaf(-x, y, t), t, -x, y) : swrc_dn2_s(x * y, x, y);
         } else {
             uint64_t x = swrc_lane_get(&a, size, i), t = swrc_lane_get(&acc, size, i);
             uint64_t mask = bits == 64 ? ~0ull : ((1ull << bits) - 1);

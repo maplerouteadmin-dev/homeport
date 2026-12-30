@@ -389,7 +389,8 @@ pub struct Resources {
     /// Where unbound storage buffers go: shaders may write them, so not
     /// `dummy_buffer`, which unbound uniform buffers read as zeros.
     dummy_storage: Option<(vk::Buffer, vk::DeviceMemory)>,
-    dummy_images: HashMap<vk::ImageViewType, (vk::Image, vk::DeviceMemory, vk::ImageView)>,
+    /// By view type, and whether a depth image (for shadow samplers).
+    dummy_images: HashMap<(vk::ImageViewType, bool), (vk::Image, vk::DeviceMemory, vk::ImageView)>,
     dummy_sampler: vk::Sampler,
     /// Shared byte blocks uploaded in the active slot, by address (each kept
     /// alive here, so an address is not reused by another block meanwhile).
@@ -1302,10 +1303,21 @@ impl Resources {
     }
 
     /// A 1x1 (x6 for cubes) transparent black image of the given view type.
-    pub fn dummy_image(&mut self, dev: &Device, cb: vk::CommandBuffer, ty: vk::ImageViewType) -> Result<vk::ImageView, String> {
-        if let Some((_, _, v)) = self.dummy_images.get(&ty) {
+    /// `depth`: a D32 one at depth 0, for a shadow sampler (Vulkan compares
+    /// against depth formats only; `Backend::twins_active`).
+    pub fn dummy_image(&mut self, dev: &Device, cb: vk::CommandBuffer, ty: vk::ImageViewType, depth: bool) -> Result<vk::ImageView, String> {
+        if let Some((_, _, v)) = self.dummy_images.get(&(ty, depth)) {
             return Ok(*v);
         }
+        let (format, aspect, usage) = if depth {
+            (vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH, vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+        } else {
+            (
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+        };
         let d = &dev.device;
         let (image_type, layers, flags) = match ty {
             vk::ImageViewType::TYPE_3D => (vk::ImageType::TYPE_3D, 1, vk::ImageCreateFlags::empty()),
@@ -1316,12 +1328,12 @@ impl Resources {
         let info = vk::ImageCreateInfo::default()
             .flags(flags)
             .image_type(image_type)
-            .format(vk::Format::R8G8B8A8_UNORM)
+            .format(format)
             .extent(vk::Extent3D { width: 1, height: 1, depth: 1 })
             .mip_levels(1)
             .array_layers(layers)
             .samples(vk::SampleCountFlags::TYPE_1)
-            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST);
+            .usage(usage);
         let image = unsafe { d.create_image(&info, None) }.map_err(|e| format!("vkCreateImage: {e}"))?;
         let req = unsafe { d.get_image_memory_requirements(image) };
         let mt = dev
@@ -1330,10 +1342,7 @@ impl Resources {
         let memory = unsafe { d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) }
             .map_err(|e| format!("vkAllocateMemory: {e}"))?;
         unsafe { d.bind_image_memory(image, memory, 0) }.map_err(|e| format!("vkBindImageMemory: {e}"))?;
-        let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(vk::ImageAspectFlags::COLOR)
-            .level_count(1)
-            .layer_count(layers);
+        let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(layers);
         let view = unsafe {
             d.create_image_view(
                 &vk::ImageViewCreateInfo::default()
@@ -1356,9 +1365,13 @@ impl Resources {
             .subresource_range(range)];
         unsafe {
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&barrier));
-            d.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [0.0; 4] }, &[range]);
+            if depth {
+                d.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
+            } else {
+                d.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [0.0; 4] }, &[range]);
+            }
         }
-        self.dummy_images.insert(ty, (image, memory, view));
+        self.dummy_images.insert((ty, depth), (image, memory, view));
         Ok(view)
     }
 
@@ -2061,7 +2074,21 @@ impl Backend {
                             // A shadow sampler on a colour format Vulkan can't
                             // compare against: a depth copy (super::depth_twins).
                             let twin = if shadow && !own { self.compare_view(k, want, *swizzle) } else { None };
-                            let view = if twin.is_some() {
+                            // Any other colour format on a shadow sampler, where
+                            // twins are on (AMD on Windows lost the GPU on such
+                            // reads): a depth dummy instead (as a missing texture).
+                            let off_colour = shadow && twin.is_none() && self.twins_active() && !self.key_compares(k);
+                            if off_colour {
+                                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                                    if let Some((f, a, w, h)) = self.image_brief(k) {
+                                        eprintln!("[vk] shadow sampler on {f:?} 0x{a:x} {w}x{h}: no depth copy of it, read as a depth dummy");
+                                    }
+                                }
+                            }
+                            let view = if off_colour {
+                                None
+                            } else if twin.is_some() {
                                 twin
                             } else if own && !in_loop {
                                 self.self_copy_view(k, want, *swizzle)
@@ -2083,14 +2110,18 @@ impl Backend {
                         }
                         // Made (transitioned and cleared) outside any render
                         // pass, and the clear finished before it is sampled.
-                        let fresh = !self.res.dummy_images.contains_key(&want);
+                        // (A depth one for a shadow sampler where twins are on.)
+                        let depth = shadow
+                            && self.twins_active()
+                            && matches!(want, vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_2D_ARRAY | vk::ImageViewType::CUBE | vk::ImageViewType::CUBE_ARRAY);
+                        let fresh = !self.res.dummy_images.contains_key(&(want, depth));
                         if fresh {
                             self.end_rendering();
                         }
                         // (Made already: nothing is recorded, and with two
                         // GPU threads no command buffer is opened mid-pass.)
                         let cb = if fresh || self.rec.is_none() { self.cmd() } else { vk::CommandBuffer::null() };
-                        let view = self.res.dummy_image(&self.dev, cb, want)?;
+                        let view = self.res.dummy_image(&self.dev, cb, want, depth)?;
                         if fresh {
                             self.barrier();
                         }

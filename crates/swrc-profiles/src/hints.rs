@@ -78,6 +78,7 @@ pub fn crash(kind: CrashKind) -> Hint {
         CrashKind::OutOfMemory => h("out of memory while playing", "player: close apps. Us: leak? check the session length"),
         CrashKind::GameStopped => h("the game stopped itself; send the log", "us: a service or check that differs from a Switch"),
         CrashKind::Homeport => h("Homeport stopped with an error; send the log", "us: bug in the runtime"),
+        CrashKind::GpuLost => h("the graphics card stopped working (GPU lost); update the driver", "us: a draw the driver can't take; read the log's GPU trail"),
         _ => h("the game crashed; start again, send the log", "us: bug: see the address and trace"),
     }
 }

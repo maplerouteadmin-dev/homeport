@@ -321,6 +321,9 @@ impl Program {
         tex_from_images().hash(&mut h);
         keep_memory_loads().hash(&mut h);
         bindless_predicated().hash(&mut h);
+        if vote_keys() && has_vote(&self.code) {
+            "votes kept where they are".hash(&mut h);
+        }
         serde_json::Value::Object(self.job_fields()).to_string().hash(&mut h);
         self.code.hash(&mut h);
         self.c1.hash(&mut h);
@@ -364,6 +367,9 @@ impl Program {
         if self.tfb_layout().is_some() {
             "transform feedback".hash(&mut h);
         }
+        if vote_keys() && has_vote(&self.code) {
+            "votes kept where they are".hash(&mut h);
+        }
         control.hash(&mut h);
         self.code.hash(&mut h);
         self.c1.hash(&mut h);
@@ -371,6 +377,31 @@ impl Program {
         self.code.len().hash(&mut h);
         format!("{}_{a:016x}{:08x}", self.stage.name(), h.finish() as u32)
     }
+}
+
+/// Whether Maxwell code has a VOTE instruction (ballots, all, any): a word
+/// whose top 13 bits are 0101000011011. A scheduling word that looks like
+/// one only makes a new key.
+pub fn has_vote(code: &[u8]) -> bool {
+    code.chunks_exact(8).any(|w| u64::from_le_bytes(w.try_into().unwrap()) >> 51 == 0b0101000011011)
+}
+
+static VOTE_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game (quirks.rs): programs with a VOTE instruction get new keys, for
+/// the translator's newer handling of them (0.4.21: a ballot, vote or
+/// shuffle result is not folded into its one use, which could be inside a
+/// branch only some lanes take; Legends Z-A's culling counted one lane for
+/// a whole subgroup and its trees and props blinked or were missing on a
+/// Steam Deck, a player's analysis: GitHub issue #3). Older translations
+/// are made again. Other games keep theirs until their caches are made
+/// again. SWRC_VOTE_KEYS=1: in any game (testing).
+pub fn set_vote_keys(on: bool) {
+    VOTE_KEYS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn vote_keys() -> bool {
+    VOTE_KEYS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_VOTE_KEYS")
 }
 
 static TEX_FROM_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

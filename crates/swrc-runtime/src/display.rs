@@ -214,6 +214,7 @@ impl Display {
         // One frame, shared with the window: a copy for it was 15 MB
         // allocated and written per frame at 1440p, on the game's side.
         let frame = Arc::new(frame);
+        crate::latency::tag(Arc::as_ptr(&frame) as usize, crate::input::presented());
         let window = self.window.lock().unwrap_or_else(|e| e.into_inner());
         crate::session::frame(window.is_some());
         if let Some(tx) = window.as_ref() {
@@ -223,7 +224,12 @@ impl Display {
             let _ = tx.try_send(frame.clone());
         }
         drop(window);
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+        let old = self.last.lock().unwrap_or_else(|e| e.into_inner()).replace(frame);
+        // Not held by the window (or there is none): its buffer for the next
+        // frame read back from the GPU (nvn::cmd::frame_in_rows).
+        if let Some(f) = old.and_then(|o| Arc::try_unwrap(o).ok()) {
+            crate::vk::backend::Backend::recycle_rows(f.rgba);
+        }
     }
 
     pub fn last_frame(&self) -> Option<Frame> {
@@ -748,11 +754,35 @@ fn run_window(
         // frame: frames were dropped (on a Steam Deck about one in four),
         // and each picture of a 30 fps scene stayed on screen for a
         // different time (jerky cutscenes).
+        // Meanwhile input is polled every few milliseconds (poll_input;
+        // SWRC_INPUT_POLL_MS=<ms>, 0: only once a turn, as before).
+        let poll = input_poll();
         if crate::vsync::running() {
-            crate::vsync::wait_next(Duration::from_millis(16));
-        } else if let Ok(f) = rx.recv_timeout(Duration::from_millis(16)) {
-            stats.frame();
-            pending.push_back(f);
+            let next = crate::vsync::count() + 1;
+            match poll {
+                Some(p) => {
+                    while !crate::vsync::wait_until_for(next, p) {
+                        devices.poll_input(&mut win, &sys.input);
+                    }
+                }
+                None => crate::vsync::wait_until(next),
+            }
+        } else {
+            let until = Instant::now() + Duration::from_millis(16);
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(poll.map_or(left, |p| p.min(left))) {
+                    Ok(f) => {
+                        stats.frame();
+                        pending.push_back(f);
+                        break;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if poll.is_some() && !left.is_zero() => {
+                        devices.poll_input(&mut win, &sys.input);
+                    }
+                    Err(_) => break,
+                }
+            }
         }
         // Frames that arrived, oldest first (at most two waiting: a backlog
         // is dropped to stay current).
@@ -830,7 +860,17 @@ fn run_window(
                     crate::session::first_picture(t.elapsed());
                 }
             }
-            cur = Some(frame);
+            if crate::latency::on() {
+                let n = crate::latency::frame_of(Arc::as_ptr(&frame) as usize);
+                crate::latency::mark("pick", n, format_args!("vb {now_vb} waiting {}", pending.len()));
+            }
+            // The frame before, shown and let go: its buffer for the next
+            // frame read back from the GPU (nvn::cmd::frame_in_rows).
+            if let Some(old) = cur.replace(frame)
+                && let Ok(f) = Arc::try_unwrap(old)
+            {
+                crate::vk::backend::Backend::recycle_rows(f.rgba);
+            }
             redraw = true;
         }
         // No picture from the game yet: the start-up picture, its dots moving.
@@ -992,18 +1032,28 @@ fn run_window(
             || devices.problem_requested
             || report_after.is_some()
             || marked_until.is_some()
-            || crate::graphics::stats_mode() == 2;
+            || (crate::graphics::stats_mode() == 2 && !(vulkan && bar.is_none() && stats_as_patch()));
         #[cfg(any(target_os = "linux", windows))]
         if !composed
             && screen.ready()
             && let Some(f) = cur.as_ref()
             && {
-                // The strip: only its own few pixels are drawn here.
-                let patch = bar.filter(|_| f.rgba.len() >= w * h * 4).map(|v| crate::shaderbar::patch_for_rgba(&f.rgba, w, h, &v));
+                // The strip, or the figures (Stats: On screen): only their
+                // own few pixels are drawn here.
+                let patch = if crate::graphics::stats_mode() == 2 {
+                    crate::menu_ui::stats_patch(&f.rgba, w, h, &stats.text)
+                } else {
+                    bar.filter(|_| f.rgba.len() >= w * h * 4).map(|v| crate::shaderbar::patch_for_rgba(&f.rgba, w, h, &v))
+                };
                 let patch = patch.as_ref().map(|(x, y, pw, ph, px)| crate::present::Patch { x: *x, y: *y, w: *pw, h: *ph, px });
                 screen.present(&win, crate::present::Pixels::Rgba(&f.rgba), patch, w, h, crate::graphics::stretch())
             }
         {
+            if crate::latency::on() {
+                let n = cur.as_ref().map(|f| crate::latency::frame_of(Arc::as_ptr(f) as usize)).unwrap_or(0);
+                let wt = *crate::latency::PRESENT_WAITS.lock().unwrap();
+                crate::latency::mark("shown", n, format_args!("vb {} waits {} {} {}", crate::vsync::count(), wt.0, wt.1, wt.2));
+            }
             win.update();
             if log_shown {
                 vulkan_shown += 1;
@@ -1096,6 +1146,11 @@ fn run_window(
         let presented = screen.present(&win, crate::present::Pixels::Xrgb(&buf), None, w, h, crate::graphics::stretch());
         #[cfg(any(target_os = "linux", windows))]
         if presented {
+            if crate::latency::on() {
+                let n = cur.as_ref().map(|f| crate::latency::frame_of(Arc::as_ptr(f) as usize)).unwrap_or(0);
+                let wt = *crate::latency::PRESENT_WAITS.lock().unwrap();
+                crate::latency::mark("shown", n, format_args!("vb {} waits {} {} {} composed", crate::vsync::count(), wt.0, wt.1, wt.2));
+            }
             win.update();
         }
         #[cfg(not(any(target_os = "linux", windows)))]
@@ -1140,6 +1195,20 @@ fn run_window(
             break;
         }
     }
+}
+
+/// Stats: On screen drawn as a patch over the frame as it came (else the
+/// whole frame is composed on the CPU, as before: SWRC_STATS_COMPOSED=1).
+fn stats_as_patch() -> bool {
+    !crate::env_flag!("SWRC_STATS_COMPOSED")
+}
+
+/// How often input is polled between the window's turns (None: only at
+/// each turn). SWRC_INPUT_POLL_MS=<ms> (0: off); 2 ms by default.
+fn input_poll() -> Option<Duration> {
+    static P: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *P.get_or_init(|| crate::envs::var("SWRC_INPUT_POLL_MS").and_then(|v| v.parse().ok()).unwrap_or(2));
+    (ms > 0).then(|| Duration::from_millis(ms))
 }
 
 /// SWRC_FRAMETIMES: every 300 pictures, how long the window thread took to

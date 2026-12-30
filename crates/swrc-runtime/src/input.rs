@@ -405,6 +405,9 @@ impl InputState {
         let n = self.players.iter().filter(|q| q.connected.load(Ordering::Relaxed)).count();
         CONNECTED_PLAYERS.store(n, Ordering::Relaxed);
         p.buttons.store(b, Ordering::Relaxed);
+        if player == 0 {
+            crate::latency::buttons_in(crate::latency::key(b, l));
+        }
         if b != 0 || [l.0, l.1, r.0, r.1].iter().any(|v| v.unsigned_abs() > 8000) {
             note_active();
         }
@@ -786,6 +789,11 @@ impl HidWriter {
         let _ = mem.write(shmem + NPAD_CONDITION + 0xC, &[1]);
         self.write_players(mem, shmem, input, &mut cfg);
         drop(cfg);
+        if crate::latency::on() {
+            let p = &input.players[0];
+            let l = (p.stick[0].load(Ordering::Relaxed), p.stick[1].load(Ordering::Relaxed));
+            crate::latency::buttons_hid(crate::latency::key(p.buttons.load(Ordering::Relaxed), l));
+        }
         write_touch(mem, shmem + TOUCH, &mut self.touch);
     }
 

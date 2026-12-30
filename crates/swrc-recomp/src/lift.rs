@@ -373,7 +373,9 @@ fn branch_sys(w: u32, pc: u64) -> Option<Lifted> {
         return flow(format!("swrc_brk(c, {}u, 0x{pc:x}ull);", f(w, 5, 16)), Flow::Stop);
     }
     if w & 0xFFFF_F01F == 0xD503_201F {
-        return next(String::new());
+        // YIELD, WFE, WFI: in a wait loop; the barrier makes the loop read
+        // guest memory again (see SWRC_RESTRICT in swrc_runtime.h).
+        return next(if matches!(w, 0xD503_203F | 0xD503_205F | 0xD503_207F) { "SWRC_CBARRIER();".into() } else { String::new() });
     }
     if w & 0xFFFF_F01F == 0xD503_301F {
         return next(if f(w, 5, 3) == 2 {
@@ -1044,7 +1046,9 @@ fn fp(w: u32) -> Option<Lifted> {
             (true, false) => ("-", "-"),
             (true, true) => ("", "-"),
         };
-        let e = format!("swrc_dn3_{s}({}({na}{a}, {b}, {nt}{acc}), {nt}{acc}, {na}{a}, {b})", fl("fma"));
+        // Single precision: swrc_fmaf (exact, no C library call).
+        let fma = if ft == 0 { "swrc_fmaf".to_string() } else { fl("fma") };
+        let e = format!("swrc_dn3_{s}({fma}({na}{a}, {b}, {nt}{acc}), {nt}{acc}, {na}{a}, {b})");
         return next(fset(ft, rd, &e));
     }
     // FCVT to and from half precision (FPCR.AHP = 0): Hd from Sn or Dn,

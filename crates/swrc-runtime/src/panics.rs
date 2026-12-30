@@ -19,6 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 thread_local! {
     /// How many `catch`es this thread is inside.
     static CAUGHT: Cell<u32> = const { Cell::new(0) };
+    /// The part of Homeport this thread's last panic was in (`part_of`),
+    /// for game stats.
+    static PART: Cell<Option<swrc_profiles::gamestats::Part>> = const { Cell::new(None) };
 }
 
 /// A game is running: a panic nobody catches ends it.
@@ -46,6 +49,7 @@ fn hook(info: &std::panic::PanicHookInfo<'_>) {
     let name = thread.name().map(str::to_owned).unwrap_or_else(|| format!("{:?}", thread.id()));
     let msg = message(info.payload());
     let place = info.location().map(|l| l.to_string()).unwrap_or_else(|| "an unknown place".into());
+    PART.with(|p| p.set(Some(part_of(info.location().map(|l| l.file()).unwrap_or(""), &name))));
     // The same first line as Rust's own hook (Homeport looks for
     // "panicked at"), then where it came from.
     let trace = std::backtrace::Backtrace::force_capture().to_string();
@@ -135,7 +139,44 @@ pub fn kind_of(said: &str) -> Option<swrc_profiles::gamestats::CrashKind> {
 
 fn record(said: &str) {
     if let Some(kind) = kind_of(said) {
-        crate::session::crash(kind, swrc_profiles::gamestats::Place::Homeport, None);
+        let part = PART.with(Cell::take);
+        let part = if kind == swrc_profiles::gamestats::CrashKind::GraphicsMemory { Some(swrc_profiles::gamestats::Part::Graphics) } else { part };
+        crate::session::crash_in(kind, swrc_profiles::gamestats::Place::Homeport, None, part);
+    }
+}
+
+/// The part of Homeport a panic at source file `file` on thread `thread`
+/// was in (coarse, for game stats): by the file, else by the thread's job.
+/// Other: neither says (`session::crash_in` makes it "startup" before the
+/// first picture).
+pub fn part_of(file: &str, thread: &str) -> swrc_profiles::gamestats::Part {
+    use swrc_profiles::gamestats::Part;
+    let file = file.replace('\\', "/");
+    let name = file.rsplit('/').next().unwrap_or("").trim_end_matches(".rs");
+    let dir = |d: &str| file.contains(&format!("/{d}/"));
+    let any = |list: &[&str]| list.iter().any(|n| name == *n || name.starts_with(&format!("{n}_")));
+    if dir("vk") || dir("nvn") || any(&["vkhle", "vk32", "vk32_gen", "hagi", "present", "display", "gpu", "graphics", "shader", "shaderbar", "image", "raster", "sampler", "movie", "h264", "nvdrv", "vi", "vsync", "mme"]) {
+        Part::Graphics
+    } else if any(&["audio", "audout", "audren", "audren_effects", "audren_engine", "hwopus"]) {
+        Part::Sound
+    } else if any(&["fs", "saveinfo", "savepicker", "playlock", "fontpatch"]) {
+        Part::Files
+    } else if any(&["input", "hid", "devices", "gyro", "padslots", "amiibo", "swkbd", "inline_keyboard"]) {
+        Part::Input
+    } else if any(&["loader", "startup", "memory"]) {
+        Part::Startup
+    } else {
+        let t = thread.to_ascii_lowercase();
+        let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
+        if has(&["audio", "sound"]) {
+            Part::Sound
+        } else if has(&["gpu", "graphics", "vulkan", "present", "window", "shader", "movie", "record"]) {
+            Part::Graphics
+        } else if has(&["save", "file"]) {
+            Part::Files
+        } else {
+            Part::Other
+        }
     }
 }
 
@@ -153,6 +194,20 @@ mod tests {
         assert!(s.starts_with(FAILED) && s.contains("the audio thread") && s.contains("index out of bounds") && !s.contains('\n'), "{s}");
         assert_eq!(kind_of(&s), Some(swrc_profiles::gamestats::CrashKind::Homeport));
         assert_eq!(kind_of("svcBreak 0x1"), None);
+    }
+
+    #[test]
+    fn panics_name_the_part_of_homeport() {
+        use swrc_profiles::gamestats::Part;
+        assert_eq!(part_of("crates/swrc-runtime/src/vk/backend.rs", "main"), Part::Graphics);
+        assert_eq!(part_of("crates\\swrc-runtime\\src\\nvn\\cmd.rs", "guest 3"), Part::Graphics);
+        assert_eq!(part_of("crates/swrc-runtime/src/services/audren.rs", "guest 1"), Part::Sound);
+        assert_eq!(part_of("crates/swrc-runtime/src/services/fs.rs", "guest 1"), Part::Files);
+        assert_eq!(part_of("crates/swrc-runtime/src/gyro.rs", "x"), Part::Input);
+        assert_eq!(part_of("/rustc/abc/library/core/src/slice/index.rs", "audio out"), Part::Sound);
+        assert_eq!(part_of("/rustc/abc/library/core/src/option.rs", "guest 0"), Part::Other);
+        // Not by a prefix of another name.
+        assert_eq!(part_of("crates/swrc-runtime/src/fsr_thing.rs", "x"), Part::Other);
     }
 
     #[test]

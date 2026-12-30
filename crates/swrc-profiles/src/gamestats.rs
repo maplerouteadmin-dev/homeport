@@ -201,6 +201,9 @@ words!(CrashKind {
     OutOfMemory = "out of memory",
     /// Homeport closed the game before graphics memory ran out (Steam Deck).
     GraphicsMemory = "graphics memory full",
+    /// The graphics driver said the GPU was lost (a driver crash or reset).
+    /// Before this, such a stop was sent as "homeport stopped".
+    GpuLost = "graphics card lost",
     /// The program aborted (a failed check, a broken heap).
     Aborted = "aborted",
     Unknown = "unknown",
@@ -212,6 +215,20 @@ pub const TRACE: usize = 6;
 words!(
     /// Whose code a crash was in.
     Place { Game = "game", Homeport = "homeport", Other = "other" }
+);
+
+words!(
+    /// For a crash that isn't the game's: which part of Homeport was at work
+    /// (coarse, from the place in Homeport's own code or the thread's job).
+    Part {
+        Graphics = "graphics",
+        Sound = "sound",
+        /// Before the game's first picture, in no part named here.
+        Startup = "startup",
+        Files = "files",
+        Input = "input",
+        Other = "other",
+    }
 );
 
 words!(
@@ -772,6 +789,9 @@ pub struct Crash {
     /// there (the game's own code, as numbers). From consent 3 on.
     #[serde(default, skip_serializing_if = "no_trace")]
     pub trace: [Option<Address>; TRACE],
+    /// Not the game's crash: which part of Homeport failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<Part>,
 }
 
 fn no_trace(t: &[Option<Address>; TRACE]) -> bool {
@@ -782,7 +802,12 @@ impl Crash {
     pub fn new(kind: CrashKind, place: Place, address: Option<u64>) -> Crash {
         // Someone else's program (a driver): only that it was one.
         let address = address.filter(|a| place != Place::Other && *a < MAX_ADDRESS).map(Address);
-        Crash { kind, place, address, trace: [None; TRACE] }
+        Crash { kind, place, address, trace: [None; TRACE], part: None }
+    }
+
+    /// With the part of Homeport that failed (not for a crash in the game).
+    pub fn with_part(self, part: Option<Part>) -> Crash {
+        Crash { part: part.filter(|_| self.place != Place::Game), ..self }
     }
 
     /// With the game's return addresses (only for a crash in the game).
@@ -1072,7 +1097,7 @@ impl Report {
                 run: s.run.rounded(),
                 crash: s.crash.filter(|_| s.end == End::Crashed).map(|c| {
                     let trace: Vec<u64> = c.trace.iter().flatten().map(|a| a.0).collect();
-                    Crash::new(c.kind, c.place, c.address.map(|a| a.0)).with_trace(&trace)
+                    Crash::new(c.kind, c.place, c.address.map(|a| a.0)).with_trace(&trace).with_part(c.part)
                 }),
                 ..s
             }),
@@ -1471,6 +1496,20 @@ mod tests {
         assert_eq!(Report::parse(json.as_bytes()), Ok(ex));
         assert_eq!(Crash::new(CrashKind::BadMemory, Place::Homeport, Some(5)).with_trace(&[1, 2]).trace, [None; TRACE]);
         assert_eq!(Crash::new(CrashKind::BadMemory, Place::Game, Some(5)).with_trace(&[1, 2, 3, 4, 5, 6, 7, 8]).trace[5], Some(Address(6)));
+        // Which part of Homeport failed: only for a crash that isn't the game's.
+        let c = Crash::new(CrashKind::GpuLost, Place::Other, None).with_part(Some(Part::Graphics));
+        let t = serde_json::to_string(&c).unwrap();
+        assert_eq!(t, r#"{"kind":"graphics card lost","in":"other","part":"graphics"}"#);
+        assert_eq!(serde_json::from_str::<Crash>(&t).unwrap(), c);
+        assert_eq!(Crash::new(CrashKind::BadMemory, Place::Game, Some(5)).with_part(Some(Part::Sound)).part, None);
+        assert!(serde_json::from_str::<Crash>(r#"{"kind":"homeport stopped","in":"homeport","part":"zebedee"}"#).is_err());
+        assert!(!serde_json::to_string(&Crash::new(CrashKind::Homeport, Place::Homeport, None)).unwrap().contains("part"));
+        // ... and it is in the report as sent (rounded keeps it).
+        let mut r = Report::example(Version(0, 4, 21), System::Windows, Cpu::Other, 16);
+        r.session.as_mut().unwrap().crash = Some(Crash::new(CrashKind::GpuLost, Place::Other, None).with_part(Some(Part::Graphics)));
+        let json = r.to_json();
+        assert!(json.contains(r#""crash":{"kind":"graphics card lost","in":"other","part":"graphics"}"#), "{json}");
+        assert_eq!(Report::parse(json.as_bytes()).unwrap().session.unwrap().crash.unwrap().part, Some(Part::Graphics));
         // os-release's IDs.
         assert_eq!((OsName::of("steamos"), OsName::of("\"opensuse-tumbleweed\""), OsName::of("zebedeeOS"), OsName::of("other")), (OsName::SteamOs, OsName::OpenSuse, OsName::Other, OsName::Other));
         assert_eq!(Os::two_numbers("\"24.04\""), (Some(24), Some(4)));

@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub mod library;
+pub mod outputs;
 pub use library::FRAGMENT_BASE;
 
 /// Bindings reserved per stage.
@@ -851,6 +852,7 @@ impl Again {
 }
 
 /// The stages of one pipeline.
+#[derive(Clone, Copy)]
 pub struct StageInput<'a> {
     pub stage: Stage,
     pub key: &'a str,
@@ -878,6 +880,17 @@ pub struct Cache {
     /// Linked pipelines replaced by their optimised ones, destroyed after
     /// this many more submissions have completed (`tick`).
     retired: Vec<(vk::Pipeline, usize)>,
+    /// Vertex shaders with the outputs a fragment shader reads and they
+    /// never write (outputs.rs), by vertex and fragment key: the changed
+    /// shader's key and translation (None: nothing to add).
+    defaults: HashMap<String, HashMap<String, Option<(String, Arc<Translated>)>>>,
+}
+
+/// SWRC_NO_DEFAULT_OUTPUTS=1: vertex shaders are used as translated, the
+/// outputs they never write left undefined (outputs.rs).
+fn default_outputs_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::env_flag!("SWRC_NO_DEFAULT_OUTPUTS"));
+    *ON
 }
 
 /// Where the pipeline cache lives: next to the translated shaders.
@@ -1178,7 +1191,35 @@ impl Cache {
             unsaved: 0,
             libs: Default::default(),
             retired: Vec::new(),
+            defaults: HashMap::new(),
         }
+    }
+
+    /// The vertex shader of a vertex + fragment pipeline, with the outputs
+    /// the fragment shader reads and it never writes (outputs.rs): its key
+    /// and translation, None when it needs none.
+    fn with_default_outputs(&mut self, stages: &[StageInput]) -> Option<(usize, String, Arc<Translated>)> {
+        if stages.len() != 2 || !default_outputs_on() {
+            return None;
+        }
+        let v = stages.iter().position(|s| s.stage == Stage::Vertex)?;
+        let f = stages.iter().position(|s| s.stage == Stage::Fragment)?;
+        let (vs, fs) = (stages[v], stages[f]);
+        if let Some(got) = self.defaults.get(vs.key).and_then(|m| m.get(fs.key)) {
+            return got.as_ref().map(|(k, t)| (v, k.clone(), t.clone()));
+        }
+        let made = outputs::with_defaults(&vs.t.spirv, &fs.t.spirv).map(|spirv| {
+            let mask = outputs::missing_mask(&vs.t.spirv, &fs.t.spirv);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("[vk] vertex shaders get the outputs their fragment shaders read and they never write, as (0, 0, 0, 1) (SWRC_NO_DEFAULT_OUTPUTS=1: off)"));
+            if crate::env_flag!("SWRC_SHADERLOG") {
+                eprintln!("[vk] {} + {}: outputs {mask:#x} added as (0, 0, 0, 1)", vs.key, fs.key);
+            }
+            (format!("{}+out{mask:x}", vs.key), Arc::new(Translated { spirv, ..vs.t.clone() }))
+        });
+        let r = made.as_ref().map(|(k, t)| (v, k.clone(), t.clone()));
+        self.defaults.entry(vs.key.to_string()).or_default().insert(fs.key.to_string(), made);
+        r
     }
 
     /// The pipeline cache, loaded from disk on first use. Data from another
@@ -1417,6 +1458,12 @@ impl Cache {
 
     /// The pipeline for `key` (created on first use).
     pub fn get(&mut self, dev: &Device, key: &Key, stages: &[StageInput]) -> Result<Arc<Pipeline>, String> {
+        let patched = self.with_default_outputs(stages);
+        let mut own = stages.to_vec();
+        if let Some((i, k, t)) = &patched {
+            own[*i] = StageInput { stage: Stage::Vertex, key: k, t };
+        }
+        let stages = &own[..];
         let r = self.get_inner(dev, key, stages);
         if let Ok(p) = &r {
             super::trail::name(p.pipeline, || format!("{} (streams {:?}{})", key.stages.join(" + "), key.streams, if p.linked { ", linked" } else { "" }));
@@ -1430,6 +1477,12 @@ impl Cache {
     /// (nvn::draw stand-ins), so no optimised pipeline is built for it nor
     /// put in the warm-up list.
     pub fn standin(&mut self, dev: &Device, key: &Key, stages: &[StageInput]) -> Option<Arc<Pipeline>> {
+        let patched = self.with_default_outputs(stages);
+        let mut own = stages.to_vec();
+        if let Some((i, k, t)) = &patched {
+            own[*i] = StageInput { stage: Stage::Vertex, key: k, t };
+        }
+        let stages = &own[..];
         self.collect(dev);
         if let Some(p) = self.pipelines.get(key) {
             return Some(p.clone());
@@ -1645,6 +1698,12 @@ impl Cache {
         if self.pipelines.contains_key(key) || self.failed.contains_key(key) || self.building.contains(key) {
             return None;
         }
+        let patched = self.with_default_outputs(stages);
+        let mut own = stages.to_vec();
+        if let Some((i, k, t)) = &patched {
+            own[*i] = StageInput { stage: Stage::Vertex, key: k, t };
+        }
+        let stages = &own[..];
         let mut bindings: Vec<Binding> = stages.iter().flat_map(|s| bindings(s.stage, s.t)).collect();
         bindings.sort_by_key(|b| b.binding);
         let (set_layout, layout, push) = self.layout(dev, &bindings).ok()?;

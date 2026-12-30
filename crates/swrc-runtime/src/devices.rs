@@ -853,6 +853,8 @@ pub struct Devices {
     pads: Vec<(gilrs::GamepadId, PadInfo)>,
     /// Controller buttons pressed since the last frame (for binding).
     pad_presses: Vec<(gilrs::GamepadId, gilrs::Button)>,
+    /// A controller connected or went away since the pads were last listed.
+    pads_changed: bool,
     /// Debug page: a screenshot was asked for; what the last action said.
     pub screenshot_requested: bool,
     /// Game > Report a problem here was chosen: the window keeps this
@@ -1031,6 +1033,7 @@ impl Devices {
             panel: None,
             pads: Vec::new(),
             pad_presses: Vec::new(),
+            pads_changed: false,
             screenshot_requested: false,
             problem_requested: false,
             game_note: String::new(),
@@ -1191,25 +1194,63 @@ impl Devices {
         }
     }
 
-    fn refresh_pads(&mut self) {
-        let Some(g) = self.gilrs.as_mut() else { return };
-        let mut changed = false;
+    /// Takes the controllers' events from gilrs (which updates its idea of
+    /// each pad's buttons and sticks as they are taken); true when there were
+    /// any.
+    fn take_pad_events(&mut self) -> bool {
+        let Some(g) = self.gilrs.as_mut() else { return false };
+        let mut any = false;
         while let Some(ev) = g.next_event() {
+            any = true;
             match ev.event {
                 gilrs::EventType::Connected => {
                     let pad = g.gamepad(ev.id);
                     eprintln!("swrc: controller connected: {} ({})", pad.name(), pad.os_name());
-                    changed = true;
+                    self.pads_changed = true;
                 }
                 gilrs::EventType::Disconnected => {
                     eprintln!("swrc: controller disconnected: {}", g.gamepad(ev.id).os_name());
-                    changed = true;
+                    self.pads_changed = true;
                 }
-                gilrs::EventType::ButtonPressed(button, _) => self.pad_presses.push((ev.id, button)),
+                gilrs::EventType::ButtonPressed(button, _) => {
+                    if crate::latency::on() {
+                        let age = std::time::SystemTime::now().duration_since(ev.time).map(|d| d.as_micros()).unwrap_or(0);
+                        crate::latency::mark("pad", button as u64, format_args!("age {age}"));
+                    }
+                    self.pad_presses.push((ev.id, button));
+                }
+                gilrs::EventType::AxisChanged(axis, v, _) if crate::latency::on() && v.abs() > 0.5 => {
+                    let age = std::time::SystemTime::now().duration_since(ev.time).map(|d| d.as_micros()).unwrap_or(0);
+                    crate::latency::mark("pad", 100 + axis as u64, format_args!("age {age}"));
+                }
                 _ => {}
             }
         }
-        if changed {
+        any
+    }
+
+    /// Between the window's turns (which come once a refresh, or once a
+    /// frame without a refresh clock): when a controller changed, the
+    /// game's input is updated now rather than at the next turn. The
+    /// window's turn polled controllers once a refresh, so a press waited
+    /// for it up to a refresh (5.6 ms at 180 Hz, 16.7 ms at 60 Hz, a whole
+    /// frame on Linux and the Steam Deck). The keyboard and mouse still go
+    /// by the window's turns (their state changes only as the window takes
+    /// its messages, once a turn), and while the mouse moves the camera the
+    /// controllers do too (its movement is read once a turn). True when the
+    /// input was updated.
+    pub fn poll_input(&mut self, win: &mut minifb::Window, input: &InputState) -> bool {
+        if self.mouse.captured || !self.take_pad_events() {
+            return false;
+        }
+        self.frame_with(win, input, false);
+        true
+    }
+
+    fn refresh_pads(&mut self) {
+        self.take_pad_events();
+        let Some(g) = self.gilrs.as_mut() else { return };
+        if std::mem::take(&mut self.pads_changed) {
             self.steam_names = read_steam_names();
         }
         use crate::padslots::{hidden_by_steam, is_steam_virtual, pad_key, steam_slot};
@@ -1463,9 +1504,15 @@ impl Devices {
 
     /// Polls devices, handles the panel and mouse capture, and updates `input`.
     pub fn frame(&mut self, win: &mut minifb::Window, input: &InputState) {
+        self.frame_with(win, input, true);
+    }
+
+    /// `frame`; `new_turn`: the window took its messages since the last
+    /// call (else the keys pressed then were handled already).
+    fn frame_with(&mut self, win: &mut minifb::Window, input: &InputState, new_turn: bool) {
         use minifb::{Key, KeyRepeat, MouseButton, MouseMode};
         self.refresh_pads();
-        let pressed = win.get_keys_pressed(KeyRepeat::Yes);
+        let pressed = if new_turn { win.get_keys_pressed(KeyRepeat::Yes) } else { Vec::new() };
         // Panel toggling and navigation.
         let pad_presses = std::mem::take(&mut self.pad_presses);
         // The software keyboard comes first while the game waits for text.

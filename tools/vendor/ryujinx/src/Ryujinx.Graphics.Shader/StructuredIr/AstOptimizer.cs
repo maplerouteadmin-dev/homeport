@@ -33,7 +33,12 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                         // the value just stored, the particles got wrong slots and the fires were not drawn. Per game:
                         // TranslationFlags.KeepMemoryLoads.
                         bool keptLoad = context.KeepMemoryLoads && IsMemoryLoad(assignment.Source);
-                        bool isWorthPropagating = !sideEffects && !keptLoad && (propVar.Uses.Count == 1 || IsWorthPropagating(assignment.Source));
+                        // Homeport (Pokemon Legends: Z-A, 2026-12-30, a player's analysis: GitHub issue #3): a ballot, vote
+                        // or shuffle depends on which lanes run it. Folded into its one use, it moved into the branch only
+                        // one lane takes (leader = findMSB(ballot); if (leader == lane) atomicAdd(n, bitCount(ballot))):
+                        // the count was 1 for a whole subgroup, and Z-A's culled trees and props blinked or were missing.
+                        bool laneDependent = DependsOnActiveLanes(assignment.Source);
+                        bool isWorthPropagating = !sideEffects && !keptLoad && !laneDependent && (propVar.Uses.Count == 1 || IsWorthPropagating(assignment.Source));
 
                         // TOTK: SPIR-V passes call arguments by pointer to a variable (StructuredProgram copies them
                         // into temporaries); folding an expression into a call argument breaks GenerateCall.
@@ -80,6 +85,19 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             }
 
             return false;
+        }
+
+        private static bool DependsOnActiveLanes(IAstNode source)
+        {
+            return source is AstOperation op && (op.Inst & Instruction.Mask) is
+                Instruction.Ballot or
+                Instruction.VoteAll or
+                Instruction.VoteAllEqual or
+                Instruction.VoteAny or
+                Instruction.Shuffle or
+                Instruction.ShuffleDown or
+                Instruction.ShuffleUp or
+                Instruction.ShuffleXor;
         }
 
         private static bool IsMemoryLoad(IAstNode source)

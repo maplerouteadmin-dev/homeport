@@ -1177,7 +1177,7 @@ mod setjmp_tests {
         let (files, _) = crate::emit::generate_streamed(&prog, &img, 20_000, &mut |_, _, _| {}, None, &[]).unwrap();
         let c: String = files.iter().filter(|f| f.path.starts_with("swrc_funcs_")).map(|f| String::from_utf8_lossy(&f.contents).into_owned()).collect();
         assert!(c.contains("swrc_stub(c, m, 0x1010ull)"));
-        assert!(!c.contains("swrc_stub(c, m, 0x1014ull)") && c.contains("void swrc_f_1014(SwrcCpu *c, uint8_t *m) {"));
+        assert!(!c.contains("swrc_stub(c, m, 0x1014ull)") && c.contains("void swrc_f_1014(SwrcCpu *SWRC_RESTRICT c, uint8_t *SWRC_RESTRICT m) {"));
         assert!(!c.contains("swrc_f_1018"));
     }
 

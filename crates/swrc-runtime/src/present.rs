@@ -616,6 +616,7 @@ impl Presenter {
             }
         }
         let dev = self.device.clone();
+        let t_fence = Instant::now();
         match unsafe { dev.wait_for_fences(&[self.fence], true, TIMEOUT) } {
             Ok(()) => {}
             Err(vk::Result::TIMEOUT) => return Ok(None),
@@ -628,6 +629,7 @@ impl Presenter {
                 eprintln!("[window] frame store for {w}x{h} made in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
             }
         }
+        let t_copy = Instant::now();
         // The frame into the staging buffer (the swapchain shows it opaque,
         // whatever its alpha).
         unsafe {
@@ -655,6 +657,7 @@ impl Presenter {
                 }
             }
         }
+        let t_acquire = Instant::now();
         let (index, suboptimal) = match unsafe { self.swapchain_fn.acquire_next_image(self.swapchain, TIMEOUT, self.acquired, vk::Fence::null()) } {
             Ok(r) => r,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
@@ -665,6 +668,10 @@ impl Presenter {
             Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => return Ok(None),
             Err(e) => return Err(format!("vkAcquireNextImageKHR: {e}")),
         };
+        if crate::latency::on() {
+            *crate::latency::PRESENT_WAITS.lock().unwrap() =
+                ((t_copy - t_fence).as_micros() as u64, t_acquire.elapsed().as_micros() as u64, (t_acquire - t_copy).as_micros() as u64);
+        }
         let target = self.images[index as usize];
         let (ew, eh) = (self.extent.width as usize, self.extent.height as usize);
         let (fx, fy, fw, fh) = if stretch { (0, 0, ew, eh) } else { crate::graphics::fit(w, h, ew, eh) };

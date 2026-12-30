@@ -169,6 +169,12 @@ pub fn set_shader_keys(title: u64) {
     if title == TENNIS_ACES {
         crate::vk::shader::set_uflt_max_keys(true);
     }
+    // Legends Z-A: its culling shaders' ballots were folded into the branch
+    // one lane takes (trees and props blinking or missing); translated again
+    // with ballots kept where they are (vk::shader::set_vote_keys).
+    if title == LEGENDS_ZA {
+        crate::vk::shader::set_vote_keys(true);
+    }
     if unreal_engine(title) {
         crate::vk::shader::set_tex_from_images(true);
         crate::vk::shader::set_keep_memory_loads(true);
@@ -1431,6 +1437,18 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // read by the menu as plain RGBA8: as two images the menu read an
         // empty one, and the player was missing beside the hair colours.
         crate::vk::set_format_aliases(true);
+        // Programs with ballots under their newer keys (as set_shader_keys):
+        // its culling's counts made again with the ballots where they are.
+        crate::vk::shader::set_vote_keys(true);
+        // Its culling shaders count the lanes of a ballot's first 32 bits (a
+        // Maxwell warp): in subgroups of 64 (AMD, a Steam Deck) the upper
+        // half's trees and props were not counted.
+        // (Steam Deck, Lumiose City: without it the pots by the doors were
+        // there in 7 of 60 frames, with it in 60 of 60.) Instance counts
+        // taken on the GPU (SWRC_GPU_INDIRECT=1) changed nothing there and
+        // cost 1.4 ms of submission a frame, so they stay off.
+        crate::vk::set_warp32(true);
+        k.log_line("[quirks] Pokémon Legends: Z-A: ballots kept in place (new keys), subgroups of 32 (SWRC_NO_WARP32=1: off)".to_string());
     }
     if k.program_id == GROOVE_COASTER {
         // The score shown while a song plays is one mesh of nine characters
@@ -1704,6 +1722,15 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // and red blocks in the pillars; NVIDIA happened to show the picture.
         crate::vk::set_self_reads(true);
         k.log_line("[quirks] Super Mario Bros. Wonder: draws read their own targets in feedback loops or copies (SWRC_NO_SELF_READS=1: off)".to_string());
+        // A compute pass (from the save's world map on) samples an R32_SFLOAT
+        // colour image with a shadow sampler, which Vulkan allows on depth
+        // formats only (validation: vkCmdDispatch-None-06479): sampled from a
+        // D32 copy, as Breath of the Wild's shadow map. An RX 9070 XT
+        // (Windows) stopped within a minute of the title (a lost GPU reads
+        // "homeport stopped" in game stats), as it lost the GPU on BotW's.
+        // AMD on Windows only (vk backend twins_here).
+        crate::vk::set_depth_twins(true);
+        k.log_line("[quirks] Super Mario Bros. Wonder: shadow samplers read depth copies of colour targets on AMD GPUs (Windows; SWRC_NO_DEPTH_TWINS=1: off)".to_string());
     }
     if k.program_id == MARIO_MAKER_2 {
         // Its Super Mario 3D World style has up to nine draws a frame that
