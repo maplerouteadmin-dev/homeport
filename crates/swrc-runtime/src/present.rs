@@ -416,7 +416,23 @@ impl Presenter {
     fn describe(&self) -> String {
         let props = unsafe { self.instance.get_physical_device_properties(self.physical) };
         let name = props.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        format!("{name}, {}x{}, {:?}, {} images, {:?}", self.extent.width, self.extent.height, self.format, self.images.len(), self.mode)
+        // (Driver version as the driver packs it: AMD and Intel like
+        // Vulkan's own, NVIDIA 10.8.8.6 bits.)
+        let d = props.driver_version;
+        let driver = if props.vendor_id == 0x10de {
+            format!("{}.{}.{}", d >> 22, (d >> 14) & 0xff, (d >> 6) & 0xff)
+        } else {
+            format!("{}.{}.{}", vk::api_version_major(d), vk::api_version_minor(d), vk::api_version_patch(d))
+        };
+        format!(
+            "{name} (vendor {:04x}, driver {driver}), {}x{}, {:?}, {} images, {:?}",
+            props.vendor_id,
+            self.extent.width,
+            self.extent.height,
+            self.format,
+            self.images.len(),
+            self.mode
+        )
     }
 
     fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32, String> {
@@ -668,9 +684,14 @@ impl Presenter {
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .subresource_range(range)
             };
+            // From TRANSFER, the stage the acquire semaphore is waited at:
+            // from TOP_OF_PIPE the swapchain image's layout change wasn't
+            // ordered after that wait, and could run while the window system
+            // still read the image (AMD's Windows driver resets the image's
+            // compression data in that change: black and coloured blocks).
             dev.cmd_pipeline_barrier(
                 self.cmd,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -701,6 +722,26 @@ impl Presenter {
             );
             if (fw, fh) != (ew, eh) {
                 dev.cmd_clear_color_image(self.cmd, target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }, &[range]);
+                // The clear done before the picture is blitted over it. Without
+                // this the two may run at once: NVIDIA happened to keep them in
+                // order; on AMD (Windows, ROG Ally) parts of the clear, a fast
+                // clear of the image's compression data, landed after the blit:
+                // a fixed black blocky region and coloured block noise.
+                dev.cmd_pipeline_barrier(
+                    self.cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier(
+                        target,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                    )],
+                );
             }
             let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
             let blit = vk::ImageBlit::default()

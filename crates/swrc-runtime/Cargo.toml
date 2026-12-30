@@ -1,6 +1,6 @@
 [package]
 name = "swrc-runtime"
-version = "0.4.19"
+version = "0.4.20"
 edition = "2024"
 
 [dependencies]
@@ -34,6 +34,8 @@ naga = { version = "27", features = ["wgsl-in", "spv-out"] }
 # Online play: TLS for nn::ssl (pure Rust with ring; no system OpenSSL).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ring = "0.17"
+# OpenCourse World (SMM2): real certificate checks against Mozilla's roots.
+webpki-roots = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_System_Memory", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_ProcessStatus", "Win32_System_Performance", "Win32_Graphics_Dwm", "Win32_System_Console", "Win32_System_Time", "Win32_Networking_WinSock"] }
@@ -48,4 +50,5 @@ x11-dl = "2"
 raw-window-handle = "0.6"
 
 [dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 swrc-recomp = { path = "../swrc-recomp" }

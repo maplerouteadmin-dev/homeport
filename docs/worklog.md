@@ -4147,3 +4147,24 @@ sides added to. Checks with the merged build:
   the "1" star door (needs a star) and the entrance hall, not Bob-omb
   Battlefield's door. Mario64.sav was byte-identical after every run (the
   game saves on a star), so saving and continuing are untested.
+
+### Super Mario 64's white title head on the Steam Deck (29 December, branch sm64head-0420)
+
+On the Deck the title's Mario head was plain white (PC fine, gameplay fine
+on both). Not the CPU side: the Linux build with the Deck's own game.so in
+WSL on lavapipe drew it right. Not RADV's compression, robustness, FMA
+splitting or ACO's optimizer either (RADV_DEBUG / ACO_DEBUG runs). A draw
+list (new `SWRC_VKHLE_DRAWLOG=<frame>-<frame>`, which logs every draw's
+pipeline, push constants and descriptor sets, and every image and view)
+showed the head is one pipeline, colour (PRIM - SHADE) * TEX0 + SHADE, with
+TEX0 a 32x32 linear R4G4_UNORM_PACK8 image (the N64's IA4, viewed RRRG)
+that the emulator writes through mapped memory. RADV has no R4G4 at all; it
+makes the image anyway and sampling it gives 1.0, so the head was the
+primitive colour, white. The game asks for the format's features and makes
+the image whatever the answer. vkhle now makes such an image R8_UNORM
+(same bytes, same row pitch for the game) and points the game's views at a
+twin R4G4B4A4_UNORM_PACK16 linear image (RRRRGGGG -> RRRRGGGG00000000),
+refilled before each submission when the game's bytes changed
+(SWRC_VKHLE_R4G4=1 forces it on a PC: pixel-identical there). Ruled out on
+the way: the D24S8 depth buffer (RADV has no D24S8 either, but 32-bit float
+depth changed nothing; kept behind SWRC_DEPTH32=1).

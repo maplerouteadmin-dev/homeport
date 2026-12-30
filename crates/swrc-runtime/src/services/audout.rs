@@ -53,7 +53,7 @@ impl Service for AudOutU {
                     eprintln!("audout: open rate {} channels {asked} -> {channels}: output {}", req.arg_u32(0), out.id());
                 }
                 *self.sys.audio_out.lock().unwrap_or_else(|e| e.into_inner()) = Some(out.clone());
-                self.sys.audio_outs.lock().unwrap_or_else(|e| e.into_inner()).push(out.clone());
+                self.sys.keep_output(&out);
                 Reply::ok()
                     .u32(audio::SAMPLE_RATE)
                     .u32(channels)
@@ -70,6 +70,17 @@ struct IAudioOut {
     out: Arc<AudioOut>,
     /// Channels per frame in the title's buffers (2 or 6).
     channels: u32,
+}
+
+/// The title closed the output: its thread (and device stream) ends now,
+/// though System::audio_out, or audio_outs while capturing, still holds it.
+impl Drop for IAudioOut {
+    fn drop(&mut self) {
+        if std::env::var_os("SWRC_AUDIOLOG").is_some() {
+            eprintln!("audout: output {} closed after {} frames", self.out.id(), self.out.played_frames());
+        }
+        self.out.close();
+    }
 }
 
 /// 5.1 (FL FR FC LFE BL BR) folded to stereo, as a receiver's downmix does:

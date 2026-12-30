@@ -26,6 +26,7 @@ pub mod headroom;
 pub mod hle;
 pub mod host;
 pub mod input;
+pub mod gyro;
 pub mod jit;
 pub mod ipc;
 pub mod kernel;

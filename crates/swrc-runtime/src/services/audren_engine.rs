@@ -2102,7 +2102,7 @@ mod tests {
         }
         m.write_u32(0x20_8004, 480).unwrap();
         e.mem = Some(m);
-        let out = crate::audio::AudioOut::open(crate::audio::Sink::Capture);
+        let out = crate::audio::AudioOut::unclocked(crate::audio::Sink::Capture);
         out.started.store(true, std::sync::atomic::Ordering::Relaxed);
         e.output = Some(out.clone());
         e.tick(240, 48000);

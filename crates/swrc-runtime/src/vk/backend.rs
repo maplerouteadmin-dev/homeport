@@ -19,6 +19,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+#[path = "side_writes.rs"]
+mod side_writes;
+
 /// Guest memory pools the GPU may read (base -> size), registered by NVN.
 pub fn pools() -> &'static Mutex<BTreeMap<u64, u64>> {
     static P: OnceLock<Mutex<BTreeMap<u64, u64>>> = OnceLock::new();
@@ -605,6 +608,8 @@ pub struct Backend {
     mirrors: crate::fasthash::FastMap<u64, Option<Mirror>>,
     /// Storage buffers kept in GPU memory (set_resident_storage), by guest range.
     resident: std::collections::HashMap<(u64, u64), Resident>,
+    /// GPU-side copies of the buffers the GPU writes (side_writes.rs).
+    side: side_writes::SideWrites,
     /// The CPU-written images' spans as of the last poll (`poll_writes`).
     poll_cache: PollCache,
     /// Pool pages written by the GPU before the pool was mirrored.
@@ -1126,6 +1131,7 @@ impl Backend {
             chunk_frame: (0, 0),
             mirrors: Default::default(),
             resident: Default::default(),
+            side: Default::default(),
             poll_cache: PollCache::default(),
             gpu_written: Vec::new(),
             ranges: Default::default(),
@@ -1310,6 +1316,7 @@ impl Backend {
         if !self.recording {
             return;
         }
+        self.side_flush();
         self.flush_resident();
         self.copy_watched();
         self.end_rendering();
@@ -2208,9 +2215,15 @@ impl Backend {
         // Close spans are polled together (each poll is a system call). On
         // Linux only touching ones: memory between textures is protected
         // too while polled, and the game's writes there cost a fault each.
-        let gap = if cfg!(windows) { 0x10_0000 } else { 0 };
+        // GPU-side writes: no gaps (pages between textures that the GPU
+        // writes aren't touched), and the copies' pages too.
+        let side = self.side.on == Some(true);
+        let gap = if cfg!(windows) && !side { 0x10_0000 } else { 0 };
         self.poll_cache.refresh(&self.images, gap);
         let mut spans: Vec<(u64, u64)> = self.poll_cache.spans.clone();
+        if side {
+            self.side_spans(&mut spans);
+        }
         for m in self.mirrors.values().flatten() {
             let mut p = 0;
             while p < m.valid.len() {
@@ -2245,6 +2258,7 @@ impl Backend {
             return;
         }
         ranges.sort();
+        self.side_written(&ranges);
         // Mirrored geometry the CPU changed is copied again (or, when it
         // keeps changing, read from guest memory).
         for m in self.mirrors.values_mut().flatten() {
@@ -3140,6 +3154,10 @@ impl Backend {
     /// otherwise guest memory (and the copy is brought up to date before
     /// the next render pass).
     pub fn geometry(&mut self, mem: &GuestMemory, addr: u64, size: u64) -> Result<(vk::Buffer, u64), String> {
+        // (Written by the GPU into its copy: read there.)
+        if let Some(r) = self.side_buffer(mem, addr, size, false, false) {
+            return Ok(r);
+        }
         // Copies of geometry are only safe when the game's writes to it are
         // seen (page write tracking): without it (Linux) they went stale and
         // a Steam Deck drew streaks instead of 3D; it's read in place.
@@ -3430,6 +3448,11 @@ impl Backend {
         if self.dev.import_all && super::draw::copy_uniforms() && mem.is_mapped(addr, n as u64) {
             return false;
         }
+        // (A GPU-side copy holds it: the CPU writes guest memory, the write
+        // watch brings the copy up to date.)
+        if self.side_cpu_write(mem, addr, n as u64) {
+            return false;
+        }
         let Some((buf, off)) = self.res.guest_in_place(&self.dev, mem, addr, n as u64) else {
             return false;
         };
@@ -3580,6 +3603,10 @@ impl Backend {
     /// (guest 0x9653350); SWRC_NO_HOST_IMPORT=1 shows it on a PC. Per game
     /// (`super::set_writes_imported`).
     fn written_in_place(&mut self, mem: &GuestMemory, addr: u64, size: u64) -> Option<(vk::Buffer, u64)> {
+        self.side_prepare(addr, size);
+        if let Some(r) = self.side_buffer(mem, addr, size, true, false) {
+            return Some(r);
+        }
         if let Some(r) = self.res.guest_in_place(&self.dev, mem, addr, size) {
             return Some(r);
         }
@@ -3605,6 +3632,10 @@ impl Backend {
     /// the hero's colours came out wrong, blue and green.)
     /// SWRC_NO_GPU_UPLOADS=1: off.
     fn copy_source(&mut self, mem: &GuestMemory, addr: u64, size: u64, chain: bool) -> Option<(vk::Buffer, u64)> {
+        self.side_prepare(addr, size);
+        if let Some(r) = self.side_buffer(mem, addr, size, false, false) {
+            return Some(r);
+        }
         if let Some(r) = self.res.guest_in_place(&self.dev, mem, addr, size) {
             return Some(r);
         }
@@ -3622,7 +3653,12 @@ impl Backend {
             return false;
         }
         let Some((to, to_off)) = self.written_in_place(mem, dst, size) else { return false };
-        let Ok((from, from_off)) = self.res.guest(&self.dev, mem, src, size) else { return false };
+        self.side_prepare(src, size);
+        let from = match self.side_buffer(mem, src, size, false, false) {
+            Some(r) => Ok(r),
+            None => self.res.guest(&self.dev, mem, src, size),
+        };
+        let Ok((from, from_off)) = from else { return false };
         let mut open = self.begin_buffer_write(dst, size, Some((src, size)));
         let region = vk::BufferCopy::default().src_offset(from_off).dst_offset(to_off).size(size);
         let cb = self.cmd();
@@ -4159,7 +4195,7 @@ impl Backend {
             self.mirrors.len(),
             self.res.report(),
             super::target::heap_report()
-        )
+        ) + &self.side_summary().map(|s| format!("; {s}")).unwrap_or_default()
     }
 
     /// The resolution scale of the bound targets (1 with none).

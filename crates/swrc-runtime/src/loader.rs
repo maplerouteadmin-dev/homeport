@@ -187,6 +187,12 @@ fn setup_process(k: &mut Kernel, info: &ModuleInfo, image: &Image, layout: &Layo
     let priority = npdm.map(|n| n.main_thread_priority as u32).unwrap_or(0x2C);
     if let Some(n) = npdm {
         k.program_id = n.program_id;
+        // OpenCourse World (SMM2 only, ocw.rs): decided once the program is
+        // known, before it runs; its name services join the others.
+        crate::services::ocw::init(n.program_id);
+        if crate::services::ocw::active().is_some() {
+            crate::services::sdk::register_online(&mut k.registry);
+        }
         k.system_resource_size = n.system_resource_size as u64;
         // (A 32-bit process keeps its alias region below 4 GB.)
         if n.system_resource_size > 0 && !aarch32 {

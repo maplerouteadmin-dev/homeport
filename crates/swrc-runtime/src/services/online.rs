@@ -49,6 +49,10 @@ pub fn is_nintendo(host: &str) -> bool {
 
 /// Resolves a host name to IPv4 addresses.
 pub fn resolve(host: &str) -> Vec<Ipv4Addr> {
+    // OpenCourse World mode: its names only (ocw.rs).
+    if let Some(ocw) = super::ocw::active() {
+        return ocw.resolve(host, dns);
+    }
     if is_nintendo(host) {
         let h = host.to_ascii_lowercase();
         if nat_virtual_offset().is_some() && h.starts_with("nncs") {
@@ -59,6 +63,11 @@ pub fn resolve(host: &str) -> Vec<Ipv4Addr> {
         }
         return vec![server()];
     }
+    dns(host)
+}
+
+/// The host's own lookup.
+fn dns(host: &str) -> Vec<Ipv4Addr> {
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
         return vec![ip];
     }

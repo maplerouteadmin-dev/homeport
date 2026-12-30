@@ -143,7 +143,19 @@ impl AudioOut {
 impl AudioOut {
     /// Creates the output and starts its consumer thread.
     pub fn open(sink: Sink) -> Arc<AudioOut> {
-        let out = Arc::new(AudioOut {
+        let out = Self::unclocked(sink);
+        if sink == Sink::Device {
+            start_device(out.clone());
+        } else {
+            start_null(out.clone());
+        }
+        out
+    }
+
+    /// The output without a consumer thread: nothing plays it but `render`
+    /// (tests, where the null sink's thread raced the test's own renders).
+    pub(crate) fn unclocked(sink: Sink) -> Arc<AudioOut> {
+        Arc::new(AudioOut {
             queue: Mutex::new(VecDeque::new()),
             released: Mutex::new(VecDeque::new()),
             event: Arc::new(Event::default()),
@@ -165,13 +177,15 @@ impl AudioOut {
             was_short: AtomicBool::new(false),
             renders: AtomicU64::new(0),
             dump_at: AtomicU64::new(u64::MAX),
-        });
-        if sink == Sink::Device {
-            start_device(out.clone());
-        } else {
-            start_null(out.clone());
-        }
-        out
+        })
+    }
+
+    /// Ends the output's thread (and device stream); what it captured stays.
+    /// For an output the title has closed while something still holds it
+    /// (System::audio_out, or audio_outs while capturing).
+    pub fn close(&self) {
+        self.started.store(false, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
     }
 
     pub fn append(&self, tag: u64, samples: Vec<i16>) {

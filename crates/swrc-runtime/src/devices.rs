@@ -710,6 +710,19 @@ impl MouseLook {
     }
 }
 
+/// The star pointer's view is about 27 degrees wide (Super Mario Galaxy):
+/// a move across the window's width turns the controller that far.
+const POINTER_TURNS_PER_WIDTH: f32 = 27.0 / 360.0;
+
+/// Mouse or finger movement, in window pixels, as a turn of the controller.
+fn pointer_by_mouse(delta: (f32, f32), width: usize, sensitivity: f32) {
+    if delta == (0.0, 0.0) || width == 0 {
+        return;
+    }
+    let k = POINTER_TURNS_PER_WIDTH * sensitivity / width as f32;
+    crate::gyro::add_mouse(-delta.1 * k, -delta.0 * k);
+}
+
 #[cfg(windows)]
 mod cursor {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
@@ -834,6 +847,8 @@ pub struct Devices {
     gilrs: Option<gilrs::Gilrs>,
     mouse: MouseLook,
     last_mouse_pos: Option<(f32, f32)>,
+    /// Where a drag over the picture was last frame (star pointer).
+    pointer_drag: Option<(f32, f32)>,
     panel: Option<Panel>,
     pads: Vec<(gilrs::GamepadId, PadInfo)>,
     /// Controller buttons pressed since the last frame (for binding).
@@ -1012,6 +1027,7 @@ impl Devices {
             gilrs,
             mouse: MouseLook::default(),
             last_mouse_pos: None,
+            pointer_drag: None,
             panel: None,
             pads: Vec::new(),
             pad_presses: Vec::new(),
@@ -1636,9 +1652,21 @@ impl Devices {
             && win.get_mouse_down(MouseButton::Left)
         {
             self.mouse.capture();
-            eprintln!("[input] mouse captured by a click: it moves the right stick, left/right button = ZR/ZL (Esc releases)");
+            let moves = if crate::input::star_pointer_on() { "the star pointer" } else { "the right stick" };
+            eprintln!("[input] mouse captured by a click: it moves {moves}, left/right button = ZR/ZL (Esc releases)");
             win.set_cursor_visibility(false);
             let _ = cursor::take_delta(win.get_window_handle());
+        }
+        // The star pointer follows a drag over the picture too (a finger on
+        // the Steam Deck's screen, or the mouse with its button held) when
+        // the mouse isn't captured.
+        if crate::input::star_pointer_on() && !self.mouse.captured {
+            let down = win.is_active() && win.get_mouse_down(MouseButton::Left);
+            let pos = if down { win.get_mouse_pos(MouseMode::Discard) } else { None };
+            if let (Some(p), Some(l)) = (pos, self.pointer_drag) {
+                pointer_by_mouse((p.0 - l.0, p.1 - l.1), win.get_size().0, self.settings.keyboard.mouse_sensitivity);
+            }
+            self.pointer_drag = pos;
         }
         let mut samples: Vec<(u8, PadSample)> = Vec::new();
         if kb_player > 0 {
@@ -1655,9 +1683,14 @@ impl Devices {
                     self.last_mouse_pos = pos;
                     d
                 };
-                let stick = self.mouse.feed(delta, self.settings.keyboard.mouse_sensitivity);
-                if kb.2 == (0, 0) {
-                    kb.2 = stick;
+                if crate::input::star_pointer_on() {
+                    // The mouse aims the star pointer; the keys keep the camera.
+                    pointer_by_mouse(delta, win.get_size().0, self.settings.keyboard.mouse_sensitivity);
+                } else {
+                    let stick = self.mouse.feed(delta, self.settings.keyboard.mouse_sensitivity);
+                    if kb.2 == (0, 0) {
+                        kb.2 = stick;
+                    }
                 }
                 let down = [
                     win.get_mouse_down(MouseButton::Left),

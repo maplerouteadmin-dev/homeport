@@ -488,6 +488,9 @@ impl Hle {
         let i = self.fn_count as usize;
         self.fn_count += 1;
         crate::abi32::note_slot(i, name);
+        if crate::env_flag!("SWRC_HLE_SLOTS") {
+            eprintln!("[hle] host function {i} at {addr:x}: {name}");
+        }
         if i < FAST_SLOTS
             && let Some(fast) = crate::nvn::fast_handler(name.strip_prefix("nvn:").unwrap_or(name))
         {
@@ -511,6 +514,9 @@ impl Hle {
         }
         let addr = host_fn_base() + HOST_FN_STRIDE * self.fn_count;
         crate::abi32::note_slot(self.fn_count as usize, name);
+        if crate::env_flag!("SWRC_HLE_SLOTS") {
+            eprintln!("[hle] guest-handled function {} at {addr:x}: {name}", self.fn_count);
+        }
         if let Some(slot) = GUEST_SLOTS.get(self.fn_count as usize) {
             slot.store(true, std::sync::atomic::Ordering::Release);
         }

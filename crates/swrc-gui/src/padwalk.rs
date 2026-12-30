@@ -2180,3 +2180,72 @@ fn pictures_of_sending_a_report() {
     d.shot(&mut app, "send_report_failed");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Advanced (60 fps, mods, OpenCourse World…) is reached from the game's
+/// page: in the window a collapsed header on the page itself, opened with a
+/// click; in full screen an item in the game's menu that opens it, ready for
+/// the controller. A game that isn't prepared has none. (With
+/// HOMEPORT_PICTURES=folder: pictures.)
+#[test]
+fn advanced_is_on_the_game_page() {
+    const OCW: &str = "Import ocw-config.json…";
+    let (root, mut games) = library("advpage");
+    crate::ocw::DIR.with(|d| *d.borrow_mut() = Some(root.join("settings")));
+    let smm2 = root.join("Super Mario Maker 2");
+    std::fs::create_dir_all(smm2.join("recomp")).unwrap();
+    std::fs::write(smm2.join("meta.json"), r#"{"title_id": "01009B90006DC000"}"#).unwrap();
+    std::fs::write(games::module_path(&smm2), b"x").unwrap();
+    games.push(smm2.clone());
+    let mut d = if std::env::var_os("HOMEPORT_PICTURES").is_some() { Pad::drawn() } else { Pad::new() };
+    let mut app = couch_app(&mut d, &games);
+    let ctx = d.stage.ctx.clone();
+    let click = |d: &mut Pad, app: &mut SwrcApp, label: &str| {
+        let at = d.stage.find(label, None).unwrap_or_else(|| panic!("no {label:?} on the page")).center();
+        for events in pictures::Stage::click_events(at) {
+            d.stage.frame(events, false, &mut |ctx| app.frame(ctx));
+        }
+        d.frames(app, 5);
+    };
+
+    // Full screen: the game's menu (More) lists it.
+    let e = app.blocks.iter().flatten().find(|e| e.folder == smm2).unwrap().clone();
+    app.couch.menus.push(couch::Menu::new(&e.name, app.game_items(&e)));
+    d.shot(&mut app, "advanced_full_game_menu");
+    app.couch.menus.clear();
+
+    // The window: the game's page has it, closed.
+    app.full_screen(&ctx, false);
+    d.stage.set_size((1280, 800));
+    d.frames(&mut app, 5);
+    app.shown = Some(smm2.clone());
+    app.page = Page::Game;
+    d.frames(&mut app, 5);
+    d.shot(&mut app, "advanced_window_game_page");
+    assert!(d.stage.find(OCW, None).is_none(), "Advanced is open to begin with");
+    click(&mut d, &mut app, "Advanced");
+    assert!(d.stage.find(OCW, None).is_some(), "OpenCourse World under Advanced on the game's page");
+    d.shot(&mut app, "advanced_window_game_page_open");
+    // A game that isn't prepared yet: nothing to set there.
+    app.shown = Some(games[3].clone());
+    d.frames(&mut app, 5);
+    assert!(d.stage.find("Advanced", None).is_none(), "Advanced on a game that isn't prepared");
+
+    // Full screen: the game's menu has it, and it opens with the controller
+    // on it.
+    home(&mut app);
+    app.full_screen(&ctx, true);
+    d.frames(&mut app, 5);
+    let item = app.game_items(&e).into_iter().find(|i| i.label.starts_with("Advanced")).expect("Advanced in the game's menu");
+    assert!(item.label.contains("OpenCourse World") && item.label.contains("mods"), "{}", item.label);
+    let kirby = app.blocks.iter().flatten().find(|e| e.folder == games[3]).unwrap().clone();
+    assert!(!app.game_items(&kirby).iter().any(|i| i.label.starts_with("Advanced")), "Advanced for a game that isn't prepared");
+    app.carry_out(&ctx, item.what);
+    d.frames(&mut app, 5);
+    assert_eq!(app.couch.screen, Screen::SetUp);
+    assert!(d.stage.find(OCW, None).is_some(), "Advanced isn't open");
+    assert!(d.focused().is_some_and(|f| f.contains("Advanced")), "the controller isn't on Advanced: {:?}", d.focused());
+    d.shot(&mut app, "advanced_full_screen");
+    next_to(&mut d, &mut app, OCW);
+    crate::ocw::DIR.with(|d| *d.borrow_mut() = None);
+    let _ = std::fs::remove_dir_all(&root);
+}

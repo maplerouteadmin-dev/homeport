@@ -796,8 +796,18 @@ impl Resources {
     /// each, no frame shown then) and that frame went 135 -> 69 ms. Up to
     /// ~2 GB stays pinned.
     fn chunk_for(dev: &Device, mem: &GuestMemory, base: u64, size: u64) -> (u64, u64) {
-        let max_mb = crate::envs::var("SWRC_IMPORT_CHUNK_MB").and_then(|v| v.parse::<u64>().ok()).unwrap_or(1024);
         let align = dev.host_pointer_align.max(1);
+        // GPU-side writes (super::gpu_side_writes): each pool by itself,
+        // aligned outwards, as Pluckomp imports them; nothing around it (the
+        // game's heap) is pinned.
+        if super::gpu_side_writes() && crate::envs::var("SWRC_IMPORT_CHUNK_MB").is_none() {
+            let (start, end) = (base / align * align, (base + size).div_ceil(align) * align);
+            if mem.is_mapped(start, end - start) {
+                return (start, end - start);
+            }
+            return (base, size);
+        }
+        let max_mb = crate::envs::var("SWRC_IMPORT_CHUNK_MB").and_then(|v| v.parse::<u64>().ok()).unwrap_or(1024);
         let mut c = max_mb << 20;
         while c >= 1 << 20 {
             let start = base / c * c;
@@ -2198,7 +2208,12 @@ impl Backend {
                                         {
                                             return Ok(r);
                                         }
+                                        if let Some(r) = self.side_buffer(mem, *addr, size, false, false) {
+                                            return Ok(r);
+                                        }
                                         self.res.guest_uniform(&self.dev, mem, *addr, size)
+                                    } else if let Some(r) = self.side_buffer(mem, *addr, size, b.written, b.written) {
+                                        Ok(r)
                                     } else if let Some(r) = if b.written { self.resident_storage(mem, *addr, size) } else { self.resident_reader(*addr, size) } {
                                         Ok(r)
                                     } else {
@@ -2296,7 +2311,10 @@ impl Backend {
                                 if storage {
                                     self.gpu_writes(addr, size);
                                 }
-                                let (buf, off) = self.res.guest_written(&self.dev, mem, addr, size)?;
+                                let (buf, off) = match self.side_buffer(mem, addr, size, storage, storage) {
+                                    Some(r) => r,
+                                    None => self.res.guest_written(&self.dev, mem, addr, size)?,
+                                };
                                 if crate::env_flag!("SWRC_TEXELLOG") {
                                     eprintln!("[vk] texel buffer {ty:?} 0x{addr:x}+0x{size:x} {format:?} (offset 0x{off:x}) {:?}", surface);
                                 }
@@ -2397,7 +2415,7 @@ impl Backend {
         } else {
             Vec::new()
         };
-        let counts = indirect.and_then(|a| self.res.guest_in_place(&self.dev, mem, a, 12));
+        let counts = indirect.and_then(|a| self.side_buffer(mem, a, 12, false, false).or_else(|| self.res.guest_in_place(&self.dev, mem, a, 12)));
         let bound = crate::stats::span("dispatch: texture views", || self.texture_views(mem, p, resources, false))
             .and_then(|views| crate::stats::span("dispatch: descriptors", || self.descriptors(mem, p, resources, &views, vk::PipelineBindPoint::COMPUTE)));
         if let Err(e) = bound {
@@ -2748,10 +2766,16 @@ impl Backend {
         let indirect = match args {
             Some((a, _)) => {
                 let size = multi.map_or(20, |(_, max, stride)| (max.saturating_sub(1) as u64) * stride as u64 + 20);
-                let (args, at) = self.res.guest_written(&self.dev, mem, a, size)?;
+                let (args, at) = match self.side_buffer(mem, a, size, false, false) {
+                    Some(r) => r,
+                    None => self.res.guest_written(&self.dev, mem, a, size)?,
+                };
                 let multi = match multi {
                     Some((n, max, stride)) => {
-                        let (b, o) = self.res.guest_written(&self.dev, mem, n, 4)?;
+                        let (b, o) = match self.side_buffer(mem, n, 4, false, false) {
+                            Some(r) => r,
+                            None => self.res.guest_written(&self.dev, mem, n, 4)?,
+                        };
                         Some((b, o, max, stride))
                     }
                     None => None,

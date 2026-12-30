@@ -314,6 +314,9 @@ impl Renderer {
         let mut engine = Engine::new(p.voices as usize);
         engine.open_output = Some(Box::new(move || {
             let out = crate::audio::AudioOut::open(sink);
+            if crate::env_flag!("SWRC_AUDIOLOG") {
+                eprintln!("audren: renderer output {} opened", out.id());
+            }
             // 30 ms queued before playing: the renderer's frames arrive in
             // real time, a few at once when its thread is late.
             out.set_prime(crate::audio::SAMPLE_RATE as u64 * 30 / 1000);
@@ -322,7 +325,7 @@ impl Renderer {
             if slot.is_none() {
                 *slot = Some(out.clone());
             }
-            shared.audio_outs.lock().unwrap_or_else(|e| e.into_inner()).push(out.clone());
+            shared.keep_output(&out);
             out
         }));
         let r = Renderer {

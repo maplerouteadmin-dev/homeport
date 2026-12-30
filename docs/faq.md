@@ -86,7 +86,8 @@ yet. Support for them is in progress. We don't have a date yet; watch
 ## Can I use mods?
 
 Yes, since Homeport 0.4.0. On a prepared game's page, open
-**Advanced** and press **Add a mod folder…**. Pick the mod's folder as you
+**Advanced** (at the bottom of the page; in full screen: the game's menu,
+**Advanced: …**) and press **Add a mod folder…**. Pick the mod's folder as you
 downloaded and unpacked it for an emulator: one with a `romfs` folder in
 it, or Atmosphère's `atmosphere/contents/<title id>/romfs`. Each mod has a
 tick box to turn it on or off, and when two mods change the same file the

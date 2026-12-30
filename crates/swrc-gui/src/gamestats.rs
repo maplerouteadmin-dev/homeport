@@ -36,7 +36,11 @@ use swrc_profiles::gamestats::{self as fmt, Cpu, Crash, CrashKind, Failure, Game
 
 /// The question, as players see it.
 pub const TITLE: &str = "Help make Homeport better?";
-pub const QUESTION: &str = "If you say yes, Homeport sends us a short report after you play a game (however briefly: a game that stops soon after it starts is what we most need to hear about) or prepare one: which game (for one Homeport doesn't support yet, its title ID and version number), how smoothly it ran, whether it crashed, and what kind of computer you have, with its system version. When something fails, the report also says what we need to find out why: the step and error code, the compiler and its version, free memory and drive space, and for a crash, the places in the game's code. We only use it to improve performance and fix problems, and it really helps us, since we can't test every computer ourselves. When something fails you can also choose to send us its log, after reading it.";
+/// Shortened Dec 29 (user: too much text); the details are behind "See exactly what is sent".
+pub const QUESTION: &str = QUESTION_SHORT;
+/// The question, short, in the window and in Game Mode (statsask.rs);
+/// the details are one button away ("See exactly what is sent").
+pub const QUESTION_SHORT: &str = "If you say yes, Homeport sends us a short report after you play: which game, how smoothly it ran, whether it crashed, and what kind of computer you have. It helps us fix problems we can't test ourselves.";
 pub const NEVER: &str = "No names, no files, no saves, nothing you type.";
 pub const LATER: &str = "You can change this at any time: Set up a game, or Menu > Game stats in full screen.";
 pub const SEE: &str = "See exactly what is sent";
@@ -140,6 +144,34 @@ fn put_shown(v: &mut serde_json::Value) {
     let before = if v["asked_for"].as_u64() == Some(now) { v["shown"].as_u64().unwrap_or(0) } else { 0 };
     v["asked_for"] = now.into();
     v["shown"] = (before + 1).into();
+    // When, for the question in Steam Deck Game Mode (statsask.rs), which
+    // leaves a long while between a "Not now" and the next time.
+    v["shown_at"] = unix_now().into();
+}
+
+/// How long the Game Mode question waits after it was shown and not
+/// answered ("Not now", or nobody there) before it comes back.
+pub const GAME_MODE_GAP_SECS: u64 = 14 * 86400;
+
+/// Whether the question is due in Game Mode at `now`: as `question_due`,
+/// and not within `GAME_MODE_GAP_SECS` of its last showing (here or in the
+/// window; a file from before 0.4.20 has no time: due).
+fn game_mode_due_at(p: &Path, now: u64) -> bool {
+    if !read_at(p).due {
+        return false;
+    }
+    let shown_at = swrc_profiles::read_text(p)
+        .ok()
+        .flatten()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("shown_at").and_then(|x| x.as_u64()))
+        .unwrap_or(0);
+    now.saturating_sub(shown_at) >= GAME_MODE_GAP_SECS
+}
+
+/// Whether to ask before a game started in Steam Deck Game Mode.
+pub fn game_mode_question_due() -> bool {
+    !testing() && path().is_some_and(|p| game_mode_due_at(&p, unix_now()))
 }
 
 /// Turned off here and the file couldn't be written: off all the same.
@@ -963,6 +995,31 @@ mod tests {
         // Broken: a no, and not asked at every start.
         std::fs::write(&p, "{oops").unwrap();
         assert_eq!(read_at(&p), Answer::default());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn game_mode_asks_as_the_window_does_and_waits_long_after_a_not_now() {
+        let d = dir("gamemode");
+        let p = d.join("game-stats.json");
+        let now = unix_now();
+        assert!(game_mode_due_at(&p, now), "a new player");
+        // Shown (here or in the window) and not answered: not for two weeks.
+        change_at(&p, put_shown).unwrap();
+        assert!(!game_mode_due_at(&p, now) && !game_mode_due_at(&p, now + GAME_MODE_GAP_SECS - 60));
+        assert!(game_mode_due_at(&p, now + GAME_MODE_GAP_SECS + 60));
+        // Shown twice: never again, as in the window.
+        change_at(&p, put_shown).unwrap();
+        assert!(!game_mode_due_at(&p, now + 10 * GAME_MODE_GAP_SECS));
+        // An answer in either place counts for both.
+        std::fs::remove_file(&p).unwrap();
+        change_at(&p, |v| put_answer(v, true)).unwrap();
+        assert!(!game_mode_due_at(&p, now) && read_at(&p).yes);
+        change_at(&p, |v| put_answer(v, false)).unwrap();
+        assert!(!game_mode_due_at(&p, now + 10 * GAME_MODE_GAP_SECS));
+        // Shown by a Homeport before 0.4.20 (no time): due.
+        std::fs::write(&p, json!({"asked_for": fmt::CONSENT, "shown": 1}).to_string()).unwrap();
+        assert!(game_mode_due_at(&p, now));
         let _ = std::fs::remove_dir_all(d);
     }
 

@@ -83,9 +83,11 @@ Played a game further than this page says? Tell us in #test-reports on
 | Kirby's Return to Dream Land Deluxe | 1.0.0 (no update) | 🟡 60 fps; tested from the opening into Stage 1-1 | Not tested |
 | The Legend of Zelda: Tears of the Kingdom | 1.5.0 (update needed) | 🟡 30 fps; tested from the opening and on Great Sky Island | Not tested |
 | Ultra Street Fighter II: The Final Challengers | 1.1.1 (update needed) | 🟡 60 fps; tested: an Arcade fight, Versus with two players, options kept | Not tested yet |
-| Super Mario Maker 2 | 3.0.3 (update needed) | 🟡 60 fps; tested Course Maker and Story Mode's first job | 🟡 Works very well (a player's report on 0.4.16) |
+| Super Mario Maker 2 | 3.0.3 (update needed) | 🟡 60 fps; tested Course Maker and Story Mode's first job; OpenCourse World (early support since 0.4.20: browsing and playing tested) | 🟡 Works very well (a player's report on 0.4.16) |
 | Splatoon 3 | 12.0.1 (update needed) | 🟡 about 60 fps; tested into the opening tutorial; offline only | Not tested |
 | Super Mario 3D All-Stars | 1.1.4 (update needed) | 🟡 Sunshine 30 fps, Galaxy 60 fps; Super Mario 64 30 fps from the menu to the castle's hall (lightly tested) | Not tested yet |
+| Pikmin 4 | 2.0.1 (update needed) | 🟡 In progress; 30 fps through the start of Olimar's prologue, 16-minute run (blue screens after ~10 min fixed) | Not tested yet |
+| Theatrhythm Final Bar Line | 1.0.5 (update needed) | 🟡 60 fps; tested from the opening through the tutorial to a whole Series Quests song | Not tested yet |
 
 Below, each game in more detail.
 
@@ -792,13 +794,25 @@ Below, each game in more detail.
 - **Steam Deck:** 🟡 60 fps in the Star Festival (a short check). Up to
   0.4.16 Mario, the Toads and other moving characters were torn across
   the screen there; fixed in 0.4.17.
+- **AMD Radeon on Windows:** up to 0.4.19 the level wasn't drawn after
+  the opening and Mario looked broken (AMD's Windows driver can't read
+  the compact vertex formats the game uses; from 0.4.20 Homeport reads
+  them as integers and converts them in the shaders). Checked on an
+  NVIDIA PC with that path forced (SWRC_VKHLE_EMULATE_SCALED=1 or 3);
+  waiting for a player with an AMD card to confirm.
 - **Starting:** every start shows "Initializing system..." while the game
   builds its graphics pipelines: a few seconds, longer the very first
   time. Nothing is left to build during play.
-- **Star pointer:** the right stick moves it (it turns the controller, as
-  the game expects from a motion sensor); R puts it back in the middle. In
-  menus it snaps to the button it is near. The right stick turns the camera
-  too, so in play the pointer moves with the camera for now.
+- **Star pointer:** aimed by turning the controller, as on a Switch: the
+  Steam Deck's own motion sensor, or on a PC a controller with one
+  (DualShock 4, DualSense, Switch Pro Controller) when SDL 3 (SDL3.dll) is
+  found next to swrc.exe or on the system. The mouse aims it too (click
+  the picture to capture the mouse; left button = ZR), and so does a
+  finger dragged across the Steam Deck's screen. R puts it back in the
+  middle; in menus it snaps to the button it is near. The right stick only
+  turns the camera. No motion sensor (an Xbox controller, say): hold L and
+  use the right stick to aim; let go of L and the stick is the camera
+  again. This works with every controller.
 - **Movies:** not tested yet; they may not play.
 - **Not tested yet:** everything after the Star Festival, the second
   player, sound by ear. Tell us how far you get.
@@ -817,8 +831,10 @@ Below, each game in more detail.
 - **Starting:** every start shows "Initializing system..." while the game
   builds its graphics pipelines: about 10 seconds, about 45 the very first
   time. Nothing is left to build during play.
-- **Star pointer:** as in Super Mario Galaxy: the right stick moves it, R
-  puts it back in the middle, and in play it moves with the camera for now.
+- **Star pointer:** as in Super Mario Galaxy: the motion sensor (Steam Deck,
+  or a controller with one), the mouse or a finger aims it, R puts it back
+  in the middle, and the right stick only turns the camera (no motion
+  sensor: hold L and use the right stick to aim).
 - **Movies:** not tested yet; they may not play.
 - **Not tested yet:** Sky Station Galaxy and everything after it, the
   second player, sound by ear. Tell us how far you get.
@@ -950,10 +966,21 @@ Below, each game in more detail.
   saving (the game saves by itself) and continuing after a restart.
 - **Steam Deck:** works very well, as a player reported on 0.4.16 (not
   tested on our Deck).
-- **Known issues:** Course World, uploading and downloading courses need
-  Nintendo's servers and don't work; the Coursebot says it couldn't
-  retrieve uploaded courses, and Course World asks for a Maker avatar,
-  then, after "Please wait...", goes back to the title screen (no crash).
+- **OpenCourse World (since 0.4.20, early support):** Course World can use
+  OpenCourse World (opencourse.world), a fan-run stand-in for Nintendo's
+  servers. Turn it on on the game's page: **Advanced** (at the bottom of the
+  page) > **OpenCourse World**; in full screen: the game's menu,
+  **Advanced: …**. Import your own
+  `ocw-config.json` from opencourse.world there and tick "Use OpenCourse
+  World for Course World". No Prepare again. Tested: making the Maker
+  avatar, your Maker ID, the Hot Courses list, playing a course from it,
+  Endless Challenge (a player's report). Not tested yet: uploads, likes and
+  comments.
+- **Known issues:** without OpenCourse World, Course World and uploading
+  and downloading courses need Nintendo's servers and don't work; the
+  Coursebot says it couldn't retrieve uploaded courses, and Course World
+  asks for a Maker avatar, then, after "Please wait...", goes back to the
+  title screen (no crash).
 - **Not tested yet:** World Maker, later Story jobs, two or more players,
   touch controls.
 
@@ -991,8 +1018,9 @@ Below, each game in more detail.
     block with the stick, then press A to jump into it.
   - **Super Mario Galaxy:** 60 fps. Tested: the file select, a new file
     (icon), the storybook, walking through the Star Festival, and the file
-    still there after a restart. The star pointer is on the right stick
-    (R puts it back in the middle), as in the separate Super Mario Galaxy.
+    still there after a restart. The star pointer is aimed as in the
+    separate Super Mario Galaxy (motion sensor, mouse or finger; no sensor:
+    hold L and use the right stick; R puts it back in the middle).
   - **Super Mario 64 (new, lightly tested):** 30 fps (as made). Tested:
     starting it from the menu, the title, a new file, Peach's letter, the
     castle grounds and the castle's hall. Not tested yet: a course, saving
@@ -1001,6 +1029,69 @@ Below, each game in more detail.
 - **Not tested yet:** sound by ear, saving in Sunshine (it saves when you
   collect a Shine Sprite), the pause menu's settings, everything after the
   first area of each game.
+
+---
+
+## Pikmin 4
+
+- **Title ID:** `0100B7C00933A000`
+- **Version:** the 2.0.1 update (needed), the version Pluckomp (the
+  Pikmin 4 recompilation) supports too. Most of what's below was tested
+  with the 2.0.0 update; on 2.0.1 we played from the autosave at the start
+  of the prologue to the whistled red Pikmin and on in the house, 16
+  minutes at 30 fps.
+- **Blue screens fixed:** on our NVIDIA PC each of three runs past about
+  ten minutes ended in a Windows blue screen (DPC_WATCHDOG_VIOLATION). The
+  game opened a new audio output about 13 times a second (it was told,
+  wrongly, that the sound device kept changing), and each one stayed alive
+  with its thread: thousands of threads after a few minutes, one processor
+  busy with their timers. Both are fixed for 0.4.20 (threads stay under
+  100, the processor under 20%; a 16-minute run without a problem, and the
+  game keeps one sound output, which plays without gaps).
+- **PC:** 🟡 In progress, an early look. Tested: the title, choosing the
+  creature activity level, a new game, the opening story, the start of
+  Olimar's prologue in the house (rushing the flower pots, the first red
+  Pikmin, whistling and throwing them, the Voyage Log, the green fence),
+  the autosave at the start of the prologue, and Continue. 30 fps (as the
+  Switch) through a 16-minute run on 2.0.1; builds before the fix above
+  fell to 17-27 fps after a few minutes. Short hitches the first time
+  something is drawn (the
+  game's shaders are in its .pak files, which Prepare doesn't read yet,
+  so they are translated while you play). Memory stays at about 7-8 GB
+  in our runs (6.6 GB at the end of the 16-minute one).
+- **Steam Deck:** untested.
+- **Good to know:** the first start loads for about a minute before the
+  title. The tutorial videos sometimes show a black box (the text under
+  it is fine). Once in six runs the dialogue under the first one
+  didn't go on: quit and Continue (from the autosave at the
+  start of the prologue). A few faint white rectangles show over Olimar's prologue.
+- **Not tested yet:** the rest of Olimar's prologue (the spiky enemy and
+  the radio), the Rescue Corps with Oatchi, the next autosave, and the
+  rest of the game.
+
+---
+
+## Theatrhythm Final Bar Line
+
+- **Title ID:** `010081B01777C000`
+- **Version:** the 1.0.5 update (needed). The add-on song packs are
+  optional; Prepare takes them along when you add them.
+- **PC:** 🟡 In progress, 60 fps. Tested: the opening movie (about two and
+  a half minutes; it can't be skipped), the title, the main menu, the
+  Series Quests tutorial pages, unlocking Final Fantasy II with the title
+  key, Edit party, How to play, the Battle and Field Music Stage tutorials
+  (cleared), Final Fantasy II's first quest song (Battle Theme 1) from
+  start to end (on AUTO) and its results screen, and progress kept after a
+  restart.
+  - After unlocking the first title the party is empty: press + (Edit
+    party, the orange arrow) and assign at least one character before you
+    select the title. Help windows close with B.
+  - Rarely (about one start in ten in our runs) the game crashes while it
+    loads, before the title. If it crashes at start, start it again.
+- **Steam Deck:** not tested yet.
+- **Not tested yet:** other songs and series, Event stages, Music Stages
+  (unlocked after the first Series Quests stage), Multi Battle (online),
+  sound by ear.
 
 ---
 

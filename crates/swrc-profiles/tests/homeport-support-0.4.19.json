@@ -1,0 +1,1077 @@
+{
+  "format": "homeport-support/1",
+  "games": [
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "B56CA071216570E8943206F10C3F3F2FC9EEE918"
+        ],
+        [
+          458752,
+          "A16802625E7826BF83B6F9708E475B912A9AB7DF"
+        ]
+      ],
+      "name": "Pokémon Shield",
+      "title": "01008db008c2c000",
+      "update": [
+        458752,
+        "1.3.2"
+      ]
+    },
+    {
+      "also": [
+        [
+          1835008,
+          "2.0.6"
+        ]
+      ],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "7FC1BAFF976AECA414520CB89F4616CB"
+        ],
+        [
+          2228224,
+          "FF1D1C05670DB6021C85B624A710B963"
+        ]
+      ],
+      "name": "Animal Crossing: New Horizons",
+      "title": "01006f8002326000",
+      "update": [
+        2228224,
+        "3.0.3"
+      ]
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "AE16F71E002AF8CB059A9A74C4D90F34BA984892"
+        ],
+        [
+          131072,
+          "909E904AF78AC1B8DEEFE97AB2CCDB51968F0EC7"
+        ]
+      ],
+      "name": "The Legend of Zelda: Link's Awakening",
+      "title": "01006bb00c6f0000",
+      "update": [
+        131072,
+        "1.1.0"
+      ]
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "3CA12DFAAF9C82DA064D1698DF79CDA1"
+        ],
+        [
+          262144,
+          "B424BE150A8E7D78701CBE7A439D9EBF"
+        ]
+      ],
+      "name": "Super Mario Odyssey",
+      "title": "0100000000010000",
+      "update": [
+        262144,
+        "1.3.0"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          2031616,
+          "21450C647B8C5940ED5B68218EA128FD3C5D597D"
+        ]
+      ],
+      "name": "Super Smash Bros. Ultimate",
+      "title": "01006a800016e000",
+      "update": [
+        2031616,
+        "13.0.5"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          458752,
+          "A3B75BCD3311385AEED67FBEEB79CBB7BF02F471"
+        ]
+      ],
+      "name": "Pokémon Sword",
+      "title": "0100abf008968000",
+      "update": [
+        458752,
+        "1.3.2"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          786432,
+          "421C5411B487EB4D049DD065FEC9547773E8E598"
+        ]
+      ],
+      "name": "Pokémon Scarlet",
+      "title": "0100a3d008c5c000",
+      "update": [
+        786432,
+        "4.0.0"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          786432,
+          "709BFD66115298640155FCC4979DBA151C7CC79A"
+        ]
+      ],
+      "name": "Pokémon Violet",
+      "title": "01008f6008c5e000",
+      "update": [
+        786432,
+        "4.0.0"
+      ]
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "D9BA7DB72FFAFECD07F5F5535DEC05734E59BCE1"
+        ],
+        [
+          65536,
+          "A6CE40DC3AEDB1BECACD2F1FF4515307C7F2E630"
+        ]
+      ],
+      "name": "Kirby and the Forgotten Land",
+      "title": "01004d300c5ae000",
+      "update": [
+        65536,
+        "1.1.0"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          262144,
+          "635FE25C7CB69847F41B49F19CD9AA8942BF1B50"
+        ]
+      ],
+      "name": "Super Mario 3D World + Bowser's Fury",
+      "title": "010028600ebda000",
+      "update": [
+        262144,
+        "1.2.2"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          196608,
+          "9F221E1AFA65BA5443E955158AB97DA871E5E41F"
+        ]
+      ],
+      "name": "The Legend of Zelda: Echoes of Wisdom",
+      "title": "01008cf01baac000",
+      "update": [
+        196608,
+        "1.1.0"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          786432,
+          "32487E7E3D94954E6EB824ABE489B2FC"
+        ]
+      ],
+      "name": "Mario Tennis Aces",
+      "title": "0100bde00862a000",
+      "update": [
+        786432,
+        "3.1.0"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          262144,
+          "C83882F4352BC4D9BBA8E0907A414C46A2DAD23E"
+        ]
+      ],
+      "name": "Mario Golf: Super Rush",
+      "title": "0100c9c00e25c000",
+      "update": [
+        262144,
+        "4.0.0"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          1114112,
+          "CD57B23FA4BBAD65803D9788C01821EE"
+        ]
+      ],
+      "name": "The Legend of Zelda: Breath of the Wild",
+      "title": "01007ef00011e000",
+      "update": [
+        1114112,
+        "1.9.0"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          327680,
+          "646761F643AFEBB379EDD5E6A5151AF2CEF93DC1"
+        ]
+      ],
+      "name": "Metroid Dread",
+      "title": "010093801237c000",
+      "update": [
+        327680,
+        "2.1.0"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          262144,
+          "C841FFE2717FF03A13990480C51DA73F091C04FA"
+        ]
+      ],
+      "name": "Unicorn Overlord",
+      "title": "010069401adb8000",
+      "update": [
+        262144,
+        "1.05"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          262144,
+          "AEE8F150DDA1B5A838806E1A5EA6827AD9F3C51E"
+        ]
+      ],
+      "name": "Pokémon Legends: Arceus",
+      "title": "01001f5010dfa000",
+      "update": [
+        262144,
+        "1.1.1"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          1769472,
+          "5308BB031E15A89EF8223B5F0F8431FA75CCE6FE"
+        ]
+      ],
+      "name": "Sid Meier's Civilization VII",
+      "title": "0100c3601518c000",
+      "update": [
+        1769472,
+        "1.5.1.1"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          65536,
+          "84E182F72EE1DA4F477804BD05B54C15"
+        ]
+      ],
+      "name": "Final Fantasy Resonance",
+      "title": "0100606026f12000",
+      "update": [
+        65536,
+        "1.0.1"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          327680,
+          "79E5950FFA85ACF63E28C9AEC051EAC27D6F7F8D"
+        ]
+      ],
+      "name": "Luigi's Mansion 3",
+      "title": "0100dca0064a6000",
+      "update": [
+        327680,
+        "1.4.0"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          327680,
+          "89048449BA238C8CF565518B83BF02D3"
+        ]
+      ],
+      "name": "Fire Emblem: Three Houses",
+      "title": "010055d009f78000",
+      "update": [
+        327680,
+        "1.2.0"
+      ]
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "BDD6DC7DA7A69290B443DB41243319D6547C3D24"
+        ],
+        [
+          65536,
+          "E74395F066FD8CCB51EC17B39B3DA2C8CF520089"
+        ]
+      ],
+      "name": "Paper Mario: The Origami King",
+      "title": "0100a3900c3e2000",
+      "update": [
+        65536,
+        "1.0.1"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          65536,
+          "0EFFE4AF1DEC3A7966B934D4A7C3D2BF566A9C62"
+        ]
+      ],
+      "name": "Paper Mario: The Thousand-Year Door",
+      "title": "0100ecd018ebe000",
+      "update": [
+        65536,
+        "1.0.1"
+      ]
+    },
+    {
+      "also": [
+        [
+          1376256,
+          "1.0.21"
+        ]
+      ],
+      "base": false,
+      "builds": [
+        [
+          1376256,
+          "5B9F3169F8C113B534F67636C01652FB6969D872"
+        ],
+        [
+          1441792,
+          "CFB78C2488245FF68DD4F34C498D708AAA48CB7E"
+        ]
+      ],
+      "name": "Groove Coaster: Wai Wai Party!!!!",
+      "title": "0100eb500d92e000",
+      "update": [
+        1441792,
+        "1.0.22"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          983040,
+          "D467E8A4EE2A32FA204FD2A2D320519D"
+        ]
+      ],
+      "name": "Groove Coaster Future Performers",
+      "title": "01003f80212d8000",
+      "update": [
+        983040,
+        "1.0.15"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          65536,
+          "5441AF3C89F97E1D25A8CCF14C742BF82336D8A8"
+        ]
+      ],
+      "name": "The Legend of Zelda: Skyward Sword HD",
+      "title": "01002da013484000",
+      "update": [
+        65536,
+        "1.0.1"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          1507328,
+          "158C0C7399AABD7BF83795C2EF3484C700000000"
+        ]
+      ],
+      "name": "Mario Kart 8 Deluxe",
+      "title": "0100152000022000",
+      "update": [
+        1507328,
+        "4.0.1"
+      ]
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "95CB70F6AC62647258336DFEBDEA37427F933995"
+        ]
+      ],
+      "name": "Kingdom Hearts HD 1.5+2.5 ReMIX",
+      "title": "010090c022978000",
+      "update": null
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          65536,
+          "1F4A4708615F76F7CAD4F12B5C41780600000000"
+        ]
+      ],
+      "name": "Bayonetta",
+      "title": "010076f0049a2000",
+      "update": [
+        65536,
+        "1.1"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          393216,
+          "B1F12FD919EAE86AB8A978317677E64BCE443D1F"
+        ]
+      ],
+      "name": "Pokémon Legends: Z-A",
+      "title": "0100f43008c44000",
+      "update": [
+        393216,
+        "2.0.2"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          327680,
+          "49A60B9FB8A62BF3E75E91325E8DF745"
+        ]
+      ],
+      "name": "Sports Story",
+      "title": "010025b0100d0000",
+      "update": [
+        327680,
+        "1.0.5"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          65536,
+          "CEED69743F258249BC58CCAEFC291B41"
+        ]
+      ],
+      "name": "Final Fantasy XV Pocket Edition HD",
+      "title": "010068f00aa78000",
+      "update": [
+        65536,
+        "1.1.0"
+      ]
+    },
+    {
+      "also": [
+        [
+          131072,
+          "1.1.1"
+        ]
+      ],
+      "base": false,
+      "builds": [
+        [
+          131072,
+          "3C70CAE153DF0B4F8A7B24C60FD8D0E700000000"
+        ],
+        [
+          196608,
+          "5D3A3B56321FFD4CB5B5AEDC62550AFB00000000"
+        ]
+      ],
+      "name": "Pokémon Shining Pearl",
+      "title": "010018e011d92000",
+      "update": [
+        196608,
+        "1.3.0"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          393216,
+          "94CEAE325C205C4B9D6F7235552F28FD00000000"
+        ]
+      ],
+      "name": "Pokémon Brilliant Diamond",
+      "title": "0100000011d90000",
+      "update": [
+        393216,
+        "1.3.0"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          131072,
+          "3AB632DEE82D59448599B2291F30994A00000000"
+        ]
+      ],
+      "name": "Pokémon Mystery Dungeon: Rescue Team DX",
+      "title": "01003d200baa2000",
+      "update": [
+        131072,
+        "1.0.2"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          131072,
+          "F19B2E01E1794F933A9720C1404BB6F600000000"
+        ]
+      ],
+      "name": "Bayonetta 2",
+      "title": "01007960049a0000",
+      "update": [
+        131072,
+        "1.2"
+      ]
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "59874C9B530095ACE0298B938D8E5EA7"
+        ]
+      ],
+      "name": "Mario & Luigi: Brothership",
+      "title": "01006d0017f7a000",
+      "update": null
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          327680,
+          "FF773E90972D544EB79406EAA65396D53C43EFB9"
+        ]
+      ],
+      "name": "Super Mario Bros. Wonder",
+      "title": "010015100b514000",
+      "update": [
+        327680,
+        "1.2.1"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          65536,
+          "97F9664CFB2721546954CDEB3B303A4C"
+        ]
+      ],
+      "name": "Super Mario RPG",
+      "title": "0100bc0018138000",
+      "update": [
+        65536,
+        "1.0.1"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          393216,
+          "2E90F0815B1F92A1CBF013B3F4D358F41D729F4E"
+        ]
+      ],
+      "name": "Mario Strikers: Battle League",
+      "title": "010019401051c000",
+      "update": [
+        393216,
+        "1.3.2"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          131072,
+          "B47CC79B88B7091EA514B2B725C50AE01C6F00DF"
+        ]
+      ],
+      "name": "Bayonetta 3",
+      "title": "01004a4010fea000",
+      "update": [
+        131072,
+        "1.2.0"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          131072,
+          "C208DB6A4EF4361F28B8402BE0F7CD9A00000000"
+        ]
+      ],
+      "name": "Pokémon: Let's Go, Pikachu!",
+      "title": "010003f003a34000",
+      "update": [
+        131072,
+        "1.0.2"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          131072,
+          "5831EC64D6B696FD69E69505821B97B100000000"
+        ]
+      ],
+      "name": "Pokémon: Let's Go, Eevee!",
+      "title": "0100187003a36000",
+      "update": [
+        131072,
+        "1.0.2"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          262144,
+          "B39FEF373FB12154385D012AAB3BC99EF2944470"
+        ]
+      ],
+      "name": "Tomodachi Life: Living the Dream",
+      "title": "010051f0207b2000",
+      "update": [
+        262144,
+        "1.0.4"
+      ]
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "6A339FE6032F5ECD91685850803C6EEA146A9539"
+        ]
+      ],
+      "name": "Pokémon FireRed (English)",
+      "title": "0100554023408000",
+      "update": null
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "26495A5EACB806A9494EDA71F11F963A71C61192"
+        ]
+      ],
+      "name": "Pokémon FireRed (French)",
+      "title": "01004b3023412000",
+      "update": null
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "21F91CE6A1F4AE0DB849896FEFBF0022AAC3438D"
+        ]
+      ],
+      "name": "Pokémon FireRed (German)",
+      "title": "01007f8023416000",
+      "update": null
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "25C4FA137A27DBF1FFC3381CB5DFD0E86C63530C"
+        ]
+      ],
+      "name": "Pokémon FireRed (Italian)",
+      "title": "010092302342a000",
+      "update": null
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "75A8220063890BCDD83FEE1989CF8532526978B2"
+        ]
+      ],
+      "name": "Pokémon FireRed (Japanese)",
+      "title": "01006fa0233f8000",
+      "update": null
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "6C9770F51B9FF125BD42AE27039974CBE178C136"
+        ]
+      ],
+      "name": "Pokémon FireRed (Spanish)",
+      "title": "0100eb702342c000",
+      "update": null
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "A8DD9BCC29745AE5BE9635A11A42DCBD90071181"
+        ]
+      ],
+      "name": "Pokémon LeafGreen (English)",
+      "title": "010034d02340e000",
+      "update": null
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "0AD290130BA7A758616755DC235334DC52FBEECD"
+        ]
+      ],
+      "name": "Pokémon LeafGreen (French)",
+      "title": "010087c02342e000",
+      "update": null
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "0ADB6989E3B08EC716FCDF72A09705EA9ADE7D61"
+        ]
+      ],
+      "name": "Pokémon LeafGreen (German)",
+      "title": "0100fd6023430000",
+      "update": null
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "BB9F6993C7D8588BD7625BAB034F5D064B1C8303"
+        ]
+      ],
+      "name": "Pokémon LeafGreen (Italian)",
+      "title": "01005c7023432000",
+      "update": null
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "649312BB01B5B6575D1C2AE4F9A1D0107099B577"
+        ]
+      ],
+      "name": "Pokémon LeafGreen (Japanese)",
+      "title": "0100f1e0233fa000",
+      "update": null
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "785613AB702742692DA85C2B6B92679511BCB22B"
+        ]
+      ],
+      "name": "Pokémon LeafGreen (Spanish)",
+      "title": "01002b5023434000",
+      "update": null
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "33463E11899166BB7AE62BF8574B571D37F90593"
+        ]
+      ],
+      "name": "Tokyo Mirage Sessions #FE Encore",
+      "title": "0100a9400c9c2000",
+      "update": null
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          327680,
+          "9D08CADCBCC1CEA428381745291F8BC2B0B13F4E"
+        ]
+      ],
+      "name": "Super Mario Galaxy",
+      "title": "010099c022b96000",
+      "update": [
+        327680,
+        "1.3.1"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          327680,
+          "7FF9F6FE1D509C76153E927E2A6CF8CCC9C4F6C2"
+        ]
+      ],
+      "name": "Super Mario Galaxy 2",
+      "title": "0100fd8022daa000",
+      "update": [
+        327680,
+        "1.3.1"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          786432,
+          "53C172986A67666338092FDE550DC058633EF211"
+        ]
+      ],
+      "name": "Xenoblade Chronicles 3",
+      "title": "010074f013262000",
+      "update": [
+        786432,
+        "3.0.0"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          65536,
+          "0F109066E62B8A469E88DBB785D649FC"
+        ]
+      ],
+      "name": "Golf Story",
+      "title": "010015e00a1f8000",
+      "update": [
+        65536,
+        "1.0.1"
+      ]
+    },
+    {
+      "also": [],
+      "base": true,
+      "builds": [
+        [
+          0,
+          "FA24EA3C3A512C072A2062556C9C9692B3E6ACE1"
+        ]
+      ],
+      "name": "Kirby's Return to Dream Land Deluxe",
+      "title": "01006b601380e000",
+      "update": null
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          786432,
+          "E14FEFF36CC9362C59B5C36D4D51FCC95343AAEB"
+        ]
+      ],
+      "name": "The Legend of Zelda: Tears of the Kingdom",
+      "title": "0100f2c0115b6000",
+      "update": [
+        786432,
+        "1.5.0"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          131072,
+          "8726F5E816B001B2AF588DF35996C4C0"
+        ]
+      ],
+      "name": "Ultra Street Fighter II: The Final Challengers",
+      "title": "01007330027ee000",
+      "update": [
+        131072,
+        "1.1.1"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          458752,
+          "C2DC405AC414C37C8B1C50219C7A0F0C"
+        ]
+      ],
+      "name": "Super Mario Maker 2",
+      "title": "01009b90006dc000",
+      "update": [
+        458752,
+        "3.0.3"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          2883584,
+          "90550D9101B015325E1A1C2D4195ADB462422D52"
+        ]
+      ],
+      "name": "Splatoon 3",
+      "title": "0100c2500fc20000",
+      "update": [
+        2883584,
+        "12.0.1"
+      ]
+    },
+    {
+      "also": [],
+      "base": false,
+      "builds": [
+        [
+          393216,
+          "7F54BCFB4062DCD911EEBC66BD07832492042D81"
+        ]
+      ],
+      "name": "Super Mario 3D All-Stars",
+      "title": "010049900f546000",
+      "update": [
+        393216,
+        "1.1.4"
+      ]
+    }
+  ],
+  "homeport": "0.4.19"
+}

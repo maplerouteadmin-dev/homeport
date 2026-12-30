@@ -254,7 +254,16 @@ fn ends(text: &str, head: usize, tail: usize) -> String {
 /// could part a line from what shows it holds typed text.)
 fn scrub(text: &str) -> String {
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
-    scrub_addresses(&scrub_home(&scrub_typed(text), &home))
+    scrub_secret(&scrub_addresses(&scrub_home(&scrub_typed(text), &home)), crate::ocw::token().as_deref())
+}
+
+/// The text without the player's OpenCourse World token (the runtime never
+/// logs it; this is in case anything ever does).
+fn scrub_secret(text: &str, secret: Option<&str>) -> String {
+    match secret.filter(|s| s.len() >= 8) {
+        Some(s) if text.contains(s) => text.replace(s, "[OCW token removed]"),
+        _ => text.to_owned(),
+    }
 }
 
 /// Up to 0.4.0 the log held the text typed on the game's keyboard, the
@@ -685,6 +694,16 @@ mod tests {
         assert!(has("(text left out)") && has("crash_1.txt") && has("homeport_log.txt"));
         assert!(!has("Zebedee") && !has("bedee\""));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_ocw_token_is_cut_out() {
+        let t = "ocw: sent NEX: AbCdEfGhIjKlMnOpQrStUv\nagain AbCdEfGhIjKlMnOpQrStUv";
+        let s = scrub_secret(t, Some("AbCdEfGhIjKlMnOpQrStUv"));
+        assert!(!s.contains("AbCdEfGhIjKlMnOpQrStUv"));
+        assert_eq!(s.matches("[OCW token removed]").count(), 2);
+        assert_eq!(scrub_secret(t, None), t);
+        assert_eq!(scrub_secret("abc", Some("")), "abc");
     }
 
     #[test]

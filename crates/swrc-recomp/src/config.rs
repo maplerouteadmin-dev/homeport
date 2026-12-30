@@ -9,6 +9,7 @@
 //! hle_try = ["name"]           # the runtime is asked first; the body stays
 //!                              # (see HLE_TRY_DEFAULT)
 //! pointer_scan = true          # seed functions from code pointers in data
+//! pointer_scan_relocated = true # ... only from slots relocations wrote
 //! inline = [[0x8002000, 0x8003000]] # code only entered through its own
 //!                              # function's branches: no weak starts there
 //!
@@ -18,6 +19,7 @@
 //!                              # only known from code pointers in data
 //! end_at_pointed = true        # end_at_starts also at a start known only from a code pointer in data
 //! end_at_prologues = true      # nor one followed (past nop padding) by a frame push
+//! scan_skips_relocs = true     # pointer_scan leaves out the relocation tables
 //! noreturn = [0x8007000]       # calls to these never come back (no fall-through)
 //! small = [0x8006000]          # compile these functions for size
 //! setjmp = [0x8008000]         # setjmp without a symbol: its call sites can be resumed
@@ -48,6 +50,11 @@ pub struct Config {
     /// Functions the runtime may handle call by call (the body stays).
     pub hle_try: Vec<String>,
     pub pointer_scan: Option<bool>,
+    /// The pointer scan reads only the slots relocations wrote: in a
+    /// position-independent module every real code pointer in data has a
+    /// relocation, and other 8-byte values that happen to fall in the code
+    /// (Pikmin 4: 1.1 million of them) are not functions.
+    pub pointer_scan_relocated: bool,
     pub jump_tables: Vec<JumpTable>,
     /// Address ranges `[start, end)` of code entered only through the
     /// branches of the function holding it (an interpreter's computed-goto
@@ -89,6 +96,13 @@ pub struct Config {
     /// `nop`, and each was lifted with every method after it (12 GB of C and
     /// still growing, Groove Coaster Future Performers).
     pub end_at_prologues: bool,
+    /// `pointer_scan` leaves out the dynamic relocation tables. Their entries
+    /// are offsets in the module, not pointers; in a main module over 128 MB
+    /// the offsets of its data from 0x8000000 up read as code addresses.
+    /// Theatrhythm Final Bar Line (148 MB): a start every 8 bytes over
+    /// megabytes of code, each lifted with all the code after it (94 million
+    /// instructions from 24 million, C files of 128 MB).
+    pub scan_skips_relocs: bool,
     /// Functions that never return (they throw or abort): a call to one ends
     /// the straight line, as `b` does. Code after it is reached only through
     /// branches or as its own function (a landing pad, the next method).

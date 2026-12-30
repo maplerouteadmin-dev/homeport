@@ -4135,6 +4135,11 @@ fn choose_save(game: &Path, title: &str, who: &swrc_profiles::Uid, multi: bool, 
                             .and_then(|s| s.as_array_mut())
                             .and_then(|a| a.iter_mut().find(|s| s.get("id").and_then(|x| x.as_str()) == Some(id.as_str())))
                     {
+                        if s.get("name").and_then(|x| x.as_str()) != Some(name.as_str()) {
+                            // When: sync takes the latest rename to the other computers.
+                            let before = s.get("renamed").and_then(|x| x.as_u64()).unwrap_or(0);
+                            s["renamed"] = swrc_profiles::rename_stamp(before).into();
+                        }
                         s["name"] = name.into();
                         swrc_profiles::write_atomic(&path, v.to_string().as_bytes())?;
                     }
@@ -5314,6 +5319,9 @@ const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     ("01007330027ee000", include_str!("../../../games/01007330027ee000.recomp.toml")),
     // Splatoon 3: addresses of update 12.0.1's code.
     ("0100c2500fc20000", include_str!("../../../games/0100c2500fc20000.recomp.toml")),
+    ("0100b7c00933a000", include_str!("../../../games/0100b7c00933a000.recomp.toml")),
+    // Theatrhythm Final Bar Line (Unity, as Sports Story).
+    ("010081b01777c000", include_str!("../../../games/010081b01777c000.recomp.toml")),
 ];
 
 /// The built-in settings for the game whose ExeFS is `input` (its title id

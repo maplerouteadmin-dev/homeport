@@ -464,6 +464,9 @@ impl Sockets {
             return (&*c).write_all(data).map(|_| data.len() as i32).map_err(|e| host_errno(&e));
         }
         let dest = nat_out(to.or(s.peer).ok_or(EDESTADDRREQ)?);
+        if crate::services::ocw::active().is_some() && !is_allowed_target(net, *dest.ip()) {
+            return Err(ENETUNREACH);
+        }
         if data.len() > 0xFFE0 {
             return Err(EMSGSIZE);
         }
@@ -741,6 +744,11 @@ fn host_bind_ip(net: &Net, guest: Ipv4Addr) -> Ipv4Addr {
 
 /// Whether game traffic may go to `ip`: a local address.
 fn is_allowed_target(_net: &Net, ip: Ipv4Addr) -> bool {
+    // OpenCourse World mode (SMM2): OCW's addresses only, and the local
+    // network as offline.
+    if let Some(ocw) = crate::services::ocw::active() {
+        return is_local_address(ip) || ocw.allows(ip);
+    }
     // Online, the game reaches the Homeport server and other players
     // (addresses it got from the server), as a console reaches the internet.
     is_local_address(ip) || crate::services::sdk::online()

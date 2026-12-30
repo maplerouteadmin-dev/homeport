@@ -283,6 +283,7 @@ mod oldcode;
 mod look;
 mod mandatory;
 mod net;
+mod ocw;
 mod pake;
 mod online;
 mod pad;
@@ -304,6 +305,7 @@ mod setup;
 mod sgdb;
 mod sixty;
 mod start;
+mod statsask;
 mod steam;
 mod sync;
 mod sysblock;
@@ -854,6 +856,9 @@ struct SwrcApp {
     mods_adding: Option<(PathBuf, std::sync::mpsc::Receiver<Result<String, String>>)>,
     /// The game whose mod folder Homeport's own picker is choosing (Game Mode).
     mods_pick_game: Option<PathBuf>,
+    /// The game whose Advanced section opens (with the focus on it) when it
+    /// is next drawn: its menu's "Advanced: …" item.
+    pub advanced_open: Option<PathBuf>,
     /// Steam is installed here (for "Add to Steam").
     steam_found: bool,
     /// Console firmware (for the fonts); empty: found automatically.
@@ -1110,6 +1115,7 @@ impl Default for SwrcApp {
             mods_note: String::new(),
             mods_note_for: PathBuf::new(),
             mods_remove: None,
+            advanced_open: None,
             mods_remove_drawn: false,
             mods_adding: None,
             mods_pick_game: None,
@@ -2781,13 +2787,10 @@ impl SwrcApp {
                 self.renaming = Some((id, current));
             }
             Some(("renamed", id)) => {
-                let text = rename_text.trim().to_owned();
-                if let Some(s) = slots.slots.iter_mut().find(|s| s.id == id)
-                    && !text.is_empty()
-                {
-                    s.name = text;
+                // (With when: the name goes to linked computers.)
+                if slots.rename(&id, &rename_text) {
+                    slots.store(&folder);
                 }
-                slots.store(&folder);
                 self.renaming = None;
             }
             Some(("copy", id)) => match slots.copy(&folder, &id) {
@@ -3178,6 +3181,7 @@ impl SwrcApp {
                         .chain(warmshare::game_env(&play_folder))
                         .chain(gamestats::game_env(&play_folder, &played_with))
                         .chain(amiibo::game_env(&play_folder))
+                        .chain(ocw::game_env(&play_folder))
                         .collect(),
                     (Some(id), "build") => match net::compile_helper_env(id) {
                         Ok(env) => env,
@@ -4728,11 +4732,53 @@ impl SwrcApp {
         r.clicked()
     }
 
+    /// Advanced > OpenCourse World (Super Mario Maker 2 only, ocw.rs).
+    fn ocw_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new(t("OpenCourse World")).strong());
+        ui.label(egui::RichText::new(t(ocw::ABOUT)).size(12.0).color(brand::MUTED));
+        ui.hyperlink_to(t("opencourse.world"), "https://opencourse.world");
+        let domain = ocw::domain();
+        let mut on = ocw::on();
+        if ui.add_enabled(domain.is_some(), egui::Checkbox::new(&mut on, t("Use OpenCourse World for Course World"))).changed() {
+            let words = ocw::set(on).map_or_else(|e| e, str::to_owned);
+            self.say(words);
+        }
+        ui.horizontal(|ui| {
+            match &domain {
+                Some(d) => {
+                    ui.label(egui::RichText::new(tr(format!("Imported: {d} (token set)"))).size(12.0).color(brand::MUTED));
+                }
+                None => {
+                    ui.label(egui::RichText::new(t("No ocw-config.json imported.")).size(12.0).color(brand::MUTED));
+                }
+            }
+            if ui.small_button(t("Import ocw-config.json…")).clicked()
+                && let Some(f) = rfd::FileDialog::new().set_title("Import ocw-config.json").add_filter("ocw-config.json", &["json"]).pick_file()
+            {
+                let words = match ocw::import(&f) {
+                    Ok(d) => format!("Imported the OpenCourse World file for {d}. Turn the option on to use it."),
+                    Err(e) => e,
+                };
+                self.say(words);
+            }
+            if domain.is_some() && ui.small_button(t("Remove")).on_hover_text(t("Forget the imported file")).clicked() {
+                ocw::remove();
+                self.say("The OpenCourse World file is removed from Homeport.".to_owned());
+            }
+        });
+    }
+
     /// A step's result line (nothing when empty).
-    /// Advanced > Mods: the game's mods, each on or off (most people never
-    /// open it).
-    fn mods_ui(&mut self, ui: &mut egui::Ui, game: &Path) {
-        crate::couch::header(ui, egui::CollapsingHeader::new(egui::RichText::new(t("Advanced")).color(brand::MUTED)).id_salt("advanced-mods"), |ui| {
+    /// Advanced, on the game's page and on Set up: 60 fps, OpenCourse World,
+    /// language, mods... (most people never open it). Closed, it says in a
+    /// quiet line what it has, so it can be found.
+    pub fn mods_ui(&mut self, ui: &mut egui::Ui, game: &Path) {
+        let mut header = egui::CollapsingHeader::new(egui::RichText::new(t("Advanced")).color(brand::MUTED)).id_salt("advanced-mods");
+        let opening = self.advanced_open.as_deref() == Some(game);
+        if opening {
+            header = header.open(Some(true));
+        }
+        let r = crate::couch::header(ui, header, |ui| {
             // A title of several programs: what Play starts.
             if !start::choices(game).is_empty() {
                 ui.label(egui::RichText::new(t("Start with")).strong());
@@ -4763,6 +4809,10 @@ impl SwrcApp {
             }
             self.game_language_ui(ui, game);
             ui.add_space(6.0);
+            if ocw::offered(game) {
+                self.ocw_ui(ui);
+                ui.add_space(6.0);
+            }
             ui.label(egui::RichText::new(t("Mods")).strong());
             ui.label(
                 egui::RichText::new(
@@ -4912,6 +4962,15 @@ impl SwrcApp {
                 Self::note(ui, &self.mods_note);
             }
         });
+        if opening {
+            // Opened from the game's menu: the controller (or the keys) on it.
+            self.advanced_open = None;
+            r.header_response.request_focus();
+            r.header_response.scroll_to_me(Some(egui::Align::TOP));
+        }
+        if r.openness < 0.5 {
+            ui.label(egui::RichText::new(tr(advanced_summary(game))).size(12.0).color(brand::MUTED));
+        }
     }
 
     fn mods_say(&mut self, game: &Path, text: String) {
@@ -8102,6 +8161,11 @@ fn main() -> eframe::Result {
             }
         }
     }
+    // `swrc-gui --ask-stats`: the game stats question before a game started
+    // in Steam Deck Game Mode (statsask.rs), when it is due.
+    if args.get(1).map(String::as_str) == Some("--ask-stats") {
+        std::process::exit(statsask::command());
+    }
     // `swrc-gui --refresh-shaders FOLDER`: the one-time shader step before a
     // game started that way, with a small window (refresh.rs).
     if args.get(1).map(String::as_str) == Some("--refresh-shaders") {
@@ -10129,4 +10193,21 @@ mod tests {
     fn default_output_has_out_leaf() {
         assert_eq!(default_output().file_name().and_then(|value| value.to_str()), Some("out"));
     }
+}
+
+/// What Advanced on a game's page has, in a few words ("60 fps, language,
+/// mods"): shown under it while it's closed, and in the game's menu.
+pub fn advanced_summary(game: &Path) -> String {
+    let mut v = Vec::new();
+    if sixty::offered(game) {
+        v.push("60 fps");
+    }
+    if ocw::offered(game) {
+        v.push("OpenCourse World");
+    }
+    if !start::choices(game).is_empty() {
+        v.push("start with");
+    }
+    v.extend(["language", "mods"]);
+    v.join(", ")
 }

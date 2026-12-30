@@ -56,5 +56,14 @@ cp dist/xlate-linux/swrc_xlate "$out/"
 chmod +x "$out/swrc" "$out/swrc-gui" "$out/swrc-server" "$out/swrc_xlate"
 
 cp README.md LICENSE CHANGELOG.md docs/steam-deck.md "$out/" 2>/dev/null || true
+# Licences of what the programs carry besides Homeport's own code (SDL 3 isn't
+# shipped on Linux: swrc uses the system's libSDL3.so.0 when there is one).
+{
+    printf 'Third-party notices for Homeport\n\nHomeport itself is MIT licensed (LICENSE). The programs also contain:\n\n'
+    printf '== libvpx (movie decoding, built into swrc), https://chromium.googlesource.com/webm/libvpx ==\n\n'
+    cat third_party/libvpx/LICENSE; echo; cat third_party/libvpx/PATENTS; echo
+    printf '== Pluckomp and TotK Recomp (GPU-side writes model in swrc, opt-in), MIT licence ==\n\n'
+    cat crates/swrc-runtime/src/vk/LICENSE.side_writes
+} > "$out/THIRD-PARTY-NOTICES.txt"
 tar -C dist -czf dist/homeport-linux.tar.gz homeport-linux
 echo "built $out and dist/homeport-linux.tar.gz"

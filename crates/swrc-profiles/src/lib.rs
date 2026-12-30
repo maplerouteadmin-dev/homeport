@@ -13,6 +13,7 @@ pub mod avatar;
 pub mod headroom;
 pub mod hints;
 pub mod language;
+pub mod live_support;
 pub mod online_id;
 pub mod onebar;
 pub mod gamestats;
@@ -328,6 +329,13 @@ pub fn new_id(taken: &[Uid]) -> Uid {
     }
 }
 
+/// When a name is changed by hand: now, but always later than the time it
+/// replaces (`prev`), so the change counts as the latest in sync even when
+/// another computer's clock is ahead of this one's.
+pub fn rename_stamp(prev: u64) -> u64 {
+    now_secs().max(prev + 1)
+}
+
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -640,7 +648,7 @@ impl Store {
             && p.name != name
         {
             p.name = name;
-            p.modified = now_secs();
+            p.modified = rename_stamp(p.modified);
         }
     }
 

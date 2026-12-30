@@ -190,6 +190,9 @@ struct Dec {
     pending: usize,
     /// Bumped by Flush: the worker drops pictures of an older generation.
     generation: u64,
+    /// Inputs still to log after a Flush (a movie that restarted and then
+    /// stopped: Theatrhythm's opening).
+    log_after_flush: u32,
     vorbis: Option<Vorbis>,
     /// Video, output format 3: the texture the pictures go into, once the
     /// title has asked for the first one. The decode thread then converts
@@ -401,6 +404,7 @@ fn spawn_worker(d: &Shared, make: Box<dyn FnOnce() -> VideoDec + Send>) -> Optio
         let mut dec = make();
         let mut generation = 0;
         let mut times = std::collections::BTreeSet::<i64>::new();
+        let mut after_flush = 0u32;
         loop {
             let job = {
                 let mut j = worker.jobs.lock().unwrap();
@@ -416,8 +420,13 @@ fn spawn_worker(d: &Shared, make: Box<dyn FnOnce() -> VideoDec + Send>) -> Optio
             };
             if job.generation != generation {
                 generation = job.generation;
+                let t0 = Instant::now();
                 dec.flush();
                 times.clear();
+                if generation > 0 && trace() {
+                    after_flush = 12;
+                    eprintln!("[movie] decode thread: decoder flushed in {} ms", t0.elapsed().as_millis());
+                }
             }
             // A title that keeps its own clock (title_paced) needs each
             // picture's own time: with B-frames, pictures come out in
@@ -426,9 +435,20 @@ fn spawn_worker(d: &Shared, make: Box<dyn FnOnce() -> VideoDec + Send>) -> Optio
             if title_paced() && !job.data.is_empty() {
                 times.insert(job.pts);
             }
+            let t0 = Instant::now();
             let mut pictures = dec.decode(&job.data, job.pts);
             if job.flags & FLAG_EOS != 0 {
                 pictures.extend(dec.drain());
+            }
+            if after_flush > 0 {
+                after_flush -= 1;
+                eprintln!(
+                    "[movie] decode thread after flush: input at {} us, {} bytes: {} pictures in {} ms",
+                    job.pts,
+                    job.data.len(),
+                    pictures.len(),
+                    t0.elapsed().as_millis()
+                );
             }
             let Some(d) = weak.upgrade() else { return };
             // Converted here, off the title's thread, once the texture is known.
@@ -970,6 +990,26 @@ fn start(c: &mut GuestCall) {
 fn flush(c: &mut GuestCall) {
     let Some(d) = of(c) else { return c.ret(INVALID) };
     let mut g = d.lock().unwrap();
+    // The first few video flushes are logged (a title seeks when its clock
+    // gets ahead: Theatrhythm's opening after a 300 ms stall); with
+    // SWRC_MOVIE_TRACE every flush, and the inputs and pictures after it.
+    static FLUSHES_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if (!g.audio() && FLUSHES_LOGGED.fetch_add(1, Ordering::Relaxed) < 16) || trace() {
+        eprintln!(
+            "[movie] {} flush after {} sent, {} decoded, {} queued, {} with the thread; inputs free {} held {}, outputs free {}",
+            if g.audio() { "audio" } else { "video" },
+            g.sent,
+            g.frames,
+            g.decoded.len(),
+            g.pending,
+            g.free_inputs.len(),
+            g.held_inputs.len(),
+            g.free_outputs.len()
+        );
+    }
+    if trace() {
+        g.log_after_flush = 12;
+    }
     g.drop_pending();
     g.decoded.clear();
     g.active.clear();
@@ -1038,7 +1078,16 @@ fn get_input_buffer(c: &mut GuestCall) {
 fn send_input_buffer_for_decode(c: &mut GuestCall) {
     let Some(d) = of(c) else { return c.ret(INVALID) };
     let (i, offset, size) = (c.arg(1) as i32, c.arg(2) as i32, c.arg(3) as i32);
-    let (pts, flags) = (c.arg(4) as i64, c.arg(5) as u32);
+    let (pts, mut flags) = (c.arg(4) as i64, c.arg(5) as u32);
+    // SWRC_MOVIE_END_US=<microseconds>: every movie ends there (the input at
+    // that time is marked end of stream). Testing only: a long opening that
+    // can't be skipped otherwise eats most of a test run.
+    static END_US: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
+    if let Some(end) = *END_US.get_or_init(|| std::env::var("SWRC_MOVIE_END_US").ok().and_then(|v| v.parse().ok()))
+        && pts >= end
+    {
+        flags |= FLAG_EOS;
+    }
     if i < 0 || i as usize >= INPUTS || offset < 0 || size < 0 || offset as u64 + size as u64 > INPUT_CAPACITY {
         return c.ret(INVALID);
     }
@@ -1077,6 +1126,17 @@ fn send_input_buffer_for_decode(c: &mut GuestCall) {
                 w.wake.notify_one();
             }
             None => decode(&mut g, &data, pts, flags),
+        }
+        if g.log_after_flush > 0 && !g.sent.is_multiple_of(300) {
+            g.log_after_flush -= 1;
+            eprintln!(
+                "[movie] after flush: input {} (index {i}): {size} bytes at {pts} us, flags {flags:#x}; {} decoded, {} queued, {} with the thread, inputs free {}",
+                g.sent,
+                g.frames,
+                g.decoded.len(),
+                g.pending,
+                g.free_inputs.len()
+            );
         }
         if g.sent.is_multiple_of(300) {
             eprintln!(
@@ -1162,6 +1222,30 @@ fn acquire_output_buffer_index(c: &mut GuestCall) {
     c.w64(pp, 0);
     c.w32(pf, 0);
     c.w32(pr, 0);
+    // SWRC_MOVIE_HITCH=<outputs taken>:<ms>[,...] (debugging): the video's
+    // thread stops that long once, as on a busy PC.
+    if let Some(v) = crate::envs::var("SWRC_MOVIE_HITCH") {
+        let (audio, acquired) = {
+            let g = d.lock().unwrap();
+            (g.audio(), g.acquired)
+        };
+        if !audio {
+            for one in v.split(',') {
+                if let Some((at, ms)) = one.split_once(':')
+                    && at.parse::<u64>().ok() == Some(acquired)
+                    && let Ok(ms) = ms.parse::<u64>()
+                {
+                    static DONE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+                    if DONE.lock().unwrap().iter().any(|o| o == one) {
+                        continue;
+                    }
+                    DONE.lock().unwrap().push(one.to_string());
+                    eprintln!("[movie] test hitch of {ms} ms at output {acquired}");
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+            }
+        }
+    }
     let mut g = d.lock().unwrap();
     if !g.started || g.free_outputs.is_empty() || g.eos_sent {
         return c.ret(NO_OUTPUT_BUFFER);

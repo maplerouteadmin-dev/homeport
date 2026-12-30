@@ -103,8 +103,9 @@ them; use a public **releases** repository (GitHub Releases on it work:
 
 1. Upload the zip, the tarball and, separately, the individual files the
    feed lists (the updater replaces files one by one): `swrc-gui.exe`,
-   `swrc.exe`, `swrc_xlate.exe` for Windows; `swrc-gui`, `swrc`,
-   `swrc_xlate` for Linux.
+   `swrc.exe`, `swrc-server.exe`, `swrc_xlate.exe` and `SDL3.dll` (since
+   0.4.20; a file the feed lists that isn't there yet is simply added) for
+   Windows; `swrc-gui`, `swrc`, `swrc-server`, `swrc_xlate` for Linux.
 2. Make the feed: `python tools/release_feed.py 0.2.0 https://<host>/v0.2.0 windows=dist/homeport-windows linux=dist/homeport-linux --notes "What changed"`
    → `homeport-feed.json`, listing each file's address and SHA-256, marked
    per platform.
@@ -122,6 +123,14 @@ them; use a public **releases** repository (GitHub Releases on it work:
    without the field changes nothing.
 3. Upload `homeport-feed.json` to the fixed address the builds were given.
    Installed copies see the new version at their next start.
+4. Upload `homeport-support.json` (tools/release/build_windows.sh writes it
+   beside the zip; by hand: `cargo run -p swrc-profiles --bin
+   homeport-support-table -- 0.4.20 > homeport-support.json`) to the same
+   release. The shared warm-up and game stats server reads the **latest**
+   release's copy at start-up, every 6 hours, and within 10 minutes of a
+   player asking about a game it doesn't know, so new games work there
+   without rebuilding it. A release without the file leaves the server on
+   the last table it read (or the one it was built with).
 
 ## When a release breaks a game
 

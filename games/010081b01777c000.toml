@@ -1,0 +1,36 @@
+# Theatrhythm Final Bar Line: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 29 December 2026:
+# from the opening through the tutorial to a whole Series Quests song on Windows at 60 fps; Steam Deck untested.
+
+title_id = "010081B01777C000"
+name = "Theatrhythm Final Bar Line"
+versions = ["1.0.5"]
+tested_version = "1.0.5"
+
+[[checkpoint]]
+name = "The opening movie, the title, the main menu"
+status = "pass"
+
+[[checkpoint]]
+name = "Series Quests: the tutorial pages, unlocking Final Fantasy II with the title key, Edit party"
+status = "pass"
+
+[[checkpoint]]
+name = "Selecting Final Fantasy II: How to play, the Battle and Field Music Stage tutorials (cleared)"
+status = "pass"
+
+[[checkpoint]]
+name = "Progress kept after a restart (it continues at the tutorial)"
+status = "pass"
+
+[[checkpoint]]
+name = "Battle Theme 1 (Final Fantasy II's first quest) from start to end, its results screen"
+status = "pass"
+
+[[checkpoint]]
+name = "Other songs and series; Event stages; Music Stages"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

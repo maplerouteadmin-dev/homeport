@@ -3642,6 +3642,11 @@ fn end_recording(s: &mut State, cmdbuf: u64) -> u64 {
     static LAST_STALE_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if stale > 0 && now >= LAST_STALE_SWEEP.load(std::sync::atomic::Ordering::Relaxed) + 60 {
         LAST_STALE_SWEEP.store(now, std::sync::atomic::Ordering::Relaxed);
+        // Command buffers that recorded nothing for as long go from `recent`
+        // (Pikmin 4 records into ever new ones: the last lists of each stayed,
+        // thousands after a few minutes).
+        let lists = &s.lists;
+        s.recent.retain(|_, r| r.back().and_then(|h| lists.get(h)).is_some_and(|(_, used)| used + stale >= now));
         let keep: std::collections::HashSet<u64> = s.recent.values().flat_map(|r| r.iter().rev().take(4)).copied().collect();
         let old: Vec<u64> = s.lists.iter().filter(|(h, (_, used))| used + stale < now && !keep.contains(h)).map(|(h, _)| *h).collect();
         let mut gone = Vec::with_capacity(old.len());
@@ -3808,6 +3813,9 @@ fn present(c: &mut Exec, window: u64, index: u32) {
             let places = s.by_region.values().map(|l| l.live.len()).max().unwrap_or(0);
             if called_lists_stay() {
                 eprintln!("[cmdstats] frame {n}: {} lists recorded over and kept, {} waiting", s.held.len(), s.spans.over.len());
+            }
+            if stale_lists() > 0 {
+                eprintln!("[cmdstats] frame {n}: {} command buffers with recent lists", s.recent.len());
             }
             (rec().lock().unwrap().recording.len(), s.lists.len(), places, s.rewritten.len())
         };

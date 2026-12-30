@@ -764,6 +764,8 @@ pub struct HidWriter {
     still: [Motion; MAX_PLAYERS],
     last: Option<Instant>,
     last_generation: u64,
+    /// The star pointer's mode last logged: 1 sensor, 2 none (0: not yet).
+    pointer_mode: u8,
 }
 
 impl HidWriter {
@@ -801,11 +803,46 @@ impl HidWriter {
             && (crate::graphics::handheld() || HANDHELD_DOCKED.load(std::sync::atomic::Ordering::Relaxed))
             && cfg.style_set.is_none_or(|s| s & STYLE_HANDHELD != 0) && cfg.ids.as_ref().is_none_or(|ids| ids.contains(&0x20))
             && cfg.chosen.is_none_or(|c| c.handheld);
+        // The star pointer (star_pointer): a real sensor's turn, the
+        // mouse's, or the right stick's while ZL is held when there is no
+        // sensor (hidden from the game then).
+        let pointer = POINTER.load(Ordering::Relaxed);
+        let mut aim = MotionIn::default();
+        if pointer {
+            if let Some((turned, gravity)) = crate::gyro::take() {
+                aim.turned = turned;
+                aim.gravity = gravity;
+            }
+            aim.pointer = crate::gyro::take_mouse();
+        }
+        // Hold L (unused by the Galaxy games; R centres the pointer) and the
+        // right stick aims, with or without a sensor: a controller without
+        // one (an Xbox controller on a couch) has the whole pointer.
+        let aim_by_stick = pointer;
+        if pointer {
+            let mode = if crate::gyro::active() { 1 } else { 2 };
+            if self.pointer_mode != mode {
+                self.pointer_mode = mode;
+                match crate::gyro::source() {
+                    Some(src) if mode == 1 => eprintln!("[pointer] star pointer: motion sensor ({src}); also L + right stick, mouse, touch"),
+                    _ => eprintln!("[pointer] star pointer: no motion sensor: hold L and use the right stick to aim (mouse and touch too)"),
+                }
+            }
+        }
         // `player` is the npad entry here; the controller driving it is
         // the host player assigned to it (swaps exchange them).
         for player in 0..MAX_PLAYERS {
             let source = cfg.entry_of.iter().position(|&e| e == player).unwrap_or(player);
-            let sample = input.snapshot(source);
+            let mut sample = input.snapshot(source);
+            if player == 0
+                && aim_by_stick
+                && let Some((b, l, r)) = sample
+                && b & button::L != 0
+            {
+                use button::*;
+                aim.stick = r;
+                sample = Some((b & !(L | STICK_R_LEFT | STICK_R_UP | STICK_R_RIGHT | STICK_R_DOWN), l, [0, 0]));
+            }
             let npad = shmem + NPAD + player as u64 * NPAD_ENTRY;
             // SWRC_HANDHELD_ONLY: player 1 is only the handheld controls (debugging).
             let full = if player == 0 && crate::env_flag!("SWRC_HANDHELD_ONLY") {
@@ -848,7 +885,8 @@ impl HidWriter {
                 if st & STYLE_JOY_DUAL != 0 {
                     six.extend([SIXAXIS_DUAL_LEFT, SIXAXIS_DUAL_RIGHT]);
                 }
-                self.motion[0].write(mem, npad, r, &six);
+                let m = if pointer { aim } else { MotionIn { stick: r, ..Default::default() } };
+                self.motion[0].write(mem, npad, m, &six);
             } else if player > 0
                 && full.is_some()
                 && MOTION_AT_REST_ALL.load(std::sync::atomic::Ordering::Relaxed)
@@ -860,7 +898,7 @@ impl HidWriter {
                 if st & STYLE_JOY_DUAL != 0 {
                     six.extend([SIXAXIS_DUAL_LEFT, SIXAXIS_DUAL_RIGHT]);
                 }
-                self.still[player].write(mem, npad, [0, 0], &six);
+                self.still[player].write(mem, npad, MotionIn::default(), &six);
             }
             // Player 1 is also the console's own controls (handheld mode):
             // many titles read only the Handheld npad.
@@ -898,7 +936,8 @@ impl HidWriter {
                         MOTION_AT_REST.load(std::sync::atomic::Ordering::Relaxed),
                     )
                 {
-                    self.motion[1].write(mem, handheld, r, &[SIXAXIS_HANDHELD]);
+                    let m = if pointer { aim } else { MotionIn { stick: r, ..Default::default() } };
+                    self.motion[1].write(mem, handheld, m, &[SIXAXIS_HANDHELD]);
                 }
             }
         }
@@ -914,6 +953,8 @@ struct Motion {
     turned: [f32; 3],
     cur: LifoCursor,
     last: Option<Instant>,
+    /// A real sensor's axes at the start, in the world (`pose_from_gravity`).
+    frame: Option<[[f32; 3]; 3]>,
 }
 
 impl Default for Motion {
@@ -923,6 +964,7 @@ impl Default for Motion {
             turned: [0.0; 3],
             cur: LifoCursor::default(),
             last: None,
+            frame: None,
         }
     }
 }
@@ -942,13 +984,76 @@ pub fn stick_gyro_at(speed: f32) {
     stick_gyro();
 }
 
+/// A star pointer aimed by turning the controller (the Super Mario Galaxy
+/// games, quirks.rs): a real motion sensor turns it (gyro.rs: the Steam
+/// Deck's, or a controller's through SDL), the mouse or a finger on the
+/// screen too; the right stick stays the camera. With no motion sensor the
+/// right stick aims while ZL is held (`speed` turns per second at full
+/// deflection), and the game sees neither then.
+static POINTER: AtomicBool = AtomicBool::new(false);
+pub fn star_pointer(speed: f32) {
+    POINTER.store(true, Ordering::Relaxed);
+    stick_gyro_at(speed);
+    crate::gyro::start();
+}
+pub fn star_pointer_on() -> bool {
+    POINTER.load(Ordering::Relaxed)
+}
+
+/// What turns a [`Motion`] this sample.
+#[derive(Default, Clone, Copy)]
+struct MotionIn {
+    /// Stick deflection: up tips the controller up, right turns it right.
+    stick: [i32; 2],
+    /// Turned since the last sample about the controller's own axes, turns.
+    turned: [f32; 3],
+    /// Turned about the controller's x axis and the world's up, turns.
+    pointer: [f32; 2],
+    /// Gravity from a real sensor, to start from the controller's real pose.
+    gravity: Option<[f32; 3]>,
+}
+
+/// The controller's axes in the world for a sensor feeling `g` (in G, its
+/// frame): the world's up (z) is -g, the world's forward the controller's
+/// y with that removed (its -z when it points up).
+fn pose_from_gravity(g: [f32; 3]) -> Option<[[f32; 3]; 3]> {
+    let n = |v: [f32; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        (l > 1e-3).then(|| [v[0] / l, v[1] / l, v[2] / l])
+    };
+    let up = n([-g[0], -g[1], -g[2]])?;
+    let flat = |v: [f32; 3]| {
+        let d = v[0] * up[0] + v[1] * up[1] + v[2] * up[2];
+        n([v[0] - d * up[0], v[1] - d * up[1], v[2] - d * up[2]])
+    };
+    let fwd = if up[1].abs() < 0.9 { flat([0.0, 1.0, 0.0])? } else { flat([0.0, 0.0, -up[1].signum()])? };
+    let right = [fwd[1] * up[2] - fwd[2] * up[1], fwd[2] * up[0] - fwd[0] * up[2], fwd[0] * up[1] - fwd[1] * up[0]];
+    // Row i: the controller's axis i in world coordinates (right, fwd, up).
+    Some(std::array::from_fn(|i| [right[i], fwd[i], up[i]]))
+}
+
 impl Motion {
     /// Turns the controller by the stick's deflection over the time since
     /// the last sample, then appends a sample to each of `lifos`.
-    fn write(&mut self, mem: &mut GuestMemory, npad: u64, stick: [i32; 2], lifos: &[u64]) {
+    fn write(&mut self, mem: &mut GuestMemory, npad: u64, input: MotionIn, lifos: &[u64]) {
         let now = Instant::now();
         let dt = self.last.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
         self.last = Some(now);
+        // A real sensor is read as a controller lying flat and pointing at
+        // the screen (the pointer's pose: R centres only the turn about the
+        // world's up): its turns are taken about the axes it had at the
+        // start, the world's right, forward and up then. A Steam Deck held
+        // upright points with its back.
+        if self.frame.is_none()
+            && let Some(g) = input.gravity
+        {
+            self.frame = pose_from_gravity(g);
+        }
+        let turned = match self.frame {
+            Some(c) => std::array::from_fn(|j| (0..3).map(|i| input.turned[i] * c[i][j]).sum()),
+            None => input.turned,
+        };
+        let stick = input.stick;
         let speed = crate::envs::var("SWRC_STICK_GYRO_SPEED").and_then(|v| v.parse::<f32>().ok()).unwrap_or_else(|| {
             match f32::from_bits(STICK_GYRO_TITLE_SPEED.load(std::sync::atomic::Ordering::Relaxed)) {
                 s if s > 0.0 => s,
@@ -956,18 +1061,26 @@ impl Motion {
             }
         });
         let (sx, sy) = (stick[0] as f32 / STICK_MAX as f32, stick[1] as f32 / STICK_MAX as f32);
-        // Right turns the front to the right (about z, clockwise seen from
-        // above), up tips it up (about x).
-        let rate = [sy * speed, 0.0, -sx * speed];
-        for (t, w) in self.turned.iter_mut().zip(rate) {
-            *t += w * dt;
+        // Right turns the front to the right (about the world's up,
+        // clockwise seen from above), up tips it up (about x). Lying flat,
+        // as without a real sensor, the world's up is the controller's z.
+        let per_s = |t: f32| if dt > 0.0 { t / dt } else { 0.0 };
+        let mut rate = [sy * speed + per_s(input.pointer[0]), 0.0, 0.0];
+        for (r, t) in rate.iter_mut().zip(turned) {
+            *r += per_s(t);
         }
+        let yaw = -sx * speed + per_s(input.pointer[1]);
         // The turn about the controller's own axes, as one about a world axis.
-        let mut k = [0.0f32; 3];
+        let mut k = [0.0f32, 0.0, yaw];
         for (i, w) in rate.iter().enumerate() {
             for (kj, aj) in k.iter_mut().zip(self.axes[i]) {
                 *kj += w * aj;
             }
+        }
+        // ... and the sensor's reading of it, about its own axes.
+        let rate: [f32; 3] = std::array::from_fn(|i| k[0] * self.axes[i][0] + k[1] * self.axes[i][1] + k[2] * self.axes[i][2]);
+        for (t, w) in self.turned.iter_mut().zip(rate) {
+            *t += w * dt;
         }
         let len = (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]).sqrt();
         if len > 0.0 {
@@ -1187,7 +1300,7 @@ mod tests {
         mem.map(shm, 0x40000, state::SHARED, perm::RW).unwrap();
         let mut m = Motion::default();
         for _ in 0..3 {
-            m.write(&mut mem, shm, [0, 0], &[SIXAXIS_HANDHELD]);
+            m.write(&mut mem, shm, MotionIn::default(), &[SIXAXIS_HANDHELD]);
         }
         let lifo = shm + SIXAXIS_HANDHELD;
         let tail = mem.read_u64(lifo + 16).unwrap();
@@ -1198,6 +1311,40 @@ mod tests {
             assert_eq!(f(i), 0.0);
         }
         assert_eq!([f(9), f(13), f(17)], [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_real_sensor_is_read_as_a_controller_pointing_at_the_screen() {
+        // Held upright (a handheld console facing the player): its y is up,
+        // its -z forward.
+        let axes = pose_from_gravity([0.0, -1.0, 0.0]).unwrap();
+        let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+        assert!(close(axes[0], [1.0, 0.0, 0.0]), "{axes:?}");
+        assert!(close(axes[1], [0.0, 0.0, 1.0]), "{axes:?}");
+        assert!(close(axes[2], [0.0, -1.0, 0.0]), "{axes:?}");
+        assert!(close(pose_from_gravity([0.0, 0.0, -1.0]).unwrap()[2], [0.0, 0.0, 1.0]));
+        let mut mem = GuestMemory::new().unwrap();
+        let shm = 0x10_0000;
+        mem.map(shm, 0x40000, state::SHARED, perm::RW).unwrap();
+        let mut m = Motion::default();
+        let g = Some([0.0, -1.0, 0.0]);
+        m.write(&mut mem, shm, MotionIn { gravity: g, ..Default::default() }, &[SIXAXIS_HANDHELD]);
+        // Upright, turned right about its own y (the world's up): the
+        // pointing controller turns right about its z.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        m.write(&mut mem, shm, MotionIn { gravity: g, turned: [0.0, -0.01, 0.0], ..Default::default() }, &[SIXAXIS_HANDHELD]);
+        assert!((m.turned[2] + 0.01).abs() < 1e-4, "{:?}", m.turned);
+        assert!(m.turned[0].abs() < 1e-5 && m.turned[1].abs() < 1e-5, "{:?}", m.turned);
+        // Its top tipped back (about its x): the pointer goes up.
+        let before = m.turned;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        m.write(&mut mem, shm, MotionIn { gravity: g, turned: [0.02, 0.0, 0.0], ..Default::default() }, &[SIXAXIS_HANDHELD]);
+        assert!((m.turned[0] - before[0] - 0.02).abs() < 1e-4, "{:?}", m.turned);
+        // The mouse turns it about the world's up too.
+        let before = m.turned;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        m.write(&mut mem, shm, MotionIn { gravity: g, pointer: [0.0, -0.01], ..Default::default() }, &[SIXAXIS_HANDHELD]);
+        assert!((m.turned[2] - before[2] + 0.01).abs() < 2e-3, "{:?}", m.turned);
     }
 
     /// A game without full controllers or Joy-Con pairs (Pokémon: Let's Go,

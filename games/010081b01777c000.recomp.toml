@@ -1,0 +1,26 @@
+# Theatrhythm Final Bar Line 1.0.5 (update v327680): recompile settings, used
+# by `swrc recomp` for this title id.
+#
+# A Unity (IL2CPP) game, as Sports Story and Shining Pearl: its C# methods end
+# with a call to a throw helper that never returns, padded with nops to the
+# next method, which often only the method tables point at.
+end_at_starts = true
+end_at_padded_starts = true
+# Its main module is 148 MB: the relocation tables' offsets of its data (from
+# 0x8000000 up) read as code addresses, a start every 8 bytes over megabytes.
+scan_skips_relocs = true
+
+# A sine table lookup by quadrant (main): `ldrb` from the 4-byte table at
+# 0xec05df4 (x0: 0, 31, 14, 47), offsets in words from 0x80d392c.
+[[jump_tables]]
+branch = 0x80d3868
+targets = [0x80d392c, 0x80d39a8, 0x80d3964, 0x80d39e8]
+[[jump_tables]]
+branch = 0x80d38ac
+targets = [0x80d392c, 0x80d39a8, 0x80d3964, 0x80d39e8]
+[[jump_tables]]
+branch = 0x80d38e8
+targets = [0x80d392c, 0x80d39a8, 0x80d3964, 0x80d39e8]
+[[jump_tables]]
+branch = 0x80d3928
+targets = [0x80d392c, 0x80d39a8, 0x80d3964, 0x80d39e8]

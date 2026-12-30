@@ -657,9 +657,11 @@ pub(crate) mod tests {
             entry_points: Vec::new(),
             init_entries: Vec::new(),
             landing_pads: Vec::new(),
+            reloc_tables: Vec::new(),
             imports: Vec::new(),
             relocs_applied: 0,
             relocs_unhandled: BTreeMap::new(),
+            reloc_slots: Vec::new(),
             modules: vec![ModuleLayout {
                 name: "main".into(),
                 base,

@@ -1,0 +1,41 @@
+# Pikmin 4: the game profile (docs/process.md). Not read by the tools yet
+# (see the roadmap). 29 December 2026: moved to the 2.0.1 update (the
+# version Pluckomp supports); 2.0.0 played on the PC from the title into
+# Olimar's prologue at 17-30 fps. An
+# Unreal Engine 4.26 game: 64 GB alias region and the Unreal GPU settings
+# (quirks.rs unreal_engine), one npad style per controller, the demo's save
+# only when there is one; recompile settings in
+# games/0100b7c00933a000.recomp.toml. Steam Deck untested.
+
+title_id = "0100B7C00933A000"
+name = "Pikmin 4"
+versions = ["2.0.1"]
+tested_version = "2.0.1"
+
+[[checkpoint]]
+name = "Boot: the title (about a minute of loading first)"
+status = "pass"
+
+[[checkpoint]]
+name = "A new game: activity level, the opening story, Olimar's prologue"
+status = "pass"
+
+[[checkpoint]]
+name = "The autosave and Continue"
+status = "pass"
+
+[[checkpoint]]
+name = "Steady 30 fps in 3D scenes"
+status = "fail"
+
+[[checkpoint]]
+name = "Tutorial videos"
+status = "fail"
+
+[[checkpoint]]
+name = "The Rescue Corps, the first area"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

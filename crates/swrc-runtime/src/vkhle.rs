@@ -1302,6 +1302,418 @@ pub fn set_split_passes(on: bool) {
 
 /// Buffer descriptor arrays indexed per vertex or per pixel.
 ///
+/// R4G4_UNORM_PACK8 textures where the GPU can't sample them.
+///
+/// Super Mario 64 in Super Mario 3D All-Stars keeps the N64's 4-bit
+/// intensity+alpha textures (IA4) as linear R4G4_UNORM_PACK8 images that it
+/// writes itself through mapped memory (a view swizzled RRRG). It asks
+/// whether the GPU takes the format and makes the image anyway. AMD's GPUs
+/// (the Steam Deck, RADV) have no R4G4: RADV makes the image without a word
+/// and sampling it gave 1.0, so the title's Mario head (shade blended to the
+/// primitive colour by such a texture) came out plain white.
+///
+/// On such a GPU the game's image is made R8_UNORM instead (the same bytes
+/// per texel, so its memory and row pitch are what the game expects), and a
+/// twin R4G4B4A4_UNORM_PACK16 linear image in memory of our own is what its
+/// views see: each byte RRRRGGGG of the game's texel becomes the 16-bit
+/// RRRRGGGG00000000 (R and G in the same nibbles; B and A 0, which the
+/// game's swizzles don't read). The twins are filled from the game's bytes
+/// before every submission (only images whose bytes changed); barriers on a
+/// game image are repeated on its twin. The game is told R4G4B4A4's
+/// features for R4G4. SWRC_VKHLE_R4G4=1 does it on any GPU (to test it on
+/// one that has the format), =0 never.
+mod r4g4 {
+    use super::{d, inst, report};
+    use ash::vk::Handle;
+    use ash::vk;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct Twin {
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+        ptr: *mut u8,
+        pitch: u64,
+        offset: u64,
+        width: u32,
+        height: u32,
+        /// The game's image's row pitch, and where its texels are in guest
+        /// memory once bound.
+        game_pitch: u64,
+        game_at: Option<u64>,
+        last: Vec<u8>,
+    }
+    unsafe impl Send for Twin {}
+
+    static TWINS: Mutex<Option<HashMap<u64, Twin>>> = Mutex::new(None);
+    /// Set once there is a twin (nothing to look up before).
+    static ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub fn needed() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| match std::env::var("SWRC_VKHLE_R4G4").ok().as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => {
+                let i = inst();
+                let p = unsafe { i.instance.get_physical_device_format_properties(i.physical, vk::Format::R4G4_UNORM_PACK8) };
+                !p.linear_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+            }
+        })
+    }
+
+    /// The format the game is told about for `f`.
+    pub fn told(f: vk::Format) -> vk::Format {
+        if f == vk::Format::R4G4_UNORM_PACK8 && needed() { vk::Format::R4G4B4A4_UNORM_PACK16 } else { f }
+    }
+
+    /// Before vkCreateImage: whether this image is one of them (then it's
+    /// made R8_UNORM).
+    pub fn wants(ci: &mut vk::ImageCreateInfo) -> bool {
+        if ci.format != vk::Format::R4G4_UNORM_PACK8 || !needed() {
+            return false;
+        }
+        if ci.tiling != vk::ImageTiling::LINEAR || ci.image_type != vk::ImageType::TYPE_2D || ci.mip_levels != 1 || ci.array_layers != 1 {
+            report(&format!("R4G4 image this GPU can't sample, not linear 2D ({:?} {:?} mips {} layers {}): left as it is", ci.tiling, ci.image_type, ci.mip_levels, ci.array_layers));
+            return false;
+        }
+        ci.format = vk::Format::R8_UNORM;
+        true
+    }
+
+    /// After the game's image is made: its twin.
+    pub unsafe fn made(image: u64, ci: &vk::ImageCreateInfo) {
+        let dv = d();
+        let tci = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R4G4B4A4_UNORM_PACK16)
+            .extent(vk::Extent3D { width: ci.extent.width, height: ci.extent.height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::LINEAR)
+            .usage(vk::ImageUsageFlags::SAMPLED)
+            .initial_layout(vk::ImageLayout::PREINITIALIZED);
+        let made = (|| unsafe {
+            let timg = dv.create_image(&tci, None).ok()?;
+            let req = dv.get_image_memory_requirements(timg);
+            let Some(ty) = super::memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT) else {
+                dv.destroy_image(timg, None);
+                return None;
+            };
+            let Ok(mem) = dv.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None) else {
+                dv.destroy_image(timg, None);
+                return None;
+            };
+            if dv.bind_image_memory(timg, mem, 0).is_err() {
+                dv.destroy_image(timg, None);
+                dv.free_memory(mem, None);
+                return None;
+            }
+            let Ok(ptr) = dv.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) else {
+                dv.destroy_image(timg, None);
+                dv.free_memory(mem, None);
+                return None;
+            };
+            std::ptr::write_bytes(ptr as *mut u8, 0, req.size as usize);
+            let sub = vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, array_layer: 0 };
+            let tl = dv.get_image_subresource_layout(timg, sub);
+            let gl = dv.get_image_subresource_layout(vk::Image::from_raw(image), sub);
+            Some(Twin {
+                image: timg,
+                memory: mem,
+                ptr: ptr as *mut u8,
+                pitch: tl.row_pitch,
+                offset: tl.offset,
+                width: ci.extent.width,
+                height: ci.extent.height,
+                game_pitch: gl.row_pitch,
+                game_at: None,
+                last: Vec::new(),
+            })
+        })();
+        match made {
+            Some(t) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| report("this GPU can't sample R4G4 textures: they are shown through R4G4B4A4 copies"));
+                ANY.store(true, std::sync::atomic::Ordering::Relaxed);
+                TWINS.lock().unwrap().get_or_insert_with(HashMap::new).insert(image, t);
+            }
+            None => report("R4G4 image: no copy could be made for it"),
+        }
+    }
+
+    /// vkBindImageMemory of a game image: where its texels are.
+    pub fn bound(image: u64, at: Option<u64>) {
+        if let Some(t) = TWINS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&image)) {
+            t.game_at = at;
+            t.last.clear();
+            if at.is_none() {
+                report("R4G4 image bound to memory the CPU can't see: its copy stays empty");
+            }
+        }
+    }
+
+    /// The twin of a game image, for its views and barriers.
+    pub fn twin(image: u64) -> Option<vk::Image> {
+        if !ANY.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        TWINS.lock().unwrap().as_ref().and_then(|m| m.get(&image)).map(|t| t.image)
+    }
+
+    pub unsafe fn destroyed(image: u64) {
+        if !ANY.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if let Some(t) = TWINS.lock().unwrap().as_mut().and_then(|m| m.remove(&image)) {
+            unsafe {
+                d().destroy_image(t.image, None);
+                d().free_memory(t.memory, None);
+            }
+        }
+    }
+
+    /// R4G4 texels (RRRRGGGG, rows `pitch` bytes apart) as R4G4B4A4 ones
+    /// (RRRRGGGG00000000, little-endian u16, rows `tpitch` apart).
+    fn fill(src: &[u8], pitch: usize, dst: &mut [u8], tpitch: usize, w: usize, h: usize) {
+        for y in 0..h {
+            let row = &src[y * pitch..][..w];
+            let out = &mut dst[y * tpitch..][..2 * w];
+            for (x, &b) in row.iter().enumerate() {
+                out[2 * x..2 * x + 2].copy_from_slice(&((b as u16) << 8).to_le_bytes());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn texels_keep_their_nibbles() {
+        // 2x2, game rows 4 bytes apart, twin rows 8 bytes apart.
+        let src = [0xA5, 0x0F, 0xEE, 0xEE, 0xF0, 0x12, 0xEE, 0xEE];
+        let mut dst = [0u8; 12];
+        fill(&src, 4, &mut dst, 8, 2, 2);
+        let px = |o: usize| u16::from_le_bytes([dst[o], dst[o + 1]]);
+        // R4G4B4A4: R in bits 15:12, G in 11:8.
+        assert_eq!((px(0) >> 12, (px(0) >> 8) & 15, px(0) & 0xff), (0xA, 0x5, 0));
+        assert_eq!((px(2) >> 12, (px(2) >> 8) & 15), (0x0, 0xF));
+        assert_eq!((px(8) >> 12, (px(8) >> 8) & 15), (0xF, 0x0));
+        assert_eq!((px(10) >> 12, (px(10) >> 8) & 15), (0x1, 0x2));
+        assert_eq!(&dst[4..8], &[0, 0, 0, 0]);
+    }
+
+    /// Before a submission: every twin whose game bytes changed is filled
+    /// again. `m` is guest memory's base.
+    pub unsafe fn refresh(m: *const u8) {
+        if !ANY.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let mut l = TWINS.lock().unwrap();
+        let Some(map) = l.as_mut() else { return };
+        for t in map.values_mut() {
+            let Some(at) = t.game_at else { continue };
+            let (w, h) = (t.width as usize, t.height as usize);
+            let rows = unsafe { std::slice::from_raw_parts(m.add(at as usize), (h - 1) * t.game_pitch as usize + w) };
+            if t.last.as_slice() == rows {
+                continue;
+            }
+            let dst = unsafe { std::slice::from_raw_parts_mut(t.ptr.add(t.offset as usize), (h - 1) * t.pitch as usize + 2 * w) };
+            fill(rows, t.game_pitch as usize, dst, t.pitch as usize, w, h);
+            t.last.clear();
+            t.last.extend_from_slice(rows);
+        }
+    }
+}
+
+/// Debugging: SWRC_VKHLE_DRAWLOG=<first>-<last> lists every draw recorded
+/// while frames first..=last are made (frames counted by presents): the
+/// pipeline (numbered in creation order, with its state logged when made),
+/// the push constants and descriptor sets in effect. SWRC_VKHLE_SKIP=<n>,..
+/// leaves out the draws of those pipelines (to find which pipeline draws
+/// something). Comparing two GPUs' lists shows where a game's path differs.
+pub(crate) mod drawlog {
+    use ash::vk;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct St {
+        range: Option<(u64, u64)>,
+        skip: Vec<u64>,
+        /// pipeline handle -> creation number
+        pipes: HashMap<u64, u64>,
+        next: u64,
+        /// per command buffer: bound pipeline, push constants (offset -> bytes), sets
+        bound: HashMap<u64, u64>,
+        push: HashMap<u64, Vec<u8>>,
+        sets: HashMap<u64, String>,
+    }
+    static ST: Mutex<Option<St>> = Mutex::new(None);
+    pub static FRAME: AtomicU64 = AtomicU64::new(0);
+
+    pub fn active() -> bool {
+        on()
+    }
+
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("SWRC_VKHLE_DRAWLOG").is_some() || std::env::var_os("SWRC_VKHLE_SKIP").is_some())
+    }
+
+    fn with<R>(f: impl FnOnce(&mut St) -> R) -> R {
+        let mut g = ST.lock().unwrap();
+        let st = g.get_or_insert_with(|| {
+            let range = std::env::var("SWRC_VKHLE_DRAWLOG").ok().and_then(|s| {
+                let (a, b) = s.split_once('-')?;
+                Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+            });
+            let skip = std::env::var("SWRC_VKHLE_SKIP").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
+            St { range, skip, pipes: HashMap::new(), next: 0, bound: HashMap::new(), push: HashMap::new(), sets: HashMap::new() }
+        });
+        f(st)
+    }
+
+    fn logging(st: &St) -> bool {
+        let f = FRAME.load(Ordering::Relaxed);
+        st.range.is_some_and(|(a, b)| f >= a && f <= b)
+    }
+
+    pub fn presented() {
+        if on() {
+            FRAME.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub unsafe fn pipeline(handle: u64, ci: &vk::GraphicsPipelineCreateInfo) {
+        if !on() {
+            return;
+        }
+        let n = with(|st| {
+            let n = st.next;
+            st.next += 1;
+            st.pipes.insert(handle, n);
+            n
+        });
+        let mut s = format!("[drawlog] pipeline {n} ({handle:#x}):");
+        unsafe {
+            for st in std::slice::from_raw_parts(ci.p_stages, ci.stage_count as usize) {
+                if let Some(sp) = st.p_specialization_info.as_ref() {
+                    let d = std::slice::from_raw_parts(sp.p_data as *const u8, sp.data_size);
+                    let e = std::slice::from_raw_parts(sp.p_map_entries, sp.map_entry_count as usize);
+                    let e: Vec<_> = e.iter().map(|e| (e.constant_id, e.offset, e.size)).collect();
+                    s += &format!(" {:?} spec {e:?} {d:02x?}", st.stage);
+                }
+            }
+            if let Some(r) = ci.p_rasterization_state.as_ref() {
+                s += &format!(" cull {:?} front {:?} bias {} ({} {} {}) clamp {} discard {}", r.cull_mode, r.front_face, r.depth_bias_enable, r.depth_bias_constant_factor, r.depth_bias_clamp, r.depth_bias_slope_factor, r.depth_clamp_enable, r.rasterizer_discard_enable);
+            }
+            if let Some(d) = ci.p_depth_stencil_state.as_ref() {
+                s += &format!(" depth test {} write {} {:?} stencil {} front {:?}", d.depth_test_enable, d.depth_write_enable, d.depth_compare_op, d.stencil_test_enable, d.front);
+            }
+            if let Some(b) = ci.p_color_blend_state.as_ref() {
+                s += &format!(" logic {} {:?}", b.logic_op_enable, b.logic_op);
+                for a in std::slice::from_raw_parts(b.p_attachments, b.attachment_count as usize) {
+                    s += &format!(" blend {} {:?} {:?} {:?} / {:?} {:?} {:?} mask {:?}", a.blend_enable, a.src_color_blend_factor, a.dst_color_blend_factor, a.color_blend_op, a.src_alpha_blend_factor, a.dst_alpha_blend_factor, a.alpha_blend_op, a.color_write_mask);
+                }
+            }
+            if let Some(ia) = ci.p_input_assembly_state.as_ref() {
+                s += &format!(" {:?}", ia.topology);
+            }
+            if let Some(ms) = ci.p_multisample_state.as_ref() {
+                s += &format!(" samples {:?} a2c {}", ms.rasterization_samples, ms.alpha_to_coverage_enable);
+            }
+            if let Some(ds) = ci.p_dynamic_state.as_ref() {
+                s += &format!(" dynamic {:?}", std::slice::from_raw_parts(ds.p_dynamic_states, ds.dynamic_state_count as usize));
+            }
+        }
+        eprintln!("{s}");
+    }
+
+    pub fn bind_pipeline(cb: u64, p: u64) {
+        if on() {
+            with(|st| st.bound.insert(cb, p));
+        }
+    }
+
+    pub unsafe fn push_constants(cb: u64, offset: u32, data: *const u8, size: u32) {
+        if !on() {
+            return;
+        }
+        with(|st| {
+            let v = st.push.entry(cb).or_default();
+            let end = (offset + size) as usize;
+            if v.len() < end {
+                v.resize(end, 0);
+            }
+            unsafe { std::ptr::copy_nonoverlapping(data, v[offset as usize..].as_mut_ptr(), size as usize) };
+        });
+    }
+
+    pub unsafe fn sets(cb: u64, first: u32, sets: &[u64], dynamic: &[u32]) {
+        if !on() {
+            return;
+        }
+        with(|st| {
+            if logging(st) {
+                st.sets.insert(cb, format!("first {first} {sets:x?} dyn {dynamic:x?}"));
+            }
+        });
+    }
+
+    /// Whether to record the draw (false: left out).
+    pub fn draw(cb: u64, what: &str) -> bool {
+        if !on() {
+            return true;
+        }
+        with(|st| {
+            let p = st.bound.get(&cb).copied().unwrap_or(0);
+            let n = st.pipes.get(&p).copied().unwrap_or(u64::MAX);
+            if logging(st) {
+                let push = st.push.get(&cb).map(|v| {
+                    v.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c.get(1).copied().unwrap_or(0), c.get(2).copied().unwrap_or(0), c.get(3).copied().unwrap_or(0)]))).collect::<Vec<_>>().join(" ")
+                });
+                eprintln!(
+                    "[drawlog] f{} cb {cb:#x} pipe {n} {what} sets [{}] push [{}]",
+                    FRAME.load(Ordering::Relaxed),
+                    st.sets.get(&cb).map(|s| s.as_str()).unwrap_or(""),
+                    push.unwrap_or_default()
+                );
+            }
+            !st.skip.contains(&n)
+        })
+    }
+}
+
+/// 24-bit depth as 32-bit float depth, on request (SWRC_DEPTH32=1, as for
+/// the NVN path in vk/target.rs). AMD's GPUs (the Steam Deck) can't draw into
+/// D24_UNORM_S8_UINT or X8_D24_UNORM_PACK32, and RADV makes such an image
+/// anyway, without a word. Super Mario 64 in Super Mario 3D All-Stars uses a
+/// D24S8 depth buffer (stencil for its decals) without asking; on the Deck it
+/// draws right all the same, so this is left off. With it on, images, image
+/// views and render pass attachments of those formats are made
+/// D32_SFLOAT_S8_UINT / D32_SFLOAT, and the game is told the float formats'
+/// features for them (only depth buffers: no game copies their bytes so far).
+mod depth24 {
+    use ash::vk;
+
+    fn needed() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::env_flag!("SWRC_DEPTH32"))
+    }
+
+    /// The host's format for a game's format.
+    pub fn host(f: vk::Format) -> vk::Format {
+        let h = match f {
+            vk::Format::D24_UNORM_S8_UINT if needed() => vk::Format::D32_SFLOAT_S8_UINT,
+            vk::Format::X8_D24_UNORM_PACK32 if needed() => vk::Format::D32_SFLOAT,
+            _ => return f,
+        };
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| super::report(&format!("SWRC_DEPTH32: {f:?} is made {h:?}")));
+        h
+    }
+}
+
 /// Super Mario Galaxy's emulator keeps the console's matrix memory in four
 /// uniform buffers (an array of descriptors, 16 matrix rows each) and picks
 /// the buffer with each vertex's matrix index: a skinned model's vertices
@@ -1623,6 +2035,405 @@ pub(crate) mod inputs {
     }
 }
 
+/// Vertex formats the host's driver can't fetch.
+///
+/// Super Mario Galaxy (hagi, a GameCube/Wii emulator) feeds the console's
+/// GX vertex data as it is: positions and normals as R16G16B16_SSCALED or
+/// R8G8B8_SSCALED, colours and texture coordinates as other USCALED/SSCALED
+/// formats. The console's GPU fetches them all. Drivers may leave SCALED
+/// formats out (VERTEX_BUFFER_BIT not set), as AMD's own Windows driver
+/// does on newer Radeons; the draws then read garbage and most of the level
+/// isn't drawn. Where the host lacks a SCALED format, the attribute is read
+/// as its integer twin (USCALED -> UINT, SSCALED -> SINT; same bits, same
+/// value) and the vertex shader converts it to float right after the load.
+/// A three-component twin the host lacks too is read as the four-component
+/// one (the fourth value comes from the next bytes; a vec4 input gets 1.0
+/// back in .w). The game is told the SCALED formats it can use.
+///
+/// Only hosts that lack a format are affected; SWRC_VKHLE_EMULATE_SCALED=1
+/// does it for every SCALED format on any GPU (=3 also treats the
+/// three-component integer formats as missing), to test the path on NVIDIA.
+pub(crate) mod vfmt {
+    use super::*;
+
+    const SCALED: [i32; 16] = [11, 12, 18, 19, 25, 26, 32, 33, 39, 40, 46, 47, 72, 73, 79, 80];
+
+    fn force() -> u8 {
+        match std::env::var("SWRC_VKHLE_EMULATE_SCALED").ok().as_deref() {
+            Some("1") => 1,
+            Some("3") => 3,
+            _ => 0,
+        }
+    }
+
+    /// 8- or 16-bit format: (components, kind 0..7 = UNORM SNORM USCALED
+    /// SSCALED UINT SINT SRGB/SFLOAT, widened four-component twin offset).
+    fn info(r: i32) -> Option<(u32, i32, i32)> {
+        if (9..=50).contains(&r) {
+            let (block, kind) = ((r - 9) / 7, (r - 9) % 7);
+            let comps = [1, 2, 3, 3, 4, 4][block as usize];
+            Some((comps, kind, 14))
+        } else if (70..=97).contains(&r) {
+            let (block, kind) = ((r - 70) / 7, (r - 70) % 7);
+            Some((block as u32 + 1, kind, 7))
+        } else {
+            None
+        }
+    }
+
+    pub fn is_scaled(f: vk::Format) -> bool {
+        SCALED.contains(&f.as_raw())
+    }
+
+    fn host_fetches(f: vk::Format) -> bool {
+        static CACHE: Mutex<Option<HashMap<i32, bool>>> = Mutex::new(None);
+        let r = f.as_raw();
+        let lvl = force();
+        if lvl >= 1 && is_scaled(f) {
+            return false;
+        }
+        if lvl >= 3 && matches!(info(r), Some((3, 4 | 5, _))) {
+            return false;
+        }
+        *CACHE.lock().unwrap().get_or_insert_with(HashMap::new).entry(r).or_insert_with(|| {
+            let p = unsafe { inst().instance.get_physical_device_format_properties(inst().physical, f) };
+            p.buffer_features.contains(vk::FormatFeatureFlags::VERTEX_BUFFER)
+        })
+    }
+
+    /// The format read instead, signed, and whether it was widened to four
+    /// components; None when the host fetches the format or it can't be helped.
+    pub fn replacement(f: vk::Format) -> Option<(vk::Format, bool, bool)> {
+        if !is_scaled(f) || host_fetches(f) {
+            return None;
+        }
+        let (comps, kind, wide) = info(f.as_raw())?;
+        let twin = vk::Format::from_raw(f.as_raw() + 2);
+        let signed = kind == 3;
+        if host_fetches(twin) {
+            return Some((twin, signed, false));
+        }
+        let w = vk::Format::from_raw(twin.as_raw() + wide);
+        (comps == 3 && host_fetches(w)).then_some((w, signed, true))
+    }
+
+    /// Whether any SCALED format needs this (the shaders are kept then).
+    pub fn needed() -> bool {
+        static N: OnceLock<bool> = OnceLock::new();
+        *N.get_or_init(|| {
+            let missing: Vec<_> = SCALED.iter().map(|&r| vk::Format::from_raw(r)).filter(|&f| !host_fetches(f)).collect();
+            if !missing.is_empty() {
+                let how: Vec<_> = missing.iter().map(|&f| format!("{f:?} -> {:?}", replacement(f).map(|r| r.0))).collect();
+                report(&format!("the GPU can't fetch these vertex formats; read as integers and converted in the shaders: {}", how.join(", ")));
+            }
+            !missing.is_empty()
+        })
+    }
+
+    /// What the game is told: SCALED formats this emulates are fetchable.
+    pub fn told(f: vk::Format, mut p: vk::FormatProperties) -> vk::FormatProperties {
+        if replacement(f).is_some() {
+            p.buffer_features |= vk::FormatFeatureFlags::VERTEX_BUFFER;
+        }
+        p
+    }
+
+    static WORDS: Mutex<Option<HashMap<u64, Vec<u32>>>> = Mutex::new(None);
+
+    pub fn module(handle: u64, words: &[u32]) {
+        if needed() && words.len() > 5 && words.get(5).is_some() && has_vertex_entry(words) {
+            WORDS.lock().unwrap().get_or_insert_with(HashMap::new).insert(handle, words.to_vec());
+        }
+    }
+
+    pub fn forget(handle: u64) {
+        if let Some(m) = WORDS.lock().unwrap().as_mut() {
+            m.remove(&handle);
+        }
+    }
+
+    fn has_vertex_entry(w: &[u32]) -> bool {
+        let mut i = 5;
+        while i < w.len() {
+            let n = (w[i] >> 16) as usize;
+            if n == 0 {
+                return false;
+            }
+            if w[i] & 0xffff == 15 && n >= 3 && w[i + 1] == 0 {
+                return true;
+            }
+            i += n;
+        }
+        false
+    }
+
+    /// Replaces the formats of `attrs` that need it and makes the vertex
+    /// shader that reads them as integers. Returns the new module (destroy it
+    /// after the pipeline is made), or None when nothing changed.
+    pub fn fix(vs: u64, attrs: &mut [vk::VertexInputAttributeDescription]) -> Option<vk::ShaderModule> {
+        let mut locs = Vec::new();
+        for a in attrs.iter() {
+            if let Some((f, signed, wide)) = replacement(a.format) {
+                locs.push((a.location, signed, wide, f));
+            } else if !host_fetches(a.format) {
+                static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+                let mut said = SAID.lock().unwrap();
+                if !said.contains(&a.format.as_raw()) {
+                    said.push(a.format.as_raw());
+                    report(&format!("vertex format {:?} isn't fetched by the GPU and has no stand-in", a.format));
+                }
+            }
+        }
+        if locs.is_empty() {
+            return None;
+        }
+        let words = WORDS.lock().unwrap().as_ref()?.get(&vs)?.clone();
+        let spec: Vec<_> = locs.iter().map(|&(l, s, w, _)| (l, s, w)).collect();
+        let Some(p) = patch(&words, &spec) else {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| report("a vertex shader's inputs couldn't be rewritten for integer formats; its formats are left (said once)"));
+            return None;
+        };
+        let ci = vk::ShaderModuleCreateInfo::default().code(&p);
+        let mut m = vk::ShaderModule::null();
+        let r = unsafe { (d().fp_v1_0().create_shader_module)(d().handle(), &ci, std::ptr::null(), &mut m) };
+        if r != vk::Result::SUCCESS {
+            report(&format!("vkCreateShaderModule (integer vertex inputs): {r}"));
+            return None;
+        }
+        for a in attrs.iter_mut() {
+            if let Some(&(_, _, _, f)) = locs.iter().find(|x| x.0 == a.location) {
+                a.format = f;
+            }
+        }
+        Some(m)
+    }
+
+    /// Whether word `k` of an instruction in a function body is a literal,
+    /// not an id (the ones that would make an input look used otherwise).
+    fn literal(op: u32, k: usize) -> bool {
+        match op {
+            12 => k == 4,                // OpExtInst: the instruction number
+            61 => k >= 4,                // OpLoad: memory operands
+            62 => k >= 3,                // OpStore: memory operands
+            79 => k >= 5,                // OpVectorShuffle: components
+            81 => k >= 4,                // OpCompositeExtract: indices
+            82 => k >= 5,                // OpCompositeInsert: indices
+            246 => k >= 3,               // OpLoopMerge: control
+            247 => k >= 2,               // OpSelectionMerge: control
+            251 => k >= 3 && k % 2 == 1, // OpSwitch: case values
+            _ => false,
+        }
+    }
+
+    /// The vertex shader with the inputs at these locations read as 32-bit
+    /// integers (signed or not) and converted to float after each load;
+    /// `wide` puts 1.0 back in .w of a vec4. None if an input is used in a
+    /// way this doesn't handle.
+    pub fn patch(words: &[u32], locs: &[(u32, bool, bool)]) -> Option<Vec<u32>> {
+        if words.len() < 5 || words[0] != 0x0723_0203 {
+            return None;
+        }
+        let mut bound = words[3];
+        let mut fresh = || {
+            bound += 1;
+            bound - 1
+        };
+        // Pass 1: what's declared.
+        let mut loc_of: HashMap<u32, u32> = HashMap::new();
+        let mut ints: HashMap<(u32, u32), u32> = HashMap::new(); // (width, signed) -> id
+        let mut floats: HashMap<u32, u32> = HashMap::new(); // id -> width
+        let mut vecs: HashMap<(u32, u32), u32> = HashMap::new(); // (component, n) -> id
+        let mut vec_of: HashMap<u32, (u32, u32)> = HashMap::new();
+        let mut ptrs: HashMap<(u32, u32), u32> = HashMap::new(); // (storage, pointee) -> id
+        let mut ptr_of: HashMap<u32, (u32, u32)> = HashMap::new();
+        let mut consts: HashMap<(u32, u32), u32> = HashMap::new(); // (type, value) -> id
+        let mut inputs: HashMap<u32, (u32, usize)> = HashMap::new(); // var -> (pointer type, at)
+        let mut first_fn = None;
+        let mut i = 5;
+        while i < words.len() {
+            let n = (words[i] >> 16) as usize;
+            let op = words[i] & 0xffff;
+            if n == 0 || i + n > words.len() {
+                return None;
+            }
+            let w = &words[i..i + n];
+            match op {
+                71 if n >= 4 && w[2] == 30 => {
+                    loc_of.insert(w[1], w[3]);
+                }
+                21 if n >= 4 => {
+                    ints.entry((w[2], w[3])).or_insert(w[1]);
+                }
+                22 if n >= 3 => {
+                    floats.insert(w[1], w[2]);
+                }
+                23 if n >= 4 => {
+                    vecs.entry((w[2], w[3])).or_insert(w[1]);
+                    vec_of.insert(w[1], (w[2], w[3]));
+                }
+                32 if n >= 4 => {
+                    ptrs.entry((w[2], w[3])).or_insert(w[1]);
+                    ptr_of.insert(w[1], (w[2], w[3]));
+                }
+                43 if n == 4 => {
+                    consts.entry((w[1], w[3])).or_insert(w[2]);
+                }
+                59 if n >= 4 && w[3] == 1 => {
+                    inputs.insert(w[2], (w[1], i));
+                }
+                54 => {
+                    first_fn = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+            i += n;
+        }
+        let first_fn = first_fn?;
+        // The variables to change and their new types.
+        struct Var {
+            float_ty: u32,
+            float_scalar: u32,
+            int_ty: u32,
+            int_scalar: u32,
+            ptr_scalar: u32,
+            signed: bool,
+            one: Option<u32>,
+        }
+        let mut extra: Vec<u32> = Vec::new();
+        let mut moved: HashMap<usize, ()> = HashMap::new();
+        let mut vars: HashMap<u32, Var> = HashMap::new();
+        for &(loc, signed, wide) in locs {
+            let Some((&var, &(pt, at))) = inputs.iter().find(|(v, _)| loc_of.get(v) == Some(&loc)) else { continue };
+            let &(_, pointee) = ptr_of.get(&pt)?;
+            let (fs, nc) = match vec_of.get(&pointee) {
+                Some(&(c, nc)) => (c, nc),
+                None => (pointee, 1),
+            };
+            if floats.get(&fs) != Some(&32) {
+                return None;
+            }
+            let s = signed as u32;
+            let is = match ints.get(&(32, s)) {
+                Some(&id) => id,
+                None => {
+                    let id = fresh();
+                    extra.extend_from_slice(&[(4 << 16) | 21, id, 32, s]);
+                    ints.insert((32, s), id);
+                    id
+                }
+            };
+            let it = if nc == 1 {
+                is
+            } else {
+                match vecs.get(&(is, nc)) {
+                    Some(&id) => id,
+                    None => {
+                        let id = fresh();
+                        extra.extend_from_slice(&[(4 << 16) | 23, id, is, nc]);
+                        vecs.insert((is, nc), id);
+                        id
+                    }
+                }
+            };
+            let mut ptr = |pointee: u32, extra: &mut Vec<u32>| match ptrs.get(&(1, pointee)) {
+                Some(&id) => id,
+                None => {
+                    let id = fresh();
+                    extra.extend_from_slice(&[(4 << 16) | 32, id, 1, pointee]);
+                    ptrs.insert((1, pointee), id);
+                    id
+                }
+            };
+            let pv = ptr(it, &mut extra);
+            let ps = ptr(is, &mut extra);
+            let one = if wide && nc == 4 {
+                Some(match consts.get(&(fs, 0x3f80_0000)) {
+                    Some(&id) => id,
+                    None => {
+                        let id = fresh();
+                        extra.extend_from_slice(&[(4 << 16) | 43, fs, id, 0x3f80_0000]);
+                        consts.insert((fs, 0x3f80_0000), id);
+                        id
+                    }
+                })
+            } else {
+                None
+            };
+            let n = (words[at] >> 16) as usize;
+            let mut v = words[at..at + n].to_vec();
+            v[1] = pv;
+            moved.insert(at, ());
+            extra.extend_from_slice(&v);
+            vars.insert(var, Var { float_ty: pointee, float_scalar: fs, int_ty: it, int_scalar: is, ptr_scalar: ps, signed, one });
+        }
+        if vars.is_empty() {
+            return None;
+        }
+        // Pass 2: copy, moving the variables after the new types, and convert each load.
+        let mut out: Vec<u32> = Vec::with_capacity(words.len() + extra.len() + 64);
+        out.extend_from_slice(&words[..5]);
+        let mut i = 5;
+        while i < first_fn {
+            let n = (words[i] >> 16) as usize;
+            if !moved.contains_key(&i) {
+                out.extend_from_slice(&words[i..i + n]);
+            }
+            i += n;
+        }
+        out.extend_from_slice(&extra);
+        // Pointers into the changed inputs: id -> (variable, whole vector?).
+        let mut derived: HashMap<u32, (u32, bool)> = vars.keys().map(|&v| (v, (v, true))).collect();
+        while i < words.len() {
+            let n = (words[i] >> 16) as usize;
+            let op = words[i] & 0xffff;
+            let w = &words[i..i + n];
+            match op {
+                65 | 66 if n >= 4 && derived.contains_key(&w[3]) => {
+                    let (var, _) = derived[&w[3]];
+                    let v = &vars[&var];
+                    if v.one.is_some() || n != 5 {
+                        return None; // a component of a vec4 that gets .w back, or a deeper chain
+                    }
+                    let mut c = w.to_vec();
+                    c[1] = v.ptr_scalar;
+                    out.extend_from_slice(&c);
+                    derived.insert(w[2], (var, false));
+                }
+                61 if n >= 4 && derived.contains_key(&w[3]) => {
+                    let (var, whole) = derived[&w[3]];
+                    let v = &vars[&var];
+                    let tmp = fresh();
+                    let mut l = w.to_vec();
+                    l[1] = if whole { v.int_ty } else { v.int_scalar };
+                    l[2] = tmp;
+                    out.extend_from_slice(&l);
+                    let conv = if v.signed { 111 } else { 112 };
+                    let fty = if whole { v.float_ty } else { v.float_scalar };
+                    match (whole, v.one) {
+                        (true, Some(one)) => {
+                            let t2 = fresh();
+                            out.extend_from_slice(&[(4 << 16) | conv, fty, t2, tmp]);
+                            out.extend_from_slice(&[(6 << 16) | 82, fty, w[2], one, t2, 3]);
+                        }
+                        _ => out.extend_from_slice(&[(4 << 16) | conv, fty, w[2], tmp]),
+                    }
+                }
+                _ => {
+                    if (1..n).any(|k| !literal(op, k) && derived.contains_key(&w[k])) {
+                        return None; // used some other way
+                    }
+                    out.extend_from_slice(w);
+                }
+            }
+            i += n;
+        }
+        out[3] = bound;
+        Some(out)
+    }
+}
+
 /// The limits the game is told: the host's. SWRC_VKHLE_AMD_LIMITS=1
 /// reports AMD's (RADV's) buffer limits on any GPU instead, to follow a
 /// Steam Deck's path on a PC (4 GB buffers, 4-byte offset alignment).
@@ -1706,7 +2517,19 @@ pub fn install(h: &mut Hle) {
         }
     });
     h!(h, "vkGetPhysicalDeviceFormatProperties", |g| {
-        let p = inst().instance.get_physical_device_format_properties(inst().physical, vk::Format::from_raw(g.a(1) as i32));
+        let f = g.a(1) as i32;
+        let host = r4g4::told(depth24::host(vk::Format::from_raw(f)));
+        let mut p = vfmt::told(
+            vk::Format::from_raw(f),
+            inst().instance.get_physical_device_format_properties(inst().physical, host),
+        );
+        // Debugging: SWRC_VKHLE_HIDE_FORMATS=1,6 reports those formats as
+        // unsupported (to follow another GPU's path).
+        if let Ok(list) = std::env::var("SWRC_VKHLE_HIDE_FORMATS")
+            && list.split(',').any(|s| s.trim().parse::<i32>().ok() == Some(f))
+        {
+            p = vk::FormatProperties::default();
+        }
         std::ptr::write_unaligned(g.p::<vk::FormatProperties>(g.a(2)), p);
     });
     h!(h, "vkEnumerateDeviceExtensionProperties", |g| {
@@ -1736,6 +2559,7 @@ pub fn install(h: &mut Hle) {
             s.p_command_buffers = g.pp(s.p_command_buffers);
             s.p_signal_semaphores = g.pp(s.p_signal_semaphores);
         }
+        r4g4::refresh(g.m);
         let _q = QUEUE.lock().unwrap();
         let r = (d().fp_v1_0().queue_submit)(dev().queue, n as u32, subs.as_ptr(), vk::Fence::from_raw(fence));
         if r != vk::Result::SUCCESS {
@@ -1861,16 +2685,29 @@ pub fn install(h: &mut Hle) {
         ci.p_queue_family_indices = std::ptr::null();
         ci.queue_family_index_count = 0;
         ci.sharing_mode = vk::SharingMode::EXCLUSIVE;
+        ci.format = depth24::host(ci.format);
+        let twin = r4g4::wants(&mut ci);
         if trace() {
             eprintln!("[vkhle] image {:?} {:?} {}x{}x{} mips {} layers {} {:?} {:?}", ci.image_type, ci.format, ci.extent.width, ci.extent.height, ci.extent.depth, ci.mip_levels, ci.array_layers, ci.tiling, ci.usage);
         }
         let r = (d().fp_v1_0().create_image)(d().handle(), &ci, std::ptr::null(), g.p(g.a(3)));
+        if twin && r == vk::Result::SUCCESS {
+            r4g4::made(g.r64(g.a(3)), &ci);
+        }
+        if drawlog::active() {
+            eprintln!("[drawlog] image {:#x} {:?} {}x{} {:?} {:?}", g.r64(g.a(3)), ci.format, ci.extent.width, ci.extent.height, ci.tiling, ci.initial_layout);
+        }
         if r != vk::Result::SUCCESS {
             report(&format!("vkCreateImage {:?} {:?} {}x{}: {r}", ci.format, ci.tiling, ci.extent.width, ci.extent.height));
         }
         g.ret(r)
     });
-    destroy!(h, "vkDestroyImage", vk::Image, destroy_image);
+    h!(h, "vkDestroyImage", |g| {
+        if g.a(1) != 0 {
+            r4g4::destroyed(g.a(1));
+            (d().fp_v1_0().destroy_image)(d().handle(), vk::Image::from_raw(g.a(1)), std::ptr::null())
+        }
+    });
     h!(h, "vkGetImageMemoryRequirements", |g| {
         (d().fp_v1_0().get_image_memory_requirements)(d().handle(), vk::Image::from_raw(g.a(1)), g.p(g.a(2)));
         let mut r: vk::MemoryRequirements = g.rd(g.a(2));
@@ -1895,9 +2732,26 @@ pub fn install(h: &mut Hle) {
     });
     h!(h, "vkBindImageMemory", |g| {
         let r = (d().fp_v1_0().bind_image_memory)(d().handle(), vk::Image::from_raw(g.a(1)), vk::DeviceMemory::from_raw(g.a(2)), g.a(3));
+        if r == vk::Result::SUCCESS && r4g4::twin(g.a(1)).is_some() {
+            let at = MAPPED.lock().unwrap().as_ref().and_then(|m| m.get(&g.a(2))).map(|(at, _)| at + g.a(3));
+            r4g4::bound(g.a(1), at);
+        }
         g.ret(r)
     });
-    create_plain!(h, "vkCreateImageView", vk::ImageViewCreateInfo, create_image_view);
+    h!(h, "vkCreateImageView", |g| {
+        let mut ci: vk::ImageViewCreateInfo = g.rd(g.a(1));
+        ci.p_next = g.chain(ci.p_next);
+        ci.format = depth24::host(ci.format);
+        if let Some(t) = r4g4::twin(ci.image.as_raw()) {
+            ci.image = t;
+            ci.format = vk::Format::R4G4B4A4_UNORM_PACK16;
+        }
+        let r = (d().fp_v1_0().create_image_view)(d().handle(), &ci, std::ptr::null(), g.p(g.a(3)));
+        if drawlog::active() {
+            eprintln!("[drawlog] view {:#x} of image {:#x} {:?} {:?} swizzle {:?}", g.r64(g.a(3)), ci.image.as_raw(), ci.format, ci.view_type, ci.components);
+        }
+        g.ret(r)
+    });
     destroy!(h, "vkDestroyImageView", vk::ImageView, destroy_image_view);
     create_plain!(h, "vkCreateBufferView", vk::BufferViewCreateInfo, create_buffer_view);
     destroy!(h, "vkDestroyBufferView", vk::BufferView, destroy_buffer_view);
@@ -1967,6 +2821,14 @@ pub fn install(h: &mut Hle) {
             x.p_buffer_info = g.pp(x.p_buffer_info);
             x.p_texel_buffer_view = g.pp(x.p_texel_buffer_view);
         }
+        if drawlog::active() {
+            for x in w.iter() {
+                if !x.p_image_info.is_null() {
+                    let ii = std::slice::from_raw_parts(x.p_image_info, x.descriptor_count as usize);
+                    eprintln!("[drawlog] f{} set {:#x} binding {} {:?} views {:x?}", drawlog::FRAME.load(std::sync::atomic::Ordering::Relaxed), x.dst_set.as_raw(), x.dst_binding, x.descriptor_type, ii.iter().map(|i| (i.image_view.as_raw(), i.sampler.as_raw(), i.image_layout.as_raw())).collect::<Vec<_>>());
+                }
+            }
+        }
         let copies = g.plains::<vk::CopyDescriptorSet>(pc, nc as usize);
         (d().fp_v1_0().update_descriptor_sets)(d().handle(), nw as u32, w.as_ptr(), nc, copies)
     });
@@ -1987,9 +2849,12 @@ pub fn install(h: &mut Hle) {
         let r = (d().fp_v1_0().create_shader_module)(d().handle(), &ci, std::ptr::null(), g.p(g.a(3)));
         if r != vk::Result::SUCCESS {
             report(&format!("vkCreateShaderModule ({} bytes): {r}", ci.code_size));
-        } else if inputs::wanted() {
+        } else {
             let words = std::slice::from_raw_parts(ci.p_code, ci.code_size / 4);
-            inputs::module(g.r64(g.a(3)), words);
+            if inputs::wanted() {
+                inputs::module(g.r64(g.a(3)), words);
+            }
+            vfmt::module(g.r64(g.a(3)), words);
         }
         if r == vk::Result::SUCCESS
             && let Some(dir) = std::env::var_os("SWRC_VKHLE_DUMP_SPV")
@@ -2004,7 +2869,12 @@ pub fn install(h: &mut Hle) {
         }
         g.ret(r)
     });
-    destroy!(h, "vkDestroyShaderModule", vk::ShaderModule, destroy_shader_module);
+    h!(h, "vkDestroyShaderModule", |g| {
+        if g.a(1) != 0 {
+            vfmt::forget(g.a(1));
+            (d().fp_v1_0().destroy_shader_module)(d().handle(), vk::ShaderModule::from_raw(g.a(1)), std::ptr::null())
+        }
+    });
     h!(h, "vkCreatePipelineLayout", |g| {
         let mut ci: vk::PipelineLayoutCreateInfo = g.rd(g.a(1));
         ci.p_next = g.chain(ci.p_next);
@@ -2053,7 +2923,11 @@ pub fn install(h: &mut Hle) {
     h!(h, "vkCreateRenderPass", |g| {
         let mut ci: vk::RenderPassCreateInfo = g.rd(g.a(1));
         ci.p_next = g.chain(ci.p_next);
-        ci.p_attachments = g.pp(ci.p_attachments);
+        let mut at: Vec<vk::AttachmentDescription> = g.rda(ci.p_attachments as u64, ci.attachment_count as usize);
+        for a in at.iter_mut() {
+            a.format = depth24::host(a.format);
+        }
+        ci.p_attachments = g.s.keep(at);
         let mut sub: Vec<vk::SubpassDescription> = g.rda(ci.p_subpasses as u64, ci.subpass_count as usize);
         for s in sub.iter_mut() {
             s.p_input_attachments = g.pp(s.p_input_attachments);
@@ -2065,7 +2939,7 @@ pub fn install(h: &mut Hle) {
         ci.p_subpasses = g.s.keep(sub);
         ci.p_dependencies = g.pp(ci.p_dependencies);
         if trace() {
-            let at: Vec<vk::AttachmentDescription> = g.rda(g.r64(g.a(1) + 24), ci.attachment_count as usize);
+            let at = std::slice::from_raw_parts(ci.p_attachments, ci.attachment_count as usize);
             eprintln!("[vkhle] render pass attachments {:?}", at.iter().map(|a| a.format).collect::<Vec<_>>());
         }
         let r = (d().fp_v1_0().create_render_pass)(d().handle(), &ci, std::ptr::null(), g.p(g.a(3)));
@@ -2104,9 +2978,11 @@ pub fn install(h: &mut Hle) {
         }
     });
     h!(h, "vkCmdBindPipeline", |g| {
+        drawlog::bind_pipeline(g.a(0), g.a(2));
         (d().fp_v1_0().cmd_bind_pipeline)(vk::CommandBuffer::from_raw(g.a(0)), vk::PipelineBindPoint::from_raw(g.a(1) as i32), vk::Pipeline::from_raw(g.a(2)))
     });
     h!(h, "vkCmdBindDescriptorSets", |g| {
+        drawlog::sets(g.a(0), g.a(3) as u32, &g.rda::<u64>(g.a(5), g.a(4) as u32 as usize), &g.rda::<u32>(g.a(7), g.a(6) as u32 as usize));
         (d().fp_v1_0().cmd_bind_descriptor_sets)(
             vk::CommandBuffer::from_raw(g.a(0)),
             vk::PipelineBindPoint::from_raw(g.a(1) as i32),
@@ -2125,9 +3001,15 @@ pub fn install(h: &mut Hle) {
         (d().fp_v1_0().cmd_bind_vertex_buffers)(vk::CommandBuffer::from_raw(g.a(0)), g.a(1) as u32, g.a(2) as u32, g.p(g.a(3)), g.p(g.a(4)))
     });
     h!(h, "vkCmdDraw", |g| {
+        if !drawlog::draw(g.a(0), &format!("draw {} x{} first {}", g.a(1) as u32, g.a(2) as u32, g.a(3) as u32)) {
+            return;
+        }
         (d().fp_v1_0().cmd_draw)(vk::CommandBuffer::from_raw(g.a(0)), g.a(1) as u32, g.a(2) as u32, g.a(3) as u32, g.a(4) as u32)
     });
     h!(h, "vkCmdDrawIndexed", |g| {
+        if !drawlog::draw(g.a(0), &format!("indexed {} x{} first {} vo {}", g.a(1) as u32, g.a(2) as u32, g.a(3) as u32, g.a(4) as i32)) {
+            return;
+        }
         (d().fp_v1_0().cmd_draw_indexed)(vk::CommandBuffer::from_raw(g.a(0)), g.a(1) as u32, g.a(2) as u32, g.a(3) as u32, g.a(4) as i32, g.a(5) as u32)
     });
     h!(h, "vkCmdDrawIndirect", |g| {
@@ -2219,6 +3101,7 @@ pub fn install(h: &mut Hle) {
         (d().fp_v1_0().cmd_update_buffer)(vk::CommandBuffer::from_raw(g.a(0)), vk::Buffer::from_raw(g.a(1)), g.a(2), g.a(3), g.p(g.a(4)))
     });
     h!(h, "vkCmdPushConstants", |g| {
+        drawlog::push_constants(g.a(0), g.a(3) as u32, g.p::<u8>(g.a(5)), g.a(4) as u32);
         (d().fp_v1_0().cmd_push_constants)(
             vk::CommandBuffer::from_raw(g.a(0)),
             vk::PipelineLayout::from_raw(g.a(1)),
@@ -2232,7 +3115,22 @@ pub fn install(h: &mut Hle) {
         let (nm, pm, nb, pb, ni, pi) = (g.a(4) as u32 as usize, g.a(5), g.a(6) as u32 as usize, g.a(7), g.a(8) as u32 as usize, g.a(9));
         let m = g.plains::<vk::MemoryBarrier>(pm, nm);
         let b = g.plains::<vk::BufferMemoryBarrier>(pb, nb);
-        let i = g.plains::<vk::ImageMemoryBarrier>(pi, ni);
+        let mut i = g.plains::<vk::ImageMemoryBarrier>(pi, ni);
+        let mut ni = ni;
+        if ni > 0 {
+            // Barriers on R4G4 images are repeated on their twins (r4g4).
+            let list = std::slice::from_raw_parts(i, ni);
+            let twins: Vec<vk::ImageMemoryBarrier> = list
+                .iter()
+                .filter_map(|b| r4g4::twin(b.image.as_raw()).map(|t| vk::ImageMemoryBarrier { image: t, p_next: std::ptr::null(), ..*b }))
+                .collect();
+            if !twins.is_empty() {
+                let mut all = list.to_vec();
+                all.extend(twins);
+                ni = all.len();
+                i = g.s.keep(all);
+            }
+        }
         if trace() {
             for k in 0..ni {
                 let b = &*i.add(k);
@@ -2347,7 +3245,10 @@ pub fn install(h: &mut Hle) {
         }
         g.ret(vk::Result::SUCCESS)
     });
-    h!(h, "vkQueuePresentKHR", |g| present(&mut g));
+    h!(h, "vkQueuePresentKHR", |g| {
+        drawlog::presented();
+        present(&mut g)
+    });
 
     // The rest: named when first called (and answered with an error).
     for name in UNIMPLEMENTED {
@@ -2373,12 +3274,33 @@ fn stage(g: &mut G, mut s: vk::PipelineShaderStageCreateInfo<'static>) -> vk::Pi
 fn create_graphics_pipelines(g: &mut G) {
     let (cache, n, pi, out) = (g.a(1), g.a(2) as u32 as usize, g.a(3), g.a(5));
     let mut v: Vec<vk::GraphicsPipelineCreateInfo> = g.rda(pi, n);
+    let mut made: Vec<vk::ShaderModule> = Vec::new();
     for x in v.iter_mut() {
         x.p_next = g.chain(x.p_next);
         let st: Vec<vk::PipelineShaderStageCreateInfo> = g.rda(x.p_stages as u64, x.stage_count as usize);
-        let st: Vec<_> = st.into_iter().map(|s| stage(g, s)).collect();
-        x.p_stages = g.s.keep(st);
+        let mut st: Vec<_> = st.into_iter().map(|s| stage(g, s)).collect();
+        let mut vi_done = false;
         if !x.p_vertex_input_state.is_null() {
+            let vi: vk::PipelineVertexInputStateCreateInfo = g.rd(x.p_vertex_input_state as u64);
+            if vi.vertex_attribute_description_count > 0
+                && let Some(s) = st.iter_mut().find(|s| s.stage == vk::ShaderStageFlags::VERTEX)
+            {
+                let mut attrs: Vec<vk::VertexInputAttributeDescription> =
+                    g.rda(vi.p_vertex_attribute_descriptions as u64, vi.vertex_attribute_description_count as usize);
+                if let Some(m) = vfmt::fix(s.module.as_raw(), &mut attrs) {
+                    s.module = m;
+                    made.push(m);
+                    let mut vi = vi;
+                    vi.p_next = g.chain(vi.p_next);
+                    vi.p_vertex_binding_descriptions = g.pp(vi.p_vertex_binding_descriptions);
+                    vi.p_vertex_attribute_descriptions = g.s.keep(attrs);
+                    x.p_vertex_input_state = g.s.one(vi);
+                    vi_done = true;
+                }
+            }
+        }
+        x.p_stages = g.s.keep(st);
+        if !x.p_vertex_input_state.is_null() && !vi_done {
             let mut vi: vk::PipelineVertexInputStateCreateInfo = g.rd(x.p_vertex_input_state as u64);
             vi.p_next = g.chain(vi.p_next);
             vi.p_vertex_binding_descriptions = g.pp(vi.p_vertex_binding_descriptions);
@@ -2435,8 +3357,15 @@ fn create_graphics_pipelines(g: &mut G) {
     let r = unsafe {
         (d().fp_v1_0().create_graphics_pipelines)(d().handle(), vk::PipelineCache::from_raw(cache), n as u32, v.as_ptr(), std::ptr::null(), g.p(out))
     };
+    for m in made {
+        unsafe { (d().fp_v1_0().destroy_shader_module)(d().handle(), m, std::ptr::null()) };
+    }
     if r != vk::Result::SUCCESS {
         report(&format!("vkCreateGraphicsPipelines: {r}"));
+    } else {
+        for (k, x) in v.iter().enumerate() {
+            unsafe { drawlog::pipeline(g.r64(out + 8 * k as u64), x) };
+        }
     }
     g.ret(r)
 }
@@ -2521,5 +3450,116 @@ mod tests {
         assert_eq!(inputs::class(vk::Format::R8G8B8A8_UINT), (b'u', Some(vk::Format::R8G8B8A8_USCALED)));
         assert_eq!(inputs::class(vk::Format::R32G32B32_UINT), (b'u', None));
         assert_eq!(inputs::class(vk::Format::R32G32_SFLOAT), (b'f', None));
+    }
+
+    /// Checks a module's instruction stream: lengths add up, ids stay under the bound.
+    fn well_formed(w: &[u32]) -> bool {
+        let mut i = 5;
+        while i < w.len() {
+            let n = (w[i] >> 16) as usize;
+            if n == 0 || i + n > w.len() {
+                return false;
+            }
+            i += n;
+        }
+        i == w.len()
+    }
+
+    fn vertex_module() -> Vec<u32> {
+        // %1 main, %2 void, %3 fn, %4 float, %5 vec4, %6 ptr Input vec4, %7 input (location 0),
+        // %8 label, %9 load, %10 ptr Input float, %11 int 0, %12 vec3, %13 ptr Input vec3, %14 input (location 1),
+        // %15 load, %16 int type, %17 chain, %18 load
+        let mut w = vec![0x0723_0203, 0x0001_0000, 0, 19, 0];
+        w.extend(op(17, &[1]));
+        w.extend(op(14, &[0, 1]));
+        w.extend(op(15, &[0, 1, 0x6e69_616d, 0, 7, 14]));
+        w.extend(op(71, &[7, 30, 0]));
+        w.extend(op(71, &[14, 30, 1]));
+        w.extend(op(19, &[2]));
+        w.extend(op(33, &[3, 2]));
+        w.extend(op(22, &[4, 32]));
+        w.extend(op(23, &[5, 4, 4]));
+        w.extend(op(32, &[6, 1, 5]));
+        w.extend(op(59, &[6, 7, 1]));
+        w.extend(op(32, &[10, 1, 4]));
+        w.extend(op(21, &[16, 32, 1]));
+        w.extend(op(43, &[16, 11, 0]));
+        w.extend(op(23, &[12, 4, 3]));
+        w.extend(op(32, &[13, 1, 12]));
+        w.extend(op(59, &[13, 14, 1]));
+        w.extend(op(54, &[2, 1, 0, 3]));
+        w.extend(op(248, &[8]));
+        w.extend(op(61, &[5, 9, 7]));
+        w.extend(op(61, &[12, 15, 14]));
+        w.extend(op(65, &[10, 17, 14, 11]));
+        w.extend(op(61, &[4, 18, 17]));
+        w.extend(op(253, &[]));
+        w.extend(op(56, &[]));
+        w
+    }
+
+    #[test]
+    fn scaled_inputs_read_as_integers() {
+        let w = vertex_module();
+        assert!(well_formed(&w));
+        // location 0: vec4 from a widened format (gets .w = 1.0); location 1: vec3, unsigned, with a chain.
+        let p = vfmt::patch(&w, &[(0, true, true), (1, false, false)]).expect("patched");
+        assert!(well_formed(&p));
+        assert!(p[3] > w[3]);
+        let ops: Vec<u32> = {
+            let mut v = vec![];
+            let mut i = 5;
+            while i < p.len() {
+                v.push(p[i] & 0xffff);
+                i += (p[i] >> 16) as usize;
+            }
+            v
+        };
+        assert_eq!(ops.iter().filter(|&&o| o == 111).count(), 1, "one ConvertSToF");
+        assert_eq!(ops.iter().filter(|&&o| o == 112).count(), 2, "two ConvertUToF (vector + chain)");
+        assert_eq!(ops.iter().filter(|&&o| o == 82).count(), 1, ".w put back");
+        // The variables come after every type they use, before the function.
+        let at = |id: u32| {
+            let mut i = 5;
+            while i < p.len() {
+                if p[i] & 0xffff == 59 && p[i + 2] == id {
+                    return i;
+                }
+                i += (p[i] >> 16) as usize;
+            }
+            usize::MAX
+        };
+        assert!(at(7) < at(14) || at(14) < usize::MAX);
+        // An input used some other way (stored to) is refused.
+        let mut bad = w.clone();
+        let end = bad.len() - 2;
+        bad.splice(end..end, op(63, &[7, 7]));
+        assert!(vfmt::patch(&bad, &[(0, true, false)]).is_none());
+    }
+
+    /// SWRC_TEST_SPV_DIR=<dumped .spv files> patches every float input of every vertex shader.
+    #[test]
+    fn scaled_inputs_on_dumped_shaders() {
+        let Some(dir) = std::env::var_os("SWRC_TEST_SPV_DIR") else { return };
+        let (mut tried, mut done) = (0, 0);
+        for e in std::fs::read_dir(dir).unwrap() {
+            let e_path = e.unwrap().path();
+            let b = std::fs::read(&e_path).unwrap();
+            let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let t = inputs::parse(&w);
+            let locs: Vec<_> = t.iter().filter(|(_, c)| **c == b'f').map(|(l, _)| (*l, l % 2 == 0, std::env::var_os("SWRC_TEST_WIDE").is_some() && l % 3 == 0)).collect();
+            if locs.is_empty() {
+                continue;
+            }
+            tried += 1;
+            if let Some(p) = vfmt::patch(&w, &locs) {
+                assert!(well_formed(&p));
+                done += 1;
+            } else if std::env::var_os("SWRC_TEST_SAY").is_some() {
+                eprintln!("refused {:?} {:?}", e_path, locs);
+            }
+        }
+        eprintln!("patched {done} of {tried} vertex shaders");
+        assert!(tried == 0 || done > 0);
     }
 }

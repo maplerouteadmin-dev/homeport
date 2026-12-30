@@ -77,6 +77,8 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("01009b90006dc000", "Super Mario Maker 2"),
     ("0100c2500fc20000", "Splatoon 3"),
     ("010049900f546000", "Super Mario 3D All-Stars"),
+    ("0100b7c00933a000", "Pikmin 4"),
+    ("010081b01777c000", "Theatrhythm Final Bar Line"),
 ];
 
 /// Pokémon FireRed and LeafGreen (2026): each version and language is a title
@@ -499,6 +501,17 @@ pub const TESTED: &[Tested] = &[
         builds: &[(0, "59874C9B530095ACE0298B938D8E5EA7")],
     },
     Tested {
+        title_id: 0x0100b7c00933a000,
+        // Played with its 2.0.1 update (Unreal Engine 4.26), the version
+        // Pluckomp (the Pikmin 4 recompilation) supports too; 2.0.0 was the
+        // first one brought up, and is no longer offered.
+        base: false,
+        update: Some((393216, "2.0.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(393216, "68DA496F6FA84150B423F13C6C426E7F")],
+    },
+    Tested {
         title_id: 0x010015100b514000,
         // Played with its 1.2.1 update. Its 1.0.0 played to the first
         // course on its own, but the recompiled code is 1.2.1's now.
@@ -813,6 +826,35 @@ pub const TESTED: &[Tested] = &[
         also: &[],
         dlc: &[],
         builds: &[(393216, "7F54BCFB4062DCD911EEBC66BD07832492042D81")],
+    },
+    Tested {
+        title_id: 0x010081b01777c000,
+        // Theatrhythm Final Bar Line with its 1.0.5 update, the only version
+        // tested on Windows, with its 18 DLC packs.
+        base: false,
+        update: Some((327680, "1.0.5")),
+        also: &[],
+        dlc: &[
+            (0x010081b01777d001, "Premium Digital Deluxe Edition"),
+            (0x010081b01777d002, "Digital Deluxe Edition"),
+            (0x010081b01777d003, "SaGa Pack"),
+            (0x010081b01777d004, "SaGa Pack Vol. 3"),
+            (0x010081b01777d005, "SaGa Pack Vol. 2"),
+            (0x010081b01777d006, "Mana Pack"),
+            (0x010081b01777d007, "Mana Pack Vol. 2"),
+            (0x010081b01777d008, "Chrono Pack"),
+            (0x010081b01777d009, "Chrono Pack Vol. 2"),
+            (0x010081b01777d00a, "The World Ends With You Pack"),
+            (0x010081b01777d00b, "NieR Pack Vol. 2"),
+            (0x010081b01777d00c, "NieR Pack"),
+            (0x010081b01777d00d, "Octopath Traveler Pack"),
+            (0x010081b01777d00e, "Live A Live Pack"),
+            (0x010081b01777d00f, "Xenogears Pack"),
+            (0x010081b01777d010, "Bravely Default Pack"),
+            (0x010081b01777d011, "Final Fantasy XVI Pack"),
+            (0x010081b01777d012, "Warriors of Light Musician Set"),
+        ],
+        builds: &[(327680, "5CC7A76ED820CF4C45AA7B935C79307F")],
     },
 ];
 
@@ -1333,6 +1375,16 @@ mod tests {
     }
 
     #[test]
+    fn theatrhythm_needs_its_1_0_5_update() {
+        const TFBL: u64 = 0x010081b01777c000;
+        assert_eq!(name(TFBL), Some("Theatrhythm Final Bar Line"));
+        assert_eq!(check(TFBL, 327680, None, Some("1.0.5")), Ok(()));
+        assert_eq!(check(TFBL, 327680, Some("5CC7A76ED820CF4C45AA7B935C79307F0000000000000000"), None), Ok(()));
+        assert!(matches!(check(TFBL, 327680, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(TFBL, 0, None, None).is_err());
+    }
+
+    #[test]
     fn golf_story_needs_its_1_0_1_update() {
         const GOLF: u64 = 0x010015e00a1f8000;
         assert_eq!(name(GOLF), Some("Golf Story"));
@@ -1518,6 +1570,18 @@ mod tests {
         assert_eq!(check(ML, 0, Some("59874c9b530095ace0298b938d8e5ea700000000000000000000000000000000"), None), Ok(()));
         assert!(matches!(check(ML, 0, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
         assert!(matches!(check(ML, 65536, None, None), Err(Refusal::WrongVersion { .. })));
+    }
+
+    #[test]
+    fn pikmin_4_needs_its_2_0_1_update() {
+        const PIKMIN: u64 = 0x0100b7c00933a000;
+        assert_eq!(name(PIKMIN), Some("Pikmin 4"));
+        assert_eq!(check(PIKMIN, 393216, None, Some("2.0.1")), Ok(()));
+        assert_eq!(check(PIKMIN, 393216, Some("68da496f6fa84150b423f13c6c426e7f00000000000000000000000000000000"), None), Ok(()));
+        assert!(matches!(check(PIKMIN, 393216, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        // 2.0.0 (the first version brought up) and the base game alone are refused.
+        assert!(matches!(check(PIKMIN, 327680, None, None), Err(Refusal::WrongVersion { .. })));
+        assert!(matches!(check(PIKMIN, 0, None, None), Err(Refusal::WrongVersion { .. })));
     }
 
     #[test]

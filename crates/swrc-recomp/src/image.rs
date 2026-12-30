@@ -66,9 +66,16 @@ pub struct Image {
     pub init_entries: Vec<u64>,
     /// C++ exception landing pads (from .eh_frame / LSDAs), in text.
     pub landing_pads: Vec<u64>,
+    /// The dynamic relocation tables (DT_RELA, DT_JMPREL, DT_RELR), as guest
+    /// address ranges `[start, end)`: data that holds module offsets, not
+    /// pointers (config `scan_skips_relocs`).
+    pub reloc_tables: Vec<(u64, u64)>,
     pub imports: Vec<Import>,
     pub relocs_applied: usize,
     pub relocs_unhandled: BTreeMap<u32, usize>,
+    /// Guest addresses of the 8-byte slots relocations wrote (config
+    /// `pointer_scan_relocated` seeds functions only from these).
+    pub reloc_slots: Vec<u64>,
     /// Every module in the image, in load order.
     pub modules: Vec<ModuleLayout>,
     /// Defined dynamic symbols (functions and data): name -> guest address.
@@ -178,9 +185,11 @@ pub fn load_set_patched(inputs: &[(String, &[u8])], base: u64, patches: &[patch:
         entry_points: Vec::new(),
         init_entries: Vec::new(),
         landing_pads: Vec::new(),
+        reloc_tables: Vec::new(),
         imports: Vec::new(),
         relocs_applied: 0,
         relocs_unhandled: BTreeMap::new(),
+        reloc_slots: Vec::new(),
         modules: Vec::new(),
         exports: BTreeMap::new(),
     };
@@ -193,7 +202,9 @@ pub fn load_set_patched(inputs: &[(String, &[u8])], base: u64, patches: &[patch:
         out.entry_points.push(p.entry);
         out.init_entries.extend(&p.init_entries);
         out.landing_pads.extend(&p.landing_pads);
+        out.reloc_tables.extend(&p.reloc_tables);
         out.relocs_applied += p.relocs_applied;
+        out.reloc_slots.extend(&p.reloc_slots);
         for (k, v) in &p.relocs_unhandled {
             *out.relocs_unhandled.entry(*k).or_default() += v;
         }
@@ -291,9 +302,11 @@ pub fn from_module(n: &Nso, base: u64) -> Result<Image> {
         entry_points: Vec::new(),
         init_entries: Vec::new(),
         landing_pads: Vec::new(),
+        reloc_tables: Vec::new(),
         imports: Vec::new(),
         relocs_applied: 0,
         relocs_unhandled: BTreeMap::new(),
+        reloc_slots: Vec::new(),
         modules: vec![ModuleLayout {
             name: "main".into(),
             base,
@@ -335,6 +348,7 @@ impl Image {
         match self.mem.get_mut(off as usize..off as usize + 8) {
             Some(s) => {
                 s.copy_from_slice(&v.to_le_bytes());
+                self.reloc_slots.push(self.base + off);
                 true
             }
             None => false,
@@ -382,6 +396,12 @@ impl Image {
         }
         if let (Some(&o), Some(&sz)) = (tags.get(&23), tags.get(&2)) {
             tables.push((o, sz));
+        }
+        for &(off, size) in &tables {
+            self.reloc_tables.push((self.base + off, self.base + off + size));
+        }
+        if let (Some(&off), Some(&size)) = (tags.get(&0x24), tags.get(&0x23)) {
+            self.reloc_tables.push((self.base + off, self.base + off + size));
         }
         for (off, size) in tables {
             let mut r = off as usize;

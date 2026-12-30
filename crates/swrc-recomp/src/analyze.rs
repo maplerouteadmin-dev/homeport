@@ -234,10 +234,26 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
     }
     // Weak seeds: code pointers found in data (vtables, init arrays, callbacks).
     let mut seeds = strong.clone();
-    if cfg.pointer_scan.unwrap_or(true) {
+    if cfg.pointer_scan.unwrap_or(true) && cfg.pointer_scan_relocated {
+        let ranges: Vec<(u64, u64)> = img.modules.iter().flat_map(|m| [m.rodata, m.data]).collect();
+        for &p in &img.reloc_slots {
+            if ranges.iter().any(|(lo, hi)| (*lo..*hi).contains(&p))
+                && let Some(v) = img.read_u64(p)
+                && v & 3 == 0
+                && img.in_text(v)
+            {
+                seeds.insert(v);
+            }
+        }
+    } else if cfg.pointer_scan.unwrap_or(true) {
+        let relocs: &[(u64, u64)] = if cfg.scan_skips_relocs { &img.reloc_tables } else { &[] };
         for (lo, hi) in img.modules.iter().flat_map(|m| [m.rodata, m.data]) {
             let mut p = (lo + 7) & !7;
             while p + 8 <= hi {
+                if let Some(&(_, end)) = relocs.iter().find(|(a, b)| (*a..*b).contains(&p)) {
+                    p = (end + 7) & !7;
+                    continue;
+                }
                 if let Some(v) = img.read_u64(p)
                     && v & 3 == 0
                     && img.in_text(v)
@@ -281,6 +297,7 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
             stops.insert(a);
         }
     }
+    let after_pads = seeds.len();
     // Code addresses built in registers (adrp + add, or adr), e.g. a resolver
     // or callback stored at run time: kept when they look like functions.
     if cfg.pointer_scan.unwrap_or(true) {
@@ -289,6 +306,15 @@ pub fn analyze_with(img: &Image, cfg: &Config, progress: crate::Progress) -> Pro
                 seeds.insert(t);
             }
         }
+    }
+    if std::env::var_os("SWRC_SEED_STATS").is_some() {
+        eprintln!(
+            "seeds: {} strong, {} landing pads, {} with data pointers and pads, {} with computed addresses",
+            strong.len(),
+            img.landing_pads.len(),
+            after_pads,
+            seeds.len()
+        );
     }
     // Code entered only through its own function's branches (config
     // `inline`): weak starts there are dropped, strong ones (and landing
@@ -952,9 +978,11 @@ mod setjmp_tests {
             entry_points: Vec::new(),
             init_entries: Vec::new(),
             landing_pads: Vec::new(),
+            reloc_tables: Vec::new(),
             imports: Vec::new(),
             relocs_applied: 0,
             relocs_unhandled: BTreeMap::new(),
+            reloc_slots: Vec::new(),
             modules: vec![ModuleLayout {
                 name: "main".into(),
                 base,
@@ -969,6 +997,30 @@ mod setjmp_tests {
             raw: mem.clone(),
             mem,
         }
+    }
+
+    /// `pointer_scan_relocated`: only data slots a relocation wrote seed
+    /// functions; another value that happens to fall in the code doesn't.
+    #[test]
+    fn pointer_scan_relocated_reads_only_relocated_slots() {
+        const RET: u32 = 0xd65f_03c0;
+        const BRK: u32 = 0xd420_0000;
+        // Three functions 16 bytes apart: `ret` and padding.
+        let mut words = Vec::new();
+        for _ in 0..3 {
+            words.extend([RET, BRK, BRK, BRK]);
+        }
+        let mut img = image_at(0x1000, &words);
+        img.mem[0x1000..0x1008].copy_from_slice(&0x1010u64.to_le_bytes());
+        img.mem[0x1008..0x1010].copy_from_slice(&0x1020u64.to_le_bytes());
+        img.data = (0x2000, 0x2010);
+        img.modules[0].data = (0x2000, 0x2010);
+        img.reloc_slots = vec![0x2000];
+        let all = analyze(&img, &Config::default());
+        assert!(all.functions.contains_key(&0x1010) && all.functions.contains_key(&0x1020));
+        let relocated = analyze(&img, &Config::parse("pointer_scan_relocated = true\n").unwrap());
+        assert!(relocated.functions.contains_key(&0x1010));
+        assert!(!relocated.functions.contains_key(&0x1020));
     }
 
     #[test]
@@ -1004,6 +1056,22 @@ mod setjmp_tests {
         assert!(c.contains("swrc_f_1010(c, m); SWRC_V8_AFTER_CALL(0x1004ull);"), "{c}");
         assert!(c.contains("SWRC_V8_TAIL(swrc_f_1010);"), "{c}");
         assert!(c.contains("SWRC_V8_JUMP(t);"), "{c}");
+    }
+
+    #[test]
+    fn scan_skips_relocs_leaves_out_the_relocation_tables() {
+        // Two functions (mov x0, x1; ret), a pointer to the second in rodata,
+        // inside a relocation table (an r_offset that reads as code).
+        let mut img = image_at(0x1000, &[0xaa01_03e0, 0xd65f_03c0, 0xaa01_03e0, 0xd65f_03c0]);
+        img.mem[0x1000..0x1008].copy_from_slice(&0x1008u64.to_le_bytes());
+        img.rodata = (0x2000, 0x2010);
+        img.modules[0].rodata = img.rodata;
+        img.reloc_tables = vec![(0x2000, 0x2008)];
+        let prog = analyze(&img, &Config::parse("").unwrap());
+        assert!(prog.functions.contains_key(&0x1008));
+        let prog = analyze(&img, &Config::parse("scan_skips_relocs = true\n").unwrap());
+        assert!(!prog.functions.contains_key(&0x1008));
+        assert!(prog.functions.contains_key(&0x1000));
     }
 
     #[test]

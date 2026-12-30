@@ -437,6 +437,13 @@ struct NetworkAccount;
 impl NetworkAccount {
     /// A stable 64-bit account ID for the current user (FNV-1a of its uid).
     fn account_id() -> u64 {
+        // OpenCourse World knows the player by the token in the WebSocket
+        // handshake, not by this ID: its console client answers one fixed ID
+        // for everyone, and the game's Course World only finds "me" (Maker
+        // ID, the Maker avatar already made) when it gets that same ID.
+        if super::ocw::active().is_some() {
+            return super::ocw::ACCOUNT_ID;
+        }
         current_user().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
     }
 
@@ -444,6 +451,10 @@ impl NetworkAccount {
     /// `SWRC_ONLINE_PLAYER` (a secret of this player's computers for this
     /// server) and `SWRC_ONLINE_KEY` (the invite's key).
     fn id_token() -> Vec<u8> {
+        // OpenCourse World: no ID token at all, as its console client leaves it.
+        if super::ocw::active().is_some() {
+            return Vec::new();
+        }
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_owned()).unwrap_or_default();
         online_token(Self::account_id(), &var("SWRC_ONLINE_PLAYER"), &var("SWRC_ONLINE_KEY")).text().into_bytes()
     }
@@ -635,11 +646,21 @@ impl Service for NifmGeneral {
     }
 }
 
+/// Online play's name and push services.
+pub fn register_online(r: &mut super::Registry) {
+    for name in ["nsd:u", "nsd:a"] {
+        r.register(name, move || Box::new(super::online::Nsd { name }));
+    }
+    r.register("sfdnsres", || Box::new(super::online::Sfdnsres));
+    r.register("npns:u", || Box::new(super::online::Npns::new()));
+}
+
 /// Online play's bring-up: the network reads as connected
-/// (`SWRC_NIFM_ONLINE=1`). Off by default: games see no network.
+/// (`SWRC_NIFM_ONLINE=1`), or OpenCourse World mode is on (Super Mario
+/// Maker 2 only, `ocw.rs`). Off by default: games see no network.
 pub fn online() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SWRC_NIFM_ONLINE").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("SWRC_NIFM_ONLINE").is_ok_and(|v| v.trim() == "1")) || super::ocw::active().is_some()
 }
 
 /// This machine's address on its network: the one its sockets use when one
@@ -1247,11 +1268,7 @@ pub fn register(r: &mut super::Registry, shared_fonts: Option<PathBuf>, dlc: Vec
     // "ssl:s" on newer firmware (SDK 20).
     // Online play's name services (bring-up: only when online).
     if online() {
-        for name in ["nsd:u", "nsd:a"] {
-            r.register(name, move || Box::new(super::online::Nsd { name }));
-        }
-        r.register("sfdnsres", || Box::new(super::online::Sfdnsres));
-        r.register("npns:u", || Box::new(super::online::Npns::new()));
+        register_online(r);
     }
     for name in ["ssl", "ssl:s"] {
         let net = r.system.net.clone();

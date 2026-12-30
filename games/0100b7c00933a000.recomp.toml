@@ -1,0 +1,15 @@
+# Pikmin 4: recompile settings, used by `swrc recomp` for this title id.
+#
+# An Unreal Engine 4.26 game. Its data holds about 1.36 million distinct
+# 8-byte values that fall inside the code, but only about 265,000 of them are
+# pointers (written by relocations): the rest are numbers that happen to be
+# in range. Taken as function starts they split the code into 1.5 million
+# overlapping functions, and the analysis grew past 20 GB of memory. So the
+# pointer scan reads only the slots relocations wrote.
+pointer_scan_relocated = true
+
+# Its compact switches (adr xB, base; ldrb; add xT, xB, ...; br xT) made
+# each case's base address a function start, and each was lifted with the
+# rest of the function around it: 73 million instructions from 26 million,
+# 5.8 GB of C, files up to 135 MB.
+inline_switch_bases = true

@@ -1382,6 +1382,23 @@ fn note_places(id: &str, v: &serde_json::Value) {
     }
 }
 
+/// The answer to a linked machine's `list` of one game (`game`: its folder
+/// here, if this machine has it): its saves, or why not. Names it sends
+/// along (0.4.20 on) are taken first.
+fn list_reply(game: Option<&Path>, req: &serde_json::Value) -> serde_json::Value {
+    let Some(g) = game else { return serde_json::json!({ "missing": true }) };
+    if in_use(g) {
+        return serde_json::json!({ "busy": true });
+    }
+    take_names(g, req.get("names"));
+    let all = Slots::load(g);
+    if all.known().is_err() {
+        return serde_json::json!({ "busy": true });
+    }
+    let saves: Vec<serde_json::Value> = all.slots.iter().filter(|s| g.join(&s.dir).is_dir()).map(|s| Remote::of(s).to_json()).collect();
+    serde_json::json!({ "saves": saves, "removed": all.removed })
+}
+
 /// Answers a linked machine's list/get/put.
 fn handle_sync(mut s: TcpStream, hello: &serde_json::Value, guest: &mut Guest) -> std::io::Result<()> {
     let their_id = hello.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
@@ -1409,18 +1426,7 @@ fn handle_sync(mut s: TcpStream, hello: &serde_json::Value, guest: &mut Guest) -
         let tid = req.get("tid").and_then(|v| v.as_str()).unwrap_or_default();
         let game = games.iter().find(|(t, _)| t == tid).map(|(_, g)| g.clone());
         match req.get("op").and_then(|v| v.as_str()) {
-            Some("list") => {
-                let known = game.as_ref().filter(|g| !in_use(g)).map(|g| (g, Slots::load(g))).filter(|(_, all)| all.known().is_ok());
-                let reply = match &game {
-                    Some(_) if let Some((g, all)) = known => {
-                        let saves: Vec<serde_json::Value> = all.slots.iter().filter(|s| g.join(&s.dir).is_dir()).map(|s| Remote::of(s).to_json()).collect();
-                        serde_json::json!({ "saves": saves, "removed": all.removed })
-                    }
-                    Some(_) => serde_json::json!({ "busy": true }),
-                    None => serde_json::json!({ "missing": true }),
-                };
-                c.send_json(reply)?;
-            }
+            Some("list") => c.send_json(list_reply(game.as_deref(), &req))?,
             Some("get") => {
                 let uid = req.get("uid").and_then(|v| v.as_str()).unwrap_or_default();
                 let slot = game
@@ -1917,9 +1923,46 @@ fn step_words(links: &[Peer], stamp: &str, now: u64) -> (String, bool) {
     }
 }
 
+/// The records of the saves here renamed by hand, sent along with `list`
+/// (Homeport 0.4.19 and before pass over it): the names go there even when
+/// no files do.
+fn names_of(game: &Path) -> Vec<serde_json::Value> {
+    Slots::load(game).slots.iter().filter(|s| s.renamed > 0).map(|s| Remote::of(s).to_json()).collect()
+}
+
+/// Takes the names in `names` (save records) that were changed there after
+/// here (sync::take_name). Says what changed.
+fn take_names(game: &Path, names: Option<&serde_json::Value>) -> Vec<String> {
+    let theirs: Vec<Remote> = names.and_then(|v| v.as_array()).into_iter().flatten().filter_map(Remote::from_json).collect();
+    if theirs.is_empty() {
+        return Vec::new();
+    }
+    let _saves = crate::games::lock_saves(game);
+    let mut slots = Slots::load(game);
+    if slots.known().is_err() {
+        return Vec::new();
+    }
+    let (mut notes, mut changed) = (Vec::new(), false);
+    for t in &theirs {
+        if let Some(i) = slots.slots.iter().position(|s| s.uid == t.uid) {
+            let was = slots.slots[i].name.clone();
+            if crate::sync::take_name(&mut slots, i, t) {
+                changed = true;
+                if slots.slots[i].name != was {
+                    notes.push(format!("\"{was}\" is now called \"{}\" (renamed on another computer).", slots.slots[i].name));
+                }
+            }
+        }
+    }
+    if changed {
+        slots.store(game);
+    }
+    notes
+}
+
 /// One game, both ways: what changed, and whether all of it matches now.
 fn sync_game(c: &mut Conn, tid: &str, game: &Path, peer_name: &str) -> std::io::Result<(Vec<String>, bool)> {
-    c.send_json(serde_json::json!({ "op": "list", "tid": tid }))?;
+    c.send_json(serde_json::json!({ "op": "list", "tid": tid, "names": names_of(game) }))?;
     let r = c.recv_json()?;
     let Some(theirs) = r.get("saves").and_then(|s| s.as_array()) else {
         // Not there, or being played there.
@@ -1937,6 +1980,8 @@ fn sync_game(c: &mut Conn, tid: &str, game: &Path, peer_name: &str) -> std::io::
         return Ok((Vec::new(), false));
     }
     let theirs: Vec<Remote> = theirs.into_iter().filter(|t| !mine.removed.contains(&t.uid)).collect();
+    // Renamed there later than here: the name comes, files or not.
+    notes.extend(take_names(game, r.get("saves")));
     // Theirs that are newer (or new here): fetch.
     for t in &theirs {
         let saves = crate::games::lock_saves(game);
@@ -2896,5 +2941,130 @@ mod tests {
         let (at, _) = first_of(vec!["127.0.0.1:1".into(), there.to_string()], connect).unwrap();
         assert_eq!(at, there);
         assert!(first_of(vec!["127.0.0.1:1".into()], |_| -> std::io::Result<()> { Err(std::io::Error::other(TOO_OLD)) }).is_err_and(|old| old));
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    /// A game folder with one save, the same save (uid, times) in each.
+    fn two_games(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("hp_rename_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (pc, deck) = (base.join("pc"), base.join("deck"));
+        for g in [&pc, &deck] {
+            std::fs::create_dir_all(g.join("save")).unwrap();
+            std::fs::write(g.join("meta.json"), r#"{"title_id":"0100eb500d92e000"}"#).unwrap();
+            std::fs::write(g.join("save/main"), b"progress").unwrap();
+        }
+        let mut s = Slots::load(&pc);
+        (s.slots[0].last_played, s.slots[0].synced) = (100, 100);
+        s.store(&pc);
+        std::fs::copy(pc.join("saves.json"), deck.join("saves.json")).unwrap();
+        (base, pc, deck)
+    }
+
+    fn rename(g: &Path, name: &str, at: u64) {
+        let mut s = Slots::load(g);
+        assert!(s.rename("1", name));
+        s.slots[0].renamed = at;
+        s.store(g);
+    }
+
+    fn name(g: &Path) -> (String, u64) {
+        let s = Slots::load(g);
+        (s.slots[0].name.clone(), s.slots[0].renamed)
+    }
+
+    /// One sync of `client`'s game with a machine on this one that answers
+    /// with `answer` (the real `list_reply`, or an older Homeport's).
+    fn sync_once(client: &Path, server: PathBuf, answer: fn(&Path, &serde_json::Value) -> serde_json::Value) -> Vec<String> {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let key = [9u8; 32];
+        let t = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut c = Conn::checked(s, key);
+            while let Ok(req) = c.recv_json() {
+                match req.get("op").and_then(|v| v.as_str()) {
+                    Some("list") => c.send_json(answer(&server, &req)).unwrap(),
+                    other => panic!("only a list was needed, not {other:?}"),
+                }
+            }
+        });
+        let mut c = Conn::checked(TcpStream::connect(at).unwrap(), key);
+        let (notes, whole) = sync_game(&mut c, "0100eb500d92e000", client, "Deck").unwrap();
+        drop(c);
+        t.join().unwrap();
+        assert!(whole);
+        notes
+    }
+
+    fn new_side(g: &Path, req: &serde_json::Value) -> serde_json::Value {
+        list_reply(Some(g), req)
+    }
+
+    /// Homeport 0.4.19: `names` passed over, records without `renamed`.
+    fn old_side(g: &Path, _req: &serde_json::Value) -> serde_json::Value {
+        let mut v = list_reply(Some(g), &serde_json::json!({}));
+        for s in v["saves"].as_array_mut().unwrap() {
+            s.as_object_mut().unwrap().remove("renamed");
+        }
+        v
+    }
+
+    #[test]
+    fn a_rename_goes_both_ways_in_one_sync() {
+        let (base, pc, deck) = two_games("both");
+        // Renamed on the PC, which syncs: the Deck has the name.
+        rename(&pc, "Before the boss", 1000);
+        sync_once(&pc, deck.clone(), new_side);
+        assert_eq!(name(&deck), ("Before the boss".into(), 1000));
+        // Renamed on the Deck, and the PC syncs again: the PC has it.
+        rename(&deck, "After the boss", 2000);
+        let notes = sync_once(&pc, deck.clone(), new_side);
+        assert_eq!(name(&pc), ("After the boss".into(), 2000));
+        assert!(notes.iter().any(|n| n.contains("After the boss")), "{notes:?}");
+        // Nothing more to do: a third sync changes nothing.
+        assert!(sync_once(&pc, deck.clone(), new_side).is_empty());
+        assert_eq!((name(&pc), name(&deck)), (("After the boss".into(), 2000), ("After the boss".into(), 2000)));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn both_renamed_the_latest_wins() {
+        let (base, pc, deck) = two_games("conflict");
+        rename(&pc, "PC name", 3000);
+        rename(&deck, "Deck name", 2500);
+        sync_once(&pc, deck.clone(), new_side);
+        assert_eq!(name(&pc), ("PC name".into(), 3000));
+        assert_eq!(name(&deck), ("PC name".into(), 3000));
+        // The other way round, from the other side.
+        rename(&pc, "PC again", 4000);
+        rename(&deck, "Deck later", 4500);
+        sync_once(&deck, pc.clone(), new_side);
+        assert_eq!(name(&pc), ("Deck later".into(), 4500));
+        assert_eq!(name(&deck), ("Deck later".into(), 4500));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_older_homeport_still_syncs() {
+        let (base, pc, deck) = two_games("old");
+        rename(&pc, "New name", 1000);
+        // Answered by 0.4.19: it doesn't take the name, nothing breaks, and
+        // its own (untimed) name doesn't replace ours.
+        let mut d = Slots::load(&deck);
+        d.slots[0].name = "Its own name".into();
+        d.store(&deck);
+        assert!(sync_once(&pc, deck.clone(), old_side).is_empty());
+        assert_eq!(name(&pc), ("New name".into(), 1000));
+        assert_eq!(name(&deck).0, "Its own name");
+        // Asked by 0.4.19 (a list with no names): answered as before.
+        let v = list_reply(Some(&pc), &serde_json::json!({ "op": "list", "tid": "0100eb500d92e000" }));
+        assert_eq!(v["saves"][0]["name"], "New name");
+        assert_eq!(v["saves"][0]["renamed"], 1000);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -29,6 +29,8 @@ pub enum Do {
     Backups(PathBuf),
     RestoreBackup(PathBuf, games::Backup),
     SetUp(PathBuf),
+    /// The game's Advanced section, opened.
+    Advanced(PathBuf),
     /// Prepare it when the game being prepared now is done.
     Queue(PathBuf),
     AddGame,
@@ -395,6 +397,11 @@ impl SwrcApp {
         }
         let prepare = if e.ready { "Updates, DLC, prepare again" } else { "Set up and prepare" };
         v.push(MenuItem::new(prepare, Do::SetUp(f.clone())).only_if(!self.running));
+        // The game's Advanced section (on its page in the window, on Set up
+        // in full screen), named by what it has so it can be found.
+        if e.ready {
+            v.push(MenuItem::new(format!("Advanced: {}…", crate::advanced_summary(f)), Do::Advanced(f.clone())).hint("Options most players never need"));
+        }
         if self.running && self.action == Some(Action::Prepare) && self.job_folder != *f && !self.queue.has(f) {
             v.push(MenuItem::new("Prepare when the current game is done", Do::Queue(f.clone())).hint("Waits its turn: games are prepared one after another"));
         }
@@ -505,6 +512,18 @@ impl SwrcApp {
                     }
                     Err(e) => self.say(e),
                 }
+            }
+            // Full screen has no game page: Set up has the section.
+            Do::Advanced(f) if self.couch.on => {
+                self.select_game(&f);
+                self.guide = None;
+                self.advanced_open = Some(f);
+                self.show_set_up();
+            }
+            Do::Advanced(f) => {
+                self.advanced_open = Some(f.clone());
+                self.shown = Some(f);
+                self.page = crate::Page::Game;
             }
             Do::SetUp(f) => {
                 self.select_game(&f);

@@ -45,6 +45,9 @@ pub struct Remote {
     /// Slot::base: which copy it was played on from. Not there in records of
     /// Homeport 0.4.1 and before (which leave it out when they pass one on).
     pub base: Option<u64>,
+    /// Slot::renamed: when its name was last changed by hand (0: not known;
+    /// Homeport 0.4.19 and before don't send it).
+    pub renamed: u64,
 }
 
 /// What becomes of a save that is both here and elsewhere.
@@ -111,6 +114,7 @@ impl Remote {
             device: if s.device.is_empty() { device_name() } else { s.device.clone() },
             players: s.players.clone(),
             base: Some(s.base).filter(|b| *b > 0),
+            renamed: s.renamed,
         }
     }
 
@@ -118,6 +122,9 @@ impl Remote {
         let mut v = serde_json::json!({ "uid": self.uid, "name": self.name, "last_played": self.last_played, "play_secs": self.play_secs, "device": self.device, "players": self.players });
         if let Some(b) = self.base {
             v["base"] = b.into();
+        }
+        if self.renamed > 0 {
+            v["renamed"] = self.renamed.into();
         }
         v
     }
@@ -134,8 +141,26 @@ impl Remote {
             device: text("device").chars().take(60).collect(),
             players: swrc_profiles::parse_players(s.get("players").unwrap_or(&serde_json::Value::Null)),
             base: s.get("base").and_then(|x| x.as_u64()),
+            renamed: num("renamed"),
         })
     }
+}
+
+/// Takes the other computer's name for save `i` when it was renamed there
+/// after it was here: the latest rename wins, on both. A record with no
+/// time (Homeport 0.4.19 and before, or never renamed) doesn't replace a
+/// name; nor one renamed in the same second (each keeps its own: a name
+/// made unique here must not come back to replace the one it came from).
+/// Whether anything changed.
+pub fn take_name(slots: &mut Slots, i: usize, r: &Remote) -> bool {
+    let s = &slots.slots[i];
+    if r.renamed <= s.renamed || r.name.trim().is_empty() {
+        return false;
+    }
+    let name = if r.name == s.name { r.name.clone() } else { slots.unique_name(&r.name, &r.uid, &r.device) };
+    let s = &mut slots.slots[i];
+    (s.name, s.renamed) = (name, r.renamed);
+    true
 }
 
 /// Whether this computer, linked with the one that has `r`, brings `r` in.
@@ -338,6 +363,7 @@ fn remote_of(s: &serde_json::Value) -> Option<Remote> {
         device: text("device"),
         players: swrc_profiles::parse_players(s.get("players").unwrap_or(&serde_json::Value::Null)),
         base: s.get("base").and_then(|x| x.as_u64()),
+        renamed: num("renamed"),
     })
 }
 
@@ -507,9 +533,11 @@ fn bring_in_listed(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thu
             replace_dir(files, &here, only).ok()?;
             let _ = std::fs::create_dir_all(game.join("save_thumbs"));
             let _ = std::fs::copy(thumb, thumb_path(game, &local.id));
-            let name = slots.unique_name(&r.name, &r.uid, &r.device);
+            // Its name too, unless it was renamed here since it was there.
+            let name = if local.renamed > r.renamed { local.name.clone() } else { slots.unique_name(&r.name, &r.uid, &r.device) };
             let s = &mut slots.slots[i];
             (s.name, s.last_played, s.play_secs, s.device, s.synced) = (name, r.last_played, r.play_secs, r.device.clone(), r.last_played);
+            s.renamed = s.renamed.max(r.renamed);
             (s.base, s.saved_at) = (r.base.unwrap_or(0), s.saved_at.min(r.last_played));
             s.players = swrc_profiles::union_players(&s.players, &r.players);
             Some(format!("\"{}\" brought up to date from {}.", r.name, r.device))
@@ -521,7 +549,9 @@ fn bring_in_listed(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thu
             }
             // Who has played it: everyone either side knows of.
             slots.slots[i].players = swrc_profiles::union_players(&slots.slots[i].players, &r.players);
-            None
+            // Renamed there since: the name comes (the files needn't).
+            let was = slots.slots[i].name.clone();
+            (take_name(slots, i, r) && slots.slots[i].name != was).then(|| format!("\"{was}\" is now called \"{}\" (renamed on another computer).", slots.slots[i].name))
         }
         None => add_new(game, slots, r, files, thumb, only).map(|added| format!("{}{}", added[..1].to_uppercase(), &added[1..])),
     }
@@ -554,6 +584,7 @@ fn add_new(game: &Path, slots: &mut Slots, r: &Remote, files: &Path, thumb: &Pat
             (s.uid, s.last_played, s.play_secs, s.device, s.synced) = (r.uid.clone(), r.last_played, r.play_secs, r.device.clone(), r.last_played);
             (s.base, s.saved_at) = (r.base.unwrap_or(0), 0);
             s.players = r.players.clone();
+            s.renamed = r.renamed;
             Some(format!("\"{name}\" added from {}.", r.device))
         }
     }
@@ -591,6 +622,20 @@ pub fn pull(game: &Path, root: &Path) -> Vec<String> {
     }
     slots.store(game);
     drop(_lock);
+    // Renamed here since the sync folder's record was written: only its name
+    // goes there (its files are as they were).
+    if let Some(mut listed) = read_listed(&dir) {
+        let mut renamed = false;
+        for l in &mut listed {
+            if let Some(s) = slots.slots.iter().find(|s| s.uid == l.r.uid && s.renamed > l.r.renamed) {
+                (l.r.name, l.r.renamed) = (s.name.clone(), s.renamed);
+                renamed = true;
+            }
+        }
+        if renamed {
+            let _ = write_listed(&dir, &listed);
+        }
+    }
     // Ours of a save kept twice goes there under its new id.
     for s in &slots.slots {
         if before.slots.iter().any(|b| b.id == s.id && b.uid != s.uid) && !read_listed(&dir).unwrap_or_default().iter().any(|l| l.r.uid == s.uid) {
@@ -645,9 +690,16 @@ pub fn push(game: &Path, root: &Path, id: &str) -> Result<(), String> {
         return Err("the save changed while it was copied; it syncs next time".into());
     }
     let _ = std::fs::copy(thumb_path(game, id), dir.join(format!("{}.png", s.uid)));
-    let rec = Listed { r: Remote::of(s), manifest: Some(manifest), unread: None };
+    let mut rec = Listed { r: Remote::of(s), manifest: Some(manifest), unread: None };
     match remote.iter_mut().find(|l| l.r.uid == s.uid) {
-        Some(l) => *l = rec,
+        Some(l) => {
+            // Renamed elsewhere since it was renamed here: that name stays
+            // (and comes here at the next pull).
+            if l.r.renamed > rec.r.renamed {
+                (rec.r.name, rec.r.renamed) = (l.r.name.clone(), l.r.renamed);
+            }
+            *l = rec
+        }
         None => remote.push(rec),
     }
     write_listed(&dir, &remote).map_err(|e| format!("could not sync the save list: {e}"))?;
@@ -819,6 +871,7 @@ mod tests {
             device: "Steam Deck".into(),
             players: vec![swrc_profiles::hex(&swrc_profiles::local_user_id(2))],
             base: None,
+            renamed: 0,
         };
         let note = bring_in(&game, &mut slots, &theirs, &incoming, &thumb).unwrap();
         assert!(note.contains("both are kept"), "{note}");
@@ -841,6 +894,7 @@ mod tests {
             device: "Steam Deck".into(),
             players: Vec::new(),
             base: None,
+            renamed: 0,
         };
         bring_in(&game, &mut slots, &other, &incoming, &thumb).unwrap();
         let names: Vec<&str> = slots.slots.iter().map(|s| s.name.as_str()).collect();
@@ -1182,6 +1236,148 @@ mod tests {
         // An older copy never replaces a newer one.
         pull(&pc, &root);
         assert_eq!(Slots::load(&pc).slots[0].last_played, 200);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn record(s: &Slot, name: &str, renamed: u64) -> Remote {
+        Remote { name: name.into(), renamed, ..Remote::of(s) }
+    }
+
+    /// The latest rename wins; an untimed record (0.4.19) or one of the
+    /// same second never replaces a name; a clash gets a name of its own.
+    #[test]
+    fn latest_rename_wins() {
+        let game = std::env::temp_dir().join(format!("hp_takename_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&game);
+        std::fs::create_dir_all(game.join("save")).unwrap();
+        let mut slots = Slots::load(&game);
+        assert!(slots.rename("1", "  Mine  "));
+        assert_eq!(slots.slots[0].name, "Mine");
+        assert!(!slots.rename("1", "Mine"), "the same name is no rename");
+        assert!(!slots.rename("1", "   "), "nor an empty one");
+        let at = slots.slots[0].renamed;
+        assert!(at > 0);
+        // Renamed again at once: still later, whatever the clock says.
+        slots.slots[0].renamed = u64::MAX / 2;
+        assert!(slots.rename("1", "Mine 2"));
+        assert_eq!(slots.slots[0].renamed, u64::MAX / 2 + 1);
+        slots.slots[0].renamed = 100;
+        let s = slots.slots[0].clone();
+        assert!(!take_name(&mut slots, 0, &record(&s, "Older", 99)));
+        assert!(!take_name(&mut slots, 0, &record(&s, "Same second", 100)));
+        assert!(!take_name(&mut slots, 0, &record(&s, "From 0.4.19", 0)));
+        assert_eq!(slots.slots[0].name, "Mine 2");
+        assert!(take_name(&mut slots, 0, &record(&s, "Newer", 101)));
+        assert_eq!((slots.slots[0].name.as_str(), slots.slots[0].renamed), ("Newer", 101));
+        assert!(!take_name(&mut slots, 0, &record(&s, "Newer", 101)), "taken once");
+        // Another save here is called that already: this one gets its own.
+        let other = slots.add(&game, "Taken");
+        let mut r = record(&s, "Taken", 200);
+        r.device = "Steam Deck".into();
+        assert!(take_name(&mut slots, 0, &r));
+        assert_eq!(slots.slots[0].name, "Taken (Steam Deck)");
+        assert_eq!(slots.get(&other).unwrap().name, "Taken");
+        // The time travels with the record, and an old one reads as 0.
+        let v = Remote::of(&slots.slots[0]).to_json();
+        assert_eq!(Remote::from_json(&v).unwrap().renamed, 200);
+        assert_eq!(remote_of(&v).unwrap().renamed, 200);
+        let mut old = v.clone();
+        old.as_object_mut().unwrap().remove("renamed");
+        assert_eq!(Remote::from_json(&old).unwrap().renamed, 0);
+        assert!(Remote::of(&Slot { renamed: 0, ..slots.slots[0].clone() }).to_json().get("renamed").is_none());
+        // And with the save in saves.json.
+        slots.store(&game);
+        assert_eq!(Slots::load(&game).slots[0].renamed, 200);
+        let _ = std::fs::remove_dir_all(&game);
+    }
+
+    /// Newer files from elsewhere bring their name, unless the save was
+    /// renamed here since.
+    #[test]
+    fn newer_files_keep_a_newer_name() {
+        let base = std::env::temp_dir().join(format!("hp_filesname_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let game = base.join("game");
+        std::fs::create_dir_all(game.join("save")).unwrap();
+        std::fs::write(game.join("save").join("main"), b"old").unwrap();
+        let incoming = base.join("in");
+        std::fs::create_dir_all(&incoming).unwrap();
+        std::fs::write(incoming.join("main"), b"new").unwrap();
+        let thumb = base.join("none.png");
+        let mut slots = Slots::load(&game);
+        (slots.slots[0].last_played, slots.slots[0].synced, slots.slots[0].base) = (100, 100, 0);
+        (slots.slots[0].name, slots.slots[0].renamed) = ("Renamed here".into(), 500);
+        let s = slots.slots[0].clone();
+        let theirs = Remote { last_played: 200, play_secs: 10, base: Some(100), device: "Steam Deck".into(), ..record(&s, "Old name", 0) };
+        assert_eq!(fate(&s, &theirs), Fate::Theirs);
+        bring_in(&game, &mut slots, &theirs, &incoming, &thumb).unwrap();
+        assert_eq!(std::fs::read(game.join("save").join("main")).unwrap(), b"new");
+        assert_eq!((slots.slots[0].name.as_str(), slots.slots[0].renamed), ("Renamed here", 500));
+        // Renamed there later: that name comes with the files.
+        std::fs::write(incoming.join("main"), b"newer").unwrap();
+        let s = slots.slots[0].clone();
+        let theirs = Remote { last_played: 300, play_secs: 20, base: Some(200), device: "Steam Deck".into(), ..record(&s, "Renamed there", 600) };
+        bring_in(&game, &mut slots, &theirs, &incoming, &thumb).unwrap();
+        assert_eq!((slots.slots[0].name.as_str(), slots.slots[0].renamed), ("Renamed there", 600));
+        // The same files, renamed there: the name alone comes.
+        let s = slots.slots[0].clone();
+        let note = bring_in(&game, &mut slots, &record(&s, "Only the name", 700), &incoming, &thumb).unwrap();
+        assert!(note.contains("Only the name"), "{note}");
+        assert_eq!(slots.slots[0].name, "Only the name");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Through a sync folder: a rename alone (no new files) reaches the other
+    /// computer, and a later push of older-named files doesn't undo it.
+    #[test]
+    fn a_rename_goes_through_the_sync_folder() {
+        let base = std::env::temp_dir().join(format!("hp_syncname_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (pc, deck, root) = (base.join("pc"), base.join("deck"), base.join("sync"));
+        for g in [&pc, &deck] {
+            std::fs::create_dir_all(g.join("save")).unwrap();
+            std::fs::write(g.join("meta.json"), r#"{"title_id":"01008db008c2c000"}"#).unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(pc.join("save").join("main"), b"badge 1").unwrap();
+        let mut s = Slots::load(&pc);
+        s.slots[0].last_played = 100;
+        s.store(&pc);
+        push(&pc, &root, "1").unwrap();
+        pull(&deck, &root);
+        let uid = s.slots[0].uid.clone();
+        let deck_id = Slots::load(&deck).slots.iter().find(|x| x.uid == uid).unwrap().id.clone();
+        // Renamed on the Deck: its next pull puts the name in the folder,
+        // the PC's pull takes it.
+        let mut d = Slots::load(&deck);
+        assert!(d.rename(&deck_id, "Deck's name"));
+        d.store(&deck);
+        pull(&deck, &root);
+        let notes = pull(&pc, &root);
+        assert_eq!(Slots::load(&pc).slots[0].name, "Deck's name", "{notes:?}");
+        // The PC renames, then plays and pushes; the Deck had renamed again
+        // meanwhile (later): the Deck's name stays, on both.
+        let mut p = Slots::load(&pc);
+        p.rename("1", "PC's name");
+        p.slots[0].renamed = 10_000_000_000;
+        p.store(&pc);
+        let mut d = Slots::load(&deck);
+        d.rename(&deck_id, "Deck again");
+        d.slots.iter_mut().find(|x| x.id == deck_id).unwrap().renamed = 20_000_000_000;
+        d.store(&deck);
+        pull(&deck, &root);
+        std::fs::write(pc.join("save").join("main"), b"badge 2").unwrap();
+        let mut p = Slots::load(&pc);
+        p.slots[0].last_played = 200;
+        p.store(&pc);
+        push(&pc, &root, "1").unwrap();
+        pull(&pc, &root);
+        pull(&deck, &root);
+        assert_eq!(Slots::load(&pc).slots[0].name, "Deck again");
+        let d = Slots::load(&deck);
+        let d = d.slots.iter().find(|x| x.uid == uid).unwrap();
+        assert_eq!(d.name, "Deck again");
+        assert_eq!(std::fs::read(deck.join(&d.dir).join("main")).unwrap(), b"badge 2");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -4,6 +4,149 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.20 (2026-12-29)
+
+Two new games, OpenCourse World for Super Mario Maker 2, a new way to aim
+in the Super Mario Galaxy games, and fixes (many of them for AMD graphics
+and the Steam Deck). As always with new games: we played the start, and
+players find the rest. Please tell us how far you get in the game's
+channel.
+
+New games (they need the update named here; Homeport checks it at
+Prepare):
+
+- **Pikmin 4** (2.0.1). An early look, tested on Windows from the title
+  through the opening story into the start of Olimar's prologue in the
+  house (the first Pikmin, whistling them, the Voyage Log, the green
+  fence), with the autosave and Continue (on the 2.0.0 update; on 2.0.1
+  from that autosave into the prologue, 16 minutes at 30 fps on our PC).
+  The Windows blue screens after about ten minutes are fixed (see below).
+  Its shaders are translated while you play, so expect short hitches the
+  first time things are drawn. The tutorial videos sometimes show a black
+  box, and rarely the dialogue under the first one doesn't go on (quit
+  and Continue). The rest of the prologue, the Rescue Corps with Oatchi
+  and the Steam Deck aren't tested yet; please report how far you get.
+- **Theatrhythm Final Bar Line** (1.0.5; the add-on packs are optional).
+  Tested on Windows at 60 fps: the opening, the title, Series Quests
+  (unlocking Final Fantasy II, Edit party), the tutorial's music stages, a
+  whole Final Fantasy II song to its end, and progress kept after a
+  restart. After unlocking your first title, press + (Edit party) and
+  pick at least one character before selecting it, as the tutorial's
+  arrow shows. Rarely (about one start in ten in our runs) it crashes
+  while loading, before the title: if it crashes at start, start it
+  again. Not tested yet: other songs and series, Event stages, Music
+  Stages, the Steam Deck.
+
+New:
+
+- **Super Mario Maker 2: OpenCourse World** (early support: browsing and
+  playing tested; uploads, likes and comments not tested yet).
+  OpenCourse World (opencourse.world) is a fan-run stand-in for Course
+  World, not run by Homeport or Nintendo. Turn it on on the game's page,
+  under **Advanced** > **OpenCourse World** (off by default): import your
+  own ocw-config.json from its website and tick the box. No Prepare
+  again. Only OpenCourse World's server is reached, its certificate is
+  checked, and your token never goes into logs or problem reports.
+- **Advanced is on the game's page:** 60 fps, OpenCourse World, the
+  game's language and mods are now at the bottom of a game's page (closed
+  until you open it; a quiet line says what it has). In full screen, the
+  game's menu has **Advanced: …**, which opens it. Before, it was only
+  reachable through More > Updates, DLC, prepare again.
+- **Super Mario Galaxy, Super Mario Galaxy 2 and Super Mario 3D
+  All-Stars' Galaxy:** the star pointer no longer shares the right stick
+  with the camera (pushing it to aim also turned the camera, and where
+  the camera can't turn the game played its "camera locked" sound). The
+  pointer now follows a real motion sensor: the Steam Deck's own, or on a
+  PC a controller with one (DualShock 4, DualSense, Switch Pro
+  Controller) through SDL 3, which now comes with Homeport for Windows
+  (SDL3.dll, zlib licence). The mouse and a finger on the Steam Deck's
+  screen aim it too. With no motion sensor (an Xbox controller, say),
+  hold L and use the right stick to aim; otherwise the right stick is the
+  camera only.
+- **Game stats question in Steam Deck Game Mode.** A player who only
+  starts games from Game Mode never saw Homeport's window, so was never
+  asked whether to share game stats (and nothing was sent). Now the first
+  game started there asks the same question, with the same words, before
+  the game starts: A for yes, B for no, X for not now, Y to see exactly
+  what is sent (a touch works too). It asks only until it gets an answer,
+  at most twice in all, and after "Not now" not again for two weeks. An
+  answer here or in the window counts for both. Nothing is sent without
+  a yes.
+- Save sync: renaming a save now carries the new name to your other
+  computers at the next sync, whether you renamed it in Homeport's save
+  list or in the list shown when a game starts. A rename alone is enough
+  (no need to play first). If a save was renamed on both computers, the
+  later rename wins on both. Works with linked computers and with a sync
+  folder; a computer still on 0.4.19 keeps syncing as before but won't
+  pick up new names until it updates.
+- Each release now carries its supported-games table (the release file
+  `homeport-support.json`). The shared warm-up and game stats server reads
+  it, so games added in a release are no longer refused there ("Not
+  sent: server refused", seen with 3D All-Stars).
+
+Fixes:
+
+- **Windows blue screens (DPC_WATCHDOG_VIOLATION) during long sessions**,
+  seen with Pikmin 4: every audio output a game opened stayed alive with
+  its thread after the game closed it. Pikmin 4 opened a new one about 13
+  times a second, so after a few minutes thousands of threads each woke
+  every 10 ms, one processor spent nearly half its time handling them,
+  and after about ten minutes Windows stopped. A closed output now ends
+  with its thread (threads stay under 100; 16 minutes without a problem).
+  And Pikmin 4 no longer reopens its sound all the time: Homeport told it,
+  every frame, that the sound device had changed (now two outputs in four
+  minutes, and the sound plays smoothly).
+- **Super Mario Maker 2:** scrolling Hot Courses (and other lists with
+  makers' Miis) no longer freezes and crashes. A maker's Mii with a
+  costume (a cap) needed a little more texture memory than the game had
+  set aside, because Homeport aligned its textures more coarsely than the
+  Switch; the last texture spilled into the game's free memory list. The
+  same spill could damage course data just downloaded, which is a likely
+  cause of the "corrupt data" messages in Endless Challenge.
+- **Super Mario Maker 2** on the Steam Deck: in the Super Mario 3D World
+  style, Mario lit up in a bright red, blue, green or white glow where he
+  jumped, landed or skimmed water. Some of its draws read the picture
+  they draw into; they now do it the safe way (as Super Mario Bros.
+  Wonder does). Needs no new Prepare.
+- **Super Mario Galaxy** (and Galaxy 2) on AMD Radeon graphics cards in
+  Windows: after the opening, the level wasn't drawn and Mario looked
+  broken. The game stores its models in compact number formats that
+  AMD's own Windows driver can't read on newer Radeons; Homeport now
+  reads them another way on any graphics card that lacks them. NVIDIA
+  cards and the Steam Deck are unchanged. Needs no new Prepare.
+- **Windows with AMD graphics** (seen on a ROG Xbox Ally X): when the
+  picture didn't fill the window, a black blocky patch covered part of it
+  (the save list too) and coloured blocks flickered over games. Clearing
+  the window's black bars and drawing the picture could overlap on AMD;
+  they now run in order. Needs no new Prepare.
+- **Kirby's Return to Dream Land Deluxe** on AMD graphics: coloured block
+  noise over the movies and stages. A few of its draws read the picture
+  they draw into; they now do it the safe way (as Forgotten Land and
+  Wonder do). Needs no new Prepare.
+- **Super Mario 3D All-Stars on the Steam Deck: the launcher shows its
+  whole picture.** The title and game menu were zoomed in on the top-left
+  corner: the launcher draws its full-size picture in handheld mode too,
+  and Homeport showed only the handheld-sized corner of it.
+- **Super Mario 3D All-Stars on the Steam Deck: Super Mario Sunshine's
+  Mario and seagulls are no longer torn across the screen** (and Super
+  Mario Galaxy inside the collection gets the same fix as the standalone
+  Super Mario Galaxy).
+- **Super Mario 3D All-Stars on the Steam Deck: Mario's head on the Super
+  Mario 64 title screen is no longer plain white.** Super Mario 64 keeps
+  some of its textures in a format the Steam Deck's graphics chip can't
+  read; Homeport now shows those textures in one it can. Needs no new
+  Prepare.
+- Animal Crossing: New Horizons 3.0.3 reaches its title screen about
+  6 seconds sooner. While it loads, the game passes its play reports on
+  and then waited half a second before checking that they had gone,
+  13 times in a row. It now checks every millisecond.
+- **Mario Tennis Aces**: the zoom over the stadium before a match is a
+  little less rough. Its crowd is redrawn into small pictures some 1,400
+  times a frame there; the barriers between those passes are now
+  recorded with the pass before them (as in Breath of the Wild). Steam
+  Deck: the zoom's slow frames add up to 2.9 s instead of 3.2 s; PC: 0.1 s
+  instead of 0.3 s.
+
 ## 0.4.19 (2026-12-29)
 
 A hotfix with one fix; nothing to Prepare again.

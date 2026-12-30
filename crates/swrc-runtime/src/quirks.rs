@@ -72,6 +72,7 @@ const SUPER_MARIO_GALAXY_2: u64 = 0x0100_FD80_22DA_A000;
 /// programs, each an emulator drawing through Vulkan (vkhle.rs): Super Mario
 /// 64 (...001), Super Mario Sunshine (...002, the Wii emulator's GameCube
 /// side) and Super Mario Galaxy (...003, 32-bit).
+const SM3DAS_LAUNCHER: u64 = 0x0100_4990_0F54_6000;
 const SM3DAS_64: u64 = 0x0100_4990_0F54_6001;
 const SM3DAS_SUNSHINE: u64 = 0x0100_4990_0F54_6002;
 const SM3DAS_GALAXY: u64 = 0x0100_4990_0F54_6003;
@@ -79,6 +80,8 @@ const SM3DAS_GALAXY: u64 = 0x0100_4990_0F54_6003;
 const GROOVE_COASTER_FP: u64 = 0x0100_3F80_212D_8000;
 /// Golf Story (Unity; update 1.0.1).
 const GOLF_STORY: u64 = 0x0100_15E0_0A1F_8000;
+/// Theatrhythm Final Bar Line (Unity; update 1.0.5).
+const THEATRHYTHM_FBL: u64 = 0x0100_81B0_1777_C000;
 const LUIGIS_MANSION_3: u64 = 0x0100_DCA0_064A_6000;
 /// Mario Strikers: Battle League (update 1.3.2).
 const MARIO_STRIKERS: u64 = 0x0100_1940_1051_C000;
@@ -88,6 +91,8 @@ const FIRE_EMBLEM_THREE_HOUSES: u64 = 0x0100_55D0_09F7_8000;
 const PAPER_MARIO_ORIGAMI_KING: u64 = 0x0100_A390_0C3E_2000;
 /// Super Mario Bros. Wonder (update 1.2.1).
 pub const MARIO_WONDER: u64 = 0x0100_1510_0B51_4000;
+/// Super Mario Maker 2 (update 3.0.3).
+pub const MARIO_MAKER_2: u64 = 0x0100_9B90_006D_C000;
 /// Paper Mario: The Thousand-Year Door (2024; update 1.0.1).
 const PAPER_MARIO_TTYD: u64 = 0x0100_ECD0_18EB_E000;
 /// The Legend of Zelda: Skyward Sword HD (update 1.0.1).
@@ -122,6 +127,8 @@ const UE5_0100606026F12000: u64 = 0x0100_6060_26F1_2000;
 const MARIO_LUIGI_BROTHERSHIP: u64 = 0x0100_6D00_17F7_A000;
 /// Ultra Street Fighter II: The Final Challengers (update 1.1.1, NintendoSDK 1.3.1).
 const ULTRA_STREET_FIGHTER_2: u64 = 0x0100_7330_027E_E000;
+/// Pikmin 4 (Unreal Engine 4, update 2.0.1; no hook here depends on the version).
+const PIKMIN_4: u64 = 0x0100_B7C0_0933_A000;
 
 /// Tomodachi Life: Living the Dream (update 1.0.4).
 pub const TOMODACHI_LIFE: u64 = 0x0100_51F0_207B_2000;
@@ -132,7 +139,7 @@ const SPLATOON_3: u64 = 0x0100_C250_0FC2_0000;
 const TOMODACHI_GROUND_TABLE: u32 = 160 * 256 / 8;
 
 /// The Unreal Engine games that share 0100606026F12000's fixes (its 62 GB
-/// address region and the GPU settings in `apply`). Brothership:
+/// address region and the GPU settings in `apply`). Brothership and Pikmin 4:
 /// SWRC_NO_UE_QUIRKS=1 leaves the GPU settings off, for testing.
 /// The shader settings of `title` that change its shaders' cache keys, as
 /// the game's quirks set them (below): for `swrc shaders`, whose
@@ -185,7 +192,7 @@ pub fn set_shader_keys(title: u64) {
 
 fn unreal_engine(program_id: u64) -> bool {
     program_id == UE5_0100606026F12000
-        || (program_id == MARIO_LUIGI_BROTHERSHIP && !crate::env_flag!("SWRC_NO_UE_QUIRKS"))
+        || (matches!(program_id, MARIO_LUIGI_BROTHERSHIP | PIKMIN_4) && !crate::env_flag!("SWRC_NO_UE_QUIRKS"))
 }
 
 /// Whether the player turned on the game's 60 fps setting (`swrc run
@@ -371,9 +378,13 @@ pub fn completes_friend_calls(program_id: u64) -> bool {
 /// on the console) and holds each pass to a vsync with TryWaitSystemEvent on
 /// the display's vsync event: always "signalled", it made two game steps per
 /// 60 Hz present, and the game ran at double speed or more on the Steam Deck.
+/// Pikmin 4 polls nn::audio's output-device notification
+/// (AcquireAudioDeviceNotificationForOutput) every frame and, when it looks
+/// signalled, has Wwise replace its output (AK::SoundEngine::ReplaceOutput):
+/// a new audout output about 13 times a second, each living ~80 ms.
 /// Other games were all brought up on the old answer.
 pub fn tells_unsignaled_resets(program_id: u64) -> bool {
-    matches!(program_id, CIVILIZATION_7 | MARIO_KART_8_DELUXE | GROOVE_COASTER | WORLD_3D)
+    matches!(program_id, CIVILIZATION_7 | MARIO_KART_8_DELUXE | GROOVE_COASTER | WORLD_3D | PIKMIN_4)
 }
 
 /// Whether continuing a save presses A past the title by itself (input.rs,
@@ -409,7 +420,8 @@ pub fn vamm_alias_size(program_id: u64) -> u64 {
     // Mario & Luigi: Brothership (Unreal Engine 4) does the same
     // (FSwitchPlatformMemory::StaticInit: ResultOutOfVirtualAddressSpace,
     // then exit, in 8 GB).
-    if matches!(program_id, UE5_0100606026F12000 | MARIO_LUIGI_BROTHERSHIP) {
+    // Pikmin 4 (Unreal Engine 4) too.
+    if matches!(program_id, UE5_0100606026F12000 | MARIO_LUIGI_BROTHERSHIP | PIKMIN_4) {
         return 0x10_0000_0000;
     }
     // Paper Mario: The Origami King: nninitStartup starts a
@@ -508,6 +520,11 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::movie::set_video_outputs(8);
         k.log_line("[quirks] Mario Strikers: Battle League: 8 movie output buffers".to_string());
     }
+    if k.program_id == crate::services::ocw::SMM2 {
+        // Mii textures packed as the console packs them (nvn/layout.rs).
+        crate::nvn::layout::set_tight_alignment(true);
+        k.log_line("[quirks] Super Mario Maker 2: textures aligned to 512 bytes".to_string());
+    }
     if firered_leafgreen(k.program_id) {
         // Its shaders are GLSL, compiled at its start by its own GLSLC, which
         // makes GPU code 1.16. Above the 1.14 the table reports, the set-up
@@ -558,6 +575,7 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
     }
     if k.program_id == ACNH {
         acnh_budget(k, layout);
+        acnh_report_wait(k, layout);
         // Its font engine (nn::fontll, no lock) raced between threads the
         // console keeps on one core; the recompiler now runs that library
         // one thread at a time (emit.rs SERIALIZED). Emulated core
@@ -700,12 +718,16 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // Deck) take the first vertex's buffer for 32 or 64 of them and
         // tear Mario and the Toads across the screen.
         crate::vkhle::nonuniform::set(true);
-        // The star pointer is aimed by turning the controller: the right
-        // stick turns it (input.rs stick_gyro), slowly enough to stop on a
-        // button: the picture is about 27 degrees wide for it. The game's R
-        // centres it.
-        crate::input::stick_gyro_at(0.07);
-        k.log_line("[quirks] Super Mario Galaxy 1 and 2: render passes are split around the texture uploads inside them; matrix buffer arrays marked NonUniform".to_string());
+        // The star pointer is aimed by turning the controller: a real
+        // motion sensor turns it (gyro.rs: the Steam Deck's own, or a
+        // controller's through SDL), and the mouse or a finger on the
+        // screen; the right stick is the camera only (it turned both, and
+        // the game played its "camera locked" sound). While L is held (not
+        // used by the game) the right stick aims, for controllers without a
+        // sensor, slowly enough to stop on a button: the picture is about 27
+        // degrees wide for it. The game's R centres it.
+        crate::input::star_pointer(0.07);
+        k.log_line("[quirks] Super Mario Galaxy 1 and 2: render passes are split around the texture uploads inside them; matrix buffer arrays marked NonUniform; star pointer on the motion sensor, the mouse, or the right stick while L is held".to_string());
     }
     if k.program_id == GOLF_STORY {
         // Unity again: with a controller shown as Pro Controller and Joy-Con
@@ -723,6 +745,13 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
             k.log_line("[quirks] Super Mario 3D All-Stars: the pause menu page stays open, hidden (SWRC_SM3DAS_NO_HOLD=1: off)".to_string());
         }
     }
+    if k.program_id == SM3DAS_LAUNCHER {
+        // The launcher (NVN) draws its whole 1920x1080 window textures in
+        // handheld mode too, with no window crop set: on a Steam Deck only
+        // their top-left 1280x720 was shown (the title zoomed in).
+        crate::nvn::set_whole_window(true);
+        k.log_line("[quirks] Super Mario 3D All-Stars (launcher): the whole window texture is shown handheld".to_string());
+    }
     if k.program_id == SM3DAS_64 {
         // Super Mario 64 records texture barriers into its setup command
         // buffer after ending and submitting it (vkhle.rs `recording`).
@@ -732,11 +761,65 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // The Wii emulator of Super Mario Galaxy (2025), in its older form:
         // texture uploads inside render passes, as there.
         crate::vkhle::set_split_passes(true);
-        k.log_line("[quirks] Super Mario 3D All-Stars (Sunshine, Galaxy): render passes are split around the texture uploads inside them".to_string());
+        // Skinned models pick their matrix buffer per vertex, as in Super
+        // Mario Galaxy (2025): marked NonUniform, or a Steam Deck (RADV)
+        // tears them across the screen (Mario and the gulls at Sunshine's
+        // file select).
+        crate::vkhle::nonuniform::set(true);
+        k.log_line("[quirks] Super Mario 3D All-Stars (Sunshine, Galaxy): render passes are split around the texture uploads inside them; matrix buffer arrays marked NonUniform".to_string());
     }
     if k.program_id == SM3DAS_GALAXY {
         // The star pointer, as in Super Mario Galaxy (2025).
-        crate::input::stick_gyro_at(0.07);
+        crate::input::star_pointer(0.07);
+    }
+    if k.program_id == PIKMIN_4 {
+        // Unreal Engine asks for each npad's vibration devices with its
+        // style set, which nn::hid asserts holds one style: with Pro
+        // Controller and Joy-Con pair together it stopped (svcBreak in
+        // GetVibrationDeviceHandles) a few frames after start.
+        crate::input::single_style();
+        // GPU-side writes (vk::side_writes, Pluckomp's memory model) are not
+        // on for Pikmin: the blue screens they were tried for came from
+        // leaked audio output threads (services::System::keep_output), and
+        // they cost ~3 ms of write-watch polling a frame. Opt in with
+        // SWRC_GPU_SIDE_WRITES=1.
+        // Unreal paces its 30 fps frames with short sleeps (6-25 ms asked),
+        // which overslept by 10-15 ms in our runs (20-23 fps); a millisecond
+        // timer as for Kingdom Hearts. (Rust's sleep already uses a fine
+        // timer; the oversleeps also came with a busy PC, so this may not be
+        // what helped: 29 fps in later runs, with the list leak below fixed
+        // too.)
+        fine_timer();
+        // It records its command lists into memory we never hear of (no
+        // AddCommandMemory) and submits each once, so none was ever recorded
+        // over and every list stayed: the Rust heap grew by 2.7 GB a minute
+        // once play began (20 GB private after six minutes; twice the PC
+        // stopped with a blue screen about ten minutes in). Lists unused for
+        // 300 frames (10 s) go.
+        crate::nvn::set_stale_lists(300);
+        k.log_line("[quirks] Pikmin 4: one npad style per controller, millisecond timer, command lists unused for 300 frames freed".to_string());
+        // It offers to import the demo's save (0100E0B019974000) when it
+        // can open one, as Unicorn Overlord does: given an empty one, every
+        // first start stopped at that question.
+        crate::services::fs::set_foreign_saves_must_exist(true);
+        k.log_line("[quirks] Pikmin 4: the demo's save is only found if there is one".to_string());
+    }
+    if k.program_id == THEATRHYTHM_FBL {
+        // Unity again: it asks for each npad's vibration devices with its
+        // style set, which nn::hid asserts holds one style. With both it
+        // stopped (svcBreak) at its first frames, before the title.
+        crate::input::single_style();
+        // It offers to carry over the demo's save (01004C5018BC4000) when
+        // it can open one: given an empty one, it said "Save data has been
+        // corrupted" and asked again, as Unicorn Overlord does.
+        crate::services::fs::set_foreign_saves_must_exist(true);
+        // Its movies (Unity's VideoPlayer) keep their own clock. When the
+        // game stalls (300 ms is enough) it seeks to the next keyframe and
+        // takes no picture until one reaches its time: paced by the wall
+        // clock, which starts at the first picture copied, none ever did
+        // and the opening stopped on one picture (SWRC_MOVIE_HITCH shows it).
+        crate::movie::set_title_paced(true);
+        k.log_line("[quirks] Theatrhythm Final Bar Line: one npad style per controller; the demo's save is only found if there is one; movie pictures in order with their own times".to_string());
     }
     if k.program_id == SUPER_MARIO_RPG {
         // Unity again: it asks for each npad's vibration devices with its
@@ -866,6 +949,14 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // light clustering by the look of their work grids).
         crate::vk::set_storage_images(true);
         k.log_line("[quirks] Kirby's Return to Dream Land Deluxe: storage images (SWRC_NO_STORAGE_IMAGES=1: off)".to_string());
+        // Two or three draws a frame, from the opening movie on, sample the
+        // colour target they render into (PC run with SWRC_SELF_READS=1:
+        // 2.0-3.0 a frame in place). Read in place without a feedback loop,
+        // an AMD GPU (compressed targets; ROG Xbox Ally X on Windows) drew
+        // coloured block noise over movies and stages; NVIDIA happened to
+        // show the picture. As Forgotten Land and Wonder.
+        crate::vk::set_self_reads(true);
+        k.log_line("[quirks] Kirby's Return to Dream Land Deluxe: draws read their own targets in feedback loops or copies (SWRC_NO_SELF_READS=1: off)".to_string());
         // "Connect", at "Would you like to connect online?", shows an
         // agreement only the player can accept; closed, the game asks again.
         crate::services::applet::set_page_notice(
@@ -1477,6 +1568,13 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         k.log_line("[quirks] Mario Tennis/Golf: pools the GPU writes imported where memory is copied".to_string());
     }
     if k.program_id == TENNIS_ACES {
+        // Its crowd is drawn from small pictures it renders again whenever
+        // the camera turns (each crowd mesh into three 32x32 targets in
+        // turn, 96x96, 48x48, 16x16): some 1,400 passes a frame in a
+        // match's opening zoom, with a barrier between most. Recorded after
+        // the pass before them, in its command buffer, as Breath of the
+        // Wild's updates (vk/record.rs). SWRC_PASS_TAILS=0: off.
+        crate::vk::record::set_tails(true);
         // Golf's engine picks its render size from its GPU time the same
         // way (two time stamps a frame): with the queue thread's clock it
         // read our recording time and a handheld match on the Steam Deck
@@ -1606,6 +1704,15 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // and red blocks in the pillars; NVIDIA happened to show the picture.
         crate::vk::set_self_reads(true);
         k.log_line("[quirks] Super Mario Bros. Wonder: draws read their own targets in feedback loops or copies (SWRC_NO_SELF_READS=1: off)".to_string());
+    }
+    if k.program_id == MARIO_MAKER_2 {
+        // Its Super Mario 3D World style has up to nine draws a frame that
+        // sample the colour target they render into. Read in place without
+        // a feedback loop, the Steam Deck lit Mario in a bright red, blue,
+        // green or white glow (with bloom) where he jumped, landed or
+        // skimmed water; NVIDIA happened to show the picture.
+        crate::vk::set_self_reads(true);
+        k.log_line("[quirks] Super Mario Maker 2: draws read their own targets in feedback loops or copies (SWRC_NO_SELF_READS=1: off)".to_string());
     }
     if k.program_id == UNICORN_OVERLORD {
         // It offers to load the demo's save when it can open one: given an
@@ -1785,6 +1892,69 @@ fn acnh_budget(k: &mut Kernel, layout: &Layout) {
         return;
     }
     eprintln!("[quirks] Animal Crossing: this build's memory budget table isn't known; left as it is");
+}
+
+/// Animal Crossing 3.0.3 (main+0x3e26e50) waits for its play-report thread
+/// to hand the reports of a save or island update on to nn::prepo: it asks
+/// the thread to go ("save"), then sleeps 0.5 s before it looks again. The
+/// hand-off takes a few tens of milliseconds, so each wait cost the whole
+/// 0.5 s: 13 of them (6.5 s) before the title, more as the island loads (Project
+/// Dodo, github.com/Nycolazs/ProjectDodo, MIT, games/acnh/play_report_wait.cpp,
+/// counted 17). The console pays them too; it's the game's poll interval.
+/// That one sleep (its return address, checked against the code around it)
+/// becomes 1 ms; the loop, its queue checks and its 5 s limit stay the
+/// game's. SWRC_NO_REPORT_POLL=1: the game's 0.5 s.
+const ACNH_REPORT_SLEEP: (u64, [u32; 5]) = (
+    0x3e2_6f00,
+    // mov x0, x21; bl ConvertToTimeSpan; bl nn::os::SleepThread;
+    // ldr x8, [x19, #8]; cbz x8, (done)
+    [0xaa15_03e0, 0x9403_71ef, 0x9403_7732, 0xf940_0668, 0xb400_0708],
+);
+
+/// The return address of the play-report wait's sleep (0: none), and what
+/// it sleeps instead.
+pub static REPORT_SLEEP_RETURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub const REPORT_SLEEP_NS: i64 = 1_000_000;
+
+fn acnh_report_wait(k: &mut Kernel, layout: &Layout) {
+    let Some(main) = layout.modules.iter().find(|m| m.name == "main") else {
+        return;
+    };
+    let (offset, words) = ACNH_REPORT_SLEEP;
+    if offset + 20 > main.size {
+        return;
+    }
+    let mut now = [0u8; 20];
+    if k.mem.read(main.base + offset, &mut now).is_err() {
+        return;
+    }
+    let found: Vec<u32> = now.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+    if found != words {
+        eprintln!("[quirks] Animal Crossing: play-report wait not at main+{offset:#x} in this build; its 0.5 s polls stay");
+        return;
+    }
+    if crate::env_flag!("SWRC_NO_REPORT_POLL") {
+        eprintln!("[quirks] Animal Crossing 3.0.3: play-report wait left at 0.5 s polls (SWRC_NO_REPORT_POLL)");
+        return;
+    }
+    // Return address of the bl to SleepThread (third word).
+    REPORT_SLEEP_RETURN.store(main.base + offset + 12, std::sync::atomic::Ordering::Relaxed);
+    eprintln!("[quirks] Animal Crossing 3.0.3: play-report wait polls every 1 ms (was 0.5 s; SWRC_NO_REPORT_POLL=1: off)");
+}
+
+/// The sleep a SleepThread from `return_address` of `ns` really takes.
+pub fn sleep_ns(return_address: u64, ns: i64) -> i64 {
+    let at = REPORT_SLEEP_RETURN.load(std::sync::atomic::Ordering::Relaxed);
+    if at != 0 && return_address == at && ns > REPORT_SLEEP_NS {
+        static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() {
+            eprintln!("[quirks] Animal Crossing: play-report wait poll {n} ({} ms asked, 1 ms slept)", ns / 1_000_000);
+        }
+        REPORT_SLEEP_NS
+    } else {
+        ns
+    }
 }
 
 /// Timed waits as fine as a millisecond (Windows rounds them to its 15.6 ms

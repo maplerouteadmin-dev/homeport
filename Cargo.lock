@@ -3854,7 +3854,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swrc-cli"
-version = "0.4.19"
+version = "0.4.20"
 dependencies = [
  "aes",
  "anyhow",
@@ -3877,7 +3877,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-formats"
-version = "0.4.19"
+version = "0.4.20"
 dependencies = [
  "aes",
  "cipher",
@@ -3892,7 +3892,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-gui"
-version = "0.4.19"
+version = "0.4.20"
 dependencies = [
  "arboard",
  "ash",
@@ -3918,7 +3918,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-profiles"
-version = "0.4.19"
+version = "0.4.20"
 dependencies = [
  "image",
  "jpeg-encoder",
@@ -3930,7 +3930,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-recomp"
-version = "0.4.19"
+version = "0.4.20"
 dependencies = [
  "cc",
  "flate2",
@@ -3948,7 +3948,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-runtime"
-version = "0.4.19"
+version = "0.4.20"
 dependencies = [
  "ab_glyph",
  "ash",
@@ -3964,6 +3964,7 @@ dependencies = [
  "opus1",
  "parking_lot",
  "raw-window-handle",
+ "rcgen",
  "ring",
  "rustls",
  "serde",
@@ -3975,6 +3976,7 @@ dependencies = [
  "swrc-vpx",
  "thiserror 2.0.21",
  "toml",
+ "webpki-roots",
  "windows 0.61.3",
  "windows-sys 0.59.0",
  "x11-dl",
@@ -3982,7 +3984,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-server"
-version = "0.4.19"
+version = "0.4.20"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3997,7 +3999,7 @@ dependencies = [
 
 [[package]]
 name = "swrc-vpx"
-version = "0.4.19"
+version = "0.4.20"
 dependencies = [
  "cc",
 ]
@@ -4745,6 +4747,15 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "url",
  "web-sys",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

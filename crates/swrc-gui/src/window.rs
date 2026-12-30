@@ -670,6 +670,13 @@ impl SwrcApp {
             });
             ui.add_space(16.0);
         }
+        // Advanced: 60 fps, OpenCourse World, language, mods... closed, out
+        // of the way under the rest.
+        if e.ready {
+            let folder = e.folder.clone();
+            Self::glass(ui, |ui| self.mods_ui(ui, &folder));
+            ui.add_space(16.0);
+        }
         if let Some(d) = what {
             self.carry_out(ui.ctx(), d);
         }

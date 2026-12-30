@@ -291,7 +291,7 @@ fn dispatch_inner(g: &mut Guard, cv: &Condvar, cpu: &mut Cpu, imm: u32) -> bool 
         }
         // SleepThread(ns): 0/-1/-2 yield.
         0x0B => {
-            let ns = x[0] as i64;
+            let ns = crate::quirks::sleep_ns(cpu.x[30], x[0] as i64);
             let t_all = Instant::now();
             let mut slept = Duration::ZERO;
             MutexGuard::unlocked(g, || {

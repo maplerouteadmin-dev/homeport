@@ -558,6 +558,14 @@ unsafe fn watch_exception(ep: *mut windows_sys::Win32::System::Diagnostics::Debu
     // SWRC_WATCH_GUEST=1: only the guest's own accesses (the runtime writes
     // the hid shared memory every frame, which would use up the budget).
     let counts = rva.is_some() || guest_fn_at(rip as u64).is_some() || std::env::var_os("SWRC_WATCH_GUEST").is_none();
+    // SWRC_WATCH_SKIP=lo-hi (hex guest addresses): writes from guest
+    // functions in that range aren't logged (a heap's own bookkeeping).
+    let counts = counts
+        && !std::env::var("SWRC_WATCH_SKIP").ok().and_then(|v| {
+            let (lo, hi) = v.split_once('-')?;
+            let (lo, hi) = (u64::from_str_radix(lo.trim_start_matches("0x"), 16).ok()?, u64::from_str_radix(hi.trim_start_matches("0x"), 16).ok()?);
+            guest_fn_at(rip as u64).map(|g| g >= lo && g < hi)
+        }).unwrap_or(false);
     if counts
         && guest + 16 > watch.0
         && guest < watch.0 + watch.1
@@ -569,6 +577,11 @@ unsafe fn watch_exception(ep: *mut windows_sys::Win32::System::Diagnostics::Debu
         };
         let exact = guest_fn_at(rip as u64).map(|g| format!(" [guest function 0x{g:x}]")).unwrap_or_default();
         eprintln!("swrc: watch: {kind} 0x{guest:x} in {at}{exact}; guest {}", backtrace_text());
+        // SWRC_WATCH_REGS=1: the guest registers too (as last stored).
+        if std::env::var_os("SWRC_WATCH_REGS").is_some() {
+            eprintln!("swrc: watch:   registers {}", guest_registers());
+            watch_regs_dump();
+        }
         LAST_HIT.with(|h| h.set(Some(host & !7)));
     }
     protect_watch(info, false);
@@ -717,6 +730,46 @@ fn guest_objects(mem_base: usize) {
 
 /// The current guest Cpu's x0-x30 and sp, as last written to it (recompiled
 /// code may hold newer values in host registers).
+/// SWRC_WATCH_REGS: also code addresses on the guest stack (a backtrace
+/// for code without frame pointers) and, for SWRC_WATCH_DUMP=n,m, 0x80
+/// bytes at those registers.
+fn watch_regs_dump() {
+    let cpu = CURRENT.with(|c| c.get()) as *const crate::cpu::Cpu;
+    let Some(info) = INFO.get() else { return };
+    if cpu.is_null() {
+        return;
+    }
+    let x = unsafe { std::ptr::addr_of!((*cpu).x).read() };
+    let read = |a: u64| -> Option<u64> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let mut v = 0u64;
+            let mut got = 0usize;
+            let at = info.mem_base + a as usize;
+            let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, &mut v as *mut u64 as *mut _, 8, &mut got) };
+            (ok != 0 && got == 8).then_some(v)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (a, info);
+            None
+        }
+    };
+    let code: Vec<String> = (0..0x400u64)
+        .filter_map(|i| read(x[31] + i * 8).map(|v| (i, v)))
+        .filter(|&(_, v)| (0x8004000..0xc000000).contains(&v) && v % 4 == 0)
+        .map(|(i, v)| format!("sp+{:x}={v:x}", i * 8))
+        .collect();
+    eprintln!("swrc: watch:   stack code {}", code.join(" "));
+    for r in std::env::var("SWRC_WATCH_DUMP").unwrap_or_default().split(',').filter_map(|r| r.trim().parse::<usize>().ok()) {
+        let base = if r == 31 { x[31] } else { x[r.min(30)] };
+        let w: Vec<String> = (0..16u64).map(|i| read(base + i * 8).map(|v| format!("{v:x}")).unwrap_or("?".into())).collect();
+        eprintln!("swrc: watch:   [x{r}={base:x}] {}", w.join(" "));
+    }
+}
+
 pub fn guest_registers() -> String {
     let cpu = CURRENT.with(|c| c.get()) as *const crate::cpu::Cpu;
     if cpu.is_null() {

@@ -162,6 +162,8 @@ static LOG_TAIL: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// A local play log line: to stderr (the run log) and the last few kept
 /// for the F1 menu.
 pub fn log(line: String) {
+    // (Never the OpenCourse World token.)
+    let line = crate::services::ocw::redact(line);
     eprintln!("[swrc] {line}");
     let mut t = LOG_TAIL.lock().unwrap_or_else(|e| e.into_inner());
     if t.len() >= 40 {

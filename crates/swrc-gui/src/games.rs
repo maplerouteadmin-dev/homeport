@@ -245,6 +245,10 @@ pub struct Slot {
     /// played"): save sync goes by `last_played`, which a session that saved
     /// nothing leaves as it was.
     pub opened: u64,
+    /// When it was last renamed by hand (0: never, or by Homeport 0.4.19
+    /// and before). The name goes along with the save in sync: the latest
+    /// rename wins on every computer.
+    pub renamed: u64,
 }
 
 /// A new save's shared id: 16 hex digits from the time, the process and
@@ -634,6 +638,7 @@ impl Slots {
                     base: num("base"),
                     players: swrc_profiles::parse_players(s.get("players").unwrap_or(&serde_json::Value::Null)),
                     opened: num("opened"),
+                    renamed: num("renamed"),
                 };
                 // Only plain relative folders inside the game's folder (on
                 // Windows "C:x" and "\\x" aren't absolute, yet lead outside:
@@ -667,6 +672,7 @@ impl Slots {
                 base: 0,
                 players: Vec::new(),
                 opened: 0,
+                renamed: 0,
             });
         }
         if !slots.iter().any(|s| s.id == current) {
@@ -709,6 +715,9 @@ impl Slots {
                 if s.opened > 0 {
                     v["opened"] = s.opened.into();
                 }
+                if s.renamed > 0 {
+                    v["renamed"] = s.renamed.into();
+                }
                 v
             })
             .collect();
@@ -735,6 +744,21 @@ impl Slots {
             return tagged;
         }
         (2..).map(|n| format!("{tagged} {n}")).find(|n| !taken(n)).unwrap()
+    }
+
+    /// Renames save `id` by the player's hand, recording when (later than
+    /// any name it had, whatever the clock says: sync takes the latest).
+    /// Whether the name changed.
+    pub fn rename(&mut self, id: &str, name: &str) -> bool {
+        let name = name.trim();
+        match self.slots.iter_mut().find(|s| s.id == id) {
+            Some(s) if !name.is_empty() && s.name != name => {
+                s.name = name.to_owned();
+                s.renamed = swrc_profiles::rename_stamp(s.renamed);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<&Slot> {
@@ -773,6 +797,7 @@ impl Slots {
             base: 0,
             players: Vec::new(),
             opened: 0,
+            renamed: 0,
         });
         id
     }
@@ -869,6 +894,7 @@ impl Slots {
             base: 0,
             players,
             opened: 0,
+            renamed: 0,
         });
         all.store(folder);
         // (A full disk: the list stayed as it was.)
@@ -1278,6 +1304,9 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
         crate::afterplay::finish_left(Some(&this_game), false);
     });
     crate::net::not_copying(&folder)?;
+    // In Steam Deck Game Mode, where Homeport's window never opens: the game
+    // stats question, the first time (statsask.rs), while the saves come in.
+    let asking = crate::statsask::start();
     crate::net::settle(&folder);
     // Saves played more recently on another machine come in first (this
     // game's only: the window waits for it).
@@ -1306,6 +1335,10 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
         picked.args.drain(i..(i + 2).min(picked.args.len()));
     }
     let waited = t0.elapsed();
+    // The answer first (the stats switch is read when the game starts).
+    if !asking.wait() {
+        return Ok(0);
+    }
     // From here on it can't be copied, nor its saves synced.
     crate::net::start_playing(&folder)?;
     // Shaders from an older Prepare: the shader step again first, with the
@@ -1334,6 +1367,7 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
         .envs(crate::warmshare::game_env(&folder))
         .envs(crate::gamestats::game_env(&folder, &picked.version))
         .envs(crate::amiibo::game_env(&folder))
+        .envs(crate::ocw::game_env(&folder))
         .envs(picked.env.iter().cloned());
     if picked.holds_its_own() {
         crate::net::holds_its_own(&folder);

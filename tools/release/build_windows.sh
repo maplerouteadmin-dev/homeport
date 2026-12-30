@@ -7,7 +7,7 @@
 #
 # Settings come from tools/release/local.env (copy local.env.example).
 # Output in $RELEASE_OUT: homeport-<version>-windows.zip, windows/ (the single
-# files the feed lists), build-windows.log, scan-windows.txt, SHA256SUMS.
+# files the feed lists), homeport-support.json (upload it with the release), build-windows.log, scan-windows.txt, SHA256SUMS.
 set -u
 cd "$(dirname "$0")/../.."
 REPO=$(pwd)
@@ -27,6 +27,9 @@ dirty=$(git status --porcelain --untracked-files=no | wc -l)
 if [ "$dirty" -ne 0 ] && [ "$ALLOW_DIRTY" != --allow-dirty ]; then
     say "the working tree has $dirty changed files: commit first (or --allow-dirty for a trial)"; exit 2
 fi
+# SDL3.dll (third_party/sdl3/README.homeport.md) goes into every release package.
+[ -n "${HOMEPORT_SDL3_DLL:-}" ] && [ -f "$HOMEPORT_SDL3_DLL" ] || {
+    say "HOMEPORT_SDL3_DLL (in $ENV) must name the official SDL3.dll 3.4.22: the package isn't built without it"; exit 2; }
 [ -f tools/release/private-patterns.txt ] || [ -n "${HOMEPORT_PRIVATE_PATTERNS:-}" ] || {
     say "no tools/release/private-patterns.txt: the scan can't run, so the package isn't built"; exit 2; }
 
@@ -46,13 +49,20 @@ code=$?
 
 zip=dist/homeport-$VERSION-windows.zip
 rm -rf "$RELEASE_OUT/windows"; mkdir -p "$RELEASE_OUT/windows"
-cp dist/homeport-windows/{swrc.exe,swrc-gui.exe,swrc-server.exe,swrc_xlate.exe} "$RELEASE_OUT/windows/" &&
+cp dist/homeport-windows/{swrc.exe,swrc-gui.exe,swrc-server.exe,swrc_xlate.exe,SDL3.dll} "$RELEASE_OUT/windows/" &&
     cp "$zip" "$RELEASE_OUT/" || { say "copy failed"; exit 1; }
 say "windows copied"
+
+# The supported-games table as a release asset: the shared warm-up and game
+# stats server fetches the latest release's copy (swrc_profiles::live_support),
+# so a game added here is known there without rebuilding the server.
+cargo run -q --release -p swrc-profiles --bin homeport-support-table -- "$VERSION" > "$RELEASE_OUT/homeport-support.json" 2>> "$L" ||
+    { say "support table failed (see $L)"; exit 1; }
+say "support table: $(grep -c '"title"' "$RELEASE_OUT/homeport-support.json") games"
 
 python tools/release/privacy_scan.py "$RELEASE_OUT/homeport-$VERSION-windows.zip" > "$RELEASE_OUT/scan-windows.txt" 2>&1
 scan=$?
 tail -2 "$RELEASE_OUT/scan-windows.txt" | tee -a "$L"
-(cd "$RELEASE_OUT" && sha256sum "homeport-$VERSION-windows.zip" windows/* > SHA256SUMS.windows)
+(cd "$RELEASE_OUT" && sha256sum "homeport-$VERSION-windows.zip" windows/* homeport-support.json > SHA256SUMS.windows)
 [ $scan -eq 0 ] || { say "PRIVACY SCAN FAILED: read $RELEASE_OUT/scan-windows.txt before anything is published"; exit 1; }
 say "WINDOWS DONE"

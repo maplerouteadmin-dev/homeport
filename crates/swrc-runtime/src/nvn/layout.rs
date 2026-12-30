@@ -222,6 +222,10 @@ pub fn level_offset(d: &Desc, l: &Layout, level: u32) -> u64 {
 }
 
 pub fn layout(d: &Desc) -> Layout {
+    layout_aligned(d, TIGHT_ALIGN.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn layout_aligned(d: &Desc, tight: bool) -> Layout {
     let f = format_info(d.format);
     let (dims, layered, w, h, z) = shape(d);
     let (_, sy) = samples_xy(d.samples);
@@ -282,8 +286,28 @@ pub fn layout(d: &Desc) -> Layout {
     }
     o.layer_size = ls;
     o.size = ls * o.layers as u64;
-    o.align = 512 << (o.tile_h + o.tile_d);
+    o.align = if tight && d.flags & FLAG_COMPRESSIBLE == 0 {
+        512
+    } else {
+        512 << (o.tile_h + o.tile_d)
+    };
     o
+}
+
+/// NVN_TEXTURE_FLAGS_COMPRESSIBLE.
+const FLAG_COMPRESSIBLE: u32 = 0x8;
+
+/// Block-linear textures that aren't compressible aligned to 512 bytes (one
+/// GOB, as deko3d's dk_image.cpp and NVN give them), not to their whole
+/// block. Super Mario Maker 2 places a Mii's textures one after another in
+/// an allocation it sizes for that: with the block alignment (2 KB for its
+/// 152x128 textures) the last one ran 0x600 bytes past the end, into the
+/// heap's free list, and scrolling Hot Courses with OpenCourse World crashed
+/// (makers' Miis with costumes). Per game for now (quirks.rs).
+static TIGHT_ALIGN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_tight_alignment(on: bool) {
+    TIGHT_ALIGN.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Byte offset of block (x, y) (in format blocks) of a 2D block-linear level
@@ -302,6 +326,18 @@ pub fn block_linear_offset(x: u32, y: u32, row_blocks: u32, bpb: u32, tile_h: u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tight_alignment_keeps_the_size() {
+        // Super Mario Maker 2's Mii textures: 152x128, 16-byte blocks, 8 levels.
+        let d = Desc { target: 1, format: 121, flags: 4, width: 152, height: 128, depth: 1, levels: 8, ..Default::default() };
+        let before = layout_aligned(&d, false);
+        assert_eq!((before.size, before.align), (0x7600, 2048));
+        let after = layout_aligned(&d, true);
+        let compressible = layout_aligned(&Desc { flags: 4 | FLAG_COMPRESSIBLE, ..d }, true);
+        assert_eq!((after.size, after.align), (0x7600, 512));
+        assert_eq!(compressible.align, 2048);
+    }
 
     #[test]
     fn render_target_sizes() {

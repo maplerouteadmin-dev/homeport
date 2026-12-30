@@ -289,6 +289,31 @@ pub fn gpu_copies() -> bool {
     GPU_COPIES.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_GPU_COPIES")
 }
 
+static GPU_SIDE_WRITES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game, where guest memory is imported (a PC; quirks.rs: Pikmin 4 on
+/// Windows): the GPU's writes land in GPU-memory copies of the buffers it
+/// writes rather than in imported system memory, as in Pluckomp (MIT), a
+/// Pikmin 4 recompilation whose "VRAM mirror" writes back only at the end
+/// of a submission. Every GPU read and write of such a range (storage and
+/// texel buffers, vertices, indices, indirect arguments, copies, fills)
+/// goes to the copy; it goes back to guest memory at the end of each
+/// submission that wrote it (before its fence), skipping pages the CPU
+/// wrote meanwhile; the CPU's writes are seen by the write watch.
+/// Memory is imported pool by pool (no 1 GiB chunks that pin the game's
+/// heap), and the write watch polls only what it needs (no gaps between
+/// textures). Off for every title (it was tried for Pikmin 4's blue
+/// screens, which turned out to be leaked audio threads, and costs ~3 ms
+/// of write-watch polling a frame); opt in with SWRC_GPU_SIDE_WRITES=1
+/// (SWRC_NO_GPU_SIDE_WRITES=1 wins). Set before the device is made.
+pub fn set_gpu_side_writes(on: bool) {
+    GPU_SIDE_WRITES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn gpu_side_writes() -> bool {
+    (GPU_SIDE_WRITES.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_GPU_SIDE_WRITES")) && !crate::env_flag!("SWRC_NO_GPU_SIDE_WRITES")
+}
+
 static BUFFER_TEXTURES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Per game (quirks.rs): a buffer texture sampled through a texture handle

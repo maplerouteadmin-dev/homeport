@@ -15,6 +15,7 @@ pub mod ro;
 pub mod ldn;
 pub mod inline_keyboard;
 pub mod mii;
+pub mod ocw;
 pub mod online;
 pub mod nvdrv;
 pub mod sdk;
@@ -205,8 +206,8 @@ pub struct System {
     pub audio_sink_mode: std::sync::Mutex<crate::audio::Sink>,
     /// The most recently opened audio output (for tests and the host).
     pub audio_out: std::sync::Mutex<Option<std::sync::Arc<crate::audio::AudioOut>>>,
-    /// Every output opened (--capture-audio: a game may play through
-    /// audout and the audio renderer both).
+    /// Every output opened while capturing (--capture-audio: a game may play
+    /// through audout and the audio renderer both); see `keep_output`.
     pub audio_outs: std::sync::Mutex<Vec<std::sync::Arc<crate::audio::AudioOut>>>,
     /// Local wireless play (`ldn:u`, `bsd`): settings and the session.
     pub net: std::sync::Arc<crate::net::Net>,
@@ -251,6 +252,19 @@ impl System {
         let mut all: Vec<Vec<i16>> = outs.iter().map(|o| o.captured()).filter(|c| !c.is_empty()).collect();
         all.sort_by_key(|c| std::cmp::Reverse(c.len()));
         all
+    }
+    /// Remembers an output for `captured_outputs`, when capturing. Otherwise
+    /// it isn't kept: kept, an output outlived the renderer or audout that
+    /// opened it, and so did its thread (a 10 ms loop on a high-resolution
+    /// timer, or a device stream). Pikmin 4 opens audio outputs again and
+    /// again: three minutes in, some 3,000 such threads ran (headless, the
+    /// null sink), one processor spent close to half its time in DPCs and
+    /// interrupts, and longer sessions ended in a blue screen
+    /// (DPC_WATCHDOG_VIOLATION, 0x133) three times.
+    pub fn keep_output(&self, out: &std::sync::Arc<crate::audio::AudioOut>) {
+        if self.audio_sink() == crate::audio::Sink::Capture {
+            self.audio_outs.lock().unwrap_or_else(|e| e.into_inner()).push(out.clone());
+        }
     }
     pub fn audio_sink(&self) -> crate::audio::Sink {
         *self.audio_sink_mode.lock().unwrap_or_else(|e| e.into_inner())
