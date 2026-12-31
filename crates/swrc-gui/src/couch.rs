@@ -396,7 +396,12 @@ impl SwrcApp {
             v.push(MenuItem::new("Desktop shortcut", Do::Shortcut(f.clone())).only_if(e.ready));
         }
         let prepare = if e.ready { "Updates, DLC, prepare again" } else { "Set up and prepare" };
-        v.push(MenuItem::new(prepare, Do::SetUp(f.clone())).only_if(!self.running));
+        let item = MenuItem::new(prepare, Do::SetUp(f.clone())).only_if(!self.running);
+        // An update improved it: what Prepare again gets.
+        v.push(match e.improved.as_deref().filter(|_| e.ready) {
+            Some(what) => item.hint(crate::games::improved_note(what)),
+            None => item,
+        });
         // The game's Advanced section (on its page in the window, on Set up
         // in full screen), named by what it has so it can be found.
         if e.ready {
@@ -857,7 +862,7 @@ impl SwrcApp {
     }
 
     fn tile_art(&mut self, ctx: &egui::Context, t: &Tile) -> Art {
-        t.entry().map_or_else(Art::plain, |e| self.arts.of(ctx, &e.folder))
+        t.entry().filter(|e| games::shows_picture(&e.folder)).map_or_else(Art::plain, |e| self.arts.of(ctx, &e.folder))
     }
 
     /// The buttons under the shelf for a tile.
@@ -1614,7 +1619,7 @@ impl SwrcApp {
             // The other game of a pair, peeking out of the corner.
             if tile.entries.len() > 1 {
                 let o = &tile.entries[(tile.at + 1) % tile.entries.len()];
-                let b = self.arts.of(ui.ctx(), &o.folder);
+                let b = if games::shows_picture(&o.folder) { self.arts.of(ui.ctx(), &o.folder) } else { Art::plain() };
                 let w = r.width() * 0.30;
                 let small = Rect::from_center_size(r.right_bottom() - Vec2::splat(w * 0.42), Vec2::splat(w));
                 ui.painter().rect_filled(small.expand(3.5), w * 0.11 + 3.5, WHITE);
@@ -1648,6 +1653,9 @@ impl SwrcApp {
         let line = match t.entry() {
             _ if t.add => "From a cartridge or an account of your own".to_owned(),
             Some(e) if crate::net::being_played(&e.folder) => format!("Playing now   ·   {}", versions_text(e)),
+            // An update changed how it is converted (conversion.rs): Play
+            // still works; More has Prepare again.
+            Some(e) if e.ready && e.improved.is_some() => format!("An update improved this game: choose More, then {}", "Updates, DLC, prepare again"),
             Some(e) if e.ready && e.last_played > 0 => format!("Last played {}   ·   {}", ago_text(e.last_played), versions_text(e)),
             Some(e) if e.ready => format!("Ready when you are   ·   {}", versions_text(e)),
             // The checklist found something to fix (setup.rs): what, not

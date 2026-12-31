@@ -815,12 +815,15 @@ impl HidWriter {
         // mouse's, or the right stick's while ZL is held when there is no
         // sensor (hidden from the game then).
         let pointer = POINTER.load(Ordering::Relaxed);
+        let real = REAL_MOTION.load(Ordering::Relaxed);
         let mut aim = MotionIn::default();
-        if pointer {
+        if pointer || real {
             if let Some((turned, gravity)) = crate::gyro::take() {
                 aim.turned = turned;
                 aim.gravity = gravity;
             }
+        }
+        if pointer {
             aim.pointer = crate::gyro::take_mouse();
         }
         // Hold L (unused by the Galaxy games; R centres the pointer) and the
@@ -893,7 +896,7 @@ impl HidWriter {
                 if st & STYLE_JOY_DUAL != 0 {
                     six.extend([SIXAXIS_DUAL_LEFT, SIXAXIS_DUAL_RIGHT]);
                 }
-                let m = if pointer { aim } else { MotionIn { stick: r, ..Default::default() } };
+                let m = if pointer || (real && r == [0, 0]) { aim } else { MotionIn { stick: r, ..Default::default() } };
                 self.motion[0].write(mem, npad, m, &six);
             } else if player > 0
                 && full.is_some()
@@ -944,7 +947,7 @@ impl HidWriter {
                         MOTION_AT_REST.load(std::sync::atomic::Ordering::Relaxed),
                     )
                 {
-                    let m = if pointer { aim } else { MotionIn { stick: r, ..Default::default() } };
+                    let m = if pointer || (real && r == [0, 0]) { aim } else { MotionIn { stick: r, ..Default::default() } };
                     self.motion[1].write(mem, handheld, m, &[SIXAXIS_HANDHELD]);
                 }
             }
@@ -1002,6 +1005,16 @@ static POINTER: AtomicBool = AtomicBool::new(false);
 pub fn star_pointer(speed: f32) {
     POINTER.store(true, Ordering::Relaxed);
     stick_gyro_at(speed);
+    crate::gyro::start();
+}
+/// A real motion sensor (gyro.rs) turns every motion sample the game reads
+/// (quirks.rs), without the star pointer's mouse and stick aiming: Mario
+/// Tennis Aces aims Special and Zone Shots by tilting the controller, and
+/// with only a controller held still the Steam Deck's tilt did nothing.
+/// No sensor: the samples stay a controller held still.
+static REAL_MOTION: AtomicBool = AtomicBool::new(false);
+pub fn real_motion() {
+    REAL_MOTION.store(true, Ordering::Relaxed);
     crate::gyro::start();
 }
 pub fn star_pointer_on() -> bool {

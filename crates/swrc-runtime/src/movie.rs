@@ -59,12 +59,24 @@ fn title_paced() -> bool {
 
 static NOTED_32: AtomicBool = AtomicBool::new(false);
 
-const CTORS: [&str; 4] = [
+const CTORS: [&str; 6] = [
     "_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi",
     "_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi",
     // SDK 4 (Mario Tennis Aces): no priority.
     "_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeE",
     "_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeE",
+    // SDK 1.3 (Ultra Street Fighter II, its recompile settings' `hle_try`):
+    // no mode either. Its vtable has our first 17 slots in the same order.
+    SDK13_CTORS[0],
+    SDK13_CTORS[1],
+];
+
+/// SDK 1.3's constructors. Its output format 3 is a picture in memory
+/// (NV12, rows the picture's width: the SDK's ConvertDecoderOutputFormat),
+/// not a texture as in later SDKs.
+const SDK13_CTORS: [&str; 2] = [
+    "_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatE",
+    "_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatE",
 ];
 
 /// movie::Decoder's functions by name, for a title that derives its own
@@ -200,6 +212,9 @@ struct Dec {
     /// picture took 15 ms in the title's frame (Link's Awakening's intro
     /// ran at 37 fps, its sound in bursts).
     blit: Option<Blit>,
+    /// Made by SDK 1.3's constructor: output format 3 is NV12 in the
+    /// title's memory (copied like format 4), not a texture.
+    sdk13: bool,
 }
 
 struct Worker {
@@ -585,6 +600,21 @@ fn sym(c: &GuestCall, name: &'static str) -> u64 {
     a
 }
 
+/// `name`, or (SDK 1.3, whose Buffer accessors aren't const: Ultra Street
+/// Fighter II) `alt`, without logging the first as missing.
+fn sym_or(c: &GuestCall, name: &'static str, alt: &'static str) -> u64 {
+    static CACHE: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+    if let Some(a) = CACHE.lock().unwrap().get(name) {
+        return *a;
+    }
+    let a = match c.symbol(name) {
+        0 => sym(c, alt),
+        a => a,
+    };
+    CACHE.lock().unwrap().insert(name, a);
+    a
+}
+
 /// A MediaData key in guest memory (the SDK's setters keep the pointer only
 /// for the call, but the getters compare strings: one copy per key).
 fn key(c: &mut GuestCall, k: &str) -> u64 {
@@ -715,8 +745,8 @@ fn destroy_delete(c: &mut GuestCall) {
 /// The bytes of MediaData buffer entry `k` ("csd-0", ...): empty if none.
 fn find_buffer(c: &mut GuestCall, md: u64, scratch: u64, k: &str) -> Vec<u8> {
     let find = sym(c, "_ZNK5movie9MediaData10FindBufferEPKcPPNS_6BufferE");
-    let data = sym(c, "_ZNK5movie6Buffer4DataEv");
-    let size = sym(c, "_ZNK5movie6Buffer4SizeEv");
+    let data = sym_or(c, "_ZNK5movie6Buffer4DataEv", "_ZN5movie6Buffer4DataEv");
+    let size = sym_or(c, "_ZNK5movie6Buffer4SizeEv", "_ZN5movie6Buffer4SizeEv");
     c.wptr(scratch, 0);
     let kk = key(c, k);
     if md == 0 || c.call(find, &[md, kk, scratch]) & 1 == 0 {
@@ -1433,8 +1463,8 @@ fn get_output_buffer(c: &mut GuestCall) {
     if buf == 0 {
         return c.ret(INVALID);
     }
-    let base = sym(c, "_ZNK5movie6Buffer4BaseEv");
-    let capacity = sym(c, "_ZNK5movie6Buffer8CapacityEv");
+    let base = sym_or(c, "_ZNK5movie6Buffer4BaseEv", "_ZN5movie6Buffer4BaseEv");
+    let capacity = sym_or(c, "_ZNK5movie6Buffer8CapacityEv", "_ZN5movie6Buffer8CapacityEv");
     let set_range = sym(c, "_ZN5movie6Buffer8SetRangeEii");
     let dst = c.call(base, &[buf]);
     let cap = c.call(capacity, &[buf]) as usize;
@@ -1484,7 +1514,7 @@ fn get_output_buffer(c: &mut GuestCall) {
             }
             // The converted picture (texture rows) when the decode thread
             // made one; the NV12 picture is not copied then.
-            if (cap == 8 || g.out_format == 3) && g.current.rgba.is_some() {
+            if (cap == 8 || (g.out_format == 3 && !g.sdk13)) && g.current.rgba.is_some() {
                 rgba = g.current.rgba.clone();
                 Vec::new()
             } else {
@@ -1499,7 +1529,7 @@ fn get_output_buffer(c: &mut GuestCall) {
         // there, the NV12 picture overwrote the extractor thread's
         // ThreadType, and its next allocation crashed.
         let len = if g.audio() { data.len() } else { g.current.data.len() };
-        let to_texture = !g.audio() && (cap as u64 == crate::abi32::ptr_size() || g.out_format == 3) && len > 8;
+        let to_texture = !g.audio() && (cap as u64 == crate::abi32::ptr_size() || (g.out_format == 3 && !g.sdk13)) && len > 8;
         let (pw, ph) = (g.width.max(0) as usize, g.height.max(0) as usize);
         let n = if to_texture || cap == 0 { len } else { len.min(cap) };
         if g.copied.is_multiple_of(300) {
@@ -1729,7 +1759,8 @@ fn construct(c: &mut GuestCall) {
         eprintln!("[movie] decoder type {kind}: the SDK's own");
         return c.decline();
     }
-    if kind != VORBIS && format != 4 {
+    let sdk13 = SDK13_CTORS.contains(&c.name);
+    if kind != VORBIS && format != 4 && !(sdk13 && format == 3) {
         eprintln!("[movie] video output format {format} asked; NV12 (4) given");
     }
     if kind == VORBIS && format != 1 {
@@ -1741,6 +1772,7 @@ fn construct(c: &mut GuestCall) {
         kind,
         out_format: format,
         scratch,
+        sdk13,
         ..Default::default()
     };
     c.wptr(me, vt);

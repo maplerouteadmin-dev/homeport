@@ -1,6 +1,6 @@
 [package]
 name = "swrc-cli"
-version = "0.4.21"
+version = "0.4.22"
 edition = "2024"
 
 [dependencies]
@@ -29,3 +29,7 @@ xts-mode.workspace = true
 [[bin]]
 name = "swrc"
 path = "src/main.rs"
+
+# The Discord status test's pretend Discord (a named pipe server).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_IO"] }

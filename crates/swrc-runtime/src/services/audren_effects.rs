@@ -817,6 +817,9 @@ impl Effect {
             _ => false,
         };
         if is_new || !same_shape {
+            if self.has_state() {
+                super::audren_engine::frame_note(&format!("fx #{} delay lines reset (new {is_new}, same shape {same_shape})", self.slot));
+            }
             self.state = State::None;
         } else if self.params != next.params {
             match (&mut self.state, &next.params) {

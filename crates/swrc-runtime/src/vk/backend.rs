@@ -170,6 +170,10 @@ fn merge_spans(mut spans: Vec<(u64, u64)>, gap: u64) -> Vec<(u64, u64)> {
 struct PollCache {
     /// Of the images it was made from (address, surface, bpp, kind).
     signature: u64,
+    /// The backend's `images_gen` it was made at.
+    made_at: u64,
+    /// Polls since then (a full check now and then, see `refresh`).
+    polls: u32,
     /// Their page spans, merged as polled.
     spans: Vec<(u64, u64)>,
     /// (start, end, key) by start ...
@@ -179,7 +183,18 @@ struct PollCache {
 }
 
 impl PollCache {
-    fn refresh(&mut self, images: &crate::fasthash::FastMap<u64, Image>, gap: u64) {
+    /// Made again when an image came or went or was first rendered to
+    /// (the backend counts those in `images_gen`). Hashing every image for each
+    /// poll instead was all of the polls' time on a Steam Deck (Mario Tennis
+    /// Aces: ~0.3 ms a frame of the GPU queue thread). Every 64th poll the
+    /// images are hashed anyway, in case a change didn't count.
+    fn refresh(&mut self, images: &crate::fasthash::FastMap<u64, Image>, images_gen: u64, gap: u64) {
+        self.polls = self.polls.wrapping_add(1);
+        if images_gen == self.made_at && !self.images.is_empty() && !self.polls.is_multiple_of(64) {
+            return;
+        }
+        let missed = images_gen == self.made_at && !self.images.is_empty();
+        self.made_at = images_gen;
         use std::hash::{Hash, Hasher};
         let mut signature = images.len() as u64;
         for (k, i) in images {
@@ -195,6 +210,10 @@ impl PollCache {
         }
         if signature == self.signature && !self.images.is_empty() {
             return;
+        }
+        if missed {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("[vk] polled images changed without images_gen (a missed count)"));
         }
         self.signature = signature;
         let page = crate::memory::PAGE;
@@ -328,6 +347,25 @@ fn host_depth(guest: u32, host: vk::Format, t: &[u8]) -> ([u8; 4], u8) {
 
 /// Upload staging kept for reuse, at most this many bytes.
 const STAGING_POOL_MAX: u64 = 256 << 20;
+
+/// Texture uploads up to `ARENA_MOST` bytes take their staging from shared
+/// blocks of `ARENA_BLOCK`, one after another (`Backend::upload_space`):
+/// a buffer of their own each was a driver allocation per texture once the
+/// pool ran dry (Mario Tennis Aces' scene loads: ~650 textures in a frame;
+/// 7% of the PC's GPU thread there in the kernel's allocation call).
+/// `ARENA_KEEP` free blocks are kept. SWRC_NO_STAGING_ARENA=1: off.
+const ARENA_BLOCK: u64 = 16 << 20;
+const ARENA_MOST: u64 = 4 << 20;
+const ARENA_KEEP: usize = 6;
+
+/// Where an upload's staging bytes go.
+struct Space {
+    buffer: vk::Buffer,
+    ptr: *mut u8,
+    offset: u64,
+    /// A buffer of its own (freed or pooled after the submission).
+    own: Option<Staging>,
+}
 
 /// An image readback in flight (read_rows_async).
 pub struct Readback {
@@ -573,6 +611,8 @@ pub struct Backend {
     pub(super) timeline_value: u64,
     /// Guest address -> image.
     images: crate::fasthash::FastMap<u64, Image>,
+    /// Counts images coming, going and first rendered to (`PollCache`).
+    images_gen: u64,
     /// FSR 1 for showing frames larger than rendered (made on first use;
     /// Err: not available on this GPU).
     fsr: Option<Result<super::fsr::Fsr, String>>,
@@ -632,6 +672,15 @@ pub struct Backend {
     /// upload was a good part of area-load hitches).
     staging_pool: crate::fasthash::FastMap<u64, Vec<Staging>>,
     staging_pooled: u64,
+    /// Each slot's staging blocks (`ARENA_BLOCK`), the last being filled
+    /// (`arena_used` bytes), and free ones.
+    arena: [Vec<Staging>; SLOTS],
+    arena_used: u64,
+    arena_free: Vec<Staging>,
+    /// Fingerprints of textures uploaded in this submission, being hashed by
+    /// the unpack workers (`upload_inner`): set on their images once those
+    /// are done (`submit`).
+    pending_fps: Vec<(u64, vk::Image, std::sync::Arc<std::sync::Mutex<(u64, Vec<u64>)>>)>,
     /// The title's button-prompt icons uploaded so far, and the prompt
     /// generation they were drawn for (crate::prompts).
     prompt_icons: Vec<u64>,
@@ -732,6 +781,10 @@ pub struct Backend {
     /// submission has taken (counting `cbs[slot]`).
     extra: [Vec<vk::CommandBuffer>; SLOTS],
     segs_used: usize,
+    /// Each slot's command buffer run first in its submission (new textures'
+    /// layouts and texels: `cmd_pre`), and whether it is being recorded.
+    pre: [vk::CommandBuffer; SLOTS],
+    pre_open: bool,
     /// The recording thread's command buffer of the pass just ended is
     /// still open, and nothing was recorded here since: buffer updates and
     /// barriers go there (`record::tails`).
@@ -759,6 +812,8 @@ pub struct Stats {
     /// Render targets taken back from the parked set (memory reused for
     /// another texture and back).
     pub unparked: u64,
+    /// Small depth targets cleared as fresh (`super::fresh_depth_clears`).
+    pub depth_clears: u64,
     /// Microseconds spent waiting for the GPU at submissions.
     pub wait_us: u64,
     /// Microseconds spent recording draws (host side).
@@ -1120,6 +1175,7 @@ impl Backend {
             timeline,
             timeline_value: 0,
             images: Default::default(),
+            images_gen: 0,
             fsr: None,
             fxaa: None,
             masked_clear: None,
@@ -1142,6 +1198,10 @@ impl Backend {
             shadow_map: Vec::new(),
             staging_pool: Default::default(),
             staging_pooled: 0,
+            arena: Default::default(),
+            arena_used: 0,
+            arena_free: Vec::new(),
+            pending_fps: Vec::new(),
             prompt_icons: Vec::new(),
             prompt_gen: crate::prompts::generation(),
             retired: std::array::from_fn(|_| Vec::new()),
@@ -1180,6 +1240,8 @@ impl Backend {
             segs: Vec::new(),
             seg: None,
             extra: Default::default(),
+            pre: [vk::CommandBuffer::null(); SLOTS],
+            pre_open: false,
             rec_tail: false,
             deferred: Default::default(),
             landing: Default::default(),
@@ -1282,6 +1344,57 @@ impl Backend {
         }
     }
 
+    /// The command buffer that runs first in this submission, opened if it
+    /// isn't (`super::pre_uploads`): what is recorded there may not depend
+    /// on anything else in the submission (a new image's layout, texels
+    /// from staging filled now). It ends with a barrier before the rest.
+    fn cmd_pre(&mut self) -> vk::CommandBuffer {
+        let s = self.slot;
+        if self.pre[s] == vk::CommandBuffer::null() {
+            let cb = unsafe { self.d().allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }
+                .expect("vkAllocateCommandBuffers");
+            self.pre[s] = cb[0];
+        }
+        let cb = self.pre[s];
+        if !self.pre_open {
+            unsafe {
+                self.d()
+                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
+                    .expect("vkResetCommandBuffer");
+                self.d()
+                    .begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                    .expect("vkBeginCommandBuffer");
+            }
+            self.pre_open = true;
+            // (Submitted with this submission, whatever else it has.)
+            self.recording = true;
+        }
+        cb
+    }
+
+    /// Ends `cmd_pre`'s command buffer, if open, with its barrier.
+    fn close_pre(&mut self) -> Option<vk::CommandBuffer> {
+        if !std::mem::take(&mut self.pre_open) {
+            return None;
+        }
+        let cb = self.pre[self.slot];
+        let all = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+        unsafe {
+            self.d().cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&all));
+            self.d().end_command_buffer(cb).expect("vkEndCommandBuffer");
+        }
+        Some(cb)
+    }
+
+    /// Whether a new image `key` can be set up in `cmd_pre`.
+    fn pre_ok(&self, key: u64) -> bool {
+        self.rec.is_some() && super::pre_uploads() && self.images.get(&key).is_some_and(|i| i.scale == 1.0 && !i.depth)
+    }
+
     /// A full memory barrier.
     pub fn barrier(&mut self) {
         self.unsynced.clear();
@@ -1324,6 +1437,15 @@ impl Backend {
         self.sync_updates();
         // Texture data the workers are still unpacking for this submission.
         crate::stats::span("submit: unpack wait", unpack_pool::wait);
+        for (addr, image, fps) in std::mem::take(&mut self.pending_fps) {
+            if let Some(img) = self.images.get_mut(&addr)
+                && img.image == image
+            {
+                let (fp, chunks) = std::mem::take(&mut *fps.lock().unwrap());
+                img.fingerprint = fp;
+                img.chunk_fps = chunks;
+            }
+        }
         let s = self.slot;
         if self.counters.is_some() {
             let cb = self.cmd();
@@ -1348,10 +1470,14 @@ impl Backend {
         // (The recording thread ends a pass's command buffer, tail and all,
         // when it hands it over below.)
         self.rec_tail = false;
+        let pre = self.close_pre();
         if self.rec.is_some() && super::record::submits_here() {
             self.close_segment();
             self.segs_used = 0;
-            let segs = std::mem::take(&mut self.segs);
+            let mut segs = std::mem::take(&mut self.segs);
+            if let Some(cb) = pre {
+                segs.insert(0, Some(cb));
+            }
             self.sent[s] = self.rec.as_mut().unwrap().submit(super::record::Submission { segs, queue, fence, timeline });
         } else {
             // Two GPU threads: the passes' command buffers, once the other
@@ -1365,6 +1491,9 @@ impl Backend {
             } else {
                 unsafe { self.dev.device.end_command_buffer(self.cbs[s]) }.expect("vkEndCommandBuffer");
                 list.push(self.cbs[s]);
+            }
+            if let Some(cb) = pre {
+                list.insert(0, cb);
             }
             if let Some(t) = t_submit {
                 crate::stats::span_add("submit: vkEndCommandBuffer", t.elapsed().as_nanos() as u64);
@@ -1445,6 +1574,13 @@ impl Backend {
         // Staging buffers kept for the next uploads first: made again in no
         // time.
         if super::room::levels().is_some() {
+            for st in self.arena_free.drain(..) {
+                want = want.saturating_sub(ARENA_BLOCK);
+                unsafe {
+                    self.dev.device.destroy_buffer(st.buffer, None);
+                    self.dev.device.free_memory(st.memory, None);
+                }
+            }
             for st in self.staging_pool.drain().flat_map(|(_, v)| v) {
                 want = want.saturating_sub(st.class);
                 unsafe {
@@ -1491,6 +1627,7 @@ impl Backend {
                 break;
             }
             if let Some(img) = self.images.remove(&k) {
+                self.images_gen += 1;
                 self.retired[slot].push(img);
                 from_images += bytes;
                 n += 1;
@@ -1537,6 +1674,16 @@ impl Backend {
         crate::nvn::land_linear_targets();
         self.in_flight[s] = false;
         self.completed_tag = self.completed_tag.max(self.tags[s]);
+        for st in std::mem::take(&mut self.arena[s]) {
+            if self.arena_free.len() < ARENA_KEEP {
+                self.arena_free.push(st);
+            } else {
+                unsafe {
+                    d.destroy_buffer(st.buffer, None);
+                    d.free_memory(st.memory, None);
+                }
+            }
+        }
         for st in std::mem::take(&mut self.transient[s]) {
             if st.class != 0 && self.staging_pooled + st.class <= STAGING_POOL_MAX {
                 self.staging_pooled += st.class;
@@ -1637,6 +1784,31 @@ impl Backend {
 
     /// An upload staging buffer of at least `size` bytes, reused when one
     /// of its size class is free.
+    /// Staging for an upload of `size` bytes: in a shared block of this
+    /// submission's (small ones) or a buffer of its own.
+    fn upload_space(&mut self, size: u64) -> Result<Space, String> {
+        if size > ARENA_MOST || crate::env_flag!("SWRC_NO_STAGING_ARENA") {
+            let st = self.upload_staging(size)?;
+            return Ok(Space { buffer: st.buffer, ptr: st.ptr, offset: 0, own: Some(st) });
+        }
+        let s = self.slot;
+        // (Copy offsets: a multiple of every texel block size.)
+        let at = self.arena_used.next_multiple_of(256);
+        if self.arena[s].is_empty() || at + size > ARENA_BLOCK {
+            let block = match self.arena_free.pop() {
+                Some(b) => b,
+                None => self.staging(ARENA_BLOCK, false)?,
+            };
+            self.arena[s].push(block);
+            self.arena_used = size;
+            let b = self.arena[s].last().unwrap();
+            return Ok(Space { buffer: b.buffer, ptr: b.ptr, offset: 0, own: None });
+        }
+        self.arena_used = at + size;
+        let b = self.arena[s].last().unwrap();
+        Ok(Space { buffer: b.buffer, ptr: unsafe { b.ptr.add(at as usize) }, offset: at, own: None })
+    }
+
     fn upload_staging(&mut self, size: u64) -> Result<Staging, String> {
         let class = size.next_power_of_two().max(64 << 10);
         if let Some(st) = self.staging_pool.get_mut(&class).and_then(Vec::pop) {
@@ -1852,6 +2024,7 @@ impl Backend {
             }
             // (First, while a pass's targets can still be found.)
             self.end_rendering();
+            self.images_gen += 1;
             let old = self.images.remove(&s.addr).unwrap();
             self.pass_extent = None;
             // Dynamic resolution (super::view_carry): the target's newer
@@ -1887,12 +2060,14 @@ impl Backend {
             if let Some(i) = self.parked.iter().position(|p| p.surface == s) {
                 let mut img = self.parked.remove(i);
                 img.used = submit;
+                self.images_gen += 1;
                 self.images.insert(s.addr, img);
                 self.pass_extent = None;
                 self.stats.unparked += 1;
                 if let Some(c) = carry {
                     self.carry_corner(c, s.addr);
                 }
+                self.clear_fresh_depth(s.addr);
                 return Ok(s.addr);
             }
         }
@@ -1919,29 +2094,82 @@ impl Backend {
         // instance (the image is often first seen by a draw mid-pass). Out
         // of UNDEFINED, RADV initialises the image's compression metadata
         // (DCC, HTILE) in that transition; NVIDIA tolerated it in the pass.
-        self.end_pass();
-        let cb = self.cmd();
+        // A new texture loaded from guest memory: both before everything
+        // else in the submission, the pass going on (`cmd_pre`).
+        let pre = carry.is_none() && img.scale == 1.0 && !img.depth && self.rec.is_some() && super::pre_uploads();
+        let cb = if pre {
+            self.cmd_pre()
+        } else {
+            self.end_pass();
+            self.cmd()
+        };
         img.transition(&self.dev.device, cb, vk::ImageLayout::GENERAL);
+        self.images_gen += 1;
         self.images.insert(s.addr, img);
         self.pass_extent = None;
+        self.clear_fresh_depth(s.addr);
         if let Some(c) = carry
             && self.images[&s.addr].scale == c.2
         {
             self.carry_corner(c, s.addr);
         } else if !self.images[&s.addr].depth
-            && let Err(e) = self.upload(mem, s.addr)
+            && let Err(e) = if pre { self.upload_pre(mem, s.addr) } else { self.upload(mem, s.addr) }
         {
             // (No room for its staging buffer: not kept without its texels,
             // but made again at its next use.)
             if super::room::levels().is_some()
                 && let Some(img) = self.images.remove(&s.addr)
             {
+                self.images_gen += 1;
                 self.retired[self.slot].push(img);
                 self.starved = true;
             }
             return Err(e);
         }
         Ok(s.addr)
+    }
+
+    /// A small depth target that just became the image at `key` (made, or
+    /// unparked over another shape's memory) cleared to the far plane
+    /// (`super::fresh_depth_clears`, per game).
+    fn clear_fresh_depth(&mut self, key: u64) {
+        if !super::fresh_depth_clears() {
+            return;
+        }
+        let Some(img) = self.images.get(&key) else { return };
+        if !img.depth || u64::from(img.surface.width) * u64::from(img.surface.height) > 256 * 256 {
+            return;
+        }
+        let (image, aspect) = (img.image, img.aspect());
+        self.end_pass();
+        let cb = self.cmd();
+        if let Some(img) = self.images.get_mut(&key) {
+            img.transition(&self.dev.device, cb, vk::ImageLayout::GENERAL);
+            img.writes += 1;
+        }
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(aspect)
+            .level_count(vk::REMAINING_MIP_LEVELS)
+            .layer_count(vk::REMAINING_ARRAY_LAYERS);
+        let after = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+            .old_layout(vk::ImageLayout::GENERAL)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .image(image)
+            .subresource_range(range)];
+        unsafe {
+            let d = &self.dev.device;
+            d.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 }, &[range]);
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&after));
+        }
+        self.stats.depth_clears += 1;
+        if crate::env_flag!("SWRC_DEPTHCLEAR_LOG") {
+            let s = &self.images[&key].surface;
+            eprintln!("[depthclear] frame {} 0x{key:x} {}x{} fmt 0x{:x}", crate::nvn::presents(), s.width, s.height, s.format);
+        }
     }
 
     /// Copies the top-left corner of `src` (an image, its size and scale:
@@ -1966,6 +2194,9 @@ impl Backend {
         unsafe { self.d().cmd_copy_image(cb, src.0, vk::ImageLayout::GENERAL, image, vk::ImageLayout::GENERAL, &[region]) };
         self.barrier();
         if let Some(i) = self.images.get_mut(&key) {
+            if !i.rendered {
+                self.images_gen += 1;
+            }
             i.rendered = true;
             i.writes += 1;
         }
@@ -1986,6 +2217,9 @@ impl Backend {
         for k in keys {
             if let Some(img) = self.images.get_mut(k) {
                 img.dirty = true;
+                if !img.rendered {
+                    self.images_gen += 1;
+                }
                 img.rendered = true;
                 img.writes += 1;
             }
@@ -2248,7 +2482,7 @@ impl Backend {
         // writes aren't touched), and the copies' pages too.
         let side = self.side.on == Some(true);
         let gap = if cfg!(windows) && !side { 0x10_0000 } else { 0 };
-        self.poll_cache.refresh(&self.images, gap);
+        self.poll_cache.refresh(&self.images, self.images_gen, gap);
         let mut spans: Vec<(u64, u64)> = self.poll_cache.spans.clone();
         if side {
             self.side_spans(&mut spans);
@@ -2475,7 +2709,17 @@ impl Backend {
     /// Reloads an image from guest memory.
     pub fn upload(&mut self, mem: &GuestMemory, addr: u64) -> Result<(), String> {
         let t = std::time::Instant::now();
-        let r = self.upload_inner(mem, addr, None);
+        let r = self.upload_inner(mem, addr, None, false);
+        self.stats.upload_us += t.elapsed().as_micros() as u64;
+        r
+    }
+
+    /// As `upload`, for an image made in this submission: recorded in
+    /// `cmd_pre` (see `pre_ok`), the pass going on.
+    fn upload_pre(&mut self, mem: &GuestMemory, addr: u64) -> Result<(), String> {
+        let t = std::time::Instant::now();
+        let pre = self.pre_ok(addr);
+        let r = self.upload_inner(mem, addr, None, pre);
         self.stats.upload_us += t.elapsed().as_micros() as u64;
         r
     }
@@ -2487,7 +2731,7 @@ impl Backend {
     /// core on that each frame). Otherwise as `upload`.
     pub fn upload_rows(&mut self, mem: &GuestMemory, addr: u64, rows: &[u8]) -> Result<(), String> {
         let t = std::time::Instant::now();
-        let r = self.upload_inner(mem, addr, Some(rows));
+        let r = self.upload_inner(mem, addr, Some(rows), false);
         self.stats.upload_us += t.elapsed().as_micros() as u64;
         r
     }
@@ -2520,8 +2764,10 @@ impl Backend {
         Some(out)
     }
 
-    fn upload_inner(&mut self, mem: &GuestMemory, addr: u64, direct: Option<&[u8]>) -> Result<(), String> {
-        self.end_rendering();
+    fn upload_inner(&mut self, mem: &GuestMemory, addr: u64, direct: Option<&[u8]>, pre: bool) -> Result<(), String> {
+        if !pre {
+            self.end_rendering();
+        }
         let (s, bpp) = {
             let img = self.images.get(&addr).ok_or("no such image")?;
             (img.surface, img.bpp)
@@ -2540,8 +2786,17 @@ impl Backend {
             &copied
         };
         // The fingerprint finds CPU changes when pages are not write-tracked.
-        let fp = if self.write_tracking { 0 } else { super::target::fingerprint(guest) };
-        let chunks = if !self.write_tracking && guest.len() > super::target::full_compare_bytes() {
+        // A texture read in place, of 64 KB or more: hashed by the unpack
+        // workers with its texels (`pending_fps`; a Steam Deck's GPU thread
+        // spent ~70 ms of a scene load's frame hashing ~650 new textures).
+        let defer_fp = !self.write_tracking
+            && direct.is_none()
+            && guest.len() >= 64 << 10
+            && s.kind != super::target::Kind::Tex3D
+            && mem.is_mapped(s.addr, total as u64)
+            && !crate::env_flag!("SWRC_NO_FP_WORKERS");
+        let fp = if self.write_tracking || defer_fp { 0 } else { super::target::fingerprint(guest) };
+        let chunks = if !self.write_tracking && !defer_fp && guest.len() > super::target::full_compare_bytes() {
             super::target::chunk_fingerprints(guest)
         } else {
             Vec::new()
@@ -2631,7 +2886,10 @@ impl Backend {
                 size += bytes;
             }
         }
-        let st = self.upload_staging(size as u64)?;
+        let st = self.upload_space(size as u64)?;
+        for r in &mut regions {
+            r.buffer_offset += st.offset;
+        }
         let staging = unsafe { std::slice::from_raw_parts_mut(st.ptr, size) };
         // The caller's rows are level 0 already laid out for the copy.
         if let Some(rows) = direct
@@ -2642,10 +2900,12 @@ impl Backend {
         {
             staging.copy_from_slice(rows);
             let target = self.guest_sized(addr, false)?;
-            let cb = self.cmd();
+            let cb = if pre { self.cmd_pre() } else { self.cmd() };
             unsafe { self.d().cmd_copy_buffer_to_image(cb, st.buffer, target, vk::ImageLayout::GENERAL, &regions) };
-            self.transient[self.slot].push(st);
-            self.barrier();
+            self.transient[self.slot].extend(st.own);
+            if !pre {
+                self.barrier();
+            }
             self.from_guest_sized(addr);
             self.stats.uploads += 1;
             return Ok(());
@@ -2708,21 +2968,31 @@ impl Backend {
         } else {
             UnpackSource::Mapped(guest.as_ptr() as usize, guest.len())
         };
+        // (Deferred fingerprint: the unpack jobs start once it is taken, so
+        // that texels never predate it and a CPU write between the two is
+        // seen at the next check.)
+        let defer_fp = defer_fp && guest_owned.is_none();
+        let mut later: Vec<unpack_pool::Job> = Vec::new();
         for (ls, start, y0, y1, out) in bands {
             let src = source.clone();
             let out = (out.as_mut_ptr() as usize, out.len());
-            unpack_pool::spawn(Box::new(move || {
+            let job: unpack_pool::Job = Box::new(move || {
                 let guest = src.bytes();
                 let out = unsafe { std::slice::from_raw_parts_mut(out.0 as *mut u8, out.1) };
                 ls.unpack_rows(bpp, &guest[start..], y0, y1, out);
-            }));
+            });
+            if defer_fp {
+                later.push(job);
+            } else {
+                unpack_pool::spawn(job);
+            }
         }
         let (bw, bh) = super::target::block_dims(s.format);
         let srgb = s.format >= 0x79 + 14;
         for (ls, start, out, first, h) in decodes {
             let src = source.clone();
             let out = (out.as_mut_ptr() as usize, out.len());
-            unpack_pool::spawn(Box::new(move || {
+            let job: unpack_pool::Job = Box::new(move || {
                 let guest = src.bytes();
                 let out = unsafe { std::slice::from_raw_parts_mut(out.0 as *mut u8, out.1) };
                 let cols = ls.blocks().0;
@@ -2736,14 +3006,35 @@ impl Backend {
                 } else {
                     super::astc::decode_image(&blocks, ls.width, h, bw, bh, srgb, out);
                 }
+            });
+            if defer_fp {
+                later.push(job);
+            } else {
+                unpack_pool::spawn(job);
+            }
+        }
+        if defer_fp {
+            let out = std::sync::Arc::new(std::sync::Mutex::new((0u64, Vec::new())));
+            self.pending_fps.push((addr, self.images[&addr].image, out.clone()));
+            let src = source.clone();
+            unpack_pool::spawn(Box::new(move || {
+                let guest = src.bytes();
+                let fp = super::target::fingerprint(guest);
+                let chunks = if guest.len() > super::target::full_compare_bytes() { super::target::chunk_fingerprints(guest) } else { Vec::new() };
+                *out.lock().unwrap() = (fp, chunks);
+                for job in later {
+                    unpack_pool::spawn(job);
+                }
             }));
         }
         // A scaled image is loaded at the guest size and blitted up.
         let target = self.guest_sized(addr, false)?;
-        let cb = self.cmd();
+        let cb = if pre { self.cmd_pre() } else { self.cmd() };
         unsafe { self.d().cmd_copy_buffer_to_image(cb, st.buffer, target, vk::ImageLayout::GENERAL, &regions) };
-        self.transient[self.slot].push(st);
-        self.barrier();
+        self.transient[self.slot].extend(st.own);
+        if !pre {
+            self.barrier();
+        }
         self.from_guest_sized(addr);
         self.stats.uploads += 1;
         Ok(())
@@ -2853,6 +3144,9 @@ impl Backend {
         }
         if to_image && let Some(i) = self.images.get_mut(&key) {
             i.dirty = true;
+            if !i.rendered {
+                self.images_gen += 1;
+            }
             i.rendered = true;
             i.writes += 1;
         }
@@ -2919,6 +3213,9 @@ impl Backend {
         self.from_guest_sized(key);
         if let Some(i) = self.images.get_mut(&key) {
             i.dirty = true;
+            if !i.rendered {
+                self.images_gen += 1;
+            }
             i.rendered = true;
             i.writes += 1;
         }
@@ -3776,21 +4073,28 @@ impl Backend {
     /// Starts reading an image's pixels back (as `read_rows`) without
     /// waiting: the copy goes with the next submission (tagged at least
     /// `tag`); the rows can be taken
-    /// with `take_rows` once `completed_tag` reaches it.
-    pub fn read_rows_async(&mut self, addr: u64, tag: u64) -> Result<Option<Readback>, String> {
+    /// with `take_staged` once `completed_tag` reaches it. With `crop`
+    /// (x, y, w, h as fractions, as `nvn::cmd::crop_frame` takes them; y
+    /// counted in the image's rows) only that part is copied: a handheld
+    /// Mario Tennis Aces frame is the middle 1280x720 of a 1920x1080 window
+    /// texture, and reading all of it back cost the GPU queue thread 10% of
+    /// its time on a PC.
+    pub fn read_rows_async(&mut self, addr: u64, tag: u64, crop: Option<[f32; 4]>) -> Result<Option<Readback>, String> {
         let Some(img) = self.images.get(&addr) else { return Ok(None) };
         if img.depth || !img.rendered {
             return Ok(None);
         }
         // At the size it is rendered at (a scaled frame is shown sharper).
         let (w, h) = img.dims(0);
+        let (x, y, cw, ch) = crop.map_or((0, 0, w, h), |c| crop_rect(w, h, c));
         let s = Surface {
-            width: w,
-            height: h,
+            width: cw,
+            height: ch,
             ..img.surface
         };
         let bpp = img.bpp;
         let size = s.packed_size(bpp);
+        self.reclaim_readbacks();
         let st = match self.readbacks.iter().position(|(n, _)| *n == size) {
             Some(i) => self.readbacks.swap_remove(i).1,
             None => self.staging(size, true)?,
@@ -3799,7 +4103,7 @@ impl Backend {
         self.barrier();
         let cb = self.cmd();
         let img = &self.images[&addr];
-        let region = [buffer_image_copy(img, w, h)];
+        let region = [buffer_image_copy(img, cw, ch).image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 })];
         unsafe { self.d().cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, st.buffer, &region) };
         // Goes to the GPU with the next submission (no wait here).
         self.tag = self.tag.max(tag);
@@ -3839,6 +4143,7 @@ impl Backend {
             return Ok(None);
         }
         let size = w as u64 * h as u64 * 4;
+        self.reclaim_readbacks();
         let st = match self.readbacks.iter().position(|(n, _)| *n == size) {
             Some(i) => self.readbacks.swap_remove(i).1,
             None => self.staging(size, true)?,
@@ -3889,6 +4194,7 @@ impl Backend {
             return Ok(None);
         }
         let size = w as u64 * h as u64 * 4;
+        self.reclaim_readbacks();
         let st = match self.readbacks.iter().position(|(n, _)| *n == size) {
             Some(i) => self.readbacks.swap_remove(i).1,
             None => self.staging(size, true)?,
@@ -3928,7 +4234,15 @@ impl Backend {
     }
 
     /// The rows of a finished readback (its buffer is kept for reuse).
-    /// Hands a buffer from `take_rows` back for reuse.
+    /// Hands a frame's pixel buffer back for reuse.
+    /// A buffer for a frame's pixels (empty; one the window handed back
+    /// when there is one: a fresh 8 MB a frame page-faulted on write).
+    pub fn row_buffer() -> Vec<u8> {
+        let mut rows = ROW_BUFFERS.lock().unwrap().pop().unwrap_or_default();
+        rows.clear();
+        rows
+    }
+
     pub fn recycle_rows(rows: Vec<u8>) {
         let mut pool = ROW_BUFFERS.lock().unwrap();
         if pool.len() < 3 {
@@ -3936,18 +4250,32 @@ impl Backend {
         }
     }
 
-    pub fn take_rows(&mut self, r: Readback) -> (Surface, Vec<u8>) {
-        // Into a recycled buffer: a fresh 8 MB a frame page-faulted on write.
-        let mut rows = ROW_BUFFERS.lock().unwrap().pop().unwrap_or_default();
-        rows.clear();
-        rows.extend_from_slice(unsafe { std::slice::from_raw_parts(r.staging.ptr, r.size as usize) });
-        if let Some(old) = keep_buffer(&mut self.readbacks, r.size, r.staging) {
-            unsafe {
-                self.d().destroy_buffer(old.buffer, None);
-                self.d().free_memory(old.memory, None);
+    /// A finished readback's rows, left where the GPU wrote them: the
+    /// present thread converts them from there in one pass and hands the
+    /// buffer back (`give_back_rows`). Copying them out here first took the
+    /// GPU queue thread 10% of its time on a PC (8 MB a frame), and the
+    /// present thread then copied and converted them twice more.
+    pub fn take_staged(&mut self, r: Readback) -> (Surface, StagedRows) {
+        let device = self.d().handle();
+        (r.surface, StagedRows { staging: r.staging, size: r.size, device })
+    }
+
+    /// Frame buffers the present thread is done with go back to the pool
+    /// (those of an earlier device are left: their device is gone).
+    fn reclaim_readbacks(&mut self) {
+        let back = std::mem::take(&mut *RETURNED_ROWS.lock().unwrap());
+        let device = self.d().handle();
+        for r in back {
+            if r.device != device {
+                continue;
+            }
+            if let Some(old) = keep_buffer(&mut self.readbacks, r.size, r.staging) {
+                unsafe {
+                    self.d().destroy_buffer(old.buffer, None);
+                    self.d().free_memory(old.memory, None);
+                }
             }
         }
-        (r.surface, rows)
     }
 
     /// The pixels of an image as tightly packed rows (blocks), read straight
@@ -4074,6 +4402,7 @@ impl Backend {
         self.barrier();
         let cb = self.cmd();
         new.transition(&d, cb, vk::ImageLayout::GENERAL);
+        self.images_gen += 1;
         let old = self.images.remove(&s.addr).unwrap();
         self.pass_extent = None;
         if super::target::is_compressed(old.surface.format) != super::target::is_compressed(s.format) {
@@ -4086,6 +4415,7 @@ impl Backend {
             super::target::copy_all(&d, cb, &old, &new);
         }
         (new.dirty, new.rendered, new.used) = (old.dirty, true, old.used);
+        self.images_gen += 1;
         self.images.insert(s.addr, new);
         self.pass_extent = None;
         self.parked.push(old);
@@ -4128,6 +4458,7 @@ impl Backend {
         self.barrier();
         let cb = self.cmd();
         new.transition(&d, cb, vk::ImageLayout::GENERAL);
+        self.images_gen += 1;
         let old = self.images.remove(&key).unwrap();
         self.pass_extent = None;
         super::target::blit_all(&d, cb, &old, &new);
@@ -4135,6 +4466,7 @@ impl Backend {
             (old.dirty, old.rendered, old.fingerprint, old.checked, old.stable, old.stale);
         new.used = old.used;
         (new.chunk_fps, new.chunk_next, new.dynamic, new.verify) = (old.chunk_fps.clone(), old.chunk_next, old.dynamic, old.verify);
+        self.images_gen += 1;
         self.images.insert(key, new);
         self.pass_extent = None;
         self.retired[self.slot].push(old);
@@ -4428,6 +4760,9 @@ impl Backend {
             for a in self.colors.clone().into_iter().flatten().chain(self.depth) {
                 if let Some(img) = self.images.get_mut(&a) {
                     img.dirty = true;
+                    if !img.rendered {
+                        self.images_gen += 1;
+                    }
                     img.rendered = true;
                     img.writes += 1;
                 }
@@ -4449,6 +4784,9 @@ impl Backend {
         for a in self.colors.clone().into_iter().flatten().chain(self.depth) {
             if let Some(img) = self.images.get_mut(&a) {
                 img.dirty = true;
+                if !img.rendered {
+                    self.images_gen += 1;
+                }
                 img.rendered = true;
                 img.writes += 1;
             }
@@ -4891,6 +5229,9 @@ impl Backend {
         }
         let d = self.images.get_mut(&dst).unwrap();
         d.dirty = true;
+        if !d.rendered {
+            self.images_gen += 1;
+        }
         d.rendered = true;
         d.writes += 1;
         self.barrier();
@@ -4961,7 +5302,7 @@ impl Drop for Backend {
                 d.destroy_buffer(b, None);
                 d.free_memory(m, None);
             }
-            for st in self.staging_pool.values().flatten().chain(self.transient.iter().flatten()) {
+            for st in self.staging_pool.values().flatten().chain(self.transient.iter().flatten()).chain(self.arena.iter().flatten()).chain(&self.arena_free) {
                 d.destroy_buffer(st.buffer, None);
                 d.free_memory(st.memory, None);
             }
@@ -5339,7 +5680,42 @@ fn keep_buffer<T>(kept: &mut Vec<(u64, T)>, size: u64, buffer: T) -> Option<T> {
     gone
 }
 
-/// Frame read-back buffers, reused (see `Backend::take_rows`).
+/// A frame readback's mapped buffer, handed to the present thread
+/// (`Backend::take_staged`).
+pub struct StagedRows {
+    staging: Staging,
+    size: u64,
+    device: vk::Device,
+}
+
+// Its memory stays mapped until the buffer is back with the backend.
+unsafe impl Send for StagedRows {}
+
+impl StagedRows {
+    pub fn bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.staging.ptr, self.size as usize) }
+    }
+}
+
+/// Hands a frame buffer from `take_staged` back for the next readback.
+pub fn give_back_rows(r: StagedRows) {
+    RETURNED_ROWS.lock().unwrap().push(r);
+}
+
+static RETURNED_ROWS: std::sync::Mutex<Vec<StagedRows>> = std::sync::Mutex::new(Vec::new());
+
+/// The part of a `w` x `h` image that crop fractions (x, y, w, h) name, in
+/// pixels: as `nvn::cmd::crop_frame` rounds them.
+pub fn crop_rect(w: u32, h: u32, [fx, fy, fw, fh]: [f32; 4]) -> (u32, u32, u32, u32) {
+    let (fwid, fhei) = (w as f32, h as f32);
+    let cw = ((fw * fwid).round() as u32).clamp(1, w);
+    let ch = ((fh * fhei).round() as u32).clamp(1, h);
+    let cx = ((fx * fwid).round() as u32).min(w - cw);
+    let cy = ((fy * fhei).round() as u32).min(h - ch);
+    (cx, cy, cw, ch)
+}
+
+/// Frame read-back buffers, reused (see `Backend::recycle_rows`).
 static ROW_BUFFERS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
 
 /// Where an upload's guest bytes are: mapped guest memory (address, length)
@@ -5364,7 +5740,7 @@ impl UnpackSource {
 mod unpack_pool {
     use std::sync::{Condvar, Mutex, OnceLock};
 
-    type Job = Box<dyn FnOnce() + Send>;
+    pub type Job = Box<dyn FnOnce() + Send>;
 
     static OUTSTANDING: Mutex<usize> = Mutex::new(0);
     static DONE: Condvar = Condvar::new();

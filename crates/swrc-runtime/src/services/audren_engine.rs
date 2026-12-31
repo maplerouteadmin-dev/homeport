@@ -90,6 +90,16 @@ pub struct Voice {
     /// the voice's position and the one before it, and which sample that
     /// is (buffer slot << 40 | sample + 1; 0: none yet).
     pub near: [(u64, f32, f32); 6],
+    /// Where each channel went at the end of the last frame mixed
+    /// ((mix buffer, gain) pairs; empty: not playing then). The next frame
+    /// ramps from these to its own, as the console's renderer ramps a
+    /// voice's volume and mix volumes over each frame from the previous
+    /// ones (Ryujinx VolumeRamp / MixRamp): a volume set anew each frame (an
+    /// envelope, a fade) otherwise steps every 5 ms, a crackle.
+    pub ramp_from: Vec<Vec<(usize, f32)>>,
+    /// What each mix buffer got from the voice at its last sample (for the
+    /// tail that takes the edge off a voice cut off mid-wave).
+    pub last_out: Vec<(usize, f32)>,
 }
 
 /// Nintendo DSP-ADPCM: 8-byte frames of a header (predictor << 4 | scale)
@@ -208,9 +218,60 @@ impl Voice {
     /// buffers one after another (`samples` each), and `taps[c]` lists the
     /// (buffer, volume) pairs channel `c` goes to.
     pub fn render(&mut self, mem: &GuestMemory, out: &mut [f32], samples: usize, out_rate: u32, taps: &[Vec<(usize, f32)>]) {
-        if !self.in_use || self.play_state != STARTED || self.sample_rate == 0 {
-            return;
+        let flat: Vec<Vec<(usize, f32, f32)>> = taps.iter().map(|t| t.iter().map(|&(b, g)| (b, g, g)).collect()).collect();
+        self.render_ramped(mem, out, samples, out_rate, &flat);
+    }
+
+    /// The taps of this frame, each ramping from its gain at the end of the
+    /// last frame (`ramp_from`; 0 for a voice that wasn't playing: it
+    /// fades in over its first frame) to its gain in `taps`; buffers it no
+    /// longer goes to ramp down to 0. Remembers `taps` for the next frame.
+    pub fn ramp_taps(&mut self, taps: Vec<Vec<(usize, f32)>>) -> Vec<Vec<(usize, f32, f32)>> {
+        let none = Vec::new();
+        let ramped: Vec<Vec<(usize, f32, f32)>> = taps
+            .iter()
+            .enumerate()
+            .map(|(c, t)| {
+                let from = self.ramp_from.get(c).unwrap_or(&none);
+                let mut r: Vec<(usize, f32, f32)> = t.iter().map(|&(b, g)| (b, from.iter().find(|x| x.0 == b).map_or(0.0, |x| x.1), g)).collect();
+                r.extend(from.iter().filter(|x| !t.iter().any(|y| y.0 == x.0)).map(|&(b, g)| (b, g, 0.0)));
+                r
+            })
+            .collect();
+        self.ramp_from = taps;
+        if crate::env_flag!("SWRC_AUDIO_RAMPLOG") {
+            // (debugging) how many taps change gain from one frame to the
+            // next while playing, and the biggest step, per 200 frames.
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static N: AtomicU64 = AtomicU64::new(0);
+            static CHANGED: AtomicU64 = AtomicU64::new(0);
+            static STEP: AtomicU64 = AtomicU64::new(0);
+            for t in &ramped {
+                for &(_, g0, g1) in t.iter() {
+                    N.fetch_add(1, Relaxed);
+                    if g0 != 0.0 && g1 != 0.0 && (g1 - g0).abs() > 1e-4 {
+                        CHANGED.fetch_add(1, Relaxed);
+                        STEP.fetch_max(((g1 - g0).abs() / g0.abs().max(g1.abs()) * 1000.0) as u64, Relaxed);
+                    }
+                }
+            }
+            if N.load(Relaxed) > 4000 {
+                eprintln!("[ramp] {} ms: {} of {} voice taps changed gain between frames, biggest step {:.1}% ", gaps::now_us() / 1000, CHANGED.swap(0, Relaxed), N.swap(0, Relaxed), STEP.swap(0, Relaxed) as f32 / 10.0);
+            }
         }
+        ramped
+    }
+
+    /// As `render`, each tap's gain going linearly from its first value to
+    /// its second over the frame. Returns how many output samples the voice
+    /// played (fewer than `samples`: it ran out or isn't playing), and keeps
+    /// what it added to each buffer at its last sample in `last_out`.
+    pub fn render_ramped(&mut self, mem: &GuestMemory, out: &mut [f32], samples: usize, out_rate: u32, taps: &[Vec<(usize, f32, f32)>]) -> usize {
+        if !self.in_use || self.play_state != STARTED || self.sample_rate == 0 {
+            return 0;
+        }
+        let mut played = 0;
+        let mut last = [0f32; 6];
         let step = self.step(out_rate);
         let nearest = crate::env_flag!("SWRC_AUDIO_NEAREST");
         for i in 0..samples {
@@ -238,6 +299,7 @@ impl Voice {
             if !self.valid[self.current] {
                 break;
             }
+            played = i + 1;
             let b = self.buffers[self.current];
             if self.offset == 0.0 && (self.channels == 2 || crate::envs::var("SWRC_BUFLOG") == Some("all")) && crate::env_flag!("SWRC_BUFLOG") {
                 let n = self.length(self.current);
@@ -254,14 +316,29 @@ impl Voice {
                     continue;
                 }
                 let s = if exact { self.sample(mem, self.current, k, c) } else { self.between(mem, k, b.start, c) };
-                for &(b, g) in t {
+                last[c.min(5)] = s;
+                let at = (i + 1) as f32 / samples as f32;
+                for &(b, g0, g1) in t {
                     if let Some(o) = out.get_mut(b * samples + i) {
-                        *o += s * g;
+                        *o += s * (g0 + (g1 - g0) * at);
                     }
                 }
             }
             self.play_on(step);
         }
+        if played > 0 {
+            self.last_out.clear();
+            let at = played as f32 / samples as f32;
+            for (c, t) in taps.iter().enumerate() {
+                for &(b, g0, g1) in t {
+                    let v = last[c.min(5)] * (g0 + (g1 - g0) * at);
+                    if v != 0.0 {
+                        self.last_out.push((b, v));
+                    }
+                }
+            }
+        }
+        played
     }
 }
 
@@ -521,6 +598,24 @@ impl Aux {
         let r = mem.read_u32(self.return_info + 0x40).ok()? % self.total;
         let cw = mem.read_u32(self.return_info + 0x04).ok()? % self.total;
         let avail = if cw >= r { cw - r } else { cw + self.total - r };
+        if crate::env_flag!("SWRC_AUDIO_FRAMELOG") {
+            // (debugging) return frames ready and send frames the title
+            // hasn't read, when they change.
+            let sr = mem.read_u32(self.send_info).unwrap_or(0) % self.total;
+            let sw = (w + n) % self.total;
+            let backlog = if sw >= sr { sw - sr } else { sw + self.total - sr };
+            static LAST: std::sync::Mutex<Vec<(u64, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+            let mut l = LAST.lock().unwrap();
+            let now = (self.return_info, avail / n, backlog / n);
+            match l.iter_mut().find(|x| x.0 == self.return_info) {
+                Some(x) if *x == now => {}
+                Some(x) => {
+                    *x = now;
+                    gaps::note(&format!("aux {:x} return ready {} send unread {} (of {})", self.return_info & 0xFFFF, now.1, now.2, self.total / n));
+                }
+                None => l.push(now),
+            }
+        }
         let prime = AUX_PRIME.load(std::sync::atomic::Ordering::Relaxed);
         if prime > 0 {
             let mut playing = AUX_PLAYING.lock().unwrap();
@@ -615,6 +710,27 @@ pub struct Engine {
     /// HD's is 32 kHz): where the next output sample falls, in input
     /// samples after the last one kept here.
     pub resample: To48k,
+    /// The tails still fading of voices that stopped mid-wave: (mix buffer,
+    /// level), as the console's renderer's depop (Ryujinx DepopPrepare /
+    /// DepopForMixBuffers): a sound cut off at a crest otherwise clicks.
+    pub depop: Vec<(usize, f32)>,
+}
+
+/// Adds the fading tails in `tails` ((mix buffer, level)) to `buf` from
+/// output sample `from` of the frame on, each falling to about a third in
+/// half a millisecond (Ryujinx's depop factors: 0.962189 a sample at
+/// 48 kHz, 0.943695 at 32 kHz); drops the ones that have died away.
+fn apply_depop(tails: &mut Vec<(usize, f32)>, buf: &mut [f32], samples: usize, from: usize, rate: u32) {
+    let decay = if rate >= 48000 { 0.962189f32 } else { 0.943695 };
+    for (b, v) in tails.iter_mut() {
+        for k in from..samples {
+            if let Some(o) = buf.get_mut(*b * samples + k) {
+                *o += *v;
+            }
+            *v *= decay;
+        }
+    }
+    tails.retain(|x| x.1.abs() > 1e-6);
 }
 
 /// A renderer's stereo frames at `rate` as 48 kHz samples, going on from
@@ -819,6 +935,17 @@ impl Engine {
                 continue;
             }
             let id = r32(m, 0x10);
+            if (crate::env_flag!("SWRC_AUDIO_RAMPLOG") || crate::env_flag!("SWRC_AUDIO_FRAMELOG")) && let Some(was) = self.mixes.get(&id) {
+                let v = volume_at(m, 0x00, ("mix", id), 0..0x30);
+                let changed = (0..24).flat_map(|i| (0..24).map(move |j| (i, j))).filter(|&(i, j)| was.matrix[i][j] != volume_at(m, 0x24 + 4 * (24 * i + j), ("mix", id), 0..0x30)).count();
+                let dest = r32(m, 0x924) != was.destination || r32(m, 0x928) != was.destination_splitter;
+                if v != was.volume || changed > 0 || dest {
+                    gaps::note(&format!("mix {id} volume {} -> {v}, {changed} matrix changed, destination moved {dest}", was.volume));
+                }
+                if crate::env_flag!("SWRC_AUDIO_RAMPLOG") && (v != was.volume || changed > 0) {
+                    eprintln!("[ramp] {} ms: mix {id} volume {} -> {v}, {changed} matrix volumes changed", gaps::now_us() / 1000, was.volume);
+                }
+            }
             let mut matrix = Box::new([[0f32; 24]; 24]);
             for (i, row) in matrix.iter_mut().enumerate() {
                 for (j, x) in row.iter_mut().enumerate() {
@@ -1033,6 +1160,19 @@ impl Engine {
             }
         }
         let changed = shown(&effects) != before;
+        if crate::env_flag!("SWRC_AUDIO_FRAMELOG") {
+            let now = shown(&effects);
+            for e in &now {
+                match before.iter().find(|b| b.0 == e.0) {
+                    Some(b) if b != e => gaps::note(&format!("fx #{} {:?} -> {:?}", e.0, b, e)),
+                    None => gaps::note(&format!("fx #{} new {:?}", e.0, e)),
+                    _ => {}
+                }
+            }
+            if aux != self.aux {
+                gaps::note(&format!("aux changed {:?}", aux.iter().map(|a| (a.enabled, a.mix_id)).collect::<Vec<_>>()));
+            }
+        }
         if aux != self.aux || changed {
             for a in &aux {
                 eprintln!("[audren] aux effect: {a:x?}");
@@ -1059,6 +1199,7 @@ impl Engine {
     pub fn update_voices_sized(&mut self, section: &[u8], size: usize) {
         let shift = size - VOICE_IN;
         let mut moved = [0u8; VOICE_IN];
+        let mut cut = Vec::new();
         for (i, raw) in section.chunks_exact(size).enumerate() {
             // Back to the 0x170 layout: the fields before the filters, then
             // the ones after them (the filters themselves are not used).
@@ -1073,6 +1214,8 @@ impl Engine {
             let is_new = r8(p, 0x08) != 0;
             let in_use = r8(p, 0x09) != 0;
             if is_new {
+                // A voice that was still sounding fades out.
+                cut.append(&mut v.last_out);
                 *v = Voice::default();
                 v.current = r32(p, 0x40) as usize % 4;
             }
@@ -1153,6 +1296,7 @@ impl Engine {
                 v.dropped = false;
             }
         }
+        self.depop.append(&mut cut);
     }
 
     /// SWRC_VOICELOG: the voices in use, once a second (debugging).
@@ -1362,9 +1506,66 @@ impl Engine {
         }
         let mut buf = vec![0f32; total * samples];
         let taps: Vec<Vec<Vec<(usize, f32)>>> = self.voices.iter().map(|v| self.taps(v, &offsets)).collect();
-        for (v, t) in self.voices.iter_mut().zip(taps) {
-            v.render(&mem, &mut buf, samples, rate, &t);
+        // The tails of voices cut off mid-wave go on fading.
+        let mut depop = std::mem::take(&mut self.depop);
+        apply_depop(&mut depop, &mut buf, samples, 0, rate);
+        // SWRC_AUDIO_NO_RAMP=1: volumes step at each frame and voices stop
+        // dead, as before (comparing).
+        let no_ramp = crate::env_flag!("SWRC_AUDIO_NO_RAMP");
+        let framelog = crate::env_flag!("SWRC_AUDIO_FRAMELOG");
+        let tail_max = |t: &[(usize, f32)]| t.iter().fold(0f32, |m, x| m.max(x.1.abs()));
+        for (vi, (v, t)) in self.voices.iter_mut().zip(taps).enumerate() {
+            let playing = v.in_use && v.play_state == STARTED && v.sample_rate != 0;
+            if no_ramp {
+                v.render(&mem, &mut buf, samples, rate, &t);
+                continue;
+            }
+            if !playing {
+                // Stopped, freed or new since the last frame: no ramp
+                // carries over; what it played last fades out.
+                v.ramp_from.clear();
+                let mut tail = std::mem::take(&mut v.last_out);
+                if framelog && tail_max(&tail) > 1e-3 {
+                    gaps::note(&format!("v{vi} stopped tail {:.3}", tail_max(&tail)));
+                }
+                apply_depop(&mut tail, &mut buf, samples, 0, rate);
+                depop.extend(tail);
+                continue;
+            }
+            if framelog {
+                let was: Vec<(usize, f32)> = v.ramp_from.iter().flatten().copied().collect();
+                let now: Vec<(usize, f32)> = t.iter().flatten().copied().collect();
+                if was.is_empty() {
+                    if now.iter().any(|x| x.1 != 0.0) {
+                        gaps::note(&format!("v{vi} starts (fade in) gain {:.3}", now.iter().fold(0f32, |m, x| m.max(x.1.abs()))));
+                    }
+                } else {
+                    let moved = was.iter().any(|x| x.1 != 0.0 && !now.iter().any(|y| y.0 == x.0)) || now.iter().any(|x| x.1 != 0.0 && !was.iter().any(|y| y.0 == x.0));
+                    if moved {
+                        gaps::note(&format!("v{vi} moves buffers {:?} -> {:?}", was.iter().map(|x| x.0).collect::<Vec<_>>(), now.iter().map(|x| x.0).collect::<Vec<_>>()));
+                    }
+                    let step = now.iter().filter_map(|x| was.iter().find(|y| y.0 == x.0).map(|y| (x.1 - y.1).abs())).fold(0f32, f32::max);
+                    if step > 0.05 {
+                        gaps::note(&format!("v{vi} gain step {step:.3}"));
+                    }
+                }
+            }
+            let t = v.ramp_taps(t);
+            let played = v.render_ramped(&mem, &mut buf, samples, rate, &t);
+            if played < samples {
+                // It ran out within the frame: the rest of it fades from
+                // where it ended.
+                v.ramp_from.clear();
+                let mut tail = std::mem::take(&mut v.last_out);
+                if framelog && tail_max(&tail) > 1e-3 {
+                    gaps::note(&format!("v{vi} ran out at {played} tail {:.3}", tail_max(&tail)));
+                }
+                apply_depop(&mut tail, &mut buf, samples, played, rate);
+                depop.extend(tail);
+            }
         }
+        depop.retain(|x| x.0 < total);
+        self.depop = depop;
         // SWRC_AUDIO_ONLY=voices: Aux effects pass their input through (the
         // title's processing left out; debugging).
         let bypass = crate::envs::var("SWRC_AUDIO_ONLY") == Some("voices");
@@ -1475,12 +1676,14 @@ impl Engine {
                         // Crossing has one on its final mix: all its sound).
                         (None, Some(g)) if in_place && !crate::env_flag!("SWRC_AUDIO_AUX_HOLES") => {
                             gaps::AUX_COVERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            gaps::event(&format!("aux covered mix {m} out {k}"));
                             for x in out.iter_mut() {
                                 *x *= g;
                             }
                         }
                         (None, _) => {
                             gaps::AUX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            gaps::event(&format!("aux silent mix {m} out {k}"));
                             out.fill(0.0)
                         }
                     }
@@ -1550,6 +1753,8 @@ impl Engine {
         // The output plays 48 kHz: a renderer at another rate is converted
         // (played as it was, 32 kHz sound ran 1.5 times fast with gaps).
         let frame = if rate != crate::audio::SAMPLE_RATE { self.resample.convert(&frame, rate) } else { frame };
+        gaps::flush_notes();
+        gaps::OUT_POS.fetch_add(frame.len() as u64 / 2, std::sync::atomic::Ordering::Relaxed);
         // SWRC_AUDIO_RAW=<file>: what the renderer plays, appended as raw
         // 48 kHz stereo 16-bit samples (comparing sound between builds).
         if let Some(path) = crate::envs::var("SWRC_AUDIO_RAW") {
@@ -1577,9 +1782,11 @@ impl Engine {
                 out.append(0, frame);
             } else {
                 gaps::DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                gaps::event("dropped");
             }
             if queued == 0 {
                 gaps::EMPTY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                gaps::event("empty");
             }
         }
         gaps::report();
@@ -1599,8 +1806,19 @@ pub fn clock_us() -> u64 {
     gaps::now_us()
 }
 
+/// A gap for SWRC_AUDIO_GAPLOG (debugging).
+pub fn gap_event(what: &str) {
+    gaps::event(what);
+}
+
+/// A note for SWRC_AUDIO_FRAMELOG (debugging).
+pub fn frame_note(what: &str) {
+    gaps::note(what);
+}
+
 /// A tick waited for the title's Aux data (`gave_up`: it didn't come).
 pub fn note_aux_wait(gave_up: bool) {
+    gaps::event(if gave_up { "aux wait in vain" } else { "aux wait" });
     gaps::AUX_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if gave_up {
         gaps::AUX_GAVE_UP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1632,6 +1850,7 @@ mod levels {
 /// (audren.rs, WAITS_FOR_UPDATES): counted, and logged with the gaps.
 pub fn note_waited() {
     gaps::WAITED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    gaps::event("waited");
     gaps::report();
 }
 
@@ -1649,6 +1868,35 @@ mod gaps {
     /// Effect outputs without return data that played what was sent.
     pub static AUX_COVERED: AtomicU64 = AtomicU64::new(0);
     static TICKS: AtomicU64 = AtomicU64::new(0);
+    /// 48 kHz output samples mixed so far (SWRC_AUDIO_RAW's position).
+    pub static OUT_POS: AtomicU64 = AtomicU64::new(0);
+
+    /// SWRC_AUDIO_GAPLOG=1 (debugging): each gap as it happens, with its
+    /// place in SWRC_AUDIO_RAW's recording.
+    pub fn event(what: &str) {
+        note(what);
+        if crate::env_flag!("SWRC_AUDIO_GAPLOG") {
+            eprintln!("[gap] {what} at out sample {} ({} ms)", OUT_POS.load(Ordering::Relaxed), now_us() / 1000);
+        }
+    }
+
+    /// SWRC_AUDIO_FRAMELOG=1 (debugging): what happened in each audio
+    /// frame that could be heard at its edge, one line per such frame
+    /// with its place in SWRC_AUDIO_RAW's recording.
+    static NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    pub fn note(what: &str) {
+        if crate::env_flag!("SWRC_AUDIO_FRAMELOG") {
+            NOTES.lock().unwrap().push(what.to_string());
+        }
+    }
+    pub fn flush_notes() {
+        if crate::env_flag!("SWRC_AUDIO_FRAMELOG") {
+            let n = std::mem::take(&mut *NOTES.lock().unwrap());
+            if !n.is_empty() {
+                eprintln!("[frame] out {}: {}", OUT_POS.load(Ordering::Relaxed), n.join("; "));
+            }
+        }
+    }
 
     /// Microseconds since the first call (for dry-voice gap lengths).
     pub fn now_us() -> u64 {
@@ -1658,6 +1906,7 @@ mod gaps {
 
     /// A voice that ran dry got its next buffer `us` later.
     pub fn note_dry(us: u64) {
+        event("dry");
         DRY.fetch_add(1, Ordering::Relaxed);
         DRY_LONGEST.fetch_max(us, Ordering::Relaxed);
     }
@@ -2209,6 +2458,49 @@ mod tests {
             assert!((s - want).abs() < 1e-6, "output {i}: {s} for {want}");
         }
         assert_eq!(e.voices[0].played_samples, 120);
+    }
+
+    /// A voice's gain set anew each frame ramps over the frame from the
+    /// last one (a step every 5 ms is a crackle); a new voice fades in over
+    /// its first frame.
+    #[test]
+    fn gains_ramp_over_the_frame() {
+        let m = sound(2000, 16384);
+        let mut v = Engine::new(1);
+        v.update_voices(&voice_in(true, STARTED, 48000, &[(2000, false)]));
+        let v = &mut v.voices[0];
+        let mut frame = |g: f32| {
+            let t = v.ramp_taps(vec![vec![(0usize, g)], vec![]]);
+            let mut out = vec![0.0f32; 240];
+            assert_eq!(v.render_ramped(&m, &mut out, 240, 48000, &t), 240);
+            out
+        };
+        let a = frame(1.0);
+        assert!(a[0] < 0.01 && (a[239] - 0.5).abs() < 1e-6, "fade in {} .. {}", a[0], a[239]);
+        let b = frame(0.5);
+        // From where the last frame ended, down to the new gain, no step.
+        assert!((b[0] - a[239]).abs() < 0.01 && (b[239] - 0.25).abs() < 1e-6, "{} {} {}", a[239], b[0], b[239]);
+        assert!(b.windows(2).all(|w| w[1] <= w[0]));
+    }
+
+    /// A voice that stops mid-wave fades out instead of ending in a step.
+    #[test]
+    fn a_voice_cut_off_fades_out() {
+        let m = sound(2000, 16384);
+        let mut e = Engine::new(1);
+        e.mixes.insert(FINAL_MIX, Mix { volume: 1.0, buffers: 2, destination: 0x7FFF_FFFF, destination_splitter: 0xFFFF_FFFF, matrix: Box::new([[0f32; 24]; 24]) });
+        e.update_voices(&voice_in(true, STARTED, 48000, &[(2000, false)]));
+        // Mixed at full gain into buffer 0 last frame, then stopped.
+        let t = e.voices[0].ramp_taps(vec![vec![(0usize, 1.0)], vec![]]);
+        e.voices[0].ramp_taps(vec![vec![(0usize, 1.0)], vec![]]);
+        let mut out = vec![0.0f32; 480];
+        e.voices[0].render_ramped(&m, &mut out, 240, 48000, &t);
+        assert_eq!(e.voices[0].last_out, vec![(0, 0.5)]);
+        let mut tail = std::mem::take(&mut e.voices[0].last_out);
+        let mut buf = vec![0.0f32; 480];
+        apply_depop(&mut tail, &mut buf, 240, 0, 48000);
+        assert!((buf[0] - 0.5).abs() < 1e-6 && buf[60] < 0.05 && buf[239] < 1e-4, "{} {} {}", buf[0], buf[60], buf[239]);
+        assert!(buf[240..].iter().all(|x| *x == 0.0));
     }
 
     /// The played count is in the voice's own samples, mixed or not.

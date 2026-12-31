@@ -20,6 +20,7 @@ use swrc_formats::{
 mod hang;
 #[macro_use]
 mod say;
+mod presence;
 mod cri;
 mod narc;
 mod xeno;
@@ -4668,6 +4669,8 @@ fn run_module(r: &Run) -> Result<i32> {
         swrc_runtime::host::request_restart();
     }
     let game_name = r.title.clone().unwrap_or_else(|| "Game".into());
+    // Discord: "Playing <game>" while it plays (when Homeport asks for it).
+    presence::start(program, &r.title.clone().or_else(|| swrc_profiles::support::SUPPORTED.iter().find(|(t, _)| u64::from_str_radix(t, 16) == Ok(program)).map(|(_, n)| n.to_string())).unwrap_or_else(|| game_name.clone()), r.headless);
     // Homeport's profiles (the players of earlier versions, kept in each
     // save's users.json, become profiles with the same ids).
     let mut profiles = swrc_profiles::Store::load_default();
@@ -5515,6 +5518,8 @@ static ALLOC: swrc_runtime::memlog::Counting = swrc_runtime::memlog::Counting;
 fn main() {
     // Before any thread: Linux game windows on X11 (see prefer_x11).
     swrc_runtime::display::prefer_x11();
+    // Before any thread: 8 MB stacks for threads drivers compile shaders on.
+    swrc_runtime::display::big_thread_stacks();
     // A panic on any thread is logged with its thread, place and backtrace
     // (a game run also stops with a message: run_module).
     swrc_runtime::panics::install(false);

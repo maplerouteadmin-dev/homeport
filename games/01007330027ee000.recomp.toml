@@ -5,6 +5,15 @@
 # instructions of C, files up to 59 MB; with it 6.0 million, 14 MB).
 end_at_starts = true
 
+# Its opening movie (movie/advertise.mp4, H.264 + AAC) goes through SDK
+# 1.3's movie::Decoder, whose constructor takes no mode or priority: the
+# runtime takes it over (movie.rs) so the pictures are decoded on the host
+# instead of by the SDK's NVDEC path (black for 30 s; AAC stays the SDK's).
+hle_try = [
+    "_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatE",
+    "_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatE",
+]
+
 # A switch on (flags & 7) with bit 2 clear (main): offsets from the table
 # at 0x8d90ad8.
 [[jump_tables]]

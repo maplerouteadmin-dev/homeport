@@ -387,6 +387,8 @@ impl SwrcApp {
             let chosen = block.iter().any(|e| Some(&e.folder) == current.as_ref());
             let quiet = match (ready, pair) {
                 _ if entries.iter().any(|e| crate::net::being_played(&e.folder)) => "Playing now".to_string(),
+                // An update improved it (conversion.rs): calm, Play stays.
+                (true, _) if entries.iter().any(|e| e.ready && e.improved.is_some()) => "Improved: prepare it again".to_string(),
                 (true, true) => format!("Play {}", first.name.trim_start_matches("Pokémon ")),
                 (true, false) if first.last_played > 0 => ago_text(first.last_played),
                 (true, false) => "Ready to play".to_string(),
@@ -592,6 +594,19 @@ impl SwrcApp {
                     (true, t) => format!("Last played {}   ·   {}", ago_text(t), versions_text(e)),
                 };
                 ui.label(egui::RichText::new(tr(when)).size(15.0).color(WHITE.gamma_multiply(0.82)));
+                // An update changed how it is converted: Play still works,
+                // Prepare again gets the change.
+                if e.ready
+                    && let Some(change) = &e.improved
+                {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(tr(games::improved_note(change))).size(15.0).color(brand::SAND));
+                        if (Pill { text: "Prepare again", fill: mix(brand::CARD, WHITE, 0.12), size: 15.0, hot: false, on: !self.running }).show(ui).clicked() {
+                            what = Some(Do::SetUp(e.folder.clone()));
+                        }
+                    });
+                }
                 ui.add_space(8.0);
                 if block.len() > 1 {
                     let mut entries: Vec<&games::Entry> = block.iter().collect();

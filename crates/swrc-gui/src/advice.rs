@@ -195,7 +195,7 @@ pub fn advise(step: &str, exit: Option<i32>, log: &str, m: &Measured, p: Platfor
     let text = log.to_ascii_lowercase();
     let last = said(log);
     if step == "Play" || e == errors::GRAPHICS_MEMORY || e == errors::GRAPHICS_MEMORY_OUT || e == errors::PREPARE_AGAIN {
-        if let Some(a) = play(step, exit, &e, r.error, &text, &last, m, p) {
+        if let Some(a) = play(step, exit, &e, r.error, log, &text, &last, m, p) {
             return a;
         }
     }
@@ -921,7 +921,7 @@ fn fonts_advice(case: FontsCase, last: &str, m: &Measured, p: Platform) -> Advic
 }
 
 #[allow(clippy::too_many_arguments)]
-fn play(step: &str, exit: Option<i32>, e: &Explanation, error: P, text: &str, last: &str, m: &Measured, p: Platform) -> Option<Advice> {
+fn play(step: &str, exit: Option<i32>, e: &Explanation, error: P, log: &str, text: &str, last: &str, m: &Measured, p: Platform) -> Option<Advice> {
     let driver = match p {
         Platform::Windows => "Update your graphics driver from NVIDIA, AMD or Intel's website (not only Windows Update).",
         Platform::Linux => "Update your graphics driver (Mesa 24 or newer for AMD and Intel; NVIDIA's own driver 550 or newer), and install your distribution's Vulkan driver package.",
@@ -983,7 +983,12 @@ fn play(step: &str, exit: Option<i32>, e: &Explanation, error: P, text: &str, la
     } else if text.contains("program stopped:") || text.contains("stopped itself") {
         a("The game stopped itself with an error.", "The game's own code hit a check it couldn't pass: usually something Homeport does differently from a Switch.".into(), true, true, vec![restart, send, older], "the-game-stops-or-wont-start")
     } else if text.contains("host crash") || text.contains("host stack overflow") || text.contains("panicked at") || text.contains("segmentation fault") {
-        a("The game crashed.", format!("It stopped with {}: a bug in Homeport or in how it runs this game, not something you did.", exit_words(exit)), true, true, vec![restart, send, older], "the-game-stops-or-wont-start")
+        let mut steps = vec![restart, send, older];
+        // Inside the graphics driver's own file, and that driver is old.
+        if let Some(s) = crate::drvhint::crash_step(log, p, crate::drvhint::today()) {
+            steps.insert(0, s);
+        }
+        a("The game crashed.", format!("It stopped with {}: a bug in Homeport or in how it runs this game, not something you did.", exit_words(exit)), true, true, steps, "the-game-stops-or-wont-start")
     } else if step == "Play" {
         a("The game closed unexpectedly.", format!("It ended with {} and no message Homeport knows, so Homeport can't say why.", exit_words(exit)), false, true, vec![restart, send, older], "the-game-stops-or-wont-start")
     } else {

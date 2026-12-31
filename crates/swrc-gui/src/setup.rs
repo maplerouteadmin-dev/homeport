@@ -389,6 +389,8 @@ pub struct Facts {
     pub compiler: Option<Compiler>,
     pub memory_total: Option<u64>,
     pub windows: bool,
+    /// The graphics driver's notice when it is clearly old (drvhint.rs).
+    pub old_driver: Option<String>,
 }
 
 fn line(mark: Option<Mark>, item: &'static str, text: impl Into<String>, steps: Vec<String>, fix: Option<Fix>) -> Line {
@@ -543,6 +545,9 @@ pub fn checklist(f: &Facts) -> Vec<Line> {
             None,
         ));
     }
+    if let Some(n) = &f.old_driver {
+        v.push(line(Some(Mark::Warn), "Graphics driver", n.clone(), Vec::new(), None));
+    }
     v
 }
 
@@ -648,6 +653,7 @@ impl crate::SwrcApp {
             compiler: compiler(),
             memory_total: swrc_recomp::compile::memory_status().map(|(t, _)| t),
             windows: cfg!(windows),
+            old_driver: crate::drvhint::here(),
         };
         checklist(&facts)
     }
@@ -800,6 +806,7 @@ mod tests {
             compiler: Some(Compiler::Ready),
             memory_total: Some(32 << 30),
             windows: true,
+            old_driver: None,
         }
     }
 
@@ -938,9 +945,11 @@ mod tests {
         f.memory_total = Some(8 << 30);
         f.files.as_mut().unwrap().folder = vec![Folder::Network];
         f.files.as_mut().unwrap().base_release_differs = true;
+        f.old_driver = crate::drvhint::old("", "NVIDIA 560.94", crate::advice::Platform::Windows, (2026, 12)).map(|o| o.notice());
         let l = checklist(&f);
         assert!(!blocks(&l), "{:?}", marks(&l));
-        assert_eq!(l.iter().filter(|l| l.mark == Some(Mark::Warn)).count(), 4);
+        assert_eq!(l.iter().filter(|l| l.mark == Some(Mark::Warn)).count(), 5);
+        assert!(l.iter().any(|l| l.item == "Graphics driver" && l.text.contains("from 2024")), "{:?}", marks(&l));
     }
 
     #[test]

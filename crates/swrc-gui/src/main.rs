@@ -267,6 +267,8 @@ mod couch;
 mod buildfiles;
 mod discord;
 mod discordlink;
+mod discordstatus;
+mod drvhint;
 mod errors;
 mod flow;
 mod focus;
@@ -3182,6 +3184,7 @@ impl SwrcApp {
                         .chain(gamestats::game_env(&play_folder, &played_with))
                         .chain(amiibo::game_env(&play_folder))
                         .chain(ocw::game_env(&play_folder))
+                        .chain(discordstatus::game_env())
                         .collect(),
                     (Some(id), "build") => match net::compile_helper_env(id) {
                         Ok(env) => env,
@@ -3320,6 +3323,11 @@ impl SwrcApp {
                 }
             }
             if let Some(p) = &preparing {
+                // The conversion it was prepared with (conversion.rs in
+                // swrc-profiles): an update that changes it says so.
+                if let Some(folder) = p.parent() {
+                    games::stamp_conversion(folder);
+                }
                 let _ = std::fs::remove_file(p);
             }
             drop(held);
@@ -4387,6 +4395,16 @@ impl SwrcApp {
         }
     }
 
+    /// The Discord status: the switch, on unless the player turns it off.
+    fn discord_status_ui(&mut self, ui: &mut egui::Ui) {
+        let mut on = discordstatus::on();
+        if ui.checkbox(&mut on, t(discordstatus::SWITCH)).changed() {
+            let words = discordstatus::set(on);
+            self.say(words);
+        }
+        ui.label(egui::RichText::new(t(discordstatus::SWITCH_MORE)).size(12.0).color(brand::MUTED));
+    }
+
     /// The question about game stats: once nothing else is open, never while
     /// a game plays (one that starts closes it), and not in the way of
     /// anything: Homeport works on behind it.
@@ -5039,7 +5057,7 @@ impl SwrcApp {
                 });
             self.icons.insert(folder.to_path_buf(), t);
         }
-        match self.icons[folder].clone() {
+        match self.icons[folder].clone().filter(|_| ready || games::shows_picture(folder)) {
             Some((bright, grey)) => {
                 if ready {
                     bright
@@ -6936,6 +6954,8 @@ impl SwrcApp {
                 ui.add_space(4.0);
                 self.stats_ui(ui);
                 ui.add_space(4.0);
+                self.discord_status_ui(ui);
+                ui.add_space(4.0);
                 self.language_ui(ui);
                 if !self.output.trim().is_empty() {
                     ui.label(egui::RichText::new(tr(format!("This game's folder: {}", self.output.trim()))).size(12.0).color(brand::MUTED));
@@ -6949,8 +6969,11 @@ impl SwrcApp {
             let output = PathBuf::from(self.output.trim());
             let prepared = games::is_prepared(&output);
             let deck = steam_deck();
-            let hint = if prepared {
-                    "Ready to play. Prepare again after choosing a different game or changing updates or DLC."
+            let improved_hint = games::title_id(&output).filter(|_| prepared).and_then(|tid| games::improved(&output, &tid)).map(|what| games::improved_note(&what));
+            let hint = if let Some(note) = &improved_hint {
+                note.as_str()
+            } else if prepared {
+                "Ready to play. Prepare again after choosing a different game or changing updates or DLC."
             } else if deck {
                 "First press Prepare game: it converts the game for this Deck (once). On the Deck itself a big game takes hours: plugged in, overnight, or let your PC do the compiling. Then Play."
             } else {

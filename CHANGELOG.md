@@ -4,6 +4,95 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.22 (2026-12-31)
+
+Discord shows the game you play, Mario Tennis Aces runs and loads more
+smoothly, and fixes for Super Mario Galaxy, Breath of the Wild's mouse
+camera, Ultra Street Fighter II, Skyward Sword HD's sound and Legends: Z-A
+on the Steam Deck.
+
+- **New: Discord shows the game you play.** While a game runs, your Discord
+  status says "Playing" with the game's name, its box art and how long
+  you've played, when the Discord app runs on the same computer (nothing
+  happens without it, and the game never waits for it). On by default; turn
+  it off in Homeport's settings ("Show the game I'm playing on Discord") or
+  hide it in Discord (Activity Privacy).
+
+- **Homeport says when an update improved a game you have already
+  prepared:** the game's list entry, its page and the full-screen home
+  screen show a short note ("An update improved this game: press Prepare
+  again to get ..."). Play still works as before. In this update: Breath of
+  the Wild (a faster mouse camera) and Ultra Street Fighter II (the opening
+  movie).
+
+- **Super Mario Galaxy and Super Mario Galaxy 2:** fixed a rare crash on a
+  world's loading screen. The game's threads take turns on one core of the
+  console, and Homeport ran them side by side, so two of them could build
+  graphics at the same moment. They now take turns as on the console.
+
+- **Breath of the Wild (PC, mouse and keyboard):** the mouse turns the
+  camera directly instead of pushing the right stick, so a fast flick turns
+  as far as you move it, with no top speed even at the highest sensitivity
+  (thanks, nightbear). Slow moves stay as before, the bow keeps small aiming
+  moves, and the game's own Camera X-axis / Y-axis "Inverted" options turn
+  the mouse around too. In the map the mouse is still the stick. Press
+  Prepare again for Breath of the Wild to get it.
+
+- **Ultra Street Fighter II:** the opening movie shows its pictures instead
+  of 30 seconds of black with sound (thanks, JayBruh), in time with its
+  music, and the title follows as before. Press Prepare again for Ultra
+  Street Fighter II to get it.
+
+- **The Legend of Zelda: Skyward Sword HD:** no more crackle in the sound
+  when you press A at the main menu (thanks, Ángela). Volumes the game
+  changes from moment to moment now glide as on the console instead of
+  jumping, and sounds that stop end with a short fade; this can also take
+  small clicks out of other games' sound.
+
+- **Pokémon Legends: Z-A (Steam Deck):** trees and props no longer flicker
+  while you move, with no launch options needed (thanks, Horft, who found
+  the options that fixed it).
+
+- **Mario Tennis Aces:**
+  - PC: more room above 60 fps in matches: about a fifth less of the
+    graphics thread's time per frame on our test PC, so slower PCs hold 60
+    more easily.
+  - Shorter stutters when a match or scene loads: loading hundreds of new
+    textures at once costs about 40% less time (Steam Deck: the worst load
+    frame of our test match went from about 1 second to 0.88 s; PC: 0.45 to
+    0.40 s), and on a PC the 0.2-second freeze a few seconds into a match
+    is gone. Other games that load many textures at once benefit a little
+    too.
+  - The crowd no longer flickers in and out or thins out in the stands, in
+    the zoom into the stadium at the start of a match and as the camera
+    moves (Steam Deck and PC).
+  - Steam Deck: no more huge white glows at the top of the screen while
+    receiving or aiming a Special Shot (thanks, CosmicJ). The small coloured
+    lights floating around in those views are the game's own confetti.
+  - Special and Zone Shots can be aimed by tilting the Steam Deck or a
+    controller with a motion sensor, as on a Switch.
+
+- **Graphics drivers:**
+  - Homeport warns about a clearly old graphics driver (NVIDIA below 570 on
+    Windows, AMD or Intel drivers over a year old, Mesa before 24 on Linux;
+    never a Steam Deck's own) on the checklist before Prepare, and a crash
+    inside the driver's own files says to update it first. A GTX 1650 on a
+    mid-2024 driver crashed as Super Mario Galaxy set up its graphics; a new
+    driver fixed it.
+  - Hardening for some PC drivers: a draw with a broken viewport now draws
+    nothing instead of reaching the driver (an Intel driver could crash),
+    and the threads that draw and build shaders have more stack (an Intel
+    HD driver could run out of it while building shaders).
+
+- **In-game menu (F1):** long pages such as Controllers > Buttons scroll to
+  keep the chosen row in view and end above the button hints (on the Steam
+  Deck the last rows were hidden under them). On the Steam Deck the
+  controller showed as "#SettingsController_SteamControllerPlayer 1"; it
+  now reads "Steam Deck controls".
+
+- **Home screen:** after Delete build, a game's tile goes back to the
+  default picture instead of a darkened cover.
+
 ## 0.4.21 (2026-12-30)
 
 Fixes only, no new games: Pokémon Legends: Z-A on the Steam Deck, less

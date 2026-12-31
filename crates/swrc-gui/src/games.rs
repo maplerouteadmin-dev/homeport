@@ -328,6 +328,9 @@ pub struct Entry {
     pub last_played: u64,
     /// Older versions of it: folder, version, ready.
     pub older: Vec<(PathBuf, String, bool)>,
+    /// Prepared, and an update since changed how it is converted: what
+    /// Prepare again gets (swrc_profiles::conversion).
+    pub improved: Option<String>,
 }
 
 /// Which games the list shows. Hidden games show only under Hidden.
@@ -449,11 +452,13 @@ pub fn hidden_card_count(hidden: &std::collections::BTreeSet<String>, blocks: &[
 pub fn blocks(games: &[String]) -> Vec<Vec<Entry>> {
     let entries = by_title(games).into_iter().map(|(g, older)| {
         let folder = PathBuf::from(g);
+        let (tid, ready) = (title_id(&folder), is_prepared(&folder));
         Entry {
-            title_id: title_id(&folder),
+            improved: tid.as_deref().filter(|_| ready).and_then(|t| improved(&folder, t)),
+            title_id: tid,
             name: name(&folder),
             version: version_name(&folder),
-            ready: is_prepared(&folder),
+            ready,
             last_played: Slots::load(&folder).slots.iter().map(Slot::played).max().unwrap_or(0),
             older: older
                 .into_iter()
@@ -479,6 +484,32 @@ pub fn blocks(games: &[String]) -> Vec<Vec<Entry>> {
         b.sort_by_key(|e| std::cmp::Reverse((e.ready, e.last_played)));
     }
     out
+}
+
+/// What pressing Prepare again gets the prepared game in `folder` (title
+/// `tid`), when an update since changed how it is converted: None when it
+/// is up to date (swrc_profiles::conversion).
+pub fn improved(folder: &Path, tid: &str) -> Option<String> {
+    let what: Vec<&str> = swrc_profiles::conversion::missing(folder, tid).iter().map(|c| c.what).collect();
+    match what.as_slice() {
+        [] => None,
+        [one] => Some((*one).to_owned()),
+        [rest @ .., last] => Some(format!("{} and {last}", rest.join(", "))),
+    }
+}
+
+/// The note on a game an update improved, in English (put in the player's
+/// language with `tr`, where it is drawn).
+pub fn improved_note(what: &str) -> String {
+    format!("An update improved this game: press Prepare again to get {what}.")
+}
+
+/// Written when Prepare has finished: the conversion the game in `folder`
+/// was prepared with. Best effort (no title id: nothing to compare later).
+pub fn stamp_conversion(folder: &Path) {
+    if let Some(tid) = title_id(folder) {
+        let _ = swrc_profiles::conversion::stamp(folder, &tid);
+    }
 }
 
 /// The game's title id: from prepared metadata, or the source recorded when
@@ -1135,6 +1166,14 @@ pub fn is_prepared(folder: &Path) -> bool {
     module_path(folder).is_file() && !folder.join(PREPARING).exists()
 }
 
+/// Whether a game's tile shows its own picture: it is prepared, being
+/// prepared, or has a build in progress. After Delete build only the
+/// control data is left, and the tile goes back to the default card (a
+/// darkened cover there read as a broken picture).
+pub fn shows_picture(folder: &Path) -> bool {
+    is_prepared(folder) || folder.join(PREPARING).exists() || folder.join("recomp").is_dir()
+}
+
 /// Clears a file's read-only mark (if it has one; best effort).
 pub fn writable(file: &Path) {
     if let Ok(m) = std::fs::metadata(file) {
@@ -1368,6 +1407,7 @@ pub fn launch(folder: &Path) -> Result<i32, String> {
         .envs(crate::gamestats::game_env(&folder, &picked.version))
         .envs(crate::amiibo::game_env(&folder))
         .envs(crate::ocw::game_env(&folder))
+        .envs(crate::discordstatus::game_env())
         .envs(picked.env.iter().cloned());
     if picked.holds_its_own() {
         crate::net::holds_its_own(&folder);
@@ -1944,6 +1984,56 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn deleted_build_shows_the_default_picture() {
+        let dir = std::env::temp_dir().join(format!("homeport-showpic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("control")).unwrap();
+        std::fs::create_dir_all(dir.join("recomp")).unwrap();
+        assert!(shows_picture(&dir), "build in progress");
+        let freed = delete_build(&dir).unwrap();
+        assert!(freed.ends_with("GB freed"));
+        assert!(!shows_picture(&dir), "only control data left");
+        std::fs::write(dir.join(PREPARING), b"").unwrap();
+        assert!(shows_picture(&dir), "being prepared again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A game prepared before an update changed how it is converted gets
+    /// the note (Play stays); preparing it again clears it.
+    #[test]
+    fn an_improved_game_says_prepare_again() {
+        let root = std::env::temp_dir().join(format!("homeport-improved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = |name: &str, tid: &str| {
+            let g = root.join(name);
+            std::fs::create_dir_all(g.join("recomp")).unwrap();
+            std::fs::write(g.join("meta.json"), format!("{{\"title_id\": \"{tid}\"}}")).unwrap();
+            std::fs::write(module_path(&g), b"").unwrap();
+            g
+        };
+        let botw = game("botw", "01007ef00011e000");
+        let acnh = game("acnh", "01006f8002326000");
+        let games = [botw.display().to_string(), acnh.display().to_string()];
+        let entry = |f: &Path| blocks(&games).into_iter().flatten().find(|e| e.folder == f).unwrap();
+        let e = entry(&botw);
+        assert!(e.ready);
+        assert_eq!(e.improved.as_deref(), Some("a faster mouse camera"));
+        assert_eq!(improved_note("a faster mouse camera"), "An update improved this game: press Prepare again to get a faster mouse camera.");
+        // Never bumped: no note.
+        assert_eq!(entry(&acnh).improved, None);
+        // Being prepared: not ready, no note.
+        std::fs::write(botw.join(PREPARING), b"").unwrap();
+        assert_eq!(entry(&botw).improved, None);
+        std::fs::remove_file(botw.join(PREPARING)).unwrap();
+        // Prepared again (Prepare stamps it when it finishes).
+        stamp_conversion(&botw);
+        assert_eq!(entry(&botw).improved, None);
+        stamp_conversion(&acnh);
+        assert_eq!(std::fs::read_to_string(acnh.join(swrc_profiles::conversion::STAMP)).unwrap().trim(), "0");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Everything Prepare made goes, a collection's other games too; the
     /// saves and what the player set stay.
     #[test]
@@ -2046,6 +2136,7 @@ mod tests {
             ready: false,
             last_played: 0,
             older: Vec::new(),
+            improved: None,
         };
         let sword = "0100abf008968000";
         let shield = "01008db008c2c000";

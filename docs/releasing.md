@@ -40,7 +40,15 @@ release gate).
    skeleton, the games to prepare again, and whether the update must be
    required. `python tools/changelog.py preview` shows it without changing
    anything. Write for players: what they'll notice.
-3. Commit, then tag: `git tag -a v0.2.0 -m "Homeport 0.2.0"`. The gate
+3. Every game whose conversion changed in this release (its
+   `games/<id>.recomp.toml`, hook sites or fixes in swrc-recomp, anything
+   that needs Prepare again) gets a line in `CHANGES` in
+   `crates/swrc-profiles/src/conversion.rs`: its conversion version plus
+   one, the release, and a few words on what Prepare again gets (with
+   their translations in `crates/swrc-gui/lang/*.json`). Homeport then
+   tells players who prepared it before. Compare with the games
+   `tools/changelog.py` lists to prepare again.
+4. Commit, then tag: `git tag -a v0.2.0 -m "Homeport 0.2.0"`. The gate
    (section 0) is what tests the tag; CI runs only on master pushes and
    pull requests.
 
@@ -155,6 +163,8 @@ a release:
   `PASS-WITH-GAPS` with every gap explained; its totals quoted in the
   release handover
 - [ ] version bumped, `tools/changelog.py release` run, tag made
+- [ ] each game to prepare again has its conversion version bumped
+  (`crates/swrc-profiles/src/conversion.rs`)
 - [ ] `git grep DISCORD_INVITE README.md CHANGELOG.md .github` finds nothing (the
   placeholder for the Discord invite, until it is filled in)
 - [ ] Windows zip and Linux tarball built with the feed, report and Discord

@@ -2504,6 +2504,18 @@ fn draw_on(
     };
     let sc = super::cmd::scissor_rect(Some(extent)).scaled(scale);
     let scissor = sc.clip(extent_px.width, extent_px.height).unwrap_or_default();
+    // A NaN, infinite or empty viewport draws nothing: a 1x1 one with an
+    // empty scissor instead (vertex work still runs); sizes beyond the
+    // device's limits are clamped (crate::vk::draw::safe_viewport).
+    let l = &g.dev.limits;
+    let (viewport, scissor) = match crate::vk::draw::safe_viewport(viewport, l.max_viewport_dimensions, l.viewport_bounds_range) {
+        Some(v) => (v, scissor),
+        None => {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("[nvn] a draw with viewport {viewport:?} is skipped (not finite or empty)"));
+            (vk::Viewport { x: 0.0, y: 0.0, width: 1.0, height: 1.0, min_depth: 0.0, max_depth: 1.0 }, vk::Rect2D::default())
+        }
+    };
     let cull = vk::CullModeFlags::from_raw(bits(poly, 0, 2));
     // NVN: front face 0 = clockwise, 1 = counter-clockwise.
     // NVN's front face is in window coordinates with y up (lower-left

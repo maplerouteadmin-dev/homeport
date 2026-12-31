@@ -502,6 +502,7 @@
  "Good for {} more minutes, once.": "Valable encore {} minutes, une seule fois.",
  "Good morning!": "Bonjour !",
  "Got it": "Compris",
+ "Graphics driver": "Pilote graphique",
  "HOMEPORT OK": "HOMEPORT OK",
  "Hair {}": "Cheveux {}",
  "Have a PC with Homeport? Link it once and it can compile games for this machine many times faster.": "Vous avez un PC avec Homeport ? Associez-le une fois et il pourra compiler les jeux pour cette machine bien plus vite.",
@@ -1482,6 +1483,8 @@
  "You can change this at any time: Set up a game, or Menu > Game stats in full screen.": "Vous pouvez changer cela à tout moment : Configurer un jeu, ou Menu > Statistiques de jeu en plein écran.",
  "You have the newest Homeport ({}).": "Vous avez le Homeport le plus récent ({}).",
  "You have {}.": "Vous avez la {}.",
+ "Your graphics driver is from {} and the game crashed inside it: update it first ({}), then start the game again.": "Votre pilote graphique date de {} et le jeu a planté à l'intérieur : mettez-le d'abord à jour ({}), puis relancez le jeu.",
+ "Your graphics driver is from {}. If a game crashes or looks wrong, update it first ({}).": "Votre pilote graphique date de {}. Si un jeu plante ou s'affiche mal, mettez-le d'abord à jour ({}).",
  "Your PC is compiling {}": "Votre PC compile {}",
  "Your PC is ready for the next file": "Votre PC est prêt pour le fichier suivant",
  "Your Steam Deck can have this PC compile its games (Compile on: My PC when preparing there), many times faster. Keep Homeport or its save sync helper running here while it does.": "Votre Steam Deck peut faire compiler ses jeux par ce PC (Compiler sur : Mon PC lors de la préparation), bien plus vite. Gardez Homeport ou son assistant de synchro lancé ici pendant ce temps.",
@@ -1955,5 +1958,14 @@
  "with \"Choose a save\" on the game's set-up page.": "avec « Choisir une sauvegarde » sur la page de configuration du jeu.",
  "Your previous save is in {}.": "Votre sauvegarde précédente est dans {}.",
  "There was no save here before.": "Il n'y avait pas de sauvegarde ici avant.",
- "Files put into Homeport's save folder by hand were moved to {} (nothing was deleted).": "Les fichiers placés à la main dans le dossier de sauvegarde de Homeport ont été déplacés dans {} (rien n'a été supprimé)."
+ "Files put into Homeport's save folder by hand were moved to {} (nothing was deleted).": "Les fichiers placés à la main dans le dossier de sauvegarde de Homeport ont été déplacés dans {} (rien n'a été supprimé).",
+ "An update improved this game: press Prepare again to get {what}.": "Une mise à jour a amélioré ce jeu : préparez-le à nouveau pour obtenir {what}.",
+ "Improved: prepare it again": "Amélioré : préparez-le à nouveau",
+ "An update improved this game: choose More, then {}": "Une mise à jour a amélioré ce jeu : choisissez Plus, puis {}",
+ "a faster mouse camera": "une caméra à la souris plus rapide",
+ "the opening movie": "la vidéo d'introduction",
+ "Show the game I'm playing on Discord": "Afficher sur Discord le jeu auquel je joue",
+ "While a game plays, Discord shows \"Playing\" with the game's name, its box art and how long you've played, when the Discord app runs on this computer. Nothing else is sent. You can also hide it in Discord (Activity Privacy).": "Pendant une partie, Discord affiche « Joue à » avec le nom du jeu, sa jaquette et ton temps de jeu, si l'application Discord est ouverte sur cet ordinateur. Rien d'autre n'est envoyé. Tu peux aussi le masquer dans Discord (Confidentialité de l'activité).",
+ "Discord shows the game you play, from the next game you start.": "Discord affichera le jeu auquel tu joues, dès la prochaine partie lancée.",
+ "Discord won't show the games you play, from the next game you start.": "Discord n'affichera plus les jeux auxquels tu joues, dès la prochaine partie lancée."
 }

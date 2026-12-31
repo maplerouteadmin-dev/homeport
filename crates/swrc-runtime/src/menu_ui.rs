@@ -143,6 +143,20 @@ fn hints(c: &mut Canvas, right: f32, cy: f32, s: f32, items: &[(&[&str], &str)])
     }
 }
 
+/// How far to scroll a list of rows `heights` tall into a window `room`
+/// tall so the row `selected` is in view: none when it all fits, otherwise
+/// the selected row centred, clamped to the list's ends.
+fn scroll_offset(heights: &[f32], selected: Option<usize>, room: f32) -> f32 {
+    let total: f32 = heights.iter().sum();
+    if total <= room + 0.5 {
+        return 0.0;
+    }
+    let Some(sel) = selected else { return 0.0 };
+    let start: f32 = heights[..sel].iter().sum();
+    let mid = start + heights[sel] / 2.0;
+    (mid - room / 2.0).clamp(0.0, total - room)
+}
+
 /// Draws the menu over the game. `page`: which of PAGES is open. Returns the
 /// box for the Performance page's frame graph (x, y, w, h), when asked for
 /// `graph_rows` lines of room.
@@ -204,21 +218,52 @@ pub fn draw(
     let cw = pw - side_w - 56.0 * s;
     let rows = rows(lines, page == 3);
     let items = rows.iter().filter(|r| matches!(r, Row::Item { .. })).count();
-    let notes_h: f32 = rows.iter().filter(|r| matches!(r, Row::Note(_) | Row::Gap)).count() as f32 * 26.0 * s + graph_rows as f32 * 22.0 * s;
-    let room = (body_h - 30.0 * s - notes_h).max(60.0 * s);
+    // Room between the header and the hint bar; the list never draws over
+    // the bar. Long pages (Buttons) scroll to keep the selected row in view.
+    let top = body_top + 14.0 * s;
+    let bottom = body_top + body_h - 8.0 * s;
+    let note_lines: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| if let Row::Note(t) = r { wrap(t, 16.0 * s, cw - 20.0 * s) } else { Vec::new() })
+        .collect();
+    let notes_h: f32 = rows
+        .iter()
+        .zip(&note_lines)
+        .map(|(r, l)| match r {
+            Row::Note(_) => l.len() as f32 * 24.0 * s,
+            Row::Gap => 12.0 * s,
+            Row::Item { .. } => 0.0,
+        })
+        .sum::<f32>()
+        + graph_rows as f32 * 22.0 * s;
+    let room = (bottom - top - notes_h).max(60.0 * s);
     let row_h = if items == 0 { 0.0 } else { (room / items as f32).clamp(30.0 * s, 56.0 * s) };
     let label_size = (row_h * 0.38).clamp(14.0 * s, 21.0 * s);
-    let mut y = body_top + 14.0 * s;
+    let heights: Vec<f32> = rows
+        .iter()
+        .zip(&note_lines)
+        .map(|(r, l)| match r {
+            Row::Item { .. } => row_h,
+            Row::Gap if page == 3 && graph_rows > 0 => graph_rows as f32 * 22.0 * s + 12.0 * s,
+            Row::Gap => 12.0 * s,
+            Row::Note(_) => l.len() as f32 * 24.0 * s,
+        })
+        .collect();
+    let selected = rows.iter().position(|r| matches!(r, Row::Item { selected: true, .. }));
+    let offset = scroll_offset(&heights, selected, bottom - top);
+    let total: f32 = heights.iter().sum();
+    let fits = |y: f32, hgt: f32| y >= top - 0.5 && y + hgt <= bottom + 0.5;
+    let mut y = top - offset;
     let mut graph = None;
     let mut graph_placed = graph_rows == 0;
-    for r in &rows {
+    for ((r, hgt), lines) in rows.iter().zip(&heights).zip(&note_lines) {
         match r {
             Row::Item {
                 label,
                 value,
                 arrows,
                 selected,
-            } => {
+            } if fits(y, row_h) => {
                 if *selected {
                     rect(&mut c, cx - 4.0 * s, y + 2.0 * s, cw + 8.0 * s, row_h - 4.0 * s, CYAN, 1.0, 8.0 * s);
                     rect(&mut c, cx - 1.0 * s, y + 5.0 * s, cw + 2.0 * s, row_h - 10.0 * s, ROW_ON, 1.0, 6.0 * s);
@@ -238,29 +283,35 @@ pub fn draw(
                     &shown,
                     if *selected || *arrows { CYAN } else { MUTED },
                 );
-                y += row_h;
             }
-            Row::Gap => {
-                if !graph_placed && page == 3 {
-                    graph = Some((
-                        (cx + 8.0 * s) as usize,
-                        (y + 6.0 * s) as usize,
-                        (cw - 16.0 * s) as usize,
-                        (graph_rows as f32 * 22.0 * s) as usize,
-                    ));
-                    y += graph_rows as f32 * 22.0 * s + 12.0 * s;
-                    graph_placed = true;
-                } else {
-                    y += 12.0 * s;
+            Row::Gap if !graph_placed && page == 3 => {
+                graph = Some((
+                    (cx + 8.0 * s) as usize,
+                    (y + 6.0 * s) as usize,
+                    (cw - 16.0 * s) as usize,
+                    (graph_rows as f32 * 22.0 * s) as usize,
+                ));
+                graph_placed = true;
+            }
+            Row::Note(_) => {
+                for (i, l) in lines.iter().enumerate() {
+                    let ly = y + i as f32 * 24.0 * s;
+                    if fits(ly, 24.0 * s) {
+                        text_at(&mut c, f, cx + 10.0 * s, ly + 4.0 * s, 16.0 * s, l, MUTED);
+                    }
                 }
             }
-            Row::Note(text) => {
-                for l in wrap(text, 16.0 * s, cw - 20.0 * s) {
-                    text_at(&mut c, f, cx + 10.0 * s, y + 4.0 * s, 16.0 * s, &l, MUTED);
-                    y += 24.0 * s;
-                }
-            }
+            _ => {}
         }
+        y += hgt;
+    }
+    // A scroll bar when the page is longer than the room.
+    if total > bottom - top + 0.5 {
+        let track = bottom - top;
+        let bar_h = (track * track / total).max(24.0 * s);
+        let bar_y = top + (track - bar_h) * (offset / (total - track));
+        rect(&mut c, cx + cw + 10.0 * s, top, 4.0 * s, track, LINE, 1.0, 2.0 * s);
+        rect(&mut c, cx + cw + 10.0 * s, bar_y, 4.0 * s, bar_h, MUTED, 1.0, 2.0 * s);
     }
     // The buttons to press.
     let fy = py + ph - foot;
@@ -644,6 +695,46 @@ mod tests {
         let rgba: Vec<u8> = buf.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
         let out = std::env::var("SWRC_AMIIBO_PREVIEW").unwrap_or_else(|_| "amiibo_preview.bmp".into());
         crate::display::Frame { width: w as u32, height: h as u32, rgba }.write_bmp(std::path::Path::new(&out)).unwrap();
+    }
+
+    #[test]
+    fn long_pages_scroll_to_the_selected_row() {
+        let h = vec![30.0f32; 20]; // 600 tall in a 400 window
+        assert_eq!(scroll_offset(&h, Some(0), 400.0), 0.0);
+        assert_eq!(scroll_offset(&h, Some(19), 400.0), 200.0);
+        let o = scroll_offset(&h, Some(10), 400.0);
+        assert!(o > 0.0 && 10.0 * 30.0 - o >= 0.0 && 11.0 * 30.0 - o <= 400.0);
+        assert_eq!(scroll_offset(&h[..10], Some(9), 400.0), 0.0);
+        assert_eq!(scroll_offset(&h, None, 400.0), 0.0);
+    }
+
+    /// Nothing of a long list is drawn into the hint bar at the bottom.
+    #[test]
+    fn long_list_stays_above_the_hint_bar() {
+        let (w, h) = (1280usize, 800usize);
+        let mut lines: Vec<(String, bool)> = vec![("Buttons".into(), false), (String::new(), false)];
+        for i in 0..24 {
+            lines.push((format!("Switch button {i}        Value {i}"), i == 22));
+        }
+        lines.push((String::new(), false));
+        lines.push(("* = changed from the layout.".into(), false));
+        let mut with: Vec<u32> = vec![0; w * h];
+        draw(&mut with, w, h, 1, &lines, true, 0);
+        let mut without: Vec<u32> = vec![0; w * h];
+        draw(&mut without, w, h, 1, &lines[..1], true, 0);
+        // The footer: from the bar's line to the panel's bottom.
+        let s = (h as f32 / 720.0).clamp(0.75, 2.2);
+        let margin = (36.0 * s).min(w as f32 * 0.04);
+        let fy = (h as f32 - margin - 64.0 * s) as usize;
+        for row in fy..h {
+            assert_eq!(&with[row * w..(row + 1) * w], &without[row * w..(row + 1) * w], "row {row}");
+        }
+        if let Some(out) = std::env::var_os("SWRC_MENU_LONG_PREVIEW") {
+            let rgba: Vec<u8> = with.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+            crate::display::Frame { width: w as u32, height: h as u32, rgba }.write_bmp(std::path::Path::new(&out)).unwrap();
+        }
+        // And the selected row is drawn (cyan frame somewhere above).
+        assert!(with[..fy * w].contains(&CYAN));
     }
 
     #[test]

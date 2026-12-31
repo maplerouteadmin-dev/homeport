@@ -527,6 +527,8 @@ mod tests {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files: Vec<_> = std::fs::read_dir(&src).unwrap().flatten().map(|e| e.path()).collect();
         files.push(src.join("../../swrc-profiles/src/language.rs"));
+        // What Prepare again brings a game an update improved.
+        files.push(src.join("../../swrc-profiles/src/conversion.rs"));
         for f in files.iter().filter(|f| f.extension().is_some_and(|e| e == "rs")) {
             all.extend(literals(&std::fs::read_to_string(f).unwrap().replace("\r\n", "\n")));
         }

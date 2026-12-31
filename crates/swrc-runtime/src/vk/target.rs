@@ -841,12 +841,39 @@ fn component(v: u16) -> vk::ComponentSwizzle {
     }
 }
 
+/// Optimal-tiling features of `format`, asked of the driver once per device
+/// and format: each image made asked two to four times (with
+/// `image_format_ok`), and a scene load makes hundreds in one frame.
+fn format_features(dev: &Device, format: vk::Format) -> vk::FormatFeatureFlags {
+    type Key = (vk::PhysicalDevice, vk::Format);
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<Key, vk::FormatFeatureFlags>>> = std::sync::Mutex::new(None);
+    let key = (dev.physical, format);
+    if let Some(f) = CACHE.lock().unwrap().as_ref().and_then(|m| m.get(&key)) {
+        return *f;
+    }
+    let f = unsafe { dev.instance.get_physical_device_format_properties(dev.physical, format) }.optimal_tiling_features;
+    CACHE.lock().unwrap().get_or_insert_with(Default::default).insert(key, f);
+    f
+}
+
+/// Whether the driver makes optimal-tiling images of this kind (cached as
+/// `format_features`; vkGetPhysicalDeviceImageFormatProperties).
+fn image_format_ok(dev: &Device, format: vk::Format, ty: vk::ImageType, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags) -> bool {
+    type Key = (vk::PhysicalDevice, vk::Format, vk::ImageType, vk::ImageUsageFlags, vk::ImageCreateFlags);
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<Key, bool>>> = std::sync::Mutex::new(None);
+    let key = (dev.physical, format, ty, usage, flags);
+    if let Some(ok) = CACHE.lock().unwrap().as_ref().and_then(|m| m.get(&key)) {
+        return *ok;
+    }
+    let ok = unsafe { dev.instance.get_physical_device_image_format_properties(dev.physical, format, ty, vk::ImageTiling::OPTIMAL, usage, flags) }.is_ok();
+    CACHE.lock().unwrap().get_or_insert_with(Default::default).insert(key, ok);
+    ok
+}
+
 impl Image {
     /// Whether the GPU can have `format` images as storage images.
     pub fn storable(dev: &Device, format: vk::Format) -> bool {
-        unsafe { dev.instance.get_physical_device_format_properties(dev.physical, format) }
-            .optimal_tiling_features
-            .contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+        format_features(dev, format).contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
     }
 
     /// The format shaders write an sRGB image through (`super::srgb_storage`):
@@ -867,9 +894,7 @@ impl Image {
 
     /// Whether the GPU renders to colour images of this format.
     fn renderable(dev: &Device, format: vk::Format) -> bool {
-        unsafe { dev.instance.get_physical_device_format_properties(dev.physical, format) }
-            .optimal_tiling_features
-            .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+        format_features(dev, format).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
     }
 
     pub fn new(dev: &Device, surface: Surface) -> Result<Image, String> {
@@ -917,31 +942,17 @@ impl Image {
         // sampled by a draw into them, Backend::loop_ready.)
         let looped = attach == vk::ImageUsageFlags::COLOR_ATTACHMENT && dev.feedback_loop && super::loop_wanted(surface.addr) && {
             let with = usage | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
-            unsafe {
-                dev.instance
-                    .get_physical_device_image_format_properties(dev.physical, format, image_type, vk::ImageTiling::OPTIMAL, with, base_flags)
-            }
-            .is_ok()
+            image_format_ok(dev, format, image_type, with, base_flags)
         };
         if looped {
             usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
         }
-        let supported = unsafe {
-            dev.instance
-                .get_physical_device_image_format_properties(dev.physical, format, image_type, vk::ImageTiling::OPTIMAL, usage, base_flags)
-        };
+        let supported = image_format_ok(dev, format, image_type, usage, base_flags);
         // ASTC without GPU support: decoded to RGBA8 when loaded.
-        let astc = supported.is_err() && is_astc(surface.format);
+        let astc = !supported && is_astc(surface.format);
         // (Or, per game, encoded again as BC7: `super::bc7`.)
         let bc7 = if surface.format >= 0x79 + 14 { vk::Format::BC7_SRGB_BLOCK } else { vk::Format::BC7_UNORM_BLOCK };
-        let bc7 = (astc
-            && super::astc_bc7()
-            && unsafe {
-                dev.instance
-                    .get_physical_device_image_format_properties(dev.physical, bc7, image_type, vk::ImageTiling::OPTIMAL, usage, base_flags)
-            }
-            .is_ok())
-        .then_some(bc7);
+        let bc7 = (astc && super::astc_bc7() && image_format_ok(dev, bc7, image_type, usage, base_flags)).then_some(bc7);
         let format = if let Some(f) = bc7 {
             f
         } else if astc {
@@ -953,7 +964,7 @@ impl Image {
         } else {
             format
         };
-        if supported.is_err() && !astc {
+        if !supported && !astc {
             return Err(format!("{format:?} (NVN format 0x{:x}) is not supported by this GPU", surface.format));
         }
         let max_levels = 32 - surface.width.max(surface.height).max(1).leading_zeros();
@@ -1044,9 +1055,10 @@ impl Image {
                     Kind::Cube => make(kind.view_type(), sample_aspect, levels, 6)?,
                     _ => make(kind.view_type(), sample_aspect, levels, layers)?,
                 };
-                // 2D views of a 3D image's slices take one level.
-                let array_view = make(vk::ImageViewType::TYPE_2D_ARRAY, sample_aspect, if three_d { 1 } else { levels }, layers)?;
-                (image, memory, heap, [view, sample_view, array_view], req.size)
+                // (The 2D array view is made when first asked for:
+                // `view_as`. Most textures never are, and a scene load
+                // makes hundreds of images in one frame.)
+                (image, memory, heap, [view, sample_view, vk::ImageView::null()], req.size)
             }
         };
         Ok(Image {
@@ -1249,6 +1261,30 @@ impl Image {
     /// `swizzle`: NVN's component swizzle (12 bits, 0: identity) and bit 15
     /// for the stencil of a depth/stencil image; above, the levels and
     /// layers seen (nvn::draw::texture).
+    /// The image's 2D array view of every level and layer (a 3D image's
+    /// slices as layers, one level), made on first use.
+    fn make_array_view(&self, d: &ash::Device) -> Option<vk::ImageView> {
+        let aspect = self.aspect();
+        let aspect = if self.depth && aspect.contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { aspect };
+        let three_d = self.kind == Kind::Tex3D;
+        let layers = self.surface.layer_count();
+        let mut usage = Self::view_usage(self.storage, self.format);
+        let mut info = vk::ImageViewCreateInfo::default()
+            .image(self.image)
+            .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+            .format(self.format)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(aspect)
+                    .level_count(if three_d { 1 } else { self.levels })
+                    .layer_count(layers),
+            );
+        if let Some(u) = &mut usage {
+            info = info.push_next(u);
+        }
+        unsafe { d.create_image_view(&info, None) }.ok()
+    }
+
     pub fn view_as(&mut self, d: &ash::Device, want: vk::ImageViewType, swizzle: u64) -> Option<vk::ImageView> {
         let stencil = swizzle & 0x8000 != 0 && self.aspect().contains(vk::ImageAspectFlags::STENCIL);
         let range = swizzle & !0xFFFF;
@@ -1270,6 +1306,9 @@ impl Image {
                 return Some(self.sample_view);
             }
             if want == vk::ImageViewType::TYPE_2D_ARRAY {
+                if self.array_view == vk::ImageView::null() {
+                    self.array_view = self.make_array_view(d)?;
+                }
                 return Some(self.array_view);
             }
         }

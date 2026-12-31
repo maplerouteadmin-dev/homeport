@@ -734,6 +734,18 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // degrees wide for it. The game's R centres it.
         crate::input::star_pointer(0.07);
         k.log_line("[quirks] Super Mario Galaxy 1 and 2: render passes are split around the texture uploads inside them; matrix buffer arrays marked NonUniform; star pointer on the motion sensor, the mouse, or the right stick while L is held".to_string());
+        // Its Wii threads all share one core (nn::os::CreateThread with no
+        // core), and the Wii's OSDisableInterrupts is "raise my priority to
+        // the highest" (G1 0x80420f0 -> ChangeThreadPriority(self, 0)): on
+        // the console nothing else of that core runs until it's restored.
+        // Display lists are built inside such a section through one global
+        // writer (G1 guest 0xb31957c0), cleared when a list ends. Free-
+        // running, another thread ended its list while a loader thread was
+        // writing one, and the loader read through the null writer (guest
+        // 0x10 in 0x8058480, a world's loading screen, 0.4.21).
+        if crate::sched::enable() {
+            k.log_line("[quirks] Super Mario Galaxy 1 and 2: emulated core scheduling (SWRC_NO_CORES=1: off)".to_string());
+        }
     }
     if k.program_id == GOLF_STORY {
         // Unity again: with a controller shown as Pro Controller and Joy-Con
@@ -1023,7 +1035,7 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // in groups of 64 (AMD, a Steam Deck), rivers and lakes showed sand-
         // coloured squares. SWRC_NO_WARP32=1: off.
         crate::vk::set_warp32(true);
-        k.log_line("[quirks] Civilization VII: shaders run in subgroups of 32 (SWRC_NO_WARP32=1: off)".to_string());
+        k.log_line("[quirks] Civilization VII: shaders run in subgroups of 32, indirect draws counted on the GPU (SWRC_NO_WARP32=1, SWRC_NO_GPU_INDIRECT=1: off)".to_string());
     }
     if matches!(k.program_id, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA | XENOBLADE_3) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
         // They skin characters on the GPU with transform feedback: a
@@ -1409,7 +1421,14 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // layout the effect had no buffer, never answered, and the final
         // mix was silenced every frame (no sound at all, 0.4.15-0.4.16).
         crate::services::audren_engine::set_old_aux_layout(true);
-        k.log_line("[quirks] Ultra Street Fighter II: Aux effects in the older layout".to_string());
+        // Its opening movie (movie/advertise.mp4, H.264 + AAC) goes through
+        // SDK 1.3's decoder, taken over since 0.4.22 (its recompile
+        // settings). Its player copies every picture it is handed into a
+        // ring of 70 and shows them by the audio's clock: handed the
+        // wall-clock picture again and again, the ring filled with repeats
+        // in a second and the movie (and its sound) stopped on black.
+        crate::movie::set_title_paced(true);
+        k.log_line("[quirks] Ultra Street Fighter II: Aux effects in the older layout, movie pictures in order with their own times".to_string());
     }
     if k.program_id == MARIO_KART_8_DELUXE {
         // Its renderer (REV4) gives Aux effects in the older parameter
@@ -1444,11 +1463,16 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // Maxwell warp): in subgroups of 64 (AMD, a Steam Deck) the upper
         // half's trees and props were not counted.
         // (Steam Deck, Lumiose City: without it the pots by the doors were
-        // there in 7 of 60 frames, with it in 60 of 60.) Instance counts
-        // taken on the GPU (SWRC_GPU_INDIRECT=1) changed nothing there and
-        // cost 1.4 ms of submission a frame, so they stay off.
+        // there in 7 of 60 frames, with it in 60 of 60.)
         crate::vk::set_warp32(true);
-        k.log_line("[quirks] Pokémon Legends: Z-A: ballots kept in place (new keys), subgroups of 32 (SWRC_NO_WARP32=1: off)".to_string());
+        // The draws of what is in view take their instance counts on the
+        // GPU, after the culling shaders that write them (read when the
+        // draws were recorded, they were an earlier frame's). A standing
+        // check showed no difference, but a player on a Steam Deck still saw
+        // trees and props flicker while moving until both were on (0.4.21).
+        crate::vk::set_gpu_indirect(true);
+        crate::vk::set_gpu_indirect_all(true);
+        k.log_line("[quirks] Pokémon Legends: Z-A: ballots kept in place (new keys), subgroups of 32, indirect draws counted on the GPU (SWRC_NO_WARP32=1, SWRC_NO_GPU_INDIRECT=1: off)".to_string());
     }
     if k.program_id == GROOVE_COASTER {
         // The score shown while a song plays is one mesh of nine characters
@@ -1586,6 +1610,26 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         k.log_line("[quirks] Mario Tennis/Golf: pools the GPU writes imported where memory is copied".to_string());
     }
     if k.program_id == TENNIS_ACES {
+        // Where memory is imported (a PC): its match heap's 1 GiB chunk is
+        // imported in the background when its pools appear (during the
+        // load), not in the frame that first draws from them (196 ms, ~150
+        // frames later). SWRC_NO_CHUNK_PREIMPORT=1: off.
+        crate::vk::draw::set_chunk_preimport(true);
+        // A scene load makes ~650 textures in one frame, one or two per
+        // draw: each set up first in the submission, not between passes
+        // that it ended (every draw had become a pass of its own: ~1,280
+        // passes, a 1-second frame on a Steam Deck). SWRC_NO_PRE_UPLOADS=1: off.
+        crate::vk::set_pre_uploads(true);
+        k.log_line("[quirks] Mario Tennis: the match heap imported ahead (PC), new textures loaded first in their submission (SWRC_NO_CHUNK_PREIMPORT=1, SWRC_NO_PRE_UPLOADS=1: off)".to_string());
+        // One of its effect draws (ps_9a348200) samples the HDR
+        // picture it renders into. Read in place, the Steam Deck (a
+        // compressed target) gave small garbage tiles with values up to
+        // the format's maximum around the players, which its bokeh and
+        // glare spread into huge white glows at the top of the screen
+        // while receiving or aiming a Special Shot (PC: the picture).
+        // SWRC_NO_SELF_READS=1: off.
+        crate::vk::set_self_reads(true);
+        k.log_line("[quirks] Mario Tennis: draws that sample their own target read it safely (SWRC_NO_SELF_READS=1: off)".to_string());
         // Its crowd is drawn from small pictures it renders again whenever
         // the camera turns (each crowd mesh into three 32x32 targets in
         // turn, 96x96, 48x48, 16x16): some 1,400 passes a frame in a
@@ -1593,6 +1637,21 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // the pass before them, in its command buffer, as Breath of the
         // Wild's updates (vk/record.rs). SWRC_PASS_TAILS=0: off.
         crate::vk::record::set_tails(true);
+        // Some 4 submissions a frame and up to ~1,400 passes: the recording
+        // thread submits (as on Linux) and the queue thread goes on, rather
+        // than waiting for it to finish the passes and making the call
+        // (8% of the queue thread's time on a PC). SWRC_QUEUE_SUBMITS=1: off.
+        crate::vk::record::set_submits_here(true);
+        // Those crowd pictures' depth targets (88x88, 96x96, ...) are never
+        // cleared: each frame draws nearer than the last with a LESS test,
+        // and the 88 and 96 targets share memory. As separate images an
+        // older or new one held depths nearer than the step (a new one:
+        // zero on a Steam Deck) and parts of the crowd vanished, flickering
+        // in and out in the opening zoom and as the camera moved. Such a
+        // target starts at the far plane whenever it isn't the image last
+        // drawn over its memory (a clue from another native port's tracker).
+        crate::vk::set_fresh_depth_clears(true);
+        k.log_line("[quirks] Mario Tennis: small depth targets start at the far plane when new over their memory (SWRC_NO_FRESH_DEPTH_CLEARS=1: off)".to_string());
         // Golf's engine picks its render size from its GPU time the same
         // way (two time stamps a frame): with the queue thread's clock it
         // read our recording time and a handheld match on the Steam Deck
@@ -1628,6 +1687,12 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         if !crate::env_flag!("SWRC_NO_TENNIS_MOTION") {
             crate::input::motion_at_rest_everywhere();
             k.log_line("[quirks] Mario Tennis: every controller's motion sensor reports it held still".to_string());
+            // A real sensor (the Steam Deck's, a controller's through
+            // SDL) turns them: tilting aims the shots as on a console.
+            if !crate::env_flag!("SWRC_NO_TENNIS_GYRO") {
+                crate::input::real_motion();
+                k.log_line("[quirks] Mario Tennis: a real motion sensor turns them (SWRC_NO_TENNIS_GYRO=1: off)".to_string());
+            }
         }
     }
     if k.program_id == ODYSSEY && !crate::env_flag!("SWRC_SMO_ASYNC") {

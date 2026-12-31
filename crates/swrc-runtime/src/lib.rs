@@ -44,6 +44,7 @@ pub mod memlog;
 pub mod memory;
 pub mod menu_ui;
 pub mod mme;
+pub mod mousecam;
 pub mod movie;
 pub mod net;
 #[doc(hidden)]

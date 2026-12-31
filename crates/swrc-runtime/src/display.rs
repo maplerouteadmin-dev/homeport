@@ -346,6 +346,26 @@ fn apply_icon(win: &minifb::Window) {
 #[cfg(not(windows))]
 fn apply_icon(_win: &minifb::Window) {}
 
+/// Stack for threads started without their own size (Rust's default is
+/// 2 MB). Graphics drivers compile shaders on whichever thread creates a
+/// pipeline or records and submits work (pipeline workers, the GPU queue and
+/// record threads, warm passes, presentation), and some (Intel HD) need more
+/// than 2 MB there and crash. Only address space is reserved; pages are
+/// committed as they are used.
+pub const THREAD_STACK: usize = 8 << 20;
+
+/// Makes every thread this process starts without an explicit stack size get
+/// at least [`THREAD_STACK`] (std reads RUST_MIN_STACK once, at the first
+/// spawn). A larger RUST_MIN_STACK already set is kept. Call first thing in
+/// `main`, before any thread starts (see `prefer_x11`).
+pub fn big_thread_stacks() {
+    let set = std::env::var("RUST_MIN_STACK").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    if set.is_none_or(|s| s < THREAD_STACK) {
+        // SAFETY: called before other threads exist (see above).
+        unsafe { std::env::set_var("RUST_MIN_STACK", THREAD_STACK.to_string()) };
+    }
+}
+
 /// Linux: games open their window on X11 (XWayland on a Wayland desktop,
 /// and in a Steam Deck's Game Mode when gamescope also offers Wayland): minifb
 /// picks Wayland whenever WAYLAND_DISPLAY or WAYLAND_SOCKET is set, and its

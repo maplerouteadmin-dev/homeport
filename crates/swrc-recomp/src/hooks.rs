@@ -127,6 +127,30 @@ const TOTK_V150_DATA: &[(u64, &str)] = &[
     (0x2cce550, "data:totk:unlock_mutex"),
 ];
 
+/// The Legend of Zelda: Breath of the Wild 1.9.0: the camera's stick input,
+/// which every camera reads, and the two chase-like cameras' square of its
+/// vertical part (CameraChase, CameraShieldSurfing), so the mouse turns the
+/// camera without the stick's top speed (swrc-runtime/src/mousecam.rs). The
+/// sites are Savage Wind's (github.com/Revivedx/SavageWindRecomp,
+/// tools/game_sites.py cam_stick, cam_pitch_chase, cam_pitch_surf,
+/// cam_reverse_x, cam_reverse_y; MIT License), found in our dump by the same
+/// patterns.
+const BOTW_V190: &[Site] = &[
+    // sub sp, sp, #0x30: the function's entry
+    site(0xd57fe0, 0xd100c3ff, "botw:cam_stick"),
+    // fnmul s3, s0, s0 (after fmul s1, s0, s0)
+    site(0xbf5334, 0x1e208803, "botw:cam_pitch"),
+    site(0xc1a52c, 0x1e208803, "botw:cam_pitch"),
+    // tbz w0, #0 right after the cameras' controller read the game's Camera
+    // X-axis / Y-axis option (Inverted: CameraRLReverse, CameraUpDownReverse)
+    // to turn its stick around (Savage Wind's cam_reverse_x / cam_reverse_y
+    // calls; the site is the instruction after each, so w0 holds the flag)
+    site(0xd17028, 0x36000080, "botw:cam_reverse_x"),
+    site(0xd17040, 0x36000080, "botw:cam_reverse_y"),
+];
+/// CameraAiming's return address after its camera input (the bow).
+const BOTW_V190_DATA: &[(u64, &str)] = &[(0xbf0a44, "data:botw:aim_cam_lr")];
+
 /// (main module build ID, sites, data addresses: (offset, name)).
 type Table = (&'static str, &'static [Site], &'static [(u64, &'static str)]);
 const TABLES: &[Table] = &[
@@ -151,6 +175,7 @@ const TABLES: &[Table] = &[
         &[],
     ),
     ("E14FEFF36CC9362C59B5C36D4D51FCC95343AAEB", TOTK_V150, TOTK_V150_DATA),
+    ("CD57B23FA4BBAD65803D9788C01821EE00000000", BOTW_V190, BOTW_V190_DATA),
 ];
 
 /// Instruction patches: (offset in main, word expected, word written).

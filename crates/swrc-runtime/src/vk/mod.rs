@@ -375,6 +375,43 @@ pub fn self_reads() -> bool {
     (SELF_READS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_SELF_READS")) && !crate::env_flag!("SWRC_NO_SELF_READS")
 }
 
+static FRESH_DEPTH_CLEARS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game: a small depth target (at most 256x256) that is not the image
+/// last drawn into over its memory (made new, or another shape at its
+/// address before) starts cleared to the far plane. Mario Tennis Aces draws
+/// its crowd pictures into small depth targets it never clears, stepping
+/// the depth nearer each frame with a LESS test and counting on its 88x88
+/// and 96x96 targets sharing memory; our separate images held older (or,
+/// new, undefined: zero on a Steam Deck) depths and the crowd vanished or
+/// flickered. SWRC_NO_FRESH_DEPTH_CLEARS=1: off; SWRC_FRESH_DEPTH_CLEARS=1:
+/// on for any game.
+static PRE_UPLOADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game, with two GPU threads: a texture made and loaded mid-frame is
+/// set up (layout and texels) in a command buffer that runs first in its
+/// submission (`Backend::cmd_pre`) instead of ending the render pass for
+/// it. Mario Tennis Aces' scene loads make ~650 textures in one frame, one
+/// or two per draw: every draw became a pass of its own (1,283 passes,
+/// a 1-second frame on a Steam Deck). SWRC_NO_PRE_UPLOADS=1: off;
+/// SWRC_PRE_UPLOADS=1: on for any title.
+pub fn set_pre_uploads(on: bool) {
+    PRE_UPLOADS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn pre_uploads() -> bool {
+    (PRE_UPLOADS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_PRE_UPLOADS")) && !crate::env_flag!("SWRC_NO_PRE_UPLOADS")
+}
+
+pub fn set_fresh_depth_clears(on: bool) {
+    FRESH_DEPTH_CLEARS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn fresh_depth_clears() -> bool {
+    (FRESH_DEPTH_CLEARS.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_FRESH_DEPTH_CLEARS"))
+        && !crate::env_flag!("SWRC_NO_FRESH_DEPTH_CLEARS")
+}
+
 static DEPTH_TWINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Per game: colour images sampled with depth comparison (a shadow

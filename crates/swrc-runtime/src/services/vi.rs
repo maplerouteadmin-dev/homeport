@@ -254,8 +254,9 @@ impl BufferQueue {
             }
             code::QUEUE_BUFFER => {
                 let slot = r.i32() as usize;
+                let crop = queue_crop(r.flattened());
                 if let Some(b) = self.slots.get(slot).and_then(|s| s.clone()) {
-                    present(sys, ctx, &b);
+                    present(sys, ctx, &b, crop);
                 }
                 w.data(&buffer_output()).i32(0);
             }
@@ -299,7 +300,29 @@ impl BufferQueue {
     }
 }
 
-fn present(sys: &System, ctx: &mut Ctx, b: &SlotBuffer) {
+/// The crop rectangle of a QueueBufferInput (after its timestamp and
+/// auto-timestamp flag: left, top, right, bottom), when it is set.
+fn queue_crop(input: &[u8]) -> Option<[i32; 4]> {
+    let rd = |o: usize| input.get(o..o + 4).map(|s| i32::from_le_bytes(s.try_into().unwrap()));
+    let c = [rd(12)?, rd(16)?, rd(20)?, rd(24)?];
+    (c[2] > c[0] && c[3] > c[1] && c[0] >= 0 && c[1] >= 0).then_some(c)
+}
+
+/// The part of the frame a queued buffer's crop shows (a game drawing
+/// 1280x720 into a 1920x1080 buffer shows only that corner).
+fn crop_to(frame: display::Frame, crop: Option<[i32; 4]>) -> display::Frame {
+    let Some([l, t, r, b]) = crop else { return frame };
+    let (w, h) = (frame.width as i32, frame.height as i32);
+    let (r, b) = (r.min(w), b.min(h));
+    if (l, t, r, b) == (0, 0, w, h) || l >= r || t >= b || w == 0 || h == 0 {
+        return frame;
+    }
+    let (fw, fh) = (w as f32, h as f32);
+    let rect = [l as f32 / fw, t as f32 / fh, (r - l) as f32 / fw, (b - t) as f32 / fh];
+    crate::nvn::crop_frame(frame, Some(rect), false)
+}
+
+fn present(sys: &System, ctx: &mut Ctx, b: &SlotBuffer, crop: Option<[i32; 4]>) {
     let base = sys.nv.lock().unwrap_or_else(|e| e.into_inner()).address_of_id(b.nvmap_id);
     let Some(base) = base else {
         ctx.log.push(format!("[swrc] vi: queued buffer uses unknown nvmap id {}", b.nvmap_id));
@@ -319,7 +342,7 @@ fn present(sys: &System, ctx: &mut Ctx, b: &SlotBuffer) {
         ));
     }
     match ctx.mem.read_vec(base + b.offset as u64, b.surface.byte_size()) {
-        Ok(bytes) => sys.display.present(display::decode(&b.surface, &bytes)),
+        Ok(bytes) => sys.display.present(crop_to(display::decode(&b.surface, &bytes), crop)),
         Err(e) => ctx
             .log
             .push(format!("[swrc] vi: cannot read frame at 0x{:x} (0x{e:x})", base + b.offset as u64)),
@@ -529,6 +552,26 @@ impl Service for ViSubService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_crop_shows_the_corner() {
+        // QueueBufferInput: timestamp, auto flag, crop 0,0,4,2.
+        let mut input = vec![0u8; 0x54];
+        for (i, v) in [0i32, 0, 4, 2].iter().enumerate() {
+            input[12 + 4 * i..16 + 4 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        let crop = queue_crop(&input);
+        assert_eq!(crop, Some([0, 0, 4, 2]));
+        // A 6x4 frame, top row first, each pixel's red = its row.
+        let rgba: Vec<u8> = (0..4u8).flat_map(|y| (0..6).flat_map(move |_| [y, 0, 0, 255])).collect();
+        let f = crop_to(display::Frame { width: 6, height: 4, rgba }, crop);
+        assert_eq!((f.width, f.height), (4, 2));
+        assert_eq!((f.rgba[0], f.rgba[4 * 4]), (0, 1));
+        // No crop (all zero) or the whole buffer: unchanged.
+        assert_eq!(queue_crop(&[0u8; 0x54]), None);
+        let rgba = vec![0u8; 6 * 4 * 4];
+        assert_eq!(crop_to(display::Frame { width: 6, height: 4, rgba }, Some([0, 0, 6, 4])).width, 6);
+    }
 
     #[test]
     fn parcel_roundtrip_and_token() {

@@ -10,6 +10,7 @@
 //! profile's saves) and by Homeport (the Profiles window, save sync).
 
 pub mod avatar;
+pub mod conversion;
 pub mod headroom;
 pub mod hints;
 pub mod language;

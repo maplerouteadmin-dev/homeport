@@ -359,6 +359,7 @@ impl Renderer {
                     // that much sound).
                     static LATE: AtomicU64 = AtomicU64::new(0);
                     let n = LATE.fetch_add(1, Ordering::Relaxed) + 1;
+                    engine::gap_event("clock late");
                     if n.is_power_of_two() && n.trailing_zeros() % 3 == 0 {
                         eprintln!("[audren] clock {:.0} ms late, starting over ({n} times)", (now - next).as_secs_f64() * 1e3);
                     }

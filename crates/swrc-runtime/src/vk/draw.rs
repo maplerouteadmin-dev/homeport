@@ -62,6 +62,33 @@ pub fn set_uniform_past_size(bytes: u64) {
     UNIFORM_PAST_SIZE.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
+static CHUNK_PREIMPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game, where guest memory is imported (a PC): the 1 GiB chunk around
+/// a new pool is imported by a background thread as soon as the GPU thread
+/// sees the pool, instead of in the frame that first draws from it. Mario
+/// Tennis Aces registers its match heap's pools ~150 frames before the GPU
+/// reads one, and that frame took 196 ms (176 ms importing 1 GiB).
+/// SWRC_NO_CHUNK_PREIMPORT=1: off; SWRC_CHUNK_PREIMPORT=1: on for any title.
+pub fn set_chunk_preimport(on: bool) {
+    CHUNK_PREIMPORT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn chunk_preimport() -> bool {
+    (CHUNK_PREIMPORT.load(std::sync::atomic::Ordering::Relaxed) || crate::env_flag!("SWRC_CHUNK_PREIMPORT"))
+        && !crate::env_flag!("SWRC_NO_CHUNK_PREIMPORT")
+}
+
+/// Pools registered since the GPU thread last looked for chunks to import
+/// ahead (chunk mode; the flag saves the lock on every buffer binding).
+static NEW_POOLS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static NEW_POOLS_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Chunks imported ahead, by base (separate from the pools' `PREP`: a pool
+/// unregistered at a chunk's base must not take the chunk with it).
+static CHUNK_PREP: Mutex<Option<HashMap<u64, Prep>>> = Mutex::new(None);
+/// Chunks smaller than this are left to the frame (cheap, and many).
+const CHUNK_PREIMPORT_MIN: u64 = 256 << 20;
+
 /// Pools imported ahead of first use by a background thread: importing a
 /// large pool takes tens of milliseconds, which used to land in the middle
 /// of a frame the first time the GPU read from it.
@@ -80,7 +107,7 @@ struct Importer {
     memory: vk::PhysicalDeviceMemoryProperties,
     /// Host address of guest address 0.
     base: usize,
-    tx: std::sync::mpsc::Sender<(u64, u64, std::time::Instant)>,
+    tx: std::sync::mpsc::Sender<(u64, u64, std::time::Instant, bool)>,
 }
 
 /// Pools are imported in the background only once they have existed this
@@ -108,10 +135,11 @@ static PREP_CV: std::sync::Condvar = std::sync::Condvar::new();
 /// got slower. Kept for experiments.
 pub fn start_importer(dev: &Device, host_base: *mut u8) {
     let Some(host) = &dev.host_memory else { return };
-    if !dev.import_all || !crate::env_flag!("SWRC_PREIMPORT") || IMPORTER.get().is_some() {
+    let chunks = chunk_preimport();
+    if !dev.import_all || !(crate::env_flag!("SWRC_PREIMPORT") || chunks) || IMPORTER.get().is_some() {
         return;
     }
-    let (tx, rx) = std::sync::mpsc::channel::<(u64, u64, std::time::Instant)>();
+    let (tx, rx) = std::sync::mpsc::channel::<(u64, u64, std::time::Instant, bool)>();
     let imp = Importer {
         device: dev.device.clone(),
         host: host.clone(),
@@ -124,8 +152,9 @@ pub fn start_importer(dev: &Device, host_base: *mut u8) {
         return;
     }
     // Pools registered before the importer started.
-    for (b, s) in pools().lock().unwrap().iter() {
-        pre_import(*b, *s);
+    let known: Vec<(u64, u64)> = pools().lock().unwrap().iter().map(|(b, s)| (*b, *s)).collect();
+    for (b, s) in known {
+        pre_import(b, s);
     }
     std::thread::Builder::new()
         .name("pool-import".into())
@@ -136,7 +165,11 @@ pub fn start_importer(dev: &Device, host_base: *mut u8) {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
             }
             let imp = IMPORTER.get().unwrap();
-            for (base, size, at) in rx {
+            for (base, size, at, chunk) in rx {
+                if chunk {
+                    import_chunk_ahead(imp, base, size);
+                    continue;
+                }
                 // Let short-lived pools come and go first.
                 let due = at + preimport_delay();
                 let now = std::time::Instant::now();
@@ -179,8 +212,79 @@ pub fn start_importer(dev: &Device, host_base: *mut u8) {
 /// Queues a newly registered pool for import (after preimport_delay).
 pub fn pre_import(base: u64, size: u64) {
     let Some(imp) = IMPORTER.get() else { return };
+    if chunk_preimport() {
+        // (The chunk around it is found on the GPU thread, which knows what
+        // is mapped and imported: `Resources::chunks_ahead`.)
+        NEW_POOLS.lock().unwrap().push((base, size));
+        NEW_POOLS_PENDING.store(true, std::sync::atomic::Ordering::Release);
+        return;
+    }
     PREP.lock().unwrap().get_or_insert_with(HashMap::new).insert(base, Prep::Queued);
-    let _ = imp.tx.send((base, size, std::time::Instant::now()));
+    let _ = imp.tx.send((base, size, std::time::Instant::now(), false));
+}
+
+/// The importer thread's work for a chunk queued by `Resources::chunks_ahead`.
+fn import_chunk_ahead(imp: &Importer, base: u64, size: u64) {
+    {
+        let mut g = CHUNK_PREP.lock().unwrap();
+        match g.as_mut().and_then(|m| m.get_mut(&base)) {
+            Some(p @ Prep::Queued) => *p = Prep::Working,
+            _ => return, // taken by the GPU thread meanwhile
+        }
+    }
+    let t = std::time::Instant::now();
+    let r = crate::stats::span("pool import (background)", || import_with(imp, base, size))
+        .map_err(|e| eprintln!("[vk] importing guest memory 0x{base:x}+0x{size:x} ahead: {e}"))
+        .ok();
+    if crate::env_flag!("SWRC_IMPORTLOG") {
+        eprintln!(
+            "[import] chunk 0x{base:x} size 0x{size:x} imported ahead in {:.2} ms ({})",
+            t.elapsed().as_secs_f64() * 1000.0,
+            if r.is_some() { "ok" } else { "failed" }
+        );
+    }
+    if let Some(m) = CHUNK_PREP.lock().unwrap().as_mut() {
+        m.insert(base, Prep::Done(r));
+    }
+    PREP_CV.notify_all();
+}
+
+/// The chunk [base, base + size) imported ahead: Some(import) when done
+/// (waiting while it is in progress); None when the caller imports it.
+fn take_chunk(base: u64, size: u64) -> Option<Imported> {
+    let mut g = CHUNK_PREP.lock().unwrap();
+    loop {
+        let m = g.as_mut()?;
+        match m.get(&base)? {
+            Prep::Working => {
+                let t = std::time::Instant::now();
+                g = PREP_CV.wait(g).unwrap();
+                if crate::env_flag!("SWRC_SLOWFRAMES") {
+                    eprintln!("[vk] waited {:.1} ms for the import of chunk 0x{base:x}", t.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            Prep::Queued => {
+                m.remove(&base);
+                return None;
+            }
+            Prep::Done(_) => {
+                let Some(Prep::Done(r)) = m.remove(&base) else { unreachable!() };
+                let i = r?;
+                if i.size == size {
+                    return Some(i);
+                }
+                // (What is mapped there changed since: imported again.)
+                drop(g);
+                let imp = IMPORTER.get()?;
+                crate::memory::unpin(base, i.size);
+                unsafe {
+                    imp.device.destroy_buffer(i.buffer, None);
+                    imp.device.free_memory(i.memory, None);
+                }
+                return None;
+            }
+        }
+    }
 }
 
 /// Forgets an unregistered pool's background import.
@@ -482,6 +586,42 @@ pub struct DynCache {
     index: Option<(vk::Buffer, u64, i32)>,
     /// The last push descriptor set: its layout and contents.
     push: Option<(vk::PipelineLayout, Vec<vk::DescriptorBufferInfo>, Vec<vk::DescriptorImageInfo>)>,
+}
+
+/// A viewport Vulkan accepts, or None when the draw should draw nothing: a
+/// NaN or infinite value, or a zero width or height.
+/// Sizes are clamped to `max_dims` (maxViewportDimensions), the corners to
+/// `bounds` (viewportBoundsRange) and depths to 0..1; height may be negative
+/// (flipped). Out-of-range viewports are invalid Vulkan, and an Intel driver
+/// crashed on them.
+pub fn safe_viewport(v: vk::Viewport, max_dims: [u32; 2], bounds: [f32; 2]) -> Option<vk::Viewport> {
+    let all = [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth];
+    if all.iter().any(|f| !f.is_finite()) || v.width == 0.0 || v.height == 0.0 {
+        return None;
+    }
+    // Vulkan has no negative width: the same area, unmirrored.
+    let v = if v.width < 0.0 { vk::Viewport { x: v.x + v.width, width: -v.width, ..v } } else { v };
+    let (lo, hi) = (bounds[0], bounds[1]);
+    if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+        return Some(v);
+    }
+    let x = v.x.clamp(lo, hi - 1.0);
+    let width = v.width.min(max_dims[0].max(1) as f32).min(hi - x);
+    let y = v.y.clamp(lo, hi);
+    let mut height = v.height.abs().min(max_dims[1].max(1) as f32);
+    // y + height must stay inside the bounds too (a flipped viewport ends above y).
+    height = if v.height > 0.0 { height.min(hi - y) } else { height.min(y - lo) };
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some(vk::Viewport {
+        x,
+        y,
+        width,
+        height: height.copysign(v.height),
+        min_depth: v.min_depth.clamp(0.0, 1.0),
+        max_depth: v.max_depth.clamp(0.0, 1.0),
+    })
 }
 
 /// Dynamic state of a draw.
@@ -968,6 +1108,36 @@ impl Resources {
         None
     }
 
+    /// Chunk mode (`chunk_preimport`): the chunks around pools registered
+    /// since the last look, queued for the importer thread where no import
+    /// covers them yet.
+    fn chunks_ahead(&mut self, dev: &Device, mem: &GuestMemory) {
+        NEW_POOLS_PENDING.store(false, std::sync::atomic::Ordering::Release);
+        let new = std::mem::take(&mut *NEW_POOLS.lock().unwrap());
+        let Some(imp) = IMPORTER.get() else { return };
+        for (base, size) in new {
+            // (Still registered: short-lived pools are gone by now.)
+            if self.pool_at(base, base + size) != Some((base, size)) {
+                continue;
+            }
+            let (cbase, csize) = Self::chunk_for(dev, mem, base, size);
+            if cbase == base || csize < CHUNK_PREIMPORT_MIN || self.imported.contains_key(&cbase) || self.imported_at(cbase, cbase + csize).is_some() {
+                continue;
+            }
+            let mut g = CHUNK_PREP.lock().unwrap();
+            let m = g.get_or_insert_with(HashMap::new);
+            if m.contains_key(&cbase) {
+                continue;
+            }
+            m.insert(cbase, Prep::Queued);
+            drop(g);
+            if crate::env_flag!("SWRC_IMPORTLOG") {
+                eprintln!("[import] chunk 0x{cbase:x} size 0x{csize:x} queued ahead for pool 0x{base:x}+0x{size:x}");
+            }
+            let _ = imp.tx.send((cbase, csize, std::time::Instant::now(), true));
+        }
+    }
+
     /// The buffer holding guest range [addr, addr + size).
     pub fn guest(&mut self, dev: &Device, mem: &GuestMemory, addr: u64, size: u64) -> Result<(vk::Buffer, u64), String> {
         let end = addr + size;
@@ -980,6 +1150,9 @@ impl Resources {
         } else if let Some(host) = &dev.host_memory
             && let Some((base, psize)) = self.pool_at(addr, end)
         {
+            if NEW_POOLS_PENDING.load(std::sync::atomic::Ordering::Acquire) {
+                self.chunks_ahead(dev, mem);
+            }
             // An import already covering the range (chunks hold many pools).
             if let Some(r) = self.imported_at(addr, end) {
                 return Ok(r);
@@ -1033,8 +1206,9 @@ impl Resources {
                 self.retire(cbase, csize);
             }
             if !self.imported.contains_key(&cbase) {
-                let r = match take_import(base) {
-                    Some(r) if cbase == base => r,
+                let ahead = if cbase != base { take_chunk(cbase, csize) } else { None };
+                let r = match ahead.map(|i| Some(Some(i))).unwrap_or_else(|| take_import(base)) {
+                    Some(r) if cbase == base || r.as_ref().is_some_and(|i| i.size == csize) => r,
                     _ => crate::stats::span("pool import (in frame)", || {
                         let t = std::time::Instant::now();
                         // Each import costs a fixed ~25 ms in the driver
@@ -2917,6 +3091,58 @@ fn texel_offset_align(dev: &super::Device, storage: bool, bpp: u64) -> u64 {
     // (A 3-component format's texel is aligned to one component.)
     let texel = if bpp == 12 || bpp == 6 || bpp == 3 { bpp / 3 } else { bpp };
     (if single { bytes.min(texel.max(1)) } else { bytes }).max(1)
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::safe_viewport;
+    use ash::vk;
+
+    const DIMS: [u32; 2] = [16384, 16384];
+    const BOUNDS: [f32; 2] = [-32768.0, 32767.0];
+
+    fn vp(x: f32, y: f32, width: f32, height: f32) -> vk::Viewport {
+        vk::Viewport { x, y, width, height, min_depth: 0.0, max_depth: 1.0 }
+    }
+
+    #[test]
+    fn ordinary_viewports_are_unchanged() {
+        for v in [vp(0.0, 0.0, 1280.0, 720.0), vp(0.0, 720.0, 1280.0, -720.0), vp(-10.0, 5.0, 64.0, 32.0)] {
+            let s = safe_viewport(v, DIMS, BOUNDS).unwrap();
+            assert_eq!([s.x, s.y, s.width, s.height], [v.x, v.y, v.width, v.height]);
+        }
+    }
+
+    #[test]
+    fn bad_viewports_draw_nothing() {
+        for v in [vp(f32::NAN, 0.0, 10.0, 10.0), vp(0.0, 0.0, f32::INFINITY, 10.0), vp(0.0, 0.0, 0.0, 10.0), vp(0.0, 0.0, 10.0, 0.0)] {
+            assert!(safe_viewport(v, DIMS, BOUNDS).is_none(), "{v:?}");
+        }
+        let mut v = vp(0.0, 0.0, 10.0, 10.0);
+        v.max_depth = f32::NAN;
+        assert!(safe_viewport(v, DIMS, BOUNDS).is_none());
+    }
+
+    #[test]
+    fn huge_viewports_are_clamped() {
+        let s = safe_viewport(vp(0.0, 0.0, 1e9, -1e9), DIMS, BOUNDS).unwrap();
+        assert_eq!((s.width, s.height), (16384.0, -16384.0));
+        let s = safe_viewport(vp(32000.0, 100.0, 4000.0, 100.0), DIMS, BOUNDS).unwrap();
+        assert!(s.x + s.width <= BOUNDS[1]);
+        // Flipped: y + height must not fall below the bounds.
+        let s = safe_viewport(vp(0.0, -32000.0, 10.0, -4000.0), DIMS, BOUNDS).unwrap();
+        assert!(s.y + s.height >= BOUNDS[0] && s.height < 0.0);
+        let mut v = vp(0.0, 0.0, 10.0, 10.0);
+        (v.min_depth, v.max_depth) = (-1.0, 2.0);
+        let s = safe_viewport(v, DIMS, BOUNDS).unwrap();
+        assert_eq!((s.min_depth, s.max_depth), (0.0, 1.0));
+    }
+
+    #[test]
+    fn negative_width_covers_the_same_area() {
+        let s = safe_viewport(vp(100.0, 0.0, -40.0, 10.0), DIMS, BOUNDS).unwrap();
+        assert_eq!((s.x, s.width), (60.0, 40.0));
+    }
 }
 
 #[cfg(test)]

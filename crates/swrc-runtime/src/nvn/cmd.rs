@@ -4282,14 +4282,17 @@ fn present(c: &mut Exec, window: u64, index: u32) {
                     Err(e) => gpu_error(c, "FXAA present", e),
                 }
             }
-            match g.read_rows_async(t.addr, tag) {
+            // Only the part shown is read back (then it needs no crop).
+            // SWRC_READBACK_WHOLE=1: all of it, cropped on the CPU.
+            let part = if crate::env_flag!("SWRC_READBACK_WHOLE") { None } else { crop };
+            match g.read_rows_async(t.addr, tag, part) {
                 Ok(Some(rb)) => {
                     PENDING.lock().unwrap().push_back(PendingFrame {
                         n,
                         target: t,
                         readback: rb,
                         system: c.k.system.clone(),
-                        crop,
+                        crop: if part.is_some() { None } else { crop },
                     });
                     return;
                 }
@@ -4372,7 +4375,7 @@ fn finish_presents(g: &mut Backend) -> bool {
             }
         };
         let t0 = std::time::Instant::now();
-        let (read, rows) = g.take_rows(f.readback);
+        let (read, rows) = g.take_staged(f.readback);
         crate::latency::mark("gpu", f.n, format_args!("copy {} us {}x{}", t0.elapsed().as_micros(), read.width, read.height));
         // Flipping and converting the frame (8 MB at 1080p) happens on the
         // present thread, off the GPU queue thread. Its size is the one it
@@ -4389,7 +4392,7 @@ fn finish_presents(g: &mut Backend) -> bool {
     shown
 }
 
-type Presented = (u64, Target, Arc<crate::services::System>, Vec<u8>, bool, Option<[f32; 4]>);
+type Presented = (u64, Target, Arc<crate::services::System>, crate::vk::backend::StagedRows, bool, Option<[f32; 4]>);
 
 /// The thread that turns read-back frames into display frames, in order.
 /// At most a few frames wait for it: each is 8 MB at 1080p, and with no
@@ -4404,16 +4407,16 @@ fn present_thread() -> &'static std::sync::mpsc::SyncSender<Presented> {
             .name("swrc-present".into())
             .spawn(move || {
                 let memlog = crate::env_flag!("SWRC_MEMLOG");
-                for (n, target, system, rows, flip, crop) in rx {
+                for (n, target, system, staged, flip, crop) in rx {
                     let t0 = std::time::Instant::now();
+                    let rows = staged.bytes();
                     let whole = rows.len() >= target.width as usize * target.height as usize * 4;
-                    let frame = if flip || crop.is_some() || !whole || copy_rows() {
-                        let frame = crop_frame(frame_from_rows(&target, &rows, flip), crop, flip);
-                        crate::vk::backend::Backend::recycle_rows(rows);
-                        frame
+                    let frame = if !whole || copy_rows() {
+                        crop_frame(frame_from_rows(&target, rows, flip), crop, flip)
                     } else {
-                        frame_in_rows(&target, rows)
+                        convert_frame(&target, rows, flip, crop)
                     };
+                    crate::vk::backend::give_back_rows(staged);
                     let t1 = std::time::Instant::now();
                     show_on(&system, n, frame);
                     // SWRC_MEMLOG: a present thread that falls behind (the
@@ -4434,7 +4437,7 @@ fn present_thread() -> &'static std::sync::mpsc::SyncSender<Presented> {
 
 /// The part of a frame (top row first) the window shows: `crop` is x, y,
 /// w, h as fractions of it, from its bottom-left when `lower_left`.
-fn crop_frame(frame: crate::display::Frame, crop: Option<[f32; 4]>, lower_left: bool) -> crate::display::Frame {
+pub(crate) fn crop_frame(frame: crate::display::Frame, crop: Option<[f32; 4]>, lower_left: bool) -> crate::display::Frame {
     let Some([fx, fy, fw, fh]) = crop else { return frame };
     let (w, h) = (frame.width as f32, frame.height as f32);
     let cw = ((fw * w).round() as u32).clamp(1, frame.width);
@@ -4452,33 +4455,56 @@ fn crop_frame(frame: crate::display::Frame, crop: Option<[f32; 4]>, lower_left: 
     crate::display::Frame { width: cw, height: ch, rgba }
 }
 
-/// Read-back rows become the frame themselves where they need no flip or
-/// crop (made opaque RGBA in place); the window hands the buffer back for
-/// the next readback once it has shown the frame (display.rs). Copying
-/// them into a new frame took 2.6 ms of every 1440p frame's way to the
-/// screen. SWRC_PRESENT_COPY=1: copied, as before.
+/// Read-back rows are converted (flipped, cropped, made opaque RGBA) in one
+/// pass from the readback buffer into a buffer the window hands back once
+/// it has shown the frame (display.rs). SWRC_PRESENT_COPY=1: the old way
+/// (a copy, then the conversion, then the crop); SWRC_PRESENT_COPY=0: the
+/// one pass.
+///
+/// Linux keeps the old way: on a Steam Deck the one pass took the present
+/// thread from 13% to 3% of the game's CPU time, and the CPU then stayed at
+/// 2.4 GHz instead of boosting to 3.5 (amd-pstate-epp): Mario Tennis Aces
+/// unpaced went from ~95 to ~85 fps (p10 74 to 67), every thread slower.
 fn copy_rows() -> bool {
-    crate::env_flag!("SWRC_PRESENT_COPY")
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| match crate::envs::var("SWRC_PRESENT_COPY") {
+        Some("1") => true,
+        Some("0") => false,
+        _ => cfg!(target_os = "linux"),
+    })
 }
 
-/// `rows` (a read-back window texture, top row first) as an opaque RGBA
-/// frame, converted in place.
-fn frame_in_rows(t: &Target, mut rows: Vec<u8>) -> crate::display::Frame {
+/// A read-back window texture (`rows`, at least width x height texels) as
+/// the opaque RGBA frame shown, top row first, cropped as `crop_frame`
+/// does: in one pass from the readback buffer into a recycled one.
+fn convert_frame(t: &Target, rows: &[u8], flip: bool, crop: Option<[f32; 4]>) -> crate::display::Frame {
     let bgra = (0x99..=0x9C).contains(&t.format);
-    rows.truncate(t.width as usize * t.height as usize * 4);
-    if bgra {
-        for px in rows.as_chunks_mut::<4>().0 {
-            *px = [px[2], px[1], px[0], 255];
-        }
-    } else {
-        for px in rows.as_chunks_mut::<4>().0 {
-            px[3] = 255;
+    let (w, h) = (t.width, t.height);
+    // Source rows cy..cy + ch either way (a lower-left crop counts from
+    // the bottom, which is where flipped rows start).
+    let (cx, cy, cw, ch) = crop.map_or((0, 0, w, h), |c| crate::vk::backend::crop_rect(w, h, c));
+    let (row, out_row) = (w as usize * 4, cw as usize * 4);
+    let mut rgba = crate::vk::backend::Backend::row_buffer();
+    rgba.reserve_exact(out_row * ch as usize);
+    let out = &mut rgba.spare_capacity_mut()[..out_row * ch as usize];
+    for (i, line) in out.chunks_exact_mut(out_row).enumerate() {
+        let y = if flip { cy + ch - 1 - i as u32 } else { cy + i as u32 } as usize;
+        let src = &rows[y * row + cx as usize * 4..][..out_row];
+        let dst = line.as_mut_ptr() as *mut u32;
+        for (k, s) in src.as_chunks::<4>().0.iter().enumerate() {
+            let v = u32::from_le_bytes(*s);
+            // Opaque, and in RGBA order.
+            let v = if bgra { (v >> 16 & 0xFF) | (v & 0xFF00) | (v & 0xFF) << 16 } else { v } | 0xFF00_0000;
+            // (k < cw: within the line.)
+            unsafe { dst.add(k).write_unaligned(v.to_le()) };
         }
     }
+    // (All of it written above.)
+    unsafe { rgba.set_len(out_row * ch as usize) };
     crate::display::Frame {
-        width: t.width,
-        height: t.height,
-        rgba: rows,
+        width: cw,
+        height: ch,
+        rgba,
     }
 }
 

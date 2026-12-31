@@ -428,6 +428,36 @@ fn page_of(panel: Panel) -> usize {
 /// A controller's name as people know it ("Xbox 360 Controller for
 /// Windows" is an Xbox controller).
 pub fn friendly_pad_name(name: &str) -> String {
+    friendly_pad_name_on(name, crate::graphics::is_steam_deck())
+}
+
+/// `friendly_pad_name`, told whether this is a Steam Deck. Steam can hand
+/// over an untranslated name ("#SettingsController_SteamControllerPlayer 1"
+/// on the Deck): such keys become words, never shown raw.
+fn friendly_pad_name_on(name: &str, deck: bool) -> String {
+    if let Some(key) = name.trim().strip_prefix('#') {
+        let k = key.to_ascii_lowercase();
+        if k.contains("steamdeck") || (deck && k.contains("steamcontroller")) {
+            return "Steam Deck controls".to_string();
+        }
+        if k.contains("steamcontroller") {
+            return "Steam Controller".to_string();
+        }
+        // Other keys: drop the "Settings..._" part and the "Player N" tail,
+        // and split the CamelCase words.
+        let word = key.rsplit('_').next().unwrap_or(key);
+        let word = word.split(' ').next().unwrap_or(word);
+        let word = word.strip_suffix("Player").unwrap_or(word);
+        let mut out = String::new();
+        for (i, ch) in word.chars().enumerate() {
+            if i > 0 && ch.is_ascii_uppercase() {
+                out.push(' ');
+            }
+            out.push(ch);
+        }
+        let out = out.trim().to_string();
+        return if out.is_empty() { "Controller".to_string() } else { friendly_pad_name_on(&out, deck) };
+    }
     let n = name.to_ascii_lowercase();
     let pick = if n.contains("steam deck") || n.contains("steam virtual") || (n.contains("valve") && n.contains("deck")) {
         "Steam Deck controls"
@@ -1733,6 +1763,12 @@ impl Devices {
                 if crate::input::star_pointer_on() {
                     // The mouse aims the star pointer; the keys keep the camera.
                     pointer_by_mouse(delta, win.get_size().0, self.settings.keyboard.mouse_sensitivity);
+                } else if crate::mousecam::reading() {
+                    // The game's camera takes the mouse's motion itself
+                    // (mousecam.rs): no stick, so no stick top speed.
+                    let k = crate::mousecam::DEG_PER_PX * self.settings.keyboard.mouse_sensitivity;
+                    crate::mousecam::add(delta.0 * k, delta.1 * k);
+                    self.mouse.feed((0.0, 0.0), 0.0);
                 } else {
                     let stick = self.mouse.feed(delta, self.settings.keyboard.mouse_sensitivity);
                     if kb.2 == (0, 0) {
@@ -2521,6 +2557,18 @@ pub(crate) fn amiibo_lines(files: &[(PathBuf, String, String)], sel: usize, on: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steam_name_keys_never_show_raw() {
+        let key = "#SettingsController_SteamControllerPlayer 1";
+        assert_eq!(friendly_pad_name_on(key, true), "Steam Deck controls");
+        assert_eq!(friendly_pad_name_on(key, false), "Steam Controller");
+        assert_eq!(friendly_pad_name_on("#SettingsController_SteamDeck", false), "Steam Deck controls");
+        assert_eq!(friendly_pad_name_on("#SettingsController_XboxOneController", false), "Xbox controller");
+        assert_eq!(friendly_pad_name_on("#SettingsController_SomethingNew", false), "Something New");
+        assert_eq!(friendly_pad_name_on("#", false), "Controller");
+        assert_eq!(friendly_pad_name_on("Xbox Wireless Controller", false), "Xbox controller");
+    }
 
     #[test]
     fn amiibo_page_shows_names_and_the_one_on_the_reader() {

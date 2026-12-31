@@ -105,6 +105,14 @@ fn gpus() -> Vec<Gpu> {
     out
 }
 
+/// The card games use and its driver (name, driver), once looked up;
+/// never waits.
+pub fn used_gpu() -> Option<(String, String)> {
+    let k = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let gpus = k.gpus.as_ref()?;
+    gpus.iter().find(|g| g.used).map(|g| (g.name.clone(), g.driver.clone()))
+}
+
 /// The block for a Prepare of the game in `folder`. Waits (a few seconds
 /// at most) for what is still being looked up.
 pub fn block(folder: &Path) -> String {
