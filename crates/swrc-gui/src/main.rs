@@ -6642,21 +6642,110 @@ fn update_every() -> Duration {
     Duration::from_secs(6 * 3600 - 1800 + nanos % 3600)
 }
 
+/// HOMEPORT_TEST_RESTART_SECS=N (tests): Restart Homeport now, N seconds
+/// after the window opened, as after an update. The new one doesn't.
+fn test_restart(app: &mut SwrcApp, context: &egui::Context) {
+    static OPENED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static DONE: AtomicBool = AtomicBool::new(false);
+    let Some(secs) = std::env::var("HOMEPORT_TEST_RESTART_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()) else { return };
+    let opened = *OPENED.get_or_init(Instant::now);
+    if opened.elapsed() >= Duration::from_secs(secs) && !DONE.swap(true, Ordering::SeqCst) {
+        app.restart(context);
+    }
+    context.request_repaint_after(Duration::from_millis(250));
+}
+
 /// Starts Homeport again, from its folder (the new program is there now,
 /// whatever this one was called when it started), as it was started.
+///
+/// On Windows it must leave this process's job: building puts Homeport in a
+/// job that ends everything in it when Homeport ends (swrc-recomp
+/// `stop_children_with_us`), and the new Homeport, started inside it, was
+/// ended a moment after it started: Restart Homeport now closed Homeport and
+/// nothing opened (0.4.22). Where a job of whoever started Homeport allows
+/// no breakaway, Windows' own process service starts it (outside every job).
 fn start_again() {
     let name = if cfg!(windows) { "swrc-gui.exe" } else { "swrc-gui" };
     let Ok(dir) = updater::install_dir() else { return };
-    let mut c = Command::new(dir.join(name));
-    c.args(std::env::args_os().skip(1));
+    let exe = dir.join(name);
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut c = Command::new(&exe);
+    c.args(&args).env(instance::RESTARTED, "1").env_remove("HOMEPORT_TEST_RESTART_SECS");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0000_0200 | 0x0000_0008); // CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
+        const NEW_GROUP_DETACHED: u32 = 0x0000_0200 | 0x0000_0008;
+        const BREAKAWAY: u32 = 0x0100_0000;
+        c.creation_flags(NEW_GROUP_DETACHED | BREAKAWAY);
+        if c.spawn().is_ok() {
+            return;
+        }
+        if start_outside_job(&exe, &args) {
+            return;
+        }
+        // As before (it may still live, if no job ends it).
+        c.creation_flags(NEW_GROUP_DETACHED);
     }
     if let Err(e) = c.spawn() {
         note_crash(&format!("Homeport could not start again after its update: {e}"));
     }
+}
+
+/// Starts `exe args` through WMI (Win32_Process.Create): in no job of
+/// this process, with its environment (and HOMEPORT_RESTARTED), in this
+/// process's working folder (as a plain start).
+#[cfg(windows)]
+fn start_outside_job(exe: &Path, args: &[std::ffi::OsString]) -> bool {
+    use std::os::windows::process::CommandExt;
+    let line = windows_command_line(std::iter::once(exe.as_os_str()).chain(args.iter().map(|a| a.as_os_str())));
+    let script = "$e = [string[]](Get-ChildItem env: | Where-Object { $_.Name -ne 'HP_LINE' -and $_.Name -ne 'HP_DIR' } | ForEach-Object { \"$($_.Name)=$($_.Value)\" }); \
+                  $si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ EnvironmentVariables = $e }; \
+                  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $env:HP_LINE; CurrentDirectory = $env:HP_DIR; ProcessStartupInformation = $si }; \
+                  if ($r.ReturnValue -ne 0) { exit 1 }";
+    let dir = std::env::current_dir().unwrap_or_else(|_| exe.parent().map(Path::to_path_buf).unwrap_or_default());
+    Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("HP_LINE", line)
+        .env("HP_DIR", dir)
+        .env(instance::RESTARTED, "1")
+        .env_remove("HOMEPORT_TEST_RESTART_SECS")
+        .creation_flags(0x0800_0000)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// A Windows command line that gives back `parts` (the C runtime's rules,
+/// which Rust's own `args` follows).
+#[cfg(any(windows, test))]
+fn windows_command_line<'a>(parts: impl IntoIterator<Item = &'a std::ffi::OsStr>) -> String {
+    let mut line = String::new();
+    for p in parts {
+        let p = p.to_string_lossy();
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push('"');
+        let mut slashes = 0;
+        for ch in p.chars() {
+            match ch {
+                '\\' => slashes += 1,
+                '"' => {
+                    line.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+                    slashes = 0;
+                }
+                _ => {
+                    line.extend(std::iter::repeat_n('\\', slashes));
+                    slashes = 0;
+                }
+            }
+            if ch != '\\' {
+                line.push(ch);
+            }
+        }
+        line.extend(std::iter::repeat_n('\\', slashes * 2));
+        line.push('"');
+    }
+    line
 }
 static WINDOW_CLOSED: AtomicBool = AtomicBool::new(false);
 /// Sharing what the last game built, in the background.
@@ -6765,6 +6854,7 @@ impl SwrcApp {
         self.run_queue();
         self.keep_awake();
         self.poll_updates();
+        test_restart(self, context);
         self.check_again_when_due(context);
         self.poll_sync(context);
         self.notice_choice();
@@ -8624,6 +8714,17 @@ fn directx() -> eframe::egui_wgpu::WgpuConfiguration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Restart's command line through WMI gives back the same arguments.
+    #[test]
+    fn command_line_quotes_as_windows_reads_it() {
+        let line = |parts: &[&str]| windows_command_line(parts.iter().map(std::ffi::OsStr::new));
+        assert_eq!(line(&[r"C:\Program Files\Homeport\swrc-gui.exe"]), r#""C:\Program Files\Homeport\swrc-gui.exe""#);
+        assert_eq!(line(&["a", "--full-screen"]), r#""a" "--full-screen""#);
+        assert_eq!(line(&[r#"say "hi""#]), r#""say \"hi\"""#);
+        assert_eq!(line(&[r"D:\games\"]), r#""D:\games\\""#);
+        assert_eq!(line(&[r#"a\"b"#]), r#""a\\\"b""#);
+    }
 
     /// The shader step's parts: counted ones in percent, one without a
     /// count or done counting and still at it with its seconds (it sat at

@@ -83,17 +83,34 @@ pub fn older(a: &str, b: &str) -> bool {
     n(a) < n(b)
 }
 
+/// Set (to 1) for the Homeport that Restart Homeport now starts: the old
+/// one may not have let go of the place yet.
+pub const RESTARTED: &str = "HOMEPORT_RESTARTED";
+
+/// How long a restarted Homeport waits for the old one's place.
+const RESTART_WAIT: Duration = Duration::from_secs(10);
+
 /// Claims the one window, or asks the window that has it to show itself.
 pub fn claim() -> Start {
-    claim_on(port())
+    let wait = std::env::var_os(RESTARTED).is_some_and(|v| v == "1").then_some(RESTART_WAIT);
+    claim_on(port(), wait)
 }
 
-fn claim_on(port: u16) -> Start {
+/// `wait`: how long to wait for the place to come free first (after a
+/// restart; the window still holding it is the one that is closing, and
+/// it would only have been asked to show itself).
+fn claim_on(port: u16, wait: Option<Duration>) -> Start {
     if std::env::var_os("HOMEPORT_ALLOW_SECOND").is_some() {
         return Start::First;
     }
     let at = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    match TcpListener::bind(at) {
+    let until = std::time::Instant::now() + wait.unwrap_or_default();
+    let mut bound = TcpListener::bind(at);
+    while bound.is_err() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+        bound = TcpListener::bind(at);
+    }
+    match bound {
         Ok(l) => {
             std::thread::spawn(move || answer(l));
             Start::First
@@ -317,8 +334,8 @@ mod tests {
     fn a_second_window_shows_the_first() {
         // A free port, then the first claim holds it.
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
-        assert_eq!(claim_on(port), Start::First);
-        let Start::Second(other) = claim_on(port) else { panic!("no answer") };
+        assert_eq!(claim_on(port, None), Start::First);
+        let Start::Second(other) = claim_on(port, None) else { panic!("no answer") };
         assert_eq!(other.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
         assert_eq!(other.pid, Some(std::process::id()));
         assert!(!other.is_older());
@@ -332,7 +349,7 @@ mod tests {
                 let _ = (&s).write_all(b"HTTP/1.0 400 nope\r\n");
             }
         });
-        assert_eq!(claim_on(p), Start::First);
+        assert_eq!(claim_on(p, None), Start::First);
         // The first window closed, its process still there for a game: the
         // next one opens.
         release_on(port);
@@ -342,6 +359,29 @@ mod tests {
         });
         RELEASED.store(false, Ordering::SeqCst);
         assert!(free);
+    }
+
+    #[test]
+    fn a_restarted_window_waits_for_the_old_ones_place() {
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        // The closing window: still answers for half a second.
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let old = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + Duration::from_millis(500);
+            while std::time::Instant::now() < until {
+                if let Ok((s, _)) = l.accept() {
+                    let _ = (&s).write_all(format!("{YES}\n{VERSION} 0.4.22 1\n").as_bytes());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(claim_on(port, Some(Duration::from_secs(5))), Start::First);
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        old.join().unwrap();
+        // It holds the place now.
+        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err());
     }
 
     #[test]
@@ -384,7 +424,7 @@ mod tests {
                 }
             }
         });
-        let Start::Second(other) = claim_on(port) else { panic!("no answer") };
+        let Start::Second(other) = claim_on(port, None) else { panic!("no answer") };
         assert_eq!(other.version.as_deref(), Some("0.4.17"));
         assert!(replace_on(port, &other));
         // This one has the place now (left held: RELEASED is shared with

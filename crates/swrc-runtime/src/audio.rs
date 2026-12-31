@@ -16,6 +16,9 @@ struct Pending {
     /// Interleaved stereo i16 samples.
     samples: Vec<i16>,
     pos: usize,
+    /// Doesn't follow on from the buffer before it (the source dropped
+    /// sound in between): crossfaded in.
+    seam: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +59,85 @@ pub struct AudioOut {
     /// Where this output's next period goes in the SWRC_SOUND_DUMP mix
     /// (frames since the dump began; MAX: not yet placed).
     dump_at: AtomicU64,
+    /// Smooths the edges where the queue runs dry and fills again.
+    edges: Mutex<Edges>,
+    /// The next buffer appended is a seam (`mark_seam`).
+    next_seam: AtomicBool,
+}
+
+/// Frames over which a gap's edges are smoothed (5 ms at 48 kHz).
+const EDGE_FRAMES: usize = 240;
+/// Per-frame decay of the last sound into a gap: ~1/120 after `EDGE_FRAMES`.
+const EDGE_DECAY: f32 = 0.98;
+
+/// The queue running dry used to cut the sound to silence mid-wave and
+/// start it again mid-wave when it refilled: two steps of up to full scale,
+/// heard as a crack each time (Skyward Sword HD, the ~0.5 s stall when the
+/// title menu opens the file select: the renderer's queue ran out). Now the
+/// last frame played decays into the gap, and the sound that comes back is
+/// faded in over 5 ms, crossfaded with what is left of that tail.
+/// SWRC_AUDIO_HARD_GAPS=1: as before.
+#[derive(Default)]
+struct Edges {
+    /// What is still sounding of the sound before a gap (decaying).
+    tail: [f32; 2],
+    /// The last frame put out.
+    last: [f32; 2],
+    /// How far the fade-in has come, in frames (EDGE_FRAMES: done).
+    fade: usize,
+    /// The last render ran short.
+    dry: bool,
+    /// Off: hard edges (SWRC_AUDIO_HARD_GAPS, tests of the queue itself).
+    off: bool,
+}
+
+impl Edges {
+    /// `out[..written]` came from the queue, the rest is a gap; at frame
+    /// `seam` a buffer starts that doesn't follow on from the one before.
+    fn smooth(&mut self, out: &mut [i16], written: usize, seam: Option<usize>) {
+        if self.off {
+            return;
+        }
+        let frames = out.len() / CHANNELS as usize;
+        let full = written / CHANNELS as usize;
+        if self.dry && full > 0 {
+            self.fade = 0;
+        }
+        for f in 0..frames {
+            let (l, r) = (f * 2, f * 2 + 1);
+            if seam == Some(f) && !self.dry && f < full {
+                // What was playing decays under the new buffer's fade-in.
+                self.tail = self.last;
+                self.fade = 0;
+            }
+            if f < full {
+                if self.fade < EDGE_FRAMES {
+                    // Crossfade: the gap's tail goes on decaying underneath.
+                    let g = (self.fade + 1) as f32 / (EDGE_FRAMES + 1) as f32;
+                    for (c, i) in [l, r].into_iter().enumerate() {
+                        self.tail[c] *= EDGE_DECAY;
+                        out[i] = (out[i] as f32 * g + self.tail[c] * (1.0 - g)).round().clamp(-32768.0, 32767.0) as i16;
+                    }
+                    self.fade += 1;
+                }
+                self.last = [out[l] as f32, out[r] as f32];
+            } else {
+                if !self.dry {
+                    // The gap starts: the last frame played decays from here.
+                    self.tail = self.last;
+                    self.dry = true;
+                }
+                for (c, i) in [l, r].into_iter().enumerate() {
+                    self.tail[c] *= EDGE_DECAY;
+                    out[i] = self.tail[c].round() as i16;
+                }
+                self.last = self.tail;
+            }
+            if f < full {
+                self.dry = false;
+            }
+        }
+    }
 }
 
 /// SWRC_SOUND_DUMP_EACH=<prefix>: per output, what the title appended
@@ -177,6 +259,8 @@ impl AudioOut {
             was_short: AtomicBool::new(false),
             renders: AtomicU64::new(0),
             dump_at: AtomicU64::new(u64::MAX),
+            edges: Mutex::new(Edges { fade: EDGE_FRAMES, off: crate::env_flag!("SWRC_AUDIO_HARD_GAPS"), ..Edges::default() }),
+            next_seam: AtomicBool::new(false),
         })
     }
 
@@ -190,7 +274,14 @@ impl AudioOut {
 
     pub fn append(&self, tag: u64, samples: Vec<i16>) {
         dump_each(self.id, "in", &samples);
-        self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(Pending { tag, samples, pos: 0 });
+        let seam = self.next_seam.swap(false, Ordering::Relaxed);
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(Pending { tag, samples, pos: 0, seam });
+    }
+    /// The next buffer appended doesn't follow on from the last one (the
+    /// audio renderer dropped a mixed frame, its output being full): it is
+    /// crossfaded in instead of jumping, which clicked.
+    pub fn mark_seam(&self) {
+        self.next_seam.store(true, Ordering::Relaxed);
     }
     pub fn take_released(&self, max: usize) -> Vec<u64> {
         let mut r = self.released.lock().unwrap_or_else(|e| e.into_inner());
@@ -281,6 +372,7 @@ impl AudioOut {
         let master = *MASTER.get_or_init(|| crate::envs::var("SWRC_VOLUME").and_then(|v| v.parse::<f32>().ok()).map_or(1.0, |v| v.clamp(0.0, 1.0)));
         let vol = self.volume() * master;
         let mut written = 0;
+        let mut seam = None;
         let mut finished = Vec::new();
         {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -290,6 +382,8 @@ impl AudioOut {
                 // At most ~100 ms of waiting: a source that stops short of
                 // the cushion still gets played.
                 if (queued / CHANNELS as usize) < prime as usize && self.prime_waits.fetch_add(1, Ordering::Relaxed) < 10 {
+                    drop(q);
+                    self.edges.lock().unwrap_or_else(|e| e.into_inner()).smooth(out, 0, None);
                     return;
                 }
                 self.primed.store(true, Ordering::Relaxed);
@@ -297,6 +391,9 @@ impl AudioOut {
             }
             while written < out.len() {
                 let Some(front) = q.front_mut() else { break };
+                if front.pos == 0 && front.seam && seam.is_none() {
+                    seam = Some(written / CHANNELS as usize);
+                }
                 let n = (out.len() - written).min(front.samples.len() - front.pos);
                 for (d, s) in out[written..written + n].iter_mut().zip(&front.samples[front.pos..front.pos + n]) {
                     *d = (*s as f32 * vol) as i16;
@@ -318,6 +415,7 @@ impl AudioOut {
                 }
             }
         }
+        self.edges.lock().unwrap_or_else(|e| e.into_inner()).smooth(out, written, seam);
         self.played_frames.fetch_add((written / CHANNELS as usize) as u64, Ordering::Relaxed);
         self.count_short(written, out.len());
         if self.played_frames.load(Ordering::Relaxed) > 0 {
@@ -398,11 +496,17 @@ fn run_null(weak: &std::sync::Weak<AudioOut>, stop: &AtomicBool, until: Option<I
     }
 }
 
+/// 48 kHz to the device's rate. At another rate (a PC set to 44.1 kHz) the
+/// sound is interpolated linearly between source frames, one frame late; it
+/// used to take the nearest frame, whose jagged steps add a gritty, "robotic"
+/// edge to bright sounds (menu clicks). At 48 kHz frames pass unchanged.
 struct Resampler {
     /// Position of the next device frame in source frames, relative to the
     /// first frame not yet taken (-1..0: `prev`, the last one taken).
     frac: f64,
     prev: [i16; 2],
+    /// The frame before `prev`.
+    prev2: [i16; 2],
     step: f64,
 }
 
@@ -411,6 +515,7 @@ impl Resampler {
         Self {
             frac: 0.0,
             prev: [0; 2],
+            prev2: [0; 2],
             step: SAMPLE_RATE as f64 / rate as f64,
         }
     }
@@ -429,19 +534,36 @@ impl Resampler {
         let frames = data.len() / channels;
         let need = self.need(frames);
         debug_assert_eq!(src.len(), need * CHANNELS as usize);
-
+        let at = |i: i64| -> [i16; 2] {
+            if i >= 0 && (i as usize) < need {
+                [src[i as usize * 2], src[i as usize * 2 + 1]]
+            } else if i == -2 {
+                self.prev2
+            } else {
+                self.prev
+            }
+        };
+        let exact = self.step == 1.0;
         let mut pos = self.frac;
         for frame in data.chunks_exact_mut(channels) {
             let i = pos.floor() as i64;
-            let stereo = if i >= 0 && (i as usize) < need {
-                [src[i as usize * 2], src[i as usize * 2 + 1]]
+            let stereo = if exact {
+                let s = at(i);
+                [s[0] as f32, s[1] as f32]
             } else {
-                self.prev
+                // Between frame i-1 and frame i, as far as pos is past i.
+                let (a, b, t) = (at(i - 1), at(i), (pos - i as f64) as f32);
+                [a[0] as f32 + (b[0] as f32 - a[0] as f32) * t, a[1] as f32 + (b[1] as f32 - a[1] as f32) * t]
             };
             for (channel, sample) in frame.iter_mut().enumerate() {
-                *sample = stereo[channel % 2] as f32 / 32768.0;
+                *sample = stereo[channel % 2] / 32768.0;
             }
             pos += self.step;
+        }
+        if need >= 2 {
+            self.prev2 = [src[need * 2 - 4], src[need * 2 - 3]];
+        } else if need == 1 {
+            self.prev2 = self.prev;
         }
         if need > 0 {
             self.prev = [src[need * 2 - 2], src[need * 2 - 1]];
@@ -779,7 +901,41 @@ mod tests {
             was_short: AtomicBool::new(false),
             renders: AtomicU64::new(0),
             dump_at: AtomicU64::new(u64::MAX),
+            edges: Mutex::new(Edges { fade: EDGE_FRAMES, off: true, ..Edges::default() }),
+            next_seam: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn gaps_fade_out_and_the_sound_fades_back_in() {
+        let mut e = Edges { fade: EDGE_FRAMES, ..Edges::default() };
+        // Full scale, then the queue runs dry after 2 frames.
+        let mut a = vec![20000i16; 2 * 4];
+        a[4..].fill(0);
+        e.smooth(&mut a, 4, None);
+        assert_eq!(&a[..4], &[20000; 4]);
+        assert!(a[4] > 19000 && a[6] < a[4], "decays into the gap, no step: {a:?}");
+        // A long gap: the tail reaches silence.
+        let mut gap = vec![0i16; 2 * 1000];
+        e.smooth(&mut gap, 0, None);
+        assert!(gap.windows(4).all(|w| (w[0] as i32 - w[2] as i32).abs() < 500));
+        assert_eq!(gap[gap.len() - 1], 0);
+        // Sound comes back at full scale: it rises over EDGE_FRAMES.
+        let mut b = vec![-20000i16; 2 * 300];
+        let n = b.len();
+        e.smooth(&mut b, n, None);
+        assert!(b[0] > -200, "starts near silence: {}", b[0]);
+        let worst = b.chunks(2).collect::<Vec<_>>().windows(2).map(|w| (w[0][0] as i32 - w[1][0] as i32).abs()).max().unwrap();
+        assert!(worst <= 100, "steps of at most 100: {worst}");
+        assert_eq!(b[2 * 280], -20000, "full level after the fade");
+        // A seam: the sound jumps from -20000 to +20000 at frame 10.
+        let mut c = vec![-20000i16; 2 * 300];
+        c[20..].fill(20000);
+        let n = c.len();
+        e.smooth(&mut c, n, Some(10));
+        let worst = c.chunks(2).collect::<Vec<_>>().windows(2).map(|w| (w[0][0] as i32 - w[1][0] as i32).abs()).max().unwrap();
+        assert!(worst <= 1000, "crossfaded, no jump: {worst}");
+        assert_eq!(c[2 * 290], 20000);
     }
 
     #[test]

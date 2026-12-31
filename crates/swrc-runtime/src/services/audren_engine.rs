@@ -1781,6 +1781,7 @@ impl Engine {
             if queued < 12 {
                 out.append(0, frame);
             } else {
+                out.mark_seam();
                 gaps::DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 gaps::event("dropped");
             }

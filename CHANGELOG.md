@@ -4,6 +4,28 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.23 (2026-12-31)
+
+A small fix update: Skyward Sword HD's sound, and Homeport reopening after
+an update on Windows.
+
+- **The Legend of Zelda: Skyward Sword HD:** no more crackle when you press
+  A at the main menu (thanks, Ángela). Opening the file select makes the
+  game pause for a moment (longer on slower PCs and the Steam Deck), and the
+  sound ran out there and was cut off mid-wave, a crack each time. Short
+  gaps in any game's sound now fade out and back in, and a skipped piece of
+  sound is blended over instead of jumping. PCs whose sound device isn't
+  set to 48 kHz get smoother sound too.
+
+- **Windows: "Restart Homeport now" after an update reopens Homeport.**
+  Before, Homeport closed and nothing opened (the update was installed;
+  starting Homeport by hand ran the new version). Windows ended the new
+  Homeport together with the old one; it now starts on its own and waits
+  up to 10 seconds for the old window to close. The work a game does after
+  you stop playing, started from the window, also carries on when you close
+  Homeport, as it was meant to. The update to 0.4.23 itself still runs the
+  old Homeport's restart, so reopen Homeport by hand this one time.
+
 ## 0.4.22 (2026-12-31)
 
 Discord shows the game you play, Mario Tennis Aces runs and loads more
