@@ -108,6 +108,9 @@ struct Mirror {
     size: u64,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
+    /// Placed in shared block `.0` (`mirror_blocks`) at offset `.1`, `.2`
+    /// bytes; None: `memory` is its own.
+    sub: Option<(usize, u64, u64)>,
     /// Per page: copied and unchanged since.
     valid: Vec<bool>,
     /// Per page: times the CPU changed it after it was copied.
@@ -117,6 +120,18 @@ struct Mirror {
     direct: Vec<bool>,
     /// Bumped whenever a page stops being valid or becomes direct.
     version: u64,
+}
+
+/// Pool copies up to `MIRROR_SUB_MOST` bytes go side by side into shared
+/// blocks of `MIRROR_BLOCK` (super::suballoc). SWRC_NO_MIRROR_BLOCKS=1:
+/// one allocation each, as before.
+const MIRROR_BLOCK: u64 = 32 << 20;
+const MIRROR_SUB_MOST: u64 = 8 << 20;
+
+struct MirrorBlock {
+    memory: vk::DeviceMemory,
+    type_index: u32,
+    ranges: super::suballoc::Ranges,
 }
 
 /// A storage buffer kept in GPU memory (set_resident_storage).
@@ -646,6 +661,8 @@ pub struct Backend {
     pending_reads: Vec<PendingRead>,
     /// Pool base -> its GPU copy (None: could not be made).
     mirrors: crate::fasthash::FastMap<u64, Option<Mirror>>,
+    /// Shared GPU memory blocks the smaller mirrors are placed in.
+    mirror_blocks: Vec<MirrorBlock>,
     /// Storage buffers kept in GPU memory (set_resident_storage), by guest range.
     resident: std::collections::HashMap<(u64, u64), Resident>,
     /// GPU-side copies of the buffers the GPU writes (side_writes.rs).
@@ -1186,6 +1203,7 @@ impl Backend {
             chunk_draws: 0,
             chunk_frame: (0, 0),
             mirrors: Default::default(),
+            mirror_blocks: Vec::new(),
             resident: Default::default(),
             side: Default::default(),
             poll_cache: PollCache::default(),
@@ -2939,7 +2957,19 @@ impl Backend {
                     }
                     continue;
                 }
-                decodes.push((ls, start, part, 0, ls.height));
+                // RGBA8 too: a big texture on one thread held up the
+                // submission (Skyward Sword HD's file select).
+                let block_h = super::target::block_dims(s.format).1;
+                let band = 128u32.next_multiple_of(block_h);
+                let mut part = part;
+                let mut y = 0;
+                while y < ls.height {
+                    let h = if crate::env_flag!("SWRC_NO_ASTC_BANDS") { ls.height } else { band.min(ls.height - y) };
+                    let (out, tail) = std::mem::take(&mut part).split_at_mut(ls.width as usize * h as usize * 4);
+                    part = tail;
+                    decodes.push((ls, start, out, y / block_h, h));
+                    y += h;
+                }
                 continue;
             }
             let row = ls.blocks().0 as usize * bpp as usize;
@@ -2979,7 +3009,7 @@ impl Backend {
             let job: unpack_pool::Job = Box::new(move || {
                 let guest = src.bytes();
                 let out = unsafe { std::slice::from_raw_parts_mut(out.0 as *mut u8, out.1) };
-                ls.unpack_rows(bpp, &guest[start..], y0, y1, out);
+                crate::stats::span("unpack (workers): rows", || ls.unpack_rows(bpp, &guest[start..], y0, y1, out));
             });
             if defer_fp {
                 later.push(job);
@@ -2992,7 +3022,7 @@ impl Backend {
         for (ls, start, out, first, h) in decodes {
             let src = source.clone();
             let out = (out.as_mut_ptr() as usize, out.len());
-            let job: unpack_pool::Job = Box::new(move || {
+            let job: unpack_pool::Job = Box::new(move || crate::stats::span("unpack (workers): astc", || {
                 let guest = src.bytes();
                 let out = unsafe { std::slice::from_raw_parts_mut(out.0 as *mut u8, out.1) };
                 let cols = ls.blocks().0;
@@ -3006,7 +3036,7 @@ impl Backend {
                 } else {
                     super::astc::decode_image(&blocks, ls.width, h, bw, bh, srgb, out);
                 }
-            });
+            }));
             if defer_fp {
                 later.push(job);
             } else {
@@ -3019,8 +3049,9 @@ impl Backend {
             let src = source.clone();
             unpack_pool::spawn(Box::new(move || {
                 let guest = src.bytes();
-                let fp = super::target::fingerprint(guest);
-                let chunks = if guest.len() > super::target::full_compare_bytes() { super::target::chunk_fingerprints(guest) } else { Vec::new() };
+                let (fp, chunks) = crate::stats::span("unpack (workers): fingerprint", || {
+                    (super::target::fingerprint(guest), if guest.len() > super::target::full_compare_bytes() { super::target::chunk_fingerprints(guest) } else { Vec::new() })
+                });
                 *out.lock().unwrap() = (fp, chunks);
                 for job in later {
                     unpack_pool::spawn(job);
@@ -3507,9 +3538,10 @@ impl Backend {
         {
             self.wait_idle();
             if let Some(Some(old)) = self.mirrors.remove(&base) {
-                unsafe {
-                    self.d().destroy_buffer(old.buffer, None);
-                    self.d().free_memory(old.memory, None);
+                unsafe { self.d().destroy_buffer(old.buffer, None) };
+                match old.sub {
+                    Some((b, off, n)) => self.mirror_blocks[b].ranges.free(off, n),
+                    None => unsafe { self.d().free_memory(old.memory, None) },
                 }
             }
             self.ranges.retain(|(a, _), _| *a < base || *a >= base + psize);
@@ -3667,6 +3699,22 @@ impl Backend {
             unsafe { d.destroy_buffer(buffer, None) };
             return None;
         };
+        // In a shared block (an allocation each was ~0.4 ms: a hundred
+        // in one frame at Skyward Sword HD's file select).
+        if req.size <= MIRROR_SUB_MOST
+            && !crate::env_flag!("SWRC_NO_MIRROR_BLOCKS")
+            && let Some((b, off)) = self.mirror_space(req.size, req.alignment, mt)
+        {
+            let d = &self.dev.device;
+            let memory = self.mirror_blocks[b].memory;
+            if unsafe { d.bind_buffer_memory(buffer, memory, off) }.is_err() {
+                unsafe { d.destroy_buffer(buffer, None) };
+                self.mirror_blocks[b].ranges.free(off, req.size);
+                return None;
+            }
+            return Some(self.new_mirror(base, size, buffer, memory, Some((b, off, req.size))));
+        }
+        let d = &self.dev.device;
         if super::room::check(req.size).is_err() {
             unsafe { d.destroy_buffer(buffer, None) };
             return None;
@@ -3685,12 +3733,37 @@ impl Backend {
             }
             return None;
         }
+        Some(self.new_mirror(base, size, buffer, memory, None))
+    }
+
+    /// Room for `size` bytes at a multiple of `align` in a shared mirror
+    /// block of memory type `mt` (a new block when none has it): (block,
+    /// offset).
+    fn mirror_space(&mut self, size: u64, align: u64, mt: u32) -> Option<(usize, u64)> {
+        for (i, b) in self.mirror_blocks.iter_mut().enumerate() {
+            if b.type_index == mt
+                && let Some(off) = b.ranges.alloc(size, align)
+            {
+                return Some((i, off));
+            }
+        }
+        super::room::check(MIRROR_BLOCK).ok()?;
+        let d = &self.dev.device;
+        let memory = unsafe { d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(MIRROR_BLOCK).memory_type_index(mt), None) }.ok()?;
+        let mut ranges = super::suballoc::Ranges::new(MIRROR_BLOCK);
+        let off = ranges.alloc(size, align)?;
+        self.mirror_blocks.push(MirrorBlock { memory, type_index: mt, ranges });
+        Some((self.mirror_blocks.len() - 1, off))
+    }
+
+    fn new_mirror(&mut self, base: u64, size: u64, buffer: vk::Buffer, memory: vk::DeviceMemory, sub: Option<(usize, u64, u64)>) -> Mirror {
         let pages = size.div_ceil(crate::memory::PAGE) as usize;
         let mut m = Mirror {
             base,
             size,
             buffer,
             memory,
+            sub,
             valid: vec![false; pages],
             changes: vec![0; pages],
             direct: vec![false; pages],
@@ -3702,7 +3775,7 @@ impl Backend {
                 self.gpu_written.push((a, n));
             }
         }
-        Some(m)
+        m
     }
 
     /// Marks the pages of [addr, addr + size) in `m` as read from guest
@@ -5296,7 +5369,12 @@ impl Drop for Backend {
             }
             for m in self.mirrors.values().flatten() {
                 d.destroy_buffer(m.buffer, None);
-                d.free_memory(m.memory, None);
+                if m.sub.is_none() {
+                    d.free_memory(m.memory, None);
+                }
+            }
+            for b in self.mirror_blocks.drain(..) {
+                d.free_memory(b.memory, None);
             }
             if let Some((b, m, _)) = self.shadow.take() {
                 d.destroy_buffer(b, None);
@@ -5751,10 +5829,30 @@ mod unpack_pool {
             let (tx, rx) = std::sync::mpsc::channel::<Job>();
             let rx = std::sync::Arc::new(Mutex::new(rx));
             // Leave cores for the title's threads and the GPU queue thread.
-            let n = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(4).clamp(2, 8);
+            // SWRC_UNPACK_WORKERS=n: n threads; SWRC_UNPACK_LOW=1: below
+            // the game's threads in priority.
+            let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+            let wide = crate::vk::wide_unpack();
+            let n = if wide { cores.saturating_sub(1).clamp(2, 16) } else { cores.saturating_sub(4).clamp(2, 8) };
+            let n = crate::envs::var("SWRC_UNPACK_WORKERS").and_then(|v| v.parse::<usize>().ok()).unwrap_or(n).clamp(1, 32);
+            let low = wide || crate::env_flag!("SWRC_UNPACK_LOW");
+            if wide {
+                eprintln!("[vk] texture unpacking: {n} threads below normal priority (SWRC_NO_WIDE_UNPACK=1: {})", cores.saturating_sub(4).clamp(2, 8));
+            }
             for i in 0..n {
                 let rx = rx.clone();
                 let _ = std::thread::Builder::new().name(format!("swrc-unpack-{i}")).spawn(move || {
+                    if low {
+                        #[cfg(windows)]
+                        unsafe {
+                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                        }
+                        #[cfg(target_os = "linux")]
+                        unsafe {
+                            libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 5);
+                        }
+                    }
                     loop {
                         let job = rx.lock().unwrap().recv();
                         let Ok(job) = job else { return };

@@ -24,6 +24,7 @@ pub mod pipeline;
 pub mod record;
 pub mod room;
 pub mod shader;
+pub mod suballoc;
 pub mod target;
 pub mod trail;
 pub mod updates;
@@ -53,6 +54,22 @@ pub fn set_warp32(on: bool) {
 /// The stages whose pipelines ask for subgroups of 32 (`set_warp32`).
 pub fn warp32_stages() -> vk::ShaderStageFlags {
     vk::ShaderStageFlags::from_raw(WARP32_STAGES.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+static WIDE_UNPACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per game: texture unpacking (ASTC decodes) on every logical processor
+/// but one, below the game's threads in priority, instead of on
+/// processors - 4 (2 to 8) at normal priority: Skyward Sword HD's file
+/// select decodes ~800 ASTC levels at once. Read when the workers start.
+/// SWRC_NO_WIDE_UNPACK=1: off; SWRC_UNPACK_WORKERS=n / SWRC_UNPACK_LOW=1 for
+/// any title.
+pub fn set_wide_unpack(on: bool) {
+    WIDE_UNPACK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn wide_unpack() -> bool {
+    WIDE_UNPACK.load(std::sync::atomic::Ordering::Relaxed) && !crate::env_flag!("SWRC_NO_WIDE_UNPACK")
 }
 
 static ASTC_BC7: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

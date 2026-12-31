@@ -4,6 +4,23 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.24 (2026-12-31)
+
+A small fix update for Skyward Sword HD.
+
+- **The Legend of Zelda: Skyward Sword HD:** the menu's chimes when you
+  press A and other jingles no longer sound buzzy and distorted (thanks,
+  Ángela). Sounds that hold a note restarted from their beginning many
+  times a second instead of repeating their held part smoothly. Notes
+  played far above their recorded pitch are smoother too. Other games
+  that loop sounds the same way get the fix as well.
+
+- **Skyward Sword HD: shorter pause when the file select opens.** The game
+  unpacks a lot of textures at that moment. Homeport now does it faster
+  and on more of the processor, so the pause is shorter (close to half as long on a 4-core PC). This
+  helps most on PCs and Steam Decks whose graphics chip can't read these
+  textures (ASTC) directly.
+
 ## 0.4.23 (2026-12-31)
 
 A small fix update: Skyward Sword HD's sound, and Homeport reopening after

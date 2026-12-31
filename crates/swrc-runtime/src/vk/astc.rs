@@ -622,62 +622,78 @@ fn hash52(mut p: u32) -> u32 {
     p
 }
 
-fn partition_of(seed: u32, mut x: u32, mut y: u32, mut z: u32, count: i32, small: bool) -> usize {
-    if small {
-        x <<= 1;
-        y <<= 1;
-        z <<= 1;
+/// A block's partition pattern: the per-block part of the hash, made once
+/// (it was made again for every texel).
+struct Partitions {
+    rnum: u32,
+    s: [u32; 12],
+    count: i32,
+    small: bool,
+}
+
+impl Partitions {
+    fn new(seed: u32, count: i32, small: bool) -> Self {
+        let seed = seed.wrapping_add((count as u32 - 1) * 1024);
+        let rnum = hash52(seed);
+        let mut s = [
+            rnum & 0xF,
+            (rnum >> 4) & 0xF,
+            (rnum >> 8) & 0xF,
+            (rnum >> 12) & 0xF,
+            (rnum >> 16) & 0xF,
+            (rnum >> 20) & 0xF,
+            (rnum >> 24) & 0xF,
+            (rnum >> 28) & 0xF,
+            (rnum >> 18) & 0xF,
+            (rnum >> 22) & 0xF,
+            (rnum >> 26) & 0xF,
+            rnum.rotate_left(2) & 0xF,
+        ];
+        for v in &mut s {
+            *v *= *v;
+        }
+        let (sh1, sh2) = if seed & 1 != 0 {
+            (if seed & 2 != 0 { 4 } else { 5 }, if count == 3 { 6 } else { 5 })
+        } else {
+            (if count == 3 { 6 } else { 5 }, if seed & 2 != 0 { 4 } else { 5 })
+        };
+        let sh3 = if seed & 0x10 != 0 { sh1 } else { sh2 };
+        for (k, v) in s.iter_mut().enumerate().take(8) {
+            *v >>= if k & 1 != 0 { sh2 } else { sh1 };
+        }
+        for v in s.iter_mut().skip(8) {
+            *v >>= sh3;
+        }
+        Partitions { rnum, s, count, small }
     }
-    let seed = seed.wrapping_add((count as u32 - 1) * 1024);
-    let rnum = hash52(seed);
-    let mut s = [
-        rnum & 0xF,
-        (rnum >> 4) & 0xF,
-        (rnum >> 8) & 0xF,
-        (rnum >> 12) & 0xF,
-        (rnum >> 16) & 0xF,
-        (rnum >> 20) & 0xF,
-        (rnum >> 24) & 0xF,
-        (rnum >> 28) & 0xF,
-        (rnum >> 18) & 0xF,
-        (rnum >> 22) & 0xF,
-        (rnum >> 26) & 0xF,
-        rnum.rotate_left(2) & 0xF,
-    ];
-    for v in &mut s {
-        *v *= *v;
-    }
-    let (sh1, sh2) = if seed & 1 != 0 {
-        (if seed & 2 != 0 { 4 } else { 5 }, if count == 3 { 6 } else { 5 })
-    } else {
-        (if count == 3 { 6 } else { 5 }, if seed & 2 != 0 { 4 } else { 5 })
-    };
-    let sh3 = if seed & 0x10 != 0 { sh1 } else { sh2 };
-    for (k, v) in s.iter_mut().enumerate().take(8) {
-        *v >>= if k & 1 != 0 { sh2 } else { sh1 };
-    }
-    for v in s.iter_mut().skip(8) {
-        *v >>= sh3;
-    }
-    let f = |a: u32, b: u32, c: u32, sh: u32| {
-        (a.wrapping_mul(x)
-            .wrapping_add(b.wrapping_mul(y))
-            .wrapping_add(c.wrapping_mul(z))
-            .wrapping_add(rnum >> sh))
-            & 0x3F
-    };
-    let a = f(s[0], s[1], s[10], 14);
-    let b = f(s[2], s[3], s[11], 10);
-    let c = if count < 3 { 0 } else { f(s[4], s[5], s[8], 6) };
-    let d = if count < 4 { 0 } else { f(s[6], s[7], s[9], 2) };
-    if a >= b && a >= c && a >= d {
-        0
-    } else if b >= c && b >= d {
-        1
-    } else if c >= d {
-        2
-    } else {
-        3
+
+    fn of(&self, mut x: u32, mut y: u32, mut z: u32) -> usize {
+        if self.small {
+            x <<= 1;
+            y <<= 1;
+            z <<= 1;
+        }
+        let (rnum, s, count) = (self.rnum, &self.s, self.count);
+        let f = |a: u32, b: u32, c: u32, sh: u32| {
+            (a.wrapping_mul(x)
+                .wrapping_add(b.wrapping_mul(y))
+                .wrapping_add(c.wrapping_mul(z))
+                .wrapping_add(rnum >> sh))
+                & 0x3F
+        };
+        let a = f(s[0], s[1], s[10], 14);
+        let b = f(s[2], s[3], s[11], 10);
+        let c = if count < 3 { 0 } else { f(s[4], s[5], s[8], 6) };
+        let d = if count < 4 { 0 } else { f(s[6], s[7], s[9], 2) };
+        if a >= b && a >= c && a >= d {
+            0
+        } else if b >= c && b >= d {
+            1
+        } else if c >= d {
+            2
+        } else {
+            3
+        }
     }
 }
 
@@ -834,6 +850,12 @@ pub fn decode_block(src: &[u8; 16], bw: u32, bh: u32, srgb: bool, rgba: &mut [u8
     let ds = (1024 + bw as i32 / 2) / (bw as i32 - 1);
     let dt = (1024 + bh as i32 / 2) / (bh as i32 - 1);
     let small = bw * bh < 31;
+    let pt = (partitions > 1).then(|| Partitions::new(seed, partitions, small));
+    let ldr: [([u32; 4], [u32; 4]); 4] = std::array::from_fn(|p| {
+        let e = &ep[p];
+        let wide = |v: u16| if srgb { (v as u32) << 8 | 0x80 } else { v as u32 * 257 };
+        (std::array::from_fn(|c| wide(e.e0[c])), std::array::from_fn(|c| wide(e.e1[c])))
+    });
     for t in 0..bh {
         for s in 0..bw {
             let gs = (ds * s as i32 * (wx - 1) + 32) >> 6;
@@ -847,8 +869,17 @@ pub fn decode_block(src: &[u8; 16], bw: u32, bh: u32, srgb: bool, rgba: &mut [u8
                 let at = |x: i32, y: i32| w[((y * wx + x) * planes + pl as i32) as usize] as i32;
                 *p = (at(js, jt) * w00 + at(s1, jt) * w01 + at(js, t1) * w10 + at(s1, t1) * w11 + 8) >> 4;
             }
-            let part = if partitions > 1 { partition_of(seed, s, t, 0, partitions, small) } else { 0 };
+            let part = pt.as_ref().map_or(0, |p| p.of(s, t, 0));
             let o = 4 * (t * bw + s) as usize;
+            if !has_hdr {
+                // (LDR: the ends as 16 bits once a block.)
+                let (c0, c1) = (&ldr[part].0, &ldr[part].1);
+                for c in 0..4 {
+                    let wt = if dual && c as u32 == ccs { pw[1] } else { pw[0] } as u32;
+                    rgba[o + c] = (((c0[c] * (64 - wt) + c1[c] * wt + 32) >> 6) >> 8) as u8;
+                }
+                continue;
+            }
             for c in 0..4 {
                 let wt = if dual && c as u32 == ccs { pw[1] } else { pw[0] } as u32;
                 let (e0, e1) = (ep[part].e0[c] as u32, ep[part].e1[c] as u32);
@@ -959,6 +990,82 @@ mod tests {
         assert_eq!(lns_to_fp16(0x7000), 0x3800); // 0.5
         assert_eq!(lns_to_fp16(0x7800), 0x3C00); // 1.0
         assert_eq!(lns_to_fp16(0x8000), 0x4000); // 2.0
+    }
+
+    /// Checksum of the decodes of random blocks of every size (output must
+    /// not change when the decoder is made faster).
+    fn golden() -> u64 {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut out = [0u8; 12 * 12 * 4];
+        for (bw, bh) in [(4u32, 4u32), (5, 4), (5, 5), (6, 5), (6, 6), (8, 5), (8, 6), (8, 8), (10, 5), (10, 6), (10, 8), (10, 10), (12, 10), (12, 12)] {
+            for i in 0..20000 {
+                let mut b = [0u8; 16];
+                b[..8].copy_from_slice(&rnd().to_le_bytes());
+                b[8..].copy_from_slice(&rnd().to_le_bytes());
+                let ok = decode_block(&b, bw, bh, i % 2 == 0, &mut out);
+                h = (h ^ ok as u64).wrapping_mul(0x100_0000_01b3);
+                for v in &out[..(bw * bh * 4) as usize] {
+                    h = (h ^ *v as u64).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+        }
+        h
+    }
+
+    #[test]
+    fn decodes_unchanged() {
+        let h = golden();
+        eprintln!("astc golden {h:#x}");
+        assert_eq!(h, GOLDEN);
+    }
+
+    const GOLDEN: u64 = 0x3095_330a_713f_1af1;
+
+    /// Speed of valid random blocks (cargo test --release -- --ignored astc_speed --nocapture).
+    #[test]
+    #[ignore]
+    fn astc_speed() {
+        let mut x = 0x1234_5678_9abc_def0u64;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for (bw, bh) in [(4u32, 4u32), (6, 6), (8, 8)] {
+            let mut blocks: Vec<[u8; 16]> = Vec::new();
+            let mut out = [0u8; 12 * 12 * 4];
+            while blocks.len() < 20000 {
+                let mut b = [0u8; 16];
+                b[..8].copy_from_slice(&rnd().to_le_bytes());
+                b[8..].copy_from_slice(&rnd().to_le_bytes());
+                // Mostly one partition, like real textures.
+                if blocks.len() % 4 != 0 {
+                    b[1] &= !0x18;
+                }
+                if b[0] & 0xFC == 0xFC || !decode_block(&b, bw, bh, false, &mut out) {
+                    continue;
+                }
+                blocks.push(b);
+            }
+            let t = std::time::Instant::now();
+            let mut sum = 0u32;
+            for _ in 0..5 {
+                for b in &blocks {
+                    decode_block(b, bw, bh, false, &mut out);
+                    sum = sum.wrapping_add(out[5] as u32);
+                }
+            }
+            let ns = t.elapsed().as_nanos() as f64 / (5.0 * blocks.len() as f64 * (bw * bh) as f64);
+            eprintln!("astc {bw}x{bh}: {ns:.1} ns/texel ({sum})");
+        }
     }
 
     #[test]

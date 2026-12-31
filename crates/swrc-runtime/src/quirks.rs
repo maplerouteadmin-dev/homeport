@@ -1532,7 +1532,19 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // its sound thread instead of playing such a voice out
         // (SWRC_AUDIO_WAIT_FRAMES=0: as before).
         crate::services::audren::set_waits_for_updates(2);
-        k.log_line("[quirks] Skyward Sword HD: one npad style per controller, idle handheld samples, player 1 not also the console's controls, invalid audio catch-up targets discarded when hooked, the audio renderer waits for a late sound thread".to_string());
+        // It keeps every voice at 32 kHz and plays its chimes and jingles
+        // (the menu's A, a rupee, a chest) as notes pitched up to 3.6
+        // times: converted with straight lines between samples, their top
+        // folded back down as harsh inharmonic tones ("distorted"). Voices
+        // played above their rate are band-limited (SWRC_AUDIO_BANDLIMIT=0:
+        // as before).
+        crate::services::audren_engine::set_band_limited(true);
+        // Opening its file select decodes ~800 ASTC texture levels in two
+        // frames (GPUs without ASTC): 200-470 ms hitches on a 4-core PC with
+        // the default 4 unpack threads. All processors but one, below the
+        // game's threads (SWRC_NO_WIDE_UNPACK=1: as before).
+        crate::vk::set_wide_unpack(true);
+        k.log_line("[quirks] Skyward Sword HD: one npad style per controller, idle handheld samples, player 1 not also the console's controls, invalid audio catch-up targets discarded when hooked, the audio renderer waits for a late sound thread, band-limited voice pitch, texture unpacking on all processors but one".to_string());
     }
     if kingdom_hearts_1525(k.program_id) {
         // Every frame it reads the console's controls (the Handheld npad)

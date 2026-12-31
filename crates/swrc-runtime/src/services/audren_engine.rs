@@ -100,6 +100,73 @@ pub struct Voice {
     /// What each mix buffer got from the voice at its last sample (for the
     /// tail that takes the edge off a voice cut off mid-wave).
     pub last_out: Vec<(usize, f32)>,
+    /// Band-limited pitch conversion (`set_band_limited`), chosen when the
+    /// voice first plays faster than one source sample per output sample.
+    pub bl: Option<Box<BandLimit>>,
+    /// Mixed at least once since it was (re)started (latches `bl`).
+    pub mixed: bool,
+}
+
+/// A voice's recent source samples for band-limited pitch conversion: a
+/// voice played above its rate (pitch > 1 or a rate above the renderer's)
+/// skips source samples, and straight lines between the two nearest fold
+/// everything above the output's Nyquist frequency back down as inharmonic
+/// tones: Skyward Sword HD keeps every voice at 32 kHz and plays its menu
+/// chimes and jingles as notes pitched up to 1.3-3.6 times (and some
+/// sounds up to 9 times), which came out harsh and "distorted". The
+/// console's renderer filters such voices too (its 4-tap curves get
+/// smoother above a ratio of 1 and of 4/3); here a windowed sinc low-passed
+/// at the output's Nyquist frequency in the voice's own samples, `BL_DELAY`
+/// source samples late.
+#[derive(Clone, Debug)]
+pub struct BandLimit {
+    /// Per channel, the last `BL_RING` source samples (by count % BL_RING).
+    ring: [[f32; BL_RING]; 6],
+    /// Source samples pushed so far (the newest is the voice's position).
+    count: u64,
+    /// The buffer slot and sample (from its start offset) pushed next.
+    fed: (usize, u32),
+}
+
+const BL_RING: usize = 256;
+/// Source samples the band-limited output is late (and the widest filter
+/// half-width; full width up to a step of 8).
+const BL_DELAY: usize = 64;
+/// Zero crossings each side of the filter, and its cut-off as a share of
+/// the lower Nyquist frequency.
+const BL_LOBES: f64 = 8.0;
+const BL_CUT: f64 = 0.9;
+const BL_TABLE: usize = 2048;
+
+/// The filter shape over half its width (0 = centre, BL_TABLE = edge):
+/// sinc with BL_LOBES * BL_CUT crossings, Blackman window.
+fn bl_kernel() -> &'static [f32] {
+    static K: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    K.get_or_init(|| {
+        (0..=BL_TABLE + 1)
+            .map(|i| {
+                let t = (i as f64 / BL_TABLE as f64).min(1.0);
+                let a = std::f64::consts::PI * t * BL_LOBES * BL_CUT;
+                let s = if a.abs() < 1e-9 { 1.0 } else { a.sin() / a };
+                let p = std::f64::consts::PI * t;
+                (s * (0.42 + 0.5 * p.cos() + 0.08 * (2.0 * p).cos())) as f32
+            })
+            .collect()
+    })
+}
+
+/// Band-limited voice pitch conversion for every title (quirks.rs turns it
+/// on per title; SWRC_AUDIO_BANDLIMIT=1 / 0 forces it on / off).
+static BAND_LIMITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_band_limited(on: bool) {
+    BAND_LIMITED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+fn band_limited() -> bool {
+    match crate::envs::var("SWRC_AUDIO_BANDLIMIT") {
+        Some("1") => true,
+        Some("0") => false,
+        _ => BAND_LIMITED.load(std::sync::atomic::Ordering::Relaxed),
+    }
 }
 
 /// Nintendo DSP-ADPCM: 8-byte frames of a header (predictor << 4 | scale)
@@ -274,16 +341,35 @@ impl Voice {
         let mut last = [0f32; 6];
         let step = self.step(out_rate);
         let nearest = crate::env_flag!("SWRC_AUDIO_NEAREST");
+        if !self.mixed && self.bl.is_none() && step > 1.0001 && !nearest && band_limited() {
+            self.bl = Some(Box::new(BandLimit { ring: [[0.0; BL_RING]; 6], count: 0, fed: (self.current, self.offset as u32) }));
+        }
+        self.mixed = true;
+        // The filter's half-width in source samples: BL_LOBES crossings of
+        // a sinc cut at the output's Nyquist frequency (the source's when slower).
+        let bl_h = (BL_LOBES * step.max(1.0)).min(BL_DELAY as f64);
+        let mut weights: Vec<(i64, f32)> = Vec::new();
         for i in 0..samples {
             // Past the end of the current buffer: loop or move on.
             let mut guard = 0;
             while self.valid[self.current] && self.offset >= self.length(self.current) as f64 && guard < 8 {
                 guard += 1;
+                if self.bl.is_some() {
+                    // The rest of this buffer's samples go into the filter first.
+                    let len = self.length(self.current);
+                    self.bl_feed(mem, len);
+                }
                 let b = self.buffers[self.current];
                 if b.looping && (b.loop_count < 0 || self.loops_done < b.loop_count) {
+                    // On into the loop by what the step went past its end
+                    // (dropped, each pass slipped by up to a step).
+                    let over = self.offset - self.length(self.current) as f64;
                     self.loops_done += 1;
-                    self.offset = 0.0;
+                    self.offset = over.clamp(0.0, 1.0e9);
                     self.dec = None;
+                    if let Some(bl) = self.bl.as_mut() {
+                        bl.fed = (self.current, 0);
+                    }
                     if self.decoding & DECODE_RESET_PLAYED_AT_LOOP != 0 {
                         self.played_samples = 0;
                     }
@@ -294,6 +380,9 @@ impl Voice {
                         self.dry_since = Some(gaps::now_us());
                     }
                     self.finish_current();
+                    if let Some(bl) = self.bl.as_mut() {
+                        bl.fed = (self.current, 0);
+                    }
                 }
             }
             if !self.valid[self.current] {
@@ -304,18 +393,30 @@ impl Voice {
             if self.offset == 0.0 && (self.channels == 2 || crate::envs::var("SWRC_BUFLOG") == Some("all")) && crate::env_flag!("SWRC_BUFLOG") {
                 let n = self.length(self.current);
                 let peak = (0..n).step_by(16).map(|j| self.sample(mem, self.current, b.start + j, 0).abs()).fold(0.0f32, f32::max);
-                eprintln!("[buflog] {:.3} s: voice {:p} slot {} starts, {n} samples, peak {peak:.3}, queued {:?}, at {:x} from {} to {} loop {} eos {} played {}", gaps::now_us() as f64 / 1e6, self as *const _, self.current, self.valid, b.addr, b.start, b.end, b.looping, b.end_of_stream, self.played_samples);
+                eprintln!("[buflog] {:.3} s: voice {:p} slot {} starts, {n} samples, peak {peak:.3}, queued {:?}, at {:x} from {} to {} loop {} count {} region {}..{} loops done {} eos {} played {} fmt {} pitch {:.2}", gaps::now_us() as f64 / 1e6, self as *const _, self.current, self.valid, b.addr, b.start, b.end, b.looping, b.loop_count, b.loop_first, b.loop_last, self.loops_done, b.end_of_stream, self.played_samples, self.format, self.pitch);
             }
-            let k = b.start + self.offset as u32;
+            let start = self.bounds(self.current).0;
+            let k = start + self.offset as u32;
             // One source sample per output sample, on the sample: as it is.
             let exact = nearest || (step == 1.0 && self.offset.fract() == 0.0);
             // ADPCM is one channel per voice; PCM16 interleaves them.
             let channels = if self.format == PCM16 { taps.len() } else { 1 };
+            if self.bl.is_some() {
+                self.bl_feed(mem, self.offset as u32 + 1);
+                self.bl_weights(bl_h, &mut weights);
+            }
             for (c, t) in taps.iter().enumerate().take(channels) {
                 if t.is_empty() {
                     continue;
                 }
-                let s = if exact { self.sample(mem, self.current, k, c) } else { self.between(mem, k, b.start, c) };
+                let s = if let Some(bl) = self.bl.as_ref() {
+                    let r = &bl.ring[c.min(5)];
+                    weights.iter().map(|&(j, w)| r[j as usize & (BL_RING - 1)] * w).sum()
+                } else if exact {
+                    self.sample(mem, self.current, k, c)
+                } else {
+                    self.between(mem, k, start, c)
+                };
                 last[c.min(5)] = s;
                 let at = (i + 1) as f32 / samples as f32;
                 for &(b, g0, g1) in t {
@@ -339,6 +440,60 @@ impl Voice {
             }
         }
         played
+    }
+
+    /// Pushes the current buffer's samples up to (not including) `upto`
+    /// (from its start offset, at most its length) into the band-limit ring.
+    fn bl_feed(&mut self, mem: &GuestMemory, upto: u32) {
+        let Some(mut bl) = self.bl.take() else { return };
+        let len = self.length(self.current);
+        let upto = upto.min(len);
+        if bl.fed.0 != self.current {
+            bl.fed = (self.current, 0);
+        }
+        // Far behind (moved on without mixing): only the last ring's worth.
+        let from = bl.fed.1.max(upto.saturating_sub(BL_RING as u32));
+        let start = self.bounds(self.current).0;
+        let channels = if self.format == PCM16 { (self.channels as usize).clamp(1, 6) } else { 1 };
+        for j in from..upto {
+            let at = (bl.count as usize) & (BL_RING - 1);
+            for c in 0..channels {
+                bl.ring[c][at] = self.sample(mem, self.current, start + j, c);
+            }
+            bl.count += 1;
+        }
+        bl.fed.1 = bl.fed.1.max(upto);
+        self.bl = Some(bl);
+    }
+
+    /// The ring positions and weights of the output sample now: the
+    /// voice's position BL_DELAY source samples back, `h` samples each side.
+    fn bl_weights(&self, h: f64, out: &mut Vec<(i64, f32)>) {
+        out.clear();
+        let Some(bl) = self.bl.as_ref() else { return };
+        let k = bl_kernel();
+        let p = bl.count as f64 - 1.0 + self.offset.fract() - BL_DELAY as f64;
+        let base = p.floor();
+        let f = p - base;
+        let n = h.ceil() as i64;
+        let mut sum = 0f32;
+        for j in (1 - n)..=n {
+            let idx = base as i64 + j;
+            let x = (f - j as f64).abs() / h;
+            if x >= 1.0 {
+                continue;
+            }
+            let w = k[(x * BL_TABLE as f64) as usize];
+            sum += w;
+            if idx >= 0 {
+                out.push((idx, w));
+            }
+        }
+        if sum.abs() > 1e-6 {
+            for o in out.iter_mut() {
+                o.1 /= sum;
+            }
+        }
     }
 }
 
@@ -373,10 +528,34 @@ impl Voice {
         self.offset = to;
     }
 
-    /// The sample count of buffer `i` (end - start).
+    /// The sample count of buffer `i` (end - start; of its loop region
+    /// once the current buffer has looped).
     fn length(&self, i: usize) -> u32 {
+        let (start, end) = self.bounds(i);
+        end.saturating_sub(start)
+    }
+
+    /// Where buffer `i` plays from and to (samples from its address). A
+    /// looping buffer plays from its start the first time and then its loop
+    /// region (WaveBuffer LoopStartSampleOffset / LoopEndSampleOffset, as
+    /// the console's renderer and Ryujinx's DataSourceHelper). Looping the
+    /// whole buffer instead played each loop's attack again every pass:
+    /// Skyward Sword HD gives every looping sound such a region (its menu
+    /// sparkle, the rupee and item jingles' sustains), which came out
+    /// restarting and harsh ("distorted"). SWRC_AUDIO_WHOLE_LOOPS=1: as before.
+    fn bounds(&self, i: usize) -> (u32, u32) {
         let b = &self.buffers[i];
-        b.end.saturating_sub(b.start)
+        if i == self.current
+            && self.loops_done > 0
+            && b.looping
+            && b.loop_first != 0
+            && b.loop_last != 0
+            && b.loop_first < b.loop_last
+            && !crate::env_flag!("SWRC_AUDIO_WHOLE_LOOPS")
+        {
+            return (b.loop_first, b.loop_last);
+        }
+        (b.start, b.end)
     }
 
     /// Retires the current buffer and moves to the next (the ADPCM decoder
@@ -455,6 +634,8 @@ impl Voice {
         }
         self.dec = None;
         self.near = Default::default();
+        self.bl = None;
+        self.mixed = false;
         self.offset = 0.0;
         self.loops_done = 0;
         self.played_samples = 0;
@@ -2502,6 +2683,64 @@ mod tests {
         apply_depop(&mut tail, &mut buf, 240, 0, 48000);
         assert!((buf[0] - 0.5).abs() < 1e-6 && buf[60] < 0.05 && buf[239] < 1e-4, "{} {} {}", buf[0], buf[60], buf[239]);
         assert!(buf[240..].iter().all(|x| *x == 0.0));
+    }
+
+    /// A looping buffer plays from its start once, then its loop region.
+    #[test]
+    fn a_loop_plays_its_region_after_the_first_pass() {
+        use crate::memory::{perm, state};
+        let mut m = GuestMemory::new().unwrap();
+        m.map(0x1000, 0x4000, state::HEAP, perm::RW).unwrap();
+        let ramp: Vec<u8> = (0..100i16).flat_map(|n| (n * 100).to_le_bytes()).collect();
+        m.write(0x1000, &ramp).unwrap();
+        let mut p = voice_in(true, STARTED, 48000, &[(100, false)]);
+        p[0x18] = 1;
+        let w = WAVE_BUFFERS_AT;
+        p[w + 0x18] = 1;
+        p[w + 0x1C..w + 0x20].copy_from_slice(&(-1i32).to_le_bytes());
+        p[w + 0x30..w + 0x34].copy_from_slice(&60u32.to_le_bytes());
+        p[w + 0x34..w + 0x38].copy_from_slice(&100u32.to_le_bytes());
+        let mut e = Engine::new(1);
+        e.update_voices(&p);
+        let mut out = vec![0.0f32; 200];
+        e.voices[0].render(&m, &mut out, 200, 48000, &[vec![(0usize, 1.0f32)]]);
+        let got: Vec<i32> = out.iter().map(|x| (x * 32768.0 / 100.0).round() as i32).collect();
+        let want: Vec<i32> = (0..100).chain(60..100).chain(60..100).chain(60..80).collect();
+        assert_eq!(got, want);
+    }
+
+    /// A voice played at twice the output's rate: a tone above the output's
+    /// Nyquist frequency is filtered out (straight lines folded it back
+    /// down loud), and one below it passes at its level.
+    #[test]
+    fn band_limited_pitch_up_does_not_fold_back() {
+        use crate::memory::{perm, state};
+        let level = |hz: f64, on: bool| -> (f32, f32) {
+            let mut m = GuestMemory::new().unwrap();
+            m.map(0x1000, 0x40000, state::HEAP, perm::RW).unwrap();
+            let n = 24000;
+            let tone: Vec<u8> = (0..n).flat_map(|i| ((((i as f64) * hz / 96000.0 * std::f64::consts::TAU).sin() * 16000.0) as i16).to_le_bytes()).collect();
+            // Two channels' worth of room; the voice is mono.
+            m.write(0x1000, &tone).unwrap();
+            set_band_limited(on);
+            let mut e = Engine::new(1);
+            let mut p = voice_in(true, STARTED, 96000, &[(n as u32, false)]);
+            p[0x18] = 1;
+            e.update_voices(&p);
+            let taps = vec![vec![(0usize, 1.0f32)]];
+            let mut out = vec![0.0f32; 4800];
+            e.voices[0].render(&m, &mut out, 4800, 48000, &taps);
+            set_band_limited(false);
+            let tail = &out[200..];
+            let peak = tail.iter().fold(0f32, |a, x| a.max(x.abs()));
+            (peak, 16000.0 / 32768.0)
+        };
+        let (fold_lin, full) = level(30000.0, false);
+        let (fold_bl, _) = level(30000.0, true);
+        let (pass_bl, _) = level(1000.0, true);
+        assert!(fold_lin > 0.2 * full, "linear folds back {fold_lin}");
+        assert!(fold_bl < 0.02 * full, "band-limited folds back {fold_bl}");
+        assert!((pass_bl / full - 1.0).abs() < 0.03, "band-limited passes {pass_bl} of {full}");
     }
 
     /// The played count is in the voice's own samples, mixed or not.
