@@ -2,8 +2,13 @@
 //! game's page). Only for games where the runtime has it
 //! (swrc_runtime::quirks: Kirby and the Forgotten Land, Echoes of Wisdom,
 //! which on a Switch switches between 60 and 30 by itself and here holds
-//! one of them for the whole session); play_args adds
-//! `--fps60` while it is on.
+//! one of them for the whole session, and Dragon Quest Monsters: The
+//! Withered World, whose other versions run at 60 with the same code);
+//! play_args adds `--fps60` while it is on.
+//!
+//! The setting is always shown for those games, off by default. When the
+//! measurement below found that this computer wouldn't hold 60, a short
+//! line under it says so (`caution`); it can still be switched on.
 //!
 //! The game starts at 30. While it plays at 30 the runtime measures whether
 //! this computer would hold 60 with room to spare (swrc_runtime::headroom,
@@ -24,7 +29,8 @@ use swrc_profiles::headroom::{Headroom, Verdict};
 const LEGACY: &str = "fps60";
 const KIRBY: u64 = 0x0100_4d30_0c5a_e000;
 const ECHOES: u64 = 0x0100_8cf0_1baa_c000;
-const GAMES: &[u64] = &[KIRBY, ECHOES];
+const DQM: u64 = 0x0100_0f10_21fb_0000;
+const GAMES: &[u64] = &[KIRBY, ECHOES, DQM];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Entry {
@@ -118,9 +124,19 @@ fn keep(folder: &Path, t: u64, on: bool) -> Result<(), String> {
 /// What the setting does, under Advanced on the game's page.
 pub fn about(folder: &Path) -> &'static str {
     match title(folder) {
+        Some(DQM) => "The game runs at 30 fps on a Switch; its Switch 2, PlayStation, Xbox and PC versions run at 60. With this on, walking, battles and cutscenes keep their speed at 60; its movies (the storybook opening) still play at 30. It needs about twice the speed from this computer. Not tried on a Steam Deck yet. Your save works with both. Only for update 1.0.1 (other versions stay at 30). While you play at 30, Homeport measures whether this computer would hold 60, and asks you once if it would.",
         Some(ECHOES) => "On a Switch this game switches between 60 and 30 fps by itself, many times a second where it is busy. Homeport keeps one rate for the whole session instead: 30, or 60 with this on. At 60 it needs about twice the speed from this computer, and a busy place that doesn't fit stutters instead of dropping to 30. Your save works with both. While you play at 30, Homeport measures whether this computer would hold 60, and asks you once if it would.",
         _ => "The game runs at 30 fps on a Switch. At 60 it needs about twice the speed from this computer. A Steam Deck doesn't hold 60 in busy places (it drops to the 40s): 30 is the better choice there. Your save works with both. Only the first stages were tested at 60, not timed missions, later bosses or two players. While you play at 30, Homeport measures whether this computer would hold 60, and asks you once if it would.",
     }
+}
+
+/// A short line under the setting when Homeport measured, while the game
+/// played at 30 with this Homeport, that this computer wouldn't hold 60.
+/// (Not before enough play was measured, nor where GPU time can't be read.)
+pub fn caution(folder: &Path) -> Option<&'static str> {
+    let m = measured(title(folder)?)?;
+    (m.version == version() && m.gpu_known && m.verdict() == Verdict::Cannot)
+        .then_some("Homeport measured this game on this computer: it may not stay at 60 fps here (it would stutter in busy places). You can still try it.")
 }
 
 /// From the next start on. Says what happens then.
@@ -241,6 +257,27 @@ pub mod tests {
         assert!(on(&g));
         let all = load();
         assert!(all["01008cf01baac000"].on && !all.contains_key("01004d300c5ae000"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn dqm_has_it_with_a_caution_when_too_slow() {
+        let (root, g) = kirby("dqm");
+        std::fs::write(g.join("meta.json"), br#"{"title_id":"01000f1021fb0000"}"#).unwrap();
+        assert!(offered(&g) && !on(&g), "shown, off by default");
+        assert!(about(&g).contains("cutscenes"));
+        assert_eq!(caution(&g), None, "nothing measured yet");
+        let at = |ms: f64| {
+            measure("cpu | gpu", version(), ms);
+            let from = dir().unwrap().join("fps60").join("01004d300c5ae000.json");
+            std::fs::rename(&from, from.with_file_name("01000f1021fb0000.json")).unwrap();
+        };
+        at(17.0);
+        assert!(caution(&g).is_some_and(|c| c.contains("may not stay at 60")));
+        // Still offered and can be switched on: the line only warns.
+        assert!(offered(&g) && set(&g, true).is_ok() && on(&g));
+        at(7.0);
+        assert_eq!(caution(&g), None, "would hold");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

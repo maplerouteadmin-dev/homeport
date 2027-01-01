@@ -475,6 +475,29 @@ impl Service for DisplayService {
                 let (size, align) = inline_keyboard::image_memory(req.arg_u64(0).min(1920), req.arg_u64(8).min(1080));
                 Reply::ok().u64(size).u64(align)
             }
+            // 2103 (21.0.0+; the SDK's nn::vi::GetDefaultDisplayPanelIdentifier):
+            // the connected TV's identity. Rhythm Heaven Groove keeps its TV
+            // timing calibration per TV and compares this on every start:
+            // left unanswered, the caller read whatever the message buffer
+            // held, a "new TV" each time, and the calibration came back at
+            // every start. One fixed TV, in the raw data and in an output
+            // buffer if one is given.
+            2103 => {
+                let id = panel_identifier();
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| {
+                    let bufs: Vec<String> = req.b.iter().chain(req.c.iter()).chain(req.w.iter()).map(|b| format!("{:#x}", b.size)).collect();
+                    ctx.log.push(format!("[swrc] vi: panel identifier asked (args {:02x?}, out buffers {bufs:?})", req.args));
+                });
+                if req.out_buffer(0).is_some() {
+                    let _ = write_out(ctx, req, 0, &id);
+                }
+                let mut r = Reply::ok();
+                for w in id.chunks(8) {
+                    r = r.u64(u64::from_le_bytes(w.try_into().unwrap()));
+                }
+                r
+            }
             // GetDisplayVsyncEvent / GetDisplayVsyncEventForDebug
             5202 | 5203 => vsync(),
             c => unknown(ctx, "IApplicationDisplayService", c),
@@ -606,4 +629,12 @@ mod tests {
         assert_eq!(b.surface.block_height_log2, 4);
         assert_eq!(b.surface.format, PixelFormat::Rgba8888);
     }
+}
+
+/// The TV's identity (vi 2103): fixed, the same at every start (a title
+/// keeping settings per TV finds its own again).
+fn panel_identifier() -> [u8; 0x20] {
+    let mut id = [0u8; 0x20];
+    id[..16].copy_from_slice(b"HOMEPORT-TV-0001");
+    id
 }

@@ -4,6 +4,48 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.25 (2026-12-31)
+
+Three new games: Rhythm Heaven Groove, Dragon Quest Monsters: The Withered
+World and Dragon Ball FighterZ, plus fixes for handheld mode, Super Mario
+3D All-Stars and Mario Tennis Aces on the Steam Deck.
+
+- **New: Rhythm Heaven Groove** (1.0.0, the game card, no update). 60 fps
+  on Windows; tested: the first-start questions, the TV timing check, the
+  main menu, saving and continuing, and the first rhythm game (Hoop
+  Trundling) through a whole play to its results. The TV timing check
+  shows nothing per press: keep pressing on the fourth beat you hear for
+  about 20 seconds and it moves on. Game card dumps trimmed a little too
+  short at their end (as some dumps of this game are) now extract. Steam
+  Deck: a short check to the main menu at 60 fps.
+
+- **New: Dragon Quest Monsters: The Withered World** (update 1.0.1 needed).
+  30 fps on Windows, as on the Switch; tested from the title through the
+  opening story to the first autosave and the first battles. It also has a
+  built-in 60 fps setting (under Advanced on the game's page, off by
+  default): walking and battles keep their speed, movies still play at 30,
+  and Homeport shows a short line when it measured that your computer may
+  not hold 60. Not tested on the Steam Deck yet.
+
+- **New: Dragon Ball FighterZ** (update 1.50 needed; the DLC characters are
+  optional). 60 fps on Windows; tested: the title, the Offline Lobby with
+  its tutorial, and a Training fight. The first trip to the Offline Lobby
+  loads for about a minute and a half on a black screen, and some lobby
+  clouds draw as flat yellow shapes. Online play isn't tested, and the
+  Steam Deck isn't tested yet.
+
+- **Handheld mode:** games that draw their handheld picture over the whole
+  1920x1080 screen (Rhythm Heaven Groove) no longer look zoomed in on
+  their top-left corner. Games that draw a 1280x720 handheld picture, such
+  as Link's Awakening, stay as they were.
+
+- **Super Mario 3D All-Stars (Super Mario Galaxy):** the same rare crash on
+  a world's loading screen that 0.4.22 fixed in Super Mario Galaxy can't
+  happen here either: the game's threads now take turns as on the console.
+
+- **Mario Tennis Aces (Steam Deck):** the slow second after a match loads,
+  while the crowd is drawn for the first time, is about half as long.
+
 ## 0.4.24 (2026-12-31)
 
 A small fix update for Skyward Sword HD.

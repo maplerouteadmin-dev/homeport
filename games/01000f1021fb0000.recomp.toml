@@ -1,0 +1,18 @@
+# Dragon Quest Monsters: The Withered World 1.0.1 (update v65536):
+# recompile settings, used by `swrc recomp` for this title id.
+#
+# An Unreal Engine game (NintendoSDK 21.4) with a 154 MB main module, as
+# Pikmin 4: the pointer scan reads only the slots relocations wrote (its data
+# holds far more 8-byte values inside the code than real pointers), and the
+# bases of its compact switches stay inside their functions.
+pointer_scan_relocated = true
+inline_switch_bases = true
+
+# Its error checks end functions with calls that never return (a row of
+# `bl 0x86a2b00`, one per check, then nop padding to the next function's
+# frame push). Each call's return address started a function that ran on
+# into the next function, and on: 109 million instructions lifted from 30
+# million, a 66 MB C file of overlapping copies.
+end_at_starts = true
+end_at_prologues = true
+noreturn = [0x86a2b00]

@@ -62,6 +62,31 @@ pub fn set_whole_window(on: bool) {
     WHOLE_WINDOW.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Handheld: the largest viewport drawn into each colour target bigger than
+/// 1280x720 since the last present (draw.rs). A window texture with no crop
+/// whose frame reached past its 1280x720 corner is shown whole: Rhythm
+/// Heaven Groove fills its 1920x1080 textures handheld, Link's Awakening
+/// draws only the corner.
+static DRAWN_EXTENT: std::sync::Mutex<Vec<(u64, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn note_drawn_extent(addr: u64, w: u32, h: u32) {
+    let mut v = DRAWN_EXTENT.lock().unwrap();
+    if let Some(e) = v.iter_mut().find(|e| e.0 == addr) {
+        (e.1, e.2) = (e.1.max(w), e.2.max(h));
+    } else if v.len() < 64 {
+        v.push((addr, w, h));
+    }
+}
+
+/// Whether this frame drew past the 1280x720 corner of `addr` (None: no
+/// draws into it seen since the last present), and forgets this frame's.
+fn drawn_past_corner(addr: u64) -> Option<bool> {
+    let mut v = DRAWN_EXTENT.lock().unwrap();
+    let r = v.iter().find(|e| e.0 == addr).map(|e| e.1 > 1280 || e.2 > 720);
+    v.clear();
+    r
+}
+
 /// A texture as captured at record time.
 #[derive(Clone, Copy, Debug, Default)]
 struct Target {
@@ -2103,6 +2128,9 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                         src.addr, src.width, src.height, src.format, sv.1, sr, dst.addr, dst.width, dst.height, dst.format, dv.1, dr, op.x[7]
                     ));
                 }
+                if dst.width > 1280 && dst.height > 720 && crate::graphics::handheld() {
+                    note_drawn_extent(dst.addr, (dr.x.max(0) + dr.w.max(0)) as u32, (dr.y.max(0) + dr.h.max(0)) as u32);
+                }
                 if let Some(mut g) = gpu() {
                     let keys = g.image(&c.k.mem, src.surface()).and_then(|s| Ok((s, g.image(&c.k.mem, dst.surface())?)));
                     match keys {
@@ -2127,6 +2155,9 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                         "[copy] downsample 0x{:x} {}x{} fmt 0x{:x} -> 0x{:x} {}x{} fmt 0x{:x}",
                         src.addr, src.width, src.height, src.format, dst.addr, dst.width, dst.height, dst.format
                     ));
+                }
+                if dst.width > 1280 && dst.height > 720 && crate::graphics::handheld() {
+                    note_drawn_extent(dst.addr, dst.width, dst.height);
                 }
                 if let Some(mut g) = gpu() {
                     let whole = |t: &Target| Region { x: 0, y: 0, z: 0, w: t.width as i32, h: t.height as i32, d: 1 };
@@ -4200,8 +4231,19 @@ fn present(c: &mut Exec, window: u64, index: u32) {
         // without nvnWindowSetCrop (Shield and ACNH set it); on a Steam Deck
         // its picture was two thirds of the screen, in the corner.
         // Super Mario 3D World fills them handheld too (WHOLE_WINDOW).
+        // Otherwise a frame that draws past that corner (Rhythm Heaven
+        // Groove) is shown whole; a frame with no draws seen keeps the last
+        // frame's choice.
         let whole_window = WHOLE_WINDOW.load(std::sync::atomic::Ordering::Relaxed);
-        if w == 0 && h == 0 && crate::graphics::handheld() && !whole_window && t.width > 1280 && t.height > 720 {
+        static DRAWN_WHOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let drawn = drawn_past_corner(t.addr);
+        if let Some(d) = drawn {
+            if d != DRAWN_WHOLE.swap(d, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("[nvn] handheld frame drawn {} its window texture", if d { "over all of" } else { "into the 1280x720 corner of" });
+            }
+        }
+        let drawn_whole = DRAWN_WHOLE.load(std::sync::atomic::Ordering::Relaxed);
+        if w == 0 && h == 0 && crate::graphics::handheld() && !whole_window && !drawn_whole && t.width > 1280 && t.height > 720 {
             (w, h) = (1280, 720);
         }
         let whole = x == 0 && y == 0 && w == t.width && h == t.height;

@@ -574,6 +574,17 @@ fn decoders() -> &'static Mutex<HashMap<u64, Shared>> {
     D.get_or_init(Default::default)
 }
 
+/// Whether a video decoder is playing (started and not stopped or
+/// destroyed): Dragon Quest Monsters' 60 fps holds 30 while one does
+/// (quirks.rs).
+pub fn video_playing() -> bool {
+    let all: Vec<Shared> = decoders().lock().unwrap().values().cloned().collect();
+    all.iter().any(|d| {
+        let g = d.lock().unwrap();
+        g.started && !g.audio()
+    })
+}
+
 fn of(c: &GuestCall) -> Option<Shared> {
     decoders().lock().unwrap().get(&c.arg(0)).cloned()
 }

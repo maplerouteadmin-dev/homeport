@@ -725,6 +725,47 @@ fn guest_objects(mem_base: usize) {
             }
         }
     }
+    // SWRC_CRASH_TLS=<slot>: every thread's TLS block (tpidrro), its
+    // nn::os ThreadType (+0x1f8) and that thread's nn::os TLS value in the
+    // slot (ThreadType+0x88+8*slot): are two threads sharing one?
+    if let Some(slot) = std::env::var("SWRC_CRASH_TLS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        let rd = |a: u64| unsafe { std::ptr::read_unaligned((mem_base + a as usize) as *const u64) };
+        let ok = |a: u64| a >= 0x1000 && a < 1 << 39;
+        let me = unsafe { std::ptr::addr_of!((*cpu).tpidrro_el0).read() };
+        let base = crate::kernel::layout::TLS_BASE;
+        for i in 0..512u64 {
+            let t = base + i * 0x200;
+            if !crate::memory::mapped_now(t, 0x200) {
+                break;
+            }
+            let tt = rd(t + 0x1f8);
+            if ok(tt) {
+                let v: Vec<String> = (0..8).map(|k| format!("{:x}", rd(tt + 0x88 + 8 * (slot + k)))).collect();
+                eprintln!("swrc: tls {t:x}{} thread type {tt:x} slots {slot}..: {}", if t == me { " (crashed thread)" } else { "" }, v.join(" "));
+            }
+        }
+    }
+    // SWRC_CRASH_FIND=value,start,len (hex): where a u64 value sits in a
+    // guest range at the crash (who wrote it is then a SWRC_WATCH away).
+    if let Ok(w) = std::env::var("SWRC_CRASH_FIND") {
+        let f: Vec<u64> = w.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect();
+        if f.len() == 3 {
+            let mut hits = 0;
+            let mut a = f[1] & !7;
+            while a < f[1] + f[2] && hits < 64 {
+                if crate::memory::mapped_now(a & !0xfff, 0x1000) {
+                    for o in (0..0x1000u64).step_by(8) {
+                        let v = unsafe { std::ptr::read_unaligned((mem_base + ((a & !0xfff) + o) as usize) as *const u64) };
+                        if v == f[0] && hits < 64 {
+                            eprintln!("swrc: find {:x} at {:x}", f[0], (a & !0xfff) + o);
+                            hits += 1;
+                        }
+                    }
+                }
+                a = (a & !0xfff) + 0x1000;
+            }
+        }
+    }
     let regs = list.split(',').filter_map(|r| r.trim().parse::<usize>().ok()).filter(|r| *r < 31).map(|r| (r, x[r]));
     for (r, a) in regs.chain(extra.into_iter().enumerate().map(|(i, a)| (31 + i, a))) {
         if a < 0x1000 || a >= 1 << 39 {
@@ -957,6 +998,14 @@ pub fn install(module: &Path, symbol: *const std::ffi::c_void, mem_base: usize) 
         };
         if INFO.set(info).is_ok() {
             unsafe { AddVectoredExceptionHandler(1, Some(handler)) };
+            // SWRC_WATCH_START=addr[,len] (hex, decimal): SWRC_WATCH armed
+            // before the program's first instruction (static constructors).
+            if let Ok(w) = std::env::var("SWRC_WATCH_START") {
+                let mut it = w.split(',');
+                if let Some(a) = it.next().and_then(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()) {
+                    arm_watch(a, it.next().and_then(|l| l.trim().parse().ok()).unwrap_or(4));
+                }
+            }
         }
     }
     #[cfg(target_os = "linux")]

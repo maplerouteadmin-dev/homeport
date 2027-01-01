@@ -72,4 +72,7 @@ pub const ART: &[(u64, &str)] = &[
     (0x010049900f546000, "https://art.gametdb.com/switch/coverM/US/AVP3A.jpg"), // Super Mario 3D All-Stars
     (0x0100b7c00933a000, "https://art.gametdb.com/switch/coverM/US/AMPYA.jpg"), // Pikmin 4
     (0x010081b01777c000, "https://art.gametdb.com/switch/coverM/US/A7QPA.jpg"), // Theatrhythm Final Bar Line
+    (0x0100d9f01d474000, "https://art.gametdb.com/switch/coverM/US/BFLTA.jpg"), // Rhythm Heaven Groove
+    (0x01000f1021fb0000, "https://art.gametdb.com/switch/coverM/US/BNDYA.jpg"), // Dragon Quest Monsters: The Withered World
+    (0x0100a250097f0000, "https://art.gametdb.com/switch/coverM/US/AM5WA.jpg"), // Dragon Ball FighterZ
 ];

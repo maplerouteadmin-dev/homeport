@@ -643,6 +643,11 @@ pub struct Backend {
     pub(crate) descriptor_scratch: super::draw::DescriptorScratch,
     /// Draws recorded since the last submission (see draw()).
     pub chunk_draws: u32,
+    /// Draws this frame (about: counted on this thread), for a title's
+    /// smaller pieces in busy frames (see draw()).
+    pub frame_draws: u32,
+    /// The frame before's count.
+    pub last_frame_draws: u32,
     /// The frame (presents so far) and the draw-count submissions made in
     /// it, for the larger later pieces on Linux (see draw()).
     pub chunk_frame: (u64, u32),
@@ -1201,6 +1206,8 @@ impl Backend {
             dyn_cache: Default::default(),
             descriptor_scratch: Default::default(),
             chunk_draws: 0,
+            frame_draws: 0,
+            last_frame_draws: 0,
             chunk_frame: (0, 0),
             mirrors: Default::default(),
             mirror_blocks: Vec::new(),

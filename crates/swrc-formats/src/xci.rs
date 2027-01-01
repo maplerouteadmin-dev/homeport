@@ -24,8 +24,12 @@ pub fn is_xci<R: Read + Seek>(r: &mut R) -> bool {
     r.seek(SeekFrom::Start(HEADER_MAGIC_AT)).is_ok() && r.read_exact(&mut m).is_ok() && &m == b"HEAD"
 }
 
-/// An HFS0's entries with absolute offsets.
-fn hfs0<R: Read + Seek>(r: &mut R, base: u64, available: u64) -> Result<Vec<Entry>> {
+/// An HFS0's entries with absolute offsets. With `clamp`, an entry that
+/// runs past the container is cut at its end instead of refused: some
+/// trimmed card images end a little before the size the root table gives
+/// the `secure` partition (padding after its last NCA was cut off); the
+/// partition's own table is still checked against the real file.
+fn hfs0<R: Read + Seek>(r: &mut R, base: u64, available: u64, clamp: bool) -> Result<Vec<Entry>> {
     r.seek(SeekFrom::Start(base))?;
     let mut h = [0u8; 0x10];
     r.read_exact(&mut h)?;
@@ -58,8 +62,12 @@ fn hfs0<R: Read + Seek>(r: &mut R, base: u64, available: u64) -> Result<Vec<Entr
             .map_err(|_| invalid("HFS0", "filename is not UTF-8"))?
             .to_owned();
         let end = rel.checked_add(size).ok_or_else(|| invalid("HFS0", "entry overflow"))?;
+        let mut size = size;
         if metadata_size as u64 + end > available {
-            return Err(invalid("HFS0", format!("entry `{name}` exceeds container")));
+            if !clamp {
+                return Err(invalid("HFS0", format!("entry `{name}` exceeds container")));
+            }
+            size = available.saturating_sub(metadata_size as u64).saturating_sub(rel);
         }
         entries.push(Entry {
             name,
@@ -82,14 +90,14 @@ pub fn partitions<R: Read + Seek>(r: &mut R, available: u64) -> Result<Vec<(Stri
     if root_at >= available {
         return Err(invalid("XCI", "partition table beyond the file"));
     }
-    let root = hfs0(r, root_at, available - root_at)?;
+    let root = hfs0(r, root_at, available - root_at, true)?;
     let mut out = Vec::new();
     for p in root {
         // A trimmed image may end before the update partition's data.
         if p.offset >= available {
             continue;
         }
-        let entries = hfs0(r, p.offset, (available - p.offset).min(p.size.max(0x10)))?;
+        let entries = hfs0(r, p.offset, (available - p.offset).min(p.size.max(0x10)), false)?;
         out.push((p.name, entries));
     }
     Ok(out)
@@ -168,5 +176,21 @@ pub mod tests {
         c.read_exact(&mut out).unwrap();
         assert_eq!(&out, b"BB");
         assert!(game_entries(&mut Cursor::new(vec![0u8; 0x300]), 0x300).is_err());
+    }
+
+    #[test]
+    fn reads_a_card_trimmed_inside_its_secure_partitions_padding() {
+        // Rhythm Heaven Groove's dump: the root table gives `secure` 0x200
+        // more bytes than the file has after its last NCA.
+        let mut img = xci_bytes(&[("a.nca", b"AAAA")]);
+        let size_at = 0xF000 + 0x10 + 0x40 + 8; // root entry 1 (`secure`), its size
+        let size = u64::from_le_bytes(img[size_at..size_at + 8].try_into().unwrap()) + 0x200;
+        img[size_at..size_at + 8].copy_from_slice(&size.to_le_bytes());
+        let len = img.len() as u64;
+        let entries = game_entries(&mut Cursor::new(img.clone()), len).unwrap();
+        assert_eq!(entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a.nca"]);
+        // An NCA cut off by the trim is still refused.
+        img.truncate(img.len() - 2);
+        assert!(game_entries(&mut Cursor::new(img), len - 2).is_err());
     }
 }

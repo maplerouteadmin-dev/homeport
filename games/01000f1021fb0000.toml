@@ -1,0 +1,39 @@
+# Dragon Quest Monsters: The Withered World: the game profile
+# (docs/process.md). Not read by the tools yet (see the roadmap). 31 December
+# 2026: an Unreal Engine game (NintendoSDK 21.4), with Pikmin 4's Unreal
+# settings (quirks.rs unreal_engine); recompile settings in
+# games/01000f1021fb0000.recomp.toml. Played on Windows from the title into
+# the opening story at 30 fps; Steam Deck untested.
+
+title_id = "01000F1021FB0000"
+name = "Dragon Quest Monsters: The Withered World"
+versions = ["1.0.1"]
+tested_version = "1.0.1"
+
+[[checkpoint]]
+name = "Boot: logos, the language choice, the title"
+status = "pass"
+
+[[checkpoint]]
+name = "A new game: name, first settings, the storybook opening, the desert with Bianca and Nera"
+status = "pass"
+
+[[checkpoint]]
+name = "Steady 30 fps in the opening"
+status = "pass"
+
+[[checkpoint]]
+name = "The first battle"
+status = "pass"
+
+[[checkpoint]]
+name = "The autosave and Continue"
+status = "pass"
+
+[[checkpoint]]
+name = "60 fps setting: same walking and battle speed, movies at 30"
+status = "pass"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

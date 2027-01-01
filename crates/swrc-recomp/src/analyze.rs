@@ -635,7 +635,7 @@ fn walk(
     func.insns = insns.into();
     // Code addresses materialised in code (adr, adrp+add) are callbacks:
     // bsearch/qsort comparators, thread entries, vtable-less dispatch.
-    new_funcs.extend(code_pointers(img, &func, inline_switch_bases));
+    new_funcs.extend(code_pointers(img, &func, inline_switch_bases, cfg.vector_keeps_pages));
     (func, new_funcs, new_blocks)
 }
 
@@ -801,7 +801,7 @@ fn plt_slot(img: &Image, a: u64) -> Option<u64> {
 
 /// Text addresses formed by `adr` or `adrp`+`add` inside `f` that point
 /// outside `f` itself.
-fn code_pointers(img: &Image, f: &Function, inline_switch_bases: bool) -> Vec<u64> {
+fn code_pointers(img: &Image, f: &Function, inline_switch_bases: bool, vector_keeps_pages: bool) -> Vec<u64> {
     let mut pages: [Option<u64>; 32] = [None; 32];
     let mut out = Vec::new();
     // adr/adrp also point at data that lives in .text, so only accept targets
@@ -839,11 +839,30 @@ fn code_pointers(img: &Image, f: &Function, inline_switch_bases: bool) -> Vec<u6
             pages[rd] = None;
             continue;
         }
-        if rd != 31 {
+        if rd != 31 && !(vector_keeps_pages && writes_vector_register(w)) {
             pages[rd] = None;
         }
     }
     out
+}
+
+/// Whether `w` is a SIMD/FP instruction (a data-processing one, or a load
+/// with V set) whose bits 0-4 name a vector register, not a general one:
+/// it leaves the general register of that number as it was. The transfers
+/// to general registers (fmov/fcvt* to wN/xN, umov/smov) don't count.
+fn writes_vector_register(w: u32) -> bool {
+    if w & (3 << 26) != 3 << 26 {
+        return false;
+    }
+    // Conversions between floating point and integer (fmov, fcvtzs, scvtf...).
+    if w & 0x5F20_FC00 == 0x1E20_0000 {
+        return false;
+    }
+    // umov / smov (Advanced SIMD copy, imm4 0101 or 0111).
+    if w & 0x9FE0_8400 == 0x0E00_0400 && matches!((w >> 11) & 0xF, 0b0101 | 0b0111) {
+        return false;
+    }
+    true
 }
 
 /// Trial traversal from `start`: true when every reachable instruction (up to a
@@ -1021,6 +1040,29 @@ mod setjmp_tests {
         let relocated = analyze(&img, &Config::parse("pointer_scan_relocated = true\n").unwrap());
         assert!(relocated.functions.contains_key(&0x1010));
         assert!(!relocated.functions.contains_key(&0x1020));
+    }
+
+    /// `vector_keeps_pages`: `adrp x7` survives `ldr q7` (a vector register)
+    /// on the way to the `add` that completes the callback's address.
+    #[test]
+    fn vector_keeps_pages_finds_callback_past_simd_load() {
+        let words = [
+            0x9000_0007u32, // adrp x7, (this page)
+            0x3dc0_0107,    // ldr q7, [x8] (four times: past the global scan's window)
+            0x3dc0_0107,
+            0x3dc0_0107,
+            0x3dc0_0107,
+            0x9100_80e7, // add x7, x7, #0x20
+            0xf900_0007, // str x7, [x0]
+            0xd65f_03c0, // ret
+            0xd65f_03c0, // 0x1020: the callback
+            0xd420_0000,
+        ];
+        let img = image_at(0x1000, &words);
+        let before = analyze(&img, &Config::default());
+        assert!(!before.functions.contains_key(&0x1020));
+        let after = analyze(&img, &Config::parse("vector_keeps_pages = true\n").unwrap());
+        assert!(after.functions.contains_key(&0x1020));
     }
 
     #[test]

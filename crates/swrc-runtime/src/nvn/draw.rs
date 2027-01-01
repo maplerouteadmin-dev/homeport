@@ -2252,6 +2252,15 @@ fn draw_on(
     let mut colors = [None; 8];
     colors[..n].copy_from_slice(&cs[..n]);
     let colors = &colors[..n];
+    // Handheld: how far into a larger-than-720p target the frame draws
+    // (whether a window texture with no crop is shown whole, cmd.rs).
+    if extent.width > 1280 && extent.height > 720 && crate::graphics::handheld() {
+        let [vx, vy, vw, vh] = st.viewport.unwrap_or([0.0, 0.0, extent.width as f32, extent.height as f32]);
+        let (ew, eh) = ((vx.max(0.0) + vw.abs()) as u32, (vy.max(0.0) + vh.abs()) as u32);
+        for k in colors.iter().flatten() {
+            super::cmd::note_drawn_extent(*k, ew, eh);
+        }
+    }
     let color_formats: [vk::Format; 8] =
         std::array::from_fn(|i| colors.get(i).copied().flatten().and_then(|k| g.get(k)).map_or(vk::Format::UNDEFINED, |i| i.format));
     let color_formats = &color_formats[..n];

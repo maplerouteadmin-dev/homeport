@@ -79,6 +79,9 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("010049900f546000", "Super Mario 3D All-Stars"),
     ("0100b7c00933a000", "Pikmin 4"),
     ("010081b01777c000", "Theatrhythm Final Bar Line"),
+    ("0100d9f01d474000", "Rhythm Heaven Groove"),
+    ("01000f1021fb0000", "Dragon Quest Monsters: The Withered World"),
+    ("0100a250097f0000", "Dragon Ball FighterZ"),
 ];
 
 /// Pokémon FireRed and LeafGreen (2026): each version and language is a title
@@ -856,6 +859,38 @@ pub const TESTED: &[Tested] = &[
         ],
         builds: &[(327680, "5CC7A76ED820CF4C45AA7B935C79307F")],
     },
+    Tested {
+        title_id: 0x0100d9f01d474000,
+        // Rhythm Heaven Groove 1.0.0 (the game card, no update), the only
+        // version tested, on Windows.
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "03FF4A3BEC96BDE3A2E37CE3AA4CAA0CAE8935A8")],
+    },
+    Tested {
+        title_id: 0x01000f1021fb0000,
+        // Dragon Quest Monsters: The Withered World with its 1.0.1 update
+        // (Unreal Engine, NintendoSDK 21.4), the only version tested; its
+        // DLC packs were not.
+        base: false,
+        update: Some((65536, "1.0.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(65536, "0AB1F8E1ADFA54161A7E80B8C69FEABB")],
+    },
+    Tested {
+        title_id: 0x0100a250097f0000,
+        // Dragon Ball FighterZ with its 1.50 update (Unreal Engine 4), the
+        // only version tested, on Windows; its DLC characters are
+        // optional, so none is required.
+        base: false,
+        update: Some((1703936, "1.50")),
+        also: &[],
+        dlc: &[],
+        builds: &[(1703936, "39ADB54619956C8E93D3A37777F32ECE")],
+    },
 ];
 
 /// Games that are being brought up but are not released: not in SUPPORTED,
@@ -1382,6 +1417,36 @@ mod tests {
         assert_eq!(check(TFBL, 327680, Some("5CC7A76ED820CF4C45AA7B935C79307F0000000000000000"), None), Ok(()));
         assert!(matches!(check(TFBL, 327680, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
         assert!(check(TFBL, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn rhythm_heaven_groove_is_its_1_0_0() {
+        const RHG: u64 = 0x0100d9f01d474000;
+        assert_eq!(name(RHG), Some("Rhythm Heaven Groove"));
+        assert_eq!(check(RHG, 0, None, None), Ok(()));
+        assert_eq!(check(RHG, 0, Some("03FF4A3BEC96BDE3A2E37CE3AA4CAA0CAE8935A8000000000000000000000000"), None), Ok(()));
+        assert!(matches!(check(RHG, 0, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(RHG, 65536, None, None).is_err());
+    }
+
+    #[test]
+    fn dqm_withered_world_needs_its_1_0_1_update() {
+        const DQM: u64 = 0x01000f1021fb0000;
+        assert_eq!(name(DQM), Some("Dragon Quest Monsters: The Withered World"));
+        assert_eq!(check(DQM, 65536, None, Some("1.0.1")), Ok(()));
+        assert_eq!(check(DQM, 65536, Some("0AB1F8E1ADFA54161A7E80B8C69FEABB0000000000000000"), None), Ok(()));
+        assert!(matches!(check(DQM, 65536, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(DQM, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn dragon_ball_fighterz_needs_its_1_50_update() {
+        const DBFZ: u64 = 0x0100a250097f0000;
+        assert_eq!(name(DBFZ), Some("Dragon Ball FighterZ"));
+        assert_eq!(check(DBFZ, 1703936, None, Some("1.50")), Ok(()));
+        assert_eq!(check(DBFZ, 1703936, Some("39ADB54619956C8E93D3A37777F32ECE0000000000000000"), None), Ok(()));
+        assert!(matches!(check(DBFZ, 1703936, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(DBFZ, 0, None, None).is_err());
     }
 
     #[test]

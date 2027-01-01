@@ -1,0 +1,35 @@
+# Dragon Ball FighterZ: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 31 December 2026:
+# from the title through the Offline Lobby to a Training fight on Windows at 60 fps; Steam Deck: see docs/compatibility.md.
+# An Unreal Engine 4 game: the Unreal quirks (quirks.rs unreal_engine), texture
+# view offsets, sparse texture tiles and linear buffer textures; recompile
+# settings in games/0100a250097f0000.recomp.toml.
+
+title_id = "0100A250097F0000"
+name = "Dragon Ball FighterZ"
+versions = ["1.50"]
+tested_version = "1.50"
+
+[[checkpoint]]
+name = "Boot: the logos and the title (PRESS ANY BUTTON), drawn right"
+status = "pass"
+
+[[checkpoint]]
+name = "Play offline: the autosave notice, the Offline Lobby (about 90 s of loading) and its tutorial"
+status = "pass"
+
+[[checkpoint]]
+name = "Warp to Practice, Begin Training, character select with a team of three"
+status = "pass"
+
+[[checkpoint]]
+name = "A Training fight: fighters drawn right, moves and combos, steady 60 fps"
+status = "pass"
+
+[[checkpoint]]
+name = "Story, Arcade, Local Battle; online play"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

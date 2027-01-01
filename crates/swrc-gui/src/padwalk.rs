@@ -1182,6 +1182,51 @@ fn pad_rings_a_collapsing_header() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Dragon Quest Monsters' 60 fps: shown under Advanced, off, with a line
+/// saying this computer may not hold it when the measurement said so.
+#[test]
+fn dqm_sixty_shows_a_caution_when_this_pc_is_too_slow() {
+    const LABEL: &str = "60 fps (experimental)";
+    let (root, mut games) = library("sixtydqm");
+    crate::sixty::tests::settings_in(&root);
+    let dqm = root.join("Dragon Quest Monsters The Withered World");
+    std::fs::create_dir_all(dqm.join("recomp")).unwrap();
+    std::fs::write(dqm.join("meta.json"), r#"{"title_id": "01000f1021fb0000"}"#).unwrap();
+    std::fs::write(games::module_path(&dqm), b"x").unwrap();
+    std::fs::create_dir_all(dqm.join("fonts")).unwrap();
+    std::fs::write(dqm.join("fonts").join("a.bfttf"), b"x").unwrap();
+    games.push(dqm.clone());
+    // Measured at 30 on this computer: 60 wouldn't hold.
+    crate::sixty::tests::measure("Test CPU | Test GPU", env!("CARGO_PKG_VERSION"), 17.0);
+    let from = root.join("settings").join("fps60").join("01004d300c5ae000.json");
+    std::fs::rename(&from, from.with_file_name("01000f1021fb0000.json")).unwrap();
+    let mut d = if std::env::var_os("HOMEPORT_PICTURES").is_some() { Pad::drawn() } else { Pad::new() };
+    let mut app = couch_app(&mut d, &games);
+    let ctx = d.stage.ctx.clone();
+    app.full_screen(&ctx, false);
+    d.stage.set_size((1280, 1900));
+    app.carry_out(&ctx, Do::SetUp(dqm.clone()));
+    app.guide = None;
+    d.frames(&mut app, 5);
+    if d.stage.find(LABEL, None).is_none() {
+        let at = d.stage.find("Advanced", None).expect("no Advanced").center();
+        for events in pictures::Stage::click_events(at) {
+            d.stage.frame(events, false, &mut |ctx| app.frame(ctx));
+        }
+        d.frames(&mut app, 5);
+    }
+    assert!(d.stage.find(LABEL, None).is_some(), "60 fps isn't shown");
+    assert!(d.stage.texts.iter().any(|t| t.contains("may not stay at 60")), "no caution");
+    assert!(!sixty::on(&dqm), "on by default");
+    d.shot(&mut app, "sixty_dqm_caution");
+    let slot = games::Slots::load(&dqm).slots[0].clone();
+    assert!(!games::play_args(&dqm, &slot).unwrap().iter().any(|a| a == "--fps60"));
+    sixty::set(&dqm, true).unwrap();
+    assert!(games::play_args(&dqm, &slot).unwrap().iter().any(|a| a == "--fps60"));
+    d.stage.set_size((1280, 800));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Kirby and the Forgotten Land's 60 fps, under Advanced on the game's page:
 /// off to begin with, reached and switched with a controller, given to
 /// `swrc run` while it is on. Other games don't have it. (With

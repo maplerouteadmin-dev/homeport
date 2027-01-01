@@ -430,6 +430,13 @@ impl AudioOut {
             } else {
                 c.extend_from_slice(&out[..written]);
             }
+            // SWRC_LATENCY: where the capture stands now, about once a
+            // second (`aplay <output> <t> captured <frames>`), to line the
+            // recorded sound up with the trail's presents (A/V offset).
+            static APLAY: AtomicU64 = AtomicU64::new(0);
+            if crate::latency::on() && APLAY.fetch_add(1, Ordering::Relaxed).is_multiple_of(100) {
+                crate::latency::mark("aplay", self.id, format_args!("captured {}", c.len() / CHANNELS as usize));
+            }
         }
         if !finished.is_empty() {
             self.released.lock().unwrap_or_else(|e| e.into_inner()).extend(finished);

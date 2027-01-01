@@ -62,6 +62,17 @@ pub fn set_uniform_past_size(bytes: u64) {
     UNIFORM_PAST_SIZE.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
+static CHUNK_LATER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CHUNK_LATER_AFTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A title's size for a frame's later submitted pieces, in draws, in frames
+/// of `busy` draws or more (this one so far or the one before; 0: the
+/// default, 1000). SWRC_CHUNK_LATER=N overrides it.
+pub fn set_chunk_later(draws: u32, busy: u32) {
+    CHUNK_LATER.store(draws, std::sync::atomic::Ordering::Relaxed);
+    CHUNK_LATER_AFTER.store(busy, std::sync::atomic::Ordering::Relaxed);
+}
+
 static CHUNK_PREIMPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Per game, where guest memory is imported (a PC): the 1 GiB chunk around
@@ -2145,8 +2156,8 @@ impl Backend {
         // queue thread its fixed work and re-copies guest buffers that
         // aren't imported, while the first piece still starts the GPU early
         // (see the worklog, 5 December).
-        static CHUNK: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-        let (first, later) = *CHUNK.get_or_init(|| {
+        static CHUNK: std::sync::OnceLock<(u32, u32, u32)> = std::sync::OnceLock::new();
+        let (first, later, default) = *CHUNK.get_or_init(|| {
             let var = |k: &str| crate::envs::var(k).and_then(|v| v.parse::<u32>().ok());
             let first = var("SWRC_CHUNK").unwrap_or(300);
             // Windows too since 0.4.17: Animal Crossing (60 fps mod, ~5,000
@@ -2154,13 +2165,25 @@ impl Backend {
             // slower one on weaker PCs (frames 1-2% faster here).
             // SWRC_CHUNK_LATER overrides it.
             let default = if var("SWRC_CHUNK").is_none() { 1000 } else { first };
-            (first, var("SWRC_CHUNK_LATER").unwrap_or(default))
+            // (u32::MAX: neither variable set, so a title's quirk if it has
+            // one, read per draw below, else the default.)
+            let set = var("SWRC_CHUNK_LATER").or(var("SWRC_CHUNK").map(|_| default));
+            (first, set.unwrap_or(u32::MAX), default)
         });
         self.chunk_draws += 1;
         let frame = crate::nvn::presents();
         if self.chunk_frame.0 != frame {
             self.chunk_frame = (frame, 0);
+            self.last_frame_draws = std::mem::take(&mut self.frame_draws);
         }
+        self.frame_draws += 1;
+        let later = match (later, CHUNK_LATER.load(std::sync::atomic::Ordering::Relaxed)) {
+            (u32::MAX, 0) => default,
+            // (The frame before too: such frames come in runs.)
+            (u32::MAX, quirk) if self.frame_draws.max(self.last_frame_draws) >= CHUNK_LATER_AFTER.load(std::sync::atomic::Ordering::Relaxed) => quirk,
+            (u32::MAX, _) => default,
+            (env, _) => env,
+        };
         let chunk = if self.chunk_frame.1 == 0 { first } else { later };
         if chunk != 0 && self.chunk_draws >= chunk {
             self.chunk_frame.1 += 1;

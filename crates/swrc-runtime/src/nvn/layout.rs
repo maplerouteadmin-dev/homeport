@@ -268,6 +268,11 @@ fn layout_aligned(d: &Desc, tight: bool) -> Layout {
     } else if dims == 2 {
         let ah = blocks(h * sy, f.bh);
         o.tile_h = pick_tile((ah + ah / 2) / 8);
+        if d.flags & FLAG_SPARSE != 0 && SPARSE_TILES.load(std::sync::atomic::Ordering::Relaxed) {
+            let (th, tw) = sparse_tile(f.bpb);
+            o.tile_h = o.tile_h.min(th);
+            o.tile_w = tw;
+        }
     } else if dims == 3 {
         o.tile_d = pick_tile(z + z / 2);
     }
@@ -292,6 +297,31 @@ fn layout_aligned(d: &Desc, tight: bool) -> Layout {
         512 << (o.tile_h + o.tile_d)
     };
     o
+}
+
+/// NVN_TEXTURE_FLAGS_SPARSE.
+const FLAG_SPARSE: u32 = 0x20;
+
+/// Sparse textures are laid out in 64 KB tiles (Vulkan's standard sparse
+/// block shapes: 64x64 blocks of 16 bytes, 128x64 of 8, 128x128 of 4 and
+/// 2... bytes wide x rows): their block height is at most the tile's
+/// height and rows are padded to whole tiles. (log2 GOBs high, log2 GOB
+/// columns wide.) Dragon Ball FighterZ copies its textures' cooked,
+/// already swizzled levels straight into sparse textures; with our usual
+/// 16-GOB blocks its 1024-high BC3/BC1 logos and backgrounds (8-GOB
+/// blocks) came out in doubled, shifted bands. Per game (quirks.rs).
+fn sparse_tile(bpb: u32) -> (u32, u32) {
+    match bpb {
+        1 => (5, 2),
+        2 | 4 => (4, 3),
+        _ => (3, 4),
+    }
+}
+
+static SPARSE_TILES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_sparse_tiles(on: bool) {
+    SPARSE_TILES.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// NVN_TEXTURE_FLAGS_COMPRESSIBLE.
@@ -337,6 +367,21 @@ mod tests {
         let compressible = layout_aligned(&Desc { flags: 4 | FLAG_COMPRESSIBLE, ..d }, true);
         assert_eq!((after.size, after.align), (0x7600, 512));
         assert_eq!(compressible.align, 2048);
+    }
+
+    #[test]
+    fn sparse_textures_use_tile_high_blocks() {
+        // Dragon Ball FighterZ's 2048x1024 BC3 logo atlas (sparse): 8-GOB blocks.
+        let d = Desc { target: 1, format: 72, flags: FLAG_SPARSE, width: 2048, height: 1024, depth: 1, levels: 1, ..Default::default() };
+        assert_eq!(layout(&d).tile_h, 4);
+        set_sparse_tiles(true);
+        let l = layout(&d);
+        assert_eq!((l.tile_h, l.tile_w, l.size), (3, 4, 2 << 20));
+        // Smaller ones keep their own (a 512x64 BC3: 2 GOBs).
+        assert_eq!(layout(&Desc { width: 512, height: 64, ..d }).tile_h, 1);
+        // Textures that aren't sparse are unchanged.
+        assert_eq!(layout(&Desc { flags: 0, ..d }).tile_h, 4);
+        set_sparse_tiles(false);
     }
 
     #[test]

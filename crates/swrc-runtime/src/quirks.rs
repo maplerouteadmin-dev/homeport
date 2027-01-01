@@ -129,6 +129,12 @@ const MARIO_LUIGI_BROTHERSHIP: u64 = 0x0100_6D00_17F7_A000;
 const ULTRA_STREET_FIGHTER_2: u64 = 0x0100_7330_027E_E000;
 /// Pikmin 4 (Unreal Engine 4, update 2.0.1; no hook here depends on the version).
 const PIKMIN_4: u64 = 0x0100_B7C0_0933_A000;
+/// Dragon Quest Monsters: The Withered World (Unreal Engine, NintendoSDK
+/// 21.4, update 1.0.1). Started from Pikmin 4's Unreal fixes.
+const DQM_WITHERED_WORLD: u64 = 0x0100_0F10_21FB_0000;
+/// Dragon Ball FighterZ (Unreal Engine 4, update 1.50). Started from
+/// Pikmin 4's Unreal fixes.
+const DRAGON_BALL_FIGHTERZ: u64 = 0x0100_A250_097F_0000;
 
 /// Tomodachi Life: Living the Dream (update 1.0.4).
 pub const TOMODACHI_LIFE: u64 = 0x0100_51F0_207B_2000;
@@ -198,7 +204,7 @@ pub fn set_shader_keys(title: u64) {
 
 fn unreal_engine(program_id: u64) -> bool {
     program_id == UE5_0100606026F12000
-        || (matches!(program_id, MARIO_LUIGI_BROTHERSHIP | PIKMIN_4) && !crate::env_flag!("SWRC_NO_UE_QUIRKS"))
+        || (matches!(program_id, MARIO_LUIGI_BROTHERSHIP | PIKMIN_4 | DQM_WITHERED_WORLD | DRAGON_BALL_FIGHTERZ) && !crate::env_flag!("SWRC_NO_UE_QUIRKS"))
 }
 
 /// Whether the player turned on the game's 60 fps setting (`swrc run
@@ -426,8 +432,9 @@ pub fn vamm_alias_size(program_id: u64) -> u64 {
     // Mario & Luigi: Brothership (Unreal Engine 4) does the same
     // (FSwitchPlatformMemory::StaticInit: ResultOutOfVirtualAddressSpace,
     // then exit, in 8 GB).
-    // Pikmin 4 (Unreal Engine 4) too.
-    if matches!(program_id, UE5_0100606026F12000 | MARIO_LUIGI_BROTHERSHIP | PIKMIN_4) {
+    // Pikmin 4 (Unreal Engine 4), Dragon Quest Monsters: The Withered
+    // World and Dragon Ball FighterZ (Unreal Engine 4) too.
+    if matches!(program_id, UE5_0100606026F12000 | MARIO_LUIGI_BROTHERSHIP | PIKMIN_4 | DQM_WITHERED_WORLD | DRAGON_BALL_FIGHTERZ) {
         return 0x10_0000_0000;
     }
     // Paper Mario: The Origami King: nninitStartup starts a
@@ -789,6 +796,48 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
     if k.program_id == SM3DAS_GALAXY {
         // The star pointer, as in Super Mario Galaxy (2025).
         crate::input::star_pointer(0.07);
+        // Same thread model as Super Mario Galaxy (2025), which came from
+        // this code: Wii threads made by nn::os::CreateThread with no core,
+        // and OSDisableInterrupts (0x45eca4 in this 32-bit main) raises the
+        // caller to priority 0 (restored by 0x45ecf4 / 0x45edbc). On the
+        // console nothing else runs during such a section; free-running, two
+        // threads can build display lists at once (the 2025 port's
+        // loading-screen crash, 0.4.22).
+        if crate::sched::enable() {
+            k.log_line("[quirks] Super Mario 3D All-Stars (Galaxy): emulated core scheduling (SWRC_NO_CORES=1: off)".to_string());
+        }
+    }
+    if k.program_id == DQM_WITHERED_WORLD {
+        // Unreal Engine, as Pikmin 4: one npad style per controller (its
+        // vibration handles), a millisecond timer for its frame pacing, and
+        // command lists unused for 300 frames freed.
+        crate::input::single_style();
+        fine_timer();
+        crate::nvn::set_stale_lists(300);
+        k.log_line("[quirks] Dragon Quest Monsters: The Withered World: one npad style per controller, millisecond timer, command lists unused for 300 frames freed".to_string());
+    }
+    if k.program_id == DRAGON_BALL_FIGHTERZ {
+        // Unreal Engine 4, as Pikmin 4: one npad style per controller (its
+        // vibration handles), a millisecond timer for its frame pacing, and
+        // command lists unused for 300 frames freed.
+        crate::input::single_style();
+        fine_timer();
+        crate::nvn::set_stale_lists(300);
+        // Its texture uploads size each mip level's staging buffer from
+        // nvnTextureGetViewOffset (the next level's offset less this one's).
+        // With 0 for every level each buffer came out empty (a 16-byte heap
+        // block) and the mip's texels were copied over the heap around it
+        // (lock-free allocator and malloc free lists): host crashes in
+        // 0x878aabc and 0x87dd360 before the first frame.
+        crate::nvn::objects::set_view_offsets(true);
+        // It copies cooked, already swizzled texels into sparse textures:
+        // their blocks are at most one 64 KB sparse tile high (layout.rs).
+        crate::nvn::layout::set_sparse_tiles(true);
+        // Its characters are skinned from bone matrices in buffer textures
+        // (RGBA32F): read as block-linear 2D textures, every fighter in
+        // Training drew as a burst of spikes.
+        crate::vk::set_buffer_textures(true);
+        k.log_line("[quirks] Dragon Ball FighterZ: one npad style per controller, millisecond timer, command lists unused for 300 frames freed, texture view offsets, sparse texture tiles, linear buffer textures".to_string());
     }
     if k.program_id == PIKMIN_4 {
         // Unreal Engine asks for each npad's vibration devices with its
@@ -918,6 +967,9 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
     if sixty && k.program_id == KIRBY_FORGOTTEN_LAND {
         crate::services::fs::edit_file("/basil/Scn.bin", kirby_sixty);
         k.log_line("[quirks] Kirby and the Forgotten Land: 60 fps in the stages (the player's setting)".to_string());
+    }
+    if k.program_id == DQM_WITHERED_WORLD {
+        dqm_frame_rate(k, layout, sixty);
     }
     if k.program_id == KIRBY_FORGOTTEN_LAND && crate::headroom::start(k.program_id, sixty) {
         k.log_line("[quirks] Kirby and the Forgotten Land: measuring whether 60 fps would hold (headroom.rs; nothing changes)".to_string());
@@ -1654,6 +1706,18 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // than waiting for it to finish the passes and making the call
         // (8% of the queue thread's time on a PC). SWRC_QUEUE_SUBMITS=1: off.
         crate::vk::record::set_submits_here(true);
+        // Those crowd pictures in a match's opening zoom (~1,360 draws a
+        // frame, each a pass of its own, for ~18 frames after the load): on
+        // a Steam Deck, in frames of 1,100 draws or more (or after one), in
+        // pieces of 200 draws rather than 1,000, so the GPU starts on them
+        // sooner and the recording thread's pieces stay short (frames
+        // 6887-6904 of a match load ~2.9 s -> ~1.5 s). Not in play (~750
+        // draws a frame: pieces of 200 there cost the queue thread ~2.5%
+        // more). Linux only (not measured on a PC). SWRC_CHUNK_LATER=N
+        // overrides.
+        if cfg!(target_os = "linux") {
+            crate::vk::draw::set_chunk_later(200, 1100);
+        }
         // Those crowd pictures' depth targets (88x88, 96x96, ...) are never
         // cleared: each frame draws nearer than the last with a LESS test,
         // and the 88 and 96 targets share memory. As separate images an
@@ -1891,6 +1955,103 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
     }
     // Last, so a player's patch wins over a game's own held rate above.
     sdk_swap_interval_patch(k, layout);
+}
+
+/// Dragon Quest Monsters: The Withered World 1.0.1 runs at 30 on the Switch
+/// (its Switch 2, PS5 and PC versions at 60 or more, same engine code). It
+/// asks for present interval 2, and Unreal's own limiter holds it to 30 as
+/// well: UEngine::GetMaxTickRate (main + 0x344cde0) returns t.MaxFPS when
+/// it is over 0; the console variable's data pointer is at main + 0xa7aaa90
+/// (two floats: game and render thread). With the player's 60 fps setting
+/// (prototype, off by default) Homeport holds interval 1 and, once the
+/// config has set t.MaxFPS, raises it to 60. While a movie plays (the
+/// storybook opening is a 4K VP9 movie) it holds the Switch's 30 instead:
+/// at 60 the title flushes the movie after a few dozen pictures and its
+/// picture stays on the first page while the narration goes on (Dec 31,
+/// t15). SWRC_DQM_FPS_LOG=1 logs the values either way. Otherwise
+/// headroom.rs measures whether 60 would hold.
+fn dqm_frame_rate(k: &mut Kernel, layout: &Layout, sixty: bool) {
+    const READ_SITE: u64 = 0x344_cf70; // ldr x20, [x19, #0xa90]
+    const READ_WORD: u32 = 0xf945_4a74;
+    const DATA_PTR: u64 = 0xa7a_aa90;
+    const SYNC_PTR: u64 = 0xa65_da20; // rhi.SyncInterval's data
+    let log = crate::env_flag!("SWRC_DQM_FPS_LOG");
+    if !sixty {
+        if crate::headroom::start(k.program_id, false) {
+            k.log_line("[quirks] Dragon Quest Monsters: The Withered World: measuring whether 60 fps would hold (headroom.rs; nothing changes)".to_string());
+        }
+        if !log {
+            return;
+        }
+    }
+    let Some(main) = layout.modules.iter().find(|m| m.name == "main") else { return };
+    let mut word = [0u8; 4];
+    if k.mem.read(main.base + READ_SITE, &mut word).is_err() || u32::from_le_bytes(word) != READ_WORD {
+        k.log_line("[quirks] Dragon Quest Monsters: The Withered World: not build 1.0.1's code; 60 fps left off".to_string());
+        return;
+    }
+    if sixty {
+        crate::nvn::objects::set_held_interval(1);
+        k.log_line("[quirks] Dragon Quest Monsters: The Withered World: 60 fps (the player's setting; prototype): interval 1, t.MaxFPS 60".to_string());
+    }
+    // Raw reads through the host mapping: the variable's data is allocated
+    // on the heap after this point, which a memory view taken now wouldn't
+    // know. The pointer is only followed once the game has written it, into
+    // memory the game itself uses.
+    let base = k.mem.host_base() as usize;
+    let at = main.base + DATA_PTR;
+    let main_base = main.base;
+    let _ = std::thread::Builder::new().name("swrc-dqm-fps".into()).spawn(move || {
+        let mut last = [u32::MAX; 2];
+        let mut last_sync = [u32::MAX; 2];
+        let mut was_movie = false;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            // The Switch's rate while a movie plays (the config's 30 and 2).
+            let movie = sixty && crate::movie::video_playing();
+            if movie != was_movie {
+                crate::nvn::objects::set_held_interval(if movie { 2 } else { 1 });
+                if log {
+                    eprintln!("[dqm] movie {}: {} fps (frame {})", if movie { "playing" } else { "over" }, if movie { 30 } else { 60 }, crate::input::presented());
+                }
+                was_movie = movie;
+            }
+            let (fps, interval) = if movie { (30.0f32, 2) } else { (60.0f32, 1) };
+            let data = unsafe { std::ptr::read_volatile((base + at as usize) as *const u64) };
+            if data == 0 || data % 4 != 0 || data >= crate::memory::RESERVED {
+                continue;
+            }
+            let f = (base + data as usize) as *mut f32;
+            let now = unsafe { [std::ptr::read_volatile(f), std::ptr::read_volatile(f.add(1))] };
+            if log && now.map(f32::to_bits) != last {
+                eprintln!("[dqm] t.MaxFPS game {} render {} (frame {})", now[0], now[1], crate::input::presented());
+                last = now.map(f32::to_bits);
+            }
+            if sixty && now.iter().any(|v| *v > 0.0 && *v != fps) {
+                unsafe {
+                    std::ptr::write_volatile(f, fps);
+                    std::ptr::write_volatile(f.add(1), fps);
+                }
+            }
+            // rhi.SyncInterval (int, default 1): the RHI's own wait for
+            // that many refreshes a frame.
+            let sync = unsafe { std::ptr::read_volatile((base + (main_base + SYNC_PTR) as usize) as *const u64) };
+            if sync != 0 && sync % 4 == 0 && sync < crate::memory::RESERVED {
+                let q = (base + sync as usize) as *mut i32;
+                let now = unsafe { [std::ptr::read_volatile(q), std::ptr::read_volatile(q.add(1))] };
+                if log && now.map(|v| v as u32) != last_sync {
+                    eprintln!("[dqm] rhi.SyncInterval game {} render {} (frame {})", now[0], now[1], crate::input::presented());
+                    last_sync = now.map(|v| v as u32);
+                }
+                if sixty && now.iter().any(|v| *v > 0 && *v != interval) {
+                    unsafe {
+                        std::ptr::write_volatile(q, interval);
+                        std::ptr::write_volatile(q.add(1), interval);
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// The SDK's Surface::queueBuffer (android libgui inside nnSdk) copies the

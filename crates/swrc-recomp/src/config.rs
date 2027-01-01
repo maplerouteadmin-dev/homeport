@@ -111,6 +111,13 @@ pub struct Config {
     /// xB, ...; br xT`) doesn't start a function: each was a copy of the
     /// rest of the function around it.
     pub inline_switch_bases: bool,
+    /// The code-pointer scan inside each function (an `adrp` and the `add`
+    /// that completes it, some instructions later) no longer forgets the
+    /// page when a SIMD/FP instruction in between writes the vector register
+    /// of the same number (`adrp x7, ...; ldr q7, ...; add x7, x7, #off`).
+    /// Dragon Ball FighterZ stored such a callback and stopped at its first
+    /// call. Off: as games were built before it.
+    pub vector_keeps_pages: bool,
     /// Look twice at compact switches whose table doesn't lead to the code
     /// right after them (jumptable::detect_compact).
     pub compact_switches: bool,

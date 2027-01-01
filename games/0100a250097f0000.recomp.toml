@@ -1,0 +1,26 @@
+# Dragon Ball FighterZ 1.50 (update v1703936): recompile settings, used by
+# `swrc recomp` for this title id.
+#
+# An Unreal Engine 4 game (82 MB main module), started from Pikmin 4's and
+# Dragon Quest Monsters' Unreal settings: the pointer scan reads only the
+# slots relocations wrote, the bases of compact switches stay inside their
+# functions, and functions end where another starts or a frame push begins.
+pointer_scan_relocated = true
+inline_switch_bases = true
+end_at_starts = true
+end_at_prologues = true
+# Callbacks formed by adrp + add with a SIMD load to the vector register of
+# the same number in between (0x8e1fa3c: adrp x7; ldr q7; add x7, #0xdb0).
+vector_keeps_pages = true
+
+# Switches whose table register is set on another path (the recompile
+# report's suspect tables). 0x8140d88: six cases 16 bytes apart, a table
+# in x1 set before the loop; Training stopped there as its fight loaded
+# ("jump to 0x8140d9c"). 0xa4b600c: 32 entries at 0xc54fd40 (x20).
+# Extra cases are never taken (the switch compares exact addresses).
+[[jump_tables]]
+branch = 0x8140d88
+targets = [0x8140d8c, 0x8140d9c, 0x8140dac, 0x8140dbc, 0x8140dcc, 0x8140ddc]
+[[jump_tables]]
+branch = 0xa4b600c
+targets = [0xa4b6010, 0xa4b60b8, 0xa4b60d8, 0xa4b6168, 0xa4b6298, 0xa4b62dc, 0xa4b6344, 0xa4b64cc, 0xa4b64e8, 0xa4b6568, 0xa4b6584, 0xa4b65d0, 0xa4b65e4, 0xa4b6640, 0xa4b6774, 0xa4b6854, 0xa4b6948, 0xa4b6a04, 0xa4b6afc]

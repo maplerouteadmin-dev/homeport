@@ -1,0 +1,28 @@
+# Rhythm Heaven Groove: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 31 December 2026:
+# to the main menu and through the first rhythm game on Windows at 60 fps; Steam Deck: to the main menu at 60 fps.
+
+title_id = "0100D9F01D474000"
+name = "Rhythm Heaven Groove"
+versions = ["1.0.0"]
+tested_version = "1.0.0"
+
+[[checkpoint]]
+name = "The note, the title, the first-start questions and Read-Aloud settings"
+status = "pass"
+
+[[checkpoint]]
+name = "The TV timing check (about 20 presses on the fourth beat you hear), the main menu, Saved!"
+status = "pass"
+
+[[checkpoint]]
+name = "Continuing from the save: straight to the main menu, the timing check isn't asked again"
+status = "pass"
+
+[[checkpoint]]
+name = "Play Solo: Hoop Trundling's tutorial (practice skipped with -), a whole play, its results"
+status = "pass"
+
+[[checkpoint]]
+name = "Handheld mode: the whole picture shows (0.4.25)"
+status = "pass"

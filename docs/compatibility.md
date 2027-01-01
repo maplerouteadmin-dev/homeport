@@ -88,6 +88,9 @@ Played a game further than this page says? Tell us in #test-reports on
 | Super Mario 3D All-Stars | 1.1.4 (update needed) | 🟡 Sunshine 30 fps, Galaxy 60 fps; Super Mario 64 30 fps from the menu to the castle's hall (lightly tested) | Not tested yet |
 | Pikmin 4 | 2.0.1 (update needed) | 🟡 In progress; 30 fps through the start of Olimar's prologue, 16-minute run (blue screens after ~10 min fixed) | Not tested yet |
 | Theatrhythm Final Bar Line | 1.0.5 (update needed) | 🟡 60 fps; tested from the opening through the tutorial to a whole Series Quests song | Not tested yet |
+| Rhythm Heaven Groove | 1.0.0 (no update) | 🟡 60 fps; tested to the main menu and through the first rhythm game | Short check: to the main menu at 60 fps |
+| Dragon Quest Monsters: The Withered World | 1.0.1 (update needed) | 🟡 In progress; 30 fps (60 fps setting) from the title through the opening story to the first battles | Not tested yet |
+| Dragon Ball FighterZ | 1.50 (update needed) | 🟡 60 fps; tested from the title through the Offline Lobby to a Training fight | Not tested yet |
 
 Below, each game in more detail.
 
@@ -1092,6 +1095,73 @@ Below, each game in more detail.
 - **Not tested yet:** other songs and series, Event stages, Music Stages
   (unlocked after the first Series Quests stage), Multi Battle (online),
   sound by ear.
+
+---
+
+## Rhythm Heaven Groove
+
+- **Title ID:** `0100D9F01D474000`
+- **Version:** 1.0.0, the game card with no update (the only version tested).
+- **PC:** 🟡 In progress, 60 fps. Tested: the first-start questions and
+  Read-Aloud settings, the TV timing check, the main menu, saving and
+  continuing (the timing check isn't asked again on the next start), and
+  Play Solo's first rhythm game, Hoop Trundling: its tutorial (skip the
+  practice with − once the Skip button shows), a whole play and its
+  results.
+  - The TV timing check ("press A when you hear the fourth beat") shows
+    nothing per press: keep pressing on the beat you hear for about 20
+    seconds and it moves on ("OK, you should be all set!"). Press on the
+    sound, not the flash.
+- **Steam Deck:** short check: from a save through the note and the title
+  to the main menu at 60 fps (graphics memory 0.6 GB). Not played yet.
+- **Not tested yet:** the other rhythm games, Play with Friends, Sound
+  Studio and the extras, sound timing by ear on a real screen.
+
+---
+
+## Dragon Quest Monsters: The Withered World
+
+- Version 1.0.1 (update v65536) only; the add-on packs weren't tested.
+- An Unreal Engine game (NintendoSDK 21.4) by Tose: it gets the Unreal
+  settings Pikmin 4 has (the 64 GB address region, the GPU settings, one
+  controller style per player, a millisecond timer, unused command lists
+  freed). Its recompile settings end functions at its error checks' calls
+  that never return (40.6 million instructions instead of 109.6 million).
+- Tested on Windows (31 December 2026), six-minute runs: the Tose and Unreal
+  logos, the language choice, the title, Start New Game (the name comes
+  from the keyboard's answer, "Player"), the first settings pages, the
+  storybook opening and the start of the story in the desert, Bianca and
+  Nera's talk and the first monster, all drawn right, at a steady 30 fps.
+  A ten-minute run reached free roaming in the desert and the first
+  autosave; from it, Continue and the first battles (a sacksquatch, a funky
+  ferret: the battle menu, attacks, a second round), drawn right.
+- 60 fps setting (Advanced on the game's page, off by default): the game
+  ticks at 60 with the same walking and battle speed as at 30 (about 60 on
+  our test PC, where it is limited by the processor; Homeport shows a line
+  when it measured that this computer may not hold 60). Movies such as the
+  storybook opening still play at 30.
+- Not tested yet: playing longer, the add-on packs and the Steam Deck.
+
+---
+
+## Dragon Ball FighterZ
+
+- **Title ID:** `0100A250097F0000`
+- **Version:** 1.50 (update needed; the DLC characters are optional).
+- **PC:** 🟡 In progress, 60 fps. Tested: the logos and the title, Play
+  offline, the autosave notice, the Offline Lobby with its first-visit
+  tutorial (the ten Z Capsules, quests), Warp (ZL) to Practice, Begin
+  Training, a team of three with Z Assists, and a Training fight against
+  the dummy (moving, light/medium/heavy attacks, combos, a super) at a
+  steady 59-60 fps. Progress is kept across a restart (the lobby
+  tutorial isn't shown again).
+  - Loading the Offline Lobby takes about a minute and a half the first
+    time; the screen stays black meanwhile.
+  - Some of the lobby's clouds draw as flat yellow shapes.
+  - Short slowdowns the first time new effects show (shaders being made).
+- **Steam Deck:** not tested yet.
+- **Not tested yet:** online play (the Online Lobby), Story, Arcade, Local
+  Battle, Replay, the Shop, sound by ear.
 
 ---
 

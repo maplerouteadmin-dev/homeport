@@ -5325,6 +5325,10 @@ const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     ("0100b7c00933a000", include_str!("../../../games/0100b7c00933a000.recomp.toml")),
     // Theatrhythm Final Bar Line (Unity, as Sports Story).
     ("010081b01777c000", include_str!("../../../games/010081b01777c000.recomp.toml")),
+    // Dragon Quest Monsters: The Withered World (Unreal Engine, as Pikmin 4).
+    ("01000f1021fb0000", include_str!("../../../games/01000f1021fb0000.recomp.toml")),
+    // Dragon Ball FighterZ (Unreal Engine 4, as Pikmin 4).
+    ("0100a250097f0000", include_str!("../../../games/0100a250097f0000.recomp.toml")),
 ];
 
 /// The built-in settings for the game whose ExeFS is `input` (its title id

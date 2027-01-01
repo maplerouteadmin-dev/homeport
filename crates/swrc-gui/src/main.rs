@@ -4823,6 +4823,9 @@ impl SwrcApp {
                         .size(12.0)
                         .color(brand::MUTED),
                 );
+                if let Some(c) = sixty::caution(game) {
+                    ui.label(egui::RichText::new(t(c)).size(12.0).color(brand::SAND));
+                }
                 ui.add_space(6.0);
             }
             self.game_language_ui(ui, game);
