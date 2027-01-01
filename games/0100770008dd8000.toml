@@ -1,0 +1,36 @@
+# Monster Hunter Generations Ultimate: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). 1 January 2027: a 32-bit
+# game (Capcom's MT Framework, NintendoSDK 4.4) with update 1.4.0. Needed
+# A32 recompiler work (scaled-index switch tables, a PC-relative pointer
+# past a compare, CRC32) and its inline keyboard (quirks.rs). Played on
+# Windows from the title through a new character to Bherna village at 30
+# fps; quests and the Steam Deck untested.
+
+title_id = "0100770008DD8000"
+name = "Monster Hunter Generations Ultimate"
+versions = ["1.4.0"]
+tested_version = "1.4.0"
+
+[[checkpoint]]
+name = "Boot: notices, the title"
+status = "pass"
+
+[[checkpoint]]
+name = "Create New Character: name (inline keyboard), looks, Hunting Style, Hunter Arts; saved"
+status = "pass"
+
+[[checkpoint]]
+name = "Bherna village: the opening talk, walking around"
+status = "pass"
+
+[[checkpoint]]
+name = "Steady 30 fps"
+status = "pass"
+
+[[checkpoint]]
+name = "A first quest"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

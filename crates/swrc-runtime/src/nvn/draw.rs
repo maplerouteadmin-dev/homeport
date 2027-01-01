@@ -2532,7 +2532,7 @@ fn draw_on(
     // so the winding reads mirrored unless the viewport is flipped.
     let ccw = bits(poly, 2, 1) == 1;
     let mirrored = !super::flip_y() && !super::ORIGIN_UPPER_LEFT.load(Ordering::Relaxed);
-    let ccw = if mirrored ^ crate::env_flag!("SWRC_FLIPFRONT") { !ccw } else { ccw };
+    let ccw = if mirrored ^ crate::env_flag!("SWRC_FLIPFRONT") ^ super::FLIP_FRONT.load(Ordering::Relaxed) { !ccw } else { ccw };
     let front = if ccw { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE };
     let fill_offset = match polygon_mode {
         vk::PolygonMode::POINT => bits(poly, 5, 1),

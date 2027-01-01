@@ -1,0 +1,35 @@
+# Fire Emblem Engage: the game profile (docs/process.md). Not read by the
+# tools yet (see the roadmap). 31 December 2026: a Unity (IL2CPP) game, with
+# Theatrhythm's recompile settings (games/0100a6301214e000.recomp.toml) and
+# Unity quirks (one npad style, no forced anisotropy on single-level
+# textures, movie pictures in order). Played on Windows from the title
+# through the prologue to the first fight at 30 fps; Steam Deck untested.
+
+title_id = "0100A6301214E000"
+name = "Fire Emblem Engage"
+versions = ["1.0.0"]
+tested_version = "1.0.0"
+
+[[checkpoint]]
+name = "Boot: the opening movie, the title"
+status = "pass"
+
+[[checkpoint]]
+name = "A new game: appearance, name, the prologue cutscenes"
+status = "pass"
+
+[[checkpoint]]
+name = "The prologue map and the first fight with its battle scene"
+status = "pass"
+
+[[checkpoint]]
+name = "Steady 30 fps"
+status = "pass"
+
+[[checkpoint]]
+name = "The chapter-start autosave and Continue"
+status = "pass"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

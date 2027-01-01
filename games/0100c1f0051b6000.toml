@@ -1,0 +1,37 @@
+# Donkey Kong Country: Tropical Freeze: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 31 December 2026:
+# from the title through the opening movie into level 1-1 on Windows at 60 fps;
+# Steam Deck: see docs/compatibility.md.
+# Retro Studios' engine (NintendoSDK 4.4): one npad style per controller
+# (quirks.rs), a patch of the SDK's save commit check (crates/swrc-recomp
+# hooks.rs), recompile settings in games/0100c1f0051b6000.recomp.toml (a
+# Scaleform switch, the movie decoder).
+
+title_id = "0100C1F0051B6000"
+name = "Donkey Kong Country: Tropical Freeze"
+versions = ["1.0.2"]
+tested_version = "1.0.2"
+
+[[checkpoint]]
+name = "Boot: the logos and the title, drawn right, 60 fps"
+status = "pass"
+
+[[checkpoint]]
+name = "Game select, a new file, single player, controller and character select"
+status = "pass"
+
+[[checkpoint]]
+name = "The opening cutscene (a movie), pictures in order"
+status = "pass"
+
+[[checkpoint]]
+name = "The start of the first level (1-1 Mangrove Cove): drawn right, 60 fps"
+status = "pass"
+
+[[checkpoint]]
+name = "Sound by ear; the rest of the game; two players"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

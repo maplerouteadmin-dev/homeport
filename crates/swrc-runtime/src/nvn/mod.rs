@@ -39,6 +39,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The device's window origin is upper left (NVN's default is lower left).
 pub static ORIGIN_UPPER_LEFT: AtomicBool = AtomicBool::new(false);
+/// Front faces taken the other way round from what draw::draw works out
+/// (per game, quirks.rs; SWRC_FLIPFRONT=1 flips them in any game).
+/// Xenoblade Chronicles 2 (upper-left origin) needs it: its light-probe
+/// volumes mark the stencil with their back faces and then light through
+/// their front faces; with the faces swapped no pixel passed both, and its
+/// whole 3D world was black but for rim light.
+pub static FLIP_FRONT: AtomicBool = AtomicBool::new(false);
+/// Virtual memory pools get memory of their own at initialisation (per
+/// game, quirks.rs; SWRC_VIRTUAL_OWN=1 in any game), for games that map
+/// physical pages into them piece by piece (sparse textures): without it
+/// such a pool had no memory and its textures pointed at address 0.
+pub static VIRTUAL_OWN_MEMORY: AtomicBool = AtomicBool::new(false);
+
+pub fn virtual_own_memory() -> bool {
+    VIRTUAL_OWN_MEMORY.load(Ordering::Relaxed) || crate::env_flag!("SWRC_VIRTUAL_OWN")
+}
 /// Whether viewports and scissors are flipped vertically. They are not:
 /// with NVN's lower-left origin, clip-space bottom and window y = 0 land on
 /// memory row 0 (OpenGL's layout), which is Vulkan's native mapping; only the

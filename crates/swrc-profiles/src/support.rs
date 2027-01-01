@@ -70,6 +70,7 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("010099c022b96000", "Super Mario Galaxy"),
     ("0100fd8022daa000", "Super Mario Galaxy 2"),
     ("010074f013262000", "Xenoblade Chronicles 3"),
+    ("0100e95004038000", "Xenoblade Chronicles 2"),
     ("010015e00a1f8000", "Golf Story"),
     ("01006b601380e000", "Kirby's Return to Dream Land Deluxe"),
     ("0100f2c0115b6000", "The Legend of Zelda: Tears of the Kingdom"),
@@ -82,6 +83,10 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("0100d9f01d474000", "Rhythm Heaven Groove"),
     ("01000f1021fb0000", "Dragon Quest Monsters: The Withered World"),
     ("0100a250097f0000", "Dragon Ball FighterZ"),
+    ("0100a6301214e000", "Fire Emblem Engage"),
+    ("0100c1f0051b6000", "Donkey Kong Country: Tropical Freeze"),
+    ("0100770008dd8000", "Monster Hunter Generations Ultimate"),
+    ("010012101468c000", "Metroid Prime Remastered"),
 ];
 
 /// Pokémon FireRed and LeafGreen (2026): each version and language is a title
@@ -741,6 +746,28 @@ pub const TESTED: &[Tested] = &[
         builds: &[(786432, "53C172986A67666338092FDE550DC058633EF211")],
     },
     Tested {
+        title_id: 0x0100e95004038000,
+        // Update 3.0.1 with its DLC (Torna ~ The Golden Country, the
+        // Expansion Pass packs, the Japanese voices and the item packs). On
+        // Windows (Jan 1 2027) at 30 fps: the title, a new game, the opening
+        // movie and the first events with sound and subtitles, the first
+        // battle, walking around Argentum, saving and continuing. The game
+        // alone (1.0.0) and earlier updates weren't tried.
+        base: false,
+        update: Some((1114112, "3.0.1")),
+        also: &[],
+        dlc: &[
+            (0x0100e95004039001, "Torna ~ The Golden Country"),
+            (0x0100e95004039002, "New Quests Pack"),
+            (0x0100e95004039003, "New Rare Blade Pack"),
+            (0x0100e95004039004, "New Challenge Mode Pack"),
+            (0x0100e95004039005, "Helpful Items Pack"),
+            (0x0100e95004039006, "My Nintendo Bonus Items"),
+            (0x0100e95004039063, "Japanese Voice Pack"),
+        ],
+        builds: &[(1114112, "4F5C96E2D97F45AC288BC67613EBEF0A")],
+    },
+    Tested {
         title_id: 0x010015e00a1f8000,
         // Unity (as Sports Story). Played with its 1.0.1 update only; the
         // base game on its own wasn't tried.
@@ -881,6 +908,16 @@ pub const TESTED: &[Tested] = &[
         builds: &[(65536, "0AB1F8E1ADFA54161A7E80B8C69FEABB")],
     },
     Tested {
+        title_id: 0x0100770008dd8000,
+        // Monster Hunter Generations Ultimate with its 1.4.0 update (32-bit,
+        // Capcom's MT Framework), the only version tested.
+        base: false,
+        update: Some((262144, "1.4.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(262144, "FB08F1D20FD1204FE7070672777F869B")],
+    },
+    Tested {
         title_id: 0x0100a250097f0000,
         // Dragon Ball FighterZ with its 1.50 update (Unreal Engine 4), the
         // only version tested, on Windows; its DLC characters are
@@ -890,6 +927,38 @@ pub const TESTED: &[Tested] = &[
         also: &[],
         dlc: &[],
         builds: &[(1703936, "39ADB54619956C8E93D3A37777F32ECE")],
+    },
+    Tested {
+        title_id: 0x0100a6301214e000,
+        // Fire Emblem Engage 1.0.0 (no update; Unity IL2CPP), the only
+        // version tested, on Windows. Its DLC (Expansion Pass wave 1, the
+        // Order of Heroes item set) is optional, so none is required.
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "E7E1382D5EB931B0D4BDA894B707AC92")],
+    },
+    Tested {
+        title_id: 0x0100c1f0051b6000,
+        // Donkey Kong Country: Tropical Freeze with its 1.0.2 update
+        // (Retro Studios' engine, NintendoSDK 4.4), the only version tested,
+        // on Windows; its recompile settings and code patch are for 1.0.2.
+        base: false,
+        update: Some((131072, "1.0.2")),
+        also: &[],
+        dlc: &[],
+        builds: &[(131072, "F48BD40D89B529C114F17C7909FE6AA4")],
+    },
+    Tested {
+        title_id: 0x010012101468c000,
+        // Metroid Prime Remastered without an update (1.0.0, the version
+        // the game has shipped as), the only version tested, on Windows.
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "67C9CA1428222752F951021464A7B3597EB98FEC")],
     },
 ];
 
@@ -1430,6 +1499,26 @@ mod tests {
     }
 
     #[test]
+    fn fire_emblem_engage_is_its_1_0_0() {
+        const FEE: u64 = 0x0100a6301214e000;
+        assert_eq!(name(FEE), Some("Fire Emblem Engage"));
+        assert_eq!(check(FEE, 0, None, None), Ok(()));
+        assert_eq!(check(FEE, 0, Some("E7E1382D5EB931B0D4BDA894B707AC920000000000000000"), None), Ok(()));
+        assert!(matches!(check(FEE, 0, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(FEE, 131072, None, None).is_err());
+    }
+
+    #[test]
+    fn monster_hunter_generations_ultimate_needs_its_1_4_0_update() {
+        const MHGU: u64 = 0x0100770008dd8000;
+        assert_eq!(name(MHGU), Some("Monster Hunter Generations Ultimate"));
+        assert_eq!(check(MHGU, 262144, None, Some("1.4.0")), Ok(()));
+        assert_eq!(check(MHGU, 262144, Some("FB08F1D20FD1204FE7070672777F869B0000000000000000"), None), Ok(()));
+        assert!(matches!(check(MHGU, 262144, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(MHGU, 0, None, None).is_err());
+    }
+
+    #[test]
     fn dqm_withered_world_needs_its_1_0_1_update() {
         const DQM: u64 = 0x01000f1021fb0000;
         assert_eq!(name(DQM), Some("Dragon Quest Monsters: The Withered World"));
@@ -1440,6 +1529,16 @@ mod tests {
     }
 
     #[test]
+    fn dkc_tropical_freeze_needs_its_1_0_2_update() {
+        const DKC: u64 = 0x0100c1f0051b6000;
+        assert_eq!(name(DKC), Some("Donkey Kong Country: Tropical Freeze"));
+        assert_eq!(check(DKC, 131072, None, Some("1.0.2")), Ok(()));
+        assert_eq!(check(DKC, 131072, Some("F48BD40D89B529C114F17C7909FE6AA400000000"), None), Ok(()));
+        assert!(matches!(check(DKC, 131072, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(DKC, 0, None, None).is_err());
+    }
+
+    #[test]
     fn dragon_ball_fighterz_needs_its_1_50_update() {
         const DBFZ: u64 = 0x0100a250097f0000;
         assert_eq!(name(DBFZ), Some("Dragon Ball FighterZ"));
@@ -1447,6 +1546,15 @@ mod tests {
         assert_eq!(check(DBFZ, 1703936, Some("39ADB54619956C8E93D3A37777F32ECE0000000000000000"), None), Ok(()));
         assert!(matches!(check(DBFZ, 1703936, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
         assert!(check(DBFZ, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn metroid_prime_remastered_plays_without_an_update() {
+        const MPR: u64 = 0x010012101468c000;
+        assert_eq!(name(MPR), Some("Metroid Prime Remastered"));
+        assert_eq!(check(MPR, 0, None, None), Ok(()));
+        assert_eq!(check(MPR, 0, Some("67C9CA1428222752F951021464A7B3597EB98FEC000000000000000000000000"), None), Ok(()));
+        assert!(matches!(check(MPR, 0, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
     }
 
     #[test]
@@ -1728,6 +1836,16 @@ mod tests {
         assert_eq!(name(xc3), Some("Xenoblade Chronicles 3"));
         assert_eq!(check(xc3, 786432, build, None), Ok(()));
         assert!(matches!(check(xc3, 0, None, None), Err(Refusal::WrongVersion { .. })));
+    }
+
+    #[test]
+    fn xenoblade_2_takes_3_0_1() {
+        let xc2 = 0x0100e95004038000;
+        let build = Some("4F5C96E2D97F45AC288BC67613EBEF0A");
+        assert!(is_supported(xc2));
+        assert_eq!(name(xc2), Some("Xenoblade Chronicles 2"));
+        assert_eq!(check(xc2, 1114112, build, None), Ok(()));
+        assert!(matches!(check(xc2, 0, None, None), Err(Refusal::WrongVersion { .. })));
     }
 
     #[test]

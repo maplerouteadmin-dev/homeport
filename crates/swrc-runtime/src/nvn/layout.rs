@@ -318,6 +318,40 @@ fn sparse_tile(bpb: u32) -> (u32, u32) {
     }
 }
 
+/// nvnTextureBuilderGetSparseTileLayout's answer for `d`: (levels that
+/// fill whole tiles, tile width, height and depth in texels). A 64 KB tile
+/// in Vulkan's standard sparse block shapes (as sparse_tile for 2D; 3D:
+/// 64x32x32 of 1 byte down to 16x16x16 of 16), times the format's block
+/// size. Levels smaller than a tile are the mip tail.
+pub fn sparse_tile_layout(d: &Desc) -> (u32, u32, u32, u32) {
+    let f = format_info(d.format);
+    let (bw, bh, bd) = if d.target == 2 {
+        match f.bpb {
+            1 => (64, 32, 32),
+            2 => (32, 32, 32),
+            4 => (32, 32, 16),
+            8 => (32, 16, 16),
+            _ => (16, 16, 16),
+        }
+    } else {
+        let (th, tw) = sparse_tile(f.bpb);
+        ((64u32 << tw) / f.bpb.max(1), 8u32 << th, 1)
+    };
+    let (tw, th, td) = (bw * f.bw, bh * f.bh, bd);
+    let (mut w, mut h, mut z) = (d.width.max(1), d.height.max(1), if d.target == 2 { d.depth.max(1) } else { 1 });
+    let mut tiled = 0;
+    for _ in 0..d.levels.max(1) {
+        if w < tw || h < th || z < td {
+            break;
+        }
+        tiled += 1;
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+        z = (z / 2).max(1);
+    }
+    (tiled, tw, th, td)
+}
+
 static SPARSE_TILES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_sparse_tiles(on: bool) {
@@ -427,6 +461,20 @@ mod tests {
 
     /// Textures as Bayonetta 3's files have them: size, levels, packaged
     /// layout and the size its converter gave them.
+    #[test]
+    fn sparse_tile_layouts() {
+        // RGBA8 2048x2048, 12 levels: 128x128 tiles, levels down to 128x128 tiled.
+        let d = Desc { target: 1, format: 0x25, flags: FLAG_SPARSE, width: 2048, height: 2048, depth: 1, levels: 12, ..Default::default() };
+        assert_eq!(format_info(0x25).bpb, 4);
+        assert_eq!(sparse_tile_layout(&d), (5, 128, 128, 1));
+        // BC1 (8-byte 4x4 blocks) 1024x512: 512x256 texel tiles.
+        let d = Desc { target: 1, format: 0x42, width: 1024, height: 512, depth: 1, levels: 4, ..Default::default() };
+        assert_eq!(sparse_tile_layout(&d), (2, 512, 256, 1));
+        // A 3D RGBA8 texture: 32x32x16 tiles.
+        let d = Desc { target: 2, format: 0x25, width: 64, height: 64, depth: 16, levels: 2, ..Default::default() };
+        assert_eq!(sparse_tile_layout(&d), (1, 32, 32, 16));
+    }
+
     #[test]
     fn packaged_sparse_layouts_pad_their_rows() {
         let size = |format, w, levels, packaged: u32| {

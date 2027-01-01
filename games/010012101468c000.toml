@@ -1,0 +1,34 @@
+# Metroid Prime Remastered: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 1 January 2027:
+# from the title through a new file into the first minutes on the Frigate
+# Orpheon on Windows at 60 fps; Steam Deck: see docs/compatibility.md.
+# Retro Studios' engine (NintendoSDK 12.3): quirks.rs (NVN 55, one npad
+# style per controller, heap limit, title-paced movie pictures, storage
+# images, front faces flipped, virtual pools with memory of their own), a
+# save close/commit order patch (crates/swrc-recomp hooks.rs), recompile
+# settings in games/010012101468c000.recomp.toml (the movie decoder).
+
+title_id = "010012101468C000"
+name = "Metroid Prime Remastered"
+versions = ["1.0.0"]
+tested_version = "1.0.0"
+
+[[checkpoint]]
+name = "Boot: the opening movie and the title, drawn right, 60 fps"
+status = "pass"
+
+[[checkpoint]]
+name = "Main menu, a new file (difficulty), the first save"
+status = "pass"
+
+[[checkpoint]]
+name = "Frigate Orpheon: the landing cutscene and first play, world lit, 60 fps"
+status = "pass"
+
+[[checkpoint]]
+name = "Samus's gunship in the landing cutscene drawn right (now a white glare)"
+status = "open"
+
+[[checkpoint]]
+name = "Sound by ear; the rest of the game"
+status = "open"

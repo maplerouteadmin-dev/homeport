@@ -269,6 +269,11 @@ impl Service for Simple {
             ("ISelfController", 44) => Reply::ok().u64(1).u64(2),
             // ISelfController::GetAccumulatedSuspendedTickValue
             ("ISelfController", 90) => Reply::ok().u64(0),
+            // ISelfController::GetIdleTimeDetectionExtension -> u32 (none).
+            // The SDK checks the reply's size: an empty one stopped Donkey
+            // Kong Country: Tropical Freeze as its opening cutscene began
+            // (CScreenDimmingUtil::DisableScreenDimming).
+            ("ISelfController", 63) => Reply::ok().u32(0),
             ("ISelfController", _) => Reply::ok(),
             // IApplicationFunctions::GetDesiredLanguage -> LanguageCode
             // (the system language, or the closest the game has: its
@@ -665,7 +670,7 @@ impl Service for LibraryAppletCreator {
                         &req.args[..req.args.len().min(32)]
                     ));
                 }
-                ctx.log.push(format!("[swrc] applet: library applet 0x{id:x} (built in)"));
+                ctx.log.push(format!("[swrc] applet: library applet 0x{id:x} (built in, mode {})", req.arg_u32(4)));
                 let mut applet = LibraryApplet::new(id);
                 if id == APPLET_SWKBD && inline_keyboard::wanted(req.arg_u32(4)) {
                     applet.inline = Some(inline_keyboard::Session::new());
@@ -810,6 +815,9 @@ impl Service for LibraryApplet {
                     let last = RECENT_STORAGES.lock().unwrap_or_else(|e| e.into_inner()).back().cloned();
                     if let Some(d) = last {
                         let d = d.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if crate::envs::var("SWRC_INLINE_LOG").is_some() {
+                            eprintln!("[swrc] inline keyboard request: {} bytes {:02x?}", d.len(), &d[..d.len().min(0x70)]);
+                        }
                         if k.push(&d) {
                             self.finished.signal();
                         }

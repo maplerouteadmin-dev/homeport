@@ -1,0 +1,34 @@
+# Metroid Prime Remastered 1.0.0: recompile settings, used by `swrc recomp`
+# for this title id.
+#
+# Its movie player (NMovie) calls movie::Decoder's functions directly, not
+# through the object's vtable: GetOutputBufferSize went to the SDK's NVDEC
+# implementation, which left the size and count 0 on the object the runtime
+# made. The player then carved 32 KB picture buffers out of a 24-byte block
+# (NMovie::CBlockAllocator with 0 buffers per chunk) and wrote them over the
+# game's small-block heap: a crash in CGameAllocatorHeap::FreeNormalAllocation
+# at the title. The runtime takes over the decoder's functions one by one
+# (movie.rs, METHODS).
+hle_try = [
+    "_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi",
+    "_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi",
+    "_ZN5movie7DecoderD1Ev",
+    "_ZN5movie7DecoderD2Ev",
+    "_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE",
+    "_ZN5movie7Decoder20RegisterClientEventsEPNS_13DecoderEventsE",
+    "_ZN5movie7Decoder15GetOutputFormatEPNS_9MediaDataE",
+    "_ZN5movie7Decoder5StartEv",
+    "_ZN5movie7Decoder4StopEv",
+    "_ZN5movie7Decoder5ResetEv",
+    "_ZN5movie7Decoder5FlushEv",
+    "_ZN5movie7Decoder23AcquireInputBufferIndexEPiS1_",
+    "_ZN5movie7Decoder14GetInputBufferEiPNS_6BufferE",
+    "_ZN5movie7Decoder24SendInputBufferForDecodeEiiilj",
+    "_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_",
+    "_ZN5movie7Decoder15GetOutputBufferEiPNS_6BufferE",
+    "_ZN5movie7Decoder19GetOutputBufferSizeEPiS1_",
+    "_ZN5movie7Decoder24ReleaseOutputBufferIndexEi",
+    "_ZN5movie7Decoder12GetLastErrorEv",
+    "_ZN5movie7Decoder15GetOutputBufferEiPNS_6BufferEPNS_9MediaDataE",
+    "_ZN5movie7Decoder21GetOutputBufferFormatEiPNS_9MediaDataE",
+]

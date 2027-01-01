@@ -1,0 +1,48 @@
+# Xenoblade Chronicles 2: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 1 January 2027:
+# supported (support.rs). Prepare works and the game plays on Windows at 30
+# fps from a new game through the opening movie and the first events (with
+# sound and subtitles) into the first battle tutorial and Argentum; saving
+# and continuing work. Sometimes a start stays on "Loading" (about one in
+# six test runs; a game thread waits for a file-system session,
+# HipcSimpleClientSessionManager::Allocate): a restart fixes it. Steam
+# Deck untested.
+# What it needed: recompile settings (end_at_starts, and live_index for a
+# 34-way switch read as 4), Xenoblade 3's drawing quirks (transform
+# feedback captured, depth EQUAL kept exact, stencil views, kept updates,
+# import written), storage images and front faces flipped (its light-probe
+# volumes; without them the 3D world was black but for rim light). Prepare's
+# shader step reads its xeno archives: 12,651 programs.
+
+title_id = "0100E95004038000"
+name = "Xenoblade Chronicles 2"
+versions = ["3.0.1"]
+tested_version = "3.0.1"
+
+[[checkpoint]]
+name = "Prepare: update 3.0.1 with its DLC (Torna included)"
+status = "pass"
+
+[[checkpoint]]
+name = "Title screen, a new game and the opening movie with sound and subtitles"
+status = "pass"
+
+[[checkpoint]]
+name = "First battle tutorial at 30 fps"
+status = "pass"
+
+[[checkpoint]]
+name = "Argentum: lighting right, walking, the main menu"
+status = "pass"
+
+[[checkpoint]]
+name = "Saving and continuing"
+status = "pass"
+
+[[checkpoint]]
+name = "Every start reaches the title (sometimes stays on Loading)"
+status = "open"
+
+[[checkpoint]]
+name = "Steam Deck: boots to the title"
+status = "open"

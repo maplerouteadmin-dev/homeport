@@ -286,6 +286,30 @@ const GOLF_STORY_1_0_1_PATCHES: &[Patch] = &[
 /// Ultrahand / Recall fix; see TOTK_V150).
 const TOTK_1_5_0_PATCHES: &[Patch] = &[(0x526c44, 0x52800048, 0x52800068)]; // mov w8, #2 -> #3
 
+/// Donkey Kong Country: Tropical Freeze 1.0.2: nn::fs's CommitSaveData
+/// (FileSystemAccessor::Commit in the sdk module, main+0x6b9ded0) stops the
+/// program when a file of the save data is still open for writing. The
+/// game's first save (CSaveGameManager::HandleCreatingInitialResult) lets go
+/// of the file and queues the commit in one go, but the file worker closes
+/// it only once its write command has let go too; on a PC the game often got
+/// there first, so the commit came before the close and the game stopped
+/// after the logos. Homeport writes every change straight to the drive, so a
+/// commit before the close loses nothing: the check is skipped (b.ne to the
+/// open-file loop -> nop, on to the commit).
+const DKC_TF_1_0_2_PATCHES: &[Patch] = &[(0x6b9ded0, 0x540000a1, 0xd503201f)];
+
+/// Metroid Prime Remastered 1.0.0: after a save is written,
+/// CSaveGameManager closes the file (CGameFile's destructor queues
+/// NFileSystem::close_file_async with priority 2) and then commits the save
+/// (CGameFile::AsyncFlushSaveData_NFS queues flush_save_data_async with
+/// priority 1). Both go to the save device's one worker, whose
+/// CFSQueuePriority pops the lowest priority number first: when the two
+/// were queued before the worker woke, the commit ran while the file was
+/// still open for writing and nn::fs::Commit aborted (2-6457,
+/// WriteModeFileNotClosed). The commit's priority 2 keeps the two in the
+/// order they were queued.
+const MPR_1_0_0_PATCHES: &[Patch] = &[(0x9930, 0x52800021, 0x52800041)]; // mov w1, #1 -> #2
+
 /// (main module build ID, patches): applied whole or not at all.
 const PATCH_TABLES: &[(&str, &[Patch])] = &[
     ("0F109066E62B8A469E88DBB785D649FC00000000", GOLF_STORY_1_0_1_PATCHES),
@@ -297,6 +321,8 @@ const PATCH_TABLES: &[(&str, &[Patch])] = &[
     // flag (main+0x149c9c8) and the build ID; the same patch.
     ("421C5411B487EB4D049DD065FEC9547773E8E598", VIOLET_4_0_0_PATCHES),
     ("E14FEFF36CC9362C59B5C36D4D51FCC95343AAEB", TOTK_1_5_0_PATCHES),
+    ("F48BD40D89B529C114F17C7909FE6AA400000000", DKC_TF_1_0_2_PATCHES),
+    ("67C9CA1428222752F951021464A7B3597EB98FEC", MPR_1_0_0_PATCHES),
 ];
 
 /// Applies this program's instruction patches to the image (both the

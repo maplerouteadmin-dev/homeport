@@ -210,6 +210,25 @@ pub fn desc_of(c: &Call, t: u64) -> Desc {
     }
 }
 
+/// Memory of its own for a virtual pool (nvn::VIRTUAL_OWN_MEMORY): from a
+/// region of the stack area above HOST_ALLOC (1 GB, never handed to the
+/// guest), as Metroid Prime Remastered's sparse light volumes alone take
+/// about 190 MB, more than alloc_host's 256 MB leave. Never freed.
+fn virtual_pool_memory(k: &mut crate::kernel::Kernel, size: u64) -> u64 {
+    use crate::kernel::layout::{HOST_ALLOC_BASE, HOST_ALLOC_SIZE, STACK_BASE, STACK_SIZE};
+    static USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let size = size.next_multiple_of(crate::memory::PAGE);
+    let (base, limit) = (HOST_ALLOC_BASE + HOST_ALLOC_SIZE, STACK_BASE + STACK_SIZE);
+    if k.aarch32 {
+        return k.alloc_host(size).unwrap_or(0);
+    }
+    let at = base + USED.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+    if at + size > limit || k.mem.map(at, size, crate::memory::state::HEAP, crate::memory::perm::RW).is_err() {
+        return 0;
+    }
+    at
+}
+
 /// Storage address of a texture builder's (pool, offset).
 fn storage_addr(c: &Call, b: u64) -> u64 {
     let pool = c.r64(b + tb::POOL);
@@ -577,6 +596,18 @@ pub fn handler(name: &str) -> Option<Handler> {
             c.w32(p + mp::FLAGS, flags);
             c.w64(p + mp::MEM, mem);
             c.w64(p + mp::SIZE, size);
+            // A virtual pool mapped piece by piece (sparse textures) reads
+            // and writes memory of its own; pages mapped into it are copied
+            // in (nvnMemoryPoolMapVirtual).
+            const VIRTUAL: u32 = 0x200;
+            let mem = if mem == 0 && flags & VIRTUAL != 0 && size != 0 && super::virtual_own_memory() {
+                let own = virtual_pool_memory(c.k, size);
+                c.w64(p + mp::MEM, own);
+                c.k.log_line(format!("[nvn] virtual pool {p:x} (size {size:x}) given its own memory at {own:x}"));
+                own
+            } else {
+                mem
+            };
             if mem != 0 {
                 crate::vk::backend::register_pool(mem, size);
             }
@@ -585,7 +616,7 @@ pub fn handler(name: &str) -> Option<Handler> {
         "nvnMemoryPoolFinalize" => h(|c| {
             // A virtual pool's memory is the physical pool's.
             const VIRTUAL: u32 = 0x200;
-            if c.r32(c.arg(0) + mp::FLAGS) & VIRTUAL == 0 {
+            if c.r32(c.arg(0) + mp::FLAGS) & VIRTUAL == 0 || super::virtual_own_memory() {
                 crate::vk::backend::unregister_pool(c.r64(c.arg(0) + mp::MEM));
             }
             c.w32(c.arg(0) + mp::MAGIC, 0)
@@ -602,11 +633,16 @@ pub fn handler(name: &str) -> Option<Handler> {
             static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let vsize = c.r64(pool + mp::SIZE);
             for i in 0..n.min(4096) {
-                let r = reqs + i * 0x20;
+                let r = reqs + i * 0x28;
                 // NVNmappingRequest: {pool *, int64 physical offset, int64
-                // virtual offset, int size, storage class}, 0x20 bytes in a
-                // 32-bit program too (the pointer is padded to 8).
-                let (phys, poff, voff, size) = (super::read_ptr(&*c, r), c.r64(r + 8), c.r64(r + 0x10), c.r64(r + 0x18) & 0xffff_ffff);
+                // virtual offset, uint64 size, storage class}, 0x28 bytes in
+                // a 32-bit program too (the pointer is padded to 8). (Read
+                // with a 0x20 stride, Metroid Prime Remastered's lists of
+                // page mappings came out as garbage after the first.)
+                let (phys, poff, voff, size) = (super::read_ptr(&*c, r), c.r64(r + 8), c.r64(r + 0x10), c.r64(r + 0x18));
+                if crate::env_flag!("SWRC_MAPLOG") {
+                    eprintln!("[mapvirt] pool {pool:x} phys {phys:x} +{poff:x} -> +{voff:x} size {size:x} class {:x}", c.r32(r + 0x20));
+                }
                 let whole = voff == 0 && size >= vsize && phys != 0;
                 // Mario Tennis Aces maps and unmaps each render target's part
                 // of a 609 MB pool by itself, always to the same offset of a
@@ -622,6 +658,15 @@ pub fn handler(name: &str) -> Option<Handler> {
                 if phys == 0 || (same && (mapped == 0 || mapped == c.r64(phys + mp::MEM))) {
                     continue;
                 }
+                if super::virtual_own_memory() && mapped != 0 {
+                    // Own memory: the page's contents are copied in.
+                    let src = c.r64(phys + mp::MEM);
+                    if src != 0 && voff.saturating_add(size) <= vsize && size <= 0x1000_0000 {
+                        c.copy(mapped + voff, src + poff, size as usize);
+                        crate::vk::backend::texture_initialized(mapped + voff);
+                    }
+                    continue;
+                }
                 if whole {
                     let mem = c.r64(phys + mp::MEM) + poff;
                     c.w64(pool + mp::MEM, mem);
@@ -634,8 +679,8 @@ pub fn handler(name: &str) -> Option<Handler> {
                         c.r64(r),
                         c.r64(r + 8),
                         c.r64(r + 0x10),
-                        c.r64(r + 0x18) & 0xffff_ffff,
-                        c.r64(r + 0x18) >> 32
+                        c.r64(r + 0x18),
+                        c.r32(r + 0x20)
                     );
                     c.k.log_line(line);
                 }
@@ -933,6 +978,24 @@ pub fn handler(name: &str) -> Option<Handler> {
         "nvnTextureBuilderGetStorageAlignment" => h(|c| {
             let d = desc_of(c, c.arg(0));
             c.ret(layout::layout(&d).align as u64)
+        }),
+        // GetSparseTileLayout(builder, NVNtextureSparseTileLayout *): {int
+        // numTiledLevels, tileWidth, tileHeight, tileDepth, reserved[4]}.
+        // First needed by Metroid Prime Remastered's texture streaming; left
+        // unwritten, it read its stack's leftovers as the tile size.
+        "nvnTextureBuilderGetSparseTileLayout" => h(|c| {
+            let d = desc_of(c, c.arg(0));
+            let out = c.arg(1);
+            if out != 0 {
+                let (levels, w, h, depth) = layout::sparse_tile_layout(&d);
+                c.w32(out, levels);
+                c.w32(out + 4, w);
+                c.w32(out + 8, h);
+                c.w32(out + 12, depth);
+                for i in 0..4 {
+                    c.w32(out + 16 + 4 * i, 0);
+                }
+            }
         }),
         // NVNstorageClass: only matters for compressed and sparse storage.
         "nvnTextureBuilderGetStorageClass" | "nvnTextureBuilderGetRawStorageClass" | "nvnTextureGetStorageClass" | "nvnTextureGetRawStorageClass" => {

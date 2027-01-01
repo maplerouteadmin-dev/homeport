@@ -91,6 +91,11 @@ Played a game further than this page says? Tell us in #test-reports on
 | Rhythm Heaven Groove | 1.0.0 (no update) | 🟡 60 fps; tested to the main menu and through the first rhythm game | Short check: to the main menu at 60 fps |
 | Dragon Quest Monsters: The Withered World | 1.0.1 (update needed) | 🟡 In progress; 30 fps (60 fps setting) from the title through the opening story to the first battles | Not tested yet |
 | Dragon Ball FighterZ | 1.50 (update needed) | 🟡 60 fps; tested from the title through the Offline Lobby to a Training fight | Not tested yet |
+| Fire Emblem Engage | 1.0.0 (no update needed) | 🟡 In progress; 30 fps from the title through the prologue to the first fight | Not tested yet |
+| Xenoblade Chronicles 2 | 3.0.1 (update needed) | 🟡 In progress; 30 fps from a new game through the opening to the first battle and Argentum | Not tested yet |
+| Donkey Kong Country: Tropical Freeze | 1.0.2 (update needed) | 🟡 In progress; 60 fps from the title through a new file and the opening movie into the first level | Not tested yet |
+| Monster Hunter Generations Ultimate | 1.4.0 (update needed) | 🟡 In progress; 30 fps from the title through a new character to Bherna village | Not tested yet |
+| Metroid Prime Remastered | 1.0.0 (no update) | 🟡 In progress; 60 fps from the title through a new file into the first minutes on the Frigate Orpheon | Not tested yet |
 
 Below, each game in more detail.
 
@@ -1144,6 +1149,27 @@ Below, each game in more detail.
 
 ---
 
+## Fire Emblem Engage
+
+- Version 1.0.0 (no update; update 2.0.0 wasn't tested). The Expansion Pass
+  wave 1 and the Order of Heroes item set were installed but not tried.
+- A Unity (IL2CPP) game: the recompile settings Theatrhythm Final Bar Line
+  has (functions end at the next method start: 23.8 million instructions),
+  one controller style per player, no forced anisotropic filtering on
+  single-level textures, and its opening movie's pictures in order with
+  their own times (it stopped on the ring at the start otherwise).
+- Tested on Windows (31 December 2026), six-minute runs: the opening movie,
+  the title, New Game (appearance, the name comes from the keyboard's
+  answer, "Player"), the prologue cutscenes, the prologue map in Lythos
+  Castle (moving, the Attack menu, the combat forecast) and the first fight
+  with its battle scene (attacks, damage numbers, HP bars), all drawn right,
+  at a steady 30 fps (the Switch's rate). The chapter-start autosave and
+  Continue work.
+- Not tested yet: playing further, update 2.0.0, the Expansion Pass content,
+  sound by ear and the Steam Deck.
+
+---
+
 ## Dragon Ball FighterZ
 
 - **Title ID:** `0100A250097F0000`
@@ -1162,6 +1188,78 @@ Below, each game in more detail.
 - **Steam Deck:** not tested yet.
 - **Not tested yet:** online play (the Online Lobby), Story, Arcade, Local
   Battle, Replay, the Shop, sound by ear.
+
+---
+
+## Xenoblade Chronicles 2
+
+- **Title ID:** `0100E95004038000`
+- **Version:** 3.0.1 (update needed). Tested with all its DLC (Torna ~ The
+  Golden Country, the Expansion Pass packs, the Japanese voices, the item
+  packs); without them untested.
+- **PC:** 🟡 In progress, 30 fps (as on the Switch). Tested: the title
+  (with the Torna option), a new game, the opening movie and the first
+  events with sound and subtitles (PLUS then A skips a cutscene), the first
+  battle tutorial, walking around Argentum, the main menu, saving and
+  continuing.
+  - A rare hang on "Loading" seen in our tests is fixed (0.4.26); if a
+    start still stays on "Loading", please report it.
+- **Steam Deck:** not tested yet.
+- **Not tested yet:** the rest of the story, Torna ~ The Golden Country,
+  sound by ear, longer play.
+
+---
+
+## Donkey Kong Country: Tropical Freeze
+
+- **Title ID:** `0100C1F0051B6000`
+- **Version:** 1.0.2 (update needed).
+- **PC:** 🟡 In progress, 60 fps. Tested: the logos and the title, Game
+  Select, a new file (single player, controller select, character select),
+  the opening movie, and the start of the first level
+  (1-1 Mangrove Cove: the plane crash, running, swimming, the first
+  enemies) at a steady 60 fps, the characters drawn right.
+  - Sound: the mix reaches the speakers (measured), not yet heard by ear.
+  - The opening movie (about 3.5 minutes) can't be skipped the first time.
+  - Short hitches the first time new shaders show (made while playing).
+- **Steam Deck:** not tested yet.
+- **Not tested yet:** the rest of the game, two players, sound by ear.
+
+---
+
+## Monster Hunter Generations Ultimate
+
+- **Title ID:** `0100770008DD8000`
+- **Version:** 1.4.0 (update needed).
+- A 32-bit game (as Tokyo Mirage Sessions), Capcom's MT Framework. Its
+  compiler's switch tables (offsets read with an index scaled beforehand)
+  and one ARMv8 CRC32 instruction needed recompiler work; its name entry
+  is the keyboard that runs beside the game (NintendoSDK 4's inline
+  keyboard), which Homeport shows.
+- **PC:** 🟡 In progress, 30 fps (the Switch's rate). Tested (1 January
+  2027): the start-up notices, the title, Create New Character (name,
+  looks, Hunting Style, Hunter Arts), the character saved, the opening in
+  Bherna village with the chief's talk, and walking around the village,
+  all drawn right. Sound plays: music and menu sounds were recorded in
+  the title and menus (the game mixes 5.1, folded to stereo).
+- **Steam Deck:** not tested yet.
+- **Not tested yet:** quests and hunts, the other villages, the Hunter's
+  Hub, local and online play, DLC quests, sound by ear.
+
+---
+
+## Metroid Prime Remastered
+
+- **Title ID:** `010012101468C000`
+- **Version:** 1.0.0 (no update).
+- **PC:** 🟡 In progress, 60 fps. Tested: the opening movie, the title,
+  the main menu, a new file (difficulty choice, first save), the intro text
+  and the landing cutscene on the Frigate Orpheon, and the first minutes of
+  play there (HUD, arm cannon, the lit world).
+  - Loading the first area takes about a minute.
+  - Short hitches the first time new shaders show (made while playing).
+- **Steam Deck:** not tested yet.
+- **Not tested yet:** the rest of the game, sound by ear.
 
 ---
 

@@ -1925,6 +1925,10 @@ fn simd(w: u32) -> Option<Lifted> {
                 (0x1A, 0, 0) => 0,
                 (0x1A, 0, 1) => 1,
                 (0x1B, 1, 0) => 2,
+                // FMULX, as FMUL (it differs only for 0 x infinity: 2, not
+                // NaN), as by element. Metroid Prime Remastered's
+                // CVectorField::ComputeFieldVector (0x82ab4fc).
+                (0x1B, 0, 0) => 2,
                 (0x1F, 1, 0) => 3,
                 (0x19, 0, 0) => 4,
                 (0x19, 0, 1) => 5,
@@ -2011,6 +2015,12 @@ mod tests {
         // fcmeq s0, s1, s2; facge d0, d1, d2
         assert!(lift(0x5e22_e420, 0).code.contains("c->q[1].f[0] == c->q[2].f[0]"));
         assert!(lift(0x7e62_ec20, 0).code.contains("fabs(c->q[1].df[0]) >= fabs(c->q[2].df[0])"));
+    }
+
+    #[test]
+    fn vector_fmulx_is_fmul() {
+        // Metroid Prime Remastered 0x82ab4fc: fmulx v6.4s, v6.4s, v5.4s.
+        assert_eq!(lift(0x4e25_dcc6, 0).code, "swrc_vfp3(c, 6, 6, 5, 2, 0, 1);");
     }
 
     #[test]

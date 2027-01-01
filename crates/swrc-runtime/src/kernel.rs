@@ -193,6 +193,8 @@ impl WakeFlag {
 pub struct Waiter {
     pub tag: u32,
     pub woken: Arc<WakeFlag>,
+    /// A condition-variable waiter's mutex (0 for the other queues).
+    pub lock: u64,
 }
 
 /// Starts a host thread for a guest thread (provided by the host runtime).

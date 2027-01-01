@@ -1922,7 +1922,11 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                         let v = op.data.get(i * ENTRY + TEXTURE_CAPTURE..(i + 1) * ENTRY).unwrap_or(&[]);
                         let w = u32::from_le_bytes(v.get(0..4).and_then(|b| b.try_into().ok()).unwrap_or([0; 4]));
                         let layers = u32::from_le_bytes(v.get(4..8).and_then(|b| b.try_into().ok()).unwrap_or([0; 4]));
-                        ((w & 2 == 0 || (zero_whole && layers == 0)) && t.depth > 1).then_some(t.depth)
+                        // A view of every layer (first 0, count = depth) is
+                        // the whole texture too (Metroid Prime Remastered's
+                        // reflection cube, six faces in one draw).
+                        let all_layers = layers & 0xFFFF == 0 && layers >> 16 >= t.depth;
+                        ((w & 2 == 0 || all_layers || (zero_whole && layers == 0)) && t.depth > 1).then_some(t.depth)
                     };
                     let all: Vec<Option<u32>> = colors
                         .iter()
@@ -1935,7 +1939,7 @@ fn execute_at(c: &mut Exec, ops: &[Op], depth: u32) {
                     1
                 };
                 // SWRC_RTLOG=1: each render target set (address, size, levels, view layer/level, raw view words).
-                if crate::env_flag!("SWRC_RTLOG") {
+                if crate::env_flag!("SWRC_RTLOG") && (crate::envs::var("SWRC_DRAWLOG").is_none() || super::draw::drawlog_now()) {
                     for (i, t) in colors.iter().enumerate() {
                         if let Some(t) = t {
                             let v = op.data.get(i * ENTRY + TEXTURE_CAPTURE..(i + 1) * ENTRY).unwrap_or(&[]);

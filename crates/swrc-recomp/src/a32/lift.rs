@@ -194,6 +194,10 @@ fn lift_op(op: &Op, pc: u32, word: u32) -> R {
             next(wr(d, &format!("{f}({}, {})", rd(rn, pc), rd(rm, pc))))
         }
         Op::Clz { rd: d, rm } => next(wr(d, &format!("swrc_clz32({})", rd(rm, pc)))),
+        Op::Crc32 { rd: d, rn, rm, bytes, c } => {
+            let poly = if c { "0x82F63B78u" } else { "0xEDB88320u" };
+            next(wr(d, &format!("swrc_crc32({}, {}, {bytes}, {poly})", rd(rn, pc), rd(rm, pc))))
+        }
         Op::Extend { signed, op, rd: d, rn, rm, rot } => {
             let v = if rot == 0 { rd(rm, pc) } else { format!("swrc_ror32({}, {rot})", rd(rm, pc)) };
             let add = if rn == 15 { None } else { Some(rd(rn, pc)) };

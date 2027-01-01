@@ -4,6 +4,60 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.26 (2027-01-01)
+
+Five new games: Fire Emblem Engage, Xenoblade Chronicles 2, Donkey Kong
+Country: Tropical Freeze, Monster Hunter Generations Ultimate and Metroid
+Prime Remastered, plus a fix for a rare hang on loading screens and fixes
+for 32-bit games and sound.
+
+- **New: Fire Emblem Engage** (1.0.0, no update needed; DLC optional). 30
+  fps on Windows, as on the Switch; tested from the opening movie and the
+  title through a new game and the prologue to the first fight, and the
+  autosave with Continue. Update 2.0.0, the Expansion Pass content and the
+  Steam Deck aren't tested yet.
+- **New: Xenoblade Chronicles 2** (update 3.0.1 needed; its DLC and Torna
+  ~ The Golden Country optional). 30 fps on Windows, as on the Switch;
+  tested: the title, a new game, the opening movie and the first events
+  with sound and subtitles, the first battle, walking around Argentum, the
+  main menu, saving and continuing. Torna and the Steam Deck aren't tested
+  yet.
+- **New: Donkey Kong Country: Tropical Freeze** (update 1.0.2 needed). 60
+  fps on Windows; tested from the title through a new file and the opening
+  movie (with sound; it can't be skipped the first time) into the first
+  level, Mangrove Cove. Two players and the Steam Deck aren't tested yet.
+- **New: Monster Hunter Generations Ultimate** (update 1.4.0 needed). 30
+  fps on Windows, as on the Switch; tested from the title through a new
+  character (the name is typed in Homeport's keyboard) to the first steps
+  in Bherna village with its opening talk; music and sounds play. Quests,
+  online play and the Steam Deck aren't tested yet.
+- **New: Metroid Prime Remastered** (1.0.0, no update). 60 fps on Windows
+  from the opening movie and the title through a new file into the first
+  minutes on the Frigate Orpheon: the landing cutscene, then walking and
+  shooting on the deck. Loading the first area takes about a minute. Sound
+  by ear and the Steam Deck aren't tested yet.
+- **Fixed a rare hang on a loading screen** (seen in Xenoblade Chronicles
+  2): a thread woken from a wait could miss its turn for a lock, and a game
+  thread waiting for a free file connection was then never woken. Woken
+  threads now get the lock first, in every game.
+- 32-bit games: more of their switch tables and callbacks are found when
+  they are prepared, and the CRC32 instructions work (Monster Hunter
+  Generations Ultimate needed them). **Tokyo Mirage Sessions #FE Encore:**
+  press Prepare again to get one more part of its code converted (it had a
+  CRC32 instruction that would have stopped the game if reached; not seen
+  in our tests).
+- Sound: games that send only their splitters' destinations in an update
+  (not the splitters themselves) keep them. Monster Hunter Generations
+  Ultimate routes every sound this way and was silent.
+- A game that asks for the idle-time detection setting got an empty answer
+  and stopped (Donkey Kong Country: Tropical Freeze at its opening).
+- Graphics: games that map memory into a virtual pool several pieces at a
+  time had every piece after the first read wrong; a render target bound
+  with all of its layers picked one by one now counts as the whole target,
+  so every side of a cube (reflections) is drawn (Metroid Prime Remastered;
+  the Pokémon games, Pikmin 4, Dragon Quest Monsters and Dragon Ball
+  FighterZ use the same path and were checked).
+
 ## 0.4.25 (2026-12-31)
 
 Three new games: Rhythm Heaven Groove, Dragon Quest Monsters: The Withered

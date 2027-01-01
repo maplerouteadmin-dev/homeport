@@ -1169,7 +1169,13 @@ impl Engine {
                         .collect();
                     eprintln!("[splitters] info {n}/{infos} at 0x{at:x} of 0x{:x} is no SNDI: {near:?}", section.len());
                 }
-                return;
+                // Only the splitters that changed are sent (as Ryujinx
+                // reads it): the destinations follow. Monster Hunter
+                // Generations Ultimate counts all its 182 splitters in every
+                // update and sends their destinations alone; stopped here,
+                // its voices (every one goes through a splitter) had none
+                // and the whole game was silent.
+                break;
             }
             let (id, count) = (r32(section, at + 4), r32(section, at + 0xC) as usize);
             let ids: Vec<u32> = (0..count.min(256)).map(|i| r32(section, at + 0x10 + 4 * i)).collect();
@@ -2221,6 +2227,28 @@ mod tests {
                 assert_eq!(eng.destinations.keys().copied().collect::<Vec<_>>(), [0], "{size:#x}");
             }
         }
+    }
+
+    /// The header counts every splitter but only changed ones are sent
+    /// (Monster Hunter Generations Ultimate): the destinations still count.
+    #[test]
+    fn destinations_after_fewer_infos_than_counted() {
+        let mut b = vec![0u8; 0x20];
+        b[..4].copy_from_slice(b"SNDH");
+        b[4..8].copy_from_slice(&182u32.to_le_bytes());
+        b[8..12].copy_from_slice(&2u32.to_le_bytes());
+        for id in 0..2u32 {
+            let mut e = vec![0u8; 0x70];
+            e[..4].copy_from_slice(b"SNDD");
+            e[4..8].copy_from_slice(&id.to_le_bytes());
+            e[8..12].copy_from_slice(&0.5f32.to_le_bytes());
+            e[0x68..0x6C].copy_from_slice(&3u32.to_le_bytes());
+            e[0x6C] = 1;
+            b.extend(e);
+        }
+        let mut eng = Engine::default();
+        eng.update_splitters(&b);
+        assert_eq!([0, 1].map(|d| (eng.destinations[&d].mix, eng.destinations[&d].volumes[0])), [(3, 0.5), (3, 0.5)]);
     }
 
     /// The infos end at a 16-byte boundary in newer revisions; a marker left

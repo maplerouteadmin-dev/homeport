@@ -464,6 +464,9 @@ pub enum Op {
     HalfMul { op: HalfMulOp, x: bool, y: bool, rd: u8, rn: u8, rm: u8, ra: u8 },
     Div { signed: bool, rd: u8, rn: u8, rm: u8 },
     Clz { rd: u8, rm: u8 },
+    /// CRC32{C}{B,H,W} (ARMv8): `bytes` of rm into the accumulator rn;
+    /// `c`: the Castagnoli polynomial.
+    Crc32 { rd: u8, rn: u8, rm: u8, bytes: u8, c: bool },
     /// Sign/zero extend rm rotated right by `rot` bits; rn != 15 adds rn.
     Extend { signed: bool, op: ExtendOp, rd: u8, rn: u8, rm: u8, rot: u8 },
     Rev { op: RevOp, rd: u8, rm: u8 },
@@ -664,6 +667,9 @@ fn misc(w: u32) -> Option<Op> {
         0b001 if op == 0b11 => Some(Op::Clz { rd: r(w, 12), rm: r(w, 0) }),
         0b010 if op == 0b01 => Some(Op::Bx { rm: r(w, 0) }), // BXJ behaves as BX
         0b011 if op == 0b01 => Some(Op::BlxReg { rm: r(w, 0) }),
+        0b100 if op != 0b11 && f(w, 8, 4) == 0 || op != 0b11 && f(w, 8, 4) == 2 => {
+            Some(Op::Crc32 { rd: r(w, 12), rn: r(w, 16), rm: r(w, 0), bytes: 1 << op, c: bit(w, 9) })
+        }
         0b101 => Some(Op::SatArith { op: op as u8, rd: r(w, 12), rn: r(w, 16), rm: r(w, 0) }),
         0b110 if op == 0b11 => Some(Op::System), // ERET
         0b111 if op == 0b01 => Some(Op::Bkpt { imm: (f(w, 8, 12) << 4 | f(w, 0, 4)) as u16 }),
@@ -1784,6 +1790,9 @@ mod tests {
         assert_eq!(d(0xE730_F211), Op::Div { signed: false, rd: 0, rn: 1, rm: 2 });
         // clz r0, r1
         assert_eq!(d(0xE16F_0F11), Op::Clz { rd: 0, rm: 1 });
+        // crc32b r1, r1, r2 (Monster Hunter Generations Ultimate); crc32cw r2, r3, r4
+        assert_eq!(d(0xE101_1042), Op::Crc32 { rd: 1, rn: 1, rm: 2, bytes: 1, c: false });
+        assert_eq!(d(0xE143_2244), Op::Crc32 { rd: 2, rn: 3, rm: 4, bytes: 4, c: true });
         // uxtb r0, r1 / sxth r2, r3, ror #8 / uxtah r0, r1, r2
         assert_eq!(d(0xE6EF_0071), Op::Extend { signed: false, op: ExtendOp::B, rd: 0, rn: 15, rm: 1, rot: 0 });
         assert_eq!(d(0xE6BF_2473), Op::Extend { signed: true, op: ExtendOp::H, rd: 2, rn: 15, rm: 3, rot: 8 });

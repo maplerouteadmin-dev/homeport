@@ -33,6 +33,7 @@ pub struct Change {
 pub const CHANGES: &[Change] = &[
     Change { title_id: "01007ef00011e000", version: 1, since: "0.4.22", what: "a faster mouse camera" },
     Change { title_id: "01007330027ee000", version: 1, since: "0.4.22", what: "the opening movie" },
+    Change { title_id: "0100a9400c9c2000", version: 1, since: "0.4.26", what: "a fix for a possible crash" },
 ];
 
 /// The file in a prepared game's folder: the conversion version it was

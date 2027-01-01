@@ -49,8 +49,11 @@ pub const ARCEUS: u64 = 0x0100_1F50_10DF_A000;
 const LETS_GO_PIKACHU: u64 = 0x0100_03F0_03A3_4000;
 const LETS_GO_EEVEE: u64 = 0x0100_1870_03A3_6000;
 pub const TOKYO_MIRAGE: u64 = 0x0100_A940_0C9C_2000;
+pub const MONSTER_HUNTER_GU: u64 = 0x0100_7700_08DD_8000;
 /// Xenoblade Chronicles 3 (update 3.0.0).
 pub const XENOBLADE_3: u64 = 0x0100_74F0_1326_2000;
+/// Xenoblade Chronicles 2 (update 3.0.1, Torna ~ The Golden Country).
+pub const XENOBLADE_2: u64 = 0x0100_E950_0403_8000;
 
 /// Sid Meier's Civilization VII.
 pub const CIVILIZATION_7: u64 = 0x0100_c360_1518_c000;
@@ -106,6 +109,8 @@ const BRILLIANT_DIAMOND: u64 = 0x0100_0000_11D9_0000;
 const SHINING_PEARL: u64 = 0x0100_18E0_11D9_2000;
 /// Pokémon Mystery Dungeon: Rescue Team DX (Unity).
 const RESCUE_TEAM_DX: u64 = 0x0100_3D20_0BAA_2000;
+/// Fire Emblem Engage (Unity IL2CPP; base 1.0.0).
+const FIRE_EMBLEM_ENGAGE: u64 = 0x0100_A630_1214_E000;
 
 /// One of the collection's programs.
 fn kingdom_hearts_1525(program_id: u64) -> bool {
@@ -135,6 +140,12 @@ const DQM_WITHERED_WORLD: u64 = 0x0100_0F10_21FB_0000;
 /// Dragon Ball FighterZ (Unreal Engine 4, update 1.50). Started from
 /// Pikmin 4's Unreal fixes.
 const DRAGON_BALL_FIGHTERZ: u64 = 0x0100_A250_097F_0000;
+/// Donkey Kong Country: Tropical Freeze (Retro Studios' engine, NintendoSDK
+/// 4.4, update 1.0.2).
+pub const DKC_TROPICAL_FREEZE: u64 = 0x0100_C1F0_051B_6000;
+/// Metroid Prime Remastered (Retro Studios' engine, NintendoSDK 12.3.1,
+/// no update: 1.0.0).
+pub const METROID_PRIME_REMASTERED: u64 = 0x0100_1210_1468_C000;
 
 /// Tomodachi Life: Living the Dream (update 1.0.4).
 pub const TOMODACHI_LIFE: u64 = 0x0100_51F0_207B_2000;
@@ -197,7 +208,7 @@ pub fn set_shader_keys(title: u64) {
         // NVIDIA PC) they stay folded, as they were measured fine there.
         crate::vk::shader::set_unfolded_compute(cfg!(target_os = "linux"));
     }
-    if matches!(title, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA | XENOBLADE_3) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
+    if matches!(title, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA | XENOBLADE_3 | XENOBLADE_2) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
         crate::vk::shader::set_feedback(true);
     }
 }
@@ -491,6 +502,16 @@ pub fn total_memory(program_id: u64) -> u64 {
     } else {
         crate::kernel::layout::TOTAL_MEMORY
     }
+}
+
+/// The largest heap svcSetHeapSize grants (the heap region is 6 GB). Metroid
+/// Prime Remastered's CMemory::InitHeap (0x8053bac) takes the largest heap
+/// it can get (a search up to 6 GB), but its small-block allocator keeps
+/// 32-bit offsets from the heap's start: with 6 GB it handed out a block
+/// 4 GB up (0x201c00000) that a free then sent to the wrong heap. 3.125 GB
+/// is about what a console leaves an application.
+pub fn heap_limit(program_id: u64) -> u64 {
+    if program_id == METROID_PRIME_REMASTERED { 0xC800_0000 } else { u64::MAX }
 }
 
 /// Whether several people take turns on one console in this game (each a
@@ -816,6 +837,25 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::nvn::set_stale_lists(300);
         k.log_line("[quirks] Dragon Quest Monsters: The Withered World: one npad style per controller, millisecond timer, command lists unused for 300 frames freed".to_string());
     }
+    if k.program_id == DKC_TROPICAL_FREEZE {
+        // Retro's CNXJoyCon_NPad::ReadPadState reads a second six-axis
+        // handle whenever the style set has the Joy-Con pair's bit: with
+        // Pro Controller and Joy-Con pair together nn::hid gave one handle
+        // (Full Key's) and the empty second one stopped it (svcBreak in
+        // GetSixAxisSensorStates) at its first controller poll, as Metroid
+        // Prime Remastered.
+        crate::input::single_style();
+        // Its movies (movies/*.mp4, H.264 + AAC; the opening plays while the
+        // first level loads): NMovie takes pictures until none is left.
+        // Paced by the wall clock the same picture came back every time, so
+        // the loop never ended and the game hung on a black screen.
+        crate::movie::set_title_paced(true);
+        // Its renderer (REV4) gives Aux effects in the older parameter
+        // layout, on the final mix too: read as the newer one they had no
+        // buffer and the whole game was silent, as Mario Kart 8 Deluxe.
+        crate::services::audren_engine::set_old_aux_layout(true);
+        k.log_line("[quirks] Donkey Kong Country: Tropical Freeze: one npad style per controller, movie pictures in order with their own times, Aux effects in the older layout".to_string());
+    }
     if k.program_id == DRAGON_BALL_FIGHTERZ {
         // Unreal Engine 4, as Pikmin 4: one npad style per controller (its
         // vibration handles), a millisecond timer for its frame pacing, and
@@ -838,6 +878,40 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // Training drew as a burst of spikes.
         crate::vk::set_buffer_textures(true);
         k.log_line("[quirks] Dragon Ball FighterZ: one npad style per controller, millisecond timer, command lists unused for 300 frames freed, texture view offsets, sparse texture tiles, linear buffer textures".to_string());
+    }
+    if k.program_id == METROID_PRIME_REMASTERED {
+        // NintendoSDK 12.3 (the SDK rule gives 53.313), but its device set-up
+        // (NVNManaged::CDevice::Init, 0x8103b48) wants NVN 55 with a minor
+        // version over 7: otherwise its render thread quits and the main
+        // thread waits for a frame token forever (no picture).
+        crate::nvn::set_api_version_for_game((55, 15), "Metroid Prime Remastered wants NVN 55");
+        // It takes two six-axis handles for a Joy-Con pair and reads the
+        // second whenever the style set has the pair's bit: with Pro
+        // Controller and Joy-Con pair together nn::hid gave one handle (Full
+        // Key's) and the empty second one stopped it (svcBreak in
+        // GetSixAxisSensorStates) at its first controller poll.
+        crate::input::single_style();
+        // Its movie player (NMovie) takes a fresh picture buffer for every
+        // decoder output and keeps each until the picture's time comes:
+        // handed the current picture again and again (about eight times a
+        // frame) it kept them all, ran out of memory in the intro movie and
+        // its NuCachedSource2 read a file into the null page it got.
+        crate::movie::set_title_paced(true);
+        // Its 3D world was black but for emissive bits (lamps, the HUD):
+        // the lighting passes need storage images and the front faces the
+        // other way round (as Xenoblade Chronicles 2's light-probe volumes);
+        // and its sparse textures (virtual pools mapped 64 KB page by page,
+        // Samus's suit among them) had no memory of their own (runs g3, x1-x3).
+        crate::vk::set_storage_images(true);
+        crate::nvn::FLIP_FRONT.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::nvn::VIRTUAL_OWN_MEMORY.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Its reflection cube (128x128x6, R11G11B10) is drawn every frame
+        // with one geometry-shader draw per level that picks the face with
+        // gl_Layer, into a view of all six layers. Rendered as layer 0 only,
+        // faces 1-5 kept whatever the image held, and the gunship and the
+        // metal platforms shone white and rainbow (runs x6, e2; e3 fixed).
+        crate::vk::set_layered_targets(true);
+        k.log_line("[quirks] Metroid Prime Remastered: NVN 55, one npad style per controller, heap up to 3.125 GB, title-paced movie pictures, storage images, front faces flipped, virtual pools with memory of their own, layered render targets".to_string());
     }
     if k.program_id == PIKMIN_4 {
         // Unreal Engine asks for each npad's vibration devices with its
@@ -1089,7 +1163,7 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::vk::set_warp32(true);
         k.log_line("[quirks] Civilization VII: shaders run in subgroups of 32, indirect draws counted on the GPU (SWRC_NO_WARP32=1, SWRC_NO_GPU_INDIRECT=1: off)".to_string());
     }
-    if matches!(k.program_id, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA | XENOBLADE_3) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
+    if matches!(k.program_id, SCARLET | VIOLET | ARCEUS | LEGENDS_ZA | XENOBLADE_3 | XENOBLADE_2) && !crate::env_flag!("SWRC_SV_NO_FEEDBACK") {
         // They skin characters on the GPU with transform feedback: a
         // vertex-only draw under rasterizer discard captures the skinned
         // vertices into buffers the character draws then read. Captures are
@@ -1097,6 +1171,30 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // SWRC_SV_NO_FEEDBACK=1: not captured.
         crate::vk::shader::set_feedback(true);
         k.log_line("[quirks] transform feedback captured (SWRC_SV_NO_FEEDBACK=1: off)".to_string());
+    }
+    if k.program_id == XENOBLADE_2 {
+        // Xenoblade Chronicles 3's engine, five years younger, and the same
+        // fixes (see XENOBLADE_3 below for each one's story). Without the
+        // exact depth EQUAL and stencil views every lit surface of the
+        // opening was covered in maze-like moiré patterns (run fb1 against
+        // fb2); kept updates order its bone-matrix writers, and the pools
+        // the GPU writes are imported where memory is copied (a Steam Deck).
+        crate::nvn::exact_depth_equal();
+        crate::vk::set_stencil_views(true);
+        crate::vk::updates::set_kept_updates(true);
+        crate::vk::set_import_written(true);
+        // Its ambient light picks each pixel's light probes from a buffer of
+        // probe indices (R32G32_UINT) that the probe volumes fill: each
+        // volume marks the stencil through its back faces, then writes its
+        // index through its front faces, keeping count in a storage image
+        // (imageLoad/imageStore). Every lit pass after it builds on that
+        // light: without storage images those draws were skipped, and with
+        // the front faces taken the wrong way round (nvn::FLIP_FRONT) no
+        // pixel passed both; either way the whole 3D world was black but for
+        // rim light.
+        crate::vk::set_storage_images(true);
+        crate::nvn::FLIP_FRONT.store(true, std::sync::atomic::Ordering::Relaxed);
+        k.log_line("[quirks] Xenoblade Chronicles 2: depth EQUAL kept exact, stencil sampled through stencil views, updates kept back, pools the GPU writes imported where memory is copied, storage images, front faces flipped".to_string());
     }
     if k.program_id == XENOBLADE_3 {
         // Its deferred lighting is one full-screen triangle per material
@@ -1546,6 +1644,20 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         crate::vk::set_plain_flat_textures(true);
         k.log_line("[quirks] FF XV Pocket Edition: the handheld controls stay connected when docked, no forced anisotropy on single-level textures".to_string());
     }
+    if k.program_id == FIRE_EMBLEM_ENGAGE {
+        // Unity (IL2CPP), as Theatrhythm and Shining Pearl: one npad style
+        // per controller (it asks for vibration devices with the style
+        // set), and no forced anisotropy on single-level textures (its
+        // colour-grading strips).
+        crate::input::single_style();
+        crate::vk::set_plain_flat_textures(true);
+        // Its opening movie (Unity's VideoPlayer, VP9) keeps its own clock,
+        // as Theatrhythm's: after a stall it flushed, sought to the next
+        // keyframe (3.5 s) and took no picture again; the game stopped on
+        // the ring at frame ~395. Pictures in order with their own times.
+        crate::movie::set_title_paced(true);
+        k.log_line("[quirks] Fire Emblem Engage: one npad style per controller, no forced anisotropy on single-level textures, movie pictures in order with their own times".to_string());
+    }
     if k.program_id == GROOVE_COASTER_FP {
         // Unity asks for each npad's vibration devices with its style set,
         // which nn::hid asserts holds one style (Sports Story, also Unity,
@@ -1887,6 +1999,17 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // empty one, every start without a save stopped at that question.
         crate::services::fs::set_foreign_saves_must_exist(true);
         k.log_line("[quirks] Unicorn Overlord: the demo's save is only found if there is one".to_string());
+    }
+    if k.program_id == MONSTER_HUNTER_GU {
+        // The hunter's name is typed with the keyboard that runs beside the
+        // game (made at start, shown on the name screen).
+        crate::services::inline_keyboard::set(true);
+        // Its renderer (REV4) gives Aux effects in the older parameter
+        // layout, as Mario Kart 8 Deluxe's: it mixes the whole game itself
+        // and returns it through the one on the final mix (no voices), which
+        // read as the newer layout had no buffer: no sound at all.
+        crate::services::audren_engine::set_old_aux_layout(true);
+        k.log_line("[quirks] Monster Hunter Generations Ultimate: inline keyboard, Aux effects in the older layout".to_string());
     }
     if k.program_id == TOMODACHI_LIFE {
         // It offers to transfer the demo's save when it can open one, as

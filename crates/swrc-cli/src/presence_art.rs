@@ -24,6 +24,7 @@ pub const ART: &[(u64, &str)] = &[
     (0x0100606026f12000, "https://art.gametdb.com/switch/coverM/US/BUCVA.jpg"), // Final Fantasy Resonance
     (0x0100dca0064a6000, "https://art.gametdb.com/switch/coverM/US/AG3JA.jpg"), // Luigi's Mansion 3
     (0x010055d009f78000, "https://art.gametdb.com/switch/coverM/US/ANVYA.jpg"), // Fire Emblem: Three Houses
+    (0x0100a6301214e000, "https://art.gametdb.com/switch/coverM/US/AYFNA.jpg"), // Fire Emblem Engage
     (0x0100a3900c3e2000, "https://art.gametdb.com/switch/coverM/US/ARUUA.jpg"), // Paper Mario: The Origami King
     (0x0100ecd018ebe000, "https://art.gametdb.com/switch/coverM/US/A9QDA.jpg"), // Paper Mario: The Thousand-Year Door
     (0x0100eb500d92e000, "https://art.gametdb.com/switch/coverM/US/ATXBA.jpg"), // Groove Coaster: Wai Wai Party!!!!
@@ -63,6 +64,7 @@ pub const ART: &[(u64, &str)] = &[
     (0x010099c022b96000, "https://art.gametdb.com/switch/coverM/US/BN84A.jpg"), // Super Mario Galaxy
     (0x0100fd8022daa000, "https://art.gametdb.com/switch/coverM/US/BPDLA.jpg"), // Super Mario Galaxy 2
     (0x010074f013262000, "https://art.gametdb.com/switch/coverM/US/AZ3HA.jpg"), // Xenoblade Chronicles 3
+    (0x0100e95004038000, "https://art.gametdb.com/switch/coverM/US/ADENB.jpg"), // Xenoblade Chronicles 2
     (0x010015e00a1f8000, "https://art.gametdb.com/switch/coverM/US/AECZA.jpg"), // Golf Story
     (0x01006b601380e000, "https://art.gametdb.com/switch/coverM/US/A2JYA.jpg"), // Kirby's Return to Dream Land Deluxe
     (0x0100f2c0115b6000, "https://art.gametdb.com/switch/coverM/US/AXN7A.jpg"), // The Legend of Zelda: Tears of the Kingdom
@@ -74,5 +76,8 @@ pub const ART: &[(u64, &str)] = &[
     (0x010081b01777c000, "https://art.gametdb.com/switch/coverM/US/A7QPA.jpg"), // Theatrhythm Final Bar Line
     (0x0100d9f01d474000, "https://art.gametdb.com/switch/coverM/US/BFLTA.jpg"), // Rhythm Heaven Groove
     (0x01000f1021fb0000, "https://art.gametdb.com/switch/coverM/US/BNDYA.jpg"), // Dragon Quest Monsters: The Withered World
+    (0x0100770008dd8000, "https://art.gametdb.com/switch/coverM/US/AAB7B.jpg"), // Monster Hunter Generations Ultimate
     (0x0100a250097f0000, "https://art.gametdb.com/switch/coverM/US/AM5WA.jpg"), // Dragon Ball FighterZ
+    (0x0100c1f0051b6000, "https://art.gametdb.com/switch/coverM/US/AFWTA.jpg"), // Donkey Kong Country: Tropical Freeze
+    (0x010012101468c000, "https://art.gametdb.com/switch/coverM/US/A3SDA.jpg"), // Metroid Prime Remastered
 ];

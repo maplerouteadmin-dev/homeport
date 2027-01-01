@@ -458,10 +458,12 @@ pub(super) fn jump_table_with(img: &Image, a: u64, bound: &dyn Fn(u64, u8) -> Op
                     break;
                 }
                 if writes(&i.op).is_some_and(|r| r == ry || r == rt) || matches!(i.op, Op::B { .. } | Op::Bx { .. } | Op::BlxReg { .. }) {
-                    return None;
+                    break;
                 }
             }
-            let (ld, rx) = found?;
+            let Some((ld, rx)) = found else {
+                return scaled_offsets(img, a, rt, ry, bound, shape).or_else(|| scaled_offsets(img, a, ry, rt, bound, shape));
+            };
             let base = adr_before(img, ld, rt)?;
             let bound = switch_bound(img, ld, rx);
             if shape {
@@ -491,11 +493,84 @@ pub(super) fn jump_table_with(img: &Image, a: u64, bound: &dyn Fn(u64, u8) -> Op
     }
 }
 
+/// `lsl rS, rX, #2; adr rT, table; ldr rY, [rS, rT]; add pc, rY, rT`: a
+/// table of offsets from its start read with an index scaled beforehand
+/// (Monster Hunter Generations Ultimate's rtld). `a` is the `add pc`; `rt`
+/// is taken as the table register and `ry` as the loaded offset.
+fn scaled_offsets(img: &Image, a: u64, rt: u8, ry: u8, bound: &dyn Fn(u64, u8) -> Option<u32>, shape: bool) -> Option<Vec<u64>> {
+    let mut ld = None;
+    for k in 1..=16u64 {
+        let p = a.checked_sub(4 * k)?;
+        let i = dec(img, p)?;
+        if let Op::Mem {
+            load: true,
+            size: Size::Word,
+            rt: dst,
+            addr: Addr { rn, offset: Offset::Reg { rm, shift: Shift::Lsl, amount: 0, sub: false }, pre: true, writeback: false },
+            ..
+        } = i.op
+            && dst == ry
+            && (rn == rt || rm == rt)
+        {
+            ld = Some((p, if rn == rt { rm } else { rn }));
+            break;
+        }
+        if writes(&i.op).is_some_and(|r| r == ry || r == rt) || matches!(i.op, Op::B { .. } | Op::Bx { .. } | Op::BlxReg { .. }) {
+            return None;
+        }
+    }
+    let (ld, rs) = ld?;
+    if rs == rt || rs >= 15 {
+        return None;
+    }
+    let base = adr_within(img, ld, rt, 16)?;
+    // The scaling `lsl rS, rX, #2` a few instructions before the load.
+    let mut n = None;
+    let mut scaled = false;
+    for k in 1..=16u64 {
+        let p = ld.checked_sub(4 * k)?;
+        let i = dec(img, p)?;
+        if let Op::Dp { op: DpOp::Mov, s: false, rd, operand: Operand::Reg { rm: rx, shift: Shift::Lsl, amount: 2 }, .. } = i.op
+            && rd == rs
+            && i.cond == super::decode::AL
+            && rx < 15
+        {
+            n = bound(p, rx);
+            scaled = true;
+            break;
+        }
+        if writes(&i.op).is_some_and(|r| r == rs) || matches!(i.op, Op::B { .. } | Op::Bx { .. } | Op::BlxReg { .. }) {
+            break;
+        }
+    }
+    // (With no scaling seen, as when the scaled index comes from the stack,
+    // only the table's shape can tell.)
+    if !scaled && !shape {
+        return None;
+    }
+    if shape {
+        let mut ts = super::switches::offsets_by_shape(img, base)?;
+        ts.truncate(n.map_or(super::switches::MAX_SHAPE_CASES, |n| n as usize));
+        return Some(ts);
+    }
+    let n = n?;
+    let mut out = Vec::new();
+    for k in 0..n as u64 {
+        let off = img.read_u32(base + 4 * k)?;
+        let t = (base as u32).wrapping_add(off) as u64;
+        if t & 3 != 0 || !img.in_text(t) {
+            return None;
+        }
+        out.push(t);
+    }
+    Some(out)
+}
+
 /// The core register an instruction writes, for the common forms.
 pub(super) fn writes(op: &Op) -> Option<u8> {
     match *op {
         Op::Dp { op, rd, .. } if !op.is_test() => Some(rd),
-        Op::Movw { rd, .. } | Op::Movt { rd, .. } | Op::Clz { rd, .. } | Op::Extend { rd, .. } => Some(rd),
+        Op::Movw { rd, .. } | Op::Movt { rd, .. } | Op::Clz { rd, .. } | Op::Crc32 { rd, .. } | Op::Extend { rd, .. } => Some(rd),
         Op::Mul { rd, .. } | Op::Bfx { rd, .. } | Op::Bfi { rd, .. } => Some(rd),
         Op::Mem { load: true, rt, .. } => Some(rt),
         _ => None,
@@ -505,7 +580,12 @@ pub(super) fn writes(op: &Op) -> Option<u8> {
 /// The address `adr rt, label` (add/sub rt, pc, #imm) sets within the eight
 /// instructions before `a`.
 fn adr_before(img: &Image, a: u64, rt: u8) -> Option<u64> {
-    for k in 1..=8u64 {
+    adr_within(img, a, rt, 8)
+}
+
+/// `adr_before` looking up to `n` instructions back.
+fn adr_within(img: &Image, a: u64, rt: u8, n: u64) -> Option<u64> {
+    for k in 1..=n {
         let p = a.checked_sub(4 * k)?;
         let i = dec(img, p)?;
         match i.op {
@@ -557,7 +637,10 @@ fn code_pointers(img: &Image, f: &Function) -> Vec<u64> {
                 consider((a as u32).wrapping_add(8).wrapping_add(value) as u64, &mut out);
                 lit[rd as usize] = None;
             }
-            Op::Dp { rd, .. } if rd < 15 => lit[rd as usize] = None,
+            // (Compares write no register: `cmp` between the load and the
+            // add keeps the literal, as in Monster Hunter Generations
+            // Ultimate's sdk.)
+            Op::Dp { op, rd, .. } if rd < 15 && !op.is_test() => lit[rd as usize] = None,
             _ => {}
         }
     }
@@ -676,6 +759,32 @@ pub(crate) mod tests {
             raw: mem.clone(),
             mem,
         }
+    }
+
+    #[test]
+    fn pc_relative_pointer_with_a_compare_in_between() {
+        // 0x1000 ldr r0, [pc, #8]; cmp r6, #0; add r0, pc, r0; bx lr
+        // 0x1010 .word 4 (0x1010 + 4 = 0x1014)
+        // 0x1014 push {r4, lr}; pop {r4, pc}
+        let words = [0xE59F_0008, 0xE356_0000, 0xE08F_0000, 0xE12F_FF1E, 4, 0xE92D_4010, 0xE8BD_8010];
+        let img = image_at(0x1000, &words);
+        let prog = analyze(&img, &Config::default());
+        assert!(prog.functions.contains_key(&0x1014), "{:?}", prog.functions.keys().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn offset_table_read_with_a_scaled_index() {
+        // Monster Hunter Generations Ultimate's rtld:
+        // 0x1000 cmp r1, #2; bxhi lr; lsl r1, r1, #2; add r3, pc, #4
+        // 0x1010 ldr r1, [r1, r3]; add pc, r1, r3
+        // 0x1018 .word 0xc, 0x10, 0x14 (from 0x1018)
+        // 0x1024 bx lr (x3)
+        let words = [
+            0xE351_0002, 0x812F_FF1E, 0xE1A0_1101, 0xE28F_3004, 0xE791_1003, 0xE081_F003, 0xc, 0x10, 0x14, 0xE12F_FF1E,
+            0xE12F_FF1E, 0xE12F_FF1E,
+        ];
+        let img = image_at(0x1000, &words);
+        assert_eq!(jump_table(&img, 0x1014), Some(vec![0x1024, 0x1028, 0x102c]));
     }
 
     #[test]

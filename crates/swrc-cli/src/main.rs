@@ -5267,6 +5267,7 @@ const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     ("01006a800016e000", include_str!("../../../games/01006a800016e000.recomp.toml")),
     ("01008f6008c5e000", include_str!("../../../games/01008f6008c5e000.recomp.toml")),
     ("010093801237c000", include_str!("../../../games/010093801237c000.recomp.toml")),
+    ("010012101468c000", include_str!("../../../games/010012101468c000.recomp.toml")),
     ("0100c9c00e25c000", include_str!("../../../games/0100c9c00e25c000.recomp.toml")),
     ("0100c3601518c000", include_str!("../../../games/0100c3601518c000.recomp.toml")),
     ("0100bde00862a000", include_str!("../../../games/0100bde00862a000.recomp.toml")),
@@ -5275,6 +5276,7 @@ const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     ("010068f00aa78000", include_str!("../../../games/010068f00aa78000.recomp.toml")),
     ("0100bc0018138000", include_str!("../../../games/0100bc0018138000.recomp.toml")),
     ("010074f013262000", include_str!("../../../games/010074f013262000.recomp.toml")),
+    ("0100e95004038000", include_str!("../../../games/0100e95004038000.recomp.toml")),
     // Pokémon: Let's Go, Pikachu! (addresses of update 1.0.2's code).
     ("010003f003a34000", include_str!("../../../games/010003f003a34000.recomp.toml")),
     // Let's Go, Eevee! (the same code, its own build's addresses).
@@ -5325,10 +5327,14 @@ const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     ("0100b7c00933a000", include_str!("../../../games/0100b7c00933a000.recomp.toml")),
     // Theatrhythm Final Bar Line (Unity, as Sports Story).
     ("010081b01777c000", include_str!("../../../games/010081b01777c000.recomp.toml")),
+    // Fire Emblem Engage (Unity IL2CPP, as Theatrhythm).
+    ("0100a6301214e000", include_str!("../../../games/0100a6301214e000.recomp.toml")),
     // Dragon Quest Monsters: The Withered World (Unreal Engine, as Pikmin 4).
     ("01000f1021fb0000", include_str!("../../../games/01000f1021fb0000.recomp.toml")),
     // Dragon Ball FighterZ (Unreal Engine 4, as Pikmin 4).
     ("0100a250097f0000", include_str!("../../../games/0100a250097f0000.recomp.toml")),
+    // Donkey Kong Country: Tropical Freeze (a switch the analysis cut short).
+    ("0100c1f0051b6000", include_str!("../../../games/0100c1f0051b6000.recomp.toml")),
 ];
 
 /// The built-in settings for the game whose ExeFS is `input` (its title id

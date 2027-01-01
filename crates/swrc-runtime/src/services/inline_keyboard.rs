@@ -61,6 +61,14 @@ const TEXT_UNITS: usize = 0x3F4 / 2;
 const UTF8: usize = 0x488;
 const CALC_SIZE: usize = 0x4EC;
 
+// NintendoSDK 4.x's CALC request (Monster Hunter Generations Ultimate):
+// 0x4A0 bytes of InlineCalcArg with the command word; its appear settings
+// are 0x48 bytes, at 0x24.
+const OLD_APPEAR_ARG: usize = 0x24;
+const OLD_TEXT: usize = 0x6C;
+const OLD_UTF8: usize = 0x460;
+const OLD_CALC_SIZE: usize = 0x4A4;
+
 // Replies.
 const FINISHED_INITIALIZE: u32 = 0;
 const CHANGED_STATE: u32 = 1;
@@ -94,6 +102,9 @@ pub struct Inline {
     /// Counts what was asked of the player, so that an answer that comes
     /// after the game hid the keyboard is dropped.
     asked: u64,
+    /// The game speaks NintendoSDK 4.x's form (OLD_CALC_SIZE): OK is told
+    /// with the keyboard already going away, as that keyboard did.
+    old: bool,
 }
 
 /// What the applet does after a request.
@@ -172,7 +183,16 @@ impl Inline {
         self.reply(kind, &changed);
         let mut decided = bytes;
         decided.extend_from_slice(&len.to_le_bytes());
+        if self.old {
+            // (Monster Hunter Generations Ultimate kept the name field open
+            // when told OK with the keyboard still shown.)
+            self.state = DISAPPEARING;
+        }
         self.reply(if self.utf8 { DECIDED_ENTER_UTF8 } else { DECIDED_ENTER }, &decided);
+        if self.old {
+            // ... and then gone (it dimmed the screen and waited for this).
+            self.enter(HIDDEN);
+        }
     }
 
     /// A request the game pushed.
@@ -187,19 +207,24 @@ impl Inline {
                 self.changed_string_v2 = d.get(4) != Some(&0);
                 Next::Nothing
             }
-            CALC if d.len() >= CALC_SIZE => self.calc(d),
+            CALC if d.len() >= CALC_SIZE => self.calc(d, APPEAR_ARG, TEXT, UTF8),
+            CALC if d.len() >= OLD_CALC_SIZE => {
+                self.old = true;
+                self.calc(d, OLD_APPEAR_ARG, OLD_TEXT, OLD_UTF8)
+            }
             _ => Next::Nothing,
         }
     }
 
-    fn calc(&mut self, d: &[u8]) -> Next {
+    /// `appear_arg`, `text`, `utf8`: where those are in this SDK's request.
+    fn calc(&mut self, d: &[u8], appear_arg: usize, text: usize, utf8: usize) -> Next {
         let flags = u64::from_le_bytes(d[FLAGS..FLAGS + 8].try_into().unwrap());
         if flags & UTF8_MODE != 0 {
-            self.utf8 = d[UTF8] != 0;
+            self.utf8 = d[utf8] != 0;
         }
         if flags & INPUT_TEXT != 0 {
             let units: Vec<u16> = (0..TEXT_UNITS)
-                .map(|i| u16::from_le_bytes([d[TEXT + 2 * i], d[TEXT + 2 * i + 1]]))
+                .map(|i| u16::from_le_bytes([d[text + 2 * i], d[text + 2 * i + 1]]))
                 .take_while(|u| *u != 0)
                 .collect();
             self.text = String::from_utf16_lossy(&units);
@@ -210,7 +235,7 @@ impl Inline {
             self.reply(FINISHED_INITIALIZE, &[1]);
         }
         if flags & DISAPPEAR != 0 {
-            if self.state == SHOWN {
+            if self.state == SHOWN || self.state == DISAPPEARING {
                 self.enter(DISAPPEARING);
                 self.enter(HIDDEN);
                 self.asked += 1;
@@ -222,8 +247,8 @@ impl Inline {
             self.asked += 1;
             // AppearArg: the keyboard's kind, the characters not allowed,
             // the longest and the shortest text.
-            let disabled = u32_at(d, APPEAR_ARG + 0x1C);
-            let max = match u32_at(d, APPEAR_ARG + 0x20) as usize {
+            let disabled = u32_at(d, appear_arg + 0x1C);
+            let max = match u32_at(d, appear_arg + 0x20) as usize {
                 0 => 500,
                 n => n.min(500),
             };
@@ -231,9 +256,11 @@ impl Inline {
                 self.asked,
                 crate::swkbd::Prompt {
                     initial: self.text.clone(),
-                    min_len: (u32_at(d, APPEAR_ARG + 0x24) as usize).min(max),
+                    // (-1: no shortest length, as Monster Hunter Generations
+                    // Ultimate sends it.)
+                    min_len: ((u32_at(d, appear_arg + 0x24) as i32).max(0) as usize).min(max),
                     max_len: max,
-                    numeric: u32_at(d, APPEAR_ARG) == 1,
+                    numeric: u32_at(d, appear_arg) == 1,
                     no_space: disabled & 2 != 0,
                     no_digits: disabled & 0x40 != 0,
                     ..Default::default()
@@ -381,6 +408,27 @@ mod tests {
         assert_eq!(kinds(&mut k), [(SHOWN, DECIDED_ENTER_UTF8, 0x7D8)]);
         k.answer(n, None);
         assert_eq!(kinds(&mut k), [(SHOWN, DECIDED_CANCEL, 0)]);
+    }
+
+    #[test]
+    fn sdk4_calc_requests() {
+        let mut d = vec![0u8; OLD_CALC_SIZE];
+        d[0] = CALC as u8;
+        d[FLAGS..FLAGS + 8].copy_from_slice(&(INITIALIZE | APPEAR | INPUT_TEXT).to_le_bytes());
+        for (i, u) in "Hunter".encode_utf16().enumerate() {
+            d[OLD_TEXT + 2 * i..OLD_TEXT + 2 * i + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        d[OLD_APPEAR_ARG + 0x20] = 10;
+        d[OLD_APPEAR_ARG + 0x24..OLD_APPEAR_ARG + 0x28].copy_from_slice(&(-1i32).to_le_bytes());
+        let mut k = Inline::default();
+        let Next::Ask(n, p) = k.request(&d) else { panic!() };
+        assert_eq!((p.initial.as_str(), p.min_len, p.max_len), ("Hunter", 0, 10));
+        assert_eq!(kinds(&mut k)[0], (HIDDEN, FINISHED_INITIALIZE, 1));
+        // OK: told with the keyboard going away, then gone.
+        k.answer(n, Some("Rathalos".into()));
+        let r = kinds(&mut k);
+        assert_eq!(r[0].1, CHANGED_STRING);
+        assert_eq!(&r[1..], [(DISAPPEARING, DECIDED_ENTER, 0x3F0), (HIDDEN, CHANGED_STATE, 0)]);
     }
 
     #[test]

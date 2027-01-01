@@ -373,6 +373,11 @@ fn regs(op: &Op) -> String {
             r(rd);
             r(rm)
         }
+        Op::Crc32 { rd, rn, rm, .. } => {
+            r(rd);
+            r(rn);
+            r(rm)
+        }
         Op::Extend { rd, rn, rm, .. } => {
             r(rd);
             r(rm);

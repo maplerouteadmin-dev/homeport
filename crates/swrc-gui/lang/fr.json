@@ -1964,6 +1964,7 @@
  "An update improved this game: choose More, then {}": "Une mise à jour a amélioré ce jeu : choisissez Plus, puis {}",
  "a faster mouse camera": "une caméra à la souris plus rapide",
  "the opening movie": "la vidéo d'introduction",
+ "a fix for a possible crash": "une correction d'un plantage possible",
  "Show the game I'm playing on Discord": "Afficher sur Discord le jeu auquel je joue",
  "While a game plays, Discord shows \"Playing\" with the game's name, its box art and how long you've played, when the Discord app runs on this computer. Nothing else is sent. You can also hide it in Discord (Activity Privacy).": "Pendant une partie, Discord affiche « Joue à » avec le nom du jeu, sa jaquette et ton temps de jeu, si l'application Discord est ouverte sur cet ordinateur. Rien d'autre n'est envoyé. Tu peux aussi le masquer dans Discord (Confidentialité de l'activité).",
  "Discord shows the game you play, from the next game you start.": "Discord affichera le jeu auquel tu joues, dès la prochaine partie lancée.",

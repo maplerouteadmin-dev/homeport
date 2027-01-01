@@ -1,0 +1,15 @@
+# Xenoblade Chronicles 2 3.0.1: recompile settings, used by `swrc recomp` for
+# this title id.
+#
+# As in Xenoblade Chronicles 3, rows of small functions that end in a call
+# that never returns ran on into the functions after them: 8.5 million
+# instructions lifted and one 91 MB .c file. With this: 6.1 million, 600 MB
+# of C, largest file 33 MB.
+end_at_starts = true
+
+# A switch whose bounds check (`sub w8, w9, #1; cmp w8, #0x21; b.ls`) sits
+# above another switch's (`cmp w8, #3; b.hi`) was read as 4 entries instead
+# of 34 (0x845b008, at the title screen and the start of a new game): the
+# game stopped at its 33rd and 34th cases. With live_index the check counts
+# only on the register that still holds the index.
+live_index = true

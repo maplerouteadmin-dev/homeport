@@ -1,0 +1,10 @@
+# Fire Emblem Engage 1.0.0 (base v0): recompile settings, used by `swrc recomp`
+# for this title id.
+#
+# A Unity (IL2CPP) game, as Theatrhythm Final Bar Line and Shining Pearl: its
+# C# methods end with a call to a throw helper that never returns, padded
+# with nops to the next method, which often only the method tables point at.
+end_at_starts = true
+end_at_padded_starts = true
+# Its relocation tables' data offsets read as code addresses.
+scan_skips_relocs = true

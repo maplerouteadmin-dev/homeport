@@ -55,6 +55,12 @@ pub fn set_heap_size(k: &mut Kernel, size: u64) -> KResult<u64> {
     if !size.is_multiple_of(HEAP_ALIGN) || size > heap_max {
         return Err(result::INVALID_SIZE);
     }
+    // Over the application's memory (a per-game limit, quirks.rs): the
+    // resource limit's answer, which nn::os::SetMemoryHeapSize returns as
+    // out of memory instead of stopping.
+    if size > crate::quirks::heap_limit(k.program_id) {
+        return Err(result::LIMIT_REACHED);
+    }
     let cur = k.heap_size;
     if size > cur {
         k.mem.map(heap_base + cur, size - cur, state::HEAP, perm::RW)?;

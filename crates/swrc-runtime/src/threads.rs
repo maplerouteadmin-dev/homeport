@@ -153,7 +153,8 @@ fn wait_log(g: &Guard, cpu: &Cpu, imm: u32, us: u64) {
         let mut v: Vec<_> = map.iter().collect();
         v.sort_by_key(|(_, (_, t))| std::cmp::Reverse(*t));
         eprintln!("[waits] frames {}-{}:", *start, frame);
-        for ((t, imm, site), (n, total)) in v.iter().take(14) {
+        let top = crate::envs::var("SWRC_WAITLOG_TOP").and_then(|v| v.parse().ok()).unwrap_or(14);
+        for ((t, imm, site), (n, total)) in v.iter().take(top) {
             eprintln!(
                 "  thread {t:x} svc 0x{imm:x}: {:.2} ms/frame in {:.1} waits/frame, from {:x} < {:x} < {:x} < {:x}",
                 *total as f64 / 1000.0 / frames,
@@ -382,12 +383,32 @@ fn dispatch_inner(g: &mut Guard, cv: &Condvar, cpu: &mut Cpu, imm: u32) -> bool 
             if let Some(q) = g.cv_waiters.get_mut(&x[0]) {
                 // As Horizon: a count of 0 or less wakes them all.
                 let n = if count <= 0 { q.len() } else { (count as usize).min(q.len()) };
-                for w in q.drain(..n) {
-                    w.woken.wake();
-                }
+                let woken: Vec<Waiter> = q.drain(..n).collect();
                 if q.is_empty() {
                     g.cv_waiters.remove(&x[0]);
                     let _ = g.mem.store_u32(x[0], 0);
+                }
+                // Queued on a held mutex: first in line, in the order they
+                // waited, ahead of threads already queued there. Horizon
+                // queues them by priority, after their equals; here that
+                // left a thread already queued to free a second session
+                // first, see one free and not signal (lost 1 burst in 3 in
+                // the test below, more than only waking them).
+                let mut placed: Vec<(u64, usize)> = Vec::new();
+                for w in woken {
+                    if let Some(w) = hand_mutex(g, w) {
+                        let at = match placed.iter_mut().find(|(a, _)| *a == w.lock) {
+                            Some((_, n)) => {
+                                *n += 1;
+                                *n - 1
+                            }
+                            None => {
+                                placed.push((w.lock, 1));
+                                0
+                            }
+                        };
+                        g.mutex_waiters.entry(w.lock).or_default().insert(at, w);
+                    }
                 }
             }
             cpu.x[0] = 0;
@@ -568,10 +589,54 @@ fn unlock(g: &mut Guard, addr: u64) -> result::KResult<()> {
     Ok(())
 }
 
+/// SWRC_OLD_CV_SIGNAL=1: a signalled condition-variable waiter is only woken
+/// and takes its mutex back itself, as before 0.4.26.
+fn old_cv_signal() -> bool {
+    crate::env_flag!("SWRC_OLD_CV_SIGNAL")
+}
+
+/// Wakes a condition-variable waiter as Horizon does (KConditionVariable::
+/// Signal, mesosphere): in the same step it gets its mutex, or is queued on
+/// it with "has waiters" set, so the holder's unlock hands it over. Only
+/// woken, it had to come back and queue for the mutex itself; meanwhile the
+/// holder unlocked without a system call and other threads took the mutex
+/// first. Guest code that signals only when a list goes from empty to
+/// non-empty then lost wakeups: nn::sf's HipcSimpleClientSessionManager
+/// (Deallocate signals one waiter only when no session was free) left a
+/// second waiter in Allocate with a free session (Xenoblade 2 stood on
+/// "Loading"). Gives the waiter back when it is to be queued on the held
+/// mutex (the caller puts it first in line).
+fn hand_mutex(g: &mut Guard, w: Waiter) -> Option<Waiter> {
+    if old_cv_signal() {
+        w.woken.wake();
+        return None;
+    }
+    let addr = w.lock;
+    loop {
+        let cur = match g.mem.load_u32(addr) {
+            Ok(v) => v,
+            // The waiter takes it itself (and sees the error) after waking.
+            Err(_) => break,
+        };
+        if cur == 0 {
+            if g.mem.cas_u32(addr, 0, w.tag) == Ok(0) {
+                break;
+            }
+            continue;
+        }
+        if cur & HAS_WAITERS == 0 && g.mem.cas_u32(addr, cur, cur | HAS_WAITERS) != Ok(cur) {
+            continue;
+        }
+        return Some(w);
+    }
+    w.woken.wake();
+    None
+}
+
 /// Queues the caller on `addr` and blocks until `unlock` hands it the mutex.
 fn wait_for_ownership(g: &mut Guard, cpu: &mut Cpu, addr: u64, tag: u32) -> bool {
     let woken = Arc::new(WakeFlag::default());
-    g.mutex_waiters.entry(addr).or_default().push_back(Waiter { tag, woken: woken.clone() });
+    g.mutex_waiters.entry(addr).or_default().push_back(Waiter { tag, woken: woken.clone(), lock: 0 });
     match block(g, &woken.cv, None, |_| woken.is_set()) {
         Wake::Ready => true,
         _ => {
@@ -631,7 +696,7 @@ fn wait_for_address(g: &mut Guard, cpu: &mut Cpu, addr: u64, ty: u32, value: u32
         return;
     }
     let woken = Arc::new(WakeFlag::default());
-    g.arb_waiters.entry(addr).or_default().push_back(Waiter { tag: 0, woken: woken.clone() });
+    g.arb_waiters.entry(addr).or_default().push_back(Waiter { tag: 0, woken: woken.clone(), lock: 0 });
     let rc = match block(g, &woken.cv, deadline(timeout), |_| woken.is_set()) {
         Wake::Ready => 0,
         Wake::TimedOut => {
@@ -704,7 +769,7 @@ fn wait_process_wide_key(g: &mut Guard, cpu: &mut Cpu, mutex: u64, key: u64, tag
     // signal, and this one would sleep forever (Animal Crossing 3.0.3's
     // loader threads hung at start this way; Project Dodo, MIT, kernel.cpp).
     let woken = Arc::new(WakeFlag::default());
-    g.cv_waiters.entry(key).or_default().push_back(Waiter { tag, woken: woken.clone() });
+    g.cv_waiters.entry(key).or_default().push_back(Waiter { tag, woken: woken.clone(), lock: mutex });
     let _ = g.mem.store_u32(key, 1);
     if let Err(e) = unlock(g, mutex) {
         if let Some(q) = g.cv_waiters.get_mut(&key) {
@@ -727,6 +792,14 @@ fn wait_process_wide_key(g: &mut Guard, cpu: &mut Cpu, mutex: u64, key: u64, tag
                     let _ = g.mem.store_u32(key, 0);
                 }
             }
+            // Signalled and queued on the mutex, but out of time first: off
+            // that queue too (an unlock then finds no one and frees it).
+            if let Some(q) = g.mutex_waiters.get_mut(&mutex) {
+                q.retain(|w| !Arc::ptr_eq(&w.woken, &woken));
+                if q.is_empty() {
+                    g.mutex_waiters.remove(&mutex);
+                }
+            }
             // As on Horizon, a timed-out wait does not re-acquire the mutex:
             // the caller locks it itself (nn::os and libnx both do).
             cpu.x[0] = result::TIMED_OUT as u64;
@@ -737,7 +810,12 @@ fn wait_process_wide_key(g: &mut Guard, cpu: &mut Cpu, mutex: u64, key: u64, tag
             return;
         }
     };
-    // Re-acquire the mutex.
+    // Signalled: the mutex is its own already (`hand_mutex`). Otherwise
+    // (SWRC_OLD_CV_SIGNAL, a mutex it couldn't read) it takes it back here.
+    if g.mem.load_u32(mutex).is_ok_and(|v| v & !HAS_WAITERS == tag) {
+        cpu.x[0] = rc as u64;
+        return;
+    }
     loop {
         let cur = match g.mem.load_u32(mutex) {
             Ok(v) => v,
@@ -905,5 +983,178 @@ mod tests {
             assert_eq!(c.x[0], 0);
             gone(0x7115);
         });
+    }
+    /// SignalProcessWideKey gives the woken thread its mutex as Horizon does:
+    /// queued on it when held (so the holder's unlock must hand it over and
+    /// nobody can take the mutex first), or its own at once when free.
+    /// Only woken, it lost the race for the mutex to a thread that then saw
+    /// nothing to signal (Xenoblade 2's fs session pool, stuck on "Loading").
+    #[test]
+    fn a_signalled_waiter_is_handed_its_mutex() {
+        const LOCK: u64 = MEM + 0x100;
+        const KEY: u64 = MEM + 0x104;
+        const W: u32 = 0x1111;
+        const S: u32 = 0x2222;
+        let k = kernel();
+        let cv = Condvar::new();
+        for held in [true, false] {
+            k.lock().mem.store_u32(LOCK, W).unwrap();
+            thread::scope(|s| {
+                let waiter = s.spawn(|| {
+                    let mut c = cpu(0x7116, [LOCK, KEY, W as u64, -1i64 as u64]);
+                    assert!(dispatch(&mut k.lock(), &cv, &mut c, 0x1C));
+                    assert_eq!(c.x[0], 0);
+                    let v = k.lock().mem.load_u32(LOCK).unwrap();
+                    assert_eq!(v & !HAS_WAITERS, W, "back with its mutex");
+                });
+                wait_until("it waits", || !k.lock().cv_waiters.is_empty());
+                let mut g = k.lock();
+                assert_eq!(g.mem.load_u32(LOCK).unwrap(), 0, "the wait let the mutex go");
+                if held {
+                    g.mem.store_u32(LOCK, S).unwrap();
+                }
+                let mut c = cpu(0x7117, [KEY, 1, 0, 0]);
+                assert!(dispatch(&mut g, &cv, &mut c, 0x1D));
+                let signalled = g.mem.load_u32(LOCK).unwrap();
+                if held {
+                    // The holder can't unlock without the kernel: its unlock
+                    // hands the mutex over.
+                    let mut c = cpu(0x7117, [LOCK, 0, 0, 0]);
+                    assert!(dispatch(&mut g, &cv, &mut c, 0x1B));
+                }
+                let unlocked = g.mem.load_u32(LOCK).unwrap();
+                drop(g);
+                if held {
+                    assert_eq!(signalled, S | HAS_WAITERS, "queued on the held mutex");
+                } else {
+                    assert_eq!(signalled, W, "the free mutex is its own at once");
+                }
+                assert_eq!(unlocked, W, "the waiter owns the mutex");
+                waiter.join().unwrap();
+            });
+        }
+    }
+    /// nn::sf's client session pool, as Xenoblade 2 runs it: Allocate waits
+    /// on a condition variable while no session is free; Deallocate signals
+    /// one waiter, and only when none was free before. Mutexes are taken and
+    /// let go without the kernel where the word allows (as nn::os does). With
+    /// only a wake-up (SWRC_OLD_CV_SIGNAL) the woken thread could lose the
+    /// mutex to a second Deallocate, which then saw a free session and didn't
+    /// signal: a waiter slept with a session free, and once the others had
+    /// nothing more to load, nobody woke it (the game stood on "Loading").
+    /// Counts the bursts of work that ended with a thread left asleep so.
+    fn lost_wakeups(threads: u64, bursts: u64, rounds: u64, sessions: u32, hold_us: u64) -> u64 {
+        const LOCK: u64 = MEM + 0x200;
+        const KEY: u64 = MEM + 0x204;
+        const FREE: u64 = MEM + 0x208;
+        let k = kernel();
+        let cv = Condvar::new();
+        let base = k.lock().mem.host_base() as usize;
+        let word = |a: u64| unsafe { std::sync::atomic::AtomicU32::from_ptr((base + a as usize) as *mut u32) };
+        word(FREE).store(sessions, Ordering::SeqCst);
+        let (arrived, burst) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
+        let svc = |c: &mut Cpu, imm: u32, x: [u64; 4]| {
+            c.x[..4].copy_from_slice(&x);
+            assert!(dispatch(&mut k.lock(), &cv, c, imm));
+        };
+        let lock = |c: &mut Cpu, tag: u32| loop {
+            let v = match word(LOCK).compare_exchange(0, tag, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return,
+                Err(v) => v,
+            };
+            if v & HAS_WAITERS == 0 && word(LOCK).compare_exchange(v, v | HAS_WAITERS, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                continue;
+            }
+            svc(c, 0x1A, [(v & !HAS_WAITERS) as u64, LOCK, tag as u64, 0]);
+            if word(LOCK).load(Ordering::SeqCst) & !HAS_WAITERS == tag {
+                return;
+            }
+        };
+        let unlock = |c: &mut Cpu, tag: u32| {
+            if word(LOCK).compare_exchange(tag, 0, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                svc(c, 0x1B, [LOCK, 0, 0, 0]);
+            }
+        };
+        let spin = |us: u64| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_micros(us) {
+                std::hint::spin_loop();
+            }
+        };
+        thread::scope(|s| {
+            for t in 0..threads {
+                let (lock, unlock, svc, spin, arrived, burst) = (&lock, &unlock, &svc, &spin, &arrived, &burst);
+                s.spawn(move || {
+                    let tag = 0x100 + t as u32;
+                    let mut c = cpu(0x7200 + t, [0; 4]);
+                    for b in 0..bursts {
+                        for r in 0..rounds {
+                            // Allocate
+                            lock(&mut c, tag);
+                            while word(FREE).load(Ordering::SeqCst) == 0 {
+                                svc(&mut c, 0x1C, [LOCK, KEY, tag as u64, -1i64 as u64]);
+                                if word(LOCK).load(Ordering::SeqCst) & !HAS_WAITERS != tag {
+                                    lock(&mut c, tag);
+                                }
+                            }
+                            word(FREE).fetch_sub(1, Ordering::SeqCst);
+                            unlock(&mut c, tag);
+                            spin(hold_us * ((r + t) % 3));
+                            // Deallocate
+                            lock(&mut c, tag);
+                            if word(FREE).fetch_add(1, Ordering::SeqCst) == 0 {
+                                svc(&mut c, 0x1D, [KEY, 1, 0, 0]);
+                            }
+                            unlock(&mut c, tag);
+                        }
+                        arrived.fetch_add(1, Ordering::SeqCst);
+                        while burst.load(Ordering::SeqCst) == b {
+                            thread::yield_now();
+                        }
+                    }
+                });
+            }
+            let mut lost = 0;
+            let mut c = cpu(0x72ff, [0; 4]);
+            for b in 1..=bursts {
+                let mut last = (0, Instant::now());
+                while arrived.load(Ordering::SeqCst) < threads * b {
+                    thread::sleep(Duration::from_micros(200));
+                    let n = arrived.load(Ordering::SeqCst);
+                    if n != last.0 {
+                        last = (n, Instant::now());
+                    } else if last.1.elapsed() > Duration::from_millis(300) {
+                        // Stuck with sessions free: wake every waiter.
+                        lost += 1;
+                        svc(&mut c, 0x1D, [KEY, 0, 0, 0]);
+                        last = (n, Instant::now());
+                    }
+                }
+                burst.store(b, Ordering::SeqCst);
+            }
+            lost
+        })
+    }
+
+    #[test]
+    fn a_session_pool_loses_no_wakeup() {
+        let lost = lost_wakeups(8, 200, 30, 2, 5);
+        assert_eq!(lost, 0, "bursts that left a waiter asleep with a session free");
+    }
+
+    /// SWRC_POOL_STRESS=threads,bursts,rounds,sessions,hold_us: the lost
+    /// wake-ups of a longer run (cargo test -- --ignored; with
+    /// SWRC_OLD_CV_SIGNAL=1 for the behaviour before 0.4.26).
+    #[test]
+    #[ignore]
+    fn session_pool_stress() {
+        let v: Vec<u64> = std::env::var("SWRC_POOL_STRESS")
+            .unwrap_or("12,1000,30,3,5".into())
+            .split(',')
+            .map(|x| x.parse().unwrap())
+            .collect();
+        let lost = lost_wakeups(v[0], v[1], v[2], v[3] as u32, v[4]);
+        eprintln!("lost wake-ups: {lost} of {} bursts", v[1]);
+        assert_eq!(lost, 0);
     }
 }
