@@ -244,6 +244,12 @@ pub fn scripted(frame: u64) -> Option<Held> {
                         .collect(),
                     );
                 }
+                // "HANDHELD 1" / "HANDHELD 0": the console mode (tests).
+                match l.trim() {
+                    "HANDHELD 1" => crate::graphics::set_handheld(true),
+                    "HANDHELD 0" => crate::graphics::set_handheld(false),
+                    _ => {}
+                }
                 if l.trim() == "DELTASCAN" {
                     crate::nvn::DELTA_AT.store(PRESENTED.load(std::sync::atomic::Ordering::Relaxed) + 2, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -769,6 +775,8 @@ pub struct HidWriter {
     last_generation: u64,
     /// The star pointer's mode last logged: 1 sensor, 2 none (0: not yet).
     pointer_mode: u8,
+    /// L + left stick tilting was logged.
+    tilt_said: bool,
 }
 
 impl HidWriter {
@@ -852,7 +860,15 @@ impl HidWriter {
             {
                 use button::*;
                 aim.stick = r;
-                sample = Some((b & !(L | STICK_R_LEFT | STICK_R_UP | STICK_R_RIGHT | STICK_R_DOWN), l, [0, 0]));
+                // ... and the left stick tilts the controller (Ray Surfing,
+                // the Star Ball: the Galaxy games steer those by tilt).
+                aim.tilt = l;
+                let sticks = STICK_L_LEFT | STICK_L_UP | STICK_L_RIGHT | STICK_L_DOWN | STICK_R_LEFT | STICK_R_UP | STICK_R_RIGHT | STICK_R_DOWN;
+                if l != [0, 0] && !self.tilt_said {
+                    self.tilt_said = true;
+                    eprintln!("[pointer] L + left stick: the controller is tilted (steers Ray Surfing and the Star Ball)");
+                }
+                sample = Some((b & !(L | sticks), [0, 0], [0, 0]));
             }
             let npad = shmem + NPAD + player as u64 * NPAD_ENTRY;
             // SWRC_HANDHELD_ONLY: player 1 is only the handheld controls (debugging).
@@ -948,6 +964,12 @@ impl HidWriter {
                     )
                 {
                     let m = if pointer || (real && r == [0, 0]) { aim } else { MotionIn { stick: r, ..Default::default() } };
+                    // The Galaxy games ask for the console held upright in
+                    // handheld mode (Ray Surfing's "basic position"); lying
+                    // flat, that step never passed (Steam Deck).
+                    if pointer && !self.motion[1].upright && !crate::env_flag!("SWRC_FLAT_HANDHELD") {
+                        self.motion[1] = Motion { axes: UPRIGHT, upright: true, ..Default::default() };
+                    }
                     self.motion[1].write(mem, handheld, m, &[SIXAXIS_HANDHELD]);
                 }
             }
@@ -966,6 +988,11 @@ struct Motion {
     last: Option<Instant>,
     /// A real sensor's axes at the start, in the world (`pose_from_gravity`).
     frame: Option<[[f32; 3]; 3]>,
+    /// The stick's tilt now, radians: [roll right, front down].
+    tilt: [f32; 2],
+    /// The console's own sensor (star pointer titles): it starts upright
+    /// (UPRIGHT), and a real sensor's pose is taken as it is.
+    upright: bool,
 }
 
 impl Default for Motion {
@@ -976,6 +1003,8 @@ impl Default for Motion {
             cur: LifoCursor::default(),
             last: None,
             frame: None,
+            tilt: [0.0; 2],
+            upright: false,
         }
     }
 }
@@ -1032,6 +1061,10 @@ struct MotionIn {
     pointer: [f32; 2],
     /// Gravity from a real sensor, to start from the controller's real pose.
     gravity: Option<[f32; 3]>,
+    /// Left stick deflection held as a tilt (star pointer, L held): right
+    /// tips the right side down, up tips the front down; back level when
+    /// let go.
+    tilt: [i32; 2],
 }
 
 /// The controller's axes in the world for a sensor feeling `g` (in G, its
@@ -1053,6 +1086,33 @@ fn pose_from_gravity(g: [f32; 3]) -> Option<[[f32; 3]; 3]> {
     Some(std::array::from_fn(|i| [right[i], fwd[i], up[i]]))
 }
 
+/// Largest tilt by the stick, radians (45 degrees), and how fast it moves.
+const TILT_MAX: f32 = std::f32::consts::FRAC_PI_4;
+const TILT_SPEED: f32 = 4.0;
+
+/// `axes` (rows: the controller's axes in the world) tipped front down by
+/// `tilt[1]` about the world's right, then rolled right by `tilt[0]`
+/// about the world's forward (toward the screen): the same steering
+/// whether the controller lies flat pointing at the screen or the console
+/// is held upright.
+fn tilted(axes: [[f32; 3]; 3], tilt: [f32; 2]) -> [[f32; 3]; 3] {
+    if tilt == [0.0, 0.0] {
+        return axes;
+    }
+    let (sr, cr) = tilt[0].sin_cos();
+    let (sp, cp) = tilt[1].sin_cos();
+    axes.map(|v| {
+        // Front down: about x by -tilt[1] (forward goes below the horizon).
+        let v = [v[0], v[1] * cp + v[2] * sp, v[2] * cp - v[1] * sp];
+        // Roll right: about y by tilt[0] (right goes down).
+        [v[0] * cr + v[2] * sr, v[1], v[2] * cr - v[0] * sr]
+    })
+}
+
+/// The console held upright in front of the player (handheld mode): x
+/// right, its top edge (y) up, its face (z) toward the player.
+const UPRIGHT: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]];
+
 impl Motion {
     /// Turns the controller by the stick's deflection over the time since
     /// the last sample, then appends a sample to each of `lifos`.
@@ -1069,10 +1129,17 @@ impl Motion {
             && let Some(g) = input.gravity
         {
             self.frame = pose_from_gravity(g);
+            // The console's own sensor: the console is where it really is
+            // (a Steam Deck held upright is a console held upright).
+            if self.upright
+                && let Some(f) = self.frame
+            {
+                self.axes = f;
+            }
         }
         let turned = match self.frame {
-            Some(c) => std::array::from_fn(|j| (0..3).map(|i| input.turned[i] * c[i][j]).sum()),
-            None => input.turned,
+            Some(c) if !self.upright => std::array::from_fn(|j| (0..3).map(|i| input.turned[i] * c[i][j]).sum()),
+            _ => input.turned,
         };
         let stick = input.stick;
         let speed = crate::envs::var("SWRC_STICK_GYRO_SPEED").and_then(|v| v.parse::<f32>().ok()).unwrap_or_else(|| {
@@ -1125,8 +1192,28 @@ impl Motion {
             let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
             self.axes = [x, y, z];
         }
+        // The stick's tilt on top (MotionIn::tilt), eased toward the
+        // deflection so a key press tips it over a fifth of a second.
+        let target = [input.tilt[0] as f32 / STICK_MAX as f32 * TILT_MAX, input.tilt[1] as f32 / STICK_MAX as f32 * TILT_MAX];
+        let mut tilt_rate = [0.0f32; 2];
+        for ((t, g), r) in self.tilt.iter_mut().zip(target).zip(tilt_rate.iter_mut()) {
+            let step = (g - *t).clamp(-TILT_SPEED * dt, TILT_SPEED * dt);
+            *t += step;
+            if dt > 0.0 {
+                *r = step / dt / std::f32::consts::TAU;
+            }
+        }
+        // About the world's right (front down) and forward (roll right),
+        // as the sensor reads it about its own axes.
+        let w = [-tilt_rate[1], tilt_rate[0], 0.0];
+        let own: [f32; 3] = std::array::from_fn(|i| w[0] * self.axes[i][0] + w[1] * self.axes[i][1] + w[2] * self.axes[i][2]);
+        let rate: [f32; 3] = std::array::from_fn(|i| rate[i] + own[i]);
+        for (t, w) in self.turned.iter_mut().zip(own) {
+            *t += w * dt;
+        }
+        let axes = tilted(self.axes, self.tilt);
         // Gravity as the controller feels it, in G.
-        let accel = [-self.axes[0][2], -self.axes[1][2], -self.axes[2][2]];
+        let accel = [-axes[0][2], -axes[1][2], -axes[2][2]];
         let cur = &mut self.cur;
         if !cur.connected {
             for &off in lifos {
@@ -1140,7 +1227,7 @@ impl Motion {
         state.extend_from_slice(&(cur.sampling * 2).to_le_bytes());
         state.extend_from_slice(&((dt * 1e9) as i64).to_le_bytes());
         state.extend_from_slice(&cur.sampling.to_le_bytes());
-        for f in accel.iter().chain(&rate).chain(&self.turned).chain(self.axes.iter().flatten()) {
+        for f in accel.iter().chain(&rate).chain(&self.turned).chain(axes.iter().flatten()) {
             state.extend_from_slice(&f.to_le_bytes());
         }
         // Attributes: connected.
@@ -1371,6 +1458,28 @@ mod tests {
     /// A game without full controllers or Joy-Con pairs (Pokémon: Let's Go,
     /// styles 0x5a) has none for any player: a second controller plugged in
     /// takes nothing away from player 1's handheld controls.
+    #[test]
+    fn the_left_stick_tilts_the_star_pointer_controller() {
+        let flat = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        // Rolled right: the right side (x) goes down; gravity's reaction
+        // shows on +x as on a real controller rolled right.
+        let a = tilted(flat, [0.5, 0.0]);
+        assert!(a[0][2] < -0.4 && a[1] == flat[1]);
+        // Front down: y points below the horizon.
+        let a = tilted(flat, [0.0, 0.5]);
+        assert!(a[1][2] < -0.4 && a[0] == flat[0]);
+        let mut mem = GuestMemory::new().unwrap();
+        let shm = 0x10_0000;
+        mem.map(shm, 0x40000, state::SHARED, perm::RW).unwrap();
+        let mut m = Motion::default();
+        for _ in 0..30 {
+            m.write(&mut mem, shm, MotionIn { tilt: [STICK_MAX, 0], ..Default::default() }, &[SIXAXIS_HANDHELD]);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(m.tilt[0] > 0.5, "{:?}", m.tilt);
+        assert!(m.axes == flat, "the pointer's own pose stays");
+    }
+
     #[test]
     fn single_joy_con_titles_have_no_full_controllers() {
         let cfg = NpadConfig { style_set: Some(0x5a), ids: Some(vec![0x20, 0, 1]), ..Default::default() };

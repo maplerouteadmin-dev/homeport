@@ -384,6 +384,33 @@ const PAD_BUTTONS: [(&str, gilrs::Button); 16] = [
     ("Right", gilrs::Button::DPadRight),
 ];
 
+/// An SDL-read pad's buttons as bits in PAD_BUTTONS' order.
+fn sdl_buttons(p: &crate::gyro::SdlPad) -> u32 {
+    use gilrs::Button as G;
+    PAD_BUTTONS.iter().enumerate().fold(0, |acc, (i, (_, b))| {
+        let down = match b {
+            G::South => p.buttons[0],
+            G::East => p.buttons[1],
+            G::West => p.buttons[2],
+            G::North => p.buttons[3],
+            G::Select => p.buttons[4],
+            G::Start => p.buttons[6],
+            G::LeftThumb => p.buttons[7],
+            G::RightThumb => p.buttons[8],
+            G::LeftTrigger => p.buttons[9],
+            G::RightTrigger => p.buttons[10],
+            G::DPadUp => p.buttons[11],
+            G::DPadDown => p.buttons[12],
+            G::DPadLeft => p.buttons[13],
+            G::DPadRight => p.buttons[14],
+            G::LeftTrigger2 => p.axes[4] > 0.5,
+            G::RightTrigger2 => p.axes[5] > 0.5,
+            _ => false,
+        };
+        if down { acc | 1 << i } else { acc }
+    })
+}
+
 fn pad_button(name: &str) -> Option<gilrs::Button> {
     PAD_BUTTONS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
 }
@@ -885,6 +912,8 @@ pub struct Devices {
     pad_presses: Vec<(gilrs::GamepadId, gilrs::Button)>,
     /// A controller connected or went away since the pads were last listed.
     pads_changed: bool,
+    /// The buttons last seen through SDL (gyro::sdl_pad), for presses.
+    sdl_held: Vec<(gilrs::GamepadId, u32)>,
     /// Debug page: a screenshot was asked for; what the last action said.
     pub screenshot_requested: bool,
     /// Game > Report a problem here was chosen: the window keeps this
@@ -1064,6 +1093,7 @@ impl Devices {
             pads: Vec::new(),
             pad_presses: Vec::new(),
             pads_changed: false,
+            sdl_held: Vec::new(),
             screenshot_requested: false,
             problem_requested: false,
             game_note: String::new(),
@@ -1256,7 +1286,38 @@ impl Devices {
                 _ => {}
             }
         }
+        // Pads read through SDL (their sensor is on): presses from there.
+        let mut held = Vec::new();
+        for (id, _) in &self.pads {
+            let Some(p) = self.sdl_pad_of(*id) else { continue };
+            let now = sdl_buttons(&p);
+            let before = self.sdl_held.iter().find(|(i, _)| i == id).map_or(0, |(_, b)| *b);
+            for (i, (_, button)) in PAD_BUTTONS.iter().enumerate() {
+                if now & !before & (1 << i) != 0 {
+                    self.pad_presses.push((*id, *button));
+                    any = true;
+                }
+            }
+            if now != before {
+                any = true;
+            }
+            held.push((*id, now));
+        }
+        self.sdl_held = held;
         any
+    }
+
+    /// The state SDL reads for pad `id`, when SDL reads that pad's sensor.
+    fn sdl_pad_of(&self, id: gilrs::GamepadId) -> Option<crate::gyro::SdlPad> {
+        let g = self.gilrs.as_ref()?;
+        let ids = |i: gilrs::GamepadId| Some((g.gamepad(i).vendor_id()?, g.gamepad(i).product_id()?));
+        let (vendor, product) = ids(id)?;
+        // SDL reads one pad: of two alike, the first place's.
+        let first = self.pads.iter().map(|(i, _)| *i).find(|i| ids(*i) == Some((vendor, product)));
+        if first.is_some_and(|f| f != id) {
+            return None;
+        }
+        crate::gyro::sdl_pad(vendor, product)
     }
 
     /// Between the window's turns (which come once a refresh, or once a
@@ -1390,6 +1451,19 @@ impl Devices {
         let Some(g) = self.gilrs.as_ref() else { return (0, (0, 0), (0, 0)) };
         let pad = g.gamepad(id);
         let map = self.pad_setting(index).mapping();
+        if let Some(p) = self.sdl_pad_of(id) {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("swrc: controller \"{}\": buttons and sticks read through SDL (its motion sensor is on)", self.pads[index].1.name);
+            }
+            let held = sdl_buttons(&p);
+            let buttons = map
+                .iter()
+                .filter(|(_, k)| PAD_BUTTONS.iter().position(|(_, b)| b == k).is_some_and(|i| held & (1 << i) != 0))
+                .fold(0, |acc, (bit, _)| acc | bit);
+            let a = |i: usize| crate::display::stick_axis(p.axes[i]);
+            return (buttons, (a(0), a(1)), (a(2), a(3)));
+        }
         let buttons = map.iter().filter(|(_, k)| pad.is_pressed(*k)).fold(0, |acc, (bit, _)| acc | bit);
         let axis = |a| pad.axis_data(a).map(|d| crate::display::stick_axis(d.value())).unwrap_or(0);
         (
@@ -1641,6 +1715,9 @@ impl Devices {
                 _ => return false,
             };
             self.gilrs.as_ref().is_some_and(|g| g.gamepad(*id).is_pressed(other))
+                || self.sdl_pad_of(*id).is_some_and(|p| {
+                    PAD_BUTTONS.iter().position(|(_, b)| *b == other).is_some_and(|i| sdl_buttons(&p) & (1 << i) != 0)
+                })
         });
         if self.keyboard_open {
             self.keyboard_input(&pad_presses);

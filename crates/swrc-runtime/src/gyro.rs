@@ -101,6 +101,40 @@ pub fn take_mouse() -> [f32; 2] {
     std::mem::take(&mut *MOUSE.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// The buttons and sticks of the controller whose sensor SDL reads, as
+/// SDL reads them. Turning its sensor on changes how some controllers
+/// report: a DualSense or DualShock 4 over Bluetooth switches to its full
+/// reports (the only ones with motion data), and Windows' own reading of
+/// the pad (gilrs, devices.rs) then sees no more input until the
+/// controller is switched off. devices.rs takes this pad's state from here
+/// instead while it is fresh.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SdlPad {
+    pub vendor: u16,
+    pub product: u16,
+    /// SDL_GamepadButton order: south, east, west, north, back, guide,
+    /// start, left stick, right stick, left shoulder, right shoulder,
+    /// d-pad up, down, left, right.
+    pub buttons: [bool; 15],
+    /// Left x, left y, right x, right y (up and right positive, -1..1),
+    /// left trigger, right trigger (0..1).
+    pub axes: [f32; 6],
+}
+
+static PAD: Mutex<Option<(SdlPad, u64)>> = Mutex::new(None);
+
+fn set_pad(pad: Option<SdlPad>) {
+    *PAD.lock().unwrap_or_else(|e| e.into_inner()) = pad.map(|p| (p, now_ms()));
+}
+
+/// The state of the controller SDL reads with `vendor`:`product`, if it
+/// was read in the last half second.
+pub fn sdl_pad(vendor: u16, product: u16) -> Option<SdlPad> {
+    let g = PAD.lock().unwrap_or_else(|e| e.into_inner());
+    let (p, at) = (*g)?;
+    (p.vendor == vendor && p.product == product && now_ms().saturating_sub(at) < 500).then_some(p)
+}
+
 /// Starts the sensor threads (once).
 pub fn start() {
     if STARTED.swap(true, Ordering::Relaxed) || crate::env_flag!("SWRC_NO_GYRO") {
@@ -162,6 +196,13 @@ fn fake(script: Vec<FakeStep>, file: Option<String>) {
             feed("SWRC_FAKE_GYRO", rate, dt, Some([0.0, -1.0, 0.0]));
         }
     }
+}
+
+/// SDL's axis values (y down positive) to -1..1 with up positive, and
+/// triggers to 0..1.
+pub fn sdl_axes(raw: [i16; 6]) -> [f32; 6] {
+    let f = |v: i16| (v as f32 / 32767.0).clamp(-1.0, 1.0);
+    [f(raw[0]), -f(raw[1]), f(raw[2]), -f(raw[3]), f(raw[4]).max(0.0), f(raw[5]).max(0.0)]
 }
 
 /// SDL's frame (x right, y up out of the face, z toward the player; rad/s,
@@ -267,6 +308,11 @@ mod sdl {
         enable: unsafe extern "C" fn(*mut c_void, c_int, bool) -> bool,
         data: unsafe extern "C" fn(*mut c_void, c_int, *mut f32, c_int) -> bool,
         name: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+        button: unsafe extern "C" fn(*mut c_void, c_int) -> bool,
+        axis: unsafe extern "C" fn(*mut c_void, c_int) -> i16,
+        vendor: unsafe extern "C" fn(*mut c_void) -> u16,
+        product: unsafe extern "C" fn(*mut c_void) -> u16,
+        connection: unsafe extern "C" fn(*mut c_void) -> c_int,
     }
 
     fn candidates() -> Vec<std::path::PathBuf> {
@@ -291,7 +337,22 @@ mod sdl {
             let hint: libloading::Symbol<unsafe extern "C" fn(*const c_char, *const c_char) -> bool> = lib.get(b"SDL_SetHint\0").ok()?;
             // No window of SDL's own; Steam's controllers stay Steam's (SDL
             // would take the Deck's controls out of Steam's lizard mode).
+            // A DualSense or DualShock 4 over Bluetooth sends motion data
+            // only in its full reports, and SDL's switch to them is one
+            // way: Windows' own reading of the pad (Homeport's menus, the
+            // game's buttons through gilrs) then sees nothing until the
+            // controller is switched off and on. So no Bluetooth sensor
+            // for them unless SWRC_BT_GYRO=1 (then devices.rs reads the
+            // pad through SDL while the game runs); over USB the reports
+            // stay the same and the sensor works.
+            let bt_gyro = crate::env_flag!("SWRC_BT_GYRO");
+            let enhanced = if bt_gyro { c"auto" } else { c"0" };
+            eprintln!(
+                "[gyro] PlayStation controllers over Bluetooth: motion sensor {}",
+                if bt_gyro { "on (SWRC_BT_GYRO=1; the pad stays in its full report mode until switched off)" } else { "off (their report mode is left alone; USB ones have it; SWRC_BT_GYRO=1: on)" }
+            );
             for (k, val) in [
+                (c"SDL_JOYSTICK_ENHANCED_REPORTS", enhanced),
                 (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
                 (c"SDL_JOYSTICK_HIDAPI_STEAMDECK", c"0"),
                 (c"SDL_JOYSTICK_HIDAPI_STEAM", c"0"),
@@ -319,6 +380,11 @@ mod sdl {
                 enable: f!("SDL_SetGamepadSensorEnabled"),
                 data: f!("SDL_GetGamepadSensorData"),
                 name: f!("SDL_GetGamepadName"),
+                button: f!("SDL_GetGamepadButton"),
+                axis: f!("SDL_GetGamepadAxis"),
+                vendor: f!("SDL_GetGamepadVendor"),
+                product: f!("SDL_GetGamepadProduct"),
+                connection: f!("SDL_GetGamepadConnectionState"),
                 _lib: lib,
             })
         }
@@ -328,7 +394,7 @@ mod sdl {
         let Some(api) = (unsafe { load() }) else { return };
         eprintln!("[gyro] SDL 3 loaded: controllers with a motion sensor aim the pointer");
         let mut seen: Vec<u32> = Vec::new();
-        let mut pad: Option<(*mut c_void, String)> = None;
+        let mut pad: Option<(*mut c_void, String, u16, u16)> = None;
         let mut scan = Instant::now() - Duration::from_secs(10);
         let mut last = Instant::now();
         loop {
@@ -355,10 +421,22 @@ mod sdl {
                             if p.is_null() { "controller".to_string() } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
                         };
                         let gyro = unsafe { (api.has_sensor)(g, SENSOR_GYRO) };
-                        eprintln!("[gyro] SDL controller \"{name}\": motion sensor {}", if gyro { "yes" } else { "no" });
+                        let (vendor, product) = unsafe { ((api.vendor)(g), (api.product)(g)) };
+                        let link = match unsafe { (api.connection)(g) } {
+                            1 => "wired",
+                            2 => "wireless",
+                            _ => "connection unknown",
+                        };
+                        eprintln!(
+                            "[gyro] SDL controller \"{name}\" ({vendor:04x}:{product:04x}, {link}): motion sensor {}",
+                            if gyro { "yes" } else { "no" }
+                        );
                         if gyro && unsafe { (api.enable)(g, SENSOR_GYRO, true) } {
                             unsafe { (api.enable)(g, SENSOR_ACCEL, true) };
-                            pad = Some((g, name));
+                            eprintln!(
+                                "[gyro] SDL controller \"{name}\": its buttons and sticks are read through SDL too (with its sensor on, a Bluetooth DualSense or DualShock 4 stops reporting to Windows' own controller reading)"
+                            );
+                            pad = Some((g, name, vendor, product));
                             break;
                         }
                         unsafe { (api.close)(g) };
@@ -367,15 +445,19 @@ mod sdl {
             }
             let dt = last.elapsed().as_secs_f32();
             last = Instant::now();
-            if let Some((g, name)) = &pad {
+            if let Some((g, name, vendor, product)) = &pad {
                 let (mut gy, mut ac) = ([0f32; 3], [0f32; 3]);
                 if !unsafe { (api.data)(*g, SENSOR_GYRO, gy.as_mut_ptr(), 3) } {
                     // Unplugged: look again.
                     unsafe { (api.close)(*g) };
                     pad = None;
                     seen.clear();
+                    super::set_pad(None);
                     continue;
                 }
+                let buttons = std::array::from_fn(|i| unsafe { (api.button)(*g, i as c_int) });
+                let raw: [i16; 6] = std::array::from_fn(|i| unsafe { (api.axis)(*g, i as c_int) });
+                super::set_pad(Some(super::SdlPad { vendor: *vendor, product: *product, buttons, axes: super::sdl_axes(raw) }));
                 let has_accel = unsafe { (api.data)(*g, SENSOR_ACCEL, ac.as_mut_ptr(), 3) };
                 let (rate, grav) = super::from_sdl(gy, ac);
                 super::feed(&format!("SDL controller \"{name}\""), rate, dt, has_accel.then_some(grav));
@@ -408,6 +490,12 @@ mod tests {
         // Turning left about the up axis: SDL +y, the Switch's +z.
         let (r, _) = from_sdl([0.0, std::f32::consts::TAU, 0.0], [0.0; 3]);
         assert!((r[2] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn sdl_axes_up_is_positive() {
+        let a = sdl_axes([32767, -32768, -32768, 32767, 32767, 0]);
+        assert_eq!(a, [1.0, 1.0, -1.0, -1.0, 1.0, 0.0]);
     }
 
     #[test]

@@ -219,6 +219,14 @@ pub fn force_docked() {
     FORCE_DOCKED.store(true, Ordering::Relaxed);
 }
 
+/// Switches the console mode while running (live scripts' "HANDHELD 1" /
+/// "HANDHELD 0", for tests).
+pub fn set_handheld(on: bool) {
+    if HANDHELD.swap(on, Ordering::Relaxed) != on {
+        MODE_CHANGES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Whether games are told they are handheld (SWRC_HANDHELD=1 too).
 pub fn handheld() -> bool {
     !FORCE_DOCKED.load(Ordering::Relaxed) && (HANDHELD.load(Ordering::Relaxed) || crate::env_flag!("SWRC_HANDHELD"))

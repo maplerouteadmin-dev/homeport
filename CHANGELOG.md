@@ -4,6 +4,28 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.27 (2027-01-01)
+
+A small fix update for the controls in Super Mario Galaxy.
+
+- **Bluetooth DualSense and DualShock 4 in Super Mario Galaxy 1/2 and Mario
+  Tennis Aces:** the controller gave no input from the game's title screen,
+  and stayed dead in Homeport and other games until it was reconnected
+  (thanks, Danny). Reading its motion sensor switched it, for good, to a
+  report mode Windows doesn't read. Homeport now leaves these controllers
+  as they are over Bluetooth. If yours still gives no input after updating,
+  turn it off and connect it again once. The trade-off: PlayStation
+  controllers over Bluetooth no longer give motion aiming; aim with L +
+  right stick or the mouse instead (over USB, motion aiming still works).
+- **Super Mario Galaxy 1/2, Ray Surfing and the Star Ball without a motion
+  sensor:** hold L and use the left stick (keyboard: Q + W/A/S/D) to tilt
+  the controller (thanks, Ángela). The star pointer (L + right stick), the
+  camera and real motion sensors work as before.
+- **Super Mario Galaxy 1/2 in handheld mode (Steam Deck):** the console's
+  motion now starts from the console held upright, as the game expects, so
+  Ray Surfing's first step ("hold the console upright") can pass. Not yet
+  tested on a real Steam Deck; please tell us how it goes.
+
 ## 0.4.26 (2027-01-01)
 
 Five new games: Fire Emblem Engage, Xenoblade Chronicles 2, Donkey Kong
