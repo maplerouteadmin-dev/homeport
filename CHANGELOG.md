@@ -4,6 +4,18 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.28 (2027-01-01)
+
+A small fix update for Super Mario Galaxy on AMD graphics cards.
+
+- **Super Mario Galaxy 1/2 (and Galaxy in Super Mario 3D All-Stars) on AMD
+  Radeon RX 7000/9000 cards on Windows:** after the opening, the levels
+  and characters were drawn wrongly or not at all (thanks, Danny). AMD's
+  driver doesn't read some of the game's compact 3D data correctly on these
+  cards, so Homeport now converts that data itself there. Fixed, but not
+  yet confirmed on an AMD card: please tell us how it looks. If it makes
+  things worse, `SWRC_VKHLE_EMULATE_SCALED=0` turns the new path off.
+
 ## 0.4.27 (2027-01-01)
 
 A small fix update for the controls in Super Mario Galaxy.

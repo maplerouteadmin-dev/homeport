@@ -805,9 +805,15 @@ Below, each game in more detail.
 - **AMD Radeon on Windows:** up to 0.4.19 the level wasn't drawn after
   the opening and Mario looked broken (AMD's Windows driver can't read
   the compact vertex formats the game uses; from 0.4.20 Homeport reads
-  them as integers and converts them in the shaders). Checked on an
-  NVIDIA PC with that path forced (SWRC_VKHLE_EMULATE_SCALED=1 or 3);
-  waiting for a player with an AMD card to confirm.
+  them as integers and converts them in the shaders). That only covered
+  the two formats the driver leaves out (and its list missed the
+  16-bit three- and four-component ones, the level's positions), and an RX
+  9070 XT still drew no level in 0.4.27: the driver lists the others but
+  reads them wrong. From
+  0.4.28 every such format is read as integers (three-component ones as
+  four-component) on AMD cards whose driver lists only some of them.
+  Checked on an NVIDIA PC with that path forced (SWRC_VKHLE_EMULATE_SCALED=3)
+  and on the Steam Deck; waiting for a player with an AMD card to confirm.
 - **Starting:** every start shows "Initializing system..." while the game
   builds its graphics pipelines: a few seconds, longer the very first
   time. Nothing is left to build during play.

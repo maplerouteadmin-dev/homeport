@@ -2050,20 +2050,62 @@ pub(crate) mod inputs {
 /// one (the fourth value comes from the next bytes; a vec4 input gets 1.0
 /// back in .w). The game is told the SCALED formats it can use.
 ///
-/// Only hosts that lack a format are affected; SWRC_VKHLE_EMULATE_SCALED=1
-/// does it for every SCALED format on any GPU (=3 also treats the
-/// three-component integer formats as missing), to test the path on NVIDIA.
+/// AMD's own driver (Windows) on Radeon RX 7000/9000 says it fetches most
+/// SCALED formats but leaves a few out (B8G8R8_USCALED/SSCALED): those GPUs
+/// have no SCALED or three-component 8/16-bit fetch formats, so the driver
+/// converts them itself. Galaxy there still drew no level and a dark Mario
+/// with only the two missing formats read as integers (0.4.20-0.4.27, RX
+/// 9070 XT, driver 26.12.1), while float-only draws (flags, star bits, 2D)
+/// were right (and the list below missed R16G16B16/R16G16B16A16 SCALED, so
+/// even SWRC_VKHLE_EMULATE_SCALED left the positions to the driver). So on an AMD GPU whose driver has such a partial SCALED list,
+/// every SCALED attribute is read (for the games that ask for it: Galaxy)
+/// as integers, three-component ones as four-component integers (formats
+/// the hardware fetches itself), and converted in the shader: the path
+/// checked on NVIDIA and on the Steam Deck. NVIDIA and RADV (full lists) are unchanged.
+///
+/// SWRC_VKHLE_EMULATE_SCALED=1 does it for every SCALED format on any GPU
+/// (=3 also treats the three-component integer formats as missing), to test
+/// the path on NVIDIA; =0 keeps to the formats the driver leaves out (as
+/// 0.4.27).
 pub(crate) mod vfmt {
     use super::*;
 
-    const SCALED: [i32; 16] = [11, 12, 18, 19, 25, 26, 32, 33, 39, 40, 46, 47, 72, 73, 79, 80];
+    /// Every 8- and 16-bit USCALED/SSCALED format (0.4.20-0.4.27 left out
+    /// R16G16B16 (86, 87) and R16G16B16A16 (93, 94): Galaxy's positions).
+    const SCALED: [i32; 20] = [11, 12, 18, 19, 25, 26, 32, 33, 39, 40, 46, 47, 72, 73, 79, 80, 86, 87, 93, 94];
+
+    fn raw_fetches(f: vk::Format) -> bool {
+        let p = unsafe { inst().instance.get_physical_device_format_properties(inst().physical, f) };
+        p.buffer_features.contains(vk::FormatFeatureFlags::VERTEX_BUFFER)
+    }
+
+    /// Whether the driver's SCALED list is partial on an AMD GPU (see above).
+    pub fn amd_partial() -> bool {
+        let missing = SCALED.iter().filter(|&&r| !raw_fetches(vk::Format::from_raw(r))).count();
+        let vendor = unsafe { inst().instance.get_physical_device_properties(inst().physical) }.vendor_id;
+        vendor == 0x1002 && missing > 0 && missing < SCALED.len()
+    }
+
+    static AMD_NATIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Per game (quirks.rs): on an AMD GPU with a partial SCALED list, read
+    /// SCALED and three-component attributes through native formats.
+    pub fn set_amd_native(on: bool) {
+        AMD_NATIVE.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
 
     fn force() -> u8 {
-        match std::env::var("SWRC_VKHLE_EMULATE_SCALED").ok().as_deref() {
+        static L: OnceLock<u8> = OnceLock::new();
+        *L.get_or_init(|| match std::env::var("SWRC_VKHLE_EMULATE_SCALED").ok().as_deref() {
+            Some("0") => 0,
             Some("1") => 1,
             Some("3") => 3,
+            _ if AMD_NATIVE.load(std::sync::atomic::Ordering::Relaxed) && amd_partial() => {
+                report("AMD driver with a partial list of SCALED vertex formats: SCALED vertex formats are read as integers (three-component ones as four-component) and converted in the shaders (SWRC_VKHLE_EMULATE_SCALED=0: only the formats it leaves out)");
+                3
+            }
             _ => 0,
-        }
+        })
     }
 
     /// 8- or 16-bit format: (components, kind 0..7 = UNORM SNORM USCALED
@@ -2085,6 +2127,16 @@ pub(crate) mod vfmt {
         SCALED.contains(&f.as_raw())
     }
 
+    #[cfg(test)]
+    #[test]
+    fn every_scaled_format_listed() {
+        for r in (9..=50).chain(70..=97) {
+            let (_, kind, _) = info(r).unwrap();
+            assert_eq!(is_scaled(vk::Format::from_raw(r)), kind == 2 || kind == 3, "format {r}");
+        }
+        assert!(is_scaled(vk::Format::R16G16B16_SSCALED) && is_scaled(vk::Format::R16G16B16A16_USCALED));
+    }
+
     fn host_fetches(f: vk::Format) -> bool {
         static CACHE: Mutex<Option<HashMap<i32, bool>>> = Mutex::new(None);
         let r = f.as_raw();
@@ -2095,10 +2147,7 @@ pub(crate) mod vfmt {
         if lvl >= 3 && matches!(info(r), Some((3, 4 | 5, _))) {
             return false;
         }
-        *CACHE.lock().unwrap().get_or_insert_with(HashMap::new).entry(r).or_insert_with(|| {
-            let p = unsafe { inst().instance.get_physical_device_format_properties(inst().physical, f) };
-            p.buffer_features.contains(vk::FormatFeatureFlags::VERTEX_BUFFER)
-        })
+        *CACHE.lock().unwrap().get_or_insert_with(HashMap::new).entry(r).or_insert_with(|| raw_fetches(f))
     }
 
     /// The format read instead, signed, and whether it was widened to four

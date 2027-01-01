@@ -752,6 +752,13 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // Deck) take the first vertex's buffer for 32 or 64 of them and
         // tear Mario and the Toads across the screen.
         crate::vkhle::nonuniform::set(true);
+        // Its GX vertex data comes in SCALED and three-component 8/16-bit
+        // formats. AMD's Windows driver on RX 7000/9000 lists most of them
+        // but drew no level and a dark Mario (RX 9070 XT): there they are
+        // read as four-component integers and converted in the shaders
+        // (vkhle.rs `vfmt`; only AMD GPUs whose driver lacks some SCALED
+        // formats, not NVIDIA or the Steam Deck).
+        crate::vkhle::vfmt::set_amd_native(true);
         // The star pointer is aimed by turning the controller: a real
         // motion sensor turns it (gyro.rs: the Steam Deck's own, or a
         // controller's through SDL), and the mouse or a finger on the
@@ -815,6 +822,9 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         k.log_line("[quirks] Super Mario 3D All-Stars (Sunshine, Galaxy): render passes are split around the texture uploads inside them; matrix buffer arrays marked NonUniform".to_string());
     }
     if k.program_id == SM3DAS_GALAXY {
+        // GX vertex formats on AMD's Windows driver, as in Super Mario
+        // Galaxy (2025).
+        crate::vkhle::vfmt::set_amd_native(true);
         // The star pointer, as in Super Mario Galaxy (2025).
         crate::input::star_pointer(0.07);
         // Same thread model as Super Mario Galaxy (2025), which came from
