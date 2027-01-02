@@ -91,11 +91,34 @@ Played a game further than this page says? Tell us in #test-reports on
 | Rhythm Heaven Groove | 1.0.0 (no update) | 🟡 60 fps; tested to the main menu and through the first rhythm game | Short check: to the main menu at 60 fps |
 | Dragon Quest Monsters: The Withered World | 1.0.1 (update needed) | 🟡 In progress; 30 fps (60 fps setting) from the title through the opening story to the first battles | Not tested yet |
 | Dragon Ball FighterZ | 1.50 (update needed) | 🟡 60 fps; tested from the title through the Offline Lobby to a Training fight | Not tested yet |
+| Fast & Furious: Arcade Edition | 1.908 (update needed) | 🟡 In progress; 30 fps from the title through a whole race | Not tested yet |
 | Fire Emblem Engage | 1.0.0 (no update needed) | 🟡 In progress; 30 fps from the title through the prologue to the first fight | Not tested yet |
 | Xenoblade Chronicles 2 | 3.0.1 (update needed) | 🟡 In progress; 30 fps from a new game through the opening to the first battle and Argentum | Not tested yet |
 | Donkey Kong Country: Tropical Freeze | 1.0.2 (update needed) | 🟡 In progress; 60 fps from the title through a new file and the opening movie into the first level | Not tested yet |
 | Monster Hunter Generations Ultimate | 1.4.0 (update needed) | 🟡 In progress; 30 fps from the title through a new character to Bherna village | Not tested yet |
 | Metroid Prime Remastered | 1.0.0 (no update) | 🟡 In progress; 60 fps from the title through a new file into the first minutes on the Frigate Orpheon | Not tested yet |
+| Picross S GENESIS & Master System edition | 1.1.0 (update needed) | 🟡 In progress; 60 fps; tested from the title into Picross mode, a puzzle solved, progress kept | Not tested yet |
+| PICROSS Records of The Shield Hero | 1.0.0 (no update) | 🟡 In progress; 60 fps; tested from the title into Episode 1, a puzzle solved, progress kept | Not tested yet |
+| Picross: Juufuutei Raden's Guide for Pixel Museum | 1.1.1 (update needed) | 🟡 In progress; 60 fps; tested from the title into the museum, a puzzle solved, progress kept | Not tested yet |
+| Picross X: Picbits vs Uzboross | 1.1.0 (update needed) | 🟡 In progress; 60 fps; tested from the title into Single mode, a puzzle solved, progress kept | Not tested yet |
+| Picross Lord of the Nazarick | 1.0.0 (no update) | 🟡 In progress; 60 fps; tested from the title through the opening story into Memories, a puzzle solved, progress kept | Not tested yet |
+| Kemono Friends Picross | 1.0.0 (no update) | 🟡 In progress; 60 fps; tested from the title into Picross mode, a puzzle solved, progress kept | Not tested yet |
+| Picross S SNK CLASSICS & NEOGEO edition | 1.0.3 (update needed) | 🟡 In progress; 60 fps; tested from the title into Picross mode, a puzzle solved, progress kept | Not tested yet |
+| Picross S CAPCOM CLASSICS edition | 1.0.3 (update needed) | 🟡 In progress; 60 fps; tested from the title into Picross mode, a puzzle solved, progress kept | Not tested yet |
+| Picross -LogiartGrimoire- | 1.0.0 (no update) | 🟡 In progress; 60 fps; tested from the title into the Main Mode, a puzzle solved, progress kept | Not tested yet |
+| Picross S CLIMAX | 1.0.1 (update needed) | 🟡 In progress; 60 fps; tested from the title into Picross mode, a puzzle solved, progress kept | Not tested yet |
+| Picross S Doraemon & F Characters Edition | 1.0.0 (no update) | 🟡 In progress; 60 fps; tested from the title into Picross mode, a puzzle solved, progress kept | Not tested yet |
+| Picross S KONAMI ANTIQUES edition | 1.0.1 (update needed) | 🟡 In progress; 60 fps; tested from the title into Picross mode, a puzzle solved, progress kept | Not tested yet |
+| Picross S NAMCO legendary edition | 1.0.2 (update needed) | 🟡 In progress; 60 fps; tested from the title into Picross mode, a puzzle solved, progress kept | Not tested yet |
+| Picross S | 1.6.2 (update needed) | 🟡 In progress; 60 fps; tested from the title into Picross mode, a puzzle solved, progress kept | Not tested yet |
+| Picross S2 | 1.5.3 (update needed) | 🟡 In progress; 60 fps; tested from the title into Picross mode, a puzzle solved, progress kept | Not tested yet |
+| Picross S3 | 1.5.3 (update needed) | 🟡 In progress; 60 fps; tested from the title into Picross mode, a puzzle solved, progress kept | Not tested yet |
+| Picross S4 | 1.4.2 (update needed) | 🟡 In progress; 60 fps; tested from the title into Picross mode, a puzzle solved, progress kept | Not tested yet |
+| Picross S5 | 1.3.2 (update needed) | 🟡 In progress; 60 fps; tested from the title into Picross mode, a puzzle solved, progress kept | Not tested yet |
+| Picross S6 | 1.3.2 (update needed) | 🟡 In progress; 60 fps; tested from the title into Picross mode, a puzzle solved, progress kept | Not tested yet |
+| Picross S7 | 1.2.0 (update needed) | 🟡 In progress; 60 fps; tested from the title into Picross mode, a puzzle solved, progress kept | Not tested yet |
+| Picross S8 | 1.0.0 (no update) | 🟡 In progress; 60 fps; tested from the title into Picross mode, a puzzle solved, progress kept | Not tested yet |
+| Picross S9 | 1.0.1 (update needed) | 🟡 In progress; 60 fps; tested from the title into Picross mode, a puzzle solved, its result, progress kept | Not tested yet |
 
 Below, each game in more detail.
 
@@ -1176,6 +1199,23 @@ Below, each game in more detail.
 
 ---
 
+## Fast & Furious: Arcade Edition
+
+- **Title ID:** `0100C9C022FC2000`, update 1.908 (v131072) needed.
+- A Unity 2022.3 (IL2CPP) game: Fire Emblem Engage's recompile settings
+  (functions end at the next method start: 39 million instructions), one
+  controller style per player, no forced anisotropic filtering on
+  single-level textures, and its title movie's pictures in order with their
+  own times (with a save present it waited forever at the start otherwise).
+- Tested on Windows (1 January 2027), six-minute runs: the title, the car
+  upgrade screen, a whole race in Hong Kong (gas is ZR), the result and the
+  name entry, all drawn right at a steady 30 fps. The save (high scores, race
+  completions) is written after a race and read back after a restart.
+- Not tested yet: other tracks and modes, local multiplayer, sound by ear
+  and the Steam Deck.
+
+---
+
 ## Dragon Ball FighterZ
 
 - **Title ID:** `0100A250097F0000`
@@ -1266,6 +1306,38 @@ Below, each game in more detail.
   - Short hitches the first time new shaders show (made while playing).
 - **Steam Deck:** not tested yet.
 - **Not tested yet:** the rest of the game, sound by ear.
+
+---
+
+## Picross S series
+
+Jupiter's Picross games (Unity IL2CPP). They share recompile settings
+(games/010021a0197ba000.recomp.toml) and one workaround: one controller
+style per controller (Unity stopped at start otherwise). Each is tested on
+Windows only; touch controls and the Steam Deck aren't tested yet.
+
+- **Picross S** (`0100BA0003EEA000`, 1.6.2 (update needed)): 🟡 60 fps. Tested: the title, the main menu, Picross mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Picross S2** (`0100C9600A88E000`, 1.5.3 (update needed)): 🟡 60 fps. Tested: the title, the main menu, Picross mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Picross S3** (`010079200D330000`, 1.5.3 (update needed)): 🟡 60 fps. Tested: the title, the main menu, Picross mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Picross S4** (`0100C250115DC000`, 1.4.2 (update needed)): 🟡 60 fps. Tested: the title, the main menu, Picross mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Picross S5** (`0100AC30133EC000`, 1.3.2 (update needed)): 🟡 60 fps. Tested: the title, the main menu, Picross mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Picross S6** (`010025901432A000`, 1.3.2 (update needed)): 🟡 60 fps. Tested: the title, the main menu, Picross mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Picross S7** (`01009B2016104000`, 1.2.0 (update needed)): 🟡 60 fps. Tested: the title, the main menu, Picross mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Picross S8** (`01002CE017D26000`, 1.0.0 (no update)): 🟡 60 fps. Tested: the title, the main menu, Picross mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Picross S9** (`010021A0197BA000`, 1.0.1 (update needed)): 🟡 60 fps. Tested: the title, the main menu, Picross mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart; music and sounds play (measured).
+- **Picross S NAMCO legendary edition** (`010015101DEF8000`, 1.0.2 (update needed)): 🟡 60 fps. Tested: the title, the main menu, Picross mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Picross S KONAMI ANTIQUES edition** (`0100D730260E4000`, 1.0.1 (update needed)): 🟡 60 fps. Tested: the title, the main menu, Picross mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Picross S Doraemon & F Characters Edition** (`01002B901FA74000`, 1.0.0 (no update)): 🟡 60 fps. Tested: the title, the main menu, Picross mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Picross S CLIMAX** (`01006E8027DAE000`, 1.0.1 (update needed)): 🟡 60 fps. Tested: the title, the main menu, Picross mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Picross S CAPCOM CLASSICS edition** (`01009AD023F90000`, 1.0.3 (update needed)): 🟡 60 fps. Tested: the title, the main menu, Picross mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Picross S SNK CLASSICS & NEOGEO edition** (`0100122023706000`, 1.0.3 (update needed)): 🟡 60 fps. Tested: the title, the main menu, Picross mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Kemono Friends Picross** (`01004B100BDA2000`, 1.0.0 (no update)): 🟡 60 fps. Tested: the title, the main menu, Picross mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Picross Lord of the Nazarick** (`010012100E8DC000`, 1.0.0 (no update)): 🟡 60 fps. Tested: the title, the opening story, the first puzzle of Memories (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Picross S GENESIS & Master System edition** (`010089701567A000`, 1.1.0 (update needed)): 🟡 60 fps. Tested: the title, the main menu, Picross mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Picross X: Picbits vs Uzboross** (`0100F08018840000`, 1.1.0 (update needed)): 🟡 60 fps. Tested: the title, the tips, Single mode (menus use a pointer moved with the left stick), the practice puzzle and a timed round-1 puzzle solved with the D-pad and A, and progress (tips seen, tutorial done) kept after a restart.
+- **Picross: Juufuutei Raden's Guide for Pixel Museum** (`01003D2020ABA000`, 1.1.1 (update needed)): 🟡 60 fps. Tested: the opening, the title, the museum, the first puzzle (5x5) solved with the controller, its artwork and the curator's commentary, and the game going on from the museum after a restart. The Hakone Travelogue DLC isn't tested.
+- **PICROSS Records of The Shield Hero** (`01004C602018A000`, 1.0.0 (no update)): 🟡 60 fps. Tested: the title, the main menu, Episode 1, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart.
+- **Picross -LogiartGrimoire-** (`010061501E5C4000`, 1.0.0 (no update)): 🟡 60 fps. Tested: the opening, the title, the Main Mode, the first puzzle (5x5) solved with the controller, its result picture, and the solved puzzle still shown after a restart. Its tutorial puzzle also takes the controller.
 
 ---
 

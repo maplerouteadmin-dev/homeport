@@ -1,0 +1,10 @@
+# Fast & Furious: Arcade Edition (update v131072): recompile settings, used by
+# `swrc recomp` for this title id.
+#
+# A Unity 2022.3 (IL2CPP) game, as Fire Emblem Engage and Theatrhythm: its
+# C# methods end with a call to a throw helper that never returns, padded
+# with nops to the next method, which often only the method tables point at.
+end_at_starts = true
+end_at_padded_starts = true
+# Its relocation tables' data offsets read as code addresses.
+scan_skips_relocs = true

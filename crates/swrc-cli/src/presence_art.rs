@@ -23,6 +23,7 @@ pub const ART: &[(u64, &str)] = &[
     (0x0100c3601518c000, "https://art.gametdb.com/switch/coverM/US/A4QXA.jpg"), // Sid Meier's Civilization VII
     (0x0100606026f12000, "https://art.gametdb.com/switch/coverM/US/BUCVA.jpg"), // Final Fantasy Resonance
     (0x0100dca0064a6000, "https://art.gametdb.com/switch/coverM/US/AG3JA.jpg"), // Luigi's Mansion 3
+    (0x0100c9c022fc2000, "https://art.gametdb.com/switch/coverM/US/BPHJA.jpg"), // Fast & Furious: Arcade Edition
     (0x010055d009f78000, "https://art.gametdb.com/switch/coverM/US/ANVYA.jpg"), // Fire Emblem: Three Houses
     (0x0100a6301214e000, "https://art.gametdb.com/switch/coverM/US/AYFNA.jpg"), // Fire Emblem Engage
     (0x0100a3900c3e2000, "https://art.gametdb.com/switch/coverM/US/ARUUA.jpg"), // Paper Mario: The Origami King
@@ -80,4 +81,26 @@ pub const ART: &[(u64, &str)] = &[
     (0x0100a250097f0000, "https://art.gametdb.com/switch/coverM/US/AM5WA.jpg"), // Dragon Ball FighterZ
     (0x0100c1f0051b6000, "https://art.gametdb.com/switch/coverM/US/AFWTA.jpg"), // Donkey Kong Country: Tropical Freeze
     (0x010012101468c000, "https://art.gametdb.com/switch/coverM/US/A3SDA.jpg"), // Metroid Prime Remastered
+    (0x010021a0197ba000, "https://art.gametdb.com/switch/coverM/US/BAJSA.jpg"), // Picross S9
+    (0x01002ce017d26000, "https://art.gametdb.com/switch/coverM/US/A78GA.jpg"), // Picross S8
+    (0x01009b2016104000, "https://art.gametdb.com/switch/coverM/US/A56WA.jpg"), // Picross S7
+    (0x010025901432a000, "https://art.gametdb.com/switch/coverM/US/A3HTA.jpg"), // Picross S6
+    (0x0100ac30133ec000, "https://art.gametdb.com/switch/coverM/US/AZ7QA.jpg"), // Picross S5
+    (0x0100c250115dc000, "https://art.gametdb.com/switch/coverM/US/AXPLA.jpg"), // Picross S4
+    (0x010079200d330000, "https://art.gametdb.com/switch/coverM/US/AS8TA.jpg"), // Picross S3
+    (0x0100c9600a88e000, "https://art.gametdb.com/switch/coverM/US/AP2PA.jpg"), // Picross S2
+    (0x0100ba0003eea000, "https://art.gametdb.com/switch/coverM/US/AEP7A.jpg"), // Picross S
+    (0x010015101def8000, "https://art.gametdb.com/switch/coverM/US/BGLAA.jpg"), // Picross S NAMCO legendary edition
+    (0x0100d730260e4000, "https://art.gametdb.com/switch/coverM/US/BS9XA.jpg"), // Picross S KONAMI ANTIQUES edition
+    (0x01002b901fa74000, "https://art.gametdb.com/switch/coverM/US/BKAWA.jpg"), // Picross S Doraemon & F Characters Edition
+    (0x01006e8027dae000, "https://art.gametdb.com/switch/coverM/US/BVKRA.jpg"), // Picross S CLIMAX
+    (0x010061501e5c4000, "https://art.gametdb.com/switch/coverM/US/BG7NA.jpg"), // Picross -LogiartGrimoire-
+    (0x01009ad023f90000, "https://art.gametdb.com/switch/coverM/US/BQQ6A.jpg"), // Picross S CAPCOM CLASSICS edition
+    (0x0100122023706000, "https://art.gametdb.com/switch/coverM/US/BP3DA.jpg"), // Picross S SNK CLASSICS & NEOGEO edition
+    (0x01004b100bda2000, "https://art.gametdb.com/switch/coverM/US/ARCEA.jpg"), // Kemono Friends Picross
+    (0x010012100e8dc000, "https://art.gametdb.com/switch/coverM/US/AURWA.jpg"), // Picross Lord of the Nazarick
+    (0x0100f08018840000, "https://art.gametdb.com/switch/coverM/US/A87RA.jpg"), // Picross X: Picbits vs Uzboross
+    (0x01003d2020aba000, "https://art.gametdb.com/switch/coverM/US/BLQGA.jpg"), // Picross: Juufuutei Raden's Guide for Pixel Museum
+    (0x01004c602018a000, "https://art.gametdb.com/switch/coverM/US/BKW3A.jpg"), // PICROSS Records of The Shield Hero
+    (0x010089701567a000, "https://art.gametdb.com/switch/coverM/US/A47AA.jpg"), // Picross S GENESIS & Master System edition
 ];

@@ -1,0 +1,14 @@
+# Jupiter's Picross games (Unity IL2CPP: 2019.4 in S1-S9 with their updates,
+# 2021.3 in the later S editions, 2017.4 in Kemono Friends Picross and Picross
+# Lord of Nazarick): recompile settings, used by `swrc recomp` for each of
+# them (swrc-cli BUILTIN_CONFIGS).
+#
+# As Sports Story and Theatrhythm: C# methods end with a call to a throw
+# helper that never returns, padded with nops to the next method, which often
+# only the method tables point at. Without these settings methods ran on into
+# the next ones (Picross S9: 36.8M instructions, 3.1 GB of C, files of 94 MB;
+# with them 12.2M, 1.2 GB).
+end_at_starts = true
+end_at_padded_starts = true
+# The relocation tables' data offsets read as code addresses.
+scan_skips_relocs = true

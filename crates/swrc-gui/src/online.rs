@@ -665,10 +665,15 @@ pub fn discover(wait: Duration) -> Vec<Found> {
     let _ = u.set_read_timeout(Some(crate::ready::FALLBACK));
     // Broadcasts, and every address of this /24 asked directly too (many
     // routers don't pass broadcasts between wired and Wi-Fi).
-    let mut targets: Vec<Ipv4Addr> = vec![Ipv4Addr::BROADCAST];
+    // Each network's own broadcast address too (Windows sends
+    // 255.255.255.255 out of one adapter only).
+    let mut targets: Vec<Ipv4Addr> = crate::net::broadcast_targets();
     if let Some(ip) = lan_ip() {
         let o = ip.octets();
-        targets.push(Ipv4Addr::new(o[0], o[1], o[2], 255));
+        let b = Ipv4Addr::new(o[0], o[1], o[2], 255);
+        if !targets.contains(&b) {
+            targets.push(b);
+        }
         targets.extend((1..=254).map(|h| Ipv4Addr::new(o[0], o[1], o[2], h)).filter(|a| *a != ip));
     }
     let mut found: Vec<Found> = Vec::new();

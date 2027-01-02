@@ -1,0 +1,26 @@
+# Picross S5: the game profile (docs/process.md).
+# Not read by the tools yet (see the roadmap). Status as of 1 January 2027: see
+# docs/compatibility.md (Picross S series). Jupiter, Unity IL2CPP: one npad
+# style per controller (quirks.rs PICROSS_S), recompile settings shared by the
+# series (games/010021a0197ba000.recomp.toml).
+
+title_id = "0100AC30133EC000"
+name = "Picross S5"
+versions = ["1.3.2"]
+tested_version = "1.3.2"
+
+[[checkpoint]]
+name = "Boot: the logos and the title, 60 fps"
+status = "pass"
+
+[[checkpoint]]
+name = "Picross mode: puzzle P001 (5x5) solved with the controller, its result picture"
+status = "pass"
+
+[[checkpoint]]
+name = "Progress kept after a restart"
+status = "pass"
+
+[[checkpoint]]
+name = "Touch controls; Steam Deck"
+status = "open"

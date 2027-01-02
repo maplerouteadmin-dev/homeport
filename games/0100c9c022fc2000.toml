@@ -1,0 +1,31 @@
+# Fast & Furious: Arcade Edition: the game profile (docs/process.md). Not read
+# by the tools yet (see the roadmap). 1 January 2027: a Unity 2022.3 (IL2CPP)
+# game, with Fire Emblem Engage's recompile settings
+# (games/0100c9c022fc2000.recomp.toml) and Unity quirks (one npad style, no
+# forced anisotropy on single-level textures, movie pictures in order).
+# Played on Windows from the title through a race at 30 fps; Steam Deck untested.
+
+title_id = "0100C9C022FC2000"
+name = "Fast & Furious: Arcade Edition"
+versions = ["1.908"]
+tested_version = "1.908"
+
+[[checkpoint]]
+name = "Boot: the title, the car upgrade screen"
+status = "pass"
+
+[[checkpoint]]
+name = "A whole race (Hong Kong), the result, the name entry"
+status = "pass"
+
+[[checkpoint]]
+name = "Steady 30 fps"
+status = "pass"
+
+[[checkpoint]]
+name = "Progress kept after a restart"
+status = "pass"
+
+[[checkpoint]]
+name = "Steam Deck"
+status = "open"

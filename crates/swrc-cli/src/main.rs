@@ -5329,12 +5329,38 @@ const BUILTIN_CONFIGS: &[(&str, &str)] = &[
     ("010081b01777c000", include_str!("../../../games/010081b01777c000.recomp.toml")),
     // Fire Emblem Engage (Unity IL2CPP, as Theatrhythm).
     ("0100a6301214e000", include_str!("../../../games/0100a6301214e000.recomp.toml")),
+    // Fast & Furious: Arcade Edition (Unity 2022.3 IL2CPP, as Fire Emblem Engage).
+    ("0100c9c022fc2000", include_str!("../../../games/0100c9c022fc2000.recomp.toml")),
     // Dragon Quest Monsters: The Withered World (Unreal Engine, as Pikmin 4).
     ("01000f1021fb0000", include_str!("../../../games/01000f1021fb0000.recomp.toml")),
     // Dragon Ball FighterZ (Unreal Engine 4, as Pikmin 4).
     ("0100a250097f0000", include_str!("../../../games/0100a250097f0000.recomp.toml")),
     // Donkey Kong Country: Tropical Freeze (a switch the analysis cut short).
     ("0100c1f0051b6000", include_str!("../../../games/0100c1f0051b6000.recomp.toml")),
+    // Picross S series (Jupiter, Unity IL2CPP): one file of settings.
+    ("0100ba0003eea000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // Picross S
+    ("0100c9600a88e000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // S2
+    ("010079200d330000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // S3
+    ("0100c250115dc000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // S4
+    ("0100ac30133ec000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // S5
+    ("010025901432a000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // S6
+    ("01009b2016104000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // S7
+    ("01002ce017d26000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // S8
+    ("010021a0197ba000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // S9
+    ("010015101def8000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // NAMCO legendary edition
+    ("0100d730260e4000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // KONAMI ANTIQUES edition
+    ("01002b901fa74000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // Doraemon & F Characters Edition
+    ("01006e8027dae000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // CLIMAX
+    ("01009ad023f90000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // CAPCOM CLASSICS edition
+    ("0100122023706000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // SNK CLASSICS & NEOGEO edition
+    ("01004b100bda2000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // Kemono Friends Picross
+    ("010012100e8dc000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // Picross Lord of the Nazarick
+    // (the GENESIS & Master System edition has its own: a state machine to keep in one function)
+    ("010089701567a000", include_str!("../../../games/010089701567a000.recomp.toml")),
+    ("0100f08018840000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // Picross X: Picbits vs Uzboross
+    ("01003d2020aba000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // Juufuutei Raden's Guide for Pixel Museum
+    ("01004c602018a000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // Records of The Shield Hero
+    ("010061501e5c4000", include_str!("../../../games/010021a0197ba000.recomp.toml")), // Logiart Grimoire
 ];
 
 /// The built-in settings for the game whose ExeFS is `input` (its title id

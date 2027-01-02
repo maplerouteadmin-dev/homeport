@@ -369,6 +369,22 @@ impl Service for Simple {
                 r
             }
             ("IApplicationFunctions", 22 | 30 | 31 | 32 | 66 | 67 | 68 | 90 | 100 | 101) => Reply::ok(),
+            // QueryApplicationPlayStatistics / ...ByUid(title ids) -> s32
+            // count, stats in a buffer: no play records are kept for other
+            // titles, so none. An empty reply left the count to whatever
+            // followed it: the Picross S games took it as "you played the
+            // earlier games" and unlocked their bonus puzzles on a first start.
+            // The statistics buffer is zeroed too: with the count alone the
+            // games still found "play data" in what was left in it.
+            ("IApplicationFunctions", 110 | 111) => {
+                let size = req.out_buffer(0).map(|b| b.size as usize).unwrap_or(0);
+                if size > 0
+                    && let Err(e) = super::write_out(ctx, req, 0, &vec![0u8; size])
+                {
+                    return Reply::err(e);
+                }
+                Reply::ok().u32(0)
+            }
             // ClearUserChannel / UnpopToUserChannel(IStorage): what a program
             // hands the next one (pushed objects aren't resolved here: the
             // storage made last).

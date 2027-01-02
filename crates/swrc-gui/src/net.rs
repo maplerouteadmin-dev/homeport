@@ -554,6 +554,104 @@ pub fn any_address() -> Ipv4Addr {
     if local { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED }
 }
 
+/// Where a "who's there?" goes: everyone (255.255.255.255), and each
+/// network's own broadcast address. Windows sends 255.255.255.255 out of
+/// one adapter only, so with Ethernet and Wi-Fi, a VPN or a virtual
+/// adapter (Hyper-V, WSL, VirtualBox) it can miss the Wi-Fi entirely.
+pub fn broadcast_targets() -> Vec<Ipv4Addr> {
+    let mut targets = vec![Ipv4Addr::BROADCAST];
+    if any_address().is_loopback() {
+        return targets;
+    }
+    for (ip, mask) in ipv4_interfaces() {
+        if let Some(b) = directed_broadcast(ip, mask)
+            && !targets.contains(&b)
+        {
+            targets.push(b);
+        }
+    }
+    targets
+}
+
+/// The broadcast address of the network `ip`/`mask` is on. None for
+/// loopback, link-local (169.254, no real network), and /31, /32 or /0.
+fn directed_broadcast(ip: Ipv4Addr, mask: Ipv4Addr) -> Option<Ipv4Addr> {
+    let m = u32::from(mask);
+    if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || m == 0 || m.count_ones() >= 31 {
+        return None;
+    }
+    Some(Ipv4Addr::from(u32::from(ip) | !m))
+}
+
+/// This machine's IPv4 addresses with their netmasks (connected ones).
+#[cfg(windows)]
+fn ipv4_interfaces() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetIpAddrTable, MIB_IPADDRROW_XP, MIB_IPADDRTABLE};
+    // MIB_IPADDR_DISCONNECTED, MIB_IPADDR_DELETED.
+    const GONE: u16 = 0x0008 | 0x0040;
+    let mut size = 0u32;
+    // SAFETY: a null table asks for the size needed.
+    unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut size, 0) };
+    if size == 0 {
+        return Vec::new();
+    }
+    // u32s: the table's alignment.
+    let mut buf = vec![0u32; (size as usize).div_ceil(4) + 1];
+    let table = buf.as_mut_ptr() as *mut MIB_IPADDRTABLE;
+    // SAFETY: buf holds `size` bytes, aligned for the table.
+    if unsafe { GetIpAddrTable(table, &mut size, 0) } != 0 {
+        return Vec::new();
+    }
+    // SAFETY: filled in above; dwNumEntries rows follow the count.
+    let rows = unsafe {
+        let n = (*table).dwNumEntries as usize;
+        let first = std::ptr::addr_of!((*table).table) as *const MIB_IPADDRROW_XP;
+        if std::mem::size_of::<u32>() + n * std::mem::size_of::<MIB_IPADDRROW_XP>() > buf.len() * 4 {
+            return Vec::new();
+        }
+        std::slice::from_raw_parts(first, n)
+    };
+    rows.iter()
+        .filter(|r| r.wType & GONE == 0)
+        // In network order in memory.
+        .map(|r| (Ipv4Addr::from(r.dwAddr.to_ne_bytes()), Ipv4Addr::from(r.dwMask.to_ne_bytes())))
+        .collect()
+}
+
+/// This machine's IPv4 addresses with their netmasks (interfaces that are up).
+#[cfg(unix)]
+fn ipv4_interfaces() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let mut out = Vec::new();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `list`, freed below; entries are read only.
+    unsafe {
+        if libc::getifaddrs(&mut list) != 0 {
+            return out;
+        }
+        let mut at = list;
+        while !at.is_null() {
+            let i = &*at;
+            let v4 = |a: *mut libc::sockaddr| {
+                (!a.is_null() && (*a).sa_family as i32 == libc::AF_INET)
+                    .then(|| Ipv4Addr::from(u32::from_be((*(a as *const libc::sockaddr_in)).sin_addr.s_addr)))
+            };
+            if i.ifa_flags & libc::IFF_UP as u32 != 0
+                && let (Some(ip), Some(mask)) = (v4(i.ifa_addr), v4(i.ifa_netmask))
+            {
+                out.push((ip, mask));
+            }
+            at = i.ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    out
+}
+
+#[cfg(not(any(windows, unix)))]
+fn ipv4_interfaces() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    Vec::new()
+}
+
 /// In a game's folder while it's played or moved.
 pub const PLAYING: &str = ".homeport_playing";
 /// In a game's folder while a portable copy is made of it (`copying`).
@@ -1541,9 +1639,13 @@ fn discover(wait: Duration) -> Vec<Found> {
     let until = Instant::now() + wait;
     let mut next_ask = Instant::now();
     let mut buf = [0u8; 1024];
+    // Answers come back to this one socket whichever network they're on.
+    let targets = broadcast_targets();
     while Instant::now() < until {
         if Instant::now() >= next_ask {
-            let _ = u.send_to(b"HOMEPORT?", ("255.255.255.255", ports().0));
+            for t in &targets {
+                let _ = u.send_to(b"HOMEPORT?", (*t, ports().0));
+            }
             next_ask = Instant::now() + Duration::from_millis(700);
         }
         if let Some((n, from)) = crate::ready::receive(&u, &mut buf, Duration::from_millis(200))
@@ -1659,7 +1761,11 @@ fn who_shows(found: &[Found]) -> Result<Vec<IpAddr>, String> {
             "{name} has an older Homeport, which links in an older way. Update Homeport on both computers to 0.4.4 or newer, then show a new code."
         ));
     }
-    Err("No other computer is showing a code right now. On the other computer, click \"Show a code\" first, and make sure both are on the same Wi-Fi and have Homeport 0.4.4 or newer.".into())
+    let mut no_one = String::from("No other computer is showing a code right now. On the other computer, click \"Show a code\" first, and make sure both are on the same Wi-Fi and have Homeport 0.4.4 or newer.");
+    if cfg!(windows) {
+        no_one.push_str(" If both are on the same Wi-Fi, set this PC's network to Private in Windows, turn off any VPN, and try again.");
+    }
+    Err(no_one)
 }
 
 /// Links with the machine showing `code`. Returns its name.
@@ -2293,6 +2399,33 @@ pub fn install_helper() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directed_broadcasts() {
+        let b = |ip: &str, mask: &str| directed_broadcast(ip.parse().unwrap(), mask.parse().unwrap()).map(|a| a.to_string());
+        assert_eq!(b("192.168.1.23", "255.255.255.0").as_deref(), Some("192.168.1.255"));
+        assert_eq!(b("10.0.5.9", "255.255.0.0").as_deref(), Some("10.0.255.255"));
+        assert_eq!(b("172.20.100.7", "255.255.240.0").as_deref(), Some("172.20.111.255"));
+        assert_eq!(b("192.168.0.130", "255.255.255.128").as_deref(), Some("192.168.0.255"));
+        // Loopback, link-local, no address, no mask, /31 and /32 (VPNs): none.
+        assert_eq!(b("127.0.0.1", "255.0.0.0"), None);
+        assert_eq!(b("169.254.10.20", "255.255.0.0"), None);
+        assert_eq!(b("0.0.0.0", "255.255.255.0"), None);
+        assert_eq!(b("192.168.1.2", "0.0.0.0"), None);
+        assert_eq!(b("100.101.102.103", "255.255.255.255"), None);
+        assert_eq!(b("10.1.1.0", "255.255.255.254"), None);
+        // Tests only look on this machine: 255.255.255.255 alone.
+        assert_eq!(broadcast_targets(), vec![Ipv4Addr::BROADCAST]);
+    }
+
+    /// This machine's networks (run by hand: `-- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn show_interfaces() {
+        for (ip, mask) in ipv4_interfaces() {
+            println!("{ip} / {mask} -> {:?}", directed_broadcast(ip, mask));
+        }
+    }
 
     fn session_game(tag: &str) -> PathBuf {
         let g = std::env::temp_dir().join(format!("hp_session_{tag}_{}", std::process::id()));

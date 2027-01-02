@@ -61,6 +61,22 @@ pub const CIVILIZATION_7: u64 = 0x0100_c360_1518_c000;
 pub const MARIO_KART_8_DELUXE: u64 = 0x0100_1520_0002_2000;
 /// Groove Coaster: Wai Wai Party!!!!
 const GROOVE_COASTER: u64 = 0x0100_EB50_0D92_E000;
+/// Jupiter's Picross games (Unity IL2CPP): S1-S9, the NAMCO legendary, KONAMI
+/// ANTIQUES, Doraemon & F Characters, CAPCOM CLASSICS, SNK CLASSICS & NEOGEO
+/// editions, CLIMAX, Kemono Friends Picross, Picross Lord of the Nazarick, the
+/// GENESIS & Master System edition, Picross X: Picbits vs Uzboross, Juufuutei
+/// Raden's Guide for Pixel Museum, Records of The Shield Hero and Logiart
+/// Grimoire.
+pub const PICROSS_S: &[u64] = &[
+    0x0100_BA00_03EE_A000, 0x0100_C960_0A88_E000, 0x0100_7920_0D33_0000,
+    0x0100_C250_115D_C000, 0x0100_AC30_133E_C000, 0x0100_2590_1432_A000,
+    0x0100_9B20_1610_4000, 0x0100_2CE0_17D2_6000, 0x0100_21A0_197B_A000,
+    0x0100_1510_1DEF_8000, 0x0100_D730_260E_4000, 0x0100_2B90_1FA7_4000,
+    0x0100_6E80_27DA_E000, 0x0100_9AD0_23F9_0000, 0x0100_1220_2370_6000,
+    0x0100_4B10_0BDA_2000, 0x0100_1210_0E8D_C000, 0x0100_8970_1567_A000,
+    0x0100_F080_1884_0000, 0x0100_3D20_20AB_A000, 0x0100_4C60_2018_A000,
+    0x0100_6150_1E5C_4000,
+];
 /// Sports Story (Unity).
 const SPORTS_STORY: u64 = 0x0100_25B0_100D_0000;
 const SUPER_MARIO_RPG: u64 = 0x0100_BC00_1813_8000;
@@ -111,6 +127,9 @@ const SHINING_PEARL: u64 = 0x0100_18E0_11D9_2000;
 const RESCUE_TEAM_DX: u64 = 0x0100_3D20_0BAA_2000;
 /// Fire Emblem Engage (Unity IL2CPP; base 1.0.0).
 const FIRE_EMBLEM_ENGAGE: u64 = 0x0100_A630_1214_E000;
+
+/// Fast & Furious: Arcade Edition (Unity 2022.3 IL2CPP; update v131072).
+const FAST_FURIOUS_ARCADE: u64 = 0x0100_C9C0_22FC_2000;
 
 /// One of the collection's programs.
 fn kingdom_hearts_1525(program_id: u64) -> bool {
@@ -781,6 +800,18 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         if crate::sched::enable() {
             k.log_line("[quirks] Super Mario Galaxy 1 and 2: emulated core scheduling (SWRC_NO_CORES=1: off)".to_string());
         }
+    }
+    if PICROSS_S.contains(&k.program_id) {
+        // Unity again: it asks for each npad's vibration devices with its
+        // style set, which nn::hid asserts holds one style. With Pro
+        // Controller and Joy-Con pair at once it stopped (svcBreak) right
+        // after the graphics setup, before the first picture (Picross S9).
+        crate::input::single_style();
+        k.log_line("[quirks] Picross S: one npad style per controller".to_string());
+        // The editions with a free trial open the trial's save to offer
+        // carrying it over; an empty one made KONAMI ANTIQUES ask, then
+        // hang on Yes. With no trial save the question isn't asked.
+        crate::services::fs::set_foreign_saves_must_exist(true);
     }
     if k.program_id == GOLF_STORY {
         // Unity again: with a controller shown as Pro Controller and Joy-Con
@@ -1667,6 +1698,18 @@ pub fn apply(k: &mut Kernel, layout: &Layout) {
         // the ring at frame ~395. Pictures in order with their own times.
         crate::movie::set_title_paced(true);
         k.log_line("[quirks] Fire Emblem Engage: one npad style per controller, no forced anisotropy on single-level textures, movie pictures in order with their own times".to_string());
+    }
+    if k.program_id == FAST_FURIOUS_ARCADE {
+        // Unity (IL2CPP), as Fire Emblem Engage: one npad style per
+        // controller, no forced anisotropy on single-level textures (its
+        // colour-grading strips). Its title movie (Unity's VideoPlayer)
+        // flushes and seeks at the start and then waits forever for a
+        // picture unless they come in order with their own times, as in
+        // Fire Emblem Engage.
+        crate::input::single_style();
+        crate::vk::set_plain_flat_textures(true);
+        crate::movie::set_title_paced(true);
+        k.log_line("[quirks] Fast & Furious: Arcade Edition: one npad style per controller, no forced anisotropy on single-level textures, movie pictures in order".to_string());
     }
     if k.program_id == GROOVE_COASTER_FP {
         // Unity asks for each npad's vibration devices with its style set,

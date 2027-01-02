@@ -4,6 +4,38 @@ Each release of Homeport gets an entry here; the version is the one in
 `crates/swrc-gui/Cargo.toml` (the self-updater compares it). See
 docs/releasing.md for how a release is made.
 
+## 0.4.29 (2027-01-01)
+
+23 new games: 22 Picross games and Fast & Furious: Arcade Edition, plus a
+fix for linking a PC and a Steam Deck on PCs with more than one network.
+
+- **New: 22 Picross games** from Jupiter (Picross S, Picross S2, Picross
+  S3, Picross S4, Picross S5, Picross S6, Picross S7, Picross S8, Picross
+  S9, Picross S NAMCO legendary edition, Picross S KONAMI ANTIQUES edition,
+  Picross S Doraemon & F Characters Edition, Picross S CLIMAX, Picross S
+  CAPCOM CLASSICS edition, Picross S SNK CLASSICS & NEOGEO edition, Kemono
+  Friends Picross, Picross Lord of the Nazarick, Picross S GENESIS & Master
+  System edition, Picross X: Picbits vs Uzboross, Picross: Juufuutei Raden's
+  Guide for Pixel Museum, PICROSS Records of The Shield Hero and Picross
+  -LogiartGrimoire-). 60 fps on Windows; each plays from the title into a
+  Picross puzzle with the controller, and progress is kept after a restart.
+  Touch controls and the Steam Deck aren't tested yet.
+- **New: Fast & Furious: Arcade Edition** (update v1.908 needed). 30 fps on
+  Windows; tested from the title through a whole race (Hong Kong), the name
+  entry after it, and progress kept after a restart. Other tracks, local
+  multiplayer and the Steam Deck aren't tested yet.
+- **Linking a PC and a Steam Deck (and finding an online play server at home):** on a
+  Windows PC with more than one network (Ethernet and Wi-Fi, a VPN, or a
+  virtual network from WSL, Hyper-V or VirtualBox), the search could go out
+  on one network only and miss the Deck showing its code. Homeport now asks
+  on every network. If no computer is found, the message on Windows now
+  also says to set the network to Private and to try with the VPN off. Not
+  yet tested with a real PC and Deck pair: please tell us how it goes.
+- **Fixed: games that ask which other games were played** (the system's play
+  statistics) were given an answer with no data and could read it as
+  "played" (the Picross S games unlocked their bonus puzzles for games
+  never played). Now the answer is "none".
+
 ## 0.4.28 (2027-01-01)
 
 A small fix update for Super Mario Galaxy on AMD graphics cards.

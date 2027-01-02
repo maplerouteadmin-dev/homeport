@@ -1,0 +1,15 @@
+# Picross S GENESIS & Master System edition (update v65536): recompile
+# settings, used by `swrc recomp` for this title id.
+#
+# Jupiter's Unity IL2CPP (2019.4.8), as the other Picross games
+# (games/010021a0197ba000.recomp.toml): methods end with a call to a throw
+# helper that never returns, padded with nops to the next method.
+end_at_starts = true
+end_at_padded_starts = true
+scan_skips_relocs = true
+# A state machine (0x81c3fc0-0x81df30c, main) jumps between its states with
+# `adr x10, state; br x10`: each state read as a function start of its own
+# ran on to the function's end (a 62 MB C file). Only the five adr targets
+# are inlined: the range also holds methods known only from pointers in data
+# (inlining the whole range lost 0x81d55f0, a fatal jump at start).
+inline = [[0x81c40d0, 0x81c40d4], [0x81c4268, 0x81c426c], [0x81c4588, 0x81c458c], [0x81d170c, 0x81d1710], [0x81d17d4, 0x81d17d8]]

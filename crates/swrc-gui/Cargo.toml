@@ -1,6 +1,6 @@
 [package]
 name = "swrc-gui"
-version = "0.4.28"
+version = "0.4.29"
 edition = "2024"
 
 [dependencies]
@@ -39,8 +39,9 @@ path = "src/main.rs"
 # Windows draws Homeport's window with DirectX 12: NVIDIA's OpenGL driver
 # showed frames half drawn (the window flashed black as the mouse moved).
 [target.'cfg(windows)'.dependencies]
-# Waiting for a UDP answer (ready.rs), as the runtime does.
-windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock", "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_UI_Shell", "Win32_Globalization"] }
+# Waiting for a UDP answer (ready.rs), as the runtime does. IpHelper:
+# each network's broadcast address (net.rs, finding other Homeports).
+windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_UI_Shell", "Win32_Globalization"] }
 eframe = { workspace = true, features = ["wgpu"] }
 
 [target.'cfg(unix)'.dependencies]

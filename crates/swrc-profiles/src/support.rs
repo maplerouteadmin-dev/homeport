@@ -83,10 +83,33 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("0100d9f01d474000", "Rhythm Heaven Groove"),
     ("01000f1021fb0000", "Dragon Quest Monsters: The Withered World"),
     ("0100a250097f0000", "Dragon Ball FighterZ"),
+    ("0100c9c022fc2000", "Fast & Furious: Arcade Edition"),
     ("0100a6301214e000", "Fire Emblem Engage"),
     ("0100c1f0051b6000", "Donkey Kong Country: Tropical Freeze"),
     ("0100770008dd8000", "Monster Hunter Generations Ultimate"),
     ("010012101468c000", "Metroid Prime Remastered"),
+    ("010021a0197ba000", "Picross S9"),
+    ("01002ce017d26000", "Picross S8"),
+    ("01009b2016104000", "Picross S7"),
+    ("010025901432a000", "Picross S6"),
+    ("0100ac30133ec000", "Picross S5"),
+    ("0100c250115dc000", "Picross S4"),
+    ("010079200d330000", "Picross S3"),
+    ("0100c9600a88e000", "Picross S2"),
+    ("0100ba0003eea000", "Picross S"),
+    ("010015101def8000", "Picross S NAMCO legendary edition"),
+    ("0100d730260e4000", "Picross S KONAMI ANTIQUES edition"),
+    ("01002b901fa74000", "Picross S Doraemon & F Characters Edition"),
+    ("01006e8027dae000", "Picross S CLIMAX"),
+    ("010061501e5c4000", "Picross -LogiartGrimoire-"),
+    ("01009ad023f90000", "Picross S CAPCOM CLASSICS edition"),
+    ("0100122023706000", "Picross S SNK CLASSICS & NEOGEO edition"),
+    ("01004b100bda2000", "Kemono Friends Picross"),
+    ("010012100e8dc000", "Picross Lord of the Nazarick"),
+    ("0100f08018840000", "Picross X: Picbits vs Uzboross"),
+    ("01003d2020aba000", "Picross: Juufuutei Raden's Guide for Pixel Museum"),
+    ("01004c602018a000", "PICROSS Records of The Shield Hero"),
+    ("010089701567a000", "Picross S GENESIS & Master System edition"),
 ];
 
 /// Pokémon FireRed and LeafGreen (2026): each version and language is a title
@@ -960,6 +983,236 @@ pub const TESTED: &[Tested] = &[
         dlc: &[],
         builds: &[(0, "67C9CA1428222752F951021464A7B3597EB98FEC")],
     },
+    Tested {
+        title_id: 0x010021a0197ba000,
+        // Picross S9 1.0.1 (update v65536; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: false,
+        update: Some((65536, "1.0.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(65536, "B89166B276B4EA41AA2FB243172B7B94")],
+    },
+    Tested {
+        title_id: 0x01002ce017d26000,
+        // Picross S8 1.0.0 (no update; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "8DC7537C47D3AC4F998A5231204D9C0B")],
+    },
+    Tested {
+        title_id: 0x01009b2016104000,
+        // Picross S7 1.2.0 (update v131072; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: false,
+        update: Some((131072, "1.2.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(131072, "528B2E6D6D8A5C448471B84D4D54836F")],
+    },
+    Tested {
+        title_id: 0x010025901432a000,
+        // Picross S6 1.3.2 (update v458752; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: false,
+        update: Some((458752, "1.3.2")),
+        also: &[],
+        dlc: &[],
+        builds: &[(458752, "326A52AB85E21B41BCC5ABAED43A9071")],
+    },
+    Tested {
+        title_id: 0x0100ac30133ec000,
+        // Picross S5 1.3.2 (update v589824; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: false,
+        update: Some((589824, "1.3.2")),
+        also: &[],
+        dlc: &[],
+        builds: &[(589824, "8437B2F0AABA5C40AC8F3BE47070F855")],
+    },
+    Tested {
+        title_id: 0x0100c250115dc000,
+        // Picross S4 1.4.2 (update v655360; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: false,
+        update: Some((655360, "1.4.2")),
+        also: &[],
+        dlc: &[],
+        builds: &[(655360, "1D49A7937187F94C884C65B2A6A214FB")],
+    },
+    Tested {
+        title_id: 0x010079200d330000,
+        // Picross S3 1.5.3 (update v720896; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: false,
+        update: Some((720896, "1.5.3")),
+        also: &[],
+        dlc: &[],
+        builds: &[(720896, "7B2A38A86026464C8B4D4D3FFEE0AABC")],
+    },
+    Tested {
+        title_id: 0x0100c9600a88e000,
+        // Picross S2 1.5.3 (update v524288; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: false,
+        update: Some((524288, "1.5.3")),
+        also: &[],
+        dlc: &[],
+        builds: &[(524288, "41F118C8371C79478EE2CDF9EA5038FF")],
+    },
+    Tested {
+        title_id: 0x0100ba0003eea000,
+        // Picross S 1.6.2 (update v589824; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: false,
+        update: Some((589824, "1.6.2")),
+        also: &[],
+        dlc: &[],
+        builds: &[(589824, "3B86BA97F214EA43929E3A4A0947BF1B")],
+    },
+    Tested {
+        title_id: 0x010015101def8000,
+        // Picross S NAMCO legendary edition 1.0.2 (update v131072; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: false,
+        update: Some((131072, "1.0.2")),
+        also: &[],
+        dlc: &[],
+        builds: &[(131072, "B67A696A58FF1FAA912BF917AD5E4814")],
+    },
+    Tested {
+        title_id: 0x0100d730260e4000,
+        // Picross S KONAMI ANTIQUES edition 1.0.1 (update v65536; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: false,
+        update: Some((65536, "1.0.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(65536, "1BC38E7887E51D67C7FC3FD8769079EA")],
+    },
+    Tested {
+        title_id: 0x01002b901fa74000,
+        // Picross S Doraemon & F Characters Edition 1.0.0 (no update; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "EDF8578A6CC16A6185679A63960314BD")],
+    },
+    Tested {
+        title_id: 0x01006e8027dae000,
+        // Picross S CLIMAX 1.0.1 (update v65536; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: false,
+        update: Some((65536, "1.0.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(65536, "656F17F35EB0EE08065A2B946EC13963")],
+    },
+    Tested {
+        title_id: 0x010061501e5c4000,
+        // Picross -LogiartGrimoire- 1.0.0 (no update; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "E466B5D8C7E46995BFCEB4E042930425")],
+    },
+    Tested {
+        title_id: 0x01009ad023f90000,
+        // Picross S CAPCOM CLASSICS edition 1.0.3 (update v196608; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: false,
+        update: Some((196608, "1.0.3")),
+        also: &[],
+        dlc: &[],
+        builds: &[(196608, "F1D6626D46BA5D08AF0849EB1DF96B8E")],
+    },
+    Tested {
+        title_id: 0x0100122023706000,
+        // Picross S SNK CLASSICS & NEOGEO edition 1.0.3 (update v196608; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: false,
+        update: Some((196608, "1.0.3")),
+        also: &[],
+        dlc: &[],
+        builds: &[(196608, "423396DFE9C6BB0E5981B330BEBB0FFE")],
+    },
+    Tested {
+        title_id: 0x01004b100bda2000,
+        // Kemono Friends Picross 1.0.0 (no update; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "B3A956031CEE684B8A4DF42874CB3E00")],
+    },
+    Tested {
+        title_id: 0x010012100e8dc000,
+        // Picross Lord of the Nazarick 1.0.0 (no update; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "2424ACA935DD5F4188D5BAFB92A83504")],
+    },
+    Tested {
+        title_id: 0x0100f08018840000,
+        // Picross X: Picbits vs Uzboross 1.1.0 (update v131072; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: false,
+        update: Some((131072, "1.1.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(131072, "4F0F49E2051B074B56FB00D7A596A592")],
+    },
+    Tested {
+        title_id: 0x01003d2020aba000,
+        // Picross: Juufuutei Raden's Guide for Pixel Museum 1.1.1 (update v458752; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: false,
+        update: Some((458752, "1.1.1")),
+        also: &[],
+        dlc: &[],
+        builds: &[(458752, "03593D1E49EBF42A167ED7015BB33243")],
+    },
+    Tested {
+        title_id: 0x01004c602018a000,
+        // PICROSS Records of The Shield Hero 1.0.0 (no update; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: true,
+        update: None,
+        also: &[],
+        dlc: &[],
+        builds: &[(0, "4252758DF60A9ACB4B226962E97E26E6")],
+    },
+    Tested {
+        title_id: 0x010089701567a000,
+        // Picross S GENESIS & Master System edition 1.1.0 (update v65536; Jupiter, Unity IL2CPP),
+        // the only version tested, on Windows.
+        base: false,
+        update: Some((65536, "1.1.0")),
+        also: &[],
+        dlc: &[],
+        builds: &[(65536, "3F6E693178118A4D9996A45CDC289A7A")],
+    },
+    Tested {
+        title_id: 0x0100c9c022fc2000,
+        // Fast & Furious: Arcade Edition with its v1.908 update (v131072;
+        // Unity 2022.3 IL2CPP), the only version tested, on Windows.
+        base: false,
+        update: Some((131072, "1.908")),
+        also: &[],
+        dlc: &[],
+        builds: &[(131072, "9D2BAA0D7724129680EA4455042387CE")],
+    },
 ];
 
 /// Games that are being brought up but are not released: not in SUPPORTED,
@@ -1499,6 +1752,226 @@ mod tests {
     }
 
     #[test]
+    fn picross_s9_is_tested() {
+        const T: u64 = 0x010021a0197ba000;
+        assert_eq!(name(T), Some("Picross S9"));
+        assert_eq!(check(T, 65536, None, Some("1.0.1")), Ok(()));
+        assert_eq!(check(T, 65536, Some("B89166B276B4EA41AA2FB243172B7B940000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 65536, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_s8_is_tested() {
+        const T: u64 = 0x01002ce017d26000;
+        assert_eq!(name(T), Some("Picross S8"));
+        assert_eq!(check(T, 0, None, None), Ok(()));
+        assert_eq!(check(T, 0, Some("8DC7537C47D3AC4F998A5231204D9C0B0000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 0, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 65536, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_s7_is_tested() {
+        const T: u64 = 0x01009b2016104000;
+        assert_eq!(name(T), Some("Picross S7"));
+        assert_eq!(check(T, 131072, None, Some("1.2.0")), Ok(()));
+        assert_eq!(check(T, 131072, Some("528B2E6D6D8A5C448471B84D4D54836F0000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 131072, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_s6_is_tested() {
+        const T: u64 = 0x010025901432a000;
+        assert_eq!(name(T), Some("Picross S6"));
+        assert_eq!(check(T, 458752, None, Some("1.3.2")), Ok(()));
+        assert_eq!(check(T, 458752, Some("326A52AB85E21B41BCC5ABAED43A90710000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 458752, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_s5_is_tested() {
+        const T: u64 = 0x0100ac30133ec000;
+        assert_eq!(name(T), Some("Picross S5"));
+        assert_eq!(check(T, 589824, None, Some("1.3.2")), Ok(()));
+        assert_eq!(check(T, 589824, Some("8437B2F0AABA5C40AC8F3BE47070F8550000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 589824, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_s4_is_tested() {
+        const T: u64 = 0x0100c250115dc000;
+        assert_eq!(name(T), Some("Picross S4"));
+        assert_eq!(check(T, 655360, None, Some("1.4.2")), Ok(()));
+        assert_eq!(check(T, 655360, Some("1D49A7937187F94C884C65B2A6A214FB0000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 655360, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_s3_is_tested() {
+        const T: u64 = 0x010079200d330000;
+        assert_eq!(name(T), Some("Picross S3"));
+        assert_eq!(check(T, 720896, None, Some("1.5.3")), Ok(()));
+        assert_eq!(check(T, 720896, Some("7B2A38A86026464C8B4D4D3FFEE0AABC0000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 720896, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_s2_is_tested() {
+        const T: u64 = 0x0100c9600a88e000;
+        assert_eq!(name(T), Some("Picross S2"));
+        assert_eq!(check(T, 524288, None, Some("1.5.3")), Ok(()));
+        assert_eq!(check(T, 524288, Some("41F118C8371C79478EE2CDF9EA5038FF0000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 524288, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_s1_is_tested() {
+        const T: u64 = 0x0100ba0003eea000;
+        assert_eq!(name(T), Some("Picross S"));
+        assert_eq!(check(T, 589824, None, Some("1.6.2")), Ok(()));
+        assert_eq!(check(T, 589824, Some("3B86BA97F214EA43929E3A4A0947BF1B0000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 589824, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_namco_is_tested() {
+        const T: u64 = 0x010015101def8000;
+        assert_eq!(name(T), Some("Picross S NAMCO legendary edition"));
+        assert_eq!(check(T, 131072, None, Some("1.0.2")), Ok(()));
+        assert_eq!(check(T, 131072, Some("B67A696A58FF1FAA912BF917AD5E48140000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 131072, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_konami_is_tested() {
+        const T: u64 = 0x0100d730260e4000;
+        assert_eq!(name(T), Some("Picross S KONAMI ANTIQUES edition"));
+        assert_eq!(check(T, 65536, None, Some("1.0.1")), Ok(()));
+        assert_eq!(check(T, 65536, Some("1BC38E7887E51D67C7FC3FD8769079EA0000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 65536, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_dora_is_tested() {
+        const T: u64 = 0x01002b901fa74000;
+        assert_eq!(name(T), Some("Picross S Doraemon & F Characters Edition"));
+        assert_eq!(check(T, 0, None, None), Ok(()));
+        assert_eq!(check(T, 0, Some("EDF8578A6CC16A6185679A63960314BD0000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 0, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 65536, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_climax_is_tested() {
+        const T: u64 = 0x01006e8027dae000;
+        assert_eq!(name(T), Some("Picross S CLIMAX"));
+        assert_eq!(check(T, 65536, None, Some("1.0.1")), Ok(()));
+        assert_eq!(check(T, 65536, Some("656F17F35EB0EE08065A2B946EC139630000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 65536, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_logiart_is_tested() {
+        const T: u64 = 0x010061501e5c4000;
+        assert_eq!(name(T), Some("Picross -LogiartGrimoire-"));
+        assert_eq!(check(T, 0, None, None), Ok(()));
+        assert_eq!(check(T, 0, Some("E466B5D8C7E46995BFCEB4E0429304250000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 0, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 65536, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_capcom_is_tested() {
+        const T: u64 = 0x01009ad023f90000;
+        assert_eq!(name(T), Some("Picross S CAPCOM CLASSICS edition"));
+        assert_eq!(check(T, 196608, None, Some("1.0.3")), Ok(()));
+        assert_eq!(check(T, 196608, Some("F1D6626D46BA5D08AF0849EB1DF96B8E0000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 196608, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_snk_is_tested() {
+        const T: u64 = 0x0100122023706000;
+        assert_eq!(name(T), Some("Picross S SNK CLASSICS & NEOGEO edition"));
+        assert_eq!(check(T, 196608, None, Some("1.0.3")), Ok(()));
+        assert_eq!(check(T, 196608, Some("423396DFE9C6BB0E5981B330BEBB0FFE0000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 196608, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_kemono_is_tested() {
+        const T: u64 = 0x01004b100bda2000;
+        assert_eq!(name(T), Some("Kemono Friends Picross"));
+        assert_eq!(check(T, 0, None, None), Ok(()));
+        assert_eq!(check(T, 0, Some("B3A956031CEE684B8A4DF42874CB3E000000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 0, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 65536, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_nazarick_is_tested() {
+        const T: u64 = 0x010012100e8dc000;
+        assert_eq!(name(T), Some("Picross Lord of the Nazarick"));
+        assert_eq!(check(T, 0, None, None), Ok(()));
+        assert_eq!(check(T, 0, Some("2424ACA935DD5F4188D5BAFB92A835040000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 0, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 65536, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_picbits_is_tested() {
+        const T: u64 = 0x0100f08018840000;
+        assert_eq!(name(T), Some("Picross X: Picbits vs Uzboross"));
+        assert_eq!(check(T, 131072, None, Some("1.1.0")), Ok(()));
+        assert_eq!(check(T, 131072, Some("4F0F49E2051B074B56FB00D7A596A5920000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 131072, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_raden_is_tested() {
+        const T: u64 = 0x01003d2020aba000;
+        assert_eq!(name(T), Some("Picross: Juufuutei Raden's Guide for Pixel Museum"));
+        assert_eq!(check(T, 458752, None, Some("1.1.1")), Ok(()));
+        assert_eq!(check(T, 458752, Some("03593D1E49EBF42A167ED7015BB332430000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 458752, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_shield_is_tested() {
+        const T: u64 = 0x01004c602018a000;
+        assert_eq!(name(T), Some("PICROSS Records of The Shield Hero"));
+        assert_eq!(check(T, 0, None, None), Ok(()));
+        assert_eq!(check(T, 0, Some("4252758DF60A9ACB4B226962E97E26E60000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 0, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 65536, None, None).is_err());
+    }
+
+    #[test]
+    fn picross_genesis_is_tested() {
+        const T: u64 = 0x010089701567a000;
+        assert_eq!(name(T), Some("Picross S GENESIS & Master System edition"));
+        assert_eq!(check(T, 65536, None, Some("1.1.0")), Ok(()));
+        assert_eq!(check(T, 65536, Some("3F6E693178118A4D9996A45CDC289A7A0000000000000000"), None), Ok(()));
+        assert!(matches!(check(T, 65536, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(T, 0, None, None).is_err());
+    }
+
+    #[test]
     fn fire_emblem_engage_is_its_1_0_0() {
         const FEE: u64 = 0x0100a6301214e000;
         assert_eq!(name(FEE), Some("Fire Emblem Engage"));
@@ -1555,6 +2028,16 @@ mod tests {
         assert_eq!(check(MPR, 0, None, None), Ok(()));
         assert_eq!(check(MPR, 0, Some("67C9CA1428222752F951021464A7B3597EB98FEC000000000000000000000000"), None), Ok(()));
         assert!(matches!(check(MPR, 0, Some("0123456789ABCDEF0123456789ABCDEF01234567"), None), Err(Refusal::WrongBuild { .. })));
+    }
+
+    #[test]
+    fn fast_furious_arcade_needs_its_v131072_update() {
+        const FFA: u64 = 0x0100c9c022fc2000;
+        assert_eq!(name(FFA), Some("Fast & Furious: Arcade Edition"));
+        assert_eq!(check(FFA, 131072, None, Some("1.908")), Ok(()));
+        assert_eq!(check(FFA, 131072, Some("9D2BAA0D7724129680EA4455042387CE0000000000000000"), None), Ok(()));
+        assert!(matches!(check(FFA, 131072, Some("0123456789ABCDEF0123456789ABCDEF"), None), Err(Refusal::WrongBuild { .. })));
+        assert!(check(FFA, 0, None, None).is_err());
     }
 
     #[test]
